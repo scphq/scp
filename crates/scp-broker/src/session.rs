@@ -1240,7 +1240,9 @@ impl Core {
                 self.store.clone(),
                 retry,
                 Box::pin(self.event_transaction(conn, params, session_hook)),
-            ).await? {
+            )
+            .await?
+            {
                 break result;
             }
             retry = true;
@@ -1304,27 +1306,40 @@ impl Core {
             .filter(|v| crate::claims::harness_session(v));
         let caller = self.connection(conn)?;
         let mismatch = caller.caller_process != hook.process;
-        let proof = if own && hook.transient && session_hook && caller.process_owner
+        let proof = if own
+            && hook.transient
+            && session_hook
+            && caller.process_owner
             && self.hook_owns(&me, hook.process.as_deref())
             && text(&me, "harness") == Some("claude-code")
             && (mismatch || (agent.is_none() && kind != "session_end"))
         {
-            let proof = self.session_proof(crate::identity::SessionInput {
-                call: crate::identity::SessionCall::Hook,
-                process: caller.caller_process.as_deref(),
-                hint: caller.caller_key.as_deref(),
-                key: if mismatch { caller.caller_session.as_deref() } else { crate::identity::session_key(&me) },
-                reported: caller.harness_session.as_deref(),
-                event: reported,
-                target: Some(&me),
-            }).await?;
+            let proof = self
+                .session_proof(crate::identity::SessionInput {
+                    call: crate::identity::SessionCall::Hook,
+                    process: caller.caller_process.as_deref(),
+                    hint: caller.caller_key.as_deref(),
+                    key: if mismatch {
+                        caller.caller_session.as_deref()
+                    } else {
+                        crate::identity::session_key(&me)
+                    },
+                    reported: caller.harness_session.as_deref(),
+                    event: reported,
+                    target: Some(&me),
+                })
+                .await?;
             if mismatch && !proof.as_ref().is_some_and(|p| p.admits(&me)) {
                 own = false;
             }
-            proof.filter(|p| own && agent.is_none() && kind != "session_end"
-                && (!p.skew() || caller.caller_session.as_deref().is_none_or(|key| {
-                    key.is_empty() || Some(key) == caller.caller_process.as_deref()
-                })))
+            proof.filter(|p| {
+                own && agent.is_none()
+                    && kind != "session_end"
+                    && (!p.skew()
+                        || caller.caller_session.as_deref().is_none_or(|key| {
+                            key.is_empty() || Some(key) == caller.caller_process.as_deref()
+                        }))
+            })
         } else {
             None
         };

@@ -971,10 +971,16 @@ mod tests {
     fn hint_preserves_the_claimed_spelling() {
         let pid = std::process::id();
         let process = format!("pid:{pid}:Mon-Jan-1-00:00:00-2024");
-        let mut claim = serde_json::json!({"process":process, "session":process, "harness":"claude-code"})
-            .as_object().unwrap().clone();
+        let mut claim =
+            serde_json::json!({"process":process, "session":process, "harness":"claude-code"})
+                .as_object()
+                .unwrap()
+                .clone();
         attach_process_key(&mut claim);
-        assert_eq!(field(&claim, "process_key"), crate::ps::observe_start(pid).unwrap().key);
+        assert_eq!(
+            field(&claim, "process_key"),
+            crate::ps::observe_start(pid).unwrap().key
+        );
         assert_eq!(field(&claim, "process"), process);
         assert_eq!(field(&claim, "session"), process);
         claim.remove("process_key");

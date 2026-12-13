@@ -256,8 +256,10 @@ mod tests {
         let start = super::start_string(1_704_067_200).unwrap();
         let parts: Vec<_> = start.split('-').collect();
         assert_eq!(parts.len(), 5);
-        assert!(matches!((parts[0], parts[1], parts[2], parts[4]),
-            ("Sun", "Dec", "31", "2023") | ("Mon", "Jan", "1", "2024")));
+        assert!(matches!(
+            (parts[0], parts[1], parts[2], parts[4]),
+            ("Sun", "Dec", "31", "2023") | ("Mon", "Jan", "1", "2024")
+        ));
         assert_eq!(parts[3].len(), 8);
         assert!(parts[3].ends_with(":00"));
     }

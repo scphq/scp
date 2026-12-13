@@ -11,8 +11,8 @@ use scp_core::protocol::CLI_NAME;
 use scp_core::protocol::ErrorCode;
 use scp_core::protocol::{ScopeCap, ScopeDirection, ScopePreset};
 use scp_core::scope::{admits, has_scope, matches, preset_lists};
-use scp_mcp::ps::start_key::{self, HOST, Observation};
 use scp_mcp::membership::{SessionMarker, write_session_marker};
+use scp_mcp::ps::start_key::{self, HOST, Observation};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
@@ -1101,21 +1101,33 @@ pub(crate) struct SessionProof {
 
 impl SessionProof {
     pub(crate) fn admits(&self, row: &Row) -> bool {
-        self.resolved.as_ref().is_some_and(|r| text(r, "id") == text(row, "id")
-            && text(r, "process") == text(row, "process"))
+        self.resolved.as_ref().is_some_and(|r| {
+            text(r, "id") == text(row, "id") && text(r, "process") == text(row, "process")
+        })
     }
 
     pub(crate) fn skew(&self) -> bool {
-        self.selected.as_ref().is_some_and(|p| p.process_key.is_some())
+        self.selected
+            .as_ref()
+            .is_some_and(|p| p.process_key.is_some())
     }
 
     fn verified_key<'a>(&'a self, row: &Row, created: bool) -> Option<&'a str> {
         let o = self.observed.as_ref()?;
         let process = text(row, "process")?;
-        if self.alternatives || !session_agent(row) || text(row, "process_key").is_some()
+        if self.alternatives
+            || !session_agent(row)
+            || text(row, "process_key").is_some()
             || (process != self.process && !self.admits(row))
             || (!created && !old_enough(row, o))
-            || start_key::canonical(HOST, &self.process, self.hint.as_deref(), Some(o), self.near_ok).is_none()
+            || start_key::canonical(
+                HOST,
+                &self.process,
+                self.hint.as_deref(),
+                Some(o),
+                self.near_ok,
+            )
+            .is_none()
         {
             return None;
         }
@@ -1134,7 +1146,9 @@ impl SessionProof {
             return None;
         }
         if process != Some(self.process.as_str()) {
-            if process.is_some() && (self.call == SessionCall::Claim || start_key::recognized(HOST, &self.process)) {
+            if process.is_some()
+                && (self.call == SessionCall::Claim || start_key::recognized(HOST, &self.process))
+            {
                 return None;
             }
             // The process lookup missed this row before the claim overwrote its surface and keys.
@@ -1255,18 +1269,26 @@ fn consistent_sessions<'a>(
 }
 
 fn old_enough(row: &Row, o: &Observation) -> bool {
-    integer(row, "created_at").zip(o.seconds.checked_mul(1000))
+    integer(row, "created_at")
+        .zip(o.seconds.checked_mul(1000))
         .is_some_and(|(created, start)| created >= start)
 }
 
-fn equal_report(row: &Row, surfaces: &crate::state::SurfaceSessions, reported: Option<&str>) -> bool {
+fn equal_report(
+    row: &Row,
+    surfaces: &crate::state::SurfaceSessions,
+    reported: Option<&str>,
+) -> bool {
     let Some(h) = reported.filter(|h| crate::claims::harness_session(h)) else {
         return false;
     };
     consistent_sessions([row], surfaces, Some(h))
         && (text(row, "harness_session") == Some(h)
             || text(row, "surface") == Some(h)
-            || surfaces.ids.get(text(row, "id").unwrap_or_default()).is_some_and(|ids| ids.contains(h)))
+            || surfaces
+                .ids
+                .get(text(row, "id").unwrap_or_default())
+                .is_some_and(|ids| ids.contains(h)))
 }
 
 pub(crate) fn plausible_start(process: &str, observed: Option<&Observation>) -> bool {
@@ -1277,9 +1299,11 @@ pub(crate) fn plausible_start(process: &str, observed: Option<&Observation>) -> 
 }
 
 fn verified_row(row: &Row, o: &Observation) -> bool {
-    text(row, "process").is_some_and(|p| !conflicts(row, p)
-        && start_key::canonical(HOST, p, text(row, "process_key"), Some(o), true).is_some()
-        && old_enough(row, o))
+    text(row, "process").is_some_and(|p| {
+        !conflicts(row, p)
+            && start_key::canonical(HOST, p, text(row, "process_key"), Some(o), true).is_some()
+            && old_enough(row, o)
+    })
 }
 
 pub(crate) fn session_pair(
@@ -1318,7 +1342,8 @@ pub(crate) fn session_pair(
         let h = text(a, "harness_session").filter(|h| crate::claims::harness_session(h))?;
         if text(b, "harness_session") != Some(h)
             || crate::wake::wake_of(b).is_some()
-            || !verified_row(a, o) || !verified_row(b, o)
+            || !verified_row(a, o)
+            || !verified_row(b, o)
             || !consistent_sessions(before.iter().chain([a, b]), surfaces, reported)
         {
             return None;
@@ -1402,14 +1427,28 @@ impl Core {
         ).await?.iter().filter_map(|row| text(row,"id").map(str::to_owned)).collect())
     }
 
-    async fn pid_holders(&self, pid: u32, process: &str, observed: Option<&Observation>) -> Result<Vec<String>, RpcError> {
-        Ok(self.store.all(
-            "SELECT id,session FROM endpoints WHERE session >= ? AND session < ?
+    async fn pid_holders(
+        &self,
+        pid: u32,
+        process: &str,
+        observed: Option<&Observation>,
+    ) -> Result<Vec<String>, RpcError> {
+        Ok(self
+            .store
+            .all(
+                "SELECT id,session FROM endpoints WHERE session >= ? AND session < ?
              AND kind = 'agent' AND remote IS NULL
              AND substr(handle,1,6) != '_gone_' AND substr(handle,1,5) != 'gone:'",
-            &[SqlValue::Text(format!("pid:{pid}:")), SqlValue::Text(format!("pid:{pid};"))],
-        ).await?.iter()
-            .filter(|r| text(r, "session").is_some_and(|k| k == process || plausible_start(k, observed)))
+                &[
+                    SqlValue::Text(format!("pid:{pid}:")),
+                    SqlValue::Text(format!("pid:{pid};")),
+                ],
+            )
+            .await?
+            .iter()
+            .filter(|r| {
+                text(r, "session").is_some_and(|k| k == process || plausible_start(k, observed))
+            })
             .filter_map(|r| text(r, "id").map(str::to_owned))
             .collect())
     }
@@ -1418,7 +1457,15 @@ impl Core {
         &self,
         input: SessionInput<'_>,
     ) -> Result<Option<SessionProof>, RpcError> {
-        let SessionInput { call, process, hint, key, reported, event, target } = input;
+        let SessionInput {
+            call,
+            process,
+            hint,
+            key,
+            reported,
+            event,
+            target,
+        } = input;
         let Some(process) = process.filter(|p| crate::claims::process_key(p, true)) else {
             return Ok(None);
         };
@@ -1428,7 +1475,11 @@ impl Core {
         let key = key.filter(|s| !s.is_empty());
         let pid = start_key::full_pid(process).filter(|_| start_key::recognized(HOST, process));
         let rows = self.session_cohort(process, pid).await?;
-        let exact: Vec<_> = rows.iter().filter(|r| text(r, "process") == Some(process)).cloned().collect();
+        let exact: Vec<_> = rows
+            .iter()
+            .filter(|r| text(r, "process") == Some(process))
+            .cloned()
+            .collect();
         let cohort: Vec<_> = exact.iter().filter(|r| session_candidate(r)).collect();
         if cohort.len() > 2 {
             return Ok(None);
@@ -1464,27 +1515,49 @@ impl Core {
                 proof.selected = Some(pair);
             }
         }
-        if let Some(pid) = pid && cohort.len() < 2 {
+        if let Some(pid) = pid
+            && cohort.len() < 2
+        {
             let derived = key.is_none_or(|k| k == process);
-            let mut possible: Vec<_> = rows.iter().filter(|r| {
-                session_candidate(r) && text(r, "process").is_some_and(|p| start_key::recognized(HOST, p))
-            }).collect();
+            let mut possible: Vec<_> = rows
+                .iter()
+                .filter(|r| {
+                    session_candidate(r)
+                        && text(r, "process").is_some_and(|p| start_key::recognized(HOST, p))
+                })
+                .collect();
             let alternate = possible.iter().any(|r| text(r, "process") != Some(process));
             let literal = target.or_else(|| cohort.first().copied());
             let reported = reported.or(event);
             let agrees = event.is_none() || event == reported;
-            let consistent = agrees && literal.is_none_or(|r| consistent_sessions([r], &sessions, reported));
+            let consistent =
+                agrees && literal.is_none_or(|r| consistent_sessions([r], &sessions, reported));
             if (derived && alternate)
                 || (consistent && literal.is_none_or(|r| text(r, "process_key").is_none()))
             {
                 proof.observed = crate::procs::sample(pid);
             }
             let o = proof.observed.as_ref();
-            possible.retain(|r| text(r, "process").is_some_and(|p| {
-                p == process || plausible_start(p, o)
-                    || start_key::same_instance(HOST, process, hint, p, text(r, "process_key"), None, false)
-            }));
-            let occupied = if derived { self.pid_holders(pid, process, o).await? } else { Vec::new() };
+            possible.retain(|r| {
+                text(r, "process").is_some_and(|p| {
+                    p == process
+                        || plausible_start(p, o)
+                        || start_key::same_instance(
+                            HOST,
+                            process,
+                            hint,
+                            p,
+                            text(r, "process_key"),
+                            None,
+                            false,
+                        )
+                })
+            });
+            let occupied = if derived {
+                self.pid_holders(pid, process, o).await?
+            } else {
+                Vec::new()
+            };
             proof.occupied = occupied.iter().any(|id| Some(id.as_str()) != target_id);
             proof.alternatives = alternate && possible.len() > 1;
             proof.near_ok = agrees && literal.is_some_and(|r| equal_report(r, &sessions, reported));
@@ -1494,8 +1567,11 @@ impl Core {
                         let p = text(row, "process").unwrap_or_default();
                         let accepted = text(row, "process_key");
                         let near = equal_report(row, &sessions, reported);
-                        if p != process && !conflicts(row, p)
-                            && occupied.iter().all(|id| Some(id.as_str()) == text(row, "id"))
+                        if p != process
+                            && !conflicts(row, p)
+                            && occupied
+                                .iter()
+                                .all(|id| Some(id.as_str()) == text(row, "id"))
                             && consistent_sessions([row], &sessions, reported)
                             && (start_key::carried(HOST, p, accepted).is_some()
                                 || o.is_some_and(|o| old_enough(row, o)))
@@ -1507,25 +1583,41 @@ impl Core {
                     }
                     &[first, second] if text(first, "process") != text(second, "process") => {
                         let owner = if call == SessionCall::Hook {
-                            target_id.or_else(|| [first, second].into_iter()
-                                .find(|r| !tool_holder(r)).and_then(|r| text(r, "id")))
+                            target_id.or_else(|| {
+                                [first, second]
+                                    .into_iter()
+                                    .find(|r| !tool_holder(r))
+                                    .and_then(|r| text(r, "id"))
+                            })
                         } else {
                             None
                         };
                         if let Some(o) = o
                             && start_key::canonical(HOST, process, hint, Some(o), true).is_some()
-                            && let Some(pair) = session_pair(&possible, &sessions, owner, reported, &[], Some(o))
+                            && let Some(pair) =
+                                session_pair(&possible, &sessions, owner, reported, &[], Some(o))
                             && occupied.iter().all(|id| pair.includes(id))
                             && target_id.is_none_or(|id| pair.includes(id))
                         {
-                            let wanted = target_id.unwrap_or(if call == SessionCall::Hook { &pair.hook } else { &pair.tool });
+                            let wanted = target_id.unwrap_or(if call == SessionCall::Hook {
+                                &pair.hook
+                            } else {
+                                &pair.tool
+                            });
                             let direct = call == SessionCall::Claim && wanted == pair.hook;
-                            if direct && (key.is_none() || self.merge_graph(&pair).await?.is_none()) {
-                                return Err(RpcError::new(ErrorCode::Unauthorized, "the tool and hook sessions cannot be combined"));
+                            if direct && (key.is_none() || self.merge_graph(&pair).await?.is_none())
+                            {
+                                return Err(RpcError::new(
+                                    ErrorCode::Unauthorized,
+                                    "the tool and hook sessions cannot be combined",
+                                ));
                             }
                             proof.near_ok = true;
-                            proof.resolved = possible.iter().copied()
-                                .find(|r| text(r, "id") == Some(wanted)).cloned();
+                            proof.resolved = possible
+                                .iter()
+                                .copied()
+                                .find(|r| text(r, "id") == Some(wanted))
+                                .cloned();
                             proof.before = vec![first.clone(), second.clone()];
                             proof.selected = Some(pair);
                             return Ok(Some(proof));
@@ -1549,12 +1641,18 @@ impl Core {
             return Ok(None);
         }
         if let Some(key) = proof.verified_key(trigger, created)
-            && consistent_sessions([&*trigger], &self.state.surface_sessions(), proof.reported.as_deref())
+            && consistent_sessions(
+                [&*trigger],
+                &self.state.surface_sessions(),
+                proof.reported.as_deref(),
+            )
         {
-            self.store.all(
-                "UPDATE endpoints SET process_key = ? WHERE id = ? AND process_key IS NULL",
-                &[opt(Some(key)), opt(text(trigger, "id"))],
-            ).await?;
+            self.store
+                .all(
+                    "UPDATE endpoints SET process_key = ? WHERE id = ? AND process_key IS NULL",
+                    &[opt(Some(key)), opt(text(trigger, "id"))],
+                )
+                .await?;
             trigger.insert("process_key".into(), SqlValue::Text(key.into()));
         }
         let id = text(trigger, "id").ok_or_else(RpcError::internal)?;
@@ -1570,7 +1668,9 @@ impl Core {
             return Ok(None);
         }
         let observation = proof.observed.as_ref().filter(|_| skew);
-        let mut rows = self.session_cohort(&proof.process, observation.map(|o| o.pid)).await?;
+        let mut rows = self
+            .session_cohort(&proof.process, observation.map(|o| o.pid))
+            .await?;
         if skew {
             rows.retain(|r| text(r, "process").is_some_and(|p| plausible_start(p, observation)));
         }
@@ -1620,7 +1720,11 @@ impl Core {
             return Ok(None);
         }
         if let Some(o) = observation
-            && self.pid_holders(o.pid, &proof.process, Some(o)).await?.iter().any(|id| !pair.includes(id))
+            && self
+                .pid_holders(o.pid, &proof.process, Some(o))
+                .await?
+                .iter()
+                .any(|id| !pair.includes(id))
         {
             return Ok(None);
         }
@@ -1628,11 +1732,12 @@ impl Core {
             if pair.includes(text(old, "id").unwrap_or_default()) {
                 if !session_agent(old)
                     || (!skew && conflicts(old, &pair.key))
-                    || (skew && !cohort.iter().any(|r| {
-                        text(r, "id") == text(old, "id")
-                            && text(r, "process") == text(old, "process")
-                            && integer(r, "created_at") == integer(old, "created_at")
-                    }))
+                    || (skew
+                        && !cohort.iter().any(|r| {
+                            text(r, "id") == text(old, "id")
+                                && text(r, "process") == text(old, "process")
+                                && integer(r, "created_at") == integer(old, "created_at")
+                        }))
                     || (text(old, "id") == Some(pair.hook.as_str())
                         && (tool_holder(old) || integer(old, "wakers").unwrap_or(0) > 0))
                 {
@@ -1646,7 +1751,8 @@ impl Core {
         let b = self.must_endpoint(&pair.hook).await?;
         let Some((graph, world)) = self.merge_graph(&pair).await? else {
             // Only a live binding routes the next hook back to its endpoint.
-            if !skew && pair.tool == id
+            if !skew
+                && pair.tool == id
                 && text(&a, "session") == Some(pair.key.as_str())
                 && text(&b, "session").is_none()
                 && !proof.before.iter().any(|row| {
@@ -1689,13 +1795,19 @@ impl Core {
         .await?;
         let row = self.must_endpoint(&pair.hook).await?;
         let tool_process = text(&a, "process").map(str::to_owned);
-        Ok(Some(SessionMerge { pair, tool_process, offline, row }))
+        Ok(Some(SessionMerge {
+            pair,
+            tool_process,
+            offline,
+            row,
+        }))
     }
 
     pub(crate) fn apply_merge(&mut self, merged: &SessionMerge) {
         let pair = &merged.pair;
         if pair.process_key.is_some()
-            && let (Some(from), Some(process)) = (merged.tool_process.as_deref(), text(&merged.row, "process"))
+            && let (Some(from), Some(process)) =
+                (merged.tool_process.as_deref(), text(&merged.row, "process"))
         {
             self.state.align_process(&pair.tool, from, process);
         }

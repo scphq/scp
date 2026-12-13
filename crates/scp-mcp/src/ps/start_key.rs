@@ -44,8 +44,10 @@ fn full_parts(process: &str) -> Option<(&str, &str)> {
     (!pid.is_empty()
         && pid.bytes().all(|b| b.is_ascii_digit())
         && (1..=64).contains(&start.len())
-        && start.bytes().all(|b| b.is_ascii_alphanumeric() || b":-".contains(&b)))
-        .then_some((pid, start))
+        && start
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b":-".contains(&b)))
+    .then_some((pid, start))
 }
 
 pub fn full_pid(process: &str) -> Option<u32> {
@@ -63,15 +65,19 @@ pub fn valid_key(platform: Platform, key: &str) -> bool {
     let start = key.splitn(3, ':').nth(2).unwrap_or_default();
     match platform {
         Platform::Linux => {
-            let Some((boot, ticks)) = start.strip_prefix('b').and_then(|v| v.split_once('-')) else {
+            let Some((boot, ticks)) = start.strip_prefix('b').and_then(|v| v.split_once('-'))
+            else {
                 return false;
             };
-            boot.len() == 25 && ticks.len() <= 13
-                && u128::from_str_radix(boot, 36).ok()
+            boot.len() == 25
+                && ticks.len() <= 13
+                && u128::from_str_radix(boot, 36)
+                    .ok()
                     .zip(u64::from_str_radix(ticks, 36).ok())
                     .is_some_and(|(b, t)| linux_key(pid, b, t) == key)
         }
-        Platform::Mac => start.strip_prefix('u')
+        Platform::Mac => start
+            .strip_prefix('u')
             .and_then(|s| s.parse::<u64>().ok())
             .is_some_and(|s| s <= 253_402_300_799 && start == format!("u{s}")),
         Platform::Other => false,
@@ -91,16 +97,34 @@ fn naive_utc(process: &str) -> Option<i64> {
     }
     let year = year.parse::<i64>().ok()?;
     let day = day.parse::<i64>().ok()?;
-    let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-        .iter().position(|m| *m == month)?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| *m == month)?;
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let lengths = [31, 28 + i64::from(leap), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let lengths = [
+        31,
+        28 + i64::from(leap),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
     if !(1970..=9999).contains(&year) || !(1..=lengths[month]).contains(&day) {
         return None;
     }
     let leaps = |y: i64| y / 4 - y / 100 + y / 400;
     let days = 365 * (year - 1970) + leaps(year - 1) - leaps(1969)
-        + lengths[..month].iter().sum::<i64>() + day - 1;
+        + lengths[..month].iter().sum::<i64>()
+        + day
+        - 1;
     if ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][days as usize % 7] != weekday {
         return None;
     }
@@ -144,15 +168,18 @@ pub fn canonical<'a>(
     near_ok: bool,
 ) -> Option<&'a str> {
     let o = observed?;
-    if full_pid(process)? != o.pid || full_pid(&o.key)? != o.pid
-        || o.seconds < 0 || (platform == Platform::Mac && o.key != format!("pid:{}:u{}", o.pid, o.seconds))
-        || !valid_key(platform, &o.key) || hint.is_some_and(|h| h != o.key)
+    if full_pid(process)? != o.pid
+        || full_pid(&o.key)? != o.pid
+        || o.seconds < 0
+        || (platform == Platform::Mac && o.key != format!("pid:{}:u{}", o.pid, o.seconds))
+        || !valid_key(platform, &o.key)
+        || hint.is_some_and(|h| h != o.key)
     {
         return None;
     }
-    (process == o.key || legacy_offset_grade(process, o.seconds)
-        .is_some_and(|g| g == Grade::Exact || near_ok))
-        .then_some(o.key.as_str())
+    (process == o.key
+        || legacy_offset_grade(process, o.seconds).is_some_and(|g| g == Grade::Exact || near_ok))
+    .then_some(o.key.as_str())
 }
 
 pub fn carried<'a>(platform: Platform, process: &'a str, hint: Option<&'a str>) -> Option<&'a str> {
@@ -260,35 +287,74 @@ near|1704067200|pid:42:u1704067200|pid:42:Tue-Jan-1-00:00:01-2024|-|pid:42:Mon-J
         for line in vectors.lines() {
             let decoded = line.replace("\\n", "\n");
             let near = decoded.starts_with("near|");
-            let columns: Vec<_> = decoded.strip_prefix("near|").unwrap_or(&decoded).split('|').collect();
+            let columns: Vec<_> = decoded
+                .strip_prefix("near|")
+                .unwrap_or(&decoded)
+                .split('|')
+                .collect();
             if let &["fmt", boot, ticks, expected] = columns.as_slice() {
-                assert_eq!(linux_key(42, u128::from_str_radix(boot, 16).unwrap(), ticks.parse().unwrap()), expected);
+                assert_eq!(
+                    linux_key(
+                        42,
+                        u128::from_str_radix(boot, 16).unwrap(),
+                        ticks.parse().unwrap()
+                    ),
+                    expected
+                );
                 continue;
             }
             let &[seconds, key, p, ph, q, qh, bits] = columns.as_slice() else {
                 panic!("{line}");
             };
-            let platform = if key.starts_with("pid:42:b") { Platform::Linux } else { Platform::Mac };
-            let o = (key != "-").then(|| Observation { pid: 42, key: key.into(), seconds: seconds.parse().unwrap() });
+            let platform = if key.starts_with("pid:42:b") {
+                Platform::Linux
+            } else {
+                Platform::Mac
+            };
+            let o = (key != "-").then(|| Observation {
+                pid: 42,
+                key: key.into(),
+                seconds: seconds.parse().unwrap(),
+            });
             let (ph, qh) = ((ph != "-").then_some(ph), (qh != "-").then_some(qh));
             let expected = |i: usize| bits.as_bytes()[i] == b'1';
             for (i, start, hint) in [(0, p, ph), (1, q, qh)] {
-                assert_eq!(canonical(platform, start, hint, o.as_ref(), near), expected(i).then_some(key), "{line}");
+                assert_eq!(
+                    canonical(platform, start, hint, o.as_ref(), near),
+                    expected(i).then_some(key),
+                    "{line}"
+                );
             }
             for (a, ah, b, bh) in [(p, ph, q, qh), (q, qh, p, ph)] {
-                assert_eq!(same_instance(platform, a, ah, b, bh, o.as_ref(), near), expected(2), "{line}");
+                assert_eq!(
+                    same_instance(platform, a, ah, b, bh, o.as_ref(), near),
+                    expected(2),
+                    "{line}"
+                );
             }
         }
     }
 
     #[test]
     fn strict_hint_bounds() {
-        for key in ["pid:0:u0", "pid:01:u0", "pid:2147483648:u0", "pid:1:u01", "pid:1:u253402300800", "pid:1:u0\n"] {
+        for key in [
+            "pid:0:u0",
+            "pid:01:u0",
+            "pid:2147483648:u0",
+            "pid:1:u01",
+            "pid:1:u253402300800",
+            "pid:1:u0\n",
+        ] {
             assert!(!valid_key(Platform::Mac, key));
         }
         assert!(valid_key(Platform::Mac, "pid:2147483647:u253402300799"));
         assert!(!valid_key(Platform::Linux, "pid:1:u1"));
-        assert!(!valid_key(Platform::Linux, "pid:1:b000000000000000000000000A-1"));
-        assert!(!same_instance(HOST, "pid:1", None, "pid:1", None, None, false));
+        assert!(!valid_key(
+            Platform::Linux,
+            "pid:1:b000000000000000000000000A-1"
+        ));
+        assert!(!same_instance(
+            HOST, "pid:1", None, "pid:1", None, None, false
+        ));
     }
 }

@@ -930,7 +930,9 @@ impl Core {
         viewer: Option<&str>,
         unverified: bool,
     ) -> Result<HashMap<String, WakeNote>, RpcError> {
-        use crate::identity::{plausible_start, session_candidate, session_key, session_pair, tool_holder};
+        use crate::identity::{
+            plausible_start, session_candidate, session_key, session_pair, tool_holder,
+        };
         use scp_mcp::ps::start_key::{self, HOST};
 
         let mut notes = HashMap::new();
@@ -949,10 +951,15 @@ impl Core {
             .unwrap_or_else(|| std::borrow::Cow::Owned(self.state.surface_sessions()));
         for row in world.listed() {
             if let Some(key) = text(row, "session") {
-                if Core::is_local_row(row) && text(row, "kind") == Some("agent")
-                    && let Some(pid) = start_key::full_pid(key) && start_key::recognized(HOST, key)
+                if Core::is_local_row(row)
+                    && text(row, "kind") == Some("agent")
+                    && let Some(pid) = start_key::full_pid(key)
+                    && start_key::recognized(HOST, key)
                 {
-                    bound.entry(pid).or_default().push((key, text(row, "id").unwrap_or_default()));
+                    bound
+                        .entry(pid)
+                        .or_default()
+                        .push((key, text(row, "id").unwrap_or_default()));
                 }
                 holders
                     .entry(key)
@@ -964,7 +971,9 @@ impl Core {
             }
             if let Some(p) = text(row, "process").filter(|p| crate::claims::process_key(p, true)) {
                 processes.entry(p).or_default().push(row);
-                if let Some(pid) = start_key::full_pid(p) && start_key::recognized(HOST, p) {
+                if let Some(pid) = start_key::full_pid(p)
+                    && start_key::recognized(HOST, p)
+                {
                     by_pid.entry(pid).or_default().push(row);
                 }
             }
@@ -1002,21 +1011,32 @@ impl Core {
             } else if let Some(p) = text(hook, "process")
                 && let Some(pid) = start_key::full_pid(p).filter(|_| start_key::recognized(HOST, p))
                 && let Some(candidates) = by_pid.get(&pid)
-                && (candidates.len() > 1 || bound.get(&pid).is_some_and(|ids| ids.iter().any(|(_, other)| *other != id)))
+                && (candidates.len() > 1
+                    || bound
+                        .get(&pid)
+                        .is_some_and(|ids| ids.iter().any(|(_, other)| *other != id)))
             {
                 if candidates.len() < 2 || !candidates.iter().any(|r| tool_holder(r)) {
                     continue;
                 }
-                let Some(o) = observations.entry(pid).or_insert_with(|| crate::procs::observe(pid)).as_ref() else {
+                let Some(o) = observations
+                    .entry(pid)
+                    .or_insert_with(|| crate::procs::observe(pid))
+                    .as_ref()
+                else {
                     continue;
                 };
-                let possible: Vec<_> = candidates.iter().copied()
+                let possible: Vec<_> = candidates
+                    .iter()
+                    .copied()
                     .filter(|r| text(r, "process").is_some_and(|p| plausible_start(p, Some(o))))
                     .collect();
                 session_pair(&possible, &sessions, None, None, &[], Some(o)).filter(|pair| {
-                    bound.get(&pid).into_iter().flatten().all(|(k, other)| {
-                        pair.includes(other) || !plausible_start(k, Some(o))
-                    })
+                    bound
+                        .get(&pid)
+                        .into_iter()
+                        .flatten()
+                        .all(|(k, other)| pair.includes(other) || !plausible_start(k, Some(o)))
                 })
             } else {
                 if !tools.contains(key) && held.next().is_none() {

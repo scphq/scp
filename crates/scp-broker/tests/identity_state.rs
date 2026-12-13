@@ -3296,7 +3296,11 @@ mod zone {
     }
 
     fn observe(pid: u32) -> Option<Observation> {
-        (pid == std::process::id()).then(|| Observation { pid, seconds: START, key: key(pid, 0) })
+        (pid == std::process::id()).then(|| Observation {
+            pid,
+            seconds: START,
+            key: key(pid, 0),
+        })
     }
 
     fn hook(process: &str) -> Value {
@@ -3328,13 +3332,20 @@ mod zone {
             "process":old,"session":old,"harness_session":"same"}});
         let (tool, first) = with_observer(|_| None, hello(&mut core, claim)).await;
         let id = first["endpoint"]["id"].as_str().unwrap();
-        assert_eq!(text(&core.must_endpoint(id).await.unwrap(), "process_key"), None);
+        assert_eq!(
+            text(&core.must_endpoint(id).await.unwrap(), "process_key"),
+            None
+        );
         let reads = Arc::new(AtomicUsize::new(0));
         let counter = reads.clone();
-        let (owner, joined) = with_observer(move |pid| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            observe(pid)
-        }, hello(&mut core, hook(&new))).await;
+        let (owner, joined) = with_observer(
+            move |pid| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                observe(pid)
+            },
+            hello(&mut core, hook(&new)),
+        )
+        .await;
         assert_eq!(reads.load(Ordering::SeqCst), 2);
         assert_eq!(joined["endpoint"]["id"], id);
         let row = core.must_endpoint(id).await.unwrap();
@@ -3342,25 +3353,68 @@ mod zone {
             assert_eq!(text(&row, column), Some(old.as_str()));
         }
         assert_eq!(text(&row, "process_key"), Some(correct.as_str()));
-        assert_eq!(core.connection(owner).unwrap().process.as_deref(), Some(old.as_str()));
+        assert_eq!(
+            core.connection(owner).unwrap().process.as_deref(),
+            Some(old.as_str())
+        );
         with_observer(|_| panic!("literal match"), hello(&mut core, hook(&old))).await;
         let mut hinted = hook(&new);
         hinted["claim"]["process_key"] = json!(correct);
         let (_, second) = with_observer(|_| None, hello(&mut core, hinted.clone())).await;
         assert_eq!(second["endpoint"]["id"], id);
         hinted["claim"]["process_key"] = json!(key(pid, 1));
-        assert_eq!(with_observer(observe, refuse_hello(&mut core, hinted)).await, ErrorCode::NotFound);
-        with_observer(observe, call(&mut core, owner, "event", json!({"kind":"stop","session_id":"same"}))).await;
-        with_observer(observe, call(&mut core, owner, "event", json!({"kind":"stop","session_id":"other"}))).await;
-        assert_eq!(text(&core.must_endpoint(id).await.unwrap(), "harness_session"), Some("same"));
+        assert_eq!(
+            with_observer(observe, refuse_hello(&mut core, hinted)).await,
+            ErrorCode::NotFound
+        );
+        with_observer(
+            observe,
+            call(
+                &mut core,
+                owner,
+                "event",
+                json!({"kind":"stop","session_id":"same"}),
+            ),
+        )
+        .await;
+        with_observer(
+            observe,
+            call(
+                &mut core,
+                owner,
+                "event",
+                json!({"kind":"stop","session_id":"other"}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            text(&core.must_endpoint(id).await.unwrap(), "harness_session"),
+            Some("same")
+        );
         assert_no_merge(&core, "singleton").await;
         core.disconnect(tool).await;
-        core.store.all("UPDATE endpoints SET session = NULL WHERE id = ?", &[SqlValue::Text(id.into())]).await.unwrap();
-        let (_, resumed) = with_observer(observe, hello(&mut core, json!({
-            "resume":first["token"],"process":new,"session":new,"process_key":correct
-        }))).await;
+        core.store
+            .all(
+                "UPDATE endpoints SET session = NULL WHERE id = ?",
+                &[SqlValue::Text(id.into())],
+            )
+            .await
+            .unwrap();
+        let (_, resumed) = with_observer(
+            observe,
+            hello(
+                &mut core,
+                json!({
+                    "resume":first["token"],"process":new,"session":new,"process_key":correct
+                }),
+            ),
+        )
+        .await;
         assert_eq!(resumed["endpoint"]["id"], id);
-        assert_eq!(text(&core.must_endpoint(id).await.unwrap(), "session"), Some(old.as_str()));
+        assert_eq!(
+            text(&core.must_endpoint(id).await.unwrap(), "session"),
+            Some(old.as_str())
+        );
         drop(core);
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
@@ -3375,19 +3429,42 @@ mod zone {
         let id = first["endpoint"]["id"].as_str().unwrap();
         let mut near = hook(&start("01:00:01"));
         with_observer(observe, async {
-            assert_eq!(refuse_hello(&mut core, near.clone()).await, ErrorCode::NotFound);
+            assert_eq!(
+                refuse_hello(&mut core, near.clone()).await,
+                ErrorCode::NotFound
+            );
             near["claim"]["harness_session"] = json!("other");
-            assert_eq!(refuse_hello(&mut core, near.clone()).await, ErrorCode::NotFound);
+            assert_eq!(
+                refuse_hello(&mut core, near.clone()).await,
+                ErrorCode::NotFound
+            );
             near["claim"]["harness_session"] = json!("same");
-            core.store.all("UPDATE endpoints SET created_at = ? WHERE id = ?",
-                &[SqlValue::Int(START * 1000 - 1), SqlValue::Text(id.into())]).await.unwrap();
+            core.store
+                .all(
+                    "UPDATE endpoints SET created_at = ? WHERE id = ?",
+                    &[SqlValue::Int(START * 1000 - 1), SqlValue::Text(id.into())],
+                )
+                .await
+                .unwrap();
             hello(&mut core, hook(&old)).await;
-            assert_eq!(text(&core.must_endpoint(id).await.unwrap(), "process_key"), None);
-            assert_eq!(refuse_hello(&mut core, near.clone()).await, ErrorCode::NotFound);
-            core.store.all("UPDATE endpoints SET created_at = ? WHERE id = ?",
-                &[SqlValue::Int(START * 1000), SqlValue::Text(id.into())]).await.unwrap();
+            assert_eq!(
+                text(&core.must_endpoint(id).await.unwrap(), "process_key"),
+                None
+            );
+            assert_eq!(
+                refuse_hello(&mut core, near.clone()).await,
+                ErrorCode::NotFound
+            );
+            core.store
+                .all(
+                    "UPDATE endpoints SET created_at = ? WHERE id = ?",
+                    &[SqlValue::Int(START * 1000), SqlValue::Text(id.into())],
+                )
+                .await
+                .unwrap();
             assert_eq!(hello(&mut core, near).await.1["endpoint"]["id"], id);
-        }).await;
+        })
+        .await;
         drop(core);
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
@@ -3400,8 +3477,10 @@ mod zone {
             let literal = start("01:00:00");
             let request = match trigger {
                 "resume" => json!({"resume":token}),
-                "direct" => json!({"instance":"new","claim":{"handle":"coordinator","harness":"claude-code",
-                    "process":literal,"session":literal,"harness_session":"same"}}),
+                "direct" => {
+                    json!({"instance":"new","claim":{"handle":"coordinator","harness":"claude-code",
+                    "process":literal,"session":literal,"harness_session":"same"}})
+                }
                 "third spelling" => hook(&start("05:45:00")),
                 _ => hook(&literal),
             };
@@ -3412,13 +3491,33 @@ mod zone {
             for column in ["process", "session", "session_key"] {
                 assert_eq!(text(&survivor, column), Some(literal.as_str()), "{trigger}");
             }
-            assert_eq!(text(&survivor, "process_key"), Some(key(std::process::id(), 0).as_str()));
-            let token = result.get("token").and_then(Value::as_str).unwrap_or(&token);
-            assert_eq!(text(&survivor, "token_hash"), Some(scp_broker::claims::hash(token).as_str()));
-            let retired = core.store.all("SELECT process_key FROM endpoints WHERE id = 'a'", &[]).await.unwrap();
+            assert_eq!(
+                text(&survivor, "process_key"),
+                Some(key(std::process::id(), 0).as_str())
+            );
+            let token = result
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or(&token);
+            assert_eq!(
+                text(&survivor, "token_hash"),
+                Some(scp_broker::claims::hash(token).as_str())
+            );
+            let retired = core
+                .store
+                .all("SELECT process_key FROM endpoints WHERE id = 'a'", &[])
+                .await
+                .unwrap();
             assert_eq!(text(&retired[0], "process_key"), None);
             with_observer(observe, hello(&mut core, hook(&literal))).await;
-            assert_eq!(core.store.all("SELECT id FROM audit WHERE event = 'merge'", &[]).await.unwrap().len(), 1);
+            assert_eq!(
+                core.store
+                    .all("SELECT id FROM audit WHERE event = 'merge'", &[])
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
             drop(core);
             tokio::fs::remove_dir_all(dir).await.unwrap();
         }
@@ -3426,11 +3525,25 @@ mod zone {
 
     #[tokio::test]
     async fn pair_needs_unique_preexisting_evidence_and_a_stable_read() {
-        for case in ["different", "missing", "old", "third", "holder", "hint", "stored", "outage",
-            "changed", "custom", "surface", "off grid", "wrong harness"] {
+        for case in [
+            "different",
+            "missing",
+            "old",
+            "third",
+            "holder",
+            "hint",
+            "stored",
+            "outage",
+            "changed",
+            "custom",
+            "surface",
+            "off grid",
+            "wrong harness",
+        ] {
             let (mut core, dir) = fixture().await;
             let token = pair(&core).await;
-            let mut request = json!({"resume":token,"process":start("02:00:00"),"harness_session":"same"});
+            let mut request =
+                json!({"resume":token,"process":start("02:00:00"),"harness_session":"same"});
             let mut args = Vec::new();
             let sql = match case {
                 "different" => "UPDATE endpoints SET harness_session = 'other' WHERE id = 'b'",
@@ -3468,14 +3581,20 @@ mod zone {
             };
             core.store.all(sql, &args).await.unwrap();
             let n = AtomicUsize::new(0);
-            let (_, result) = with_observer(move |pid| {
-                if case == "outage" { return None; }
-                let mut o = observe(pid)?;
-                if case == "changed" && n.fetch_add(1, Ordering::SeqCst) != 0 {
-                    o.seconds += 1;
-                }
-                Some(o)
-            }, hello(&mut core, request)).await;
+            let (_, result) = with_observer(
+                move |pid| {
+                    if case == "outage" {
+                        return None;
+                    }
+                    let mut o = observe(pid)?;
+                    if case == "changed" && n.fetch_add(1, Ordering::SeqCst) != 0 {
+                        o.seconds += 1;
+                    }
+                    Some(o)
+                },
+                hello(&mut core, request),
+            )
+            .await;
             assert_eq!(result["endpoint"]["id"], "a", "{case}");
             assert_no_merge(&core, case).await;
             drop(core);
@@ -3487,8 +3606,14 @@ mod zone {
     async fn discovery_survives_a_veto_then_the_tool_socket_moves() {
         let (mut core, dir) = fixture().await;
         let token = pair(&core).await;
-        core.store.all(r#"UPDATE endpoints SET rules = CASE id WHEN 'a' THEN '{"in":["tree:children"]}'
-            ELSE '{"in":["*"]}' END WHERE id IN ('a','b')"#, &[]).await.unwrap();
+        core.store
+            .all(
+                r#"UPDATE endpoints SET rules = CASE id WHEN 'a' THEN '{"in":["tree:children"]}'
+            ELSE '{"in":["*"]}' END WHERE id IN ('a','b')"#,
+                &[],
+            )
+            .await
+            .unwrap();
         with_observer(observe, async {
             let (tool, _) = hello(&mut core, json!({"resume":token,"instance":"active","harness_session":"same"})).await;
             call(&mut core, tool, "wake", json!({"via":"claude-inbox"})).await;
@@ -3519,7 +3644,13 @@ mod zone {
     async fn an_event_cannot_supply_the_missing_history_for_its_own_merge() {
         let (mut core, dir) = fixture().await;
         pair(&core).await;
-        core.store.all("UPDATE endpoints SET harness_session = NULL WHERE id = 'b'", &[]).await.unwrap();
+        core.store
+            .all(
+                "UPDATE endpoints SET harness_session = NULL WHERE id = 'b'",
+                &[],
+            )
+            .await
+            .unwrap();
         with_observer(observe, async {
             let (conn, _) = hello(&mut core, hook(&start("01:00:00"))).await;
             let event = json!({"kind":"stop","session_id":"same"});
@@ -3527,7 +3658,8 @@ mod zone {
             assert_no_merge(&core, "reported on this event").await;
             call(&mut core, conn, "event", event).await;
             assert!(text(&core.must_endpoint("b").await.unwrap(), "token_hash").is_some());
-        }).await;
+        })
+        .await;
         drop(core);
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
@@ -3563,19 +3695,31 @@ mod zone {
         let new = start("01:00:00");
         let wrong = key(std::process::id(), 1);
         with_observer(observe, async {
-            let (tool, original) = hello(&mut core, json!({"claim":{"handle":"tool","harness":"claude-code",
-                "process":old,"session":old,"process_key":wrong}})).await;
+            let (tool, original) = hello(
+                &mut core,
+                json!({"claim":{"handle":"tool","harness":"claude-code",
+                "process":old,"session":old,"process_key":wrong}}),
+            )
+            .await;
             let id = original["endpoint"]["id"].as_str().unwrap();
-            assert_eq!(text(&core.must_endpoint(id).await.unwrap(), "process_key"), None);
+            assert_eq!(
+                text(&core.must_endpoint(id).await.unwrap(), "process_key"),
+                None
+            );
             core.disconnect(tool).await;
-            let (_, answer) = hello(&mut core, json!({"resume":original["token"],"session":new,
-                "process":new,"process_key":wrong})).await;
+            let (_, answer) = hello(
+                &mut core,
+                json!({"resume":original["token"],"session":new,
+                "process":new,"process_key":wrong}),
+            )
+            .await;
             assert_eq!(answer["endpoint"]["id"], id);
             let held = core.must_endpoint(id).await.unwrap();
             assert_eq!(text(&held, "session"), None);
             assert_eq!(text(&held, "session_key"), Some(old.as_str()));
             assert_eq!(text(&held, "process_key"), None);
-        }).await;
+        })
+        .await;
         drop(core);
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
@@ -3585,18 +3729,36 @@ mod zone {
         let (mut core, dir) = fixture().await;
         let token = pair(&core).await;
         let pid = std::process::id();
-        for invalid in [Value::Null, json!(42), json!(key(pid + 1, 0)),
+        for invalid in [
+            Value::Null,
+            json!(42),
+            json!(key(pid + 1, 0)),
             json!(format!("pid:{pid}:u253402300800")),
-            json!(format!("pid:{pid}:b0000000000000000000000001-3w5e11264sgsg")),
-            json!(format!("{} ", key(pid, 0)))] {
+            json!(format!(
+                "pid:{pid}:b0000000000000000000000001-3w5e11264sgsg"
+            )),
+            json!(format!("{} ", key(pid, 0))),
+        ] {
             let mut request = hook(&start("01:00:00"));
             request["claim"]["process_key"] = invalid.clone();
-            assert_eq!(refuse_hello(&mut core, request).await, ErrorCode::InvalidParams);
-            assert_eq!(refuse_hello(&mut core, json!({"resume":token,"process":start("02:00:00"),
-                "process_key":invalid})).await, ErrorCode::InvalidParams);
+            assert_eq!(
+                refuse_hello(&mut core, request).await,
+                ErrorCode::InvalidParams
+            );
+            assert_eq!(
+                refuse_hello(
+                    &mut core,
+                    json!({"resume":token,"process":start("02:00:00"),
+                "process_key":invalid})
+                )
+                .await,
+                ErrorCode::InvalidParams
+            );
         }
-        assert_eq!(refuse_hello(&mut core, json!({"claim":{"process_key":key(pid, 0)}})).await,
-            ErrorCode::InvalidParams);
+        assert_eq!(
+            refuse_hello(&mut core, json!({"claim":{"process_key":key(pid, 0)}})).await,
+            ErrorCode::InvalidParams
+        );
         assert_no_merge(&core, "malformed").await;
         drop(core);
         tokio::fs::remove_dir_all(dir).await.unwrap();

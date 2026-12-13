@@ -215,13 +215,20 @@ tokio::task_local! {
 
 /// The broker reads kernel evidence independently of the hook's ancestry table.
 pub(crate) fn observe(pid: u32) -> Option<Observation> {
-    OBSERVER.try_with(|read| read(pid))
+    OBSERVER
+        .try_with(|read| read(pid))
         .unwrap_or_else(|_| scp_mcp::ps::observe_start(pid))
         .filter(|o| o.pid == pid)
 }
 
 pub(crate) fn sample(pid: u32) -> Option<Observation> {
-    SAMPLE.try_with(|sample| sample.get_or_init(|| observe(pid)).clone().filter(|o| o.pid == pid))
+    SAMPLE
+        .try_with(|sample| {
+            sample
+                .get_or_init(|| observe(pid))
+                .clone()
+                .filter(|o| o.pid == pid)
+        })
         .unwrap_or_else(|_| observe(pid))
 }
 
@@ -236,15 +243,23 @@ pub(crate) async fn checked_transaction<T>(
         let _ = sample.set(None);
     }
     let mut changed = false;
-    let result = SAMPLE.scope(sample, crate::store::transaction(store, async {
-        let result = work.await;
-        changed = SAMPLE.with(|cell| cell.get().and_then(Option::as_ref)
-            .is_some_and(|o| observe(o.pid).as_ref() != Some(o)));
-        if changed {
-            return Err(crate::proto::RpcError::internal());
-        }
-        result
-    })).await;
+    let result = SAMPLE
+        .scope(
+            sample,
+            crate::store::transaction(store, async {
+                let result = work.await;
+                changed = SAMPLE.with(|cell| {
+                    cell.get()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|o| observe(o.pid).as_ref() != Some(o))
+                });
+                if changed {
+                    return Err(crate::proto::RpcError::internal());
+                }
+                result
+            }),
+        )
+        .await;
     if changed { Ok(None) } else { result.map(Some) }
 }
 
@@ -342,20 +357,31 @@ mod tests {
         let procs = Procs::new();
         let pid = std::process::id();
         let key = format!("pid:{pid}:Mon-Jan-1-01:00:00-2024");
-        let starts = Arc::new(HashMap::from([(pid, Some("Mon-Jan-1-02:00:00-2024".into()))]));
+        let starts = Arc::new(HashMap::from([(
+            pid,
+            Some("Mon-Jan-1-02:00:00-2024".into()),
+        )]));
         let canonical = if cfg!(target_os = "macos") {
             format!("pid:{pid}:u1704067200")
         } else {
             start_key::linux_key(pid, 1, 36)
         };
-        let observed = Observation { pid, key: canonical.clone(), seconds: 1_704_067_200 };
-        with_observer(move |_| Some(observed.clone()), with_starts(starts, async {
-            assert!(procs.alive(&key).await);
-            assert!(procs.alive(&canonical).await);
-            assert!(!procs.alive(&key.replace("01:00:00", "01:00:01")).await);
-            assert!(!procs.alive(&format!("{canonical}1")).await);
-            assert!(with_observer(|_| None, procs.alive(&key)).await);
-        })).await;
+        let observed = Observation {
+            pid,
+            key: canonical.clone(),
+            seconds: 1_704_067_200,
+        };
+        with_observer(
+            move |_| Some(observed.clone()),
+            with_starts(starts, async {
+                assert!(procs.alive(&key).await);
+                assert!(procs.alive(&canonical).await);
+                assert!(!procs.alive(&key.replace("01:00:00", "01:00:01")).await);
+                assert!(!procs.alive(&format!("{canonical}1")).await);
+                assert!(with_observer(|_| None, procs.alive(&key)).await);
+            }),
+        )
+        .await;
         assert_eq!(procs.spawns.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 

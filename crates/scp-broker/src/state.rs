@@ -296,8 +296,11 @@ impl State {
 
     pub(crate) fn align_process(&mut self, endpoint: &str, from: &str, process: &str) {
         for c in self.connections.values_mut().filter(|c| {
-            c.endpoint.as_deref() == Some(endpoint) && c.lineage.is_none()
-                && c.process_owner && c.process.as_deref() == Some(from) && !c.ended
+            c.endpoint.as_deref() == Some(endpoint)
+                && c.lineage.is_none()
+                && c.process_owner
+                && c.process.as_deref() == Some(from)
+                && !c.ended
         }) {
             c.process = Some(process.into());
             if let Some(surface) = &mut c.surface {

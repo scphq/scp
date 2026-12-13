@@ -12,9 +12,15 @@ pub mod start_key;
 #[cfg(any(test, target_os = "linux"))]
 fn boot_id(raw: &str) -> Option<u128> {
     let uuid = raw.strip_suffix('\n').unwrap_or(raw);
-    if uuid.len() != 36 || !uuid.bytes().enumerate().all(|(i, b)| {
-        if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
-    }) {
+    if uuid.len() != 36
+        || !uuid.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+    {
         return None;
     }
     u128::from_str_radix(&uuid.replace('-', ""), 16).ok()
@@ -25,7 +31,10 @@ fn stat_ticks(pid: u32, stat: &str) -> Option<u64> {
     let rest = stat.strip_prefix(&format!("{pid} ("))?;
     let (_, fields) = rest.rsplit_once(") ")?;
     let mut fields = fields.split_ascii_whitespace();
-    if !matches!(fields.next()?, "R" | "S" | "D" | "T" | "t" | "W" | "I" | "P") {
+    if !matches!(
+        fields.next()?,
+        "R" | "S" | "D" | "T" | "t" | "W" | "I" | "P"
+    ) {
         return None;
     }
     let raw = fields.nth(18)?;
@@ -38,7 +47,11 @@ fn stat_ticks(pid: u32, stat: &str) -> Option<u64> {
 
 #[cfg(any(test, target_os = "linux"))]
 fn start_seconds(stat: &str, ticks: u64, hz: i64) -> Option<i64> {
-    let boot = stat.lines().find_map(|s| s.strip_prefix("btime "))?.parse::<u64>().ok()?;
+    let boot = stat
+        .lines()
+        .find_map(|s| s.strip_prefix("btime "))?
+        .parse::<u64>()
+        .ok()?;
     let elapsed = ticks.checked_div(u64::try_from(hz).ok()?)?;
     i64::try_from(boot.checked_add(elapsed)?).ok()
 }
@@ -58,30 +71,51 @@ fn linux_start(pid: u32) -> Option<(String, u64)> {
 pub fn observe_start(pid: u32) -> Option<start_key::Observation> {
     let (key, ticks) = linux_start(pid)?;
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-    let seconds = start_seconds(&std::fs::read_to_string("/proc/stat").ok()?, ticks, hz as i64)?;
+    let seconds = start_seconds(
+        &std::fs::read_to_string("/proc/stat").ok()?,
+        ticks,
+        hz as i64,
+    )?;
     Some(start_key::Observation { pid, key, seconds })
 }
 
 #[cfg(target_os = "macos")]
 pub fn observe_start(pid: u32) -> Option<start_key::Observation> {
     unsafe extern "C" {
-        fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, buffer: *mut libc::c_void, size: i32) -> i32;
+        fn proc_pidinfo(
+            pid: i32,
+            flavor: i32,
+            arg: u64,
+            buffer: *mut libc::c_void,
+            size: i32,
+        ) -> i32;
     }
     let mut info = unsafe { std::mem::zeroed::<libc::proc_bsdinfo>() };
     let size = std::mem::size_of_val(&info) as i32;
     const PROC_PIDTBSDINFO: i32 = 3;
-    if pid == 0 || pid > i32::MAX as u32
+    if pid == 0
+        || pid > i32::MAX as u32
         || unsafe {
-            proc_pidinfo(pid as i32, PROC_PIDTBSDINFO, 0,
-                (&mut info as *mut libc::proc_bsdinfo).cast(), size)
+            proc_pidinfo(
+                pid as i32,
+                PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
         } != size
-        || info.pbi_pid != pid || !matches!(info.pbi_status, 1..=4)
+        || info.pbi_pid != pid
+        || !matches!(info.pbi_status, 1..=4)
         || info.pbi_start_tvsec > 253_402_300_799
     {
         return None;
     }
     let seconds = info.pbi_start_tvsec as i64;
-    Some(start_key::Observation { pid, key: format!("pid:{pid}:u{seconds}"), seconds })
+    Some(start_key::Observation {
+        pid,
+        key: format!("pid:{pid}:u{seconds}"),
+        seconds,
+    })
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -91,9 +125,13 @@ pub fn observe_start(_pid: u32) -> Option<start_key::Observation> {
 
 pub fn start_hint(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
-    { linux_start(pid).map(|(key, _)| key) }
+    {
+        linux_start(pid).map(|(key, _)| key)
+    }
     #[cfg(not(target_os = "linux"))]
-    { observe_start(pid).map(|o| o.key) }
+    {
+        observe_start(pid).map(|o| o.key)
+    }
 }
 
 pub type Env = HashMap<String, String>;

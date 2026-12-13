@@ -1,12 +1,12 @@
 use crate::core::{Core, integer, now_ms, text};
 use crate::identity::{SessionCall, SessionInput, SessionProof};
-use scp_mcp::ps::start_key::{self, HOST};
 use crate::proto::RpcError;
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
 use crate::views::{address, opt, session_presence as presence};
 use rand::RngCore;
 use scp_core::protocol::ErrorCode;
+use scp_mcp::ps::start_key::{self, HOST};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -67,12 +67,17 @@ fn validate_process_hint(fields: &Map<String, Value>) -> Result<(), RpcError> {
     };
     if let Some(key) = value.as_str()
         && start_key::valid_key(HOST, key)
-        && fields.get("process").and_then(Value::as_str).and_then(start_key::full_pid)
+        && fields
+            .get("process")
+            .and_then(Value::as_str)
+            .and_then(start_key::full_pid)
             == start_key::full_pid(key)
     {
         return Ok(());
     }
-    Err(RpcError::invalid_params("process_key requires a full process with the same pid and a valid host start"))
+    Err(RpcError::invalid_params(
+        "process_key requires a full process with the same pid and a valid host start",
+    ))
 }
 
 pub fn same_harness(a: &str, b: &str) -> bool {
@@ -525,7 +530,10 @@ impl Core {
         {
             return Ok(true);
         }
-        let raw = Fields { process: fields.original_process.clone(), ..fields.clone() };
+        let raw = Fields {
+            process: fields.original_process.clone(),
+            ..fields.clone()
+        };
         if self.redeems(row, scope, &raw, harness, hooks).await? {
             return Ok(true);
         }
@@ -578,7 +586,10 @@ impl Core {
         if self.restarts(row, parent, fields.process.as_deref()) {
             return Ok(true);
         }
-        let raw = Fields { process: fields.original_process.clone(), ..fields.clone() };
+        let raw = Fields {
+            process: fields.original_process.clone(),
+            ..fields.clone()
+        };
         if self.redeems(row, scope, &raw, harness, hooks).await? {
             return Ok(true);
         }
@@ -947,17 +958,24 @@ impl Core {
             None
         };
         let mut proof = if harness == "claude-code"
-            && !scope.exact && scope.subagent.is_none() && scope.ticket.is_none()
+            && !scope.exact
+            && scope.subagent.is_none()
+            && scope.ticket.is_none()
         {
             self.session_proof(SessionInput {
-                call: if transient { SessionCall::Hook } else { SessionCall::Claim },
+                call: if transient {
+                    SessionCall::Hook
+                } else {
+                    SessionCall::Claim
+                },
                 process: fields.original_process.as_deref(),
                 hint: fields.process_key.as_deref(),
                 key: fields.session.as_deref(),
                 reported: fields.harness_session.as_deref(),
                 event: None,
                 target: row.as_ref(),
-            }).await?
+            })
+            .await?
         } else {
             None
         };
@@ -970,19 +988,26 @@ impl Core {
                 ..fields.clone()
             }
         });
-        if row.is_none() && let Some(candidate) = proof.as_ref().and_then(|p| p.resolved.as_ref())
+        if row.is_none()
+            && let Some(candidate) = proof.as_ref().and_then(|p| p.resolved.as_ref())
             && let Some(accepted) = &effective
         {
-            if !transient && let Some(held) = self.surfaced_row(harness, accepted, scope).await?
+            if !transient
+                && let Some(held) = self.surfaced_row(harness, accepted, scope).await?
                 && text(&held, "id") == text(candidate, "id")
             {
                 surfaced = Some(held.clone());
                 row = Some(held);
-            } else if accepted.session.is_some() && text(candidate, "session") == accepted.session.as_deref() {
+            } else if accepted.session.is_some()
+                && text(candidate, "session") == accepted.session.as_deref()
+            {
                 row = Some(candidate.clone());
             }
         }
-        let fields = effective.as_ref().filter(|_| row.is_some()).unwrap_or(original);
+        let fields = effective
+            .as_ref()
+            .filter(|_| row.is_some())
+            .unwrap_or(original);
         let open = row
             .as_ref()
             .is_none_or(|r| presence(r, now_ms()) == "offline");
@@ -1006,7 +1031,10 @@ impl Core {
                     .await?
                     .is_none())
         {
-            let tool_fields = Fields { process: text(tool, "process").map(str::to_owned), ..fields.clone() };
+            let tool_fields = Fields {
+                process: text(tool, "process").map(str::to_owned),
+                ..fields.clone()
+            };
             superseded |= self.supersedes(tool, harness, &tool_fields, scope, false)?;
             attempt.direct = true;
             true
@@ -1131,7 +1159,11 @@ impl Core {
                 }
             }
         }
-        let fields = if back.is_some() || returned { original } else { fields };
+        let fields = if back.is_some() || returned {
+            original
+        } else {
+            fields
+        };
         if returned && effective.is_some() {
             session = original.session.clone();
         }
@@ -1183,7 +1215,10 @@ impl Core {
                     created = true;
                     break;
                 };
-                let fields = effective.as_ref().filter(|_| proof.as_ref().is_some_and(|p| p.admits(&held))).unwrap_or(original);
+                let fields = effective
+                    .as_ref()
+                    .filter(|_| proof.as_ref().is_some_and(|p| p.admits(&held)))
+                    .unwrap_or(original);
                 let other_session = text(&held, "harness_session").is_some()
                     && fields.harness_session.is_some()
                     && text(&held, "harness_session") != fields.harness_session.as_deref()
@@ -1381,7 +1416,10 @@ impl Core {
                 && !attempt.direct
                 && let Some(tool) = attempt.tool_for(id)
             {
-                let tool_fields = Fields { process: text(tool, "process").map(str::to_owned), ..fields.clone() };
+                let tool_fields = Fields {
+                    process: text(tool, "process").map(str::to_owned),
+                    ..fields.clone()
+                };
                 superseded |= self.supersedes(tool, harness, &tool_fields, scope, false)?;
                 attempt.direct = true;
             }
@@ -1392,9 +1430,14 @@ impl Core {
             Some(token("kre"))
         };
         let keep = (transient && (joined || own)) || live;
-        let align = admitted && !transient && !keep && surfaced.is_none() && !direct
+        let align = admitted
+            && !transient
+            && !keep
+            && surfaced.is_none()
+            && !direct
             && proof.as_ref().is_some_and(|p| !p.skew())
-            && session == fields.process && fields.process != original.process;
+            && session == fields.process
+            && fields.process != original.process;
         let written = if align { original } else { fields };
         if align && session.is_some() {
             session = original.session.clone();
@@ -2003,8 +2046,14 @@ impl Core {
             labels: clean_labels(claim.get("labels"))?,
             session: clean_text(claim.get("session"), "session", 128)?,
             process: clean_text(claim.get("process"), "process", 128)?,
-            original_process: claim.get("process").and_then(Value::as_str).map(str::to_owned),
-            process_key: claim.get("process_key").and_then(Value::as_str).map(str::to_owned),
+            original_process: claim
+                .get("process")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            process_key: claim
+                .get("process_key")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             harness_session: clean_text(claim.get("harness_session"), "harness_session", 128)?,
             harness_origin: clean_text(claim.get("harness_origin"), "harness_origin", 128)?,
             harness_handoff: claim.get("harness_handoff") == Some(&Value::Bool(true)),
@@ -2458,14 +2507,20 @@ pub async fn hello_claim(
             let mut claimed = Box::pin(hello_transaction(core, params, transient)).await?;
             let direct = claimed.proof.as_ref().is_some_and(|p| p.direct && p.skew());
             let merged = match claimed.proof.take() {
-                Some(proof) => Box::pin(core.reconcile(proof, &mut claimed.row, claimed.created)).await?,
+                Some(proof) => {
+                    Box::pin(core.reconcile(proof, &mut claimed.row, claimed.created)).await?
+                }
                 None => None,
             };
             if direct && merged.is_none() {
-                return Err(RpcError::new(ErrorCode::Unauthorized, "the tool and hook sessions cannot be combined"));
+                return Err(RpcError::new(
+                    ErrorCode::Unauthorized,
+                    "the tool and hook sessions cannot be combined",
+                ));
             }
             Ok::<_, RpcError>((claimed, merged))
-        }).await;
+        })
+        .await;
         match attempt {
             Ok(Some(claimed)) => break claimed,
             Ok(None) => {
@@ -2505,7 +2560,10 @@ pub async fn hello_claim(
         Mode::Agent
     };
     let accepted = claimed.admitted || repaired;
-    let raw = params.get("claim").and_then(|v| v.get("process")).and_then(Value::as_str);
+    let raw = params
+        .get("claim")
+        .and_then(|v| v.get("process"))
+        .and_then(Value::as_str);
     let effective = if accepted { text(&row, "process") } else { raw };
     if let (Some(from), Some(process)) = (claimed.align_from.as_deref(), effective) {
         core.state.align_process(&id, from, process);
@@ -2575,12 +2633,24 @@ pub async fn hello_claim(
                 .and_then(Value::as_str)
                 .map(str::to_owned);
         }
-        let caller = if params.contains_key("resume") { Some(params) } else { claim.and_then(Value::as_object) };
-        let field = |key: &str| caller.and_then(|m| m.get(key)).and_then(Value::as_str).map(str::to_owned);
+        let caller = if params.contains_key("resume") {
+            Some(params)
+        } else {
+            claim.and_then(Value::as_object)
+        };
+        let field = |key: &str| {
+            caller
+                .and_then(|m| m.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
         c.caller_process = field("process");
         c.caller_key = field("process_key");
         c.caller_session = field("session");
-        c.process_owner = c.process.as_deref().zip(text(&row, "process"))
+        c.process_owner = c
+            .process
+            .as_deref()
+            .zip(text(&row, "process"))
             .is_some_and(|(a, b)| a == b && process_key(a, true))
             && (accepted || c.caller_process.is_none() || c.caller_process == c.process);
         c.holder = params.get("claim").is_some_and(|v| {
@@ -2670,13 +2740,13 @@ impl Core {
         }
         let stored = text(row, "process");
         if [
-                text(row, "session"),
-                text(row, "session_key"),
-                session.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|s| s.starts_with("sub:"))
+            text(row, "session"),
+            text(row, "session_key"),
+            session.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|s| s.starts_with("sub:"))
         {
             return Ok(None);
         }
@@ -2689,11 +2759,15 @@ impl Core {
                 reported: reported.as_deref(),
                 event: None,
                 target: Some(row),
-            }).await?
+            })
+            .await?
         } else {
             None
         };
-        let mismatch = process.as_deref().zip(stored).is_some_and(|(p, held)| p != held);
+        let mismatch = process
+            .as_deref()
+            .zip(stored)
+            .is_some_and(|(p, held)| p != held);
         if mismatch && !proof.as_ref().is_some_and(|p| p.admits(row)) {
             return Ok(None);
         }
@@ -2703,7 +2777,9 @@ impl Core {
             session.as_deref()
         };
         if text(row, "session").is_none()
-            && let Some(key) = supplied.or_else(|| text(row, "session_key")).filter(|s| !s.is_empty())
+            && let Some(key) = supplied
+                .or_else(|| text(row, "session_key"))
+                .filter(|s| !s.is_empty())
             && !(Some(key) == stored && proof.as_ref().is_some_and(|p| p.occupied))
         {
             let id = text(row, "id").ok_or_else(RpcError::internal)?;
