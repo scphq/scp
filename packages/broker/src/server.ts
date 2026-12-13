@@ -993,7 +993,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       release(retired)
       release(survivor)
       notifyFleet({ type: "presence", endpoint: from, presence: "offline" }, offline)
-      membership(result.endpoint, session, true)
+      membership(result.endpoint, session, true, result.merge.survivorWas)
       subagentsMoved(survivor)
       bridge?.resync()
     }

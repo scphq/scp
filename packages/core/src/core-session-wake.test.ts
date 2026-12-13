@@ -34,10 +34,9 @@ function setup() {
   return { core, db, sql, clock, row, aliases }
 }
 
-function split() {
-  const state = setup()
+function split(state = setup(), grant?: string) {
   const { core, sql } = state
-  const tool = core.claim({ handle: "tool", harness, process: processKey, harness_session: "one" }, { instance: "tool" })
+  const tool = core.claim({ handle: "tool", harness, process: processKey, harness_session: "one", ...(grant ? { grant } : {}) }, { instance: "tool" })
   const a = tool.endpoint.id
   const b = core.joinSession(hook, "coordinator").id
   core.setWake(a, "claude-inbox")
@@ -392,18 +391,113 @@ test("asymmetric policy selectors veto repair without hiding the split", () => {
   expect(repair().merge?.survivor).toBe(b)
 })
 
-function expectPolicySplit({ core, b, live, repair, merges, aliases }: ReturnType<typeof split>) {
+function expectSplit({ core, b, live, repair, merges, aliases }: ReturnType<typeof split>) {
   expect(repair().merge).toBeUndefined()
   expect(core.list({ all: true }, live).find((view) => view.id === b)?.wake_note).toBe("split")
   expect(merges()).toEqual([])
   expect(aliases()).toEqual([])
 }
 
+const orgObjective = { item: "acme/work/W-1", kind: "issue" }
+const orgAnswer = { endpoint: "ep_hub", mapping: { item: "obj_org", short_id: "W-2", address: "acme/work/W-2" } }
+
+function orgBridge(core: RelayCore) {
+  core.objRefHome = () => "org"
+  core.objBridge = { target: "desk", redact: false, connected: () => true, drain: () => {} }
+}
+
+test("an org grant spend keeps the tool and hook split until the mapping is dropped", () => {
+  const state = setup()
+  const { core, row } = state
+  orgBridge(core)
+  const lead = core.claim({ handle: "lead", harness: "codex" }).endpoint.id
+  const grant = core.grant(self(lead), { name: "tool", objective: orgObjective })
+  const pair = split(state, grant.token)
+  const { a, b, live, repair } = pair
+  core.adopt(human, { endpoint: hook.handle, parent: "lead" })
+  const job = core.objGrantDue()[0]!
+  expect(job.worker).toBe(a)
+  expect(row(a).obj_spend).toBe(job.op_id)
+  expectSplit(pair)
+  expect(core.objGrantActive(job)).toBe(true)
+  core.objGrantAnswered(job, orgAnswer)
+  core.objGrantConfirmed(core.objGrantDue()[0]!)
+  expectSplit(pair)
+  expect(core.whoami(a).objective).toEqual(orgAnswer.mapping)
+  expect(core.peers(core.humanId(), {}, live).find((peer) => peer.address === "local/coordinator")?.wake_note).toBe("split")
+  state.sql.all("DELETE FROM obj_bridge_grants WHERE op_id = ?", job.op_id)
+  expectSplit(pair)
+  core.objGrantDrop(job)
+  expect(repair().merge?.survivor).toBe(b)
+})
+
+test("a bridge worker stays split when another mapping replaces its spend", () => {
+  const pair = split()
+  const { core, b, row, repair } = pair
+  orgBridge(core)
+  const lead = core.claim({ handle: "lead", harness: "codex" }).endpoint.id
+  core.adopt(human, { endpoint: hook.handle, parent: "lead" })
+  const grant = core.grant(self(lead), { name: hook.handle, objective: orgObjective })
+  core.claim({ ...hook, grant: grant.token }, { transient: true })
+  const job = core.objGrantDue()[0]!
+  expect(job.worker).toBe(b)
+  core.objRefHome = () => "local"
+  core.objExternal = { mapGrant() {}, release() {}, answered() {} }
+  const next = core.grant(self(lead), { name: hook.handle, objective: { item: "local/work/W-3" } })
+  core.claim({ ...hook, grant: next.token }, { transient: true })
+  expect(row(b).obj_spend).toBeNull()
+  expect(core.objGrantActive(job)).toBe(true)
+  expectSplit(pair)
+  core.objGrantDrop(job)
+  expect(repair().merge?.survivor).toBe(b)
+})
+
+test("an org grant on either issuer keeps the split through expiry while the spend is pending", () => {
+  for (const issuer of ["a", "b"] as const) {
+    const pair = split()
+    const { core, clock, repair, b } = pair
+    orgBridge(core)
+    const grant = core.grant(self(pair[issuer]), { name: "worker", objective: orgObjective, ttl_s: 1 })
+    expectSplit(pair)
+    core.claim({ handle: "worker", harness: "codex", grant: grant.token })
+    const job = core.objGrantDue()[0]!
+    expect(job.spend?.granter).toBe(pair[issuer])
+    clock.now += 1000
+    expectSplit(pair)
+    core.objGrantAnswered(job, orgAnswer)
+    expect(repair().merge?.survivor).toBe(b)
+  }
+})
+
+test("a bridge rename keeps the tool split until the hub acknowledges its old handle", () => {
+  const pair = split()
+  const { core, a, b, repair } = pair
+  const worker = core.claim({ handle: "worker", harness: "codex" }).endpoint.id
+  core.rename(human, { endpoint: "tool", handle: "moved" })
+  core.rename(human, { endpoint: "worker", handle: "tool" })
+  const key = 'renames:grant_maps:["hub","desk"]'
+  core.objState(key, JSON.stringify({ account: "acme", target: "desk", handles: { [a]: "tool", [worker]: "worker" } }))
+  expectSplit(pair)
+  core.objState(key, "")
+  expect(repair().merge?.survivor).toBe(b)
+})
+
+test("a join that repairs a split reports the hook's previous handle to the bridge", () => {
+  const { core, b, live } = split()
+  core.objState('renames:grant_maps:["hub","desk"]', JSON.stringify({ account: "acme", target: "desk", handles: { [b]: "first" } }))
+  const joined = core.sessionOperation(
+    () => live,
+    (probe) => ({ endpoint: core.joinSession(hook, "captain", undefined, undefined, probe) }),
+  )
+  expect(joined.endpoint.address).toBe("local/captain")
+  expect(joined.merge).toMatchObject({ survivor: b, survivorWas: "coordinator", from: "local/tool" })
+})
+
 test("a judge boundary matching only the tool keeps the split visible", () => {
   for (const boundary of [{ from: "ep:tool" }, { to: "ep:tool" }]) {
     const pair = split()
     pair.core.setPolicy(parsePolicy({ rules: [], judge: { boundaries: [boundary] } }))
-    expectPolicySplit(pair)
+    expectSplit(pair)
   }
 })
 
@@ -426,7 +520,7 @@ for (const [name, policy] of [
   test(`${name} keeps endpoints in different trees split`, () => {
     const pair = split()
     pair.core.setPolicy(parsePolicy(policy))
-    expectPolicySplit(pair)
+    expectSplit(pair)
   })
 }
 
@@ -449,7 +543,7 @@ test("an across-tree judge boundary keeps a tool below the hook split", () => {
   const pair = split()
   pair.core.adopt(human, { endpoint: "tool", parent: "coordinator" })
   pair.core.setPolicy(parsePolicy(acrossTrees))
-  expectPolicySplit(pair)
+  expectSplit(pair)
 })
 
 test("a tree selector keeps different branches of the same tree split", () => {
@@ -459,7 +553,7 @@ test("a tree selector keeps different branches of the same tree split", () => {
   for (const endpoint of ["tool", "sibling"]) pair.core.adopt(human, { endpoint, parent: "lead" })
   pair.core.adopt(human, { endpoint: "coordinator", parent: "sibling" })
   pair.core.setPolicy(parsePolicy({ rules: [{ match: "*", send_to: ["tree:parent"] }] }))
-  expectPolicySplit(pair)
+  expectSplit(pair)
 })
 
 test("a policy without tree relations allows repair across trees", () => {
@@ -477,14 +571,14 @@ for (const [name, policy] of [
     const pair = split()
     pair.core.adopt(human, { endpoint: "coordinator", parent: "tool" })
     pair.core.setPolicy(parsePolicy(policy))
-    expectPolicySplit(pair)
+    expectSplit(pair)
   })
 }
 
 test("a named fleet in a group keeps different trees split even when neither root matches", () => {
   const pair = split()
   pair.core.setPolicy(parsePolicy({ rules: [], groups: [{ name: "ops", members: ["fleet:elsewhere"] }] }))
-  expectPolicySplit(pair)
+  expectSplit(pair)
 })
 
 test("fleet:* allows the hook to replace the root", () => {

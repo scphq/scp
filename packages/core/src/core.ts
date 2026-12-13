@@ -723,6 +723,7 @@ export interface SessionMerge {
   retired: string
   from: string
   survivor: string
+  survivorWas?: string
   session: string
 }
 
@@ -2702,7 +2703,8 @@ export class RelayCore {
       hook.id,
     )
     this.audit("merge", hook.id, null, { from, to, reason: "session" })
-    return { retired: tool.id, from, survivor: hook.id, session: key }
+    const was = attempt.before.find((row) => row.id === hook.id)?.handle
+    return { retired: tool.id, from, survivor: hook.id, session: key, ...(was && was !== hook.handle ? { survivorWas: was } : {}) }
   }
 
   private sessionTree(pair?: SessionPair) {
@@ -2729,7 +2731,26 @@ export class RelayCore {
       parents.set(used_by, required)
     }
     const aliases = pair ? undefined : new Set(this.sql.all<{ handle: string }>("SELECT handle FROM aliases").map((row) => row.handle))
-    return { children, parents, aliases }
+    const bridge = new Set<string>()
+    for (const { id } of this.sql.all<{ id: string }>(
+      `SELECT id FROM (
+         SELECT worker AS id FROM obj_bridge_grants
+         UNION ALL SELECT issuer FROM grants WHERE obj_bridge IS NOT NULL AND expires_at > ?
+         UNION ALL SELECT json_extract(spend, '$.granter') FROM obj_bridge_grants WHERE spend IS NOT NULL
+       ) ${pair ? "WHERE id IN (?, ?)" : ""}`,
+      this.now(),
+      ...args,
+    ))
+      bridge.add(id)
+    // Dropping one pending mirror rename can break a chain of handles on reconnect.
+    const renaming = new Set<string>()
+    if (one(this.sql, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'obj_host_state'`)) {
+      for (const { id } of this.sql.all<{ id: string }>(
+        `SELECT h.key AS id FROM obj_host_state s, json_each(NULLIF(s.value, ''), '$.handles') h WHERE s.key GLOB 'renames:grant_maps:*'`,
+      ))
+        renaming.add(id)
+    }
+    return { children, parents, aliases, bridge, renaming }
   }
 
   private sessionSettingsMatch(tool: EndpointRow, hook: EndpointRow, detach: boolean, rootHandle: string): boolean {
@@ -2793,7 +2814,9 @@ export class RelayCore {
         depths.set(id, depth + 1)
       }
     }
-    return { detach, depths, root: root.id, compatible: this.sessionSettingsMatch(tool, hook, detach, root.handle) }
+    const bridgeBound = (row: EndpointRow) => row.obj_spend != null || tree.bridge.has(row.id)
+    const compatible = !tree.renaming.has(tool.id) && !bridgeBound(tool) && !bridgeBound(hook) && this.sessionSettingsMatch(tool, hook, detach, root.handle)
+    return { detach, depths, root: root.id, compatible }
   }
 
   private mergeMail(from: string, to: string): void {
