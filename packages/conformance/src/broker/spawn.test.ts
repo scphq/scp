@@ -164,10 +164,17 @@ brokerSuite("broker spawn", (start) => {
     const threads = new Map((await inbox(lead)).map((m) => [m.id, m.thread]));
     const events = () => watcher.fleet("message").filter((e) => e.id === joined.handback || e.id === unspent.handback);
     await waitFor(() => events().length === 2, "handback events");
-    expect(events()).toEqual([
-      { type: "message", id: joined.handback, thread: threads.get(joined.handback!), kind: "message", from: "local/w", to: ["local/lead"], hop: 0, at: expect.any(String) },
-      { type: "message", id: unspent.handback, thread: threads.get(unspent.handback!), kind: "message", from: "local/relay", to: ["local/lead"], hop: 0, at: expect.any(String) },
-    ]);
+    const event = (id: string | null, from: string) => ({
+      type: "message",
+      id,
+      thread: threads.get(id!),
+      kind: "message",
+      from,
+      to: ["local/lead"],
+      hop: 0,
+      at: expect.any(String),
+    });
+    expect(events()).toEqual([event(joined.handback, "local/w"), event(unspent.handback, "local/relay")]);
     await Promise.all([scoped.request("snapshot"), lead.request("snapshot")]);
     expect(lead.fleet("message").map((e) => e.id)).toEqual([joined.handback]);
     expect(scoped.fleet("message")).toEqual([]);
