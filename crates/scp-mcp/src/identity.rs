@@ -30,7 +30,7 @@ pub fn cowork_live(env: &Env) -> bool {
 }
 
 /// the harness this process runs under, from the markers each harness puts in its children's environment
-/// (Kimi's last, since a harness started from a Kimi shell inherits it)
+/// (agy before Claude Code, Kimi's last since a harness started from a Kimi shell inherits it)
 pub fn detect_harness(env: &Env) -> Option<&'static str> {
     if truthy(env, "GROK_SESSION_ID").is_some() || truthy(env, "GROK_HOOK_EVENT").is_some() {
         return Some("grok");
@@ -90,11 +90,14 @@ fn binding_pid(key: &str) -> Option<&str> {
     (digits && started).then_some(pid)
 }
 
-/// whether this shell may recover its hidden codex harness from a shim binding
-pub fn codex_shell(env: &Env) -> bool {
-    is(env, "SCP_HARNESS", "codex")
-        || is(env, "SCP_HARNESS", "codex-desktop")
-        || (inferring(env) && detect_harness(env) == Some("codex"))
+/// Kimi and Codex shells can inherit each other's markers in either nesting order.
+pub fn codex_shell(env: &Env, walked: Option<&str>) -> bool {
+    let kimi = truthy(env, "KIMI_CODE_SESSION_ID").is_some();
+    let harness = walked
+        .filter(|h| kimi && inferring(env) && !h.is_empty())
+        .or_else(|| truthy(env, "SCP_HARNESS"));
+    matches!(harness, Some("codex" | "codex-desktop"))
+        || (!kimi && inferring(env) && detect_harness(env) == Some("codex"))
 }
 
 /// `$SCP_DIR`, else `$XDG_STATE_HOME/scp`, else ~/.local/state/scp
@@ -1041,6 +1044,11 @@ mod tests {
     fn other_markers_take_precedence_over_an_inherited_kimi_session() {
         let kimi = ("KIMI_CODE_SESSION_ID", "session_k");
         assert_eq!(detect_harness(&env(&[kimi])), Some("kimi"));
+        assert_eq!(
+            detect_harness(&env(&[kimi, ("CLAUDECODE", "0")])),
+            Some("kimi")
+        );
+        assert_eq!(detect_harness(&env(&[("KIMI_CODE_SESSION_ID", "")])), None);
         for (key, value, harness) in [
             ("GROK_SESSION_ID", "g", "grok"),
             ("GROK_HOOK_EVENT", "post_tool_use", "grok"),
@@ -1068,6 +1076,32 @@ mod tests {
                 detect_harness(&env(&[kimi, sandbox, ("SCP_HARNESS_DETECT", "0")])),
                 Some("kimi")
             );
+        }
+    }
+
+    #[test]
+    fn kimi_needs_a_visible_or_explicit_codex_harness_to_count_as_a_codex_shell() {
+        let kimi = ("KIMI_CODE_SESSION_ID", "k");
+        let disabled = ("SCP_HARNESS_DETECT", "0");
+        for marker in [
+            ("CODEX_THREAD_ID", "t"),
+            ("CODEX_SANDBOX", "seatbelt"),
+            ("CODEX_SANDBOX_NETWORK_DISABLED", "1"),
+        ] {
+            let both = env(&[kimi, marker]);
+            assert!(!codex_shell(&both, None));
+            assert!(!codex_shell(&both, Some("kimi")));
+            let empty = env(&[marker, ("KIMI_CODE_SESSION_ID", "")]);
+            assert!(codex_shell(&empty, Some("kimi")));
+            assert!(codex_shell(&env(&[marker]), Some("claude-code")));
+        }
+        for harness in ["codex", "codex-desktop"] {
+            let explicit = ("SCP_HARNESS", harness);
+            assert!(codex_shell(&env(&[kimi, explicit]), None));
+            assert!(!codex_shell(&env(&[kimi, explicit]), Some("kimi")));
+            assert!(codex_shell(&env(&[kimi]), Some(harness)));
+            assert!(!codex_shell(&env(&[kimi, disabled]), Some(harness)));
+            assert!(codex_shell(&env(&[kimi, explicit, disabled]), None));
         }
     }
 
@@ -1316,6 +1350,18 @@ mod tests {
             r#"{"process":"pid:77:Mon-x","handle":"codex-a","harness":"codex"}"#
         );
         assert_eq!(read_shim_binding(&e, 77, None), Some(claim.clone()));
+        let mut kimi = e.clone();
+        kimi.insert("KIMI_CODE_SESSION_ID".into(), "k".into());
+        kimi.insert("CODEX_THREAD_ID".into(), "t".into());
+        assert_eq!(
+            crate::spawn::walk_now(&kimi, 3, None),
+            serde_json::json!({ "keys": [], "self": [], "unread": true })
+        );
+        kimi.insert("SCP_HARNESS".into(), "codex".into());
+        assert_eq!(
+            crate::spawn::walk_now(&kimi, 3, None)["self"],
+            serde_json::json!([claim.process])
+        );
         let mut none = write_shim_binding(
             &ShimBinding {
                 harness: "claude-code".into(),

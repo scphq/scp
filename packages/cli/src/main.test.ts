@@ -10,7 +10,7 @@ import { claimHarness, grantParams, localHandle, RelayUsage, selectorList, termi
 import { harnessLineage, hiddenHarness, lineage, parsePsCommTable, parsePsTable, processKey, relayIdentity, shortHostname } from "./identity"
 import { alive, waitFor } from "./testing/fixtures"
 import { walkNow } from "./common"
-import { detectHarness, writeShimBinding } from "./identity"
+import { codexShell, detectHarness, writeShimBinding } from "./identity"
 
 setDefaultTimeout(30_000)
 
@@ -21,6 +21,25 @@ test("codex sandbox markers identify a shell without a thread id", () => {
   expect(detectHarness({ CODEX_SANDBOX: "seatbelt", SCP_HARNESS_DETECT: "0" })).toBeUndefined()
   expect(detectHarness({ CODEX_SANDBOX: "", CODEX_SANDBOX_NETWORK_DISABLED: "" })).toBeUndefined()
   expect(detectHarness({ OPENCODE: "1", CODEX_SANDBOX: "seatbelt" })).toBe("opencode")
+})
+
+test("a Kimi session needs a visible or explicit Codex harness to count as a Codex shell", () => {
+  const kimi = { KIMI_CODE_SESSION_ID: "k" }
+  for (const marker of [{ CODEX_THREAD_ID: "t" }, { CODEX_SANDBOX: "seatbelt" }, { CODEX_SANDBOX_NETWORK_DISABLED: "1" }]) {
+    const env = { ...kimi, ...marker }
+    expect(codexShell(env)).toBe(false)
+    expect(codexShell(env, "kimi")).toBe(false)
+    expect(codexShell({ ...marker, KIMI_CODE_SESSION_ID: "" }, "kimi")).toBe(true)
+    expect(codexShell(marker, "claude-code")).toBe(true)
+  }
+  for (const harness of ["codex", "codex-desktop"]) {
+    const explicit = { ...kimi, SCP_HARNESS: harness }
+    expect(codexShell(explicit)).toBe(true)
+    expect(codexShell(explicit, "kimi")).toBe(false)
+    expect(codexShell(kimi, harness)).toBe(true)
+    expect(codexShell({ ...kimi, SCP_HARNESS_DETECT: "0" }, harness)).toBe(false)
+    expect(codexShell({ ...explicit, SCP_HARNESS_DETECT: "0" })).toBe(true)
+  }
 })
 
 test("a codex shell recovers a hidden parent from the shim's pid binding", () => {
@@ -58,6 +77,9 @@ test("a codex shell in a pid namespace recovers the host harness by launch key",
   try {
     const bound = [...lineage(3, table), claim.process]
     expect(walkNow(env, 3, table)).toEqual({ keys: bound, self: bound, harness: "codex" })
+    const kimi = { ...env, KIMI_CODE_SESSION_ID: "k", CODEX_THREAD_ID: "t" }
+    expect(walkNow(kimi, 3, undefined)).toEqual({ keys: [], self: [], unread: true })
+    expect(walkNow({ ...kimi, SCP_HARNESS: "codex" }, 3, undefined).self).toEqual([claim.process])
     expect(walkNow({ ...env, SCP_SHIM_BINDING: "" }, 3, table).self).toEqual([])
     const partial = parsePsCommTable("3 700 Thu Oct 16 09:00:00 2026 sh")
     expect(walkNow(env, 3, partial).self.at(-1)).toBe(claim.process)

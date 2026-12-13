@@ -21,7 +21,7 @@ const LABEL_KEY = /^[a-z0-9][a-z0-9._-]{0,31}$/
 
 /**
  * the harness this process runs under, from the markers each harness puts in its children's environment
- * (agy before Claude Code; Kimi's last, since a harness started from a Kimi shell inherits it)
+ * (agy before Claude Code, Kimi's last since a harness started from a Kimi shell inherits it)
  */
 export function detectHarness(env: Env): string | undefined {
   if (env.GROK_SESSION_ID || env.GROK_HOOK_EVENT) return "grok"
@@ -42,9 +42,11 @@ const BOUND_HARNESSES: ReadonlySet<string> = new Set(["codex", "codex-desktop", 
 const BINDING_KEY = /^[0-9a-f]{1,128}$/
 const BINDING_PROCESS = /^pid:([1-9][0-9]*):[A-Za-z0-9:-]{1,64}$/
 
-/** whether this shell may recover its hidden codex harness from a shim binding */
-export function codexShell(env: Env): boolean {
-  return env.SCP_HARNESS === "codex" || env.SCP_HARNESS === "codex-desktop" || (inferring(env) && detectHarness(env) === "codex")
+/** Kimi and Codex shells can inherit each other's markers in either nesting order. */
+export function codexShell(env: Env, walked?: string): boolean {
+  const kimi = !!env.KIMI_CODE_SESSION_ID
+  const harness = kimi && inferring(env) && walked ? walked : env.SCP_HARNESS
+  return harness === "codex" || harness === "codex-desktop" || (!kimi && inferring(env) && detectHarness(env) === "codex")
 }
 
 /** publish the codex shim's harness key for shells whose sandbox hides its process */

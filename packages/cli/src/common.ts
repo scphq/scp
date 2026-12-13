@@ -357,8 +357,7 @@ export function walkNow(env = process.env, pid = process.ppid, ...given: [table?
  * reach is a usage error naming `tool`, the MCP tool that does the same from outside the sandbox (the scp MCP server runs outside it), or the
  * codex setting that opens the socket
  */
-export async function connectShell(dir: string, tool: string): Promise<RelayClient> {
-  const codex = codexShell(process.env)
+export async function connectShell(dir: string, tool: string, codex: boolean): Promise<RelayClient> {
   try {
     return await connectBroker(dir, codex ? undefined : () => startDaemon(dir))
   } catch (error) {
@@ -428,11 +427,12 @@ export async function open(verb: string, values: Identity, cwd: string, bodyFrom
   const joined = !values.as && named && self.length ? membership(process.env, sessionKey(process.env, self.at(-1)!)) : {}
   const handle = "handle" in joined && joined.handle ? joined.handle : named ? localHandle(named) : undefined
   const harnessPid = self.length ? Number(/^pid:(\d+)/.exec(self.at(-1)!)?.[1]) : undefined
-  const thread = codexShell(process.env) ? process.env.CODEX_THREAD_ID : undefined
+  const codex = codexShell(process.env, here.harness)
+  const thread = codex ? process.env.CODEX_THREAD_ID : undefined
   const lineageClaim = keys.length ? { lineage: keys, ...(thread && CODEX_THREAD.test(thread) ? { harness_session: thread } : {}) } : {}
   const dir = relayDir()
   const tool = "the scp MCP tools (relay_*)"
-  let client = await connectShell(dir, tool)
+  let client = await connectShell(dir, tool, codex)
   /** the hello; a stopping broker's refusal is a lost connection: the broker is connected to again, within the connect budget, and asked once more */
   const greet = async (params: Parameters<RelayClient["hello"]>[0]): Promise<HelloResult> => {
     try {
@@ -440,7 +440,7 @@ export async function open(verb: string, values: Identity, cwd: string, bodyFrom
     } catch (error) {
       if (!brokerStopping(error)) throw error
       client.close()
-      client = await connectShell(dir, tool)
+      client = await connectShell(dir, tool, codex)
       return client.hello(params)
     }
   }

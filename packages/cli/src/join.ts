@@ -16,12 +16,13 @@ export async function joinCommand(values: Values, positionals: string[], cwd: st
   const under = typeof values.under === "string" ? values.under : undefined
   const tool = `relay_join${handle || under ? ` {${[handle ? `name: "${handle}"` : "", under ? `under: "${under}"` : ""].filter(Boolean).join(", ")}}` : ""} (MCP)`
   const table = readPsTable(SHELL_PS_TIMEOUT_MS)
-  const { keys, self, unread } = walkNow(process.env, process.ppid, table)
+  const { keys, self, unread, harness } = walkNow(process.env, process.ppid, table)
+  const codex = codexShell(process.env, harness)
   const key = self.at(-1)
   const match = key === undefined ? null : /^pid:(\d+):(.+)$/.exec(key)
   if (!match) {
     if (unread) throw new RelayUsage(`${CLI_NAME} join: ${PS_UNREAD}`)
-    if (codexShell(process.env)) throw new RelayUsage(`${CLI_NAME} join: the codex sandbox hides the harness; use ${tool} instead`)
+    if (codex) throw new RelayUsage(`${CLI_NAME} join: the codex sandbox hides the harness; use ${tool} instead`)
     throw new RelayUsage(`${CLI_NAME} join runs in an agent session's shell: no harness process runs this shell`)
   }
   const dir = relayDir()
@@ -43,7 +44,7 @@ export async function joinCommand(values: Values, positionals: string[], cwd: st
   const claim = joinsOnly(process.env, hookFormat(identified.harness, identified.harness), () => table?.get(Number(match[1]))?.args)
     ? { ...identified, join_only: true }
     : identified
-  const client = await connectShell(dir, tool)
+  const client = await connectShell(dir, tool, codex)
   try {
     const hello = await client.hello({ transient: true, claim, join: { ...(handle ? { handle } : {}), ...(under ? { under } : {}) } })
     const view = hello.endpoint!
