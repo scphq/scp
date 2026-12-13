@@ -218,6 +218,15 @@ export function kimiHome(env: Env): string {
   return env.KIMI_CODE_HOME || join(home(env), ".kimi-code")
 }
 
+export function setupSkip(harness: SetupHarness, env: Env): string | undefined {
+  if (harness !== "kimi") return
+  const dir = kimiHome(env)
+  try {
+    if (statSync(dir).isDirectory()) return
+  } catch {}
+  return `skipped, no Kimi Code home at ${tilde(dir, env)}: if this \`kimi\` is Kimi Code, run it once and rerun setup (the Python kimi-cli is not supported).`
+}
+
 export function agySettingsFile(env: Env): string {
   return join(home(env), ".gemini", "antigravity-cli", "settings.json")
 }
@@ -1376,7 +1385,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   else throw new RelayUsage(`${CLI_NAME} is not on PATH: pass --bin /absolute/path/to/${CLI_NAME} (the mounts then run that path)`)
   const found = detectHarnesses(env, which)
   const wanted = SETUP_HARNESSES.filter((harness) => options.harness === undefined || options.harness === harness)
-  const selected = wanted.filter((harness) => found.has(harness))
+  const detected = wanted.filter((harness) => found.has(harness))
   const missing = wanted.filter((harness) => !found.has(harness))
   out(`${CLI_NAME} setup${options.undo ? " --undo" : ""}: ${options.write ? "applying" : "dry run, nothing is written (add --write to apply)"}`)
   let hooks = options.hooks !== false
@@ -1444,7 +1453,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       )
     }
   }
-  out(`found: ${selected.map((harness) => `${harness} (${found.get(harness)})`).join(", ") || "none"}`)
+  out(`found: ${detected.map((harness) => `${harness} (${found.get(harness)})`).join(", ") || "none"}`)
   if (missing.length) out(`not installed: ${missing.join(", ")}`)
   const t3 = options.undo ? undefined : (deps.t3 ?? (() => detectT3(env, which)))()
   if (t3)
@@ -1453,6 +1462,11 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
     )
 
   const plan: Plan = { steps: [], lines: [], problems: 0, hooks: new Map() }
+  const selected = detected.filter((harness) => {
+    const skip = options.undo ? undefined : setupSkip(harness, env)
+    if (skip) note(plan, harness, skip)
+    return !skip
+  })
   const ctx: Ctx = {
     env,
     cwd: deps.cwd,
@@ -1487,7 +1501,8 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   }
   unresolved += plan.problems
   out("")
-  if (!plan.steps.length) out(options.undo ? "nothing to remove" : "everything is in place; nothing to do")
+  if (!selected.length && detected.length) out("no changes planned")
+  else if (!plan.steps.length) out(options.undo ? "nothing to remove" : "everything is in place; nothing to do")
   else if (!options.write) out(`${plan.steps.length} change${plan.steps.length === 1 ? "" : "s"} planned; rerun with --write to apply`)
   if (unresolved) out(`${unresolved} item${unresolved === 1 ? "" : "s"} marked ! ${options.write ? "need" : "will need"} a fix by hand or a rerun`)
   if (!options.write) return 0

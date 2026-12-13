@@ -31,6 +31,7 @@ import {
   type SetupOptions,
   verifyMount,
   verifyMusePlugin,
+  whichOnPath,
 } from "./setup"
 
 const SERVER = "scp"
@@ -89,14 +90,14 @@ function fixture(): Fixture {
     ".local/bin/agy",
     ".opencode/bin/opencode",
     ".grok/bin/grok",
-    ".kimi-code/bin/kimi",
+    "bin/kimi",
     "bin/swarm",
   ])
     put(join(home, rel), "#!/bin/sh\n", 0o755)
   mkdirSync(join(home, "work"))
   return {
     home,
-    env: { HOME: home, PATH: "/usr/bin:/bin", XDG_CONFIG_HOME: join(home, ".config"), CODEX_HOME: join(home, ".codex") },
+    env: { HOME: home, PATH: join(home, "bin"), XDG_CONFIG_HOME: join(home, ".config"), CODEX_HOME: join(home, ".codex") },
     swarm: join(home, "bin", "swarm"),
     calls: [],
     cwds: [],
@@ -295,7 +296,7 @@ function fakeRun(f: Fixture, options: { relayHelp?: (bin: string) => string; fai
   }
 }
 
-function setup(f: Fixture, options: SetupOptions = {}, run = fakeRun(f), which = (name: string) => (name === "swarm" ? f.swarm : undefined), env = f.env) {
+function setup(f: Fixture, options: SetupOptions = {}, run = fakeRun(f), which = (name: string) => whichOnPath(name, f.env), env = f.env) {
   const lines: string[] = []
   const code = relaySetup(options, { env, cwd: join(f.home, "work"), out: (line) => lines.push(line), now: new Date(2026, 9, 15, 12, 0, 0), which, run })
   return { code, text: lines.join("\n") }
@@ -329,6 +330,7 @@ const argvOf = (f: Fixture, harness: string) => [f.swarm, "mcp", "--harness", ha
 describe("relay setup", () => {
   test("the dry run prints a step per harness, mounting PATH's swarm by its path, and writes nothing", () => {
     const f = fixture()
+    expect(whichOnPath("sh", f.env)).toBeUndefined()
     const before = snapshot(f.home)
     const { code, text } = setup(f)
     expect(code).toBe(0)
@@ -407,6 +409,83 @@ describe("relay setup", () => {
 
   test("setup help distinguishes Kimi prompt delivery from after-tool delivery", () => {
     expect(SETUP_HELP).toContain("hand the model new messages after tools and with prompts (with prompts only for Kimi)")
+  })
+
+  test("a kimi on PATH is skipped until the Kimi Code home exists", () => {
+    const f = fixture()
+    const home = dirname(f.files.kimi)
+    renameSync(home, join(f.home, ".kimi"))
+    const before = snapshot(f.home)
+    for (const options of [{}, { write: true }, { write: true, hooks: false }]) {
+      const { code, text } = setup(f, { harness: "kimi", ...options })
+      expect(code).toBe(0)
+      expect(text.split("\n").filter((line) => line.includes("skipped"))).toEqual([
+        "  skipped, no Kimi Code home at ~/.kimi-code: if this `kimi` is Kimi Code, run it once and rerun setup (the Python kimi-cli is not supported).",
+      ])
+      expect(text).toContain("no changes planned")
+      expect(text).not.toContain("everything is in place")
+      expect(text).not.toContain("kimi: configured")
+      expect(existsSync(home)).toBe(false)
+      expect(snapshot(f.home)).toEqual(before)
+    }
+    mkdirSync(home)
+    f.env.KIMI_CODE_HOME = ""
+    const result = setup(f, { harness: "kimi", write: true })
+    expect(result.code).toBe(0)
+    expect(result.text).toContain("kimi: configured in ~/.kimi-code/mcp.json")
+    expect(kimiHooks(readFileSync(f.files.kimiConfig, "utf8"))).toEqual(kimiHookRules())
+  })
+
+  test("KIMI_CODE_HOME controls both detection and the files setup writes", () => {
+    const f = fixture()
+    const home = join(f.home, "custom")
+    f.env.KIMI_CODE_HOME = home
+    const options = { harness: "kimi", write: true }
+    expect(setup(f, options).text).toContain("skipped, no Kimi Code home at ~/custom:")
+    expect(existsSync(home)).toBe(false)
+    f.env.KIMI_CODE_HOME = f.files.kimiConfig
+    expect(setup(f, options).text).toContain("skipped, no Kimi Code home at ~/.kimi-code/config.toml:")
+    f.env.KIMI_CODE_HOME = home
+    mkdirSync(home)
+    renameSync(dirname(f.files.kimi), join(f.home, ".kimi"))
+    expect(setup(f, options).code).toBe(0)
+    expect(readJson(join(home, "mcp.json")).mcpServers.scp.command).toBe(f.swarm)
+    expect(kimiHooks(readFileSync(join(home, "config.toml"), "utf8"))).toEqual(kimiHookRules())
+    expect(existsSync(dirname(f.files.kimi))).toBe(false)
+    f.env.KIMI_CODE_HOME = ""
+    const undo = setup(f, { ...options, undo: true })
+    expect(undo.code).toBe(0)
+    expect(undo.text).not.toContain("skipped")
+    expect(readJson(join(home, "mcp.json")).mcpServers).toEqual({})
+    expect(kimiHooks(readFileSync(join(home, "config.toml"), "utf8"))).toEqual([])
+    expect(existsSync(manifestFile(f.env))).toBe(false)
+  })
+
+  test.each([".kimi-code/bin/kimi", ".local/bin/kimi"])("setup configures Kimi Code at ~/%s outside PATH", (rel) => {
+    const f = fixture()
+    mkdirSync(dirname(join(f.home, rel)), { recursive: true })
+    renameSync(join(f.home, "bin/kimi"), join(f.home, rel))
+    const { code, text } = setup(f, { harness: "kimi", write: true })
+    expect(code).toBe(0)
+    expect(text).toContain(`found: kimi (~/${rel})`)
+    expect(readJson(f.files.kimi).mcpServers.scp.command).toBe(f.swarm)
+    expect(kimiHooks(readFileSync(f.files.kimiConfig, "utf8"))).toEqual([...kimiHooks(KIMI_CONFIG), ...kimiHookRules()])
+  })
+
+  test("setup skips ~/.local/bin/kimi outside PATH without a Kimi Code home", () => {
+    const f = fixture()
+    renameSync(join(f.home, "bin/kimi"), join(f.home, ".local/bin/kimi"))
+    renameSync(dirname(f.files.kimi), join(f.home, ".kimi"))
+    const before = snapshot(f.home)
+    const { code, text } = setup(f, { harness: "kimi", write: true })
+    expect(code).toBe(0)
+    expect(text).toContain("found: kimi (~/.local/bin/kimi)")
+    expect(text).toContain("no changes planned")
+    expect(text.split("\n").filter((line) => line.includes("skipped"))).toEqual([
+      "  skipped, no Kimi Code home at ~/.kimi-code: if this `kimi` is Kimi Code, run it once and rerun setup (the Python kimi-cli is not supported).",
+    ])
+    expect(existsSync(dirname(f.files.kimi))).toBe(false)
+    expect(snapshot(f.home)).toEqual(before)
   })
 
   test("Kimi hooks follow the first line break and leave a CRLF config intact on uninstall", () => {
@@ -1494,7 +1573,7 @@ describe("native setup hooks", () => {
       const f = fixture()
       const bin = native(f, "0.0.0", join(f.home, dir, "scp-hook"))
       const ran = join(f.home, "ran")
-      put(f.swarm, `#!/bin/sh\nprintf '%s ' "$@" >> ${shellQuote(ran)}\necho >> ${shellQuote(ran)}\ncat > /dev/null\n`, 0o755)
+      put(f.swarm, `#!/bin/sh\nprintf '%s ' "$@" >> ${shellQuote(ran)}\necho >> ${shellQuote(ran)}\n/bin/cat > /dev/null\n`, 0o755)
       put(bin, `#!/bin/sh\nif [ "$1" = --version ]; then printf 'scp-hook 0.0.0\\n'; exit 0; fi\nprintf 'native ' >> ${shellQuote(ran)}\nexec "$@"\n`, 0o755)
       expect(setup(f, { write: true }).code).toBe(0)
       expect(setup(f, { write: true }).text).toContain("everything is in place; nothing to do")
@@ -1505,7 +1584,7 @@ describe("native setup hooks", () => {
       const muse = readJson(join(f.home, ".config/scp/muse-plugin/.muse-plugin/plugin.json")).capabilities.hooks[1].command as string[]
       const kimi = (kimiHooks(readFileSync(f.files.kimiConfig, "utf8"))[1] as { command: string }).command
       const shells = ["/bin/sh", ...["/bin/bash", "/bin/zsh"].filter((shell) => existsSync(shell))]
-      const env = { ...f.env, PATH: `${dirname(f.swarm)}:${f.env.PATH}` }
+      const env = f.env
       const runAll = () => {
         for (const shell of shells)
           for (const command of [claude, codex, agy, kimi]) expect(spawnSync(shell, ["-c", command], { input: "{}", env }).status).toBe(0)

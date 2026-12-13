@@ -28,9 +28,9 @@ import {
   shellQuote,
   shellWords,
 } from "../packages/cli/src/hooks";
-import { installHooks, mcpInstall } from "../packages/cli/src/install";
+import { hooksTarget, installHooks, mcpInstall } from "../packages/cli/src/install";
 import { mountVars, mountWith, pinMode } from "../packages/cli/src/native";
-import { hookContent, launcherPrefixes } from "../packages/cli/src/setup";
+import { hookContent, launcherPrefixes, mcpFile, setupSkip } from "../packages/cli/src/setup";
 
 process.env.TZ = "UTC";
 const FILE = join(import.meta.dir, "../crates/scp-cli/tests/fixtures/setup.json");
@@ -480,6 +480,29 @@ const mcp = HARNESSES.flatMap((harness) =>
   }),
 );
 
+const KIMI_HOMES = [
+  { dir: ".kimi" },
+  { dir: ".kimi-code" },
+  { dir: ".kimi-code", override: "" },
+  { dir: ".kimi-code", override: "custom" },
+  { dir: ".kimi-code", override: "custom", file: "custom" },
+  { dir: "custom", override: "custom" },
+];
+const kimiSetup = KIMI_HOMES.map(({ dir, override, file }) => {
+  const root = mkdtempSync(join(tmpdir(), "setup-kimi-"));
+  try {
+    mkdirSync(join(root, dir));
+    if (file) writeFileSync(join(root, file), "");
+    const env = { HOME: root, KIMI_CODE_HOME: override && join(root, override) };
+    const skip = setupSkip("kimi", env) ?? null;
+    const strip = (path: string) => path.replaceAll(root, "<root>");
+    const targets = skip ? null : { mcp: strip(mcpFile("kimi", env)), hooks: strip(hooksTarget("kimi", "user", env, root)) };
+    return { dir, override, file, skip, targets };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 const MOUNT_ENVS = [
   {},
   { SCP_NATIVE: "1" },
@@ -516,6 +539,7 @@ function goldens(): string {
     merges,
     contents,
     scenarios: SCENARIOS.map(scenario),
+    kimiSetup,
     mcp,
     mounts,
     vars,

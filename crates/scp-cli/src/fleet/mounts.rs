@@ -111,7 +111,7 @@ pub(crate) fn kimi_home(env: &Env) -> String {
 }
 
 /// the user-level file that holds a harness's MCP servers
-pub(crate) fn mcp_file(harness: &str, env: &Env) -> String {
+pub fn mcp_file(harness: &str, env: &Env) -> String {
     match harness {
         "kimi" => join(&[&kimi_home(env), "mcp.json"]),
         "claude" => match var(env, "CLAUDE_CONFIG_DIR") {
