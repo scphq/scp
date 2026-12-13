@@ -1136,13 +1136,8 @@ impl Hub {
         method: &str,
         p: &Value,
     ) -> Result<Value> {
-        self.execute_as(
-            account,
-            Requester::Socket(connection.to_owned()),
-            method,
-            p,
-        )
-        .await
+        self.execute_as(account, Requester::Socket(connection.to_owned()), method, p)
+            .await
     }
 
     pub(super) async fn execute_as(

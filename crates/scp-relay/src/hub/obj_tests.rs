@@ -3768,7 +3768,10 @@ async fn interrupted_turn(url: &str, abort: bool) {
         t.local.lock().await.connections.remove(&t.id);
         t.judge.gate.close();
         let refused = sending.await.unwrap();
-        assert_eq!(refused["error"]["data"]["code"], "unauthorized", "{refused}");
+        assert_eq!(
+            refused["error"]["data"]["code"], "unauthorized",
+            "{refused}"
+        );
     }
     let retry = call(&t.hub, &t.account, &t.owner, "obj_chat_send", p.clone())
         .await
@@ -3927,9 +3930,7 @@ fn cancelling_a_topic_dispatch_clears_the_judge_and_its_audience() {
                 .await
                 .unwrap();
             let topic = format!("{}/#updates", t.account.handle);
-            let forward = |from: &str, method: &str, params: Value| {
-                json!({"from":from,"method":method,"params":params})
-            };
+            let forward = |from: &str, method: &str, params: Value| json!({"from":from,"method":method,"params":params});
             for p in [
                 forward("impl", "topic_create", json!({"topic":topic,"open":"org"})),
                 forward("", "subscribe", json!({"topic":topic})),
