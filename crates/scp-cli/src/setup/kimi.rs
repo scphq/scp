@@ -217,8 +217,8 @@ mod tests {
             kimi_hooks_toml(Some(&text), &[], &[]).unwrap(),
             (CONFIG.to_owned(), 5)
         );
-        assert_eq!(rules[3].command, "swarm hook kimi --push-wait 570");
-        assert_eq!(rules[3].timeout, 600);
+        assert_eq!(rules[3].command, "swarm hook kimi");
+        assert_eq!(rules[3].timeout, 10);
     }
 
     #[test]

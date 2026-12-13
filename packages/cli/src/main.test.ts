@@ -212,9 +212,9 @@ describe("swarm help", () => {
   test("Kimi help distinguishes prompt delivery and the stop limits", () => {
     const help = RELAY_HELP.replace(/\s+/g, " ")
     expect(help).toContain("with prompts only for kimi")
-    expect(help).toContain("Kimi holds stops and waits for workers in interactive sessions only")
-    expect(help).toContain("swarm caps --push-wait at 570 s in the stop hook it writes for Kimi")
-    expect(help).toContain("Kimi continues a held stop once a turn")
+    expect(help).toContain("Only interactive Kimi sessions continue a held stop, once per turn.")
+    expect(help).toContain("In print mode (kimi -p), Kimi drops a denied stop. Messages arrive with the next prompt.")
+    expect(help).toContain("Kimi stops never wait for running workers. The hook cannot tell the modes apart and a wait would hang kimi -p.")
   })
 
   test("a verb's --help prints its entries of the full reference, with the notes after them and the placeholders they use", async () => {

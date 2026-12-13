@@ -1918,6 +1918,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           count: params.count === true,
           holdUnread: params.hold_unread === true,
           directives: params.directives === true,
+          pushNow: params.push_now === true,
+          promptOnly: params.prompt_only === true,
           wake: waitMs > 0 && params.stop !== true && params.count !== true,
           ...hookOf(s),
         }
@@ -1962,6 +1964,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         return { prompted, ...(tldr ? { tldr } : {}) }
       }
       case "injected":
+        if (params.pending_stop !== undefined) core.pendingStop(me, params.pending_stop, hookOf(s))
         return {
           injected: core.injected(params.seqs, params.hold, { endpoint: me, read: params.read, deferred: params.deferred === true }),
           ...(params.stop === true ? { held: core.stopHeld(me, hookOf(s)) } : {}),

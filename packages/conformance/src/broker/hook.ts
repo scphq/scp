@@ -23,9 +23,9 @@ export async function hookRpc(
   args: string[],
   payload: Record<string, unknown>,
   env: Record<string, string | undefined>,
-  options: { budgetMs?: number; commit?: boolean; beforeCommit?: () => Promise<void>; command?: string } = {},
+  options: { budgetMs?: number; commit?: boolean; beforeCommit?: () => Promise<void> } = {},
 ): Promise<HookRun> {
-  const { budgetMs = 3500, commit = true, command = "bun test" } = options;
+  const { budgetMs = 3500, commit = true } = options;
   const wire = await broker.wire();
   const began = performance.now();
   try {
@@ -42,7 +42,7 @@ export async function hookRpc(
         origin,
         ends: origin + budgetMs,
         ppid: process.pid,
-        procs: [{ pid: process.pid, ppid: process.ppid, start: lstart(process.pid), args: command, comm: command.split(" ")[0] }],
+        procs: [{ pid: process.pid, ppid: process.ppid, start: lstart(process.pid), args: "bun test", comm: "bun" }],
       },
       { timeoutMs: 30_000 },
     );

@@ -1,7 +1,8 @@
 use super::run::*;
 use super::text::*;
 use super::*;
-use crate::hooks::HookProc;
+use crate::core::SharedCore;
+use crate::state::ConnectionId;
 use scp_core::protocol::LIMITS;
 use scp_mcp::render::PREAMBLE;
 use serde_json::json;
@@ -685,6 +686,7 @@ fn the_agy_conversation_is_recorded_once_where_writes_are_allowed() {
 type Calls = Mutex<Vec<(String, Map<String, Value>)>>;
 
 struct Fake {
+    broker: Option<(SharedCore, ConnectionId)>,
     hello: Value,
     inject: Value,
     waits: Mutex<Vec<Value>>,
@@ -699,6 +701,10 @@ impl Rpc for Fake {
     }
 
     async fn request(&self, method: &str, params: Map<String, Value>) -> Result<Value, RpcError> {
+        if let Some((core, conn)) = &self.broker {
+            lock(&self.calls).push((method.into(), params.clone()));
+            return core.lock().await.dispatch(*conn, method, &params).await;
+        }
         lock(&self.calls).push((method.into(), params));
         Ok(match method {
             "inject" => with(
@@ -779,7 +785,6 @@ struct Case {
     args: Vec<String>,
     payload: Value,
     env: Vec<(String, String)>,
-    procs: Vec<HookProc>,
     inject: Value,
     waits: Vec<Value>,
     hello: Value,
@@ -792,7 +797,6 @@ impl Case {
             args: args(words),
             payload: json!({"hook_event_name": "Stop"}),
             env: vec![],
-            procs: vec![],
             inject,
             waits,
             hello: json!({"endpoint": {"title": "t", "address": "local/orch"}}),
@@ -801,6 +805,10 @@ impl Case {
     }
 
     async fn run(self) -> Ran {
+        self.run_with(None).await
+    }
+
+    async fn run_with(self, broker: Option<(SharedCore, ConnectionId)>) -> Ran {
         let scratch = Scratch::new();
         let home = scratch.0.to_str().unwrap().to_string();
         let mut vars = env(&[
@@ -820,11 +828,12 @@ impl Case {
             state_dir: format!("{home}/state"),
             began: now_ms() as f64,
             ppid: 1,
-            procs: self.procs,
+            procs: vec![],
             harness_pid: Some(std::process::id() as i64),
         };
         let host = FakeHost {
             client: Arc::new(Fake {
+                broker,
                 hello: self.hello,
                 inject: self.inject,
                 waits: Mutex::new(self.waits),
@@ -998,64 +1007,115 @@ async fn a_stop_passes_without_workers_budget_or_wait() {
 }
 
 #[tokio::test]
-async fn kimi_holds_unread_mail_or_waits_for_workers_only_on_the_first_interactive_stop() {
-    let stop = |command: &str, active: bool, inject: Value| Case {
-        payload: json!({"hook_event_name": "Stop", "stop_hook_active": active}),
-        procs: vec![HookProc {
-            pid: std::process::id().into(),
-            ppid: 1,
-            start: Some("fixture".into()),
-            args: command.into(),
-            comm: Some("kimi".into()),
-        }],
+async fn kimi_never_waits_for_workers_and_only_spends_the_unread_hold_at_print() {
+    let stop = |inject| Case {
+        payload: json!({"hook_event_name":"Stop","session_id":"one"}),
         ..Case::stop(
             &["kimi", BLOCK_STOP, PUSH_WAIT, "570"],
             inject,
-            vec![with(
-                empty_wait(),
-                json!({"messages": [done()], "offered": [12], "hold": "hld_1"}),
-            )],
+            vec![with(empty_wait(), json!({"workers":[]}))],
         )
     };
-    let mail = json!({"unread": 1, "block": true, "forced": true});
-    let workers = json!({"workers": 1});
-    for (command, active) in [("kimi", true), ("kimi -p hi", false)] {
-        for inject in [mail.clone(), workers.clone()] {
-            let skipped = stop(command, active, inject).run().await;
-            assert_eq!(skipped.sent("event"), vec![json!({"kind": "stop"})]);
-            assert_eq!(skipped.reply, None);
-            assert!(lock(&skipped.host.printed).is_empty());
-            assert!(lock(&skipped.host.deadlines).is_empty());
-            assert!(skipped.sent("inject").is_empty());
-            assert!(skipped.sent("stop_wait").is_empty());
-            assert!(skipped.sent("injected").is_empty());
-        }
-    }
-
-    let mut missing = stop("kimi -p hi", false, mail.clone());
-    missing.procs[0].pid += 1;
-    let held = stop("kimi", false, mail).run().await;
-    assert_eq!(missing.run().await.reply, held.reply);
-    assert_eq!(
-        serde_json::from_str::<Value>(held.reply.as_ref().unwrap()).unwrap(),
-        json!({"hookSpecificOutput": {
-            "permissionDecision": "deny",
-            "permissionDecisionReason": "You have 1 unread relay message; call relay_inbox, or run swarm inbox from a shell, to read it."
-        }})
-    );
-    assert!(held.sent("stop_wait").is_empty());
-
-    let pushed = stop("kimi", false, workers).run().await;
-    assert_eq!(pushed.sent("stop_wait").len(), 1);
-    let reply: Value = serde_json::from_str(pushed.reply.as_ref().unwrap()).unwrap();
+    let idle = stop(json!({"workers":1})).run().await;
+    assert_eq!(idle.reply, None);
+    assert!(idle.sent("stop_wait").is_empty());
+    assert!(lock(&idle.host.deadlines).is_empty());
+    let held = stop(json!({
+        "unread":1,"block":true,"forced":true,
+        "nudge":[{"seq":12,"from":"local/w1","id":"msg_w1","unread":true}]
+    }))
+    .run()
+    .await;
+    let reply: Value = serde_json::from_str(held.reply.as_ref().unwrap()).unwrap();
     let output = &reply["hookSpecificOutput"];
     assert_eq!(output["permissionDecision"], "deny");
     assert!(
         output["permissionDecisionReason"]
             .as_str()
             .unwrap()
-            .contains("done-42")
+            .contains("1 unread relay message")
     );
+    assert_eq!(
+        held.sent("injected"),
+        vec![json!({"seqs":[],"hold":null,"stop":true,"pending_stop":{
+            "session_id":"one","seqs":[],"hold":null,"nudged":[12]
+        }})]
+    );
+}
+
+#[tokio::test]
+async fn kimi_delivers_workers_and_directives_once_on_continuation_or_the_next_prompt() {
+    for parent in [false, true] {
+        for continued in [false, true] {
+            let (mut core, main, worker) = crate::session::worker_pair().await;
+            let (sender, recipient, to) = if parent {
+                (main, worker, "w1")
+            } else {
+                (worker, main, "main")
+            };
+            let sent = core
+                .dispatch(sender, "send", &obj(json!({"to":to,"body":"result-42"})))
+                .await
+                .unwrap();
+            let core = Arc::new(tokio::sync::Mutex::new(core));
+            let run = |event: &str, session: &str, active: bool| {
+                Case {
+                    payload: json!({
+                        "hook_event_name":event,"session_id":session,
+                        "stop_hook_active":active,"prompt":"go on","tool_name":"Read"
+                    }),
+                    ..Case::stop(&["kimi"], json!({}), vec![])
+                }
+                .run_with(Some((core.clone(), recipient)))
+            };
+            let receipt = async || {
+                let receipts = core
+                    .lock()
+                    .await
+                    .dispatch(sender, "receipts", &obj(json!({"id":sent["id"]})))
+                    .await
+                    .unwrap();
+                receipts["recipients"][0].clone()
+            };
+            let stop = run("Stop", "one", false).await;
+            let reply: Value = serde_json::from_str(stop.reply.as_ref().unwrap()).unwrap();
+            let output = &reply["hookSpecificOutput"];
+            assert_eq!(output["permissionDecision"], "deny");
+            assert!(
+                output["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("result-42")
+            );
+            assert!(stop.sent("stop_wait").is_empty());
+            assert!(receipt().await["shown_at"].is_null());
+            assert!(receipt().await["read_at"].is_null());
+            assert!(run("Stop", "two", true).await.reply.is_none());
+            run("PostToolUse", "one", false).await;
+            assert!(receipt().await["read_at"].is_null());
+            if continued {
+                assert!(run("Stop", "one", true).await.reply.is_none());
+            }
+            let before = receipt().await;
+            assert_eq!(before["read_at"].is_string(), continued);
+            let prompt = run("UserPromptSubmit", "two", false).await;
+            assert_eq!(
+                prompt.reply.unwrap_or_default().contains("result-42"),
+                !continued
+            );
+            let after = receipt().await;
+            assert!(after["read_at"].is_string());
+            if continued {
+                assert_eq!(after, before);
+            }
+            assert!(run("Stop", "one", true).await.reply.is_none());
+            for event in ["UserPromptSubmit", "Stop"] {
+                let reply = run(event, "two", false).await.reply.unwrap_or_default();
+                assert!(!reply.contains("result-42"));
+            }
+            assert_eq!(receipt().await, after);
+        }
+    }
 }
 
 #[tokio::test]

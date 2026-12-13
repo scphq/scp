@@ -92,23 +92,40 @@ brokerSuite("broker hook rpc", (start) => {
     expect((await worker.request<Receipts>("receipts", { id: sent.id })).recipients[0]!.read_at).not.toBeNull();
   });
 
-  test("Kimi print mode leaves worker mail unread at Stop and delivers it with the next prompt", async () => {
-    const broker = await start();
-    const main = await subject(broker, "kimi");
-    const grant = await main.request<{ token: string }>("grant", { name: "w1", spawn: true });
-    const worker = await broker.agent("w1", "codex", {}, { grant: grant.token, process: "pid:999991:conformance", session: "worker-session" });
-    const { id } = await worker.request<{ id: string }>("send", { to: "subject", body: "worker result" });
-    const readAt = async () => (await worker.request<Receipts>("receipts", { id })).recipients[0]!.read_at;
-    const kimi = env(broker, { KIMI_CODE_SESSION_ID: "rpc-session" });
-    const options = { command: "node /opt/bin/kimi -p hi" };
-    const stop = await hookRpc(broker, ["kimi", "--push-wait", "5"], event(broker, "Stop"), kimi, options);
-    expect(stop.stdout).toBe("");
-    expect(stop.deadlines).toEqual([]);
-    expect(await readAt()).toBeNull();
-    const prompt = await hookRpc(broker, ["kimi"], event(broker, "UserPromptSubmit", { prompt: "continue" }), kimi, options);
-    expect(JSON.parse(prompt.stdout).hookSpecificOutput.additionalContext).toContain("worker result");
-    expect(await readAt()).not.toBeNull();
-  });
+  for (const continued of [false, true]) {
+    test(`Kimi delivers worker mail once when a denied Stop is ${continued ? "honoured" : "dropped"}`, async () => {
+      const broker = await start();
+      const main = await subject(broker, "kimi");
+      const grant = await main.request<{ token: string }>("grant", { name: "w1", spawn: true });
+      const worker = await broker.agent("w1", "codex", {}, { grant: grant.token, process: "pid:999991:conformance", session: "worker-session" });
+      const { id } = await worker.request<{ id: string }>("send", { to: "subject", body: "worker result" });
+      const readAt = async () => (await worker.request<Receipts>("receipts", { id })).recipients[0]!.read_at;
+      const kimi = env(broker, {});
+      const stop = await hookRpc(broker, ["kimi", "--push-wait", "570"], event(broker, "Stop", { stop_hook_active: false }), kimi);
+      expect(JSON.parse(stop.stdout).hookSpecificOutput).toEqual({
+        permissionDecision: "deny",
+        permissionDecisionReason: expect.stringContaining("worker result"),
+      });
+      expect(stop.deadlines).toEqual([]);
+      expect(await readAt()).toBeNull();
+      const active = event(broker, "Stop", { stop_hook_active: true });
+      await hookRpc(broker, ["kimi"], { ...active, session_id: "another" }, kimi);
+      expect(await readAt()).toBeNull();
+      if (continued) expect((await hookRpc(broker, ["kimi"], active, kimi)).stdout).toBe("");
+      const before = await readAt();
+      expect(before !== null).toBe(continued);
+      const prompt = () => hookRpc(broker, ["kimi"], event(broker, "UserPromptSubmit", { prompt: "continue", session_id: "next" }), kimi);
+      const { stdout } = await prompt();
+      if (continued) expect(stdout).not.toContain("worker result");
+      else expect(JSON.parse(stdout).hookSpecificOutput.additionalContext).toContain("worker result");
+      const after = await readAt();
+      expect(after).not.toBeNull();
+      if (continued) expect(after).toBe(before);
+      await hookRpc(broker, ["kimi"], active, kimi);
+      expect((await prompt()).stdout).not.toContain("worker result");
+      expect(await readAt()).toBe(after);
+    });
+  }
 
   test("an opencode wake hook waits for mail and offers it as the next prompt", async () => {
     const broker = await start();

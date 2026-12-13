@@ -2,35 +2,11 @@ import { afterAll, describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { claudeDispatch, forkOrigin, kimiPrint, type PsCommTable, relayIdentity } from "./identity"
+import { claudeDispatch, forkOrigin, type PsCommTable, relayIdentity } from "./identity"
 
 const OLD = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
 const NEW = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c"
 const START = "Thu-Oct-15-10:00:00-2026"
-
-test("Kimi print mode requires a prompt option on the harness command line", () => {
-  for (const args of [
-    "kimi -p hi",
-    "/bin/kimi-code -c -phi",
-    "node /opt/bin/kimi -S id --prompt hi",
-    "node /opt/kimi-code/dist/main.mjs --output-format stream-json --prompt=hi",
-    "kimi --model -p --prompt hi",
-    "kimi -w -p hi",
-  ])
-    expect(kimiPrint(args)).toBe(true)
-  for (const args of [
-    undefined,
-    "kimi",
-    "other -p hi",
-    "kimi -- -p hi",
-    "kimi -S -- --prompt=hi",
-    "kimi --prompt-file hi",
-    "kimi -m -phi",
-    "kimi --agent --prompt=hi",
-    "kimi --model -p",
-  ])
-    expect(kimiPrint(args)).toBe(false)
-})
 
 describe("forkOrigin", () => {
   test("is the session --resume names with --fork-session, by id or transcript path", () => {

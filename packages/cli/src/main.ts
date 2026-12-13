@@ -242,7 +242,8 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
                                                  or --allow its scope is parent.
                                                  The grant is bound to this process, so the harness's MCP server claims it
                                                  without the environment; when the harness exits, the worker goes done and offline.
-                                                 While it runs, your stop hook waits for its next message (hooks install --push-wait);
+                                                 On harnesses that wait for workers, hooks install --push-wait sets the wait for
+                                                 the next worker message. Kimi stops only offer results already available.
                                                  --no-push starts a background worker it never waits on: its messages and handback
                                                  still reach you after your tool calls, with another worker's push, or in your inbox.
                                                  codex gets -c overrides that hand the grant to its scp MCP server
@@ -343,8 +344,10 @@ agent sessions:
                                                  or handback and continues with it, at most 20 times a prompt; a prompt you type ends
                                                  the wait. On by default, since spawning is explicit; 0 turns it off, and
                                                  $SCP_PUSH_WAIT=S lowers it for one session (0 opts out).
-                                                 Kimi holds stops and waits for workers in interactive sessions only. Kimi continues
-                                                 a held stop once a turn. ${CLI_NAME} caps --push-wait at 570 s in the stop hook it writes for Kimi.
+                                                 Only interactive Kimi sessions continue a held stop, once per turn.
+                                                 In print mode (kimi -p), Kimi drops a denied stop. Messages arrive with the next prompt.
+                                                 Kimi stops never wait for running workers. The hook cannot tell the modes apart
+                                                 and a wait would hang kimi -p.
   ${CLI_NAME} setup [--cowork] [--write] [--no-hooks] [--block-stop-on-unread] [--undo] [--bin PATH] [--engine auto|ts|native]
                                                  mounts the shim and installs the hooks (--no-hooks: the shim only) in every installed
                                                  harness at user scope; prints the plan, --write applies it, --undo removes what it added

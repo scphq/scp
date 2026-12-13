@@ -44,6 +44,60 @@ function setup() {
   return { core, clock, db, dead, starts, main, as, spawn }
 }
 
+describe("pending stops", () => {
+  test("a prompt or session end releases the original hold immediately, even for a result larger than a normal injection", () => {
+    for (const end of [false, true]) {
+      const { core, main, spawn } = setup()
+      const worker = spawn("w1", 10).endpoint!
+      const body = "w".repeat(LIMITS.injectBytes)
+      core.send(worker.id, { to: "main", body })
+      const offer = core.inject(main.id, { stop: true, pushNow: true })
+      expect(offer.messages[0]?.body.text).toBe(body)
+      core.pendingStop(main.id, { session_id: "one", hold: offer.hold, seqs: offer.offered, read: offer.offered, push: true })
+      expect(core.inject(main.id, { promptOnly: true }).offered).toEqual([])
+      if (end) core.event(main.id, { kind: "session_end", session_id: "one" })
+      else core.prompted(main.id)
+      const next = core.inject(main.id, { promptOnly: true })
+      expect(next.messages[0]?.body.text).toBe(body)
+      expect(next.hold).not.toBe(offer.hold)
+      core.event(main.id, { kind: "stop", session_id: "one", stop_hook_active: true })
+      expect(core.inbox(main.id)).toHaveLength(1)
+      expect(core.injected(next.offered, next.hold, { endpoint: main.id, read: next.offered })).toBe(1)
+      expect(core.stopWait(main.id).pushes_left).toBe(LIMITS.pushes)
+    }
+  })
+
+  test("only the same session's continuation confirms a nudge and parent directive, even past the offer timeout", () => {
+    const { core, main, clock, spawn } = setup()
+    const worker = spawn("w1", 10).endpoint!
+    core.send(main.id, { to: "w1", kind: "request", body: "change course" })
+    const offer = core.inject(worker.id, { stop: true, directives: true })
+    const seqs = offer.offered
+    expect(seqs).toHaveLength(1)
+    core.pendingStop(worker.id, { session_id: "one", hold: offer.hold, seqs, read: seqs, nudged: seqs, restated: seqs, preamble: true })
+    clock.now += LIMITS.injectHoldS * 1000 + 1
+    core.event(worker.id, { kind: "stop", session_id: "two", stop_hook_active: true })
+    core.event(worker.id, { kind: "tool", session_id: "one" })
+    expect(core.inject(worker.id, { stop: true })).toMatchObject({ unread: 1, nudge: [{ seq: seqs[0] }] })
+    core.event(worker.id, { kind: "stop", session_id: "one", stop_hook_active: true })
+    expect(core.inject(worker.id, { stop: true, directives: true })).toMatchObject({ unread: 0, brief: true, block: false })
+  })
+
+  test("a re-offered directive cannot be acknowledged through a stale hold", () => {
+    const { core, main, clock, spawn } = setup()
+    const worker = spawn("w1", 10).endpoint!
+    core.send(main.id, { to: "w1", body: "late" })
+    const { offered: seqs, hold } = core.inject(worker.id, { stop: true, directives: true })
+    core.pendingStop(worker.id, { session_id: "one", hold, seqs, read: seqs, restated: seqs })
+    clock.now += LIMITS.injectHoldS * 1000 + 1
+    const newer = core.inject(worker.id)
+    expect(newer.hold).not.toBe(hold)
+    core.event(worker.id, { kind: "stop", session_id: "one", stop_hook_active: true })
+    expect(core.inbox(worker.id)).toHaveLength(1)
+    expect(core.injected(seqs, newer.hold, { endpoint: worker.id, read: seqs })).toBe(1)
+  })
+})
+
 describe("relation on delivered envelopes", () => {
   test("parent for the issuer of the grant the recipient spent and for an ancestor, child for a descendant, none for peers, humans and the relay", () => {
     const { core, main, spawn } = setup()

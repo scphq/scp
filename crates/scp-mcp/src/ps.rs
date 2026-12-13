@@ -897,44 +897,6 @@ pub fn t3_hosted(env: &Env, pid: i64, table: &dyn Fn() -> Table) -> bool {
     t3_process(ps.get(&parent).map(|e| e.args.as_str()))
 }
 
-const KIMI_VALUED: [&str; 14] = [
-    "-S",
-    "--session",
-    "-r",
-    "--resume",
-    "-m",
-    "--model",
-    "--output-format",
-    "--skills-dir",
-    "--agent",
-    "--agent-file",
-    "--add-dir",
-    "--environment",
-    "--environment-cwd",
-    "--worktree-base",
-];
-
-pub fn kimi_print(args: Option<&str>) -> bool {
-    let Some(args) = args else {
-        return false;
-    };
-    let mut words = js_words(args).into_iter().take_while(|word| *word != "--");
-    if !words.any(|word| {
-        !word.starts_with('-') && word.split('/').any(|part| harness_id(part) == Some("kimi"))
-    }) {
-        return false;
-    }
-    while let Some(word) = words.next() {
-        if word.starts_with("-p") || word == "--prompt" || word.starts_with("--prompt=") {
-            return true;
-        }
-        if KIMI_VALUED.contains(&word) {
-            words.next();
-        }
-    }
-    false
-}
-
 /// codex's top-level options that take a value
 pub const CODEX_VALUED: [&str; 20] = [
     "-c",
@@ -1143,33 +1105,6 @@ mod tests {
         assert_eq!(harness_of(Some("bash -c x")), None);
         assert_eq!(harness_of(Some("-zsh")), None);
         assert_eq!(harness_of(Some("python3.12 -m muse")), Some("muse"));
-    }
-
-    #[test]
-    fn kimi_print_requires_a_prompt_option_on_the_harness_command_line() {
-        for args in [
-            "kimi -p hi",
-            "/bin/kimi-code -c -phi",
-            "node /opt/bin/kimi -S id --prompt hi",
-            "node /opt/kimi-code/dist/main.mjs --output-format stream-json --prompt=hi",
-            "kimi --model -p --prompt hi",
-            "kimi -w -p hi",
-        ] {
-            assert!(kimi_print(Some(args)), "{args}");
-        }
-        assert!(!kimi_print(None));
-        for args in [
-            "kimi",
-            "other -p hi",
-            "kimi -- -p hi",
-            "kimi -S -- --prompt=hi",
-            "kimi --prompt-file hi",
-            "kimi -m -phi",
-            "kimi --agent --prompt=hi",
-            "kimi --model -p",
-        ] {
-            assert!(!kimi_print(Some(args)), "{args}");
-        }
     }
 
     #[test]

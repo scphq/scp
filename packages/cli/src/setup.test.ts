@@ -483,7 +483,7 @@ describe("relay setup", () => {
     const kimi = readFileSync(f.files.kimiConfig, "utf8")
     expect(kimi).toStartWith(`${KIMI_CONFIG}\n[[hooks]]\nevent = "SessionStart"\ncommand = "swarm hook kimi"\ntimeout = 10\n`)
     expect(kimiHooks(kimi)).toEqual([{ event: "Stop", command: "say done" }, ...kimiHookRules()])
-    expect(kimiHookRules().at(-2)).toEqual({ event: "Stop", command: "swarm hook kimi --push-wait 570", timeout: 600 })
+    expect(kimiHookRules().at(-2)).toEqual({ event: "Stop", command: "swarm hook kimi", timeout: 10 })
     expect(mode(f.files.kimiConfig)).toBe(0o600)
     expect(text).toContain("kimi hooks: in place in ~/.kimi-code/config.toml")
   })
