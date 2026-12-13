@@ -764,12 +764,9 @@ impl Core {
         method: &'static str,
         payload: Value,
     ) {
-        let shared = self.obj.core();
-        tokio::spawn(async move {
-            if let Some(shared) = shared {
-                external.job(&shared, method, payload).await;
-            }
-        });
+        if let Some(shared) = self.obj.core() {
+            tokio::spawn(external.job(&shared, method, payload));
+        }
     }
 
     /// the side chats objectives ends during the sweep, and its retention purge

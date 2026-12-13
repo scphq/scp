@@ -2733,9 +2733,15 @@ export class RelayCore {
 
   private sessionObjectiveBound({ tool, hook }: SessionPair): boolean {
     if (this.holdsObjective(tool)) return true
-    if ([tool, hook].some((row) => row.obj_spend != null || row.obj_provider != null)) return true
+    for (const row of [tool, hook]) {
+      if (row.obj_spend != null) return true
+      if (!row.obj_provider) continue
+      // A pending operation has no holder. A confirmed binding outlives its item.
+      const binding = JSON.parse(row.obj_provider) as { op_id?: string; holder?: string }
+      if (row.objective != null || (binding.op_id && !binding.holder)) return true
+    }
     const ids = [tool.id, hook.id]
-    if (ids.some((id) => this.objExternal?.sending?.(id))) return true
+    if (this.objExternal?.busy?.(tool.id, hook.id)) return true
     const now = this.now()
     if (
       one(
@@ -2776,6 +2782,7 @@ export class RelayCore {
       return true
     // A finish can outlive its local copy, and a spend can outlive the worker's binding.
     return (
+      this.objExternal !== null &&
       tables.has("obj_host_jobs") &&
       !!one(
         this.sql,
@@ -9516,7 +9523,7 @@ export class RelayCore {
   objExternal: {
     binding?(): ProviderBinding | undefined
     drain?(): void
-    sending?(caller: string): boolean
+    busy?(tool: string, hook: string): boolean
     mapGrant(d: { granter: string; endpoint: string; objective: unknown; title: string; granter_item?: string }): void
     release(agent: string, parent: string | null): void
     answered(message: string, from: string, body: string): void

@@ -849,23 +849,18 @@ impl Sink {
                     .map_err(rpc)
             }
             Sink::Provider(external) => {
-                let generation = {
-                    let core = shared.lock().await;
-                    let kept = if result.is_null() {
-                        json!("forgotten")
-                    } else {
-                        json!({"result": result})
-                    };
-                    core.obj_idem_local(caller, key, Some(&kept)).await?;
-                    core.obj_job_drop("obj_idem_store", caller, key).await?;
-                    core.obj_idem_gen(caller, key, true).await?
+                let core = shared.lock().await;
+                let kept = if result.is_null() {
+                    json!("forgotten")
+                } else {
+                    json!({"result": result})
                 };
+                core.obj_idem_local(caller, key, Some(&kept)).await?;
+                core.obj_job_drop("obj_idem_store", caller, key).await?;
+                let generation = core.obj_idem_gen(caller, key, true).await?;
                 let payload =
                     json!({"caller": caller, "key": key, "result": result, "gen": generation});
-                let (external, shared) = (external.clone(), shared.clone());
-                tokio::spawn(async move {
-                    external.job(&shared, "obj_idem_store", payload).await;
-                });
+                tokio::spawn(external.job(shared, "obj_idem_store", payload));
                 Ok(())
             }
         }
@@ -1161,21 +1156,22 @@ pub(super) async fn provider_call(
     wait: f64,
 ) -> Result<Value, RpcError> {
     external.principals_fresh(shared).await?;
-    let pcaller = shared
-        .lock()
-        .await
-        .obj_provider_caller(actor.as_ref())
-        .await?;
-    let principal = pcaller.principal.clone();
     let key = params
         .get("client_id")
         .and_then(Value::as_str)
         .filter(|_| method == "obj_ask" || method == "obj_chat_send")
         .map(str::to_owned);
-    if let Some(key) = &key {
-        let forgotten = {
-            let core = shared.lock().await;
-            let kept = core.obj_idem_local(&principal, key, None).await?;
+    let (pcaller, forgotten) = {
+        let core = shared.lock().await;
+        // A repair during principal sync may have rebound the connection.
+        let pcaller = if key.is_some() && matches!(actor, Some(Actor::Endpoint { .. })) {
+            let live = core.obj_live_actor(conn).await?;
+            core.obj_provider_caller(live.as_ref()).await?
+        } else {
+            core.obj_provider_caller(actor.as_ref()).await?
+        };
+        let forgotten = if let Some(key) = &key {
+            let kept = core.obj_idem_local(&pcaller.principal, key, None).await?;
             let object = kept.as_ref().filter(|k| k.is_object());
             if object.is_some_and(|k| k["result"].is_null() && k["boot"] == boot()) {
                 let mut error = RpcError::new(
@@ -1191,30 +1187,37 @@ pub(super) async fn provider_call(
             if let Some(prior) = object.map(|k| &k["result"]).filter(|r| !r.is_null()) {
                 pending["prior"] = prior.clone();
             }
-            core.obj_idem_local(&principal, key, Some(&pending)).await?;
+            core.obj_idem_local(&pcaller.principal, key, Some(&pending))
+                .await?;
             kept.as_ref().is_some_and(|k| k == "forgotten")
+        } else {
+            false
         };
-        if forgotten {
-            let mut forget = Map::new();
-            forget.insert("caller".into(), json!(principal));
-            forget.insert("key".into(), json!(key));
-            forget.insert("result".into(), Value::Null);
-            if let Err(error) = external
-                .provider
-                .call(&system(), "obj_idem_store", forget)
+        (pcaller, forgotten)
+    };
+    let principal = pcaller.principal.clone();
+    if let Some(key) = &key
+        && forgotten
+    {
+        let mut forget = Map::new();
+        forget.insert("caller".into(), json!(principal));
+        forget.insert("key".into(), json!(key));
+        forget.insert("result".into(), Value::Null);
+        if let Err(error) = external
+            .provider
+            .call(&system(), "obj_idem_store", forget)
+            .await
+        {
+            shared
+                .lock()
                 .await
-            {
-                shared
-                    .lock()
-                    .await
-                    .obj_idem_local(&principal, key, Some(&json!("forgotten")))
-                    .await?;
-                return Err(rpc(error));
-            }
-            let core = shared.lock().await;
-            core.obj_job_drop("obj_idem_store", &principal, key).await?;
-            core.obj_idem_gen(&principal, key, true).await?;
+                .obj_idem_local(&principal, key, Some(&json!("forgotten")))
+                .await?;
+            return Err(rpc(error));
         }
+        let core = shared.lock().await;
+        core.obj_job_drop("obj_idem_store", &principal, key).await?;
+        core.obj_idem_gen(&principal, key, true).await?;
     }
     let mut out = match external
         .provider

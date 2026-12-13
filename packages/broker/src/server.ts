@@ -419,6 +419,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const objProvider = options.objectivesProvider
   /** Keyed asks and turns in progress, by caller and client_id. */
   const objSending = new Set<string>()
+  /** First attempts have no host job until they need a retry. */
+  const objAttempts = new Set<{ method: string; payload: Record<string, unknown> }>()
   /** whether the broker serves objectives now: its own engine, or an external provider that answered its capabilities */
   let objServed = !objProvider?.start
   const providerTarget = objProvider
@@ -733,17 +735,21 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   if (objProvider) {
     core.objExternal = {
       binding: providerBinding,
-      // A retry can still be waiting for a new plan under an expired key.
-      sending: (caller) => {
-        for (const key of objSending) if (key.startsWith(`${caller}\0`)) return true
+      busy: (tool, hook) => {
+        const either = (id: unknown) => id === tool || id === hook
+        for (const key of objSending) if (key.startsWith(`${tool}\0`) || key.startsWith(`${hook}\0`)) return true
+        for (const { method, payload } of objAttempts) {
+          if (method === "obj_grant_map" && (either(payload.endpoint) || either(payload.granter))) return true
+          if (method === "obj_idem_store" && either(payload.caller)) return true
+          if (method === "obj_ask_sent" && payload.to === tool) return true
+        }
         return false
       },
       drain: () => {
         if (!closing) void providerJobs()
       },
       mapGrant: (d) => {
-        core.objJobAdd("obj_grant_map", { ...d, client_id: `grant:${d.endpoint}` }, 0)
-        void Promise.resolve().then(() => providerJobs())
+        void providerJob("obj_grant_map", { ...d, client_id: `grant:${d.endpoint}` })
       },
       release: (agent, parent) => {
         core.objJobAdd("obj_release", { agent, to: parent ?? "none" }, 0)
@@ -2257,11 +2263,17 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   async function providerJob(method: string, payload: Record<string, unknown>): Promise<void> {
     const provider = options.objectivesProvider
     if (!provider) return
+    const attempt = { method, payload }
+    objAttempts.add(attempt)
     try {
-      await provider.call(OBJ_SYSTEM, method, payload)
+      if (method === "obj_grant_map") await principalsFresh()
+      const answer = await provider.call(OBJ_SYSTEM, method, payload)
+      if (method === "obj_grant_map" && typeof payload.endpoint === "string") await grantMapped(payload.endpoint, answer)
     } catch (error) {
       if (closing || (error instanceof RelayError && error.code !== "unavailable") || !idemCurrent(method, payload)) return
       core.objJobAdd(method, payload, options.objectivesRetryMs)
+    } finally {
+      objAttempts.delete(attempt)
     }
   }
 
@@ -2497,13 +2509,19 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       // Reusing an expired key can create a new operation even if its answer is lost.
       const now = (options.now ?? Date.now)()
       const planning = !prior || prior.state === "forget" || prior.expires <= now
-      if (planning)
-        core.objProviderSend(caller, key, {
+      if (planning) {
+        const plan: ProviderSend = {
           target: providerTarget,
           home,
           state: "planning",
           expires: now + LIMITS.idempotencyS * 1000,
-        })
+        }
+        if (prior?.op_id && prior.state !== "forget") {
+          plan.op_id = prior.op_id
+          if (prior.result) plan.result = prior.result
+        }
+        core.objProviderSend(caller, key, plan)
+      }
       const answer = (await provider.call(actor, "provider_send", { home, method, params })) as {
         op_id: string | null
         state: "planned" | "stored" | "legacy"
@@ -2520,7 +2538,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (answer.result.duplicate) {
         const { send: _, duplicate: __, ...cached } = answer.result
         if (prior?.op_id === op.op_id && prior?.result) {
-          if (planning) core.objProviderSend(caller, key, { ...op, result: prior.result })
+          if (planning || prior.state === "planning") core.objProviderSend(caller, key, { ...op, result: prior.result })
           for (const field of ["message", "pending", "held", "error", "id"]) if (field in prior.result) cached[field] = prior.result[field]
         } else core.objProviderSend(caller, key, op)
         return cached

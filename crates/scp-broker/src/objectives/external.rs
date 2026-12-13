@@ -91,12 +91,42 @@ pub(crate) struct External {
     again: AtomicBool,
     pub retry_ms: u64,
     /// First attempts have no host job until they need a retry.
-    mapping: std::sync::Mutex<Vec<Arc<Value>>>,
+    attempts: Shared<Vec<Arc<HostJob>>>,
     cursor: Shared<Option<String>>,
     subscription: std::sync::Mutex<Option<Subscription>>,
     pub closing: AtomicBool,
     /// the subscription whose frames are handled; a frame that failed ends it, and the next reads again from the kept cursor
     generation: std::sync::atomic::AtomicU64,
+}
+
+struct HostJob {
+    method: &'static str,
+    payload: Value,
+}
+
+impl HostJob {
+    fn binds(&self, tool: &str, hook: &str) -> bool {
+        let either = |id: &Value| id == tool || id == hook;
+        let job = &self.payload;
+        match self.method {
+            "obj_grant_map" => either(&job["endpoint"]) || either(&job["granter"]),
+            "obj_idem_store" => either(&job["caller"]),
+            "obj_ask_sent" => job["to"] == tool,
+            "obj_answered" => job["from"] == tool,
+            _ => false,
+        }
+    }
+}
+
+struct Attempt {
+    active: Shared<Vec<Arc<HostJob>>>,
+    job: Arc<HostJob>,
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        locked(&self.active).retain(|job| !Arc::ptr_eq(job, &self.job));
+    }
 }
 
 struct Cursor(Shared<Option<String>>, mpsc::UnboundedSender<Event>, u64);
@@ -135,7 +165,7 @@ impl External {
             running: AtomicBool::new(false),
             again: AtomicBool::new(false),
             retry_ms: retry_ms.unwrap_or(RETRY_MS),
-            mapping: std::sync::Mutex::default(),
+            attempts: Arc::default(),
             cursor: Arc::default(),
             subscription: std::sync::Mutex::default(),
             closing: AtomicBool::new(false),
@@ -307,49 +337,63 @@ impl External {
         Ok(())
     }
 
-    /// a host call that must reach the provider: tried now, and kept for the retry pass when the provider is down
-    pub async fn job(&self, shared: &SharedCore, method: &str, payload: Value) {
-        let Value::Object(params) = payload.clone() else {
-            return;
-        };
-        let Err(error) = self.provider.call(&system(), method, params).await else {
-            return;
-        };
-        if self.closing() || error.code != ErrorCode::Unavailable {
-            return;
+    fn attempt(&self, method: &'static str, payload: Value) -> Attempt {
+        let job = Arc::new(HostJob { method, payload });
+        locked(&self.attempts).push(job.clone());
+        Attempt {
+            active: self.attempts.clone(),
+            job,
         }
-        let core = shared.lock().await;
-        if !core
-            .obj_idem_current(method, &payload)
-            .await
-            .unwrap_or(false)
-        {
-            return;
-        }
-        if let Err(error) = core.obj_job_add(method, &payload, self.retry_ms).await {
-            tracing::warn!(%error, "objectives: a host call was not kept for a retry");
+    }
+
+    /// Register before spawning, while the originating change still holds the core.
+    pub fn job(
+        self: &Arc<Self>,
+        shared: &SharedCore,
+        method: &'static str,
+        payload: Value,
+    ) -> impl Future<Output = ()> + use<> {
+        let attempt = self.attempt(method, payload);
+        let (external, shared) = (self.clone(), shared.clone());
+        async move {
+            if external.try_job(&attempt.job).await {
+                let core = shared.lock().await;
+                external.retry_job(&core, &attempt.job).await;
+            }
         }
     }
 
     /// [`External::job`] for a caller that holds the core: it registers before another request takes the core
-    pub async fn job_held(&self, core: &Core, method: &str, payload: Value) {
-        let Value::Object(params) = payload.clone() else {
-            return;
-        };
-        let Err(error) = self.provider.call(&system(), method, params).await else {
-            return;
-        };
-        if self.closing() || error.code != ErrorCode::Unavailable {
-            return;
+    pub async fn job_held(&self, core: &Core, method: &'static str, payload: Value) {
+        let attempt = self.attempt(method, payload);
+        if self.try_job(&attempt.job).await {
+            self.retry_job(core, &attempt.job).await;
         }
+    }
+
+    /// True when the first call needs a durable retry.
+    async fn try_job(&self, job: &HostJob) -> bool {
+        let Value::Object(params) = job.payload.clone() else {
+            return false;
+        };
+        self.provider
+            .call(&system(), job.method, params)
+            .await
+            .is_err_and(|error| !self.closing() && error.code == ErrorCode::Unavailable)
+    }
+
+    async fn retry_job(&self, core: &Core, job: &HostJob) {
         if !core
-            .obj_idem_current(method, &payload)
+            .obj_idem_current(job.method, &job.payload)
             .await
             .unwrap_or(false)
         {
             return;
         }
-        if let Err(error) = core.obj_job_add(method, &payload, self.retry_ms).await {
+        if let Err(error) = core
+            .obj_job_add(job.method, &job.payload, self.retry_ms)
+            .await
+        {
             tracing::warn!(%error, "objectives: a host call was not kept for a retry");
         }
     }
@@ -432,9 +476,9 @@ impl External {
         let Some(shared) = shared else {
             return;
         };
-        let job = Arc::new(job);
-        locked(&self.mapping).push(job.clone());
+        let attempt = self.attempt("obj_grant_map", job);
         tokio::spawn(async move {
+            let job = &attempt.job.payload;
             let outcome: Result<(), RpcError> = async {
                 self.principals_fresh(&shared).await?;
                 let params = job.as_object().cloned().unwrap_or_default();
@@ -452,9 +496,8 @@ impl External {
                 && super::code_of(&error) == ErrorCode::Unavailable
             {
                 let core = shared.lock().await;
-                let _ = core.obj_job_add("obj_grant_map", &job, self.retry_ms).await;
+                self.retry_job(&core, &attempt.job).await;
             }
-            locked(&self.mapping).retain(|pending| !Arc::ptr_eq(pending, &job));
         });
     }
 
@@ -686,24 +729,63 @@ impl External {
 impl Core {
     pub(crate) async fn obj_host_bound(&self, tool: &str, hook: &str) -> Result<bool, RpcError> {
         if self.obj.external.as_ref().is_some_and(|external| {
-            locked(&external.mapping).iter().any(|job| {
-                [tool, hook]
-                    .iter()
-                    .any(|id| job["endpoint"] == *id || job["granter"] == *id)
-            })
+            locked(&external.attempts)
+                .iter()
+                .any(|job| job.binds(tool, hook))
         }) {
+            return Ok(true);
+        }
+        let now = now_ms();
+        if self
+            .store
+            .all(
+                "SELECT * FROM grants WHERE issuer IN (?, ?) AND used_by IS NULL
+                 AND revoked_at IS NULL AND expires_at > ?",
+                &[s(tool), s(hook), SqlValue::Int(now)],
+            )
+            .await?
+            .iter()
+            .any(|row| text(row, "obj_provider").is_some() || text(row, "obj_bridge").is_some())
+        {
             return Ok(true);
         }
         let tables = self
             .store
             .all(
                 "SELECT name FROM sqlite_master WHERE type = 'table'
-                 AND name IN ('obj_host_idem', 'obj_host_sends', 'obj_host_jobs')",
+                 AND name IN ('obj_host_idem', 'obj_host_sends', 'obj_host_jobs',
+                              'obj_bridge_grants', 'obj_host_state')",
                 &[],
             )
             .await?;
         let has = |name: &str| tables.iter().any(|row| text(row, "name") == Some(name));
-        let now = now_ms();
+        if has("obj_bridge_grants")
+            && !self
+                .store
+                .all(
+                    "SELECT 1 FROM obj_bridge_grants WHERE worker IN (?, ?)
+                     OR (json_valid(spend) AND json_extract(spend, '$.granter') IN (?, ?)) LIMIT 1",
+                    &[s(tool), s(hook), s(tool), s(hook)],
+                )
+                .await?
+                .is_empty()
+        {
+            return Ok(true);
+        }
+        if has("obj_host_state")
+            && !self
+                .store
+                .all(
+                    "SELECT 1 FROM obj_host_state s,
+                     json_each(CASE WHEN json_valid(s.value) THEN s.value END, '$.handles') h
+                     WHERE s.key GLOB 'renames:grant_maps:*' AND h.key = ? LIMIT 1",
+                    &[s(tool)],
+                )
+                .await?
+                .is_empty()
+        {
+            return Ok(true);
+        }
         if has("obj_host_idem")
             && !self
                 .store
@@ -736,7 +818,7 @@ impl Core {
         {
             return Ok(true);
         }
-        if !has("obj_host_jobs") {
+        if self.obj.external.is_none() || !has("obj_host_jobs") {
             return Ok(false);
         }
         Ok(!self
@@ -745,8 +827,10 @@ impl Core {
                 "WITH pair(tool, hook) AS (VALUES (?, ?))
                  SELECT 1 FROM pair, obj_host_jobs WHERE json_valid(payload) AND (
                    (kind IN ('obj_idem_store', 'provider_idem_store') AND json_extract(payload, '$.caller') IN (tool, hook))
-                   OR (kind = 'obj_grant_map' AND (json_extract(payload, '$.endpoint') IN (tool, hook)
-                     OR json_extract(payload, '$.granter') IN (tool, hook)))
+                   OR (kind IN ('obj_grant_map', 'provider_grant_map') AND json_extract(payload, '$.endpoint') IN (tool, hook))
+                   OR (kind = 'obj_grant_map' AND json_extract(payload, '$.granter') IN (tool, hook))
+                   OR (kind = 'provider_grant_map' AND json_extract(payload, '$.mapping') IS NULL
+                     AND json_extract(payload, '$.spend.granter') IN (tool, hook))
                    OR (kind = 'obj_release' AND tool IN (json_extract(payload, '$.agent'), json_extract(payload, '$.to')))
                    OR (kind = 'obj_ask_sent' AND json_extract(payload, '$.to') = tool)
                    OR (kind = 'obj_answered' AND json_extract(payload, '$.from') = tool)
@@ -1190,4 +1274,165 @@ impl Core {
 /// how many frames have moved an item's agent or opened or closed it: a grant mapping is written only while it is unchanged
 async fn grant_marks(core: &Core, item: &str) -> Result<Option<String>, RpcError> {
     core.obj_state(&format!("rev:{item}"), None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objectives::calls::provider_call;
+    use crate::paths::Paths;
+    use crate::proto::Limits;
+    use crate::state::Mode;
+    use crate::store::sqlite::SqliteStore;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Gate {
+        entered: Notify,
+        resume: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectivesProvider for Gate {
+        fn name(&self) -> String {
+            "gate".into()
+        }
+        fn capabilities(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn limits(&self) -> Map<String, Value> {
+            Map::new()
+        }
+        async fn call(
+            &self,
+            caller: &ObjProviderCaller,
+            method: &str,
+            params: Map<String, Value>,
+        ) -> Result<Value, scp_core::protocol::RelayError> {
+            if method == "obj_idem_store" {
+                return Ok(Value::Null);
+            }
+            self.entered.notify_one();
+            self.resume.notified().await;
+            if params.get("message") == Some(&json!("msg_retry")) {
+                return Err(scp_core::protocol::RelayError::new(
+                    ErrorCode::Unavailable,
+                    "retry",
+                ));
+            }
+            Ok(json!({"seq": 1, "id": caller.principal}))
+        }
+    }
+
+    async fn fixture() -> (PathBuf, SharedCore, Arc<External>, Arc<Gate>) {
+        let dir = std::env::temp_dir().join(format!("scp-host-{:032x}", rand::random::<u128>()));
+        tokio::fs::create_dir(&dir).await.expect("directory");
+        let paths = Paths::new(dir.clone());
+        let mut core = Core::new(
+            Arc::new(SqliteStore::open(&paths.database).expect("store")),
+            Limits::default(),
+            paths,
+            dir.join("policy.json"),
+        )
+        .await
+        .expect("core");
+        let gate = Arc::new(Gate::default());
+        let external = Arc::new(External::new(gate.clone(), None));
+        core.obj.external = Some(external.clone());
+        let shared = Arc::new(Mutex::new(core));
+        let _ = shared.lock().await.obj.shared.set(Arc::downgrade(&shared));
+        (dir, shared, external, gate)
+    }
+
+    #[tokio::test]
+    async fn keyed_send_uses_the_rebound_endpoint_for_the_pending_record_and_call() {
+        let (dir, shared, external, gate) = fixture().await;
+        let mut core = shared.lock().await;
+        core.store
+            .all(
+                "INSERT INTO endpoints (id, handle, kind, harness, created_at)
+                 VALUES ('a','tool','agent','claude-code',1), ('b','owner','agent','claude-code',1)",
+                &[],
+            )
+            .await
+            .expect("endpoints");
+        let conn = core.state.connect();
+        let connection = core.state.connections.get_mut(&conn).expect("connection");
+        connection.mode = Mode::Agent;
+        connection.endpoint = Some("a".into());
+        let actor = core.obj_actor(conn).expect("request actor");
+        let params = Map::from_iter([("client_id".to_owned(), json!("key"))]);
+        let mut send = Box::pin(provider_call(
+            &shared,
+            conn,
+            external,
+            actor,
+            "obj_chat_send",
+            &params,
+            params.clone(),
+            0.0,
+        ));
+        // Principal sync is waiting on this lock.
+        assert!(futures_util::poll!(&mut send).is_pending());
+        core.state.connections.get_mut(&conn).unwrap().endpoint = Some("b".into());
+        drop(core);
+        tokio::select! {
+            _ = gate.entered.notified() => {},
+            result = &mut send => panic!("send ended before dispatch: {result:?}"),
+        }
+        let core = shared.lock().await;
+        assert_eq!(core.obj_idem_local("a", "key", None).await.unwrap(), None);
+        let pending = core.obj_idem_local("b", "key", None).await.unwrap().unwrap();
+        assert_eq!(pending, json!({"result": null, "boot": boot()}));
+        drop(core);
+        gate.resume.notify_one();
+        assert_eq!(send.await.expect("sent")["id"], "b");
+        drop(shared);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn first_ask_reports_bind_the_tool_until_each_attempt_ends() {
+        let (dir, shared, external, gate) = fixture().await;
+        let core = shared.lock().await;
+        let report = || external.job(&shared, "obj_ask_sent", json!({"to":"a"}));
+        let mut first = Box::pin(report());
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(core.obj_host_bound("a", "b").await.unwrap());
+        let other = report();
+        gate.resume.notify_one();
+        first.await;
+        assert!(core.obj_host_bound("a", "b").await.unwrap());
+        assert!(!core.obj_host_bound("b", "a").await.unwrap());
+        drop(other);
+        assert!(!core.obj_host_bound("a", "b").await.unwrap());
+
+        let payload = json!({"to":"a","message":"msg_retry"});
+        let mut held = Box::pin(external.job_held(&core, "obj_ask_sent", payload));
+        assert!(futures_util::poll!(&mut held).is_pending());
+        assert!(core.obj_host_bound("a", "b").await.unwrap());
+        gate.resume.notify_one();
+        held.await;
+        assert!(core.obj_ask_registering("msg_retry").await.unwrap());
+        assert!(core.obj_host_bound("a", "b").await.unwrap());
+        core.store
+            .all("DELETE FROM obj_host_jobs WHERE kind = 'obj_ask_sent'", &[])
+            .await
+            .expect("settle registration");
+        assert!(!core.obj_host_bound("a", "b").await.unwrap());
+
+        core.obj_answered("msg_1", "a", "yes").await.expect("answer");
+        assert!(core.obj_host_bound("a", "b").await.unwrap());
+        gate.resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while core.obj_host_bound("a", "b").await.unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("answer settled");
+        drop(core);
+        drop(shared);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
 }

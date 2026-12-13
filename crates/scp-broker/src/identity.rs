@@ -1156,6 +1156,20 @@ pub(crate) fn session_candidate(row: &Row) -> bool {
     session_agent(row) && (session_key(row).is_some() || tool_holder(row))
 }
 
+// A pending binding has no holder. The confirmed binding can outlive its item.
+fn objective_binding(row: &Row) -> bool {
+    if text(row, "obj_spend").is_some() {
+        return true;
+    }
+    let Some(binding) = text(row, "obj_provider") else {
+        return false;
+    };
+    let binding: Value = serde_json::from_str(binding).unwrap_or_default();
+    text(row, "objective").is_some()
+        || (binding["op_id"].as_str().is_some_and(|id| !id.is_empty())
+            && binding["holder"].as_str().is_none_or(str::is_empty))
+}
+
 fn conflicts(row: &Row, key: &str) -> bool {
     ["session", "session_key"]
         .iter()
@@ -1709,7 +1723,11 @@ impl Core {
         let (Some(tool), Some(hook)) = (world.row(&pair.tool), world.row(&pair.hook)) else {
             return Ok(None);
         };
-        if self.holds_objective(tool).await? || self.obj_host_bound(&pair.tool, &pair.hook).await? {
+        if self.holds_objective(tool).await?
+            || objective_binding(tool)
+            || objective_binding(hook)
+            || self.obj_host_bound(&pair.tool, &pair.hook).await?
+        {
             return Ok(None);
         }
         // A launch reserves its handle before the launcher can claim it.

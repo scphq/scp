@@ -2663,9 +2663,20 @@ async fn assert_host_repair(core: &mut Core, tool: u64) {
     assert_eq!(call(core, tool, "whoami", json!({})).await["id"], "b");
 }
 
-async fn pending_host_job(kind: &str, payload: Value) {
-    let (mut core, dir) = fixture().await;
-    let token = seed_split(&core).await;
+async fn configure_provider(core: &mut Core, dir: &std::path::Path) {
+    let env = std::collections::BTreeMap::from([
+        ("SCP_OBJECTIVES_URL".into(), "http://127.0.0.1:1".into()),
+        (
+            "SCP_OBJECTIVES_SECRET_FILE".into(),
+            dir.join("absent").to_string_lossy().into_owned(),
+        ),
+    ]);
+    scp_broker::objectives::configure(core, &env, None)
+        .await
+        .expect("external home");
+}
+
+async fn seed_host_job(core: &Core, kind: &str, payload: Value) {
     core.store
         .all(
             "CREATE TABLE IF NOT EXISTS obj_host_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2677,7 +2688,8 @@ async fn pending_host_job(kind: &str, payload: Value) {
     core.store
         .all(
             "INSERT INTO obj_host_jobs (kind, payload, attempts, next_at) VALUES (?, ?, 1, ?),
-             ('obj_release', '{\"agent\":\"other\",\"to\":\"b\"}', 0, 0)",
+             ('obj_release', '{\"agent\":\"other\",\"to\":\"b\"}', 0, 0),
+             ('provider_grant_map', '{\"endpoint\":\"worker\",\"spend\":{\"granter\":\"a\"},\"mapping\":{\"item\":\"obj_1\"}}', 0, 0)",
             &[
                 SqlValue::Text(kind.into()),
                 SqlValue::Text(payload.to_string()),
@@ -2686,6 +2698,13 @@ async fn pending_host_job(kind: &str, payload: Value) {
         )
         .await
         .expect("pending job");
+}
+
+async fn pending_host_job(kind: &str, payload: Value) {
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    configure_provider(&mut core, &dir).await;
+    seed_host_job(&core, kind, payload).await;
     let tool = assert_host_split(&mut core, &token).await;
     core.store
         .all("DELETE FROM obj_host_jobs WHERE attempts = 1", &[])
@@ -2694,6 +2713,110 @@ async fn pending_host_job(kind: &str, payload: Value) {
     assert_host_repair(&mut core, tool).await;
     drop(core);
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn queued_host_jobs_do_not_block_repair_without_a_provider() {
+    let (mut core, dir) = fixture().await;
+    let token = seed_split(&core).await;
+    for (kind, payload) in [
+        ("obj_grant_map", json!({"endpoint":"a"})),
+        ("provider_grant_map", json!({"spend":{"granter":"b"}})),
+        ("obj_release", json!({"agent":"a"})),
+        ("obj_ask_sent", json!({"to":"a"})),
+        ("obj_answered", json!({"from":"a"})),
+        ("obj_idem_store", json!({"caller":"a"})),
+        ("provider_idem_store", json!({"caller":"b"})),
+    ] {
+        seed_host_job(&core, kind, payload).await;
+    }
+    let (_, resumed) = hello(&mut core, json!({"resume":token})).await;
+    assert_eq!(resumed["endpoint"]["id"], "b");
+    assert_eq!(
+        core.store
+            .all("SELECT id FROM obj_host_jobs WHERE attempts = 1", &[])
+            .await
+            .expect("retained jobs")
+            .len(),
+        7
+    );
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn shared_provider_grant_jobs_bind_workers_and_only_unanswered_granters() {
+    for id in ["a", "b"] {
+        pending_host_job(
+            "provider_grant_map",
+            json!({"endpoint":id,"mapping":{"item":"obj_1"}}),
+        )
+        .await;
+        pending_host_job(
+            "provider_grant_map",
+            json!({"endpoint":"worker","spend":{"granter":id}}),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn shared_provider_and_bridge_bindings_keep_the_pair_split_until_settled() {
+    for (setup, pending, settled) in [
+        (
+            "ALTER TABLE endpoints ADD COLUMN obj_spend TEXT",
+            "UPDATE endpoints SET obj_spend = 'op_1' WHERE id = 'a'",
+            "UPDATE endpoints SET obj_spend = NULL",
+        ),
+        (
+            "ALTER TABLE endpoints ADD COLUMN obj_provider TEXT",
+            r#"UPDATE endpoints SET obj_provider = '{"op_id":"op_1"}' WHERE id = 'b'"#,
+            "UPDATE endpoints SET obj_provider = NULL",
+        ),
+        (
+            "ALTER TABLE endpoints ADD COLUMN obj_provider TEXT",
+            r#"UPDATE endpoints SET objective = '{"item":"obj_1","short_id":"W-1","address":"local/work/W-1"}',
+               obj_provider = '{"op_id":"op_1","target":"desk","home":"work","holder":"worker"}' WHERE id = 'b'"#,
+            "UPDATE endpoints SET objective = NULL",
+        ),
+        (
+            "ALTER TABLE grants ADD COLUMN obj_provider TEXT",
+            "INSERT INTO grants (token_hash, issuer, under, created_at, expires_at, obj_provider)
+             VALUES ('hash', 'a', 'a', 1, 9000000000000, '{}')",
+            "UPDATE grants SET expires_at = 1",
+        ),
+        (
+            "ALTER TABLE grants ADD COLUMN obj_bridge TEXT",
+            "INSERT INTO grants (token_hash, issuer, under, created_at, expires_at, obj_bridge)
+             VALUES ('hash', 'b', 'b', 1, 9000000000000, '{}')",
+            "UPDATE grants SET revoked_at = 1",
+        ),
+        (
+            "CREATE TABLE obj_bridge_grants (worker TEXT, spend TEXT)",
+            "INSERT INTO obj_bridge_grants VALUES ('b', NULL)",
+            "DELETE FROM obj_bridge_grants",
+        ),
+        (
+            "CREATE TABLE obj_bridge_grants (worker TEXT, spend TEXT)",
+            r#"INSERT INTO obj_bridge_grants VALUES ('worker', '{"granter":"a"}')"#,
+            "UPDATE obj_bridge_grants SET spend = NULL",
+        ),
+        (
+            "CREATE TABLE IF NOT EXISTS obj_host_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            r#"INSERT INTO obj_host_state VALUES ('renames:grant_maps:desk', '{"handles":{"a":"tool"}}')"#,
+            "DELETE FROM obj_host_state",
+        ),
+    ] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        core.store.all(setup, &[]).await.expect("shared schema");
+        core.store.all(pending, &[]).await.expect("shared binding");
+        let tool = assert_host_split(&mut core, &token).await;
+        core.store.all(settled, &[]).await.expect("settle binding");
+        assert_host_repair(&mut core, tool).await;
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
 }
 
 #[tokio::test]
@@ -2717,16 +2840,7 @@ async fn a_pending_legacy_grant_mapping_keeps_its_worker_and_granter_split() {
 async fn a_legacy_mapping_keeps_its_granter_split_before_the_first_retry() {
     let (mut core, dir) = fixture().await;
     let token = seed_split(&core).await;
-    let env = std::collections::BTreeMap::from([
-        ("SCP_OBJECTIVES_URL".into(), "http://127.0.0.1:1".into()),
-        (
-            "SCP_OBJECTIVES_SECRET_FILE".into(),
-            dir.join("absent").to_string_lossy().into_owned(),
-        ),
-    ]);
-    scp_broker::objectives::configure(&mut core, &env, None)
-        .await
-        .expect("external home");
+    configure_provider(&mut core, &dir).await;
     let shared = Arc::new(tokio::sync::Mutex::new(core));
     // Keep the core locked so the first attempt cannot sync principals or queue a retry.
     let mut core = shared.lock().await;
