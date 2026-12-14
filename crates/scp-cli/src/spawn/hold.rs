@@ -49,7 +49,7 @@ pub fn idle_seconds(value: &str) -> Result<f64, Fail> {
 /// the harness `command` runs, when spawn can resume its session
 pub fn resumable(command: &[String]) -> Option<&'static str> {
     let name = basename(command.get(program_at(command))?);
-    ["codex", "agy", "grok", "muse"]
+    ["codex", "agy", "grok", "muse", "kimi"]
         .into_iter()
         .find(|harness| *harness == name)
 }
@@ -57,7 +57,10 @@ pub fn resumable(command: &[String]) -> Option<&'static str> {
 struct ResumeSpec {
     refused: &'static [&'static str],
     prompt: &'static [&'static str],
+    /// in pairs of aliases
     ids: &'static [&'static str],
+    /// the valued flags only a turn that opens the conversation takes
+    opens: &'static [&'static str],
 }
 
 const AGY: ResumeSpec = ResumeSpec {
@@ -71,15 +74,31 @@ const AGY: ResumeSpec = ResumeSpec {
     ],
     prompt: &["-p", "--print", "--prompt"],
     ids: &["--conversation"],
+    opens: &[],
 };
 
 const GROK: ResumeSpec = ResumeSpec {
     refused: &["-c", "--continue", "--fork-session"],
     prompt: &["-p", "--single", "--prompt-file", "--prompt-json"],
     ids: &["-s", "--session-id", "-r", "--resume"],
+    opens: &[],
 };
 
-/// a headless agy or grok command as `swarm agy` and `swarm grok` read its arguments
+const KIMI: ResumeSpec = ResumeSpec {
+    refused: &["-c", "--continue", "-C"],
+    prompt: &["-p", "--prompt"],
+    ids: &["-S", "--session", "-r", "--resume"],
+    opens: &[
+        "--agent",
+        "--agent-file",
+        "--environment",
+        "--environment-cwd",
+        "-w",
+        "--worktree",
+    ],
+};
+
+/// a headless agy, grok or kimi command as its launcher reads its arguments
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResumeWords {
     /// the first turn's arguments when they hold a prompt
@@ -88,6 +107,7 @@ pub struct ResumeWords {
     pub base: Vec<String>,
     /// the conversation to resume, when known before a turn ran
     pub id: Option<String>,
+    worktree: bool,
 }
 
 fn given(word: &str, flag: &str) -> bool {
@@ -106,19 +126,40 @@ fn insert(args: &[String], extra: Vec<String>) -> Vec<String> {
     out
 }
 
-/// `resumeLaunch`'s words for `rest`, a harness's own arguments; None for what it refuses
+/// `resumeLaunch`'s words for `rest`, a harness's own arguments.
+/// Returns `None` if `resumeLaunch` refuses them or a kimi command opens a worktree.
 pub fn resume_words(
     harness: &str,
     rest: &[String],
     uuid: impl FnOnce() -> String,
 ) -> Option<ResumeWords> {
-    let spec = if harness == "agy" { &AGY } else { &GROK };
+    parsed_launch(harness, rest, uuid).filter(|words| !words.worktree)
+}
+
+pub(super) fn kimi_worktree(command: &[String]) -> bool {
+    resumable(command) == Some("kimi")
+        && parsed_launch("kimi", &command[program_at(command) + 1..], random_uuid)
+            .is_some_and(|words| words.worktree)
+}
+
+fn parsed_launch(
+    harness: &str,
+    rest: &[String],
+    uuid: impl FnOnce() -> String,
+) -> Option<ResumeWords> {
+    let spec = match harness {
+        "agy" => &AGY,
+        "kimi" => &KIMI,
+        _ => &GROK,
+    };
     if harness == "agy" && rest.first().is_some_and(|w| w == "remote-control") {
         return None;
     }
     let mut base = Vec::new();
     let mut ids: Vec<(&str, String)> = Vec::new();
     let mut prompt = false;
+    let mut opened = false;
+    let mut worktree = false;
     let mut j = 0;
     while j < rest.len() {
         let arg = &rest[j];
@@ -129,7 +170,7 @@ pub fn resume_words(
         if spec.refused.iter().any(|flag| given(arg, flag)) {
             return None;
         }
-        let flags = spec.prompt.iter().chain(spec.ids.iter());
+        let flags = spec.prompt.iter().chain(spec.ids).chain(spec.opens);
         let Some(valued) = flags.copied().find(|flag| given(arg, flag)) else {
             base.push(arg.clone());
             j += 1;
@@ -143,18 +184,30 @@ pub fn resume_words(
         };
         if spec.prompt.contains(&valued) {
             prompt = true;
+        } else if spec.opens.contains(&valued) {
+            opened = true;
+            worktree |= matches!(valued, "-w" | "--worktree");
         } else {
+            if harness == "kimi" && (value.is_empty() || value.starts_with('-')) {
+                return None;
+            }
             ids.retain(|(flag, _)| *flag != valued);
             ids.push((valued, value));
         }
         j += 1;
     }
     let id_of = |flag: &str| ids.iter().find(|(f, _)| *f == flag).map(|(_, v)| v.clone());
-    if harness == "agy" {
-        return Some(ResumeWords {
+    if harness != "grok" {
+        // as kimi reads them: its --session ahead of its --resume, the last given of each
+        let id = spec.ids.chunks(2).find_map(|pair| {
+            let given = ids.iter().rev().find(|(flag, _)| pair.contains(flag));
+            given.map(|(_, value)| value.clone())
+        });
+        return (id.is_none() || !opened).then(|| ResumeWords {
             first: prompt.then(|| rest.to_vec()),
             base,
-            id: id_of("--conversation"),
+            id,
+            worktree,
         });
     }
     let chosen = id_of("-r")
@@ -175,10 +228,11 @@ pub fn resume_words(
         first,
         base,
         id: Some(id),
+        worktree,
     })
 }
 
-/// a headless agy or grok command (a prompt flag, no `--`) as its launch reads it, with the words before its arguments
+/// a headless agy, grok or kimi command (a prompt flag, no `--`) as its launch reads it, with the words before its arguments
 fn headless(
     harness: &str,
     command: &[String],
@@ -214,9 +268,14 @@ pub fn first_run(
     }
 }
 
-/// the session a resumed run of `command` names: codex's from its hooks or its output, agy's from the conversation file, grok's and muse's the one it was given
+/// the session a resumed run of `command` names: codex's from its hooks or its output, agy's and kimi's from the file their hooks report it
+/// in, grok's and muse's the one it was given
 pub fn resume_session(command: &[String], session: Option<&str>) -> Option<String> {
     let session = match (session, resumable(command)) {
+        (session, Some("kimi")) => {
+            let (_, words) = headless("kimi", command, random_uuid)?;
+            session.map(str::to_owned).or(words.id)
+        }
         (None, Some("agy")) => headless("agy", command, random_uuid).and_then(|(_, w)| w.id),
         (session, _) => session.map(str::to_owned),
     };
@@ -239,10 +298,10 @@ pub fn resume_base(command: &[String], session: &str) -> Option<Vec<String>> {
     }
     let (mut out, words) = headless(harness, command, random_uuid)?;
     out.extend(words.base);
-    let flag = if harness == "agy" {
-        "--conversation"
-    } else {
-        "--resume"
+    let flag = match harness {
+        "agy" => "--conversation",
+        "kimi" => "-S",
+        _ => "--resume",
     };
     out.extend([flag.to_owned(), session.to_owned(), "-p".to_owned()]);
     Some(out)
@@ -557,7 +616,7 @@ pub fn woke_by(messages: &[Value]) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// the conversation id agy's hooks wrote to `file`, when it is one
+/// the conversation id a harness's hooks wrote to `file`, when it is one
 pub fn read_conversation(file: Option<&str>) -> Option<String> {
     let bytes = std::fs::read(file?).ok()?;
     let text = String::from_utf8_lossy(&bytes);
@@ -565,9 +624,18 @@ pub fn read_conversation(file: Option<&str>) -> Option<String> {
     session_shaped(id).then(|| id.to_owned())
 }
 
-/// a private directory under the relay's agy directory for one spawn's conversation file
-pub fn agy_conversation_dir(env: &Env) -> std::io::Result<String> {
-    let parent = join(&[&scp_mcp::identity::relay_dir(env), "agy"]);
+/// the variable that names the file a harness's hooks report its conversation in, for the ones that choose their own id
+pub fn reported(harness: &str) -> Option<&'static str> {
+    match harness {
+        "agy" => Some("SCP_AGY_CONVERSATION_FILE"),
+        "kimi" => Some("SCP_KIMI_SESSION_FILE"),
+        _ => None,
+    }
+}
+
+/// a private directory under the relay's directory for `harness` (agy or kimi) for one spawn's conversation file
+pub fn conversation_dir(env: &Env, harness: &str) -> std::io::Result<String> {
+    let parent = join(&[&scp_mcp::identity::relay_dir(env), harness]);
     private_dir(&parent)?;
     let template = std::ffi::CString::new(join(&[&parent, "spawn-XXXXXX"]))?;
     let mut bytes = template.into_bytes_with_nul();

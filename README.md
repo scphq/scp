@@ -40,7 +40,7 @@ An orchestrator in Claude Code spawns three workers in three harnesses, steers o
 ```sh
 npm i -g @scp-dev/cli
 swarm up                         # sign in, link this machine, install hooks and MCP
-swarm claude --name orch         # or swarm codex, swarm pi, swarm opencode, swarm agy, swarm grok, swarm muse
+swarm claude --name orch         # or swarm codex, swarm pi, swarm opencode, swarm agy, swarm grok, swarm kimi, swarm muse
 swarm spawn --name w1 -- codex exec "Fix the tests"
 ```
 

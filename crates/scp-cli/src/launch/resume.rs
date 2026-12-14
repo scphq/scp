@@ -1,4 +1,4 @@
-//! `swarm agy` and `swarm grok`: holds the endpoint and runs one headless turn per batch of new messages, resuming one conversation.
+//! `swarm agy`, `swarm grok` and `swarm kimi`: holds the endpoint and runs one headless turn per batch of new messages, resuming one conversation.
 
 use super::attribute::{Placement, attribute, attributed, validate_under};
 use super::channel::{
@@ -11,8 +11,9 @@ use crate::help;
 use crate::open::{block_on, node_fs_error};
 use crate::setup::hook_cmd::AGY_HOOK_SET;
 use crate::setup::hooks_install::hooks_target;
+use crate::setup::kimi::kimi_hooks;
 use crate::spawn::argv::{messaging_allow, which_on_path};
-use crate::spawn::hold::read_conversation;
+use crate::spawn::hold::{read_conversation, reported};
 use crate::spawn::signals::Listener;
 use crate::spawn::text::{agy_note, hex, random_bytes, random_uuid};
 use crate::{Call, Done, Fail, route, term, usage};
@@ -33,13 +34,19 @@ pub enum Harness {
     #[default]
     Agy,
     Grok,
+    Kimi,
 }
 
 struct Spec {
     bin: &'static str,
     refused: &'static [&'static str],
     prompt: &'static [&'static str],
+    /// in pairs of aliases
     ids: &'static [&'static str],
+    /// the valued flags only a turn that opens the conversation takes
+    opens: &'static [&'static str],
+    /// the flag that resumes the conversation by id
+    resume: &'static str,
 }
 
 const AGY: Spec = Spec {
@@ -54,6 +61,8 @@ const AGY: Spec = Spec {
     ],
     prompt: &["-p", "--print", "--prompt"],
     ids: &["--conversation"],
+    opens: &[],
+    resume: "--conversation",
 };
 
 const GROK: Spec = Spec {
@@ -61,6 +70,24 @@ const GROK: Spec = Spec {
     refused: &["-c", "--continue", "--fork-session"],
     prompt: &["-p", "--single", "--prompt-file", "--prompt-json"],
     ids: &["-s", "--session-id", "-r", "--resume"],
+    opens: &[],
+    resume: "--resume",
+};
+
+const KIMI: Spec = Spec {
+    bin: "SCP_KIMI_BIN",
+    refused: &["-c", "--continue", "-C"],
+    prompt: &["-p", "--prompt"],
+    ids: &["-S", "--session", "-r", "--resume"],
+    opens: &[
+        "--agent",
+        "--agent-file",
+        "--environment",
+        "--environment-cwd",
+        "-w",
+        "--worktree",
+    ],
+    resume: "-S",
 };
 
 impl Harness {
@@ -68,6 +95,7 @@ impl Harness {
         match self {
             Harness::Agy => "agy",
             Harness::Grok => "grok",
+            Harness::Kimi => "kimi",
         }
     }
 
@@ -75,11 +103,12 @@ impl Harness {
         match self {
             Harness::Agy => &AGY,
             Harness::Grok => &GROK,
+            Harness::Kimi => &KIMI,
         }
     }
 }
 
-/// `swarm agy` or `swarm grok` as parsed
+/// `swarm agy`, `swarm grok` or `swarm kimi` as parsed
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ResumeLaunch {
     pub harness: Harness,
@@ -124,12 +153,17 @@ fn given<'a>(arg: &str, flags: impl IntoIterator<Item = &'a &'static str>) -> Op
 }
 
 fn refusal(harness: &str, flag: &str) -> Fail {
+    if harness == "kimi" {
+        return usage(format!(
+            "{CLI_NAME} kimi: {flag} continues the directory's latest session, which can change before the turn starts; pass -S <id>"
+        ));
+    }
     usage(format!(
         "{CLI_NAME} {harness}: {flag} is not supported: nothing local starts a turn in an interactive {harness} session; run plain {harness} for that"
     ))
 }
 
-/// the launch of `swarm agy` or `swarm grok`: leading launcher flags, then the harness's own arguments
+/// the launch of `swarm agy`, `swarm grok` or `swarm kimi`: leading launcher flags, then the harness's own arguments
 pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<ResumeLaunch, Fail> {
     let word = harness.name();
     let mut parsed = ResumeLaunch {
@@ -183,6 +217,7 @@ pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<Res
     let spec = harness.spec();
     let mut base: Vec<String> = Vec::new();
     let mut ids: Vec<(&str, String)> = Vec::new();
+    let mut opens: Vec<String> = Vec::new();
     let mut prompt = false;
     let mut j = 0;
     while let Some(arg) = rest.get(j) {
@@ -193,7 +228,8 @@ pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<Res
         if let Some(flag) = given(arg, spec.refused) {
             return Err(refusal(word, flag));
         }
-        let Some(valued) = given(arg, spec.prompt.iter().chain(spec.ids)) else {
+        let flags = spec.prompt.iter().chain(spec.ids).chain(spec.opens);
+        let Some(valued) = given(arg, flags) else {
             base.push(arg.clone());
             j += 1;
             continue;
@@ -204,11 +240,23 @@ pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<Res
         } else {
             Some(arg[valued.len() + 1..].to_owned())
         };
+        if harness == Harness::Kimi
+            && spec.ids.contains(&valued)
+            && value
+                .as_deref()
+                .is_none_or(|id| id.is_empty() || id.starts_with('-'))
+        {
+            return Err(usage(format!(
+                "{CLI_NAME} kimi: {valued} needs the session id"
+            )));
+        }
         let Some(value) = value else {
             return Err(usage(format!("{CLI_NAME} {word} {valued} takes a value")));
         };
         if spec.prompt.contains(&valued) {
             prompt = true;
+        } else if spec.opens.contains(&valued) {
+            opens.extend([valued.to_owned(), value]);
         } else {
             ids.retain(|(flag, _)| *flag != valued);
             ids.push((valued, value));
@@ -231,13 +279,22 @@ pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<Res
     }
     parsed.env = clean;
     parsed.base = base;
-    if harness == Harness::Agy {
-        let id = id_of("--conversation");
+    if harness != Harness::Grok {
+        // as kimi reads them: its --session ahead of its --resume, the last given of each
+        let id = spec.ids.chunks(2).find_map(|pair| {
+            let given = ids.iter().rev().find(|(flag, _)| pair.contains(flag));
+            given.map(|(_, value)| value.clone())
+        });
+        if let (Some(_), Some(flag)) = (&id, opens.first()) {
+            return Err(usage(format!(
+                "{CLI_NAME} {word}: {flag} does not go with a session to resume: it keeps the agent, environment and worktree it started with"
+            )));
+        }
         parsed.first = prompt.then(|| rest.to_vec());
-        parsed.opening = id
-            .iter()
-            .flat_map(|id| ["--conversation".to_owned(), id.clone()])
-            .collect();
+        parsed.opening = match &id {
+            Some(id) => vec![spec.resume.to_owned(), id.clone()],
+            None => opens,
+        };
         parsed.id = id;
         return Ok(parsed);
     }
@@ -265,10 +322,7 @@ pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<Res
 pub fn turn_argv(launch: &ResumeLaunch, text: &str, id: Option<&str>) -> Vec<String> {
     let mut added = match id {
         None => launch.opening.clone(),
-        Some(id) if launch.harness == Harness::Agy => {
-            vec!["--conversation".to_owned(), id.to_owned()]
-        }
-        Some(id) => vec!["--resume".to_owned(), id.to_owned()],
+        Some(id) => vec![launch.harness.spec().resume.to_owned(), id.to_owned()],
     };
     added.extend(["-p".to_owned(), text.to_owned()]);
     added.extend_from_slice(&launch.extra);
@@ -293,6 +347,26 @@ pub fn agy_hooks_problem(env: &Env, cwd: &str) -> Option<String> {
     }
     Some(format!(
         "{CLI_NAME} agy: agy has no {CLI_NAME} hooks, so it cannot report the conversation to resume; run {CLI_NAME} setup --write"
+    ))
+}
+
+/// the error that stops `swarm kimi` when Kimi's config holds none of the swarm hooks
+pub fn kimi_hooks_problem(env: &Env, cwd: &str) -> Option<String> {
+    let ours = |rule: &Json| {
+        let Some(Json::Str(command)) = rule.get("command") else {
+            return false;
+        };
+        let words: Vec<&str> = command.split(' ').collect();
+        words.windows(2).any(|pair| pair == ["hook", "kimi"])
+    };
+    let hooks = std::fs::read(hooks_target("kimi", "user", env, cwd))
+        .ok()
+        .and_then(|bytes| kimi_hooks(&String::from_utf8_lossy(&bytes)).ok());
+    if hooks.is_some_and(|hooks| hooks.iter().any(ours)) {
+        return None;
+    }
+    Some(format!(
+        "{CLI_NAME} kimi: kimi has no {CLI_NAME} hooks, so it cannot report the session to resume; run {CLI_NAME} setup --write"
     ))
 }
 
@@ -388,14 +462,18 @@ impl Run {
             return;
         }
         self.opened.set(true);
-        if self.launch.harness == Harness::Agy
-            && let Some(id) = read_conversation(self.file.as_deref())
-        {
+        if let Some(id) = read_conversation(self.file.as_deref()) {
             *self.id.borrow_mut() = Some(id);
         }
         if self.id.borrow().is_none() {
+            let word = self.word();
+            let what = if self.launch.harness == Harness::Kimi {
+                "session"
+            } else {
+                "conversation"
+            };
             term::err(&format!(
-                "{CLI_NAME} agy: agy's {CLI_NAME} hooks did not report the conversation, so it cannot be resumed; run {CLI_NAME} setup --write"
+                "{CLI_NAME} {word}: {word}'s {CLI_NAME} hooks did not report the {what}, so it cannot be resumed. Run {CLI_NAME} setup --write, or {CLI_NAME} daemon restart if the broker is older than this CLI"
             ));
             self.latch.finish(1);
             return;
@@ -472,10 +550,7 @@ async fn launch(
     bin: String,
 ) -> Done {
     let word = harness.name();
-    let resume = matches!(
-        parsed.opening.first().map(String::as_str),
-        Some("--resume" | "--conversation")
-    );
+    let resume = parsed.opening.first().map(String::as_str) == Some(harness.spec().resume);
     let placement = Placement {
         name: parsed.name.as_deref(),
         root: parsed.root,
@@ -502,8 +577,9 @@ async fn launch(
         )));
     }
     let broker = relay_dir(&run_env);
-    let dir = if harness == Harness::Agy {
-        let parent = join(&[&broker, "agy"]);
+    let variable = reported(word);
+    let dir = if variable.is_some() {
+        let parent = join(&[&broker, word]);
         let fail = |syscall: &'static str, path: String| {
             move |error: std::io::Error| {
                 Fail::Call(CallError::Io(node_fs_error(&error, syscall, &path)))
@@ -517,8 +593,8 @@ async fn launch(
         None
     };
     let file = dir.as_ref().map(|dir| join(&[dir, "conversation"]));
-    if let Some(file) = &file {
-        run_env.insert("SCP_AGY_CONVERSATION_FILE".into(), file.clone());
+    if let (Some(variable), Some(file)) = (variable, &file) {
+        run_env.insert(variable.into(), file.clone());
     }
     let id = launch.id.clone();
     let run = Rc::new(Run {
@@ -541,10 +617,10 @@ async fn launch(
         ChannelSetup {
             connect: broker_connect(&broker, call.env),
             claim,
-            wake: if harness == Harness::Agy {
-                "agy-resume"
-            } else {
-                "grok-resume"
+            wake: match harness {
+                Harness::Agy => "agy-resume",
+                Harness::Grok => "grok-resume",
+                Harness::Kimi => "kimi-resume",
             },
             env: run_env,
             log: Rc::new(term::err),
@@ -590,6 +666,7 @@ fn command(call: &Call, harness: Harness, args: &[String]) -> Done {
         return help::show_text(match harness {
             Harness::Agy => help::AGY,
             Harness::Grok => help::GROK,
+            Harness::Kimi => help::KIMI,
         });
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -622,6 +699,11 @@ fn command(call: &Call, harness: Harness, args: &[String]) -> Done {
             term::err(&note);
         }
     }
+    if harness == Harness::Kimi
+        && let Some(problem) = kimi_hooks_problem(&env, &cwd)
+    {
+        return Err(usage(problem));
+    }
     block_on(launch(call, harness, args, &env, &cwd, parsed, bin))?
 }
 
@@ -631,6 +713,10 @@ pub fn agy(call: &Call, args: &[String]) -> Done {
 
 pub fn grok(call: &Call, args: &[String]) -> Done {
     command(call, Harness::Grok, args)
+}
+
+pub fn kimi(call: &Call, args: &[String]) -> Done {
+    command(call, Harness::Kimi, args)
 }
 
 #[cfg(test)]
@@ -660,6 +746,120 @@ mod tests {
         let given = resume_launch(Harness::Agy, &w(&["--conversation=c9"]), &env).unwrap();
         assert_eq!(given.opening, w(&["--conversation", "c9"]));
         assert_eq!(given.id.as_deref(), Some("c9"));
+    }
+
+    #[test]
+    fn kimi_takes_its_agent_on_the_opening_turn_and_resumes_by_session_alone() {
+        let env = Env::new();
+        let parsed = resume_launch(
+            Harness::Kimi,
+            &w(&["-m", "m", "--agent", "rev", "--agent-file=a.md", "-p", "hi"]),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.first,
+            Some(w(&[
+                "-m",
+                "m",
+                "--agent",
+                "rev",
+                "--agent-file=a.md",
+                "-p",
+                "hi"
+            ]))
+        );
+        assert_eq!(parsed.base, w(&["-m", "m"]));
+        assert_eq!(parsed.id, None);
+        assert_eq!(
+            turn_argv(&parsed, "go", None),
+            w(&[
+                "-m",
+                "m",
+                "--agent",
+                "rev",
+                "--agent-file",
+                "a.md",
+                "-p",
+                "go"
+            ])
+        );
+        assert_eq!(
+            turn_argv(&parsed, "go", Some("session_1")),
+            w(&["-m", "m", "-S", "session_1", "-p", "go"])
+        );
+        for flag in ["-S", "--session", "-r", "--resume"] {
+            let given = resume_launch(Harness::Kimi, &w(&[flag, "s9", "--auto"]), &env).unwrap();
+            assert_eq!(given.id.as_deref(), Some("s9"));
+            assert_eq!(
+                turn_argv(&given, "go", None),
+                w(&["--auto", "-S", "s9", "-p", "go"])
+            );
+        }
+        for (args, id) in [
+            (w(&["-S", "a", "--session", "b"]), "b"),
+            (w(&["-S", "a", "--resume=b", "-r", "c"]), "a"),
+            (w(&["-r", "b", "--resume", "c"]), "c"),
+        ] {
+            let given = resume_launch(Harness::Kimi, &args, &env).unwrap();
+            assert_eq!(given.id.as_deref(), Some(id));
+        }
+        for flag in ["-c", "--continue", "-C"] {
+            assert_eq!(
+                resume_launch(Harness::Kimi, &w(&[flag]), &env),
+                Err(usage(format!(
+                    "{CLI_NAME} kimi: {flag} continues the directory's latest session, which can change before the turn starts; pass -S <id>"
+                )))
+            );
+        }
+        for flag in ["-S", "--session", "-r", "--resume"] {
+            for args in [w(&[flag]), w(&[flag, "-p", "hi"]), vec![format!("{flag}=")]] {
+                assert_eq!(
+                    resume_launch(Harness::Kimi, &args, &env),
+                    Err(usage(format!(
+                        "{CLI_NAME} kimi: {flag} needs the session id"
+                    )))
+                );
+            }
+        }
+        assert!(matches!(
+            resume_launch(Harness::Kimi, &w(&["-S", "a", "--agent", "rev"]), &env),
+            Err(Fail::Usage(message)) if message.contains("does not go with a session to resume")
+        ));
+    }
+
+    #[test]
+    fn kimi_takes_a_worktree_only_on_the_opening_turn() {
+        let env = Env::new();
+        for args in [
+            w(&["-w", "wt1", "-p", "hi"]),
+            w(&["-w=wt1", "-p", "hi"]),
+            w(&["--worktree", "wt1", "-p", "hi"]),
+            w(&["--worktree=wt1", "-p", "hi"]),
+        ] {
+            let parsed = resume_launch(Harness::Kimi, &args, &env).unwrap();
+            assert_eq!(parsed.first, Some(args));
+            assert_eq!(
+                turn_argv(&parsed, "msg", Some("session_1")),
+                w(&["-S", "session_1", "-p", "msg"])
+            );
+        }
+        let parsed = resume_launch(Harness::Kimi, &w(&["-w", "wt1"]), &env).unwrap();
+        assert_eq!(parsed.first, None);
+        assert_eq!(
+            turn_argv(&parsed, "msg", None),
+            w(&["-w", "wt1", "-p", "msg"])
+        );
+        assert_eq!(
+            turn_argv(&parsed, "next", Some("session_1")),
+            w(&["-S", "session_1", "-p", "next"])
+        );
+        assert_eq!(
+            resume_launch(Harness::Kimi, &w(&["-w", "wt1", "-S", "s9"]), &env),
+            Err(usage(format!(
+                "{CLI_NAME} kimi: -w does not go with a session to resume: it keeps the agent, environment and worktree it started with"
+            )))
+        );
     }
 
     #[test]

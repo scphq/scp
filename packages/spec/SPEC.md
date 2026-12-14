@@ -943,7 +943,7 @@ Payload shrink is deterministic. Measure the UTF-8 byte length of the encoded re
 HOOK_ENV is the JSON array in `schema/broker/hook-env.json`:
 
 ```json
-["ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_BG_SOURCE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_IS_COWORK", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_KIND", "CLAUDE_CODE_WORKSPACE_HOST_PATHS", "CLAUDE_CONFIG_DIR", "CLAUDE_PID", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "GROK_HOOK_EVENT", "GROK_SESSION_ID", "HOME", "KIMI_CODE_SESSION_ID", "MUSE_SESSION_ID", "OPENCODE", "OPENCODE_PID", "PATH", "PWD", "SCP_AGY_CONVERSATION_FILE", "SCP_CODEX_THREAD", "SCP_DIR", "SCP_GRANT", "SCP_HARNESS", "SCP_HARNESS_DETECT", "SCP_HARNESS_PID", "SCP_HOOK_DEADLINE_MS", "SCP_HOOK_ORIGIN", "SCP_LABELS", "SCP_NAME", "SCP_PARENT", "SCP_PUSH_WAIT", "SCP_SESSION", "SCP_SHIM_BINDING", "SCP_TLDR_EVERY", "SCP_TRANSPORT", "SCP_UNDER", "SCP_WAKE", "XDG_CONFIG_HOME", "XDG_STATE_HOME"]
+["ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDECODE", "CLAUDE_BG_SOURCE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_IS_COWORK", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_KIND", "CLAUDE_CODE_WORKSPACE_HOST_PATHS", "CLAUDE_CONFIG_DIR", "CLAUDE_PID", "CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "GROK_HOOK_EVENT", "GROK_SESSION_ID", "HOME", "KIMI_CODE_SESSION_ID", "MUSE_SESSION_ID", "OPENCODE", "OPENCODE_PID", "PATH", "PWD", "SCP_AGY_CONVERSATION_FILE", "SCP_CODEX_THREAD", "SCP_DIR", "SCP_GRANT", "SCP_HARNESS", "SCP_HARNESS_DETECT", "SCP_HARNESS_PID", "SCP_HOOK_DEADLINE_MS", "SCP_HOOK_ORIGIN", "SCP_KIMI_SESSION_FILE", "SCP_LABELS", "SCP_NAME", "SCP_OBJ_CHAT", "SCP_PARENT", "SCP_PUSH_WAIT", "SCP_SESSION", "SCP_SHIM_BINDING", "SCP_TLDR_EVERY", "SCP_TRANSPORT", "SCP_UNDER", "SCP_WAKE", "XDG_CONFIG_HOME", "XDG_STATE_HOME"]
 ```
 
 This RPC grants nothing beyond a transient hook claim with the same derived data (sections 6.6 and 17.2). The outer observer remains unbound. Paths supplied by the client may be read only as regular files owned by the broker's uid. Writes MUST stay inside the broker's own state or configuration directories.
@@ -1246,7 +1246,7 @@ A broker MAY load a policy document with the schema below. Where the document li
   | `opencode-plugin` | An OpenCode plugin's waiter. |
   | `codex-app-server` | A launcher driving the Codex app server. |
   | `claude-inbox` | The message is queued on the Claude Code session's own inbox socket. |
-  | `agy-resume`, `grok-resume` | A launcher runs a headless turn that resumes the conversation. |
+  | `agy-resume`, `grok-resume`, `kimi-resume` | A launcher runs a headless turn that resumes the conversation. |
   | `muse-serve` | A launcher driving a Muse server session. |
   | `t3code` | A launcher driving a T3 Code session. |
   | `spawn-resume` | A spawn holding its exited worker runs a resumed run of the worker's session (section 9.5). |

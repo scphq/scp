@@ -397,6 +397,9 @@
               "const": "grok-resume"
             },
             {
+              "const": "kimi-resume"
+            },
+            {
               "const": "muse-serve"
             },
             {
@@ -1295,6 +1298,9 @@
                     "const": "grok-resume"
                   },
                   {
+                    "const": "kimi-resume"
+                  },
+                  {
                     "const": "muse-serve"
                   },
                   {
@@ -1428,6 +1434,9 @@
                   },
                   {
                     "const": "grok-resume"
+                  },
+                  {
+                    "const": "kimi-resume"
                   },
                   {
                     "const": "muse-serve"
@@ -1712,6 +1721,9 @@
         },
         {
           "const": "grok-resume"
+        },
+        {
+          "const": "kimi-resume"
         },
         {
           "const": "muse-serve"

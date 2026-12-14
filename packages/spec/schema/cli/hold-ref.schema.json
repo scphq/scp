@@ -6,7 +6,7 @@
   "type": "object",
   "required": ["harness", "session", "cwd", "argv", "idle_s", "parent"],
   "properties": {
-    "harness": { "enum": ["codex", "agy", "grok", "muse"] },
+    "harness": { "enum": ["codex", "agy", "grok", "muse", "kimi"] },
     "session": { "$ref": "common.schema.json#/$defs/LaunchSession" },
     "cwd": { "$ref": "common.schema.json#/$defs/AbsolutePath" },
     "argv": { "description": "the resumed run's words before its prompt; the program's basename is the harness", "$ref": "common.schema.json#/$defs/Words" },

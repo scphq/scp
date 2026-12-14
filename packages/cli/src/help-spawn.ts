@@ -18,17 +18,18 @@ export const SPAWN_HELP = `${CLI_NAME} spawn [flags] [--] <harness cmd...>: run 
   --via R               start it on another machine through runner R (runners.json, see help --all)
 The command starts after -- or at the first word that is not one of these flags.
 
-It returns at once, printing the worker's name and its runner's pid: do not background it (no &, no
-run_in_background). A failure before the harness starts (bad flags, a refused grant, no such harness) fails the
-spawn itself. Stops await worker messages (hooks install --push-wait, default 600 s) except on Kimi.
+--bg prints the worker's name and runner pid at once, so do not background it (no &, no run_in_background).
+Bad flags, a refused grant or a missing harness fail the spawn. Stops await worker messages (hooks install
+--push-wait, default 600 s) except on Kimi.
 Handback: when the harness exits you get its exit code and its reply, cleaned and redacted (a claude -p worker:
 all its replies since its prompt, from its transcript; other harnesses: their final output), and each of your
 messages it never applied as steer not applied: <text>. A worker that never joined, exited non-zero or left no
 output adds its last ${LIMITS.stderrBytes / 1024} KB of stderr.
 Steer: ${CLI_NAME} send <name> <text>; a claude -p or codex exec prompt gets a note naming you and your steer key.
 A codex exec worker that exited before a late steer is resumed with it (codex exec resume, at most twice).
-A codex exec, agy -p, grok -p or muse exec worker stays resumable: a message resumes its session (--idle S, detached
-600 s, then one with a parent hibernates unless --no-durable; ${CLI_NAME} end <name> lets it go).
+Messages resume codex exec, muse exec and agy/grok/kimi -p workers. Kimi with -w/--worktree runs once.
+After --idle S (detached default 600 s), a held worker with a parent hibernates unless you pass --no-durable.
+${CLI_NAME} end <name> lets a worker go.
 Harnesses: codex gets -c overrides that hand it the grant (also behind env, timeout, nohup or nice); a ${CLI_NAME}
 command from its workspace-write sandbox needs -c sandbox_workspace_write.network_access=true. codex exec
 gets --skip-git-repo-check outside a git repo, and with its prompt in argv piped stdin only under --fg. Workers

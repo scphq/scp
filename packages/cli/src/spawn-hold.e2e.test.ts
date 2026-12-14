@@ -74,8 +74,8 @@ while (existsSync(REC + ".gate") && !existsSync(REC + ".go" + run)) await Bun.sl
 console.log("run " + run + " done")
 `
 
-/** a stand-in for headless agy, grok or muse exec: it records its arguments, reports agy's conversation through agy's hook, and asks its own shim who it is */
-const fakeTurn = (harness: "agy" | "grok" | "muse", log: string) => `
+/** a stand-in for headless agy, grok, kimi or muse exec: it records its arguments, reports agy's conversation and kimi's session through their hooks, and asks its own shim who it is */
+const fakeTurn = (harness: "agy" | "grok" | "kimi" | "muse", log: string) => `
 import { appendFileSync } from "node:fs"
 import { spawn, spawnSync } from "node:child_process"
 const args = process.argv.slice(2)
@@ -84,6 +84,13 @@ if (${JSON.stringify(harness)} === "agy") {
   const at = args.indexOf("--conversation")
   spawnSync(process.execPath, ["--no-env-file", cli, "hook", "agy", "SessionStart"], {
     input: JSON.stringify({ conversationId: at < 0 ? "conv-1" : args[at + 1], workspacePaths: [process.cwd()] }),
+    stdio: ["pipe", "ignore", "ignore"],
+  })
+}
+if (${JSON.stringify(harness)} === "kimi") {
+  const at = args.indexOf("-S")
+  spawnSync(process.execPath, ["--no-env-file", cli, "hook", "kimi"], {
+    input: JSON.stringify({ hook_event_name: "SessionStart", session_id: at < 0 ? "session_1" : args[at + 1], cwd: process.cwd() }),
     stdio: ["pipe", "ignore", "ignore"],
   })
 }
@@ -118,7 +125,7 @@ async function fixture() {
   writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} --no-env-file ${JSON.stringify(join(root, "fake-codex.ts"))} "$@"\n`)
   chmodSync(join(bin, "codex"), 0o755)
   const turns = join(root, "turns.jsonl")
-  for (const harness of ["agy", "grok", "muse"] as const) {
+  for (const harness of ["agy", "grok", "kimi", "muse"] as const) {
     writeFileSync(join(root, `fake-${harness}.ts`), fakeTurn(harness, turns))
     writeFileSync(
       join(bin, harness),
@@ -351,6 +358,38 @@ test("a grok -p worker is durable: its ref leaves out the allow rules launch add
   await f.lead.request("spawn_end", { endpoint: "hg" })
 })
 
+test("a kimi worktree worker runs once and tells its spawner why it cannot resume", async () => {
+  const f = await fixture()
+  const runner = f.spawn("--idle", "60", "--name", "kw", "--", "kimi", "-w", "wt1", "-p", "hi")
+  expect((await f.next("kw")).body.text).toBe(
+    "worker local/kw finished (exit 0)\n\nturn done\n\nnot resumable: with -w/--worktree, Kimi runs its hooks in a different directory from the spawn runner",
+  )
+  await waitFor(() => !alive(runner), 10_000, "the worktree runner to exit")
+  expect(await f.view("kw")).toMatchObject({ wake: null, presence: "offline", status: { state: "done" } })
+  expect(f.turns()).toEqual([{ args: ["-w", "wt1", "-p", "hi"], address: "local/kw" }])
+})
+
+test("a durable kimi -p worker resumes the session its hook reported when a message wakes it", async () => {
+  const f = await fixture()
+  const runner = f.spawn("--durable", "--idle", "2", "--name", "kd", "--", "kimi", "-m", "opus", "-p", "remember HERON")
+  expect((await f.next("kd")).body.text).toEndWith("local/kd stays resumable: message it to resume its session")
+  await waitFor(() => !alive(runner), 15_000, "the kimi runner to hibernate and exit")
+  expect(await f.view("kd")).toMatchObject({ presence: "hibernated", wake: "hook:spawn", revivable: true })
+
+  const steer = await f.lead.request<{ id: string }>("send", { to: "kd", body: "the codeword?" })
+  const back = await f.next("kd")
+  expect(back.body.text).toBe("worker local/kd finished (exit 0)\n\nturn done")
+  expect(back.reply_to).toBe(steer.id)
+  const [first, woken] = f.turns()
+  expect(first).toEqual({ args: ["-m", "opus", "-p", "remember HERON"], address: "local/kd" })
+  expect(woken!.address).toBe("local/kd")
+  expect(woken!.args.slice(0, -1)).toEqual(["-m", "opus", "-S", "session_1", "-p"])
+  const prompt = woken!.args.at(-1)!
+  expect(prompt.match(/<relay-message /g)).toHaveLength(1)
+  expect(prompt).toContain(">\nthe codeword?\n</relay-message>")
+  await f.lead.request("spawn_end", { endpoint: "kd" })
+})
+
 test("a woken durable worker ended during its run still hands that run back, then stays let go", async () => {
   const f = await fixture()
   f.gate()
@@ -409,7 +448,7 @@ test("--durable refuses a command it cannot resume, and --idle takes seconds, du
   expect(f.runs()).toEqual([])
 })
 
-test("headless agy and grok workers stay resumable: a message resumes the conversation agy's hook reported, or the session grok was given", async () => {
+test("headless agy, grok and kimi workers stay resumable: a message resumes the conversation agy's or kimi's hook reported, or the session grok was given", async () => {
   const f = await fixture()
   const agy = f.spawn("--idle", "60", "--name", "ga", "--", "agy", "-p", "hi")
   await f.next("ga")
@@ -440,6 +479,19 @@ test("headless agy and grok workers stay resumable: a message resumes the conver
   expect([opened!.address, again!.address]).toEqual(["local/gk", "local/gk"])
   await f.lead.request("spawn_end", { endpoint: "gk" })
   await waitFor(() => !alive(grok), 10_000, "grok's runner to exit")
+
+  const kimi = f.spawn("--idle", "60", "--name", "km", "--", "kimi", "--agent", "rev", "-p", "hi")
+  await f.next("km")
+  await until(async () => (await f.view("km"))?.wake === "spawn-resume", 10_000, "kimi's hold")
+  await f.lead.request("send", { to: "km", body: "kimi again" })
+  await f.next("km")
+  const [began, went] = f.turns().slice(4)
+  expect(began).toEqual({ args: ["--agent", "rev", "-p", "hi"], address: "local/km" })
+  expect(went!.args.slice(0, 3)).toEqual(["-S", "session_1", "-p"])
+  expect(went!.args[3]).toContain("kimi again")
+  expect(went!.address).toBe("local/km")
+  await f.lead.request("spawn_end", { endpoint: "km" })
+  await waitFor(() => !alive(kimi), 10_000, "kimi's runner to exit")
 })
 
 test("a muse exec worker, whose shim gets no SCP_* variables, stays resumable as itself: a message resumes it with exec --session-id, durably too", async () => {
