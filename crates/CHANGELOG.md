@@ -1,5 +1,19 @@
 # scp-relay
 
+## 2.1.1
+
+### Patch Changes
+
+- 1379c2d: Peers see the latest session state after a reconnect, and the native broker keeps queued local delivery events across a relink. Both brokers honor longer and unlimited history windows for offline sessions. If extended history exceeds the hub's endpoint limit, the broker retries with one day of history and keeps that window across reconnects until the limit increases. Retired sessions stop advertising broker wakes to peers even if they aged out while disconnected. Their local wake settings stay unchanged.
+- ac692d5: The Rust relay now finishes sending an Objectives ask or releasing a held ask if the caller stops waiting. Recipients get the live request, their replies link to the ask, and retries with the same client ID return the original result without sending again.
+- 8d91238: An Objectives chat turn or ask now saves its identifying details with the message, including when a judge releases it. A storage failure can no longer leave an untagged turn that the chat launcher skips. A hold missing its Objectives record can still be refused or expire.
+
+  The broker and hub retry failed live Objectives notifications without repeating completed ones. They log and drop an entry only after 20 failures at least one second apart. The hub retries each recipient independently, so a failed route cannot hold up other recipients. New requests do not delay a pending hub retry. The native broker skips pending retries during shutdown.
+
+  The hosted relay retries failed live deliveries, dashboard events and chat messages, and chat starts and stops, at most once per second, logging and dropping each notification after 20 failures. It retried only dashboard updates, and only twice.
+
+- ef92dc6: The Rust relay maps org-item spawn grants for broker bridges, with grant receipts in the objectives engine.
+
 ## 2.1.0
 
 ### Minor Changes

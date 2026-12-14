@@ -1,5 +1,33 @@
 # @scp-dev/relay
 
+## 0.10.0
+
+### Minor Changes
+
+- c901397: Hosted and embedded TypeScript hubs now support independent review before Done. A member and the agents on all machines they bind share one identity for review. Removing and rejoining an organization invalidates outstanding reviews bound to the old membership.
+
+  Upgrade every writer before enabling required review. SQLite hubs install persistent guards against older writers, and enabling review permanently fences clients of engines without review support. Request fresh review after a downgrade.
+
+### Patch Changes
+
+- Updated dependencies [1379c2d]
+- Updated dependencies [c3f48b3]
+- Updated dependencies [572a67f]
+- Updated dependencies [29431f3]
+- Updated dependencies [535bc05]
+- Updated dependencies [e187f9c]
+- Updated dependencies [375ce6b]
+- Updated dependencies [937a06e]
+- Updated dependencies [f3cdbc3]
+- Updated dependencies [86d94ad]
+- Updated dependencies [6f3d9ab]
+- Updated dependencies [5ec6160]
+- Updated dependencies [8d91238]
+- Updated dependencies [c901397]
+- Updated dependencies [a49368d]
+  - @scp-dev/hub@0.20.0
+  - @scp-dev/core@0.26.0
+
 ## 0.9.2
 
 ### Patch Changes
