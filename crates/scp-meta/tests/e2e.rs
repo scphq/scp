@@ -1830,8 +1830,9 @@ fn a_resize_nothing_drew_before_the_answer_was_due_calls_it_off() {
     });
 }
 
-/// an input read before the answer came due but still waiting for the loop when the deadline passes is handled first, and calls the
-/// answer off: a chord read 400 ms ago and a scroll key read now reach the loop together, so the answer is already due behind it
+/// an input read inside the quiet window but reaching the loop only after the deadline is handled first, and calls the answer off: a
+/// chord read 400 ms ago and a scroll key read 300 ms ago reach the loop together, the answer already due behind them (which branch
+/// the loop takes first is left to it here; `app`'s `an_answer_due_waits_for_an_input_already_queued` runs the timer's side alone)
 #[test]
 fn an_input_waiting_when_the_answer_falls_due_is_handled_first() {
     let relay = Relay::start(Limits::default(), None);
@@ -1846,7 +1847,11 @@ fn an_input_waiting_when_the_answer_falls_due_is_handled_first() {
                 KeyModifiers::CONTROL,
                 now - Duration::from_millis(400),
             );
-            meta.send(KeyCode::Down, KeyModifiers::NONE, now);
+            meta.send(
+                KeyCode::Down,
+                KeyModifiers::NONE,
+                now - Duration::from_millis(300),
+            );
             let waited = tokio::time::timeout(Duration::from_millis(300), &mut asked).await;
             assert!(waited.is_err(), "the hook printed {waited:?}");
         }

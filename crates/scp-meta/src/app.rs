@@ -550,6 +550,28 @@ fn answer_prompt(
     }
 }
 
+/// the answer due by `clock`, unless an input read before it still waits in `events`, which is handled first and calls it off, or the
+/// terminal no longer has the size of the frame last flushed
+fn answer_due<B: Backend>(
+    terminal: &Terminal<B>,
+    laid: Option<Rect>,
+    events: &mpsc::UnboundedReceiver<Input>,
+    link: &Link,
+    operator: Option<&Rc<Client>>,
+    model: &mut Model,
+    clock: u64,
+) {
+    if model.due_at().is_none_or(|at| at > clock) || !events.is_empty() {
+        return;
+    }
+    if !same_size(terminal, laid) {
+        model.relaid();
+    }
+    if let Some(Action::Permission { id, allow }) = model.due(clock) {
+        answer_prompt(link, operator, model, id, allow);
+    }
+}
+
 /// whether the terminal is still the size of the frame last flushed to it
 fn same_size<B: Backend>(terminal: &Terminal<B>, laid: Option<Rect>) -> bool {
     match (terminal.size(), laid) {
@@ -885,17 +907,9 @@ pub async fn run<B: Backend>(
             }
             _ = tokio::time::sleep_until(wake) => {
                 model.expire(now_ms());
-                // an input read before the answer came due is handled first, and calls it off
                 let clock = stamp(std::time::Instant::now());
-                if model.due_at().is_some_and(|at| at <= clock) && events.is_empty() {
-                    if !same_size(terminal, laid) {
-                        model.relaid();
-                    }
-                    if let Some(Action::Permission { id, allow }) = model.due(clock) {
-                        let operator = operator.as_ref().filter(|_| prompts.is_some());
-                        answer_prompt(&link, operator, model, id, allow);
-                    }
-                }
+                let answering = operator.as_ref().filter(|_| prompts.is_some());
+                answer_due(terminal, laid, events, &link, answering, model, clock);
                 let now = Instant::now();
                 if now >= reconcile_at {
                     reconcile_at = now + link.pace.reconcile;
@@ -1004,6 +1018,48 @@ mod tests {
         let key = pressed(KeyCode::Up, KeyModifiers::ALT).unwrap();
         assert_eq!(model.key(key, 0), None);
         assert_eq!(model.key(Key::Esc, 1), Some(Action::Quit));
+    }
+
+    /// the timer branch finds the answer due while an input read inside its quiet window still waits in the channel: it sends nothing,
+    /// and the input, handled next, calls the answer off; with nothing queued the answer is due and sent
+    #[test]
+    fn an_answer_due_waits_for_an_input_already_queued() {
+        use crate::model::Decision;
+        let terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        let laid = Some(Rect::new(0, 0, 100, 30));
+        let (tx, _done) = mpsc::unbounded_channel();
+        let link = Link::new(tx, Pace::default());
+        let (keys, events) = mpsc::unbounded_channel::<Input>();
+        let mut model = Model::new("local/".into(), "ep_me".into(), None);
+        model.decision = Some(Decision {
+            id: "prm_1".into(),
+            allow: true,
+            at: 1_000,
+        });
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        keys.send((Event::Key(down), std::time::Instant::now()))
+            .unwrap();
+        answer_due(&terminal, laid, &events, &link, None, &mut model, 1_400);
+        assert!(
+            model.decision.is_some(),
+            "nothing is due while an input waits"
+        );
+        model.key(Key::Down, 1_100);
+        assert_eq!(model.decision, None, "the input read at 1.1 s calls it off");
+
+        let (_keys, events) = mpsc::unbounded_channel::<Input>();
+        model.decision = Some(Decision {
+            id: "prm_1".into(),
+            allow: true,
+            at: 2_000,
+        });
+        answer_due(&terminal, laid, &events, &link, None, &mut model, 2_299);
+        assert!(
+            model.decision.is_some(),
+            "not due before its quiet window passed"
+        );
+        answer_due(&terminal, laid, &events, &link, None, &mut model, 2_300);
+        assert_eq!(model.decision, None, "due with nothing queued");
     }
 
     /// Alt+Up pressed and held while keys hold after a request left: neither the press nor its repeat releases the hold
