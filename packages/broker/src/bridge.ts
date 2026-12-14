@@ -296,6 +296,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   type Mirror = { epoch: ObjectiveEpoch; pending: Promise<void> }
   type ObjectiveEpoch = {
     socket: WebSocket
+    retryAt: number
     generation: number
     hub: string
     machine: string
@@ -481,6 +482,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     let refused = false
     const epoch: ObjectiveEpoch = {
       socket,
+      retryAt: 0,
       generation: ++generation,
       hub: options.url,
       machine,
@@ -546,14 +548,17 @@ export function startBridge(options: BridgeOptions): Bridge {
         return
       }
       const terminal = close.code === 1008 || close.code === 4000 || close.code === 4001 || refused
+      const later = close.code === 1013 && !terminal && !parked && !relinked
       if (!terminal && !relinked && (updating || hungUp === socket || (wasUp && ABNORMAL_CLOSES.has(close.code)))) {
         const fallback = handshakeError ?? (wasUp ? `disconnected (${why})` : `cannot connect to ${options.url} (${why})`)
         void recheck(epoch.generation, () => {
+          if (later) return retry(epoch.retryAt)
           down(fallback, false)
           retry()
         })
         return
       }
+      if (later) return retry(epoch.retryAt)
       if (terminal) leaveUpdating()
       if (close.code === 1008) {
         down(`revoked or unauthorized: ${revokedReason ?? (close.reason || "the hub closed the bridge")}`, true)
@@ -577,11 +582,25 @@ export function startBridge(options: BridgeOptions): Bridge {
     })
   }
 
-  function retry() {
+  function retry(retryAt?: number) {
     if (shutDown) return
     const base = Math.min(maxMs, minMs * 2 ** Math.min(attempt, 16))
     attempt++
-    retryTimer = setTimeout(reconnect, parked ? parkedMs : base / 2 + Math.random() * (base / 2))
+    let wait = parked ? parkedMs : base / 2 + Math.random() * (base / 2)
+    if (retryAt !== undefined) {
+      wait = Math.max(wait, 30_000 + jitterMs(30))
+      const remaining = retryAt - now()
+      if (remaining > wait) wait = remaining + jitterMs(5)
+      wait = Math.ceil(wait)
+      down(`the hub asked to retry later (1013), next attempt in ${wait / 1000}s`, false)
+    }
+    scheduleRetry(wait)
+  }
+
+  function scheduleRetry(wait: number) {
+    // Longer delays overflow the signed 32-bit timer and fire immediately.
+    const max = 2_147_483_647
+    retryTimer = wait > max ? setTimeout(() => scheduleRetry(wait - max), max) : setTimeout(reconnect, wait)
   }
 
   async function reconnect() {
@@ -1180,6 +1199,10 @@ export function startBridge(options: BridgeOptions): Bridge {
     pending.delete(frame.id!)
     if (!frame.error) return waiter.resolve(frame.result)
     const error = relayError(frame.error, "unavailable")
+    const code = frame.error.data?.code
+    if ((code === "rate_limited" || code === "unavailable") && error.retryAfterS !== undefined && error.retryAfterS > 0) {
+      epoch.retryAt = Math.max(epoch.retryAt, now() + error.retryAfterS * 1000)
+    }
     fromHub.add(error)
     waiter.reject(error)
     // The handshake can retry an oversized mirror before it publishes a route.
