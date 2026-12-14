@@ -259,8 +259,10 @@ export interface HookOptions extends Pick<IdentityInput, "readProcessKey" | "sta
   stdin: AsyncIterable<string | Uint8Array>
   /** a broker connection, started when `start` and none runs, retried as `retry` says */
   connect: (start: boolean, retry?: ConnectRetry) => Promise<RelayClient>
-  /** when the hook process started, epoch ms (default when runHook is called); `deadline` counts from it */
+  /** process start in epoch ms, defaults to runHook entry or, for wakes, to the start of the wait */
   began?: number
+  /** clock for the wake deadline, epoch ms */
+  now?: () => number
   /** sets the process deadline, in ms from {@link began} */
   deadline?: (ms: number) => void
   /** ms left before the process deadline */
@@ -961,7 +963,10 @@ async function wakeHook(harnessArg: string | undefined, payload: Json, waitS: nu
   const claim = joinsOnly(options.env, hookFormat(identity.harness, harness), () => psTable()?.get(pid)?.args) ? { ...identity, join_only: true } : identity
   if (!validHandle(claim.handle)) return
   const waitMs = Math.min(waitS, LIMITS.waitMaxS) * 1000
-  options.deadline?.(Date.now() - (options.began ?? Date.now()) + waitMs + PUSH_PRINT_MS + HOOK_AFTER_CONNECT_MS)
+  if (options.deadline) {
+    const now = (options.now ?? Date.now)()
+    options.deadline(now - (options.began ?? now) + waitMs + PUSH_PRINT_MS + HOOK_AFTER_CONNECT_MS)
+  }
   const client = await options.connect(false, { ...hookRetry(options), env: options.env })
   try {
     const hello = await client.hello({ transient: true, claim }).catch((error: unknown) => {
