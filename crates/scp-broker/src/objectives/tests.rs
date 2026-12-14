@@ -1832,6 +1832,52 @@ async fn native_review_write_rates() {
         std::fs::remove_dir_all(dir).unwrap();
         println!("\nBENCH workload={workload} ops_per_s={rate:.3}");
     }
+
+    let (dir, core) = core().await;
+    let store = core.store.clone();
+    assert!(store.all(MARKER, &[]).await.unwrap().is_empty());
+    let human = core.human_id().await.unwrap().unwrap();
+    let shared = Arc::new(tokio::sync::Mutex::new(core));
+    let hello = params(json!({"protocol":scp_core::protocol::PROTOCOL,"human":true,"tty":true}));
+    let mut elapsed = std::time::Duration::ZERO;
+    for i in 0..WARM + RUN {
+        if i == WARM {
+            assert!(store.all(MARKER, &[]).await.unwrap().is_empty());
+        }
+        let mut guard = shared.clone().lock_owned().await;
+        let conn = guard.state.connect();
+        let start = std::time::Instant::now();
+        let result = Box::pin(Core::execute(
+            shared.clone(),
+            guard,
+            conn,
+            "hello".to_owned(),
+            hello.clone(),
+        ))
+        .await
+        .unwrap();
+        if i >= WARM {
+            elapsed += start.elapsed();
+        }
+        assert_eq!(result["endpoint"]["id"], human);
+        Box::pin(shared.lock().await.disconnect(conn)).await;
+    }
+    let rate = RUN as f64 / elapsed.as_secs_f64();
+    let rows = store
+        .all(
+            "SELECT connections, (SELECT COUNT(*) FROM audit WHERE event = 'claim'
+             AND endpoint = endpoints.id) AS n FROM endpoints WHERE handle = '_human'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(integer(&rows[0], "connections"), Some(0));
+    assert_eq!(integer(&rows[0], "n"), Some((RUN + WARM) as i64));
+    assert!(store.all(MARKER, &[]).await.unwrap().is_empty());
+    drop(shared);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+    println!("\nBENCH workload=hello ops_per_s={rate:.3}");
 }
 
 struct ReviewClient {
