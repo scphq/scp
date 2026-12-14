@@ -1117,6 +1117,15 @@ impl SessionProof {
             .is_some_and(|p| p.process_key.is_some())
     }
 
+    fn pair_age_ok(&self, a: &Row, b: &Row, o: &Observation) -> bool {
+        self.call == SessionCall::Resume
+            || self
+                .reported
+                .as_deref()
+                .is_some_and(|h| text(a, "harness_session") == Some(h))
+            || (old_enough(a, o) && old_enough(b, o))
+    }
+
     fn verified_key<'a>(&'a self, row: &Row, created: bool) -> Option<&'a str> {
         let o = self.observed.as_ref()?;
         let process = text(row, "process")?;
@@ -1306,11 +1315,11 @@ pub(crate) fn plausible_start(process: &str, observed: Option<&Observation>) -> 
 }
 
 fn verified_row(row: &Row, o: &Observation) -> bool {
-    text(row, "process").is_some_and(|p| {
-        !conflicts(row, p)
-            && start_key::canonical(HOST, p, text(row, "process_key"), Some(o), true).is_some()
-            && old_enough(row, o)
-    })
+    text(row, "harness_session").is_some_and(crate::claims::harness_session)
+        && text(row, "process").is_some_and(|p| {
+            !conflicts(row, p)
+                && start_key::canonical(HOST, p, text(row, "process_key"), Some(o), true).is_some()
+        })
 }
 
 pub(crate) fn session_pair(
@@ -1346,9 +1355,7 @@ pub(crate) fn session_pair(
     let skew = text(b, "process")? != process;
     let process_key = if skew {
         let o = observed?;
-        let h = text(a, "harness_session").filter(|h| crate::claims::harness_session(h))?;
-        if text(b, "harness_session") != Some(h)
-            || crate::wake::wake_of(b).is_some()
+        if crate::wake::wake_of(b).is_some()
             || !verified_row(a, o)
             || !verified_row(b, o)
             || !consistent_sessions(before.iter().chain([a, b]), surfaces, reported)
@@ -1625,6 +1632,7 @@ impl Core {
                             && start_key::canonical(HOST, process, hint, Some(o), true).is_some()
                             && let Some(pair) =
                                 session_pair(&possible, &sessions, owner, reported, &[], Some(o))
+                            && proof.pair_age_ok(first, second, o)
                             && occupied.iter().all(|id| pair.includes(id))
                             && target_id.is_none_or(|id| pair.includes(id))
                         {
@@ -1756,14 +1764,22 @@ impl Core {
         {
             return Ok(None);
         }
-        if let Some(o) = observation
-            && self
-                .pid_holders(o.pid, &proof.process, Some(o))
-                .await?
-                .iter()
-                .any(|id| !pair.includes(id))
-        {
-            return Ok(None);
+        if let Some(o) = observation {
+            let prior = |id: &str| proof.before.iter().find(|r| text(r, "id") == Some(id));
+            let (Some(a), Some(b)) = (prior(&pair.tool), prior(&pair.hook)) else {
+                return Ok(None);
+            };
+            if !proof.pair_age_ok(a, b, o)
+                || !verified_row(a, o)
+                || !verified_row(b, o)
+                || self
+                    .pid_holders(o.pid, &proof.process, Some(o))
+                    .await?
+                    .iter()
+                    .any(|id| !pair.includes(id))
+            {
+                return Ok(None);
+            }
         }
         for old in &proof.before {
             if pair.includes(text(old, "id").unwrap_or_default()) {
