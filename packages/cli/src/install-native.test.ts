@@ -6,7 +6,7 @@ import { swarmBinary } from "./test-setup"
 setDefaultTimeout(60_000)
 
 const entry = join(import.meta.dir, "cli.ts")
-const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_|SCP_)/
+const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_|SCP_)/
 const root = mkdtempSync(join(process.env.HOME!, "install-native-"))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 

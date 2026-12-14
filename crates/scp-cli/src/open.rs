@@ -81,6 +81,7 @@ impl Mode {
 pub struct Plan {
     pub hello: Map<String, Value>,
     pub mode: Mode,
+    pub codex: bool,
     pub harness_pid: Option<i64>,
     pub unread: bool,
     pub shell: i64,
@@ -352,9 +353,8 @@ fn plan_from(
         (None, None) => None,
     };
     let harness_pid = here.own.last().and_then(|key| key_pid(key));
-    let thread = codex_shell(env)
-        .then(|| nonempty(env, "CODEX_THREAD_ID"))
-        .flatten();
+    let codex = codex_shell(env, here.harness.as_deref());
+    let thread = codex.then(|| nonempty(env, "CODEX_THREAD_ID")).flatten();
     let mut lineage = Map::new();
     if !here.keys.is_empty() {
         lineage.insert("lineage".into(), Value::from(here.keys.clone()));
@@ -421,6 +421,7 @@ fn plan_from(
     Ok(Plan {
         hello,
         mode,
+        codex,
         harness_pid,
         unread: here.unread,
         shell,
@@ -489,6 +490,7 @@ fn hub_plan(
     Ok(Plan {
         hello,
         mode,
+        codex: false,
         harness_pid: None,
         unread: false,
         shell,
@@ -507,6 +509,7 @@ pub fn hub_human(parsed: &Parsed, env: &Env) -> Result<Plan, Fail> {
     Ok(Plan {
         hello,
         mode: Mode::Human,
+        codex: false,
         harness_pid: None,
         unread: false,
         shell: 0,
@@ -625,8 +628,7 @@ const LOG_MAX_BYTES: u64 = 1024 * 1024;
 const BUSY: &str = "the relay broker is running but did not accept a connection";
 
 /// the broker for `dir`, started when none runs, except from a codex shell, whose sandbox would hold the daemon too
-pub async fn connect_shell(dir: &str, env: &Env, tool: &str) -> Result<Client, Fail> {
-    let codex = codex_shell(env);
+pub async fn connect_shell(dir: &str, env: &Env, tool: &str, codex: bool) -> Result<Client, Fail> {
     let start: Option<Start> = if codex {
         None
     } else {
@@ -650,11 +652,11 @@ pub async fn open(verb: &str, plan: Plan, env: &Env) -> Result<Opened, Fail> {
     }
     let dir = relay_dir(env).to_string_lossy().into_owned();
     let tool = "the scp MCP tools (relay_*)";
-    let mut client = connect_shell(&dir, env, tool).await?;
+    let mut client = connect_shell(&dir, env, tool, plan.codex).await?;
     let mut answered = client.hello_line(plan.hello.clone()).await;
     if answered.as_ref().is_err_and(CallError::is_broker_stopping) {
         client.close();
-        client = connect_shell(&dir, env, tool).await?;
+        client = connect_shell(&dir, env, tool, plan.codex).await?;
         answered = client.hello_line(plan.hello.clone()).await;
     }
     let hello = match answered {
@@ -721,7 +723,7 @@ pub async fn open(verb: &str, plan: Plan, env: &Env) -> Result<Opened, Fail> {
         Box::pin(async move {
             let budget = std::time::Duration::from_millis(CONNECT_BUDGET_MS);
             tokio::time::timeout(budget, async {
-                let next = connect_shell(&dir, &env, tool)
+                let next = connect_shell(&dir, &env, tool, plan.codex)
                     .await
                     .map_err(|fail| match fail {
                         Fail::Call(error) => error,
@@ -893,6 +895,7 @@ pub(crate) mod tests {
         Plan {
             hello: Map::new(),
             mode: Mode::Observe,
+            codex: true,
             harness_pid: None,
             unread: true,
             shell: 0,

@@ -1,7 +1,7 @@
 {
   "endpoints": [
     {
-      "id": "ep_0loyw3v28612c8b71cf1c85f6",
+      "id": "ep_0loyw3v286b3db09f198fb0b8",
       "handle": "_relay",
       "kind": "system",
       "harness": "relay",
@@ -39,6 +39,7 @@
       "briefed": null,
       "introduced": null,
       "directive_holds": null,
+      "pending_stop": null,
       "harness_session": null,
       "harness_origin": null,
       "harness_transcript": null,
@@ -72,7 +73,7 @@
       "process_key": null
     },
     {
-      "id": "ep_0loyw3v2830715b3938c3350f",
+      "id": "ep_0loyw3v28238d019314bf19b7",
       "handle": "_human",
       "kind": "human",
       "harness": "human",
@@ -110,6 +111,7 @@
       "briefed": null,
       "introduced": null,
       "directive_holds": null,
+      "pending_stop": null,
       "harness_session": null,
       "harness_origin": null,
       "harness_transcript": null,

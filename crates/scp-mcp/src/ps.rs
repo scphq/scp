@@ -625,7 +625,7 @@ const VALUED: [&str; 12] = [
     "--conditions",
     "--preload",
 ];
-const HARNESSES: [&str; 13] = [
+const HARNESSES: [&str; 15] = [
     "claude",
     "claude-code",
     "codex",
@@ -639,9 +639,11 @@ const HARNESSES: [&str; 13] = [
     "gemini",
     "gemini-cli",
     "pi-coding-agent",
+    "kimi",
+    "kimi-code",
 ];
 /// harness ids by the program or package name a harness process runs as
-const HARNESS_IDS: [(&str, &str); 14] = [
+const HARNESS_IDS: [(&str, &str); 16] = [
     ("claude", "claude-code"),
     ("claude-code", "claude-code"),
     ("codex", "codex"),
@@ -656,6 +658,8 @@ const HARNESS_IDS: [(&str, &str); 14] = [
     ("gemini-cli", "gemini"),
     ("pi", "pi"),
     ("pi-coding-agent", "pi"),
+    ("kimi", "kimi"),
+    ("kimi-code", "kimi"),
 ];
 /// where installed tools live: a script from one of these is a program in its own right
 const INSTALLED_DIRS: [&str; 14] = [
@@ -1233,6 +1237,11 @@ mod tests {
                 "/x/node_modules/bun/bin/bun.exe /opt/codex/bin/codex.js exec"
             )),
             Some("codex")
+        );
+        assert_eq!(harness_of(Some("kimi-code")), Some("kimi"));
+        assert_eq!(
+            harness_of(Some("node /opt/homebrew/bin/kimi -p x")),
+            Some("kimi")
         );
         assert_eq!(harness_of(Some("node /x/pi")), None);
         assert_eq!(harness_of(Some("bash -c x")), None);

@@ -460,6 +460,7 @@ async fn older_schema_columns_data_and_trigger_upgrade() {
     }
     for (table, column) in [
         ("endpoints", "process"),
+        ("endpoints", "pending_stop"),
         ("messages", "link_parent"),
         ("grants", "bound_process"),
         ("deliveries", "restated_at"),
@@ -485,11 +486,28 @@ async fn older_schema_columns_data_and_trigger_upgrade() {
         .expect("drop trigger");
     temp.store.all("CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'old trigger'); END", &[]).await.expect("old trigger");
     migrate(temp.store.as_ref(), NOW).await.expect("upgrade");
+    // Turso's writer can reuse table_info compiled before ALTER TABLE.
+    let columns = temp
+        .store
+        .read("PRAGMA table_info(endpoints)", &[])
+        .await
+        .expect("endpoint columns");
+    let name = SqlValue::Text("pending_stop".into());
+    let mut pending_stop = columns.iter().filter(|row| row["name"] == name);
+    let added = pending_stop.next().expect("pending_stop column");
+    assert!(pending_stop.next().is_none());
+    assert_eq!(added["type"], SqlValue::Text("TEXT".into()));
+    let legacy = temp
+        .store
+        .read(
+            "SELECT process, pending_stop FROM endpoints WHERE id = 'ep_legacy'",
+            &[],
+        )
+        .await
+        .expect("legacy endpoint");
+    assert_eq!(legacy[0]["pending_stop"], SqlValue::Null);
     assert_eq!(
-        temp.store
-            .read("SELECT process FROM endpoints WHERE id = 'ep_legacy'", &[])
-            .await
-            .expect("process")[0]["process"],
+        legacy[0]["process"],
         SqlValue::Text("pid:42:Thu-Oct-9-10:00:00-2026".into())
     );
     let groups = temp

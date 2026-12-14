@@ -54,6 +54,61 @@
         },
         "intro": {
           "type": "boolean"
+        },
+        "pending_stop": {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+            },
+            "seqs": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 100
+            },
+            "hold": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "read": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 100
+            },
+            "push": {
+              "type": "boolean"
+            },
+            "nudged": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 100
+            },
+            "restated": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 100
+            },
+            "preamble": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "session_id",
+            "seqs",
+            "hold"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

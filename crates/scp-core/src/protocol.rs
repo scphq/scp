@@ -945,6 +945,88 @@ pub struct StopWaitResult {
     pub brief: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PromptedParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tldr_every: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steer: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct InjectParams {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub count: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold_unread: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directives: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub push_now: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_only: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct InjectionReceipt {
+    pub seqs: Vec<i64>,
+    pub hold: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub push: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nudged: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restated: Vec<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preamble: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingStop {
+    pub session_id: String,
+    #[serde(flatten)]
+    pub receipt: InjectionReceipt,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct InjectedParams {
+    #[serde(flatten)]
+    pub receipt: InjectionReceipt,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub intro: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_stop: Option<PendingStop>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventParams {
+    pub kind: ActivityKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_hook_active: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SendParams {
     pub to: SendTo,

@@ -41,6 +41,42 @@ import {
 } from "./identity"
 import { hookModes, routedHooks, testBroker, testHook } from "./hook-test"
 
+test("harness resolution checks explicit names, ordered markers, then the fallback", () => {
+  expect(detectHarness({ CLAUDECODE: "1", GROK_SESSION_ID: "g" })).toBe("grok")
+  expect(detectHarness({ CLAUDECODE: "1", GROK_HOOK_EVENT: "post_tool_use" })).toBe("grok")
+  expect(detectHarness({ MUSE_SESSION_ID: "m", OPENCODE: "1" })).toBe("muse")
+  expect(detectHarness({ OPENCODE: "1", CLAUDECODE: "1" })).toBe("opencode")
+  expect(detectHarness({ CLAUDECODE: "1" })).toBe("claude-code")
+  expect(detectHarness({ CODEX_THREAD_ID: "t" })).toBe("codex")
+  expect(detectHarness({ CLAUDECODE: "1", ANTIGRAVITY_AGENT: "1" })).toBe("agy")
+  expect(detectHarness({ ANTIGRAVITY_CONVERSATION_ID: "c1" })).toBe("agy")
+  expect(resolveHarness(undefined, {}, "claude")).toBe("claude-code")
+  expect(resolveHarness(undefined, { SCP_HARNESS: "Rev Agent" }, "mcp")).toBe("rev-agent")
+  expect(resolveHarness("codex", { CLAUDECODE: "1" }, "mcp")).toBe("codex")
+  expect(resolveHarness(undefined, {}, "mcp")).toBe("mcp")
+})
+
+test("other harness markers take precedence over an inherited Kimi session", () => {
+  const kimi = { KIMI_CODE_SESSION_ID: "session_k" }
+  expect(detectHarness(kimi)).toBe("kimi")
+  expect(detectHarness({ ...kimi, CLAUDECODE: "0" })).toBe("kimi")
+  expect(detectHarness({ KIMI_CODE_SESSION_ID: "" })).toBeUndefined()
+  expect(detectHarness({ ...kimi, GROK_SESSION_ID: "g" })).toBe("grok")
+  expect(detectHarness({ ...kimi, GROK_HOOK_EVENT: "post_tool_use" })).toBe("grok")
+  expect(detectHarness({ ...kimi, MUSE_SESSION_ID: "m" })).toBe("muse")
+  expect(detectHarness({ ...kimi, OPENCODE: "1" })).toBe("opencode")
+  expect(detectHarness({ ...kimi, ANTIGRAVITY_AGENT: "1" })).toBe("agy")
+  expect(detectHarness({ ...kimi, ANTIGRAVITY_CONVERSATION_ID: "c1" })).toBe("agy")
+  expect(detectHarness({ ...kimi, CLAUDECODE: "1" })).toBe("claude-code")
+  expect(detectHarness({ ...kimi, CODEX_THREAD_ID: "t" })).toBe("codex")
+  expect(detectHarness({ ...kimi, CLAUDE_CODE_IS_COWORK: "1" })).toBe("claude-code")
+  expect(detectHarness({ ...kimi, CLAUDE_CODE_ENTRYPOINT: "remote_cowork" })).toBe("claude-code")
+  for (const sandbox of [{ CODEX_SANDBOX: "seatbelt" }, { CODEX_SANDBOX_NETWORK_DISABLED: "1" }]) {
+    expect(detectHarness({ ...kimi, ...sandbox })).toBe("codex")
+    expect(detectHarness({ ...kimi, ...sandbox, SCP_HARNESS_DETECT: "0" })).toBe("kimi")
+  }
+})
+
 for (const mode of hookModes)
   describe(mode, () => {
     const runHook: typeof import("./hooks").runHook = (args, options) => testHook(mode, args, options)
@@ -49,7 +85,7 @@ for (const mode of hookModes)
     setDefaultTimeout(30_000)
 
     const entry = join(import.meta.dir, "cli.ts")
-    const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_THREAD_ID)/
+    const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_THREAD_ID)/
     const SECRET = `ghp_${"A1b2C3d4".repeat(5)}`
 
     function cleanEnv(extra: Record<string, string>): Record<string, string> {
@@ -89,21 +125,6 @@ for (const mode of hookModes)
         expect(toHandle("x".repeat(80))).toHaveLength(63)
       })
 
-      test("harness: explicit wins, then grok, muse, opencode, claude-code, codex markers, then the fallback", () => {
-        expect(detectHarness({ CLAUDECODE: "1", GROK_SESSION_ID: "g" })).toBe("grok")
-        expect(detectHarness({ CLAUDECODE: "1", GROK_HOOK_EVENT: "post_tool_use" })).toBe("grok")
-        expect(detectHarness({ MUSE_SESSION_ID: "m", OPENCODE: "1" })).toBe("muse")
-        expect(detectHarness({ OPENCODE: "1", CLAUDECODE: "1" })).toBe("opencode")
-        expect(detectHarness({ CLAUDECODE: "1" })).toBe("claude-code")
-        expect(detectHarness({ CODEX_THREAD_ID: "t" })).toBe("codex")
-        expect(detectHarness({ CLAUDECODE: "1", ANTIGRAVITY_AGENT: "1" })).toBe("agy")
-        expect(detectHarness({ ANTIGRAVITY_CONVERSATION_ID: "c1" })).toBe("agy")
-        expect(resolveHarness(undefined, {}, "claude")).toBe("claude-code")
-        expect(resolveHarness(undefined, { SCP_HARNESS: "Rev Agent" }, "mcp")).toBe("rev-agent")
-        expect(resolveHarness("codex", { CLAUDECODE: "1" }, "mcp")).toBe("codex")
-        expect(resolveHarness(undefined, {}, "mcp")).toBe("mcp")
-      })
-
       test("a harness process's command line names its harness: its program, or the script an interpreter runs", () => {
         expect(harnessOf("claude --dangerously-skip-permissions")).toBe("claude-code")
         expect(harnessOf("/opt/homebrew/bin/codex exec hi")).toBe("codex")
@@ -114,6 +135,7 @@ for (const mode of hookModes)
         expect(harnessOf("pi --model x")).toBe("pi")
         expect(harnessOf("node /usr/lib/node_modules/pi-coding-agent/dist/cli.js")).toBe("pi")
         for (const name of ["muse", "agy", "grok", "gemini"]) expect(harnessOf(`${name} chat`)).toBe(name)
+        for (const args of ["kimi-code", "node /opt/homebrew/bin/kimi -p x"]) expect(harnessOf(args)).toBe("kimi")
         expect(harnessOf("node /home/pi/scripts/run.js")).toBeUndefined()
         expect(harnessOf("vim claude.md")).toBeUndefined()
         expect(harnessOf("node constructor")).toBeUndefined()
@@ -1165,7 +1187,7 @@ for (const mode of hookModes)
         broker.core.disconnect(peer)
       })
 
-      test("each harness gets its own reply shape: Grok after tools only, Codex and Muse as Claude Code, agy before model calls", async () => {
+      test("each harness gets its own reply shape: Grok after tools only, Codex and Muse as Claude Code, agy before model calls, Kimi with prompts and a denied stop", async () => {
         const grok = { SCP_DIR: dir, SCP_SESSION: "inject-grok", GROK_SESSION_ID: "g", SCP_NAME: "inject-grok" }
         await hook(["claude"], { hook_event_name: "SessionStart", cwd: project }, grok)
         sendTo("inject-grok", "for grok")
@@ -1212,6 +1234,23 @@ for (const mode of hookModes)
         expect(held).toEqual({
           decision: "continue",
           reason: "You have 2 unread relay messages; call relay_inbox, or run swarm inbox from a shell, to read them.",
+        })
+        const kimi = { SCP_DIR: dir, SCP_SESSION: "inject-kimi", SCP_NAME: "inject-kimi" }
+        const turn = { session_id: "session_k1", client_type: "kimi_code_cli", cwd: project }
+        await hook(["kimi"], { ...turn, hook_event_name: "SessionStart", source: "startup" }, kimi)
+        sendTo("inject-kimi", "for kimi")
+        const tool = { ...turn, hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "ls" } }
+        expect(await hook(["kimi"], tool, kimi)).toMatchObject({ stdout: "", code: 0 })
+        const prompted = await hook(["kimi"], { ...turn, hook_event_name: "UserPromptSubmit", prompt: [{ type: "text", text: "go" }] }, kimi)
+        expect(json(prompted.stdout).hookSpecificOutput!.additionalContext).toContain("for kimi")
+        sendTo("inject-kimi", "KIMI-BODY")
+        const stop = { ...turn, hook_event_name: "Stop" }
+        expect(await hook(["kimi", BLOCK_STOP], { ...stop, stop_hook_active: true }, kimi)).toMatchObject({ stdout: "", code: 0 })
+        expect(JSON.parse((await hook(["kimi", BLOCK_STOP], { ...stop, stop_hook_active: false }, kimi)).stdout)).toEqual({
+          hookSpecificOutput: {
+            permissionDecision: "deny",
+            permissionDecisionReason: "You have 1 unread relay message; call relay_inbox, or run swarm inbox from a shell, to read it.",
+          },
         })
       })
 
@@ -1293,6 +1332,16 @@ for (const mode of hookModes)
         })
         return { reply, calls, sent: (method: string) => calls.filter(([m]) => m === method).map(([, params]) => params) }
       }
+
+      test("Kimi infers titles and records peek turns from prompt parts and stop fields", async () => {
+        const prompt = [{ type: "text", text: " " }, { type: "image" }, { type: "text", text: "Fix the build" }, { type: "text", text: "Run tests" }]
+        const user = await stopWith(["kimi"], {}, { payload: { hook_event_name: "UserPromptSubmit", prompt } })
+        expect(user.sent("title_infer")).toEqual([{ from: "prompt", text: "Fix the build" }])
+        expect(user.sent("peek_turn")).toEqual([{ role: "user", text: "Fix the build\nRun tests" }])
+        const assistant = await stopWith(["kimi"], {}, { payload: { hook_event_name: "Stop", session_title: "Build fixes", response_text: "Tests passed" } })
+        expect(assistant.sent("title_infer")).toEqual([{ from: "summary", text: "Build fixes" }])
+        expect(assistant.sent("peek_turn")).toEqual([{ role: "assistant", text: "Tests passed" }])
+      })
 
       test("a stop always asks the broker, holds with one line per request and never their text, and confirms the printed nudges uncounted", async () => {
         const { reply, sent } = await stopWith(["claude"], {

@@ -351,7 +351,7 @@ pub fn walk_now(env: &Env, pid: i64, table: Table) -> Value {
     let keys = t.map(|t| lineage(pid, t)).unwrap_or_default();
     let own = harness_lineage(pid, t);
     if own.is_empty()
-        && codex_shell(env)
+        && codex_shell(env, None)
         && let Some(binding) = read_shim_binding(env, pid, t)
     {
         let mut bound = keys;

@@ -2062,6 +2062,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           count: params.count === true,
           holdUnread: params.hold_unread === true,
           directives: params.directives === true,
+          pushNow: params.push_now === true,
+          promptOnly: params.prompt_only === true,
           wake: waitMs > 0 && params.stop !== true && params.count !== true,
           ...hookOf(s),
         }
@@ -2100,12 +2102,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         return { ...rest, messages: [], offered: [], hold: null, more: workerResults(result), others: result.others + others_shown }
       }
       case "prompted": {
-        const prompted = core.prompted(me, hookOf(s))
+        const prompted = core.prompted(me, {
+          ...hookOf(s),
+          ...(params.steer === true && typeof params.session_id === "string" ? { steerSession: params.session_id } : {}),
+        })
         if (prompted) wake(me)
         const tldr = prompted && typeof params.tldr_every === "number" && core.tldrDue(me, params.tldr_every)
         return { prompted, ...(tldr ? { tldr } : {}) }
       }
       case "injected":
+        if (params.pending_stop !== undefined) core.pendingStop(me, params.pending_stop, hookOf(s))
         return {
           injected: core.injected(params.seqs, params.hold, { endpoint: me, read: params.read, deferred: params.deferred === true }),
           ...(params.stop === true ? { held: core.stopHeld(me, hookOf(s)) } : {}),
