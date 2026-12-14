@@ -3069,7 +3069,6 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
     const selected = home ?? inherited
     if (selected) return selected
-    if (!text) throw new RelayError("invalid_params", "name an item or pass home")
     const resolved = objRefHome(text)
     // The hub does not publish an inventory of its independently allocated short ids.
     if (resolved === "local" && bridge && !objProvider && OBJ_SHORT_ID.test(text)) {

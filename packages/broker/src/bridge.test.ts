@@ -549,6 +549,32 @@ describe("review bridge", () => {
     expect(f.sent().at(-1)!.params).toMatchObject({ method: "obj_update", params: { item, set: done } })
   })
 
+  test("review methods without an item reach the local provider even when it lacks review support", async () => {
+    const link = await reviewLink({
+      provider: {
+        name: "test",
+        capabilities: () => [],
+        limits: () => ({}),
+        async call(_actor, method) {
+          throw new RelayError("method_not_found", `unknown method ${method}`)
+        },
+      },
+    })
+    const client = await link.human()
+    for (const method of ["obj_reviews", "obj_review_request", "obj_review_decide"]) {
+      await expect(client.request(method, {})).rejects.toMatchObject({ code: "method_not_found", message: `unknown method ${method}` })
+    }
+  })
+
+  test("obj_reviews without an item gets the built-in engine's validation error", async () => {
+    const link = await reviewLink()
+    const client = await link.human()
+    await expect(client.request("obj_reviews", {})).rejects.toMatchObject({
+      code: "invalid_params",
+      message: expect.stringContaining("item is an id"),
+    })
+  })
+
   test("ambiguous review methods require a qualified item or home", async () => {
     const { client, history, local, org, sent, peer } = await bothHomes()
     const item = local.short_id
