@@ -285,9 +285,17 @@ const mapped = (client: RelayClient) => waitFor(async () => (await view(client))
 const grantHubs = new Set(["ts", "hosted", "rust-sqlite", "rust-pg"]);
 const hubs = targetNames.filter((name) => grantHubs.has(name));
 const brokers = objBrokers?.split(",").map((name) => name.trim()) ?? selectedBrokerTargets ?? ["ts", "rust"];
-const targets = hubs.flatMap((hub) => [...(brokers.includes("ts") ? [hub] : []), ...(brokerBinary && brokers.includes("rust") ? [`rust@${hub}`] : [])]);
+const targets = hubs.flatMap((hub) => [...(brokers.includes("ts") ? [hub] : []), ...(brokers.includes("rust") ? [`rust@${hub}`] : [])]);
+
+if (targets.length === 0) {
+  test.skip(`no hub spawn grant targets for brokers [${brokers.join(", ")}] (only ts and rust brokers supported)`);
+}
 
 describe.each(targets)("%s hub spawn grants", (name) => {
+  if (name.startsWith("rust@") && !brokerBinary) {
+    test.skip("requires SCP_BROKER_BIN");
+    return;
+  }
   if (!enabled(hubName(name))) {
     test.skip("requires SCP_RELAY_BIN");
     return;
