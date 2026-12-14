@@ -422,6 +422,27 @@ fn scrolling_to_the_end_then_ctrl_t_on_its_own_answers_once_the_end_stayed_on_sc
     );
 }
 
+/// a chord pressed before the review settled and held as a keyboard repeats it: a first repeat after the usual 500 ms delay, which has
+/// quiet before it, then one every 33 ms for two seconds, then the release. The repeat after the first calls it off
+#[test]
+fn a_chord_held_with_a_keyboards_repeat_pattern_never_answers() {
+    for chord in [Key::Allow, Key::Deny] {
+        let mut sim = Sim::new();
+        sim.model.prompt(&bash("prm_1", "ls"));
+        sim.key(Key::Tab, 500);
+        sim.key(Key::Enter, SETTLE_MS + 100);
+        sim.key(chord, 100);
+        let mut gaps = vec![500];
+        gaps.extend(std::iter::repeat_n(33, 2_000 / 33));
+        for gap in gaps {
+            sim.key(chord, gap);
+        }
+        sim.wait(5_000);
+        assert!(sim.answers.is_empty(), "{chord:?}: {:?}", sim.answers);
+        assert!(sim.model.review.is_some());
+    }
+}
+
 /// a chord pressed too soon and held: the terminal repeats it as presses every 33 ms, past the settle line, and it never answers
 #[test]
 fn a_chord_held_from_the_enter_that_opened_the_review_never_answers() {

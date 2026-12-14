@@ -229,6 +229,8 @@ pub enum Key {
     Deny,
     /// any other key pressed: it means nothing, but it is seen
     Other,
+    /// a key with Alt, Meta or Super: it ends a review as Esc does and changes nothing anywhere else
+    Modified,
     Quit,
 }
 
@@ -318,6 +320,8 @@ pub struct Model {
     pub clock: u64,
     /// when the last input event of any kind was read (app clock, ms)
     heard: Option<u64>,
+    /// how often each withheld notice came, by its text
+    withheld: HashMap<String, usize>,
     pub approvals: Approvals,
     /// a notice of swarm meta's to send the orchestrator by its endpoint id: permission prompts no longer show here
     pub relay: Option<String>,
@@ -780,9 +784,21 @@ impl Model {
             .or_else(|| text(&params["endpoint"]["id"]))
             .unwrap_or_default();
         let reason = text(&params["reason"]).unwrap_or_default();
-        self.note(format!(
+        let line = strip_control(&format!(
             "a permission request of {address} waits in its own Claude Code session, not here: {reason}"
         ));
+        // the same notice again replaces its entry with a count, so that a session that keeps asking does not flood the timeline
+        let count = self.withheld.entry(line.clone()).or_insert(0);
+        *count += 1;
+        let again = format!("{line} (");
+        let count = *count;
+        self.timeline.retain(
+            |item| !matches!(&item.entry, Entry::Note(text) if *text == line || text.starts_with(&again)),
+        );
+        self.note(match count {
+            1 => line,
+            n => format!("{line} ({n} times)"),
+        });
     }
 
     /// a `prompt_end`: the prompt leaves the dock, saying how it ended
@@ -949,11 +965,12 @@ impl Model {
         })
     }
 
-    /// the layout on the terminal is not the one last drawn: an answer not sent yet is not sent, and the reviewed prompt is read again
-    /// from its top
+    /// the layout on the terminal is not the one last drawn: an answer not sent yet is not sent, the reviewed prompt is read again
+    /// from its top, and the selected prompt must be on screen again for the delay before Enter opens it
     pub fn relaid(&mut self) {
         self.call_off("the terminal's size changed");
         self.read = None;
+        self.shown = None;
     }
 
     /// a key in a review: the scroll keys scroll it, Ctrl-T and Ctrl-X answer it, and Esc or any other key ends it, a typed one going to
@@ -1349,6 +1366,9 @@ impl Model {
 
     /// `key`, read at `now` on the app's clock (ms): an input event, which `hear` takes first
     pub fn key(&mut self, key: Key, now: u64) -> Option<Action> {
+        if key == Key::Modified && self.review.is_none() {
+            return None;
+        }
         let quiet = self.hear(now);
         if key == Key::Quit {
             return Some(Action::Quit);
@@ -1402,7 +1422,7 @@ impl Model {
                 }
             }
             // Ctrl-T and Ctrl-X mean nothing outside a review
-            Key::Allow | Key::Deny | Key::Other | Key::Quit => {}
+            Key::Allow | Key::Deny | Key::Other | Key::Modified | Key::Quit => {}
         }
         None
     }
@@ -1944,6 +1964,11 @@ mod tests {
 
         model.unread(&HashSet::new());
         assert!(model.lost && model.focus == Focus::Input);
+        assert_eq!(model.key(Key::Modified, 0), None);
+        assert!(
+            model.lost,
+            "a key with Alt, Meta or Super changes nothing, the hold included"
+        );
         assert_eq!(model.key(Key::Enter, 0), None);
         model.key(Key::Esc, 0);
         assert!(matches!(
@@ -2907,11 +2932,28 @@ mod tests {
         model.withheld(
             &json!({"endpoint": {"id": "ep_w1", "address": "local/w1\u{1b}[2J"}, "reason": "its cwd is over 256 bytes"}),
         );
-        assert_eq!(
-            noted(&model),
-            "a permission request of local/w1[2J waits in its own Claude Code session, not here: its cwd is over 256 bytes"
-        );
+        let told = "a permission request of local/w1[2J waits in its own Claude Code session, not here: its cwd is over 256 bytes";
+        assert_eq!(noted(&model), told);
         assert!(model.prompts.is_empty());
+        // the same notice again, over and over: one entry, counted, and the history before it kept
+        model.note("before".into());
+        let entries_before = model.timeline.len();
+        for _ in 0..2_000 {
+            model.withheld(
+                &json!({"endpoint": {"id": "ep_w1", "address": "local/w1\u{1b}[2J"}, "reason": "its cwd is over 256 bytes"}),
+            );
+        }
+        assert_eq!(noted(&model), format!("{told} (2001 times)"));
+        assert_eq!(model.timeline.len(), entries_before);
+        assert!(entries(&model).contains(&&Entry::Note("before".into())));
+        model.withheld(
+            &json!({"endpoint": {"id": "ep_w1", "address": "local/w1"}, "reason": "its permission_mode is not a string"}),
+        );
+        assert_eq!(
+            model.timeline.len(),
+            entries_before + 1,
+            "another notice has its own entry"
+        );
     }
 
     #[test]

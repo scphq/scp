@@ -1,7 +1,7 @@
 //! `swarm meta` end to end: the real app loop on a test backend, against a real broker in a temp dir, with scripted agents. The app
 //! reaches the broker through a proxy that can cut its connections, swallow a send's answer and fake a lagged watch.
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
 use ratatui::buffer::Cell;
@@ -1757,6 +1757,52 @@ fn a_connection_cut_inside_the_quiet_window_sends_nothing() {
     });
 }
 
+/// a pending answer on a short operation, then the terminal's height changes and a broker notification draws a frame before any resize
+/// event is read: that frame of another size starts the reading over and calls the answer off
+#[test]
+fn a_frame_of_another_size_calls_off_a_pending_answer_whatever_drew_it() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let (meta, _lead, _proxy) = approving(&relay).await;
+        let mut asked = review_of(&meta, &relay, "ls").await;
+        meta.chord('t');
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        meta.backend.0.borrow_mut().resize(100, 26);
+        let second = tokio::task::spawn_local(permission(
+            relay.socket(),
+            relay.home.clone(),
+            json!({"command": "pwd"}),
+        ));
+        meta.shows(&["your allow was not sent: the terminal"]).await;
+        unanswered(&mut asked).await;
+        second.abort();
+        meta.quit().await;
+    });
+}
+
+/// a key's release changes nothing: not a pending answer, nor a review, whichever key it is
+#[test]
+fn a_key_release_changes_nothing() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let (meta, _lead, _proxy) = approving(&relay).await;
+        let asked = review_of(&meta, &relay, "ls").await;
+        let at = Instant::now();
+        meta.send(KeyCode::Char('t'), KeyModifiers::CONTROL, at);
+        for (code, modifiers, after) in [
+            (KeyCode::Char('t'), KeyModifiers::CONTROL, 50),
+            (KeyCode::Char('a'), KeyModifiers::ALT, 100),
+            (KeyCode::Enter, KeyModifiers::NONE, 150),
+        ] {
+            let mut released = KeyEvent::new(code, modifiers);
+            released.kind = KeyEventKind::Release;
+            meta.event_at(Event::Key(released), at + Duration::from_millis(after));
+        }
+        assert_eq!(asked.await.unwrap(), ALLOW);
+        meta.quit().await;
+    });
+}
+
 /// the socket descriptors open in this process
 fn sockets() -> std::collections::HashSet<String> {
     use std::os::unix::fs::FileTypeExt;
@@ -1971,12 +2017,22 @@ fn a_chord_held_from_the_enter_as_raw_bytes_never_answers() {
     local(async {
         let (meta, _lead, _proxy) = approving(&relay).await;
         *PTY_SINK.lock().unwrap() = Some(meta.keys.clone());
-        for byte in [b"\x14", b"\x18"] {
+        // repeats from the Enter on, and as a keyboard sends them: the press, a first repeat after 500 ms, then one every 33 ms
+        for (byte, first) in [(b"\x14", 0), (b"\x18", 0), (b"\x14", 500), (b"\x18", 500)] {
             let mut asked = asking(&relay, &meta, "git push --force origin main").await;
             bytes(b"\t");
             meta.shows(&["Enter opens it for review"]).await;
             tokio::time::sleep(settled()).await;
             bytes(b"\r");
+            if first > 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                bytes(byte);
+                let waited = tokio::time::timeout(Duration::from_millis(first), &mut asked).await;
+                assert!(
+                    waited.is_err(),
+                    "{byte:?} pressed: the hook printed {waited:?}"
+                );
+            }
             let held = Instant::now();
             while held.elapsed() < Duration::from_millis(2_500) {
                 bytes(byte);

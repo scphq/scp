@@ -493,8 +493,8 @@ fn tell(link: &mut Link, model: &mut Model) {
 
 /// a terminal key event as the model reads it: a press or repeat the model has no use for is `Other`, so that it still ends a review,
 /// and a release is none. A key with Alt, Meta or Super may have begun with an Esc at the terminal (a multiplexer or a slow link merges
-/// Esc with the next key), so it is `Other` too: it never types or answers. Only a press of `t` or `x` with exactly Control and no
-/// lock state is a chord, as the bare control byte of a legacy terminal reads
+/// Esc with the next key), so it is `Modified`: it never types or answers. Only a press of `t` or `x` with exactly Control and no lock
+/// state is a chord, as the bare control byte of a legacy terminal reads
 fn key_of(key: KeyEvent) -> Option<Key> {
     match key.kind {
         KeyEventKind::Release => return None,
@@ -503,7 +503,7 @@ fn key_of(key: KeyEvent) -> Option<Key> {
     }
     let merged = KeyModifiers::ALT | KeyModifiers::META | KeyModifiers::SUPER;
     if key.modifiers.intersects(merged) {
-        return Some(Key::Other);
+        return Some(Key::Modified);
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let chord = key.modifiers == KeyModifiers::CONTROL && key.state.is_empty();
@@ -643,7 +643,15 @@ pub async fn run<B: Backend>(
             model.clock = stamp(std::time::Instant::now());
             match terminal.draw(|frame| render::draw(frame, model)) {
                 Ok(frame) => {
+                    let resized = laid.is_some_and(|was| {
+                        was.width != frame.area.width || was.height != frame.area.height
+                    });
                     laid = Some(frame.area);
+                    // a frame of another size starts the reading, the selection's delay and a pending answer over, whatever drew it
+                    if resized {
+                        model.relaid();
+                        continue;
+                    }
                     model.drawn(stamp(std::time::Instant::now()));
                 }
                 Err(error) => return ended(&mut link, model, Some(error.to_string())),
@@ -724,13 +732,8 @@ pub async fn run<B: Backend>(
                 let action = match event {
                     None => Some(Action::Quit),
                     Some((Event::Key(key), at)) => {
-                        let action = match key_of(key) {
-                            Some(key) => model.key(key, stamp(at)),
-                            None => {
-                                model.hear(stamp(at));
-                                None
-                            }
-                        };
+                        // a release changes nothing
+                        let action = key_of(key).and_then(|key| model.key(key, stamp(at)));
                         // a chord counts only against the layout the terminal shows: a resize not read yet starts the reading over
                         if model.decision.is_some() && !same_size(terminal, laid) {
                             model.relaid();
@@ -952,14 +955,18 @@ mod tests {
             (KeyCode::Char('t'), ctrl | KeyModifiers::SHIFT),
             (KeyCode::Char('t'), ctrl | KeyModifiers::HYPER),
             (KeyCode::Char('x'), ctrl | KeyModifiers::HYPER),
-            (KeyCode::Char('t'), ctrl | KeyModifiers::ALT),
-            (KeyCode::Char('t'), ctrl | KeyModifiers::SUPER),
-            (KeyCode::Char('t'), ctrl | KeyModifiers::META),
         ] {
             assert_eq!(
                 pressed(code, modifiers),
                 Some(Key::Other),
                 "{modifiers:?} {code:?}"
+            );
+        }
+        for merged in [KeyModifiers::ALT, KeyModifiers::SUPER, KeyModifiers::META] {
+            assert_eq!(
+                pressed(KeyCode::Char('t'), ctrl | merged),
+                Some(Key::Modified),
+                "{merged:?}"
             );
         }
         let mut locked = KeyEvent::new(KeyCode::Char('t'), ctrl);
@@ -974,7 +981,7 @@ mod tests {
             ] {
                 assert_eq!(
                     pressed(code, merged),
-                    Some(Key::Other),
+                    Some(Key::Modified),
                     "{merged:?} {code:?}"
                 );
             }
@@ -1037,6 +1044,8 @@ mod tests {
             model.prompt(&json!({"id": "prm_1", "endpoint": {"id": "ep_lead", "address": "local/lead"}, "tool_name": "Bash", "tool_input": {}}));
             model.prompts[0].sent = Some(true);
             answer_prompt(&link, Some(&operator), &mut model, "prm_1".into(), true);
+            // closing flushes only what was already written: an answer enqueued later, behind an await, would not reach the peer
+            operator.close();
             let sent = received(&mut operator_peer, 2_000).await;
             assert!(
                 sent.contains("\"prompt_answer\"") && sent.contains("\"prm_1\"") && sent.contains("\"allow\""),
@@ -1052,6 +1061,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert!(link.ready);
+            let (operator, mut operator_peer) = pair(&dir, "o2").await;
+            let operator = Rc::new(operator);
             answer_prompt(&link, Some(&operator), &mut model, "prm_1".into(), false);
             assert_eq!(received(&mut operator_peer, 300).await, "", "nothing reached the operator connection");
             assert_eq!(model.prompts[0].sent, None, "the model hears it was not sent");

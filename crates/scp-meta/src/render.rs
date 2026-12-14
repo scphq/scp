@@ -467,10 +467,11 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
     };
     let skip = at.saturating_sub(DOCK_ROWS - 1);
     let mut rows: Vec<Line> = (0..ids.len()).skip(skip).take(DOCK_ROWS).map(row).collect();
-    // the prompt this frame shows selected in the focused dock, which Enter opens only once it was on screen for a while
+    // the prompt this frame shows selected in the focused dock, its row drawing text, which Enter opens only once it was on screen for
+    // a while
     let selected = model
         .prompt_at()
-        .filter(|_| focused && height > at - skip)
+        .filter(|_| focused && width > 0 && height > at - skip)
         .map(|p| p.id.clone());
     if selected.as_ref() != model.shown.as_ref().map(|(id, _)| id) {
         model.shown = selected.map(|id| (id, PENDING));
@@ -1363,6 +1364,24 @@ mod tests {
             model.key(Key::Tab, 2 * SETTLE_MS);
             model.shown = None;
         }
+    }
+
+    /// a focused dock with no room for its text shows no selection: the delay before Enter opens a prompt starts with the frame that
+    /// draws its row
+    #[test]
+    fn a_selection_drawn_without_text_earns_no_time() {
+        let mut model = model();
+        model.approvals = Approvals::On;
+        model.prompt(&json!({"id": "prm_1", "endpoint": {"id": "ep_lead", "address": "local/lead"}, "tool_name": "Bash", "tool_input": {}}));
+        model.key(Key::Tab, 0);
+        // 3 columns: the left pane is 1 column wide, so the dock has height but no inner width
+        screen_at(&mut model, 3, 30, 0);
+        assert_eq!(model.shown, None);
+        screen_at(&mut model, 100, 30, 5_000);
+        model.key(Key::Enter, 5_000);
+        assert_eq!(model.review, None, "the selection showed at 5 s, not at 0");
+        model.key(Key::Enter, 5_000 + SETTLE_MS);
+        assert!(model.review.is_some());
     }
 
     /// a tall prompt on an 80x24 terminal: its first page names the allow key, the deny key and Esc, and only once its end has been on
