@@ -33,10 +33,10 @@ function snapshot() {
 
 type ReviewObject = Awaited<ReturnType<typeof reviewObject>>;
 
-async function withBundle<T>(bundle: keyof typeof bundles, invoke: (object: ReviewObject) => Promise<T>) {
+async function withBundle<T>(bundle: keyof typeof bundles, invoke: (object: ReviewObject) => Promise<T>, source = bundles[bundle]) {
   const mf = new Miniflare({
     modules: true,
-    script: bundles[bundle],
+    script: source,
     compatibilityDate: "2026-06-01",
     compatibilityFlags: ["nodejs_compat", "global_fetch_strictly_public"],
     durableObjects: { HUB: { className: "OrgHub", useSQLite: true } },
@@ -82,22 +82,49 @@ async function step(bundle: keyof typeof bundles, call: string, method: string, 
   return answer.result!;
 }
 
-async function bindBridge(ws: WebSocket, lead: string, worker: string) {
+async function openBridge(hub: ReviewObject["hub"], expiresAt: number) {
+  const login = { tokenId: "dev_m", userId: "org", actorId: "m", role: "owner", scoped: false, expiresAt };
+  const response = await hub.fetch("https://hub.internal/ws", {
+    headers: { upgrade: "websocket", "x-scp-hub-org": "reviewco", "x-scp-hub-grant": JSON.stringify(login) },
+  });
+  const ws = response.webSocket;
+  assert(ws);
+  ws.accept();
+  return ws;
+}
+
+function bridgeRpc(ws: WebSocket) {
   let id = 0;
-  const rpc = <T>(method: string, params: Record<string, unknown>) =>
-    new Promise<{ result?: T; error?: Answer["error"] }>((resolve, reject) => {
+  return <T>(method: string, params: Record<string, unknown>) =>
+    new Promise<{ result?: T; error?: Answer["error"]; closed?: boolean }>((resolve, reject) => {
       const request = ++id;
-      const timeout = setTimeout(() => reject(new Error(`${method} timed out`)), 10_000);
+      const timeout = setTimeout(() => {
+        cleanup();
+        reject(new Error(`${method} timed out`));
+      }, 10_000);
+      const cleanup = () => {
+        clearTimeout(timeout);
+        ws.removeEventListener("message", receive);
+        ws.removeEventListener("close", close);
+      };
+      const close = () => {
+        cleanup();
+        resolve({ closed: true });
+      };
       const receive = (event: { data: unknown }) => {
         const frame = JSON.parse(String(event.data));
         if (frame.id !== request) return;
-        clearTimeout(timeout);
-        ws.removeEventListener("message", receive);
+        cleanup();
         resolve(frame);
       };
       ws.addEventListener("message", receive);
+      ws.addEventListener("close", close);
       ws.send(JSON.stringify({ jsonrpc: "2.0", id: request, method, params }));
     });
+}
+
+async function bindBridge(ws: WebSocket, lead: string, worker: string) {
+  const rpc = bridgeRpc(ws);
   const hello = await rpc<{ grant_maps: { binding: string } }>("hello", { protocol: PROTOCOL, machine: "desk", bridge: true, objectives: true });
   assert(hello.result?.grant_maps, hello.error?.message ?? "missing grant binding");
   const agent = { kind: "agent", harness: "cli", presence: "online", tree: "lead" };
@@ -109,6 +136,47 @@ async function bindBridge(ws: WebSocket, lead: string, worker: string) {
   const mirror = await rpc("mirror", { full: true, endpoints });
   assert(mirror.result, mirror.error?.message ?? "mirror failed");
   return { rpc, binding: hello.result.grant_maps.binding };
+}
+
+async function expiryStep(bundle: keyof typeof bundles) {
+  const source = bundle === "old" ? bundles.old : await script(join(import.meta.dir, "worker/rollout-entry.ts"));
+  const method = "list";
+  const call = "bridge request at grant expiry";
+  const { answer, close } = await withBundle(
+    bundle,
+    async ({ hub }) => {
+      const expiresAt = Date.now() + 2000;
+      const ws = await openBridge(hub, expiresAt);
+      try {
+        const rpc = bridgeRpc(ws);
+        const hello = await rpc<{ grant_maps: unknown }>("hello", { protocol: PROTOCOL, machine: "expiry", bridge: true, objectives: true });
+        assert(hello.result?.grant_maps, hello.error?.message ?? "missing grant binding");
+        assert(Date.now() < expiresAt, "grant expired during the handshake");
+        await Bun.sleep(expiresAt - Date.now() + 10);
+        assert.equal(ws.readyState, 1, "bridge closed before the request");
+        const closed = new Promise<number | null>((resolve) => {
+          const timeout = setTimeout(() => resolve(null), 10_000);
+          ws.addEventListener("close", (event) => {
+            clearTimeout(timeout);
+            resolve(event.code);
+          });
+        });
+        const answer = await rpc(method, {});
+        if (bundle === "old" && !answer.closed) assert.equal((await hub.fetch("https://hub.internal/test/alarm")).status, 204);
+        return { answer, close: await closed };
+      } finally {
+        if (ws.readyState === 1) ws.close();
+      }
+    },
+    source,
+  );
+  const error = answer.error?.data.code ?? null;
+  console.log(JSON.stringify({ bundle, head, base, mode, objectId, call, method, answered: !answer.closed, error, close }));
+  assert.notEqual(error, "unauthorized", call);
+  if (bundle === "new") {
+    assert.equal(close, 4001, call);
+    if (!answer.closed) assert.equal(error, "unavailable", call);
+  }
 }
 
 async function grantStep(bundle: keyof typeof bundles, item: string, phase: "before required review" | "with required review" | "after downgrade") {
@@ -135,13 +203,7 @@ async function grantStep(bundle: keyof typeof bundles, item: string, phase: "bef
     assert.equal(granter, lead.id);
     const params = { ...spend, op_id: job.op_id, from: "lead", child: "worker", child_holder: job.holder };
     const { answer, retried, expired } = await withBundle(bundle, async ({ hub }) => {
-      const login = { tokenId: "dev_m", userId: "org", actorId: "m", role: "owner", scoped: false, expiresAt: job.expires_at };
-      const response = await hub.fetch("https://hub.internal/ws", {
-        headers: { upgrade: "websocket", "x-scp-hub-org": "reviewco", "x-scp-hub-grant": JSON.stringify(login) },
-      });
-      const ws = response.webSocket;
-      assert(ws);
-      ws.accept();
+      const ws = await openBridge(hub, job.expires_at);
       try {
         const { rpc, binding } = await bindBridge(ws, spend.from_holder!, job.holder);
         const map = () => rpc<{ endpoint: string; mapping: { item: string; address: string } }>(method, { ...params, binding });
@@ -238,3 +300,5 @@ await step("new", "close Y", "obj_update", { item, set: done });
 const used = snapshot()!;
 assert.equal(used.reviews[0]!.used_version, used.items.find((row) => row.title === "Y")!.version);
 await downgrade(2);
+await expiryStep("old");
+await expiryStep("new");
