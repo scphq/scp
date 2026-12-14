@@ -1155,13 +1155,14 @@ impl Hub {
             method
         };
         let step = if matches!(inner, "obj_ask" | "obj_chat_send") || method == "bridge_grant_map" {
-            // A disconnect cancels an unlocked judge wait. An admitted send or grant
-            // must finish its locked work even if the socket task is aborted.
+            // An ask owns its judge wait so a retry cannot reap it on disconnect.
             let (guard, cancelled) = watch::channel(());
+            let ask_guard = (inner == "obj_ask").then(|| guard.clone());
             let local = account.clone();
             let method = method.to_owned();
             let params = p.clone();
             let result = tokio::spawn(async move {
+                let _ask_guard = ask_guard;
                 Self::rounds(&local, requester, &method, &params, Some(cancelled)).await
             })
             .await

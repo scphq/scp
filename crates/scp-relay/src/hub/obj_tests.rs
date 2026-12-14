@@ -24,6 +24,7 @@ struct Stop {
 #[derive(Default)]
 pub(super) struct StatementPause {
     next: std::sync::Mutex<Option<Stop>>,
+    ask: std::sync::Mutex<Option<AskStop>>,
     pub reads: AtomicUsize,
     pub flushes: AtomicUsize,
 }
@@ -4428,6 +4429,7 @@ async fn an_agent_linked_under_a_tree_member_across_machines_inherits_its_role()
 struct GatedJudge {
     gate: Arc<tokio::sync::Semaphore>,
     calls: std::sync::atomic::AtomicUsize,
+    hold_next: AtomicBool,
 }
 #[async_trait::async_trait]
 impl scp_core::judge::provider::JudgeClient for GatedJudge {
@@ -4441,6 +4443,12 @@ impl scp_core::judge::provider::JudgeClient for GatedJudge {
             .await
             .map_err(|_| scp_core::judge::provider::ProviderError::Outage)?
             .forget();
+        if self.hold_next.swap(false, Ordering::SeqCst) {
+            let hold = json!({
+                "verdict":"hold","categories":["private"],"reason":"review","redactions":[]
+            });
+            return Ok(hold.to_string());
+        }
         Ok(json!({"verdict":"pass","categories":[],"reason":"ok","redactions":[]}).to_string())
     }
 }
@@ -4450,6 +4458,7 @@ async fn judged_asks_running_at_once_on_one_connection_each_send_their_own_messa
     let judge = Arc::new(GatedJudge {
         gate: Arc::new(tokio::sync::Semaphore::new(0)),
         calls: std::sync::atomic::AtomicUsize::new(0),
+        hold_next: AtomicBool::new(false),
     });
     let (hub, g) = fixture_judged(
         &[],
@@ -4523,6 +4532,275 @@ async fn judged_asks_running_at_once_on_one_connection_each_send_their_own_messa
     texts.sort();
     texts.dedup();
     assert_eq!(texts.len(), 2, "{texts:?}");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AskPoint {
+    Held,
+    Routed,
+    Registering,
+}
+
+struct AskStop {
+    point: AskPoint,
+    arrive: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+impl AccountHub {
+    pub(super) async fn pause_ask(&self, point: AskPoint) {
+        let Some(home) = &self.obj else { return };
+        let stop = home.pause.ask.lock().unwrap().take_if(|s| s.point == point);
+        if let Some(stop) = stop {
+            stop.arrive.send(()).unwrap();
+            stop.resume.await.unwrap();
+        }
+    }
+}
+
+impl JudgedItem {
+    async fn drop_at<T: std::fmt::Debug>(&self, point: AskPoint, caller: impl Future<Output = T>) {
+        let (arrive, reached) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let home = self.local.lock().await.obj.clone().unwrap();
+        let stop = AskStop {
+            point,
+            arrive,
+            resume,
+        };
+        assert!(home.pause.ask.lock().unwrap().replace(stop).is_none());
+        let mut caller = Box::pin(caller);
+        tokio::select! {
+            result = &mut caller => panic!("finished before {point:?}: {result:?}"),
+            hit = tokio::time::timeout(Duration::from_secs(10), reached) => hit.unwrap().unwrap(),
+        }
+        drop(caller);
+        let _ = release.send(());
+        let _local = tokio::time::timeout(Duration::from_secs(10), self.local.lock())
+            .await
+            .expect("account still locked after dropping the caller");
+    }
+
+    async fn await_settlement(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !self.local.lock().await.obj_sending.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            self.check_settled().await;
+        })
+        .await
+        .expect("ask did not settle and release the account");
+    }
+
+    fn question(&self, text: &str) -> Value {
+        json!({"item":self.item["id"],"text":text,"client_id":text,"wait_s":0.001})
+    }
+
+    async fn ask(&self, forward: bool, p: &Value) -> Value {
+        if forward {
+            let params = json!({"from":"","method":"obj_ask","params":p});
+            let rpc = request(42, "obj_forward", params);
+            self.hub.call(&self.local, &self.id, rpc, false).await
+        } else {
+            let rpc = json!({"jsonrpc":"2.0","id":42,"method":"obj_ask","params":p});
+            self.hub.obj_rpc(&self.account, &self.owner, rpc).await
+        }
+    }
+
+    async fn requests_for(&self, p: &Value) -> Vec<Value> {
+        let thread = format!("obj:{}", self.item["id"].as_str().unwrap());
+        let suffix = format!(": {}", p["text"].as_str().unwrap());
+        self.hub
+            .store
+            .messages(&self.account.id, Some(&thread), 0, 2001)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.kind == "request")
+            .map(|m| serde_json::from_str::<Value>(&m.envelope).unwrap())
+            .filter(|m| string(&m["body"], "text").ends_with(&suffix))
+            .collect()
+    }
+
+    async fn ack_mail(&mut self) -> Vec<Value> {
+        let frames = delivers_of(&mut self.rx);
+        if !frames.is_empty() {
+            let seqs: Vec<_> = frames.iter().map(|f| &f["seq"]).collect();
+            let ack = request(43, "ack", json!({"seqs":seqs}));
+            let reply = self.hub.call(&self.local, &self.id, ack, false).await;
+            assert_eq!(reply["result"]["acked"], seqs.len(), "{reply}");
+        }
+        frames
+    }
+
+    async fn check_ask(&mut self, forward: bool, p: &Value, held: Option<&Value>) -> Value {
+        let requests = self.requests_for(p).await;
+        assert_eq!(requests.len(), 1, "{p}: {requests:?}");
+        let message = &requests[0];
+        let id = message["id"].as_str().unwrap();
+        assert_eq!(message["obj"]["type"], "asked");
+        assert_eq!(message["obj"]["item"], self.item["id"]);
+        let frames = self.ack_mail().await;
+        let live = frames.iter().filter(|f| f["message"]["id"] == id).count();
+        assert_eq!(live, 1, "{message}: {frames:?}");
+
+        let home = self.local.lock().await.obj.clone().unwrap();
+        let sql = home.engine.sql();
+        let open = "SELECT message, item, comment, target FROM obj_asks";
+        let asks = sql.all(open, &[]).await.unwrap();
+        assert_eq!(asks.len(), 1, "{message}: {asks:?}");
+        let ask = &asks[0];
+        assert_eq!(id, ask.str("message").unwrap());
+        assert_eq!(self.item["id"], ask.str("item").unwrap());
+        assert_eq!(self.item["agent"], ask.str("target").unwrap());
+        let comment = ask.str("comment").unwrap();
+
+        let retry = self.ask(forward, p).await;
+        assert_eq!(retry["result"]["ask"]["id"], comment, "{retry}");
+        if let Some(held) = held {
+            assert_eq!(&retry["result"], held);
+        } else {
+            assert_eq!(retry["result"]["message"], id);
+        }
+        assert_eq!(self.requests_for(p).await, requests);
+        assert!(self.ack_mail().await.is_empty(), "{retry}");
+
+        let body = format!("answer to {}", p["text"].as_str().unwrap());
+        let params = json!({"from":"impl","params":{
+            "to":message["from"]["address"],"kind":"reply","reply_to":id,"body":body
+        }});
+        let reply = self
+            .hub
+            .call(&self.local, &self.id, request(44, "forward", params), false)
+            .await;
+        assert!(reply["result"]["id"].is_string(), "{reply}");
+        let _ = self.ack_mail().await;
+        let answers = sql
+            .all(
+                "SELECT id, author, body FROM obj_comments WHERE reply_to = ? AND kind = 'answer'",
+                &[comment.into()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(answers.len(), 1, "{message}: {answers:?}");
+        assert_eq!(answers[0].str("body").unwrap(), body);
+        assert_eq!(self.item["agent"], answers[0].str("author").unwrap());
+        let events = sql
+            .all(
+                "SELECT seq FROM obj_events WHERE type = 'answered' AND item = ?
+                 AND json_extract(record, '$.id') = ?",
+                &[
+                    ask.str("item").unwrap().into(),
+                    answers[0].str("id").unwrap().into(),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1, "{message}: {events:?}");
+        assert!(sql.all(open, &[]).await.unwrap().is_empty());
+        retry["result"].clone()
+    }
+}
+
+fn sqlite_asks<F: Future<Output = ()> + Send + 'static>(
+    test: impl Fn(JudgedItem) -> F + Send + Sync + 'static,
+) {
+    deep(async move {
+        let dir = std::env::temp_dir().join(crate::random("scp-obj-ask-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = format!("sqlite://{}", dir.join("relay.db").display());
+        for url in [file.as_str(), "sqlite::memory:"] {
+            test(JudgedItem::new(url).await).await;
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+#[test]
+fn dropped_member_ask_still_delivers_and_links_the_answer() {
+    sqlite_asks(|t| dropped_ask(t, false));
+}
+
+#[test]
+fn dropped_forwarded_ask_still_delivers_and_links_the_answer() {
+    sqlite_asks(|t| dropped_ask(t, true));
+}
+
+async fn dropped_ask(mut t: JudgedItem, forward: bool) {
+    use std::task::Poll;
+    const MAX_POLLS: usize = 256;
+    for polls in 1..=MAX_POLLS {
+        let next = t.judge.calls.load(Ordering::SeqCst) + 1;
+        let p = t.question(&format!("poll {polls}"));
+        let mut caller = Box::pin(t.ask(forward, &p));
+        let mut left = polls;
+        let done = std::future::poll_fn(|cx| match caller.as_mut().poll(cx) {
+            Poll::Ready(reply) => Poll::Ready(Some(reply)),
+            Poll::Pending if left == 1 => Poll::Ready(None),
+            Poll::Pending => {
+                left -= 1;
+                Poll::Pending
+            }
+        })
+        .await;
+        t.paused(next).await;
+        drop(caller);
+        if polls == 1 {
+            let busy = t.ask(forward, &p).await;
+            assert_eq!(busy["error"]["data"]["code"], "unavailable", "{busy}");
+            assert_eq!(busy["error"]["data"]["retry_after"], 1, "{busy}");
+            t.judge.gate.add_permits(2 * (MAX_POLLS + 2));
+        }
+        t.await_settlement().await;
+        let replay = t.check_ask(forward, &p, None).await;
+        if let Some(reply) = done {
+            assert_eq!(reply["result"], replay);
+            for point in [AskPoint::Routed, AskPoint::Registering] {
+                let p = t.question(&format!("drop at {point:?}"));
+                t.drop_at(point, t.ask(forward, &p)).await;
+                t.check_ask(forward, &p, None).await;
+            }
+            return;
+        }
+    }
+    panic!("ask did not finish in {MAX_POLLS} polls");
+}
+
+#[test]
+fn dropped_ask_release_after_commit_still_delivers_and_links_the_answer() {
+    sqlite_asks(|t| dropped_release(t, AskPoint::Routed));
+}
+
+#[test]
+fn dropped_ask_release_before_registration_still_links_the_answer() {
+    sqlite_asks(|t| dropped_release(t, AskPoint::Registering));
+}
+
+async fn dropped_release(mut t: JudgedItem, point: AskPoint) {
+    t.judge.gate.add_permits(2);
+    t.judge.hold_next.store(true, Ordering::SeqCst);
+    let p = t.question("held ask");
+    t.drop_at(AskPoint::Held, t.ask(false, &p)).await;
+    let holds = t.hub.judge_holds(&t.account, Some("held")).await.unwrap();
+    let id = holds["holds"][0]["id"].as_str().unwrap();
+    let saved = t.local.lock().await.obj_held(id).await.unwrap();
+    let retry = t.ask(false, &p).await;
+    let held = &retry["result"];
+    assert_eq!(held["held"], true, "{retry}");
+    assert_eq!(held["pending"], false);
+    assert!(held["message"].is_null());
+    assert_eq!(saved["comment"], held["ask"]["id"]);
+    assert_eq!(saved["to"], t.item["agent"]);
+    assert_eq!(saved["obj"]["item"], t.item["id"]);
+    assert!(t.requests_for(&p).await.is_empty());
+
+    let release = t.hub.judge_release(&t.account, id, false, "owner");
+    t.drop_at(point, release).await;
+    t.check_ask(false, &p, Some(held)).await;
+    let hold = t.hub.store.hold(&t.account.id, id).await.unwrap().unwrap();
+    assert_eq!(hold.state, "released");
+    assert_eq!(hold.by.as_deref(), Some("owner"));
+    assert!(t.local.lock().await.obj_held(id).await.is_none());
 }
 
 #[test]
@@ -5002,6 +5280,7 @@ impl JudgedItem {
         let judge = Arc::new(GatedJudge {
             gate: Arc::new(tokio::sync::Semaphore::new(0)),
             calls: AtomicUsize::new(0),
+            hold_next: AtomicBool::new(false),
         });
         let setup = JudgeSetup::with_client("openai/test-judge", judge.clone());
         let (hub, g) = relay_fixture(url, Some(setup)).await;
@@ -5186,6 +5465,11 @@ fn a_cancelled_ask_is_settled_before_the_same_key_replays() {
             t.paused(1).await;
             asking.abort();
             assert!(asking.await.unwrap_err().is_cancelled());
+            let busy = call(&t.hub, &t.account, &t.owner, "obj_ask", p.clone()).await;
+            assert_eq!(busy.unwrap_err(), "unavailable");
+            t.local.lock().await.connections.remove(&t.id);
+            t.judge.gate.add_permits(1);
+            t.await_settlement().await;
             let retry = call(&t.hub, &t.account, &t.owner, "obj_ask", p.clone())
                 .await
                 .unwrap();
