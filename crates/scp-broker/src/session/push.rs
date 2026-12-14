@@ -1286,7 +1286,7 @@ impl Core {
         })
         .await?;
         if let Some((event, local)) = posted {
-            self.state.wake(&spawner);
+            self.delivered(&spawner).await;
             self.bridge_local(local);
             self.notify_watchers(event).await;
         }

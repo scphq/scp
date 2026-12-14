@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { waitFor } from "../targets";
 import { brokerSuite, type BrokerFixture } from "./suite";
 import { type BrokerWire, refusal, type View } from "./wire";
@@ -143,16 +145,33 @@ brokerSuite("broker spawn", (start) => {
       { id: result.handback, from: { address: "local/w" }, body: { text: "worker local/w finished (exit 3)\n\nshipped" } },
     ]);
     expect((await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 3 })).handback).toBeNull();
-    const plain = await lead.request<Grant>("grant", { name: "plain" });
-    expect(await refusal(lead.request("spawn_exit", { grant: plain.token, code: 0 }))).toBe("not_found");
-    const spent = await lead.request<Grant>("grant", { name: "spent" });
-    await (await broker.agent("spent", "codex", {}, { grant: spent.token })).request("status", { state: "working", note: "busy" });
-    expect(await refusal(lead.request("spawn_exit", { grant: spent.token, code: 0 }))).toBe("not_found");
-    const listed = (await lead.request<{ endpoints: View[] }>("list", { all: true })).endpoints;
-    expect(listed.find((e) => e.address === "local/spent")?.status).toEqual({ state: "working", note: "busy" });
     expect(await inbox(lead)).toHaveLength(1);
     expect(await refusal(lead.request("spawn_exit", { grant: `krt_${"0".repeat(64)}`, code: 0 }))).toBe("not_found");
     expect(await refusal(lead.request("spawn_exit", { grant: grant.token, code: -1 }, { unchecked: true }))).toBe("invalid_params");
+  });
+
+  test("spawn_exit checks the caller and revocation before refusing an ordinary grant", async () => {
+    const broker = await start();
+    const lead = await broker.agent("lead");
+    const other = await broker.agent("other");
+    const plain = await lead.request<Grant>("grant", { name: "plain" });
+    expect(await refusal(other.request("spawn_exit", { grant: plain.token, code: 0 }))).toBe("unauthorized");
+    expect(await refusal(lead.request("spawn_exit", { grant: plain.token, code: 0 }))).toBe("not_found");
+    const spent = await lead.request<Grant>("grant", { name: "spent" });
+    const worker = await broker.agent("spent", "codex", {}, { grant: spent.token });
+    await worker.request("status", { state: "working", note: "busy" });
+    expect(await refusal(lead.request("spawn_exit", { grant: spent.token, code: 0 }))).toBe("not_found");
+    const listed = async () => (await lead.request<{ endpoints: View[] }>("list", { all: true })).endpoints.find((e) => e.id === worker.id);
+    expect((await listed())?.status).toEqual({ state: "working", note: "busy" });
+    await worker.close();
+    await waitFor(async () => (await listed())?.presence === "offline", "worker offline");
+    const replacement = await lead.request<Grant>("grant", { name: "spent" });
+    expect((await broker.agent("spent", "codex", {}, { grant: replacement.token })).id).toBe(worker.id);
+    expect((await lead.call("spawn_exit", { grant: spent.token, code: 0 })).error).toMatchObject({
+      data: { code: "unauthorized" },
+      message: expect.stringContaining("a new spawn holds its endpoint"),
+    });
+    expect(await inbox(lead)).toEqual([]);
   });
 
   test("unspent spawn_exit revokes the grant and hands back from the system", async () => {
@@ -350,6 +369,27 @@ brokerSuite("broker spawn", (start) => {
     expect(await lead.request("spawn_exit", { grant: grant.token, code: 0 })).toMatchObject({ joined: true });
   });
 });
+
+brokerSuite(
+  "broker spawn wakes",
+  (start) => {
+    test("spawn_exit wakes a hibernated spawner with the handback", async () => {
+      const script = 'cat > "$HOME/wake.tmp" && mv "$HOME/wake.tmp" "$HOME/wake.json"';
+      const broker = await start({
+        files: { "config/scp/wakers.json": JSON.stringify({ vm: { command: ["sh", "-c", script], timeout_s: 2 } }) },
+      });
+      const { lead, grant, worker } = await setup(broker);
+      await lead.request("hibernate", { wake: "vm" });
+      await worker.close();
+      const { handback } = await lead.request<Exit>("spawn_exit", { grant: grant.token, code: 0 });
+      expect(handback).toBeString();
+      const path = join(broker.target.home, "wake.json");
+      await waitFor(() => existsSync(path), "the spawner's wake hook", 3000);
+      expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ endpoint: lead.address, message: { id: handback, from: worker.address } });
+    });
+  },
+  { referenceWakers: true },
+);
 
 brokerSuite("broker durable spawn holds", (start) => {
   const held = async (broker: BrokerFixture) => {
