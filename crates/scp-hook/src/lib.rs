@@ -649,7 +649,10 @@ impl Rpc {
                     _ => {}
                 }
             }
-            let buffer = self.reader.fill_buf()?;
+            let buffer = match self.reader.fill_buf() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                read => read?,
+            };
             if buffer.is_empty() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
@@ -1066,7 +1069,8 @@ fn permission_rpc(
             .as_array()
             .is_some_and(|a| a.iter().any(|c| c == name))
     };
-    if !serves("hook") || !serves("approvals") {
+    // the hello counts only when it came, was decoded and checked within the reach
+    if !serves("hook") || !serves("approvals") || now() >= rpc.deadline.ends() {
         return Ok(());
     }
     rpc.deadline = deadline.clone();
