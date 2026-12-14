@@ -5,7 +5,8 @@ use scp_core::scope::valid_group_name;
 use serde_json::{Map, Value, json};
 
 use crate::authority::Actor;
-use crate::core::{Core, now_ms, text, timestamp};
+use crate::core::{Core, integer, now_ms, text, timestamp};
+use crate::objectives::Impact;
 use crate::proto::RpcError;
 use crate::rules::{
     DIRS, Namer, cap_id, caps_json, optional, rule_get, rules_json, selector_list, set_rule,
@@ -147,25 +148,36 @@ impl Core {
     }
 
     async fn join(&self, name: &str, endpoint: &str, by: &str) -> Result<(), RpcError> {
-        self.store
+        let added = self
+            .store
             .all(
-                "INSERT OR IGNORE INTO group_members (name, endpoint, added_by, at) VALUES (?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO group_members (name, endpoint, added_by, at)
+                 VALUES (?, ?, ?, ?) RETURNING endpoint",
                 &[s(name), s(endpoint), s(by), SqlValue::Int(now_ms())],
             )
             .await?;
+        if !added.is_empty() {
+            Box::pin(self.obj_changed(&[], Impact::All)).await?;
+        }
         Ok(())
     }
 
     /// A member leaves, and its allowances into the group's caps, and those its membership gave, go with it.
     pub(crate) async fn leave_group(&self, name: &str, endpoint: &str) -> Result<(), RpcError> {
-        self.store
+        let row = self.endpoint(endpoint).await?;
+        let removed = self
+            .store
             .all(
-                "DELETE FROM group_members WHERE name = ? AND endpoint = ?",
+                "DELETE FROM group_members WHERE name = ? AND endpoint = ? RETURNING endpoint",
                 &[s(name), s(endpoint)],
             )
             .await?;
+        if removed.is_empty() {
+            return Ok(());
+        }
+        Box::pin(self.obj_changed(&[], Impact::All)).await?;
         self.prune_topics().await?;
-        let Some(row) = self.by_id(endpoint).await? else {
+        let Some(row) = row else {
             return Ok(());
         };
         if text(&row, "caps").is_none() {
@@ -193,6 +205,11 @@ impl Core {
     }
 
     pub(crate) async fn drop_group(&self, name: &str) -> Result<(), RpcError> {
+        let tx = self.obj_directory();
+        tx.run(self.drop_group_in_tx(name)).await
+    }
+
+    async fn drop_group_in_tx(&self, name: &str) -> Result<(), RpcError> {
         for row in self
             .store
             .all(
@@ -204,9 +221,13 @@ impl Core {
             self.leave_group(name, text(&row, "endpoint").unwrap_or_default())
                 .await?;
         }
-        self.store
-            .all("DELETE FROM groups WHERE name = ?", &[s(name)])
+        let dropped = self
+            .store
+            .all("DELETE FROM groups WHERE name = ? RETURNING id", &[s(name)])
             .await?;
+        if !dropped.is_empty() {
+            Box::pin(self.obj_changed(&[], Impact::All)).await?;
+        }
         Ok(())
     }
 
@@ -335,17 +356,22 @@ impl Core {
         let agent = text(me, "kind") == Some("agent");
         let tree = agent.then(|| text(me, "tree").unwrap_or(row_id(me)).to_owned());
         let id = format!("grp_{now:x}{}", &crate::claims::token("g")[2..14]);
-        self.store
-            .all(
-                "INSERT INTO groups (name, owner, tree, rules, pinned, created_at, id) VALUES (?, ?, ?, ?, 0, ?, ?)",
-                &[s(&name), s(row_id(me)), crate::views::opt(tree.as_deref()), s(&json!(rules).to_string()), SqlValue::Int(now), s(&id)],
-            )
-            .await?;
-        self.audit("scope_group", Some(row_id(me)), None, json!({"by": address(me), "auth": actor.auth(), "target": format!("group:{name}"), "action": "create", "after": rules}))
-            .await?;
-        let world = self.world().await?;
-        let group = world.group_by_name(&name).ok_or_else(RpcError::internal)?;
-        Ok(group_view(&world, &group, me))
+        let tx = self.obj_directory();
+        tx.run(async {
+            self.store
+                .all(
+                    "INSERT INTO groups (name, owner, tree, rules, pinned, created_at, id) VALUES (?, ?, ?, ?, 0, ?, ?)",
+                    &[s(&name), s(row_id(me)), crate::views::opt(tree.as_deref()), s(&json!(rules).to_string()), SqlValue::Int(now), s(&id)],
+                )
+                .await?;
+            Box::pin(self.obj_changed(&[], Impact::All)).await?;
+            self.audit("scope_group", Some(row_id(me)), None, json!({"by": address(me), "auth": actor.auth(), "target": format!("group:{name}"), "action": "create", "after": rules}))
+                .await?;
+            let world = self.world().await?;
+            let group = world.group_by_name(&name).ok_or_else(RpcError::internal)?;
+            Ok(group_view(&world, &group, me))
+        })
+        .await
     }
 
     async fn group_add(
@@ -405,24 +431,35 @@ impl Core {
                 )
                 .await);
         }
-        self.join(&group.name, id, me_id).await?;
-        let mut row = detail.clone();
-        row["endpoint"] = json!(address(&target));
-        self.audit("scope_group", Some(id), None, row).await?;
-        if id != me_id && world.authority(me_id, id) {
-            let sel = vec![format!("group:{}", group.name)];
-            let lists = HashMap::from([
-                (ScopeDirection::In, sel.clone()),
-                (ScopeDirection::Out, sel),
-            ]);
-            let mut row = detail;
-            row["via"] = json!(address(me));
-            row["target"] = json!(address(&target));
-            row["group"] = json!(group.name);
-            self.allow_into(me, &target, &lists, row, Some(&group.name))
-                .await?;
-        }
-        Ok(json!({"name": group.name, "endpoint": address(&target), "member": true}))
+        let tx = self.obj_directory();
+        tx.run(async {
+            self.join(&group.name, id, me_id).await?;
+            let mut row = detail.clone();
+            row["endpoint"] = json!(address(&target));
+            self.audit("scope_group", Some(id), None, row).await?;
+            // A membership can widen other limits, never the joining group's own caps.
+            if id != me_id
+                && world.authority(me_id, id)
+                && (self.policy.is_some()
+                    || text(&target, "caps").is_some()
+                    || text(&target, "parent_ep").is_some()
+                    || !world.groups_of(id).is_empty())
+            {
+                let sel = vec![format!("group:{}", group.name)];
+                let lists = HashMap::from([
+                    (ScopeDirection::In, sel.clone()),
+                    (ScopeDirection::Out, sel),
+                ]);
+                let mut row = detail;
+                row["via"] = json!(address(me));
+                row["target"] = json!(address(&target));
+                row["group"] = json!(group.name);
+                self.allow_into(me, &target, &lists, row, Some(&group.name))
+                    .await?;
+            }
+            Ok(json!({"name": group.name, "endpoint": address(&target), "member": true}))
+        })
+        .await
     }
 
     /// Whether `me` may loosen the group's caps on every runtime member.
@@ -521,11 +558,15 @@ impl Core {
                 )
                 .await);
         }
-        self.leave_group(&group.name, id).await?;
-        let mut row = detail;
-        row["endpoint"] = json!(address(&target));
-        self.audit("scope_group", Some(id), None, row).await?;
-        Ok(json!({"name": group.name, "endpoint": address(&target), "member": false}))
+        let tx = self.obj_directory();
+        tx.run(async {
+            self.leave_group(&group.name, id).await?;
+            let mut row = detail;
+            row["endpoint"] = json!(address(&target));
+            self.audit("scope_group", Some(id), None, row).await?;
+            Ok(json!({"name": group.name, "endpoint": address(&target), "member": false}))
+        })
+        .await
     }
 
     async fn group_set_rules(
@@ -594,24 +635,31 @@ impl Core {
         if widened && !self.loosens_all(world, me, group) {
             return Err(self.group_refused(actor, me, group, "no authority", &format!("loosening {} lifts caps on its members, which needs widening authority over each", group.name)).await);
         }
-        self.store
-            .all(
-                "UPDATE groups SET rules = ? WHERE name = ?",
-                &[s(&json!(rules).to_string()), s(&group.name)],
-            )
-            .await?;
-        let mut row = detail;
-        if widened {
-            row["via"] = json!(address(me));
-        }
-        row["before"] = json!(group.rules);
-        row["after"] = json!(rules);
-        self.audit("scope_group", Some(me_id), None, row).await?;
-        let world = self.world().await?;
-        let fresh = world
-            .group_by_name(&group.name)
-            .ok_or_else(RpcError::internal)?;
-        Ok(group_view(&world, &fresh, me))
+        let tx = self.obj_directory();
+        tx.run(async {
+            self.store
+                .all(
+                    "UPDATE groups SET rules = ? WHERE name = ?",
+                    &[s(&json!(rules).to_string()), s(&group.name)],
+                )
+                .await?;
+            if rules != group.rules {
+                Box::pin(self.obj_changed(&[], Impact::All)).await?;
+            }
+            let mut row = detail;
+            if widened {
+                row["via"] = json!(address(me));
+            }
+            row["before"] = json!(group.rules);
+            row["after"] = json!(rules);
+            self.audit("scope_group", Some(me_id), None, row).await?;
+            let world = self.world().await?;
+            let fresh = world
+                .group_by_name(&group.name)
+                .ok_or_else(RpcError::internal)?;
+            Ok(group_view(&world, &fresh, me))
+        })
+        .await
     }
 
     async fn group_drop(
@@ -662,10 +710,14 @@ impl Core {
         if ruled && !self.loosens_all(world, me, group) {
             return Err(self.group_refused(actor, me, group, "no authority", &format!("dropping {} lifts caps on its members, which needs widening authority over each", group.name)).await);
         }
-        self.drop_group(&group.name).await?;
-        self.audit("scope_group", Some(row_id(me)), None, detail)
-            .await?;
-        Ok(json!({"name": group.name, "dropped": true}))
+        let tx = self.obj_directory();
+        tx.run(async {
+            self.drop_group_in_tx(&group.name).await?;
+            self.audit("scope_group", Some(row_id(me)), None, detail)
+                .await?;
+            Ok(json!({"name": group.name, "dropped": true}))
+        })
+        .await
     }
 
     async fn group_pin(
@@ -690,19 +742,23 @@ impl Core {
         if group.policy {
             return Err(RpcError::invalid_params("a policy group is always pinned"));
         }
-        self.store
-            .all(
-                "UPDATE groups SET pinned = ? WHERE name = ?",
-                &[SqlValue::Int(i64::from(action == "pin")), s(&group.name)],
-            )
-            .await?;
-        self.audit("scope_group", Some(row_id(me)), None, detail)
-            .await?;
-        let world = self.world().await?;
-        let fresh = world
-            .group_by_name(&group.name)
-            .ok_or_else(RpcError::internal)?;
-        Ok(group_view(&world, &fresh, me))
+        let tx = self.obj_directory();
+        tx.run(async {
+            self.store
+                .all(
+                    "UPDATE groups SET pinned = ? WHERE name = ?",
+                    &[SqlValue::Int(i64::from(action == "pin")), s(&group.name)],
+                )
+                .await?;
+            self.audit("scope_group", Some(row_id(me)), None, detail)
+                .await?;
+            let world = self.world().await?;
+            let fresh = world
+                .group_by_name(&group.name)
+                .ok_or_else(RpcError::internal)?;
+            Ok(group_view(&world, &fresh, me))
+        })
+        .await
     }
 
     /// Admins of a tree or a group: granted and revoked by the human at a terminal; an agent lists its own, a row of a dropped group as stale.
@@ -776,70 +832,81 @@ impl Core {
             }
             ("group", name, found.map(|g| g.id))
         };
-        let now = SqlValue::Int(now_ms());
-        let held = "subject = ? AND scope_kind = ? AND scope = ? AND revoked_at IS NULL";
-        let keys = [s(row_id(&subject)), s(kind), s(&scope)];
-        if action == "grant" {
-            let mut probe = keys.to_vec();
-            probe.push(crate::views::opt(scope_id.as_deref()));
-            let active = !self
-                .store
-                .all(
-                    &format!("SELECT 1 FROM admins WHERE {held} AND scope_id IS ?"),
-                    &probe,
-                )
-                .await?
-                .is_empty();
-            if !active {
-                let mut update = vec![now.clone()];
-                update.extend(keys.iter().cloned());
-                self.store
+        let tx = self.obj_directory();
+        tx.run(async {
+            let now = SqlValue::Int(now_ms());
+            let held = "subject = ? AND scope_kind = ? AND scope = ? AND revoked_at IS NULL";
+            let keys = [s(row_id(&subject)), s(kind), s(&scope)];
+            if action == "grant" {
+                let mut probe = keys.to_vec();
+                probe.push(crate::views::opt(scope_id.as_deref()));
+                let active = self
+                    .store
                     .all(
-                        &format!("UPDATE admins SET revoked_at = ? WHERE {held}"),
+                        &format!("SELECT 1 FROM admins WHERE {held} AND scope_id IS ?"),
+                        &probe,
+                    )
+                    .await?;
+                if active.is_empty() {
+                    let mut update = vec![now.clone()];
+                    update.extend(keys);
+                    self.store
+                        .all(
+                            &format!("UPDATE admins SET revoked_at = ? WHERE {held}"),
+                            &update,
+                        )
+                        .await?;
+                    probe.push(now);
+                    self.store
+                        .all(
+                            "INSERT INTO admins (subject, scope_kind, scope, scope_id, granted_at)
+                             VALUES (?, ?, ?, ?, ?)",
+                            &probe,
+                        )
+                        .await?;
+                    if kind == "tree" {
+                        let ids = [row_id(&subject).to_owned(), scope.clone()];
+                        Box::pin(self.obj_changed(&[], Impact::Ids(&ids))).await?;
+                    } else {
+                        Box::pin(self.obj_changed(&[], Impact::All)).await?;
+                    }
+                }
+            } else {
+                let mut update = vec![now];
+                update.extend(keys);
+                let revoked = self
+                    .store
+                    .all(
+                        &format!("UPDATE admins SET revoked_at = ? WHERE {held} RETURNING subject"),
                         &update,
                     )
                     .await?;
-                self.store
-                    .all("INSERT INTO admins (subject, scope_kind, scope, scope_id, granted_at) VALUES (?, ?, ?, ?, ?)", &[s(row_id(&subject)), s(kind), s(&scope), crate::views::opt(scope_id.as_deref()), now])
-                    .await?;
+                if revoked.is_empty() {
+                    return Err(RpcError::new(
+                        ErrorCode::NotFound,
+                        format!("{} is no admin of that {kind}", address(&subject)),
+                    ));
+                }
+                Box::pin(self.obj_changed(&[], Impact::All)).await?;
             }
-        } else {
-            if self
+            let mut detail = json!({"by": address(&me), "auth": actor.auth(), "target": address(&subject), "action": action});
+            if kind == "tree" {
+                detail["tree"] = json!(self.address_of(&scope).await?);
+            } else {
+                detail["group"] = json!(scope);
+            }
+            self.audit("scope_admin", Some(row_id(&subject)), None, detail)
+                .await?;
+            let rows = self
                 .store
-                .all(&format!("SELECT 1 FROM admins WHERE {held}"), &keys)
-                .await?
-                .is_empty()
-            {
-                return Err(RpcError::new(
-                    ErrorCode::NotFound,
-                    format!("{} is no admin of that {kind}", address(&subject)),
-                ));
-            }
-            let mut update = vec![now];
-            update.extend(keys.iter().cloned());
-            self.store
                 .all(
-                    &format!("UPDATE admins SET revoked_at = ? WHERE {held}"),
-                    &update,
+                    "SELECT * FROM admins WHERE subject = ? AND revoked_at IS NULL ORDER BY granted_at",
+                    &[s(row_id(&subject))],
                 )
                 .await?;
-        }
-        let mut detail = json!({"by": address(&me), "auth": actor.auth(), "target": address(&subject), "action": action});
-        if kind == "tree" {
-            detail["tree"] = json!(self.address_of(&scope).await?);
-        } else {
-            detail["group"] = json!(scope);
-        }
-        self.audit("scope_admin", Some(row_id(&subject)), None, detail)
-            .await?;
-        let rows = self
-            .store
-            .all(
-                "SELECT * FROM admins WHERE subject = ? AND revoked_at IS NULL ORDER BY granted_at",
-                &[s(row_id(&subject))],
-            )
-            .await?;
-        self.admins_listed(rows).await
+            self.admins_listed(rows).await
+        })
+        .await
     }
 
     async fn admins_listed(&self, rows: Vec<Row>) -> Result<Value, RpcError> {
@@ -937,6 +1004,19 @@ impl Core {
         depth: i64,
         rules: &Value,
     ) -> Result<(), RpcError> {
+        let tx = self.obj_directory();
+        tx.run(self.place_scope_in_tx(row, parent, grant, depth, rules))
+            .await
+    }
+
+    async fn place_scope_in_tx(
+        &self,
+        row: &Row,
+        parent: Option<&Row>,
+        grant: Option<&Row>,
+        depth: i64,
+        rules: &Value,
+    ) -> Result<(), RpcError> {
         let id = row_id(row).to_owned();
         let mut caps = ScopeCaps::default();
         if let Some(grant) = grant {
@@ -976,12 +1056,44 @@ impl Core {
         }
         caps.caps.extend(caps_of(row).caps);
         let tree = parent.map(|p| text(p, "tree").unwrap_or(row_id(p)).to_owned());
-        self.store
+        let parent_id = parent.map(row_id);
+        let old_parent = text(row, "parent_ep");
+        let old_tree = text(row, "tree");
+        let lost = text(row, "parent_addr").is_some()
+            || (old_parent.is_some() && old_parent != parent_id)
+            || (old_tree.is_some() && old_tree != tree.as_deref());
+        let rules = rules_json(&bound);
+        let caps = caps_json(&mut caps);
+        let changed = old_parent != parent_id
+            || old_tree != tree.as_deref()
+            || integer(row, "depth") != Some(depth)
+            || row.get("rules") != Some(&rules)
+            || row.get("caps") != Some(&caps);
+        let placed = self
+            .store
             .all(
-                "UPDATE endpoints SET tree = ?, parent_ep = ?, parent_addr = NULL, depth = ?, rules = ?, caps = ? WHERE id = ?",
-                &[crate::views::opt(tree.as_deref()), crate::views::opt(parent.map(row_id)), SqlValue::Int(depth), rules_json(&bound), caps_json(&mut caps), s(&id)],
+                "UPDATE endpoints SET tree = ?, parent_ep = ?, parent_addr = NULL,
+                 depth = ?, rules = ?, caps = ? WHERE id = ? RETURNING labels",
+                &[
+                    crate::views::opt(tree.as_deref()),
+                    crate::views::opt(parent_id),
+                    SqlValue::Int(depth),
+                    rules,
+                    caps,
+                    s(&id),
+                ],
             )
-            .await?;
+            .await?
+            .pop()
+            .ok_or_else(RpcError::internal)?;
+        // A grant can change policy group membership through its labels before placement.
+        if lost || text(&placed, "labels") != text(row, "labels") {
+            Box::pin(self.obj_changed(&[], Impact::All)).await?;
+        } else if changed {
+            let mut ids = vec![id.clone()];
+            ids.extend(parent_id.map(str::to_owned));
+            Box::pin(self.obj_changed(&[], Impact::Ids(&ids))).await?;
+        }
         if ruled {
             let world = self.world().await?;
             let placed = world.row(&id).cloned().ok_or_else(RpcError::internal)?;
@@ -1087,5 +1199,258 @@ impl Core {
             groups.push(entry);
         }
         Ok((json!(caps), json!(groups)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::endpoints::tests::{fixture, terminal};
+    use std::sync::atomic::Ordering;
+
+    async fn group(core: &mut Core, conn: ConnectionId, action: &str) -> Result<Value, RpcError> {
+        let mut params = json!({"action":action,"name":"ops"});
+        match action {
+            "add" | "remove" => params["endpoint"] = json!("worker"),
+            "rules" => params["in"] = json!([]),
+            _ => {}
+        }
+        Box::pin(core.group(conn, params.as_object().unwrap())).await
+    }
+
+    async fn admin(
+        core: &mut Core,
+        conn: ConnectionId,
+        action: &str,
+        tree: bool,
+    ) -> Result<Value, RpcError> {
+        let mut params = json!({"action":action,"subject":"admin"});
+        if action != "ls" {
+            if tree {
+                params["tree"] = json!("worker");
+            } else {
+                params["group"] = json!("ops");
+            }
+        }
+        Box::pin(core.admin(conn, params.as_object().unwrap())).await
+    }
+
+    #[tokio::test]
+    async fn membership_and_admin_changes_are_atomic_and_skip_noops() -> Result<(), RpcError> {
+        let mut core = fixture().await?;
+        let conn = terminal(&mut core);
+        let epoch = core.obj_cache_epoch();
+        let at = || epoch.load(Ordering::Acquire);
+        core.store
+            .all(
+                "CREATE TRIGGER reject_scope BEFORE INSERT ON audit
+                 WHEN NEW.event IN ('scope_group','scope_admin')
+                 BEGIN SELECT RAISE(ABORT, 'scope audit failed'); END",
+                &[],
+            )
+            .await?;
+        assert!(group(&mut core, conn, "add").await.is_err());
+        assert!(group(&mut core, conn, "pin").await.is_err());
+        assert!(group(&mut core, conn, "rules").await.is_err());
+        assert!(admin(&mut core, conn, "grant", true).await.is_err());
+        let world = core.world().await?;
+        let ops = world.group_by_name("ops").unwrap();
+        assert!(!ops.pinned);
+        assert!(!ops.rules.ruled());
+        assert!(!world.is_member("ops", "worker"));
+        assert!(!world.authority("admin", "worker"));
+        core.store.all("DROP TRIGGER reject_scope", &[]).await?;
+
+        let before = at();
+        for _ in 0..2 {
+            group(&mut core, conn, "add").await?;
+            assert_eq!(at(), before + 1);
+        }
+        for tree in [false, true] {
+            let start = at();
+            for _ in 0..2 {
+                admin(&mut core, conn, "grant", tree).await?;
+                assert!(core.world().await?.authority("admin", "worker"));
+                assert_eq!(at(), start + 1);
+            }
+            admin(&mut core, conn, "revoke", tree).await?;
+            assert!(!core.world().await?.authority("admin", "worker"));
+            assert_eq!(at(), start + 2);
+        }
+        group(&mut core, conn, "remove").await?;
+        assert!(!core.world().await?.is_member("ops", "worker"));
+        assert_eq!(at(), before + 6);
+        for _ in 0..2 {
+            group(&mut core, conn, "rules").await?;
+            assert_eq!(at(), before + 7);
+        }
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn membership_allows_and_then_prunes_existing_caps() -> Result<(), RpcError> {
+        let mut core = fixture().await?;
+        let conn = terminal(&mut core);
+        let cap = ScopeCap {
+            id: cap_id(),
+            dir: ScopeDirection::Out,
+            by: "human".into(),
+            sels: Vec::new(),
+        };
+        core.store
+            .all(
+                "UPDATE endpoints SET caps = ? WHERE id = 'worker'",
+                &[s(&json!({"caps":[cap],"allow":{}}).to_string())],
+            )
+            .await?;
+        group(&mut core, conn, "add").await?;
+        let caps = caps_of(&core.must_endpoint("worker").await?);
+        let entry = &caps.caps[0].sels[0];
+        assert!(entry.member);
+        assert_eq!(entry.sel, "group:ops");
+        assert_eq!(entry.group.as_deref(), Some("g"));
+        group(&mut core, conn, "remove").await?;
+        let caps = caps_of(&core.must_endpoint("worker").await?);
+        assert!(caps.caps[0].sels.is_empty());
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recreated_group_does_not_inherit_grants_members_or_admins() -> Result<(), RpcError> {
+        let mut core = fixture().await?;
+        let conn = terminal(&mut core);
+        group(&mut core, conn, "add").await?;
+        admin(&mut core, conn, "grant", false).await?;
+        assert!(core.world().await?.authority("admin", "worker"));
+        let old = Row::from([
+            ("issuer".into(), s("parent")),
+            ("groups".into(), s(r#"[{"name":"ops","id":"g"}]"#)),
+        ]);
+        let tx = core.obj_directory();
+        for commit in [false, true] {
+            let epoch = core.obj_cache_epoch();
+            let start = epoch.load(Ordering::Acquire);
+            let result = tx
+                .run(async {
+                    if commit {
+                        group(&mut core, conn, "drop").await?;
+                    } else {
+                        core.drop_group("ops").await?;
+                    }
+                    assert_eq!(epoch.load(Ordering::Acquire), start + 2);
+                    assert!(core.world().await?.group_by_name("ops").is_none());
+                    group(&mut core, conn, "create").await?;
+                    let group_id = core.world().await?.group_by_name("ops").unwrap().id;
+                    assert_ne!(group_id, "g");
+                    core.join_grant(&old, "worker").await?;
+                    assert!(!core.world().await?.is_member("ops", "worker"));
+                    assert_eq!(epoch.load(Ordering::Acquire), start + 3);
+                    group(&mut core, conn, "add").await?;
+                    assert!(!core.world().await?.authority("admin", "worker"));
+                    let rows = admin(&mut core, conn, "ls", false).await?;
+                    assert_eq!(rows[0]["stale"], true);
+                    if !commit {
+                        return Err(RpcError::internal());
+                    }
+                    Ok(())
+                })
+                .await;
+            if commit {
+                result?;
+            } else {
+                assert_eq!(result.unwrap_err().message, "internal error");
+            }
+            let world = core.world().await?;
+            assert!(world.is_member("ops", "worker"));
+            assert_eq!(world.authority("admin", "worker"), !commit);
+        }
+        let rows = admin(&mut core, conn, "grant", false).await?;
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert!(rows[0].get("stale").is_none());
+        assert!(core.world().await?.authority("admin", "worker"));
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn authority_reversals_never_revive_rounds() -> Result<(), RpcError> {
+        use crate::identity::review_identity::{dismissed, execute, history, home, revision, rounds};
+
+        for change in ["tree", "group", "membership", "placement"] {
+            let mut core = home().await;
+            crate::endpoints::tests::seed(&core).await?;
+            let conn = terminal(&mut core);
+            if change == "group" {
+                group(&mut core, conn, "add").await?;
+            } else if change == "membership" {
+                admin(&mut core, conn, "grant", false).await?;
+            }
+            rounds(&mut core, "admin").await;
+            // Isolate authority from the common controller of all local agents.
+            execute(&core, "UPDATE obj_items SET last_agent = 'worker'").await;
+            let before = history(&core).await;
+            let tx = core.obj_directory();
+            let start = revision(&core).await;
+            for commit in [false, true] {
+                let result = tx
+                    .run(async {
+                        for grant in [true, false] {
+                            match change {
+                                "membership" => {
+                                    let action = if grant { "add" } else { "remove" };
+                                    group(&mut core, conn, action).await?;
+                                }
+                                "placement" => {
+                                    let worker = core.must_endpoint("worker").await?;
+                                    let parent = core.must_endpoint("admin").await?;
+                                    core.place_scope(
+                                        &worker,
+                                        grant.then_some(&parent),
+                                        None,
+                                        i64::from(grant),
+                                        &json!({}),
+                                    )
+                                    .await?;
+                                }
+                                _ => {
+                                    let action = if grant { "grant" } else { "revoke" };
+                                    admin(&mut core, conn, action, change == "tree").await?;
+                                }
+                            }
+                            assert_eq!(core.world().await?.authority("admin", "worker"), grant);
+                            dismissed(&core, "admin").await;
+                        }
+                        if change == "membership" {
+                            group(&mut core, conn, "add").await?;
+                            group(&mut core, conn, "remove").await?;
+                            dismissed(&core, "admin").await;
+                        }
+                        if !commit {
+                            return Err(RpcError::internal());
+                        }
+                        Ok(())
+                    })
+                    .await;
+                if commit {
+                    result?;
+                } else {
+                    assert_eq!(result.unwrap_err().message, "internal error");
+                }
+                let transitions = if change == "membership" { 4 } else { 2 };
+                let expected = if commit { start + transitions } else { start };
+                assert_eq!(revision(&core).await, expected);
+                assert!(!core.world().await?.authority("admin", "worker"));
+                if commit {
+                    dismissed(&core, "admin").await;
+                } else {
+                    assert_eq!(history(&core).await, before);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&core.paths.dir);
+        }
+        Ok(())
     }
 }

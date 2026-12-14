@@ -491,7 +491,7 @@ fn same_scope(a: &Row, b: &Row) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::claims::{hash, token};
     use crate::core::text;
@@ -500,17 +500,22 @@ mod tests {
     use crate::store::{Engine, transaction};
     use serde_json::{Value, json};
 
-    async fn fixture() -> Result<Core, RpcError> {
+    pub(crate) async fn fixture() -> Result<Core, RpcError> {
         let dir = std::env::temp_dir().join(format!("scp-cache-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&dir).expect("temporary directory");
         let paths = Paths::new(dir.clone());
         let store = Engine::Sqlite.open(&paths.database)?;
         let core = Core::new(store, Limits::default(), paths, dir.join("policy.json")).await?;
+        seed(&core).await?;
+        Ok(core)
+    }
+
+    pub(crate) async fn seed(core: &Core) -> Result<(), RpcError> {
         core.store
             .all(
-                "INSERT INTO endpoints (id, handle, kind, created_at) VALUES
-                 ('parent', 'parent', 'agent', 1), ('worker', 'worker', 'agent', 1),
-                 ('admin', 'admin', 'agent', 1)",
+                "INSERT INTO endpoints (id, handle, kind, created_at, depth) VALUES
+                 ('parent', 'parent', 'agent', 1, 0), ('worker', 'worker', 'agent', 1, 0),
+                 ('admin', 'admin', 'agent', 1, 0)",
                 &[],
             )
             .await?;
@@ -520,7 +525,13 @@ mod tests {
                 &[],
             )
             .await?;
-        Ok(core)
+        Ok(())
+    }
+
+    pub(crate) fn terminal(core: &mut Core) -> crate::state::ConnectionId {
+        let conn = core.state.connect();
+        core.state.bind(conn, None, crate::state::Mode::Human { tty: true });
+        conn
     }
 
     async fn check_placement(core: &Core, grant: &Value, placed: bool) -> Result<(), RpcError> {
@@ -539,8 +550,9 @@ mod tests {
 
     #[tokio::test]
     async fn grant_scope_and_membership_follow_savepoint_rollback() -> Result<(), RpcError> {
-        let core = fixture().await?;
-        let store = &core.store;
+        let mut core = fixture().await?;
+        let conn = terminal(&mut core);
+        let store = core.store.clone();
         let raw = token("krt");
         let grant = store
             .all(
@@ -558,28 +570,28 @@ mod tests {
         let raw = Value::String(raw);
         let generation = core.obj_cache_epoch();
         check_placement(&core, &raw, false).await?;
-        transaction(store.clone(), async {
+        let tx = core.obj_directory();
+        tx.run(async {
             store
                 .all("UPDATE endpoints SET title = 'outer' WHERE id = 'worker'", &[])
                 .await?;
             let worker = core.must_endpoint("worker").await?;
             let parent = core.must_endpoint("parent").await?;
-            store.all("SAVEPOINT placement", &[]).await?;
-            core.spend(&grant, "worker", None).await?;
-            core.place_scope(&worker, Some(&parent), Some(&grant), 1, &json!({}))
-                .await?;
-            store
-                .all(
-                    "INSERT INTO admins (subject, scope_kind, scope, scope_id, granted_at)
-                     VALUES ('admin', 'group', 'ops', 'g', 1)",
-                    &[],
-                )
-                .await?;
-            generation.fetch_add(1, Ordering::SeqCst);
-            check_placement(&core, &raw, true).await?;
-            store.all("ROLLBACK TO placement", &[]).await?;
-            store.all("RELEASE placement", &[]).await?;
-            generation.fetch_add(1, Ordering::SeqCst);
+            let before = generation.load(Ordering::Acquire);
+            let result = tx
+                .run(async {
+                    core.spend(&grant, "worker", None).await?;
+                    core.place_scope(&worker, Some(&parent), Some(&grant), 1, &json!({}))
+                        .await?;
+                    let params = json!({"action":"grant", "group":"ops", "subject":"admin"});
+                    core.admin(conn, params.as_object().unwrap()).await?;
+                    assert_eq!(generation.load(Ordering::Acquire), before + 3);
+                    check_placement(&core, &raw, true).await?;
+                    Err::<(), _>(RpcError::internal())
+                })
+                .await;
+            assert_eq!(result.unwrap_err().message, "internal error");
+            assert_eq!(generation.load(Ordering::Acquire), before + 4);
             check_placement(&core, &raw, false).await?;
             let worker = core.must_endpoint("worker").await?;
             assert_eq!(text(&worker, "title"), Some("outer"));
@@ -676,15 +688,17 @@ mod tests {
                 SqlValue::Text(json!([{"name":"ops", "id":"g"}]).to_string()),
             ),
         ]);
-        core.join_grant(&grant, "worker").await?;
-        let before = core.world().await?;
-        assert!(before.is_member("ops", "worker"));
+        let tx = core.obj_directory();
         let generation = core.obj_cache_epoch();
         let at = generation.load(Ordering::Acquire);
-        core.join_grant(&grant, "worker").await?;
+        tx.run(core.join_grant(&grant, "worker")).await?;
+        let before = core.world().await?;
+        assert!(before.is_member("ops", "worker"));
+        assert_eq!(generation.load(Ordering::Acquire), at + 1);
+        tx.run(core.join_grant(&grant, "worker")).await?;
         let after = core.world().await?;
         assert_eq!(after.groups_of("worker"), ["ops"]);
-        assert_eq!(generation.load(Ordering::Acquire), at);
+        assert_eq!(generation.load(Ordering::Acquire), at + 1);
         assert!(Arc::ptr_eq(&before.derived(), &after.derived()));
         let _ = std::fs::remove_dir_all(&core.paths.dir);
         Ok(())
