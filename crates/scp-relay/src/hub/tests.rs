@@ -1019,7 +1019,7 @@ async fn bridge_hello_without_prior_topics_keeps_mail_on_ten_reconnects() {
 }
 
 #[tokio::test]
-async fn bridge_hello_drops_direct_client_topic_mail_once_while_adoption_keeps_the_ask() {
+async fn bridge_hello_drops_direct_client_topic_mail_once_while_adoption_keeps_objectives_mail() {
     let (hub, g) = fixture().await;
     let topic = format!("{}/#news", g.account);
     let claimed = hub

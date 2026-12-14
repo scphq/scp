@@ -87,11 +87,14 @@ describe.each(targetNames)("%s hub topic mail on reconnect", (name) => {
         "rust-pg": assignmentAndAsk,
         docker: assignmentAndAsk,
       };
+      const expected = afterAdoption[name];
+      if (!Array.isArray(expected)) throw new Error(`Missing adoption expectation for target ${name}`);
       for (let i = 0; i <= 10; i++) {
         const back = await bridge(false);
-        expect(ids(back)).toEqual(afterAdoption[name]!);
+        if (expected.length > 0) await waitFor(() => deliveries(back).length >= expected.length, `${name} objectives replay`);
         expect(await owner.result("topics", { topic })).toMatchObject({ topics: [{ subscribers: 0 }] });
         expect(await drops(owner)).toEqual([{ machine: "lab", deliveries: 1, subscriptions: 1 }]);
+        expect(ids(back)).toEqual(expected);
         await back.close();
       }
     });
