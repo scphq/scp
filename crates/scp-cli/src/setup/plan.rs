@@ -65,11 +65,16 @@ pub struct Plan {
     pub problems: usize,
     /// rules setup names but leaves alone
     pub warnings: usize,
+    pub from_up: bool,
     pub agy_removals: Vec<String>,
     pub hooks: HashMap<&'static str, HookTarget>,
 }
 
 impl Plan {
+    pub(super) fn defer_agy(&self) -> bool {
+        self.from_up && !self.agy_removals.is_empty()
+    }
+
     pub(super) fn note(&mut self, harness: &'static str, text: impl Into<String>) {
         self.lines.push((harness, Line::Text(text.into())));
     }
@@ -886,11 +891,13 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
     } = planned;
     if mode != AgyRules::Undo && !removed.is_empty() {
         plan.agy_removals.clone_from(&removed);
-        for rule in &removed {
-            plan.note(
-                "agy",
-                format!("! permissions: will remove {rule} from {file}"),
-            );
+        if !plan.from_up {
+            for rule in &removed {
+                plan.note(
+                    "agy",
+                    format!("! permissions: will remove {rule} from {file}"),
+                );
+            }
         }
     }
     if keep_file {
@@ -919,6 +926,9 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
                 )
             ),
         );
+    }
+    if plan.defer_agy() {
+        return;
     }
     if content.is_none() && mode == AgyRules::Write {
         plan.note(

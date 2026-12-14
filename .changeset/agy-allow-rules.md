@@ -3,7 +3,7 @@
 "@scp-dev/spec": patch
 ---
 
-`swarm setup` now allows agy (Gemini / Antigravity) every relay tool except `relay_spawn`. On upgrade, `swarm setup` and `swarm up` mark the planned removal of `mcp(scp/relay_spawn)` with `!` if setup recorded adding it. `swarm up` stops before applying setup changes in that case. Run `swarm setup --write` to confirm, then rerun `swarm up`. Setup names each rule it removes and keeps your own rules.
+`swarm setup` now allows agy to use every relay tool except `relay_spawn`. If an earlier setup added `mcp(scp/relay_spawn)`, `swarm setup` marks it for removal with `!`. While removals are pending, `swarm up` keeps all agy rules unchanged and continues setup. Each run names the pending removals on stderr until `swarm setup --write` removes the rules and names each one. Setup keeps your own rules.
 
 Setup now names the agy settings file and leaves it untouched if it repeats the `permissions` or `allow` key. `swarm setup --undo` restores a blank settings file byte for byte.
 

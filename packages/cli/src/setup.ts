@@ -125,6 +125,7 @@ export interface SetupDeps {
   env: Env
   cwd: string
   out: (line: string) => void
+  err?: (line: string) => void
   version?: string
   now?: Date
   which?: (name: string) => string | undefined
@@ -676,6 +677,7 @@ interface Plan {
   problems: number
   /** rules setup names but leaves alone */
   warnings: number
+  fromUp?: boolean
   agyRemovals?: string[]
   hooks: Map<SetupHarness, HookTarget>
 }
@@ -1040,6 +1042,8 @@ function agyEdit(item: Added, record: Added | undefined, mode: AgyMode) {
   }
 }
 
+const deferredAgyRules = (plan: Plan) => (plan.fromUp ? plan.agyRemovals : undefined)
+
 export function planAgyRules(plan: Plan, ctx: Pick<Ctx, "env" | "now" | "added">, mode: AgyMode) {
   const file = agySettingsFile(ctx.env)
   const item: Added = { harness: "agy", kind: "rules", file }
@@ -1064,12 +1068,13 @@ export function planAgyRules(plan: Plan, ctx: Pick<Ctx, "env" | "now" | "added">
   const { content, removed, added, gone, stray, kept } = planned
   if (mode !== "undo" && removed.length) {
     plan.agyRemovals = removed
-    for (const rule of removed) note(plan, "agy", `! permissions: will remove ${rule} from ${file}`)
+    if (!plan.fromUp) for (const rule of removed) note(plan, "agy", `! permissions: will remove ${rule} from ${file}`)
   }
   if (planned.keepFile) note(plan, "agy", `permissions: keeps ${file} because it changed after setup created it`)
   if (kept) note(plan, "agy", `permissions: keeps ${kept} relay tool rule${kept === 1 ? "" : "s"} in ${file} that setup did not add`)
   if (stray.length)
     warn(plan, "agy", `permissions: ${file} allows ${strayText(stray, ", which setup has no record of adding: remove what you did not add yourself")}`)
+  if (deferredAgyRules(plan)) return
   if (content === undefined && mode === "write") note(plan, "agy", `permissions: ${agyRules().length} relay tool rules already in ${file}`)
   if (content === undefined && !gone) return
   const remove = `remove ${removed.length} permissions.allow rule${removed.length === 1 ? "" : "s"}${added.length ? "" : ` from ${file}`}`
@@ -1644,11 +1649,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   const wanted = SETUP_HARNESSES.filter((harness) => options.harness === undefined || options.harness === harness)
   const detected = wanted.filter((harness) => found.has(harness))
   const missing = wanted.filter((harness) => !found.has(harness))
-  const action = options.fromUp
-    ? "applying unless agy rules would be removed"
-    : options.write
-      ? "applying"
-      : "dry run, nothing is written (add --write to apply)"
+  const action = options.write ? "applying" : "dry run, nothing is written (add --write to apply)"
   out(`${CLI_NAME} setup${options.undo ? " --undo" : ""}: ${action}`)
   let hooks = options.hooks !== false
   let unresolved = 0
@@ -1723,7 +1724,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       `T3 Code (${t3}): its codex and Claude Code sessions use those harnesses' mounts and hooks below, so it needs no setup of its own; ${CLI_NAME} t3code --thread <id> wakes a thread`,
     )
 
-  const plan: Plan = { steps: [], lines: [], problems: 0, warnings: 0, hooks: new Map() }
+  const plan: Plan = { fromUp: options.fromUp === true, steps: [], lines: [], problems: 0, warnings: 0, hooks: new Map() }
   const selected = detected.filter((harness) => {
     const skip = options.undo ? undefined : setupSkip(harness, env)
     if (skip) note(plan, harness, skip)
@@ -1765,19 +1766,23 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   }
   unresolved += plan.problems
   out("")
-  if (options.fromUp && plan.agyRemovals?.length) {
-    out(`${CLI_NAME} up: setup dry run, no setup changes written. Run ${CLI_NAME} setup --write to confirm the agy rule removal, then rerun ${CLI_NAME} up`)
-    return 1
+  const deferred = deferredAgyRules(plan)
+  if (deferred) {
+    const err = deps.err ?? ((line: string) => process.stderr.write(`${line}\n`))
+    const file = tilde(agySettingsFile(env), env)
+    err(`${CLI_NAME} up: agy settings ${file} still allow ${deferred.join(", ")}. Run ${CLI_NAME} setup --write to remove the listed rules.`)
   }
   if (!plan.steps.length)
     out(
       options.undo
         ? "nothing to remove"
-        : plan.warnings
-          ? "nothing to change; the rules marked ! stay until you remove them"
-          : !selected.length && detected.length
-            ? "no changes planned"
-            : "everything is in place; nothing to do",
+        : deferred
+          ? "no other changes planned"
+          : plan.warnings
+            ? "nothing to change; the rules marked ! stay until you remove them"
+            : !selected.length && detected.length
+              ? "no changes planned"
+              : "everything is in place; nothing to do",
     )
   else if (!options.write) out(`${plan.steps.length} change${plan.steps.length === 1 ? "" : "s"} planned; rerun with --write to apply`)
   if (unresolved) out(`${unresolved} item${unresolved === 1 ? "" : "s"} marked ! ${options.write ? "need" : "will need"} a fix by hand or a rerun`)
@@ -1816,7 +1821,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   mkdirSync(neutral)
   const runNeutral = (argv: string[]) => run(argv, neutral)
   let allow: string[] = []
-  if (wanted.includes("agy")) {
+  if (!deferred && wanted.includes("agy")) {
     try {
       allow = agyAllow(agySettingsFile(env))
     } catch {}
@@ -1838,7 +1843,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       }
       const result = verifyMount(harness, cli, env, runNeutral, setupMount(harness, mounts.argv, nativeServer, env))
       check(result.ok, `${harness}: ${result.line}`)
-      if (harness === "agy") {
+      if (harness === "agy" && !deferred) {
         const present = agyRules().filter((rule) => allow.includes(rule)).length
         check(present === agyRules().length, `agy permissions: ${present} of ${agyRules().length} relay tool rules in ${agySettingsFile(env)}`)
       }

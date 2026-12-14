@@ -1133,6 +1133,36 @@ console.log(server.port)
 
   const steady = (text: string) => text.replaceAll(/http:\/\/127\.0\.0\.1:\d+/g, "<hub>").replace(/ as machine \S+ /, " as machine <host> ")
 
+  test("headless up still prints launch commands with pending agy removals", async () => {
+    await withHub((url) => {
+      for (const installed of [true, false]) {
+        const runs = ["up,setup,cloud", ""].map((forced) => {
+          const dir = home(installed ? ["agy"] : [])
+          const vars = { SCP_RELAY: url, SCP_NATIVE: "1", SCP_SWARM_BIN: swarmBinary!, SCP_NATIVE_TS: forced }
+          const file = join(dir, ".gemini", "antigravity-cli", "settings.json")
+          const rules = ["mcp(scp/relay_spawn)"]
+          const original = JSON.stringify({ permissions: { allow: rules } })
+          put(file, original)
+          put(join(dir, ".config", "scp", "setup.json"), JSON.stringify({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules }] }), 0o600)
+          const up = swarm("ts", dir, ["up", "--token", "scp_good", "--machine", "laptop"], vars)
+          swarm("ts", dir, ["daemon", "stop"], vars)
+          expect(up.code).toBe(0)
+          expect(up.stdout).toContain("next: start each agent session wake-enabled:")
+          expect(up.stdout).not.toContain("relay_spawn")
+          expect(up.stderr).toContain("still allow mcp(scp/relay_spawn). Run swarm setup --write")
+          expect(readFileSync(file, "utf8")).toBe(original)
+          if (installed) {
+            expect(up.stdout).toContain("agy mcp: done")
+            expect(up.stdout).toContain("agy hooks: done")
+            expect(up.stdout).toContain("swarm agy --name")
+          }
+          return { stdout: steady(up.stdout), stderr: steady(up.stderr) }
+        })
+        expect(runs[1]).toEqual(runs[0]!)
+      }
+    })
+  })
+
   test("a headless up logs in, links, sets up and says what to run next", async () => {
     const runs = await withHub((url) =>
       [{ SCP_NATIVE_TS: "up,setup,cloud" }, { SCP_ROUTE_LOG: process.env.SCP_ROUTE_LOG ?? join(root, "up.log") }].map((route) => {

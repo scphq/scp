@@ -303,8 +303,17 @@ function fakeRun(f: Fixture, options: { relayHelp?: (bin: string) => string; fai
 
 function setup(f: Fixture, options: SetupOptions = {}, run = fakeRun(f), which = (name: string) => whichOnPath(name, f.env), env = f.env) {
   const lines: string[] = []
-  const code = relaySetup(options, { env, cwd: join(f.home, "work"), out: (line) => lines.push(line), now: new Date(2026, 9, 15, 12, 0, 0), which, run })
-  return { code, text: lines.join("\n") }
+  const errors: string[] = []
+  const code = relaySetup(options, {
+    env,
+    cwd: join(f.home, "work"),
+    out: (line) => lines.push(line),
+    err: (line) => errors.push(line),
+    now: new Date(2026, 9, 15, 12, 0, 0),
+    which,
+    run,
+  })
+  return { code, text: lines.join("\n"), errors }
 }
 
 function snapshot(root: string): Record<string, string> {
@@ -878,46 +887,73 @@ describe("relay setup on a lived-in HOME", () => {
     const f = fixture()
     const up = setup(f, UP_SETUP)
     expect(up.code).toBe(0)
-    expect(up.text).toContain("swarm setup: applying unless agy rules would be removed")
+    expect(up.text.split("\n")[0]).toBe("swarm setup: applying")
+    expect(up.errors).toEqual([])
     expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...expected])
     expect(owned(f)).toEqual(expected)
     expect(setup(f).text).toContain("everything is in place; nothing to do")
   })
 
-  test("swarm up previews every obsolete agy rule until setup --write confirms the upgrade, even without agy on PATH", () => {
-    const old = TOOLS.map(({ name }) => `mcp(${SERVER}/${name})`)
-    const removed = old.filter((rule) => !agyRules().includes(rule))
-    const kept = old.filter((rule) => agyRules().includes(rule))
-    const path = "~/.gemini/antigravity-cli/settings.json"
-    for (const installed of [true, false]) {
+  for (const installed of [true, false]) {
+    test(`swarm up defers agy rule changes until setup --write (${installed ? "installed" : "prune"})`, () => {
       const f = fixture()
+      expect(setup(f, { write: true }).code).toBe(0)
+      const agy = join(f.home, ".local/bin/agy")
+      if (!installed) renameSync(agy, `${agy}.off`)
       const file = f.files.agySettings
-      writeFileSync(file, JSON.stringify({ permissions: { allow: ["command(git)", ...old] } }))
-      put(manifestFile(f.env), JSON.stringify({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules: old }] }), 0o600)
-      if (!installed) rmHarness(f, ".local/bin/agy")
-      const before = snapshot(f.home)
+      const path = "~/.gemini/antigravity-cli/settings.json"
+      const rules = [SPAWN, "mcp(scp/relay_send)"]
+      writeFileSync(file, JSON.stringify({ permissions: { allow: ["command(git)", ...rules] } }))
+      const manifest = manifestFile(f.env)
+      own(f, rules)
+      const settings = readFileSync(file)
+      const records = readFileSync(manifest)
       const dry = setup(f)
-      const up = setup(f, UP_SETUP)
       expect(dry.code).toBe(0)
-      expect(up.code).toBe(1)
-      expect(up.text).toContain("setup dry run, no setup changes written. Run swarm setup --write")
-      expect(up.text).not.toContain("verify:")
-      expect(mutating(f)).toEqual([])
-      expect(snapshot(f.home)).toEqual(before)
+      expect(dry.text).toContain(`! permissions: will remove ${SPAWN} from ${path}`)
+      for (let run = 0; run < 2; run++) {
+        const up = setup(f, UP_SETUP)
+        expect(up.code).toBe(0)
+        expect(up.errors).toEqual([`swarm up: agy settings ${path} still allow ${SPAWN}. Run swarm setup --write to remove the listed rules.`])
+        expect(up.text).not.toContain(SPAWN)
+        expect(up.text).not.toContain("marked !")
+        expect(up.text).toContain("verify:")
+        if (installed) expect(up.text).toContain("agy hooks: in place")
+        expect(readFileSync(file)).toEqual(settings)
+        expect(readFileSync(manifest)).toEqual(records)
+      }
       const write = setup(f, { write: true })
       expect(write.code).toBe(0)
-      for (const run of [dry, up, write]) {
-        const notes = run.text.split("\n").filter((line) => line.includes("! permissions: will remove"))
-        expect(notes).toEqual(removed.map((rule) => `  ! permissions: will remove ${rule} from ${path}`))
-      }
-      const done = write.text.split("\n").filter((line) => line.includes("! agy permissions: removed"))
-      expect(done).toEqual(removed.map((rule) => `  ! agy permissions: removed ${rule} from ${path}`))
+      expect(write.text).toContain(`! permissions: will remove ${SPAWN} from ${path}`)
+      expect(write.text).toContain(`! agy permissions: removed ${SPAWN} from ${path}`)
+      const kept = rules.slice(1)
+      if (installed) kept.push(...agyRules().filter((rule) => !kept.includes(rule)))
       expect(readJson(file).permissions.allow).toEqual(["command(git)", ...kept])
       expect(owned(f)).toEqual(kept)
-      expect(setup(f, UP_SETUP).code).toBe(0)
+      const next = setup(f, UP_SETUP)
+      expect(next.code).toBe(0)
+      expect(next.errors).toEqual([])
+      if (!installed) renameSync(`${agy}.off`, agy)
       expect(setup(f, { undo: true, write: true }).code).toBe(0)
       expect(readJson(file).permissions.allow).toEqual(["command(git)"])
-    }
+    })
+  }
+
+  test("swarm up installs mounts and hooks while deferring agy permissions", () => {
+    const f = fixture()
+    const file = f.files.agySettings
+    const rules = [SPAWN]
+    const item = { harness: "agy", kind: "rules", file, rules }
+    const original = JSON.stringify({ permissions: { allow: rules } })
+    writeFileSync(file, original)
+    put(manifestFile(f.env), JSON.stringify({ version: 1, added: [item] }), 0o600)
+    const up = setup(f, UP_SETUP)
+    expect(up.code).toBe(0)
+    expect(up.text).toContain("agy mcp: done")
+    expect(up.text).toContain("agy hooks: done")
+    expect(up.text).toContain("codex hooks: done")
+    expect(readFileSync(file, "utf8")).toBe(original)
+    expect(readJson(manifestFile(f.env)).added).toContainEqual(item)
   })
 
   test("skipping the only detected harness, Kimi, still reports agy changes and warnings", () => {
@@ -930,7 +966,11 @@ describe("relay setup on a lived-in HOME", () => {
     expect(dry.text).toContain("skipped, no Kimi Code home")
     expect(dry.text).toContain("1 change planned; rerun with --write to apply")
     expect(dry.text).not.toContain("no changes planned")
-    expect(setup(f, UP_SETUP).code).toBe(1)
+    const up = setup(f, UP_SETUP)
+    expect(up.code).toBe(0)
+    expect(up.errors).toHaveLength(1)
+    expect(up.errors[0]).toContain(SPAWN)
+    expect(up.text).toContain("allows mcp(*) outside setup's allow list")
     expect(readJson(file).permissions.allow).toEqual([SPAWN, "mcp(*)"])
     expect(setup(f, { write: true }).code).toBe(0)
     expect(readJson(file).permissions.allow).toEqual(["mcp(*)"])

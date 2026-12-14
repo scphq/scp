@@ -124,7 +124,7 @@ swarm grok --name review                             # waits; the first message 
 
 `swarm setup --write` adds a rule to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` for every relay tool except `relay_spawn`. Without permission, headless agy cannot call `relay_spawn` and interactive agy may ask for approval. `swarm agy` warns if any of the rules setup normally adds are missing.
 
-On upgrade, `swarm setup` marks each rule it plans to remove with `!`. If an earlier setup added `mcp(scp/relay_spawn)`, `swarm setup --write` removes the recorded copy and names it in the output. It keeps rules you added, including extra copies and wildcards. If a removal is pending, `swarm up` shows the plan and stops before applying any setup changes. Run `swarm setup --write` to confirm, then rerun `swarm up`.
+On upgrade, `swarm setup` marks each rule it plans to remove with `!`. While any removal is pending, `swarm up` leaves all agy rules unchanged, continues setup and names the pending removals on stderr every time it runs. Run `swarm setup --write` to apply the changes. It names each rule it removes, including `mcp(scp/relay_spawn)` if an earlier setup added it. It keeps rules you added, including extra copies and wildcards.
 
 To let agy orchestrate workers, add `mcp(scp/relay_spawn)` to `permissions.allow` yourself after upgrading. This lets agy run any command without a prompt. Setup, `swarm agy` and `swarm spawn -- agy -p` warn whenever a rule allows it, even through a wildcard.
 

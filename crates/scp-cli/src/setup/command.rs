@@ -20,7 +20,7 @@ use crate::args::{Opt, Options, parse_flags};
 use crate::fleet::json::Json;
 use crate::launch::launcher;
 use crate::spawn::argv::{executable, native_asked, native_mode, native_swarm, which_on_path};
-use crate::term::out as print;
+use crate::term::{err, out as print};
 use crate::{Call, Done, Fail, help, usage};
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::client::CallError;
@@ -173,14 +173,16 @@ fn or_empty(text: Option<&String>) -> &str {
 
 /// `swarm setup` with `options`: what it does is printed, its exit code returned
 pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
-    relay_setup_with_output(options, env, cwd, &print)
+    relay_setup_with_output(options, env, cwd, now_s(), &print, &err)
 }
 
 pub fn relay_setup_with_output(
     options: &SetupOptions,
     env: Env,
     cwd: &str,
+    now: i64,
     print: &dyn Fn(&str),
+    stderr: &dyn Fn(&str),
 ) -> Done {
     let env = Rc::new(env);
     let version = crate::VERSION;
@@ -217,7 +219,6 @@ pub fn relay_setup_with_output(
         }
         return cowork_setup(options.bin.as_deref(), &env, &which);
     }
-    let now = now_s();
     let out = {
         let env = env.clone();
         move |line: &str| print(&tilde(line, &env))
@@ -284,9 +285,7 @@ pub fn relay_setup_with_output(
     out(&format!(
         "{CLI_NAME} setup{}: {}",
         if options.undo { " --undo" } else { "" },
-        if options.from_up {
-            "applying unless agy rules would be removed"
-        } else if options.write {
+        if options.write {
             "applying"
         } else {
             "dry run, nothing is written (add --write to apply)"
@@ -463,7 +462,10 @@ pub fn relay_setup_with_output(
         ));
     }
 
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        from_up: options.from_up,
+        ..Plan::default()
+    };
     if !options.undo {
         selected.retain(|&harness| {
             if let Some(reason) = setup_skip(harness, &env) {
@@ -550,16 +552,20 @@ pub fn relay_setup_with_output(
     }
     unresolved += plan.problems;
     out("");
-    if options.from_up && !plan.agy_removals.is_empty() {
-        out(&format!(
-            "{CLI_NAME} up: setup dry run, no setup changes written. Run {CLI_NAME} setup --write to confirm the agy rule removal, then rerun {CLI_NAME} up"
+    let deferred = plan.defer_agy();
+    if deferred {
+        let file = tilde(&agy_settings_file(&env), &env);
+        let rules = plan.agy_removals.join(", ");
+        stderr(&format!(
+            "{CLI_NAME} up: agy settings {file} still allow {rules}. Run {CLI_NAME} setup --write to remove the listed rules."
         ));
-        return Ok(1);
     }
     let count = plan.steps.len();
     if count == 0 {
         out(if options.undo {
             "nothing to remove"
+        } else if deferred {
+            "no other changes planned"
         } else if plan.warnings > 0 {
             "nothing to change; the rules marked ! stay until you remove them"
         } else if selected.is_empty() && !shown_found.is_empty() {
@@ -640,7 +646,7 @@ pub fn relay_setup_with_output(
             .find(|(at, step)| step.harness == harness && step.label == label && applied[*at])
             .map(|(_, step)| step)
     };
-    let allow = if wanted.contains(&"agy") {
+    let allow = if !deferred && wanted.contains(&"agy") {
         agy_allow(&agy_settings_file(&env)).unwrap_or_default()
     } else {
         Vec::new()
@@ -665,7 +671,7 @@ pub fn relay_setup_with_output(
             let mount = setup_mount(harness, &mounts.argv, native_server.as_deref(), &env);
             let (ok, line) = verify_mount(harness, cli, &env, &run_neutral, Some(&mount));
             check(ok, &format!("{harness}: {line}"));
-            if *harness == "agy" {
+            if *harness == "agy" && !deferred {
                 let rules = agy_rules();
                 let file = agy_settings_file(&env);
                 let present = rules.iter().filter(|rule| allow.contains(rule)).count();

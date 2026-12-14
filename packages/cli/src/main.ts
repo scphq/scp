@@ -434,8 +434,9 @@ relay:
   ${CLI_NAME} login [--no-browser] [--token T] [--label NAME]   sign in through the browser, or save a token checked with the relay
   ${CLI_NAME} up [--token T] [--machine NAME] [--no-browser]   log in if needed, link the broker to the hub, apply setup,
                                                  then print the wake-enabled launch of each installed harness.
-                                                 If setup would remove agy rules, review the plan, run ${CLI_NAME} setup --write
-                                                 to confirm, then rerun ${CLI_NAME} up
+                                                 If setup would remove agy rules, keep all agy rules unchanged and name
+                                                 the pending removals on stderr each run until ${CLI_NAME} setup --write
+                                                 removes and names them
   ${CLI_NAME} logout                             remove the stored credential for the active relay
   ${CLI_NAME} cloud enable [--machine NAME] | disable | status   link the local broker to the hub, or inspect its link
   ${CLI_NAME} machines [rm NAME]                 list the hub's machines, or release one

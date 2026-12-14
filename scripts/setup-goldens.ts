@@ -541,12 +541,13 @@ const vars = VARS.flatMap((saved) =>
 const pins = VARS.flatMap((saved) => MOUNT_ENVS.map((env) => ({ vars: JSON.stringify(saved), env, out: JSON.stringify(pinMode(saved, env)) })));
 
 type AgyCase = {
+  installed?: boolean;
   settings?: string | Buffer;
   record?: { rules: string[]; created?: string; retained?: string[] };
   modes?: ("up" | "write" | "undo")[];
 };
 
-function agySetup(name: string, { settings, record, modes = ["write", "undo"] }: AgyCase) {
+function agySetup(name: string, { installed, settings, record, modes = ["write", "undo"] }: AgyCase) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agy-goldens-")));
   const env = { HOME: root, PATH: root, SCP_ENGINE: "ts", SCP_NATIVE: "0" };
   const now = new Date(NOW);
@@ -570,12 +571,32 @@ function agySetup(name: string, { settings, record, modes = ["write", "undo"] }:
       writeFileSync(manifest, json({ version: 1, added: [{ harness: "agy", kind: "rules", file, ...record }] }));
     }
     const before = files();
+    if (modes.includes("up")) {
+      writeFileSync(join(root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o755 });
+      if (installed) {
+        writeFileSync(join(root, "agy"), '#!/bin/sh\necho "scp: $HOME/swarm mcp --harness agy"\n', { mode: 0o755 });
+        const mcp = mcpFile("agy", env);
+        mkdirSync(dirname(mcp), { recursive: true });
+        writeFileSync(mcp, json({ mcpServers: { scp: { command: join(root, "swarm"), args: ["mcp", "--harness", "agy"] } } }));
+        writeFileSync(hooksTarget("agy", "user", env, root), hookContent("agy", undefined, false, {}));
+      }
+    }
     const runs = modes.map((mode) => {
-      if (mode === "up") {
-        writeFileSync(join(root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o755 });
-        const lines: string[] = [];
-        const code = relaySetup(UP_SETUP, { env, now, cwd: root, out: (line) => lines.push(line) });
-        return { mode, code, lines: lines.filter((line) => line.startsWith("swarm ") || line.includes("! permissions: will remove")), ...files() };
+      if (mode === "up" || (mode === "write" && modes.includes("up"))) {
+        let stdout = "";
+        let stderr = "";
+        const code = relaySetup(mode === "up" ? UP_SETUP : { write: true }, {
+          env,
+          now,
+          cwd: root,
+          out: (line) => {
+            stdout += `${strip(line)}\n`;
+          },
+          err: (line) => {
+            stderr += `${strip(line)}\n`;
+          },
+        });
+        return { mode, code, stdout, stderr, ...files() };
       }
       const plan: Parameters<typeof planAgyRules>[0] = { steps: [], lines: [], problems: 0, warnings: 0, hooks: new Map() };
       planAgyRules(plan, { env, now, added: readManifest(env) }, mode);
@@ -586,11 +607,38 @@ function agySetup(name: string, { settings, record, modes = ["write", "undo"] }:
       }
       return { mode, problems: plan.problems, lines, ...files() };
     });
-    return { name, before, runs };
+    return { name, installed, before, runs };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 }
+
+const RELEASED_RULES = [
+  "whoami",
+  "list",
+  "send",
+  "spawn",
+  "status",
+  "reply",
+  "inbox",
+  "ask",
+  "ask_wait",
+  "set_status",
+  "set_now",
+  "join",
+  "link_accept",
+  "leave",
+  "set_title",
+  "rules",
+  "group",
+  "publish",
+  "subscribe",
+  "topics",
+  "objectives",
+  "peers",
+  "peek",
+  "set_peek",
+].map((name) => `mcp(scp/relay_${name})`);
 
 function agyCases() {
   const spawn = "mcp(scp/relay_spawn)";
@@ -598,6 +646,18 @@ function agyCases() {
   const created = { rules: agyRules(), created: "file" };
   return [
     agySetup("fresh install", {}),
+    agySetup("upgrade from 2.0.1", {
+      installed: true,
+      settings: json({ permissions: { allow: RELEASED_RULES } }),
+      record: { rules: RELEASED_RULES },
+      modes: ["up", "write", "up"],
+    }),
+    agySetup("upgrade from 2.1.0", {
+      installed: false,
+      settings: json({ permissions: { allow: ["command(git)", ...RELEASED_RULES] } }),
+      record: { rules: RELEASED_RULES },
+      modes: ["up", "write", "up"],
+    }),
     agySetup("upgrade", {
       settings: json({ permissions: { allow: ["command(git)", spawn, "mcp(*/relay_s*)", ...rules] } }),
       record: { rules },

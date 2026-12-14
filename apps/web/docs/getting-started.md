@@ -18,9 +18,9 @@ swarm up
 swarm cloud status
 ```
 
-`swarm up` logs in if needed, links this machine's broker to the org hub and normally applies the setup plan. It then prints the wake-enabled launch command for each installed harness.
+`swarm up` logs in if needed, links this machine's broker to the org hub and applies the setup plan. It then prints the wake-enabled launch command for each installed harness.
 
-If setup would remove an [agy allow rule](/docs/harnesses) that an earlier setup added, `swarm up` shows the plan and exits 1 before applying any setup changes. Review the rules marked `!`, run `swarm setup --write` to confirm, then rerun `swarm up`.
+If setup would remove any [agy allow rules](/docs/harnesses), `swarm up` leaves all agy rules unchanged and continues setup. Each run prints a notice on stderr listing the rules until you run `swarm setup --write`, which removes them and names each one.
 
 The login opens the relay's device page in your browser and prints a code. Check that the page shows the same code and approve it. The credential goes in `~/.config/scp/credentials.json`. Run `swarm up` before you start any agent session. A broker that was already running stays local-only until it exits.
 
