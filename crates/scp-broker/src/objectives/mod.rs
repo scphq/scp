@@ -1391,7 +1391,7 @@ impl Core {
         }
     }
 
-    /// Standalone mappings and hub queue writes are best effort.
+    /// Standalone, hub and external provider mappings are best effort.
     pub(crate) async fn obj_map_grant(&self, grant: &Row, endpoint: &str) -> Result<(), RpcError> {
         let Some(spec) =
             text(grant, "objective").and_then(|o| serde_json::from_str::<Value>(o).ok())
@@ -1434,23 +1434,33 @@ impl Core {
                 .or_else(|| text(&row, "handle"))
                 .unwrap_or("worker");
             if let Some(external) = self.obj.external.clone() {
-                if text(&row, "obj_spend").is_some() {
-                    self.store
-                        .all(
-                            "UPDATE endpoints SET objective = NULL, obj_spend = NULL WHERE id = ?",
-                            &[s(endpoint)],
-                        )
-                        .await?;
-                }
+                let clear_spend = async {
+                    if text(&row, "obj_spend").is_some() {
+                        self.store
+                            .all(
+                                "UPDATE endpoints SET objective = NULL, obj_spend = NULL
+                                 WHERE id = ?",
+                                &[s(endpoint)],
+                            )
+                            .await?;
+                    }
+                    Ok::<_, RpcError>(())
+                };
                 let mut job = json!({"granter": issuer, "endpoint": endpoint, "objective": spec,
                     "title": title, "client_id": format!("grant:{endpoint}")});
                 if !org_parent && let Some(item) = &granter_item {
                     job["granter_item"] = json!(item);
                 }
                 if writer().is_some() {
-                    self.obj_job_add("obj_grant_map", &job, 0).await?;
-                    locked(&outbox).jobs = true;
+                    self.obj_savepoint(async {
+                        clear_spend.await?;
+                        self.obj_job_add("obj_grant_map", &job, 0).await?;
+                        locked(&outbox).jobs = true;
+                        Ok(())
+                    })
+                    .await?;
                 } else {
+                    clear_spend.await?;
                     external.map_grant(self.obj.core(), job);
                 }
                 return Ok(());
@@ -1496,7 +1506,7 @@ impl Core {
         if let Err(error) = mapping.await {
             locked(&outbox).rollback(marks);
             if let Some(writer) = writer()
-                && (self.obj.external.is_some() || writer.review_marked().await?)
+                && writer.review_marked().await?
             {
                 return Err(error);
             }

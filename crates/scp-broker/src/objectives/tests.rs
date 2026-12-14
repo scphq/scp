@@ -4433,6 +4433,7 @@ async fn a_grant_mapping_whose_granter_lookup_fails_maps_nothing_and_does_not_fa
 mod grant_mapping {
     use super::*;
     use crate::objectives::Watch;
+    use crate::objectives::external::External;
     use crate::store::Row;
     use std::sync::atomic::Ordering;
     use tokio::sync::mpsc;
@@ -4560,6 +4561,81 @@ mod grant_mapping {
         home.store.arm(Some(ASSIGN));
         home.claim_unmapped(&home.project).await;
         assert_eq!(home.store.hits.load(Ordering::SeqCst), 1);
+    }
+
+    async fn external_home() -> (Home, Arc<RecordingProvider>) {
+        let home = Home::new().await;
+        let provider = Arc::new(RecordingProvider::default());
+        {
+            let mut core = home.client.shared.lock().await;
+            core.obj.external = Some(Arc::new(External::new(provider.clone(), None)));
+            assert!(!core.obj.local_review_writer());
+            assert!(core.obj_jobs_due(1).await.unwrap().is_empty());
+        }
+        home.store
+            .all(
+                r#"CREATE TRIGGER prior_mapping AFTER UPDATE OF used_by ON grants
+                   BEGIN
+                     UPDATE endpoints SET objective = '{"item":"org/w/W-1"}', obj_spend = 'g_old'
+                     WHERE id = NEW.used_by;
+                   END"#,
+                &[],
+            )
+            .await
+            .unwrap();
+        (home, provider)
+    }
+
+    async fn failed_external_mapping(prefix: &str) {
+        let (home, provider) = external_home().await;
+        let shared = &home.client.shared;
+        let binding = shared.lock().await.obj.shared.set(Arc::downgrade(shared));
+        assert!(binding.is_ok());
+        let (token, frames) = home.grant(&home.project).await;
+        *home.store.fault.lock().unwrap() = Some(Fault {
+            prefix: prefix.into(),
+            skip: 0,
+            after: true,
+            host: None,
+        });
+        let reply = home.claim(&token).await.unwrap();
+        home.store.arm(None);
+        assert_eq!(home.store.hits.load(Ordering::SeqCst), 1);
+        let worker = home.worker(&reply).await;
+        assert_eq!(text(&worker, "objective"), Some(r#"{"item":"org/w/W-1"}"#));
+        assert_eq!(text(&worker, "obj_spend"), Some("g_old"));
+        assert!(home.rows("SELECT * FROM obj_host_jobs").await.is_empty());
+        let id = text(&worker, "id").unwrap();
+        assert!(!shared.lock().await.obj_host_bound(id, id).await.unwrap());
+        assert!(provider.calls.lock().unwrap().is_empty());
+        assert!(frames.is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_job_insert_failure_preserves_the_claim_and_previous_mapping() {
+        failed_external_mapping("INSERT INTO obj_host_jobs").await;
+    }
+
+    #[tokio::test]
+    async fn external_clear_failure_preserves_the_claim_and_previous_mapping() {
+        failed_external_mapping("UPDATE endpoints SET objective = NULL, obj_spend = NULL").await;
+    }
+
+    #[tokio::test]
+    async fn external_mapping_clears_the_previous_spend_and_queues_one_job() {
+        let (home, _) = external_home().await;
+        let (token, _) = home.grant(&home.project).await;
+        let reply = home.claim(&token).await.unwrap();
+        let worker = home.worker(&reply).await;
+        assert_eq!(text(&worker, "objective"), None);
+        assert_eq!(text(&worker, "obj_spend"), None);
+        let jobs = home.rows("SELECT kind, payload FROM obj_host_jobs").await;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(text(&jobs[0], "kind"), Some("obj_grant_map"));
+        let job = crate::grants::json_column(&jobs[0], "payload", Value::Null);
+        assert_eq!(job["endpoint"], reply["endpoint"]["id"]);
+        assert_eq!(job["objective"]["item"], home.project);
+        assert_eq!(job["objective"]["kind"], "issue");
     }
 
     #[tokio::test]
