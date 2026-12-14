@@ -90,6 +90,7 @@ export const LAUNCHER_IDENTITY = [
   "SCP_SPAWN_RUNNER",
   "SCP_HARNESS_ORIGIN",
   CHANNELS_ENV,
+  "SCP_ROOT",
 ]
 /** where the shim finds the broker and its labels, passed on since a background session's environment is the daemon's */
 const SHIM_VARS = ["SCP_LABELS", "SCP_DIR", "XDG_STATE_HOME"]
@@ -128,6 +129,8 @@ export function bgMount(env: Env, name: string | undefined, origin?: string): Re
       ...(name !== undefined ? { SCP_NAME: name } : {}),
       SCP_UNDER: env.SCP_UNDER ?? "",
       SCP_GRANT: env.SCP_GRANT ?? "",
+      // a grant that places a root (swarm meta's start grant) keeps the session as protected from cleanup as --root does
+      ...(env.SCP_ROOT === "1" && env.SCP_GRANT ? { SCP_ROOT: "1" } : {}),
       ...(origin !== undefined ? { SCP_HARNESS_ORIGIN: origin } : {}),
     },
   }
@@ -202,17 +205,17 @@ function liveAgents(bin: string, env: Env): Agent[] {
 }
 
 /**
- * the name, grant and parent request the scp mount of the background session `--resume` names ran with, from `<short id>.json`: a resumed
+ * the name, grant, parent request and root mark the scp mount of the background session `--resume` names ran with, from `<short id>.json`: a resumed
  * session, or a fork of it under a new id, claims them again rather than the caller's
  */
-function priorMount(args: string[], env: Env): Record<"SCP_NAME" | "SCP_GRANT" | "SCP_UNDER", string> | undefined {
+function priorMount(args: string[], env: Env): Record<"SCP_NAME" | "SCP_GRANT" | "SCP_UNDER" | "SCP_ROOT", string> | undefined {
   const short = /^[0-9a-f]{8}/.exec(resumeTarget(args) ?? "")?.[0]
   if (!short) return undefined
   try {
     const vars = JSON.parse(readFileSync(join(bgDir(env), `${short}.json`), "utf8"))?.mcpServers?.scp?.env
     if (!vars || typeof vars !== "object") return undefined
     const of = (key: string) => (typeof vars[key] === "string" ? (vars[key] as string) : "")
-    return { SCP_NAME: of("SCP_NAME"), SCP_GRANT: of("SCP_GRANT"), SCP_UNDER: of("SCP_UNDER") }
+    return { SCP_NAME: of("SCP_NAME"), SCP_GRANT: of("SCP_GRANT"), SCP_UNDER: of("SCP_UNDER"), SCP_ROOT: of("SCP_ROOT") }
   } catch {
     return undefined
   }

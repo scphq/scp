@@ -6,7 +6,8 @@ import { join } from "node:path"
 import { type BrokerTaskContext, RelayClient, relayDir, startBroker } from "@scp-dev/broker"
 import { deadPid } from "@scp-dev/broker/testing"
 import type { LocalAgent } from "@scp-dev/core"
-import { bgDir } from "./claude"
+import { bgDir, bgMount } from "./claude"
+import { spawnEnvironment } from "./common"
 import { SELF } from "./term"
 import {
   type BgState,
@@ -490,6 +491,13 @@ describe("planning", () => {
         { kind: "keep", reason: "no endpoint, and it started as a root" },
       ])
       expect(plan(orphan({ records: write({ SCP_GRANT: "krt_spawn" }) }))).toMatchObject([{ kind: "orphan", id }])
+      // the mount a worker started from a shell that carries the root mark gets, and the one a resume of a granted root gets
+      const mounted = (env: Record<string, string>) => (bgMount(env, "lead") as { env: Record<string, string> }).env
+      const worker = spawnEnvironment({ PATH: "/bin", SCP_ROOT: "1", SCP_GRANT: "krt_start" }, { SCP_GRANT: "krt_spawn" })
+      expect(worker.SCP_ROOT).toBeUndefined()
+      expect(plan(orphan({ records: write(mounted(worker)) }))).toMatchObject([{ kind: "orphan", id }])
+      const resumed = { ...f.env, SCP_NAME: "lead", SCP_GRANT: "krt_start", SCP_UNDER: "", SCP_ROOT: "1" }
+      expect(plan(orphan({ records: write(mounted(resumed)) }))).toMatchObject([{ kind: "keep", reason: "no endpoint, and it started as a root" }])
     })
     test("keeps a root, a live one, an attached one, the caller's own, a held refusal, and any with remove false or stop only", () => {
       const states = new Map([[id, { sessionId, cwd: "/work", rmRefused: { at: now - 1000, reason: "unpushed" } }]])

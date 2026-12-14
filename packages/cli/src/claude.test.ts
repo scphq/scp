@@ -192,6 +192,13 @@ describe("swarm claude", () => {
     expect(mountOf()).toEqual({ SCP_NAME: "w3", SCP_GRANT: "krt_w2", SCP_UNDER: "" })
     await claudeCommand(["--bg", "--resume", "deadbeef"], caller, () => {}, f.home, { out: () => {} })
     expect(mountOf()).toEqual({ SCP_NAME: "lead", SCP_GRANT: "krt_lead", SCP_UNDER: "" })
+    const root = { mcpServers: { scp: { env: { SCP_NAME: "lead", SCP_GRANT: "krt_start", SCP_UNDER: "", SCP_ROOT: "1" } } } }
+    writeFileSync(join(bgDir(caller), "0e0e0e0e.json"), JSON.stringify(root))
+    await claudeCommand(["--bg", "--resume", "0e0e0e0e"], caller, () => {}, f.home, { out: () => {} })
+    expect(mountOf()).toEqual({ SCP_NAME: "lead", SCP_GRANT: "krt_start", SCP_UNDER: "", SCP_ROOT: "1" })
+    expect(f.allEnv()).not.toContain("SCP_ROOT")
+    await claudeCommand(["--bg", "--resume=0f0f0f0f"], { ...caller, SCP_ROOT: "1" }, () => {}, f.home, { out: () => {} })
+    expect(mountOf()).toEqual({ SCP_NAME: "w2", SCP_GRANT: "krt_w2", SCP_UNDER: "" })
   })
 
   test("--resume of a live background session attaches to it instead of starting a second claude", async () => {

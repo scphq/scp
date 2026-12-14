@@ -588,6 +588,7 @@ mod tests {
             ("SCP_SESSION", "s"),
             ("SCP_PARENT", "p"),
             ("SCP_GRANT", "krt_old"),
+            ("SCP_ROOT", "0"),
             ("CLAUDE_CODE_SESSION_ID", "x"),
         ]
         .into_iter()

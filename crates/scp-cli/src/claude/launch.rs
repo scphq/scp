@@ -436,9 +436,9 @@ fn field<'a>(agent: &'a Json, key: &str) -> Option<&'a str> {
     agent.get(key).and_then(Json::as_str)
 }
 
-/// the name, grant and parent request the scp mount of the background session `--resume` names ran with, from `<short id>.json`: a
-/// resumed session, or a fork of it under a new id, claims them again rather than the caller's
-fn prior_mount(args: &[String], env: &Env) -> Option<[(&'static str, String); 3]> {
+/// the name, grant, parent request and root mark the scp mount of the background session `--resume` names ran with, from
+/// `<short id>.json`: a resumed session, or a fork of it under a new id, claims them again rather than the caller's
+fn prior_mount(args: &[String], env: &Env) -> Option<[(&'static str, String); 4]> {
     let target = resume_target(args)?;
     let short = target.get(..8).filter(|short| short_id(short))?;
     let bytes = std::fs::read(bg_dir(env).join(format!("{short}.json"))).ok()?;
@@ -458,6 +458,7 @@ fn prior_mount(args: &[String], env: &Env) -> Option<[(&'static str, String); 3]
         ("SCP_NAME", of("SCP_NAME")),
         ("SCP_GRANT", of("SCP_GRANT")),
         ("SCP_UNDER", of("SCP_UNDER")),
+        ("SCP_ROOT", of("SCP_ROOT")),
     ])
 }
 
@@ -1026,6 +1027,79 @@ mod tests {
         assert!(parented(&[("SCP_UNDER", "lead"), ("SCP_ROOT", "1")]));
         assert!(!parented(&[("SCP_ROOT", "1")]));
         assert!(!parented(&[]));
+    }
+
+    fn env_of(vars: &[(&str, &str)]) -> Env {
+        vars.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    fn parented_mount(env: &Env) -> bool {
+        let mount = bg_mount(env, Some("lead"), None, &w(&["swarm"]));
+        let record = Json::object(vec![("mcpServers", Json::object(vec![("scp", mount)]))]);
+        super::super::bg_state::BgRecord::parse("r.json".into(), &record.pretty())
+            .unwrap()
+            .parented
+    }
+
+    #[test]
+    fn the_root_mark_reaches_no_worker_and_no_later_session_but_survives_a_resume_of_its_root() {
+        let shell = env_of(&[
+            ("PATH", "/bin"),
+            ("SCP_ROOT", "1"),
+            ("SCP_GRANT", "krt_start"),
+        ]);
+        let mut grant = serde_json::Map::new();
+        grant.insert("SCP_GRANT".into(), serde_json::json!("krt_spawn"));
+        let worker = crate::spawn::grant::spawn_environment(&shell, &grant, None);
+        assert_eq!(worker.get("SCP_ROOT"), None);
+        assert!(
+            parented_mount(&worker),
+            "a worker of a marked shell is no root"
+        );
+        assert_eq!(
+            without(&shell, &LAUNCHER_IDENTITY).get("SCP_ROOT"),
+            None,
+            "claude's daemon keeps none of it for the sessions it starts later"
+        );
+
+        let dir = std::env::temp_dir().join(format!("scp-root-{}", std::process::id()));
+        let env = env_of(&[("SCP_DIR", dir.to_str().unwrap())]);
+        std::fs::create_dir_all(bg_dir(&env)).unwrap();
+        let record = |short: &str, vars: &str| {
+            let text = format!(r#"{{"mcpServers": {{"scp": {{"env": {vars}}}}}}}"#);
+            std::fs::write(bg_dir(&env).join(format!("{short}.json")), text).unwrap();
+        };
+        record(
+            "1a2b3c4d",
+            r#"{"SCP_NAME": "lead", "SCP_GRANT": "krt_start", "SCP_UNDER": "", "SCP_ROOT": "1"}"#,
+        );
+        record(
+            "0f0f0f0f",
+            r#"{"SCP_NAME": "w1", "SCP_GRANT": "krt_spawn", "SCP_UNDER": ""}"#,
+        );
+        let resumed = |short: &str, caller: &Env| {
+            let args = w(&["--resume", &format!("{short}-0000-4000-8000-000000000000")]);
+            let mut env = caller.clone();
+            for (key, value) in prior_mount(&args, &env).unwrap() {
+                env.insert(key.to_owned(), value);
+            }
+            env
+        };
+        let root = resumed("1a2b3c4d", &env);
+        assert_eq!(root.get("SCP_ROOT").map(String::as_str), Some("1"));
+        assert!(
+            !parented_mount(&root),
+            "a resumed granted root stays a root"
+        );
+        let mut marked = env.clone();
+        marked.insert("SCP_ROOT".into(), "1".into());
+        assert!(
+            parented_mount(&resumed("0f0f0f0f", &marked)),
+            "a resumed worker takes no mark from the caller"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
