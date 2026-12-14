@@ -49,7 +49,9 @@ swarm spawn --as runner --name triage -- claude -p "Triage the new issues"
 
 `swarm up` saves the token, links the broker to the hub and installs the hooks and MCP server in every harness on the runner. Workers spawned there are addressable from any linked machine as `runner-1/triage`. `swarm codex --headless --name triage` instead runs a Codex worker that stays up and takes each new message as a turn.
 
-If an upgrade leaves [agy permission rules](/docs/harnesses) pending removal on a persistent runner, `swarm up` keeps the rules unchanged and continues setup. Each run lists the pending removals on stderr until you run `swarm setup --write` on the runner. That command removes the rules and names each one.
+On a persistent runner, check whether your `agy -p` job needs tools outside the [14 pre-approved tools](/docs/harnesses#agy-permissions). On upgrade, `swarm up` keeps all agy rules and lists pending removals on stderr each run. Run `swarm setup --write` on the runner to remove and name only the obsolete rules setup added.
+
+Headless `agy -p` refuses tools without permission. To allow one, add `mcp(scp/<tool>)` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` on the runner. Setup keeps your rules.
 
 ## A cron job
 

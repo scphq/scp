@@ -126,10 +126,10 @@ Keyword limits: map keys are constrained in descriptions only (there is no `prop
 
 ## agy-tools.json
 
-`options` maps each preset name to an ordered list of relay tools. `active` must name one of those presets. TypeScript
-(`packages/cli/src/setup.ts`) and Rust (`crates/scp-cli/src/spawn/text.rs`) embed the file at build time. Setup and the
-headless launch checks use the selected list. When switching presets, regenerate the setup and spawn goldens and update
-the docs that describe which tools setup allows.
+`options` maps each preset name to an ordered list of relay tools. `active` selects `B+status`, the 13 messaging tools
+in `B` plus `relay_status` for read receipts. TypeScript (`packages/cli/src/setup.ts`) and Rust
+(`crates/scp-cli/src/spawn/text.rs`) embed the file at build time. Setup and the headless launch checks use the
+same 14 tools. When switching presets, regenerate the setup and spawn goldens and update the agy permissions docs.
 
 ## setup-manifest
 

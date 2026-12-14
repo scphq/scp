@@ -3,8 +3,13 @@
 "@scp-dev/spec": patch
 ---
 
-`swarm setup` now allows agy to use every relay tool except `relay_spawn`. If an earlier setup added `mcp(scp/relay_spawn)`, `swarm setup` marks it for removal with `!`. While removals are pending, `swarm up` keeps all agy rules unchanged and continues setup. Each run names the pending removals on stderr until `swarm setup --write` removes the rules and names each one. Setup keeps your own rules.
+`swarm setup` now pre-approves 14 relay tools for agy, including read receipts.
 
-Setup now names the agy settings file and leaves it untouched if it repeats the `permissions` or `allow` key. `swarm setup --undo` restores a blank settings file byte for byte.
+- Setup still allows `relay_send`, `relay_ask`, `relay_ask_wait`, `relay_reply`, `relay_inbox`, `relay_list`, `relay_peers`, `relay_publish`, `relay_subscribe`, `relay_whoami`, `relay_set_status`, `relay_set_now`, `relay_set_title` and `relay_status`.
+- Setup no longer pre-approves `relay_join`, `relay_link_accept`, `relay_leave`, `relay_rules`, `relay_group`, `relay_topics`, `relay_objectives`, `relay_peek`, `relay_set_peek` and `relay_spawn`.
 
-If agy orchestrates workers, add `mcp(scp/relay_spawn)` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` yourself after upgrading. Without permission, headless agy cannot spawn workers through MCP. Setup and headless launches through `swarm agy` or `swarm spawn -- agy -p` warn while any rule allows `relay_spawn`, because it can run any command without a prompt.
+On upgrade, `swarm setup` marks pending removals with `!`. Each `swarm up` keeps all agy rules and lists pending removals on stderr until you run `swarm setup --write`. That command removes and names only obsolete rules setup added. It keeps your rules.
+
+Without a matching rule, interactive agy prompts before running a tool and headless `agy -p` refuses it. To allow a tool after upgrading, add `mcp(scp/<tool>)` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`. Setup, `swarm agy` and `swarm spawn -- agy -p` warn if a rule allows `relay_spawn`, which lets agy run any command without a prompt.
+
+If the settings file repeats the `permissions` or `allow` key, setup names the file and leaves it untouched. `swarm setup --undo` restores a blank settings file byte for byte.

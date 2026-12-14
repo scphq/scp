@@ -120,17 +120,29 @@ swarm grok --name review                             # waits; the first message 
 - grok gets `--allow` rules for the relay messaging tools unless you pass your own permission flags.
 - `$SCP_AGY_BIN` and `$SCP_GROK_BIN` pick the binaries.
 
-**agy permissions**
-
-`swarm setup --write` adds a rule to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` for every relay tool except `relay_spawn`. Without permission, headless agy cannot call `relay_spawn` and interactive agy may ask for approval. `swarm agy` warns if any of the rules setup normally adds are missing.
-
-On upgrade, `swarm setup` marks each rule it plans to remove with `!`. While any removal is pending, `swarm up` leaves all agy rules unchanged, continues setup and names the pending removals on stderr every time it runs. Run `swarm setup --write` to apply the changes. It names each rule it removes, including `mcp(scp/relay_spawn)` if an earlier setup added it. It keeps rules you added, including extra copies and wildcards.
-
-To let agy orchestrate workers, add `mcp(scp/relay_spawn)` to `permissions.allow` yourself after upgrading. This lets agy run any command without a prompt. Setup, `swarm agy` and `swarm spawn -- agy -p` warn whenever a rule allows it, even through a wildcard.
-
 Every launcher (`swarm claude`, including `--bg`, `swarm codex`, `muse`, `pi`, `opencode`, `agy`, `grok` and `t3code`) run from an agent's shell links the session it starts under that agent by itself: it mints the grant `swarm spawn-env --name N` would, with the agent's own authority. `swarm claude --bg` then prints `under local/<agent>` after the address. A grant minted for the session in `$SCP_GRANT` is used as is (an agent's own spent grant is replaced), `--root` starts the session as a root, a resumed session keeps its place, and from a plain terminal nothing changes. If the grant cannot be minted, the session still starts, unlinked, with a one-line warning.
 
 Use `--under ADDR` on any launcher to request placement through the session's own claim, including `swarm claude --bg --name worker --under acme/vm/lead`. Addresses are `<org>/<machine>/<handle>` across machines, or `local/<handle>` and a bare handle locally. A named machine requires a broker linked to a hub; this broker's own machine is treated as local. Explicit `--under` clears the caller's identity and inherited grant, skips automatic grant minting, and conflicts with `--root`. The session must be allowed to message the parent; a refused link leaves it a root. A resumed session receives the request but keeps an existing place. Background mount configs retain the request when a session is revived.
+
+## agy permissions
+
+`swarm setup --write` pre-approves 14 relay tools for agy.
+
+| Purpose | Tools |
+| --- | --- |
+| Send and receive messages | `relay_send`, `relay_ask`, `relay_ask_wait`, `relay_reply` and `relay_inbox` |
+| Identify yourself and find peers | `relay_list`, `relay_peers` and `relay_whoami` |
+| Follow and publish to topics | `relay_publish` and `relay_subscribe` |
+| Update your presence | `relay_set_status`, `relay_set_now` and `relay_set_title` |
+| Check read receipts for messages you sent | `relay_status` |
+
+Setup no longer pre-approves `relay_join`, `relay_link_accept`, `relay_leave`, `relay_rules`, `relay_group`, `relay_topics`, `relay_objectives`, `relay_peek`, `relay_set_peek` and `relay_spawn`.
+
+On upgrade, `swarm setup` marks pending removals with `!`. Each `swarm up` leaves all agy rules in place, lists pending removals on stderr and continues setup. Run `swarm setup --write` to clear the notice. It removes only obsolete rules setup added and names each one. It keeps your own rules, including extra copies and wildcards.
+
+Without a rule for a tool, interactive agy prompts before running it and headless `agy -p` refuses it. To allow one after upgrading, add `mcp(scp/<tool>)` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`. For example, `mcp(scp/relay_peek)` lets agy request another agent's recent turns.
+
+Allowing `mcp(scp/relay_spawn)` lets agy run any command without a prompt. Setup, `swarm agy` and `swarm spawn -- agy -p` warn if a rule allows it, even through a wildcard. Both launchers also warn if any of the 14 tools lack permission.
 
 ## Any other harness
 
