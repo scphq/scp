@@ -2773,7 +2773,10 @@ mod tests {
         model.key(Key::Allow, 3_700);
         model.unfocused();
         assert_eq!((model.review.as_ref(), model.focus), (None, Focus::Input));
-        assert_eq!(model.decision, None, "the review's end drops its pending answer at once");
+        assert_eq!(
+            model.decision, None,
+            "the review's end drops its pending answer at once"
+        );
         assert_eq!(model.due(4_000), None, "the review ended under the answer");
         assert_eq!(noted(&model), "your allow was not sent: the review ended");
         assert_eq!(chord(&mut model, Key::Allow, 9_000), None);
