@@ -1460,6 +1460,34 @@ test("the alarm retries a chat start after a failed binding lookup without faili
   await ready(entry)
 })
 
+test("a retried live notification survives turning review on exactly once", async () => {
+  const { hub, link, sql, clock, start, end, logs, owner } = await chatFixture({ reviews: false })
+  const entry = await start()
+  failNextChatBindingLookup(sql)
+  await end(entry)
+  const attempts = () => logs.filter((line) => line.event === "relay_obj_flush_failed" && line.kind === "end").map((line) => line.attempts)
+  expect(attempts()).toEqual([1])
+  const due = clock.now + RelayCore.OBJ_RETRY_MS
+  expect(hub.nextAlarm()).toBe(due)
+  clock.now = due - 1
+  hub.enableReviews()
+  expect((await hub.objBootstrap(owner)).capabilities).toContain("objectives.reviews")
+  hub.objFlush()
+  expect(link.pushes("obj_chat_end")).toEqual([])
+  expect(hub.nextAlarm()).toBe(due)
+  failNextChatBindingLookup(sql)
+  clock.now = due
+  await hub.alarm(async () => true)
+  expect(attempts()).toEqual([1, 2])
+  clock.now += RelayCore.OBJ_RETRY_MS
+  await hub.alarm(async () => true)
+  expect(link.pushes("obj_chat_end")).toEqual([entry])
+  clock.now += RelayCore.OBJ_RETRY_MS
+  await hub.alarm(async () => true)
+  hub.objFlush()
+  expect(link.pushes("obj_chat_end")).toEqual([entry])
+})
+
 test("review recovery delivers each assignment and event once when the directory returns", async () => {
   const members = [{ id: "ana", name: "ana", role: "owner" as const }]
   const pending = Promise.withResolvers<typeof members>()
