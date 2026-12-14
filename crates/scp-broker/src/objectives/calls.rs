@@ -12,7 +12,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::chat_sync::{self, HubChat};
 use super::engine::ForHostExt;
-use super::external::{External, boot, system};
+use super::external::{Attempt, External, boot, system};
 use super::{ReviewPolicy, Watch, code_of, rpc};
 use crate::authority::Actor;
 use crate::bridge::link::ChatState;
@@ -196,6 +196,20 @@ async fn objectives(
         ("obj_chat_send", Some(chat)) => super::hold_turns(&guard.obj.outbox, chat, &result["seq"]),
         _ => Vec::new(),
     };
+    let ask = if method == "obj_ask"
+        && !truthy(&result["duplicate"])
+        && let Some(comment) = result["send"]["comment"].as_str()
+        && let Some(to) = result["send"]["to"].as_str()
+    {
+        Some(
+            guard
+                .obj
+                .ask_attempts
+                .begin("obj_ask", json!({"comment": comment, "to": to})),
+        )
+    } else {
+        None
+    };
     drop(guard);
     if method == "obj_ask" || method == "obj_chat_send" {
         let sent = send(
@@ -205,7 +219,7 @@ async fn objectives(
             result,
             &params,
             &caller.principal,
-            &Sink::Local,
+            Sink::Local(ask),
         )
         .await;
         drop(sending);
@@ -758,7 +772,7 @@ fn ask_sent_payload(comment: &str, outcome: AskSent) -> Value {
 
 /// where an objectives send reports back: the local engine, or the external provider through its host calls
 enum Sink {
-    Local,
+    Local(Option<Attempt>),
     Provider(Arc<External>),
 }
 
@@ -770,7 +784,7 @@ impl Sink {
         outcome: AskSent,
     ) -> Result<(), RpcError> {
         match self {
-            Sink::Local => {
+            Sink::Local(_) => {
                 let core = shared.lock().await;
                 core.lend(core.obj.engine.for_host().ask_sent(comment, outcome))
                     .await
@@ -792,7 +806,7 @@ impl Sink {
         seq: &Value,
     ) -> Result<(), RpcError> {
         match self {
-            Sink::Local => {
+            Sink::Local(_) => {
                 let seq = seq.as_f64().unwrap_or(f64::NAN);
                 let core = shared.lock().await;
                 core.lend(core.obj.engine.for_host().chat_unsend(chat, seq))
@@ -815,7 +829,7 @@ impl Sink {
         seq: &Value,
     ) -> Result<(), RpcError> {
         match self {
-            Sink::Local => {
+            Sink::Local(_) => {
                 let seq = seq.as_f64().unwrap_or(f64::NAN);
                 let core = shared.lock().await;
                 core.lend(core.obj.engine.for_host().chat_sent(chat, seq))
@@ -842,7 +856,7 @@ impl Sink {
             return Ok(());
         };
         match self {
-            Sink::Local => {
+            Sink::Local(_) => {
                 let core = shared.lock().await;
                 core.lend(core.obj.engine.for_host().idem_store(caller, key, result))
                     .await
@@ -960,14 +974,15 @@ async fn send(
     result: Value,
     params: &Map<String, Value>,
     caller: &str,
-    sink: &Sink,
+    mut sink: Sink,
 ) -> Result<Value, RpcError> {
     let client_id = params.get("client_id");
     let duplicate = result.get("duplicate").is_some_and(truthy);
     // Both the generation write and the judge can wait without holding the core.
-    let ask = match (sink, method, result["send"]["to"].as_str()) {
+    let ask = match (&mut sink, method, result["send"]["to"].as_str()) {
+        (Sink::Local(ask), _, _) => ask.take(),
         (Sink::Provider(external), "obj_ask", Some(to)) if !duplicate => {
-            Some(external.attempt("obj_ask_sent", json!({"to": to})))
+            Some(external.attempts.begin("obj_ask_sent", json!({"to": to})))
         }
         _ => None,
     };
@@ -981,7 +996,7 @@ async fn send(
     }
     if duplicate {
         let cached = without(&result, &["duplicate", "send"]);
-        let (Sink::Provider(_), Some(Value::String(key))) = (sink, client_id) else {
+        let (Sink::Provider(_), Some(Value::String(key))) = (&sink, client_id) else {
             return Ok(cached);
         };
         let kept = shared
@@ -1092,8 +1107,8 @@ async fn send(
                     message: id.clone(),
                     to: to.clone(),
                 };
-                match sink {
-                    Sink::Local => guard
+                match &sink {
+                    Sink::Local(_) => guard
                         .lend(guard.obj.engine.for_host().ask_sent(&comment, outcome))
                         .await
                         .map_err(rpc)?,
@@ -1261,7 +1276,7 @@ pub(super) async fn provider_call(
             out,
             params,
             &principal,
-            &Sink::Provider(external.clone()),
+            Sink::Provider(external.clone()),
         )
         .await?;
     }

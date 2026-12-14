@@ -3066,7 +3066,7 @@ export class RelayCore {
       if (typeof binding?.op_id === "string" && binding.op_id && !binding.holder) return true
     }
     const ids = [tool.id, hook.id]
-    if (this.objExternal?.busy?.(tool.id, hook.id)) return true
+    if (this.objAskPending?.(tool.id, hook.id) || this.objExternal?.busy?.(tool.id, hook.id)) return true
     const now = this.now()
     if (one(this.sql, `SELECT 1 FROM obj_asks WHERE target = ? AND expires_at >= ? LIMIT 1`, tool.id, now)) return true
     if (
@@ -3108,19 +3108,28 @@ export class RelayCore {
       )
     )
       return true
-    if (!this.objExternal) return false
-    if (
-      tables.has("obj_host_state") &&
-      tables.has("judge_holds") &&
-      one(
-        this.sql,
-        `SELECT 1 FROM obj_host_state s JOIN judge_holds h ON h.id = substr(s.key, 6)
-         WHERE s.key GLOB 'hold:*' AND h.state IN ('held', 'releasing')
-           AND json_extract(CASE WHEN json_valid(s.value) THEN s.value END, '$.to') IN (?, ?) LIMIT 1`,
-        ...ids,
+    if (tables.has("judge_holds")) {
+      const side = tables.has("obj_host_state")
+      if (
+        one(
+          this.sql,
+          `WITH holds(origin, side) AS (
+             SELECT CASE WHEN json_valid(h.origin) THEN h.origin END, ${side ? "CASE WHEN json_valid(s.value) THEN s.value END" : "NULL"}
+             FROM judge_holds h ${side ? "LEFT JOIN obj_host_state s ON s.key = 'hold:' || h.id" : ""}
+             WHERE h.state IN ('held', 'releasing')
+           ), asks(comment, target) AS (
+             SELECT json_extract(origin, '$.obj.comment'), json_extract(origin, '$.obj.to') FROM holds WHERE json_type(origin, '$.obj.comment') = 'text'
+             UNION ALL
+             SELECT json_extract(side, '$.comment'), json_extract(side, '$.to') FROM holds WHERE json_type(side, '$.comment') = 'text'
+           )
+           SELECT 1 FROM asks WHERE comment <> '' AND target IN (?, ?)
+           ${this.objExternal ? "" : "AND EXISTS (SELECT 1 FROM obj_comments WHERE id = asks.comment AND kind = 'ask')"} LIMIT 1`,
+          ...ids,
+        )
       )
-    )
-      return true
+        return true
+    }
+    if (!this.objExternal) return false
     // A finish can outlive its local copy, and a spend can outlive the worker's binding.
     return (
       tables.has("obj_host_jobs") &&
@@ -10238,6 +10247,8 @@ export class RelayCore {
     this.objOut.deliveries.push({ id, seqs: [seq], from: this.address(sender), endpoints: [row.id], addresses: [this.address(row)], via: d.via })
     return { id }
   }
+
+  objAskPending?: (tool: string, hook: string) => boolean
 
   /**
    * set by a host whose objectives an external provider serves: grant mapping and lane release go to it, after the change that caused them,

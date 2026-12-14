@@ -259,6 +259,7 @@ pub struct Obj {
     retry_armed: bool,
     /// the `(caller, client_id)` of asks and chat turns whose send is in progress on the local engine
     pub(crate) sending: Shared<HashSet<(String, String)>>,
+    ask_attempts: external::Attempts,
 }
 
 impl Obj {
@@ -297,6 +298,7 @@ impl Obj {
             shared: OnceLock::new(),
             retry_armed: false,
             sending: Arc::default(),
+            ask_attempts: external::Attempts::default(),
         }
     }
 
@@ -304,6 +306,7 @@ impl Obj {
     pub fn replica(&self, store: Arc<dyn Storage>) -> Self {
         let mut obj = Self::over(store, self.dir.clone(), true, self.chat_grace);
         obj.external = self.external.clone();
+        obj.ask_attempts = self.ask_attempts.clone();
         obj.served = self.served.clone();
         obj.chat_command = self.chat_command.clone();
         obj.remote_peek = self.remote_peek;

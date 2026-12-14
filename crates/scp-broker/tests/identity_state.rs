@@ -3005,6 +3005,230 @@ async fn pending_provider_releases_and_ask_reports_keep_the_tool_split() {
 }
 
 #[tokio::test]
+async fn a_local_objectives_ask_keeps_its_target_split_through_review_and_registration() {
+    use scp_broker::core::SharedCore;
+    use scp_broker::judge::provider::{JudgeClient, ProviderError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct Review {
+        entered: Notify,
+        proceed: Notify,
+        held: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl JudgeClient for Review {
+        async fn judge(&self, _: &str) -> Result<String, ProviderError> {
+            if self.held.load(Ordering::Relaxed) {
+                return Ok(
+                    r#"{"verdict":"pass","categories":[],"reason":"ok","redactions":[]}"#.into(),
+                );
+            }
+            self.entered.notify_one();
+            self.proceed.notified().await;
+            self.held.store(true, Ordering::Relaxed);
+            Ok(
+                r#"{"verdict":"hold","categories":["private"],"reason":"review","redactions":[]}"#
+                    .into(),
+            )
+        }
+    }
+
+    async fn execute(shared: &SharedCore, conn: u64, method: &str, params: Value) -> Value {
+        let guard = shared.clone().lock_owned().await;
+        Box::pin(Core::execute(
+            shared.clone(),
+            guard,
+            conn,
+            method.into(),
+            params.as_object().expect("params").clone(),
+        ))
+        .await
+        .expect(method)
+    }
+
+    async fn split(core: &mut Core, stage: &str) {
+        hello(core, json!({"transient":true,"claim":{"harness":"claude-code","session":"env:team","process":process()}})).await;
+        assert_no_merge(core, stage).await;
+    }
+
+    async fn sql(core: &Core, statement: &str, params: &[SqlValue]) -> Value {
+        support::json_rows(core.store.all(statement, params).await.expect(statement))
+    }
+
+    async fn check_hold(core: &mut Core, asked: &Value) -> (String, SqlValue) {
+        let rows = sql(
+            core,
+            "SELECT h.id, h.origin, s.value FROM judge_holds h
+             JOIN obj_host_state s ON s.key = 'hold:' || h.id WHERE h.state = 'held'",
+            &[],
+        )
+        .await;
+        let id = rows[0]["id"].as_str().expect("hold id");
+        let origin = rows[0]["origin"].as_str().expect("origin");
+        let side = rows[0]["value"].as_str().expect("side record");
+        let tag: Value = serde_json::from_str(side).expect("ask tag");
+        assert_eq!(tag["comment"], asked["ask"]["id"]);
+        let tagged = json!({"obj":tag}).to_string();
+        for (stage, state, at, record) in [
+            ("held by side record", "held", "{", side),
+            ("held by origin", "held", tagged.as_str(), "{"),
+            ("releasing", "releasing", origin, side),
+        ] {
+            sql(
+                core,
+                "UPDATE judge_holds SET state = ?, origin = ?",
+                &[SqlValue::Text(state.into()), SqlValue::Text(at.into())],
+            )
+            .await;
+            sql(
+                core,
+                "UPDATE obj_host_state SET value = ? WHERE key = ?",
+                &[
+                    SqlValue::Text(record.into()),
+                    SqlValue::Text(format!("hold:{id}")),
+                ],
+            )
+            .await;
+            split(core, stage).await;
+        }
+        sql(core, "UPDATE judge_holds SET state = 'held'", &[]).await;
+        (id.into(), SqlValue::Text(side.into()))
+    }
+
+    for outcome in ["answer", "expire", "refuse", "cancel"] {
+        let (mut core, dir) = fixture().await;
+        let token = seed_split(&core).await;
+        let (asker, _) = hello(&mut core, json!({"human":true,"tty":true})).await;
+        let (reviewer, _) = hello(&mut core, json!({"human":true,"tty":true})).await;
+        tokio::fs::write(
+            &core.policy_file,
+            r#"{"rules":[],"judge":{"mode":"enforce","boundaries":[{}]}}"#,
+        )
+        .await
+        .expect("policy");
+        core.load_policy().await.expect("load policy");
+        let review = Arc::new(Review::default());
+        core.judge.set_client(review.clone());
+        let shared = Arc::new(tokio::sync::Mutex::new(core));
+        let agent = if outcome == "refuse" {
+            "local/coordinator"
+        } else {
+            "local/tool"
+        };
+        for (method, params) in [
+            ("obj_space_create", json!({"slug":"work","key":"WORK"})),
+            (
+                "obj_space_member",
+                json!({"space":"work","principal":agent,"role":"member"}),
+            ),
+            (
+                "obj_create",
+                json!({"space":"work","kind":"issue","title":"work","agent":agent}),
+            ),
+        ] {
+            execute(&shared, asker, method, params).await;
+        }
+        let ask = |body: &str| {
+            Box::pin(execute(
+                &shared,
+                asker,
+                "obj_ask",
+                json!({"item":"WORK-1","text":body}),
+            ))
+        };
+        let mut asking = ask("status?");
+        tokio::select! {
+            _ = review.entered.notified() => {},
+            result = &mut asking => panic!("ask ended before review: {result}"),
+        }
+        if outcome == "cancel" {
+            let mut other = ask("progress?");
+            tokio::select! {
+                _ = review.entered.notified() => {},
+                result = &mut other => panic!("second ask ended before review: {result}"),
+            }
+            drop(other);
+        }
+        execute(
+            &shared,
+            reviewer,
+            "obj_update",
+            json!({"item":"WORK-1","set":{"state":"done"}}),
+        )
+        .await;
+        let tool = {
+            let mut core = shared.lock().await;
+            assert_host_split(&mut core, &token).await
+        };
+        if outcome == "cancel" {
+            drop(asking);
+        } else {
+            review.proceed.notify_one();
+            let asked = asking.await;
+            assert_eq!(asked["held"], true, "{asked}");
+            let mut core = shared.lock().await;
+            let (id, side) = check_hold(&mut core, &asked).await;
+            if outcome == "refuse" {
+                call(
+                    &mut core,
+                    reviewer,
+                    "hold_refuse",
+                    json!({"id":id,"reason":"declined"}),
+                )
+                .await;
+                sql(
+                    &core,
+                    "INSERT OR REPLACE INTO obj_host_state (key, value) VALUES (?, ?)",
+                    &[SqlValue::Text(format!("hold:{id}")), side],
+                )
+                .await;
+            } else {
+                let sent = call(&mut core, reviewer, "hold_release", json!({"id":id})).await;
+                let open = sql(&core, "SELECT message, comment, target FROM obj_asks", &[]).await;
+                assert_eq!(
+                    open,
+                    json!([{"message":sent["id"],"comment":asked["ask"]["id"],"target":"a"}])
+                );
+                split(&mut core, "registered").await;
+                if outcome == "answer" {
+                    call(
+                        &mut core,
+                        tool,
+                        "send",
+                        json!({"to":"local/","kind":"reply","reply_to":sent["id"],"body":"done"}),
+                    )
+                    .await;
+                    let answers = sql(
+                        &core,
+                        "SELECT reply_to FROM obj_comments WHERE kind = 'answer'",
+                        &[],
+                    )
+                    .await;
+                    assert_eq!(answers, json!([{"reply_to":asked["ask"]["id"]}]));
+                } else {
+                    sql(&core, "UPDATE obj_asks SET expires_at = 1", &[]).await;
+                }
+            }
+        }
+        let mut core = shared.lock().await;
+        assert_host_repair(&mut core, tool).await;
+        let merges = sql(
+            &core,
+            "SELECT endpoint FROM audit WHERE event = 'merge'",
+            &[],
+        )
+        .await;
+        assert_eq!(merges, json!([{"endpoint":"b"}]), "{outcome}");
+        drop(core);
+        drop(shared);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
 async fn the_tool_keeps_its_open_objective_until_finished() {
     let (mut core, dir) = fixture().await;
     let token = seed_split(&core).await;
