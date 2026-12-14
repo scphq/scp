@@ -27,7 +27,7 @@ use scp_mcp::identity::git_toplevel;
 use scp_mcp::ps::{Env, basename, dirname, join};
 use scp_mcp::render::js_space;
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -123,6 +123,33 @@ impl Ctx {
 
 fn no_action() -> Apply {
     Box::new(|| Ok(None))
+}
+
+/// Only claim a new Kimi file if it was still missing when the step ran.
+fn file_install(item: Option<Json>, apply: Apply) -> (Apply, Option<Change>) {
+    let Some(item) = item else {
+        return (apply, None);
+    };
+    if item_harness(&item) != "kimi" {
+        return (apply, Some(remember(item)));
+    }
+    let file = item_file(&item).to_owned();
+    let created = Rc::new(Cell::new(false));
+    let recorded = created.clone();
+    let write = Box::new(move || {
+        let missing = !exists(&file);
+        let saved = apply()?;
+        created.set(missing && saved.is_none());
+        Ok(saved)
+    });
+    let manifest: Change = Rc::new(move |added| {
+        let mut item = item.clone();
+        if recorded.get() {
+            item.set("created", Json::str("file"));
+        }
+        remember(item)(added)
+    });
+    (write, Some(manifest))
 }
 
 /// Runs harness CLI commands that edit `target`: backed up first, its mode put back afterwards whatever happens. When a later command
@@ -319,9 +346,7 @@ pub fn plan_mount(
     } else {
         Json::Obj(Vec::new())
     };
-    let manifest: Option<Change> = entry
-        .is_none()
-        .then(|| remember(added_item(harness, "mcp", &file)));
+    let item = entry.is_none().then(|| added_item(harness, "mcp", &file));
     let verb = match &entry {
         Some(entry) => {
             let now = current
@@ -357,7 +382,7 @@ pub fn plan_mount(
             plan: lines,
             after_write: Vec::new(),
             apply: Box::new(move || run_editing(&target, now_s, &env, &commands, &rollback)),
-            manifest: manifest.clone(),
+            manifest: item.clone().map(remember),
             landed: Some(Box::new(move || {
                 match mounted_entry(landed_harness, &landed_file) {
                     Ok(Some(_)) => Some("the mount it wrote".to_owned()),
@@ -479,7 +504,7 @@ pub fn plan_mount(
                 with_vars: &with_vars,
                 verb: &verb,
                 dropped: &dropped,
-                manifest,
+                item,
                 now_s,
             },
         ),
@@ -494,7 +519,7 @@ struct JsonMount<'a> {
     with_vars: &'a Json,
     verb: &'a str,
     dropped: &'a [&'a str],
-    manifest: Option<Change>,
+    item: Option<Json>,
     now_s: i64,
 }
 
@@ -505,7 +530,7 @@ fn plan_json_mount(plan: &mut Plan, harness: &'static str, mount: &Mount, parts:
         with_vars,
         verb,
         dropped,
-        manifest,
+        item,
         now_s,
     } = parts;
     let opencode = harness == "opencode";
@@ -588,8 +613,8 @@ fn plan_json_mount(plan: &mut Plan, harness: &'static str, mount: &Mount, parts:
             Ok(Some(base))
         })
     };
-    let apply = match json_edit(file, edit, now_s) {
-        Ok(Some(apply)) => apply,
+    let (apply, manifest) = match json_edit(file, edit, now_s, None) {
+        Ok(Some(edit)) => file_install(item, edit.apply),
         Ok(None) => return,
         Err(error) => {
             plan.problem(harness, format!("mcp: skipped, {file}: {error}"));
@@ -1329,8 +1354,8 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
             return Ok(());
         }
     };
-    let manifest: Option<Change> = (!has_hooks(kind, &file, &ctx.launch()))
-        .then(|| remember(added_item(harness, "hooks", &file)));
+    let item =
+        (!has_hooks(kind, &file, &ctx.launch())).then(|| added_item(harness, "hooks", &file));
     if kind == "muse" {
         let dir = plugin_dir(&file);
         let record = muse_installed(env).ok().flatten();
@@ -1437,7 +1462,7 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
                 }
                 Ok(saved)
             }),
-            manifest,
+            manifest: item.map(remember),
             landed: Some(Box::new(move || {
                 resolved(&landed_file)
                     .is_ok_and(|path| exists(&path))
@@ -1461,13 +1486,9 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
         ""
     };
     let target = file.clone();
-    plan.add(Step {
-        harness,
-        label: "hooks",
-        file,
-        plan: vec![format!("{what}{why}{held}")],
-        after_write: Vec::new(),
-        apply: Box::new(move || {
+    let (apply, manifest) = file_install(
+        item,
+        Box::new(move || {
             match desired_hooks(kind, &target, block_stop, &launch)
                 .map_err(|error| hook_message(&error))?
             {
@@ -1475,6 +1496,14 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
                 None => Ok(None),
             }
         }),
+    );
+    plan.add(Step {
+        harness,
+        label: "hooks",
+        file,
+        plan: vec![format!("{what}{why}{held}")],
+        after_write: Vec::new(),
+        apply,
         manifest,
         landed: None,
     });
@@ -1568,6 +1597,9 @@ fn plan_unhook(
             return Ok(());
         }
     };
+    let created = items
+        .iter()
+        .any(|item| item.get("created").and_then(Json::as_str) == Some("file"));
     let forgotten: Change = Rc::new(move |added| {
         added
             .into_iter()
@@ -1706,8 +1738,8 @@ fn plan_unhook(
             let (target, prefixes) = (target.clone(), prefixes.clone());
             move || kimi_hooks_toml(Some(&read_text(&target)?), &[], &prefixes)
         };
-        let found = match cut() {
-            Ok((_, found)) => found,
+        let (text, found) = match cut() {
+            Ok(result) => result,
             Err(error) => {
                 plan.problem(
                     harness,
@@ -1716,7 +1748,8 @@ fn plan_unhook(
                 return Ok(());
             }
         };
-        if found == 0 {
+        let remove = created && text.trim_matches(js_space).is_empty();
+        if found == 0 && !remove {
             plan.add(gone(
                 vec![format!("forget {file}, which has no {CLI_NAME} hooks left")],
                 &forgotten,
@@ -1728,9 +1761,22 @@ fn plan_unhook(
             harness,
             label: "hooks",
             file: file.to_owned(),
-            plan: vec![format!("remove the {CLI_NAME} hooks from {file}")],
+            plan: vec![if remove {
+                format!("remove the file setup created at {file}")
+            } else {
+                format!("remove the {CLI_NAME} hooks from {file}")
+            }],
             after_write: Vec::new(),
-            apply: Box::new(move || write_file(&path, &cut()?.0, now_s, WriteOptions::default())),
+            apply: Box::new(move || {
+                let (text, removed) = cut()?;
+                if created && text.trim_matches(js_space).is_empty() {
+                    return remove_with_backup(&target, now_s);
+                }
+                if removed == 0 {
+                    return Ok(None);
+                }
+                write_file(&path, &text, now_s, WriteOptions::default())
+            }),
             manifest: Some(forgotten),
             landed: None,
         });
@@ -1760,8 +1806,8 @@ fn plan_unhook(
         let same = merged.get("hooks").map(Json::compact) == Some(hooks.compact());
         Ok((!same).then_some(merged))
     });
-    let apply = match json_edit(file, edit, now_s) {
-        Ok(apply) => apply,
+    let apply = match json_edit(file, edit, now_s, None) {
+        Ok(edit) => edit.map(|edit| edit.apply),
         Err(error) => {
             plan.problem(
                 harness,
@@ -1820,17 +1866,19 @@ pub fn plan_unmount(plan: &mut Plan, harness: &'static str, ctx: &Ctx) {
         }
         return;
     };
-    if entry.is_none() {
-        plan.add(Step {
-            harness,
-            label: "mcp",
-            file: file.clone(),
-            plan: vec![format!("forget {SERVER} in {file}, which is gone")],
-            after_write: Vec::new(),
-            apply: no_action(),
-            manifest: Some(forget(item)),
-            landed: None,
-        });
+    let created = harness == "kimi" && item.get("created").and_then(Json::as_str) == Some("file");
+    let gone = || Step {
+        harness,
+        label: "mcp",
+        file: file.clone(),
+        plan: vec![format!("forget {SERVER} in {file}, which is gone")],
+        after_write: Vec::new(),
+        apply: no_action(),
+        manifest: Some(forget(item.clone())),
+        landed: None,
+    };
+    if entry.is_none() && !created {
+        plan.add(gone());
         return;
     }
     let by_edit = FILE_MOUNTED.contains(&harness);
@@ -1871,10 +1919,13 @@ pub fn plan_unmount(plan: &mut Plan, harness: &'static str, ctx: &Ctx) {
         "mcpServers"
     };
     let edit: Edit = Rc::new(move |config: &Json| {
-        let mut next = config.clone();
         let Some(Json::Obj(servers)) = config.get(key) else {
             return Ok(None);
         };
+        if !servers.iter().any(|(k, v)| k == SERVER && is_object(v)) {
+            return Ok(None);
+        }
+        let mut next = config.clone();
         let rest = servers
             .iter()
             .filter(|(name, _)| name != SERVER)
@@ -1883,19 +1934,146 @@ pub fn plan_unmount(plan: &mut Plan, harness: &'static str, ctx: &Ctx) {
         next.set(key, Json::Obj(rest));
         Ok(Some(next))
     });
-    match json_edit(&file, edit, now_s) {
-        Ok(Some(apply)) => plan.add(Step {
+    let empty = created.then(|| Json::object(vec![("mcpServers", Json::Obj(Vec::new()))]));
+    match json_edit(&file, edit, now_s, empty) {
+        Ok(Some(edit)) => plan.add(Step {
             harness,
             label: "mcp",
             file: file.clone(),
-            plan: vec![format!("remove {key}.{SERVER} from {file}")],
+            plan: vec![if edit.remove {
+                format!("remove the file setup created at {file}")
+            } else {
+                format!("remove {key}.{SERVER} from {file}")
+            }],
             after_write: Vec::new(),
-            apply,
+            apply: edit.apply,
             manifest: Some(forget(item)),
             landed: None,
         }),
-        Ok(None) => {}
+        Ok(None) => plan.add(gone()),
         Err(error) => plan.problem(harness, format!("mcp: skipped, {file}: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod kimi_tests {
+    use super::*;
+    use crate::setup::files::make_temp_dir;
+    use crate::setup::harness::setup_mount;
+    use std::fs;
+
+    fn scratch() -> (Ctx, String, String) {
+        let prefix = std::env::temp_dir().join("setup-kimi-");
+        let root = make_temp_dir(&prefix.to_string_lossy()).unwrap();
+        let ctx = Ctx {
+            env: Rc::new(Env::from([("HOME".to_owned(), root.clone())])),
+            cwd: root,
+            now_s: 1_800_000_000,
+            found: HashMap::from([("kimi", "kimi".to_owned())]),
+            added: Vec::new(),
+            wanted: vec!["kimi"],
+            block_stop: false,
+            native: None,
+            hook_launch: None,
+        };
+        let mcp = mcp_file("kimi", &ctx.env);
+        let hooks = hooks_target("kimi", "user", &ctx.env, &ctx.cwd);
+        fs::create_dir_all(dirname(&mcp)).unwrap();
+        (ctx, mcp, hooks)
+    }
+
+    fn apply(ctx: &mut Ctx, plan: Plan) {
+        assert_eq!(plan.problems, 0);
+        for step in plan.steps {
+            (step.apply)().unwrap();
+            if let Some(change) = step.manifest {
+                write_manifest(&ctx.env, ctx.now_s, &change).unwrap();
+            }
+        }
+        ctx.added = read_manifest(&ctx.env).unwrap();
+    }
+
+    fn install(ctx: &mut Ctx) {
+        let mount = setup_mount("kimi", &["swarm".to_owned()], None, &ctx.env);
+        let mut plan = Plan::default();
+        plan_mount(&mut plan, "kimi", &mount, ctx).unwrap();
+        plan_hooks(&mut plan, "kimi", ctx).unwrap();
+        apply(ctx, plan);
+    }
+
+    fn undo(ctx: &Ctx) -> Plan {
+        let mut plan = Plan::default();
+        plan_unmount(&mut plan, "kimi", ctx);
+        plan_unhooks(&mut plan, "kimi", ctx).unwrap();
+        plan
+    }
+
+    const EMPTY: &str = r#"{"mcpServers":{}}"#;
+
+    #[test]
+    fn kimi_undo_removes_only_files_setup_created() {
+        for existing in ["neither", "mcp", "hooks"] {
+            let (mut ctx, mcp, hooks) = scratch();
+            if existing == "mcp" {
+                fs::write(&mcp, EMPTY).unwrap();
+            }
+            if existing == "hooks" {
+                fs::write(&hooks, "").unwrap();
+            }
+            install(&mut ctx);
+            install(&mut ctx);
+            let plan = undo(&ctx);
+            apply(&mut ctx, plan);
+            assert!(ctx.added.is_empty());
+            assert_eq!(exists(&mcp), existing == "mcp");
+            assert_eq!(exists(&hooks), existing == "hooks");
+            if existing == "mcp" {
+                assert_eq!(read_json(&mcp).unwrap().unwrap().compact(), EMPTY);
+            }
+            if existing == "hooks" {
+                assert_eq!(read_text(&hooks).unwrap(), "");
+            }
+            fs::remove_dir_all(ctx.cwd).unwrap();
+        }
+    }
+
+    #[test]
+    fn kimi_undo_keeps_edits_made_after_planning() {
+        let (mut ctx, mcp, hooks) = scratch();
+        install(&mut ctx);
+        let plan = undo(&ctx);
+        assert_eq!(plan.steps.len(), 2);
+        for step in &plan.steps {
+            assert_eq!(
+                step.plan[0],
+                format!("remove the file setup created at {}", step.file)
+            );
+        }
+        let mut config = read_json(&mcp).unwrap().unwrap();
+        config.set("keep", Json::Bool(true));
+        fs::write(&mcp, config.compact()).unwrap();
+        let user = "# keep me\n";
+        fs::write(&hooks, format!("{user}{}", read_text(&hooks).unwrap())).unwrap();
+        apply(&mut ctx, plan);
+        assert_eq!(
+            read_json(&mcp).unwrap().unwrap().compact(),
+            r#"{"mcpServers":{},"keep":true}"#
+        );
+        assert_eq!(read_text(&hooks).unwrap(), user);
+        fs::remove_dir_all(ctx.cwd).unwrap();
+    }
+
+    #[test]
+    fn kimi_undo_removes_created_files_already_empty() {
+        let (mut ctx, mcp, hooks) = scratch();
+        install(&mut ctx);
+        fs::write(&mcp, EMPTY).unwrap();
+        fs::write(&hooks, " \r\n\t").unwrap();
+        let plan = undo(&ctx);
+        apply(&mut ctx, plan);
+        assert!(!exists(&mcp));
+        assert!(!exists(&hooks));
+        fs::remove_dir_all(ctx.cwd).unwrap();
     }
 }
 

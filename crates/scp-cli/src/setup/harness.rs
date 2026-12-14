@@ -594,6 +594,8 @@ pub fn remember(item: Json) -> Change {
                     fields.retain(|(name, _)| name != key);
                 }
             }
+        } else if item.get("created").and_then(Json::as_str) == Some("file") {
+            existing.set("created", Json::str("file"));
         }
         added
     })
