@@ -569,7 +569,7 @@ describe("relay setup", () => {
     expect(f.calls).toContainEqual([join(f.home, ".local/bin/muse"), "plugins", "install", museDir(f), "--scope", "user"])
     expect(f.calls).toContainEqual([join(f.home, ".local/bin/muse"), "plugins", "approve", SERVER])
     expect(readJson(f.files.museInstalled).plugins[SERVER].manifest_sha256).toBe(sha(readFileSync(hooks.muse, "utf8")))
-    expect(text).toContain("Codex runs them after you review them in /hooks")
+    expect(text).toContain("Codex will skip new or changed swarm hooks until reviewed.")
     expect(text).toContain("Grok runs the Claude Code hooks")
     expect(text).toContain("approves its hooks: a headless muse exec runs no hook Muse holds for review")
     expect(text).toContain("muse hooks: in place in ~/.config/scp/muse-plugin/.muse-plugin/plugin.json")
@@ -1526,6 +1526,167 @@ describe("relay setup hooks options", () => {
     expect(setup(f, { undo: true, hooks: true, write: true, harness: "grok" }).code).toBe(0)
     expect(readJson(userHooks(f).claude).hooks).toEqual({})
   })
+})
+
+describe("Codex hook slots", () => {
+  const options = { harness: "codex", write: true }
+  const warning = "Codex will skip new or changed swarm hooks until reviewed."
+  const action = 'Run `codex` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the swarm hooks in /hooks).'
+  const other = { type: "command", command: "notify" }
+
+  test("a fresh plan and the completed write both name the hooks to review", () => {
+    const f = fixture()
+    const dry = setup(f, { harness: "codex" }).text
+    expect(dry).toContain("SessionStart: new -> 0:0")
+    const { text, code } = setup(f, options)
+    expect(code).toBe(0)
+    for (const line of [warning, action]) {
+      expect(dry.split(line)).toHaveLength(2)
+      expect(text.split(line)).toHaveLength(3)
+      expect(text.lastIndexOf(line)).toBeGreaterThan(text.indexOf("codex hooks: done"))
+    }
+  })
+
+  test("duplicate keys skip the file without a backup", () => {
+    const f = fixture()
+    const file = userHooks(f).codex
+    const before = '{"hooks":{"Stop":[],"\\u0053top":[]}}'
+    put(file, before, 0o644)
+    const result = setup(f, options)
+    expect(result.code).toBe(1)
+    expect(result.text).toContain('hooks: skipped, ~/.codex/hooks.json is unreadable (duplicate key "Stop")')
+    expect(readFileSync(file, "utf8")).toBe(before)
+    expect(readdirSync(dirname(file)).some((name) => name.startsWith("hooks.json.bak-"))).toBe(false)
+  })
+
+  test("cleaning up an obsolete launcher keeps all six current declarations at group 1", () => {
+    const f = fixture()
+    const file = userHooks(f).codex
+    const entries = hookEntries("codex", { launcher: [f.swarm] })
+    const old = hookEntries("codex", { launcher: ["/old/swarm"] })
+    const hooks = Object.fromEntries(Object.entries(entries).map(([event, groups]) => [event, [{ ...old[event]![0], matcher: "*" }, ...groups]]))
+    put(file, JSON.stringify({ hooks }), 0o644)
+    const { text, code } = setup(f, options)
+    expect(code).toBe(0)
+    const after = readJson(file).hooks
+    for (const [event, groups] of Object.entries(entries)) {
+      expect(after[event][0]).toEqual({ hooks: [] })
+      expect(JSON.stringify(after[event][1])).toBe(JSON.stringify(groups[0]))
+      expect(text).toContain(`${event}: removed 0:0`)
+    }
+    expect(text).not.toContain("/hooks)")
+    expect(text).not.toContain(warning)
+    expect(setup(f, options).text).toContain("hooks: up to date")
+  })
+
+  test("manual work alone warns in the plan and fails verification", () => {
+    const f = fixture()
+    expect(setup(f, options).code).toBe(0)
+    const file = userHooks(f).codex
+    const config = readJson(file)
+    config.hooks.Stop.push({ hooks: [...config.hooks.Stop[0].hooks, other] })
+    const before = JSON.stringify(config)
+    writeFileSync(file, before)
+    const dry = setup(f, { harness: "codex" })
+    expect(dry.text).toContain("! hooks: ~/.codex/hooks.json: Stop: manual review")
+    expect(dry.text).not.toContain("everything is in place")
+    expect(dry.text).toContain("nothing to change automatically")
+    const result = setup(f, options)
+    expect(result.code).toBe(1)
+    expect(result.text).toContain("codex hooks: missing in ~/.codex/hooks.json")
+    expect(result.text).not.toContain(warning)
+    expect(readFileSync(file, "utf8")).toBe(before)
+  })
+
+  test("verify catches a shared matcher left unchanged during a partial write", () => {
+    const f = fixture()
+    const file = userHooks(f).codex
+    const shared = { matcher: "Bash", hooks: [other, ...hookEntries("codex", { launcher: [f.swarm] }).PostToolUse![0]!.hooks] }
+    put(file, JSON.stringify({ hooks: { PostToolUse: [shared] } }), 0o644)
+    const result = setup(f, options)
+    expect(result.text).toContain("codex hooks: done")
+    expect(result.text).toContain("codex hooks: missing in ~/.codex/hooks.json")
+    expect(result.code).toBe(1)
+    expect(readJson(file).hooks.PostToolUse).toEqual([shared])
+  })
+
+  test("verify reads the installed command again after writing", () => {
+    const f = fixture()
+    const file = userHooks(f).codex
+    const run = fakeRun(f)
+    const result = setup(f, options, (argv, cwd) => {
+      if (argv[2] === "list") {
+        const config = readJson(file)
+        config.hooks.Stop[0].hooks[0].command = "/old/swarm hook codex"
+        writeFileSync(file, JSON.stringify(config))
+      }
+      return run(argv, cwd)
+    })
+    expect(result.code).toBe(1)
+    expect(result.text).toContain("codex hooks: missing in ~/.codex/hooks.json")
+  })
+
+  test("lookalikes do not set stop flags or prevent recording setup for undo", () => {
+    const f = fixture()
+    const file = userHooks(f).codex
+    const command = `swarm hook codex ${BLOCK_STOP}`
+    const hooks = { Stop: [{ hooks: [{ type: "prompt", command }] }], Future: [{ hooks: [{ type: "command", command }] }] }
+    put(file, JSON.stringify({ hooks }), 0o644)
+    expect(setup(f, options).code).toBe(0)
+    expect(readJson(file).hooks.Stop).toEqual([...hooks.Stop, ...hookEntries("codex", { launcher: [f.swarm] }).Stop!])
+    expect(readJson(manifestFile(f.env)).added).toContainEqual({ kind: "hooks", harness: "codex", file })
+    expect(setup(f, { ...options, undo: true }).code).toBe(0)
+    expect(readJson(file).hooks).toEqual(hooks)
+  })
+
+  for (const gone of [true, false]) {
+    test(`undo forgets a file ${gone ? "that is missing" : "without our hooks"} without writing it`, () => {
+      const f = fixture()
+      expect(setup(f, options).code).toBe(0)
+      const file = userHooks(f).codex
+      const before = JSON.stringify({ hooks: { Stop: [{ hooks: [other] }] } })
+      if (gone) rmSync(file)
+      else writeFileSync(file, before)
+      const result = setup(f, { ...options, undo: true })
+      expect(result.code).toBe(0)
+      expect(result.text).toContain(`forget ~/.codex/hooks.json, which ${gone ? "is gone" : "has no swarm hooks left"}`)
+      expect(existsSync(file) ? readFileSync(file, "utf8") : undefined).toBe(gone ? undefined : before)
+      expect(existsSync(manifestFile(f.env))).toBe(false)
+      expect(readdirSync(dirname(file)).some((name) => name.startsWith("hooks.json.bak-"))).toBe(false)
+    })
+  }
+
+  test("undo keeps later foreign slots and records a mixed group for a retry", () => {
+    const f = fixture()
+    expect(setup(f, options).code).toBe(0)
+    const file = userHooks(f).codex
+    const config = readJson(file)
+    config.hooks.Stop.push({ hooks: [other] })
+    config.hooks.SessionStart[0].hooks.push(other)
+    writeFileSync(file, JSON.stringify(config))
+    const result = setup(f, { ...options, undo: true })
+    expect(readJson(file).hooks).toEqual({ SessionStart: config.hooks.SessionStart, Stop: [{ hooks: [] }, { hooks: [other] }] })
+    expect(result.text).toContain("SessionStart: manual review")
+    expect(result.text).not.toContain(warning)
+    expect(readJson(manifestFile(f.env)).added).toContainEqual({ kind: "hooks", harness: "codex", file })
+  })
+
+  for (const undo of [false, true]) {
+    test(`${undo ? "undo" : "setup"} refuses a change since planning`, () => {
+      const f = fixture()
+      if (undo) expect(setup(f, options).code).toBe(0)
+      const file = userHooks(f).codex
+      const run = fakeRun(f)
+      const result = setup(f, { ...options, undo }, (argv, cwd) => {
+        if (argv[2] === (undo ? "remove" : "add")) put(file, '{"changed":true}', 0o644)
+        return run(argv, cwd)
+      })
+      expect(result.code).toBe(1)
+      expect(result.text).toContain("hooks.json changed after planning")
+      expect(readFileSync(file, "utf8")).toBe('{"changed":true}')
+      expect(readdirSync(dirname(file)).some((name) => name.startsWith("hooks.json.bak-"))).toBe(false)
+    })
+  }
 })
 
 describe("relay setup installs hooks by default", () => {

@@ -3,6 +3,7 @@ import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { CLI_NAME, LIMITS, validHandle } from "@scp-dev/core"
 import { RelayUsage } from "./common"
+import { mergeCodexHooks } from "./codex-hooks"
 import {
   AGY_HOOK_SET,
   AGY_UNVERIFIED,
@@ -124,13 +125,19 @@ function stamp(now: Date): string {
   return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
 }
 
+const writeTarget = (target: string) => (existsSync(target) && lstatSync(target).isSymbolicLink() ? realpathSync(target) : target)
+
+type CodexPlan = ReturnType<typeof mergeCodexHooks> & { file: string }
+
 /**
  * Writes `content` over `target` via a temp file and rename, keeping its mode and backing it up first (with that mode);
  * a symlinked target is written through to the file it points at. False when nothing changed.
  */
-function writeAtomic(target: string, content: string, now: Date): { changed: boolean; backup?: string } {
-  const file = existsSync(target) && lstatSync(target).isSymbolicLink() ? realpathSync(target) : target
+function writeAtomic(target: string, content: string, now: Date, planned?: CodexPlan): { changed: boolean; backup?: string } {
+  const file = writeTarget(target)
   const existing = existsSync(file) ? readFileSync(file, "utf8") : undefined
+  if (planned && (file !== planned.file || existing !== planned.original))
+    throw new RelayUsage(`${target} changed after planning. Rerun ${CLI_NAME} hooks install`)
   if (existing === content) return { changed: false }
   mkdirSync(dirname(file), { recursive: true })
   let backup: string | undefined
@@ -184,6 +191,7 @@ export function installHooks(options: InstallOptions): number {
   }
   const blockStop = { blockStop: options.blockStop === true, ...(options.pushWait !== undefined ? { pushWait: options.pushWait } : {}) }
   let content: string
+  let codex: CodexPlan | undefined
   if (harness === "opencode") content = opencodePlugin({ blockStop: blockStop.blockStop })
   else if (harness === "muse") content = `${JSON.stringify(musePlugin(blockStop), null, 2)}\n`
   else if (harness === "kimi") {
@@ -192,6 +200,19 @@ export function installHooks(options: InstallOptions): number {
     } catch (error) {
       throw new RelayUsage(`${target}: ${error instanceof Error ? error.message : String(error)}; fix it or add the hooks by hand`)
     }
+  } else if (harness === "codex") {
+    const hooks = hookEntries(harness, blockStop)
+    try {
+      const file = writeTarget(target)
+      const original = existsSync(file) ? readFileSync(file, "utf8") : undefined
+      codex = { ...mergeCodexHooks(original, hooks), file }
+    } catch (error) {
+      if (options.write) {
+        const reason = error instanceof SyntaxError ? `is not valid JSON (${error.message})` : error instanceof Error ? error.message : String(error)
+        throw new RelayUsage(`${target}: ${reason}; fix it or add the hooks by hand`)
+      }
+    }
+    content = options.write && codex ? codex.content! : `${JSON.stringify({ hooks }, null, 2)}\n`
   } else {
     let settings: unknown = {}
     if (options.write && existsSync(target)) {
@@ -218,10 +239,17 @@ export function installHooks(options: InstallOptions): number {
   if (!options.write) {
     options.out(`# ${harness === "opencode" || harness === "muse" ? "the plugin file" : "merge into"} ${target} (or rerun with --write)`)
     options.out(content.trimEnd())
-  } else {
-    const result = writeAtomic(target, content, now)
+  }
+  if (codex) {
+    const prefix = options.write ? "# " : "# --write: "
+    for (const line of codex.lines) options.out(prefix + line.text)
+    for (const line of codex.review) options.out(prefix + line)
+  }
+  if (options.write) {
+    const result = writeAtomic(target, content, now, codex)
     options.out(result.changed ? `wrote ${target}${result.backup ? ` (backup ${result.backup})` : ""}` : `${target} already has the ${CLI_NAME} hooks`)
     if (result.changed) options.out("# restart sessions started before this install: harnesses read hooks only at session start")
+    for (const line of codex?.review ?? []) options.out(`# ${line}`)
   }
   for (const line of injectionNotes(harness, scope, target, options.blockStop === true, options.pushWait ?? PUSH_WAIT_DEFAULT_S)) options.out(`# ${line}`)
   return 0
@@ -243,11 +271,7 @@ function injectionNotes(harness: HookHarness, scope: Scope, target: string, bloc
         "Grok runs these hooks too, but drops a prompt hook's context: it gets new messages after tools",
       ]
     case "codex":
-      return [
-        `new relay messages reach the model after each tool call and with each prompt; ${held}`,
-        pushed,
-        "Codex runs new hooks only after you review them in /hooks",
-      ]
+      return [`new relay messages reach the model after each tool call and with each prompt; ${held}`, pushed]
     case "agy":
       return [
         `agy reads nothing from a PostToolUse hook, so new relay messages go in before each model call (PreInvocation) as ephemeral steps; ${held}`,
