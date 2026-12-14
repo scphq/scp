@@ -1488,6 +1488,91 @@ test("a retried live notification survives turning review on exactly once", asyn
   expect(link.pushes("obj_chat_end")).toEqual([entry])
 })
 
+async function pendingAssignment() {
+  const { hub, link, frames, deps, clock, logs, owner } = await chatFixture({ reviews: false })
+  frames.length = 0
+  link.frames.length = 0
+  // biome-ignore lint/complexity/useLiteralKeys: keep a writer on each core across the switch
+  const current = () => hub["relay"]
+  const prior = current()
+  const create = (core: RelayCore, title: string) => {
+    const caller = { principal: owner.member, kind: "member" as const, steward: true }
+    const params = { space: "scp", kind: "issue", title, agent: "ada/laptop/impl" }
+    return (core.objCallAs(caller, "obj_create", params) as { id: string }).id
+  }
+  const failNext = () => {
+    const core = current()
+    const delivery = core.delivery
+    core.delivery = () => {
+      core.delivery = delivery
+      throw new Error("lookup failed")
+    }
+    const dashboard = deps.objDashboard!
+    deps.objDashboard = () => {
+      deps.objDashboard = dashboard
+      throw new Error("dashboard failed")
+    }
+  }
+  const attempts = (kind: string) => logs.filter((line) => line.event === "relay_obj_flush_failed" && line.kind === kind).map((line) => line.attempts)
+  const received = (...ids: string[]) => {
+    expect(link.pushes("deliver").map((d) => d.message.obj.item)).toEqual(ids)
+    const events = frames.map(({ frame }) => frame.event as { item: string; type: string })
+    expect(events.map((e) => [e.item, e.type])).toEqual(
+      ids.flatMap((id) => [
+        [id, "created"],
+        [id, "assigned"],
+      ]),
+    )
+  }
+  const first = create(prior, "first")
+  failNext()
+  hub.objFlush()
+  expect(attempts("delivery")).toEqual([1])
+  expect(attempts("event")).toEqual([1])
+  received()
+  const due = clock.now + RelayCore.OBJ_RETRY_MS
+  expect(hub.nextAlarm()).toBe(due)
+  return { hub, clock, due, first, prior, current, create, failNext, attempts, received }
+}
+
+test("turning review on preserves the retry deadline and attempts for a failed delivery and dashboard event", async () => {
+  const { hub, clock, due, first, failNext, attempts, received } = await pendingAssignment()
+  clock.now = due - 1
+  hub.enableReviews()
+  hub.objFlush()
+  received()
+  expect(hub.nextAlarm()).toBe(due)
+  failNext()
+  clock.now = due
+  await hub.alarm(async () => true)
+  expect(attempts("delivery")).toEqual([1, 2])
+  expect(attempts("event")).toEqual([1, 2])
+  received()
+  clock.now += RelayCore.OBJ_RETRY_MS
+  expect(hub.nextAlarm()).toBe(clock.now)
+  await hub.alarm(async () => true)
+  received(first)
+  clock.now += RelayCore.OBJ_RETRY_MS
+  await hub.alarm(async () => true)
+  hub.objFlush()
+  received(first)
+})
+
+test("a late assignment on the old core follows the pending retry and live assignment exactly once", async () => {
+  const { hub, clock, due, first, prior, current, create, received } = await pendingAssignment()
+  hub.enableReviews()
+  expect(current()).not.toBe(prior)
+  const live = create(current(), "live")
+  const late = create(prior, "late")
+  clock.now = due
+  await hub.alarm(async () => true)
+  received(first, live, late)
+  clock.now += RelayCore.OBJ_RETRY_MS
+  await hub.alarm(async () => true)
+  hub.objFlush()
+  received(first, live, late)
+})
+
 test("review recovery delivers each assignment and event once when the directory returns", async () => {
   const members = [{ id: "ana", name: "ana", role: "owner" as const }]
   const pending = Promise.withResolvers<typeof members>()
