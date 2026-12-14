@@ -6,6 +6,7 @@ use crate::render;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::Backend;
+use ratatui::layout::Rect;
 use scp_mcp::LocalFuture;
 use scp_mcp::client::{CallError, Client};
 use serde_json::{Value, json};
@@ -490,9 +491,10 @@ fn tell(link: &mut Link, model: &mut Model) {
     }
 }
 
-/// a terminal key as the model reads it: every press is one, a key it has no use for being `Other`, so that it still ends a review.
-/// A key with Alt, Meta or Super began with an Esc at the terminal (a multiplexer or a slow link merges Esc with the next key), so it
-/// is Esc: it never types and never answers
+/// a terminal key event as the model reads it: a press or repeat the model has no use for is `Other`, so that it still ends a review,
+/// and a release is none. A key with Alt, Meta or Super may have begun with an Esc at the terminal (a multiplexer or a slow link merges
+/// Esc with the next key), so it is `Other` too: it never types or answers. Only a press of `t` or `x` with exactly Control and no
+/// lock state is a chord, as the bare control byte of a legacy terminal reads
 fn key_of(key: KeyEvent) -> Option<Key> {
     match key.kind {
         KeyEventKind::Release => return None,
@@ -501,13 +503,14 @@ fn key_of(key: KeyEvent) -> Option<Key> {
     }
     let merged = KeyModifiers::ALT | KeyModifiers::META | KeyModifiers::SUPER;
     if key.modifiers.intersects(merged) {
-        return Some(Key::Esc);
+        return Some(Key::Other);
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let chord = key.modifiers == KeyModifiers::CONTROL && key.state.is_empty();
     Some(match key.code {
         KeyCode::Char('c' | 'q') if ctrl => Key::Quit,
-        KeyCode::Char('y' | 'Y') if ctrl => Key::Allow,
-        KeyCode::Char('n' | 'N') if ctrl => Key::Deny,
+        KeyCode::Char('t') if chord => Key::Allow,
+        KeyCode::Char('x') if chord => Key::Deny,
         KeyCode::Char(c) if !ctrl => Key::Char(c),
         KeyCode::Enter => Key::Enter,
         KeyCode::Backspace => Key::Backspace,
@@ -520,6 +523,37 @@ fn key_of(key: KeyEvent) -> Option<Key> {
         KeyCode::PageDown => Key::PageDown,
         _ => Key::Other,
     })
+}
+
+/// sends the human's answer to prompt `id` on the operator connection, enqueued in the same turn that finds the human client open, so
+/// that a close of it already seen stops the answer; otherwise the model hears that it was not sent
+fn answer_prompt(
+    link: &Link,
+    operator: Option<&Rc<Client>>,
+    model: &mut Model,
+    id: String,
+    allow: bool,
+) {
+    match operator {
+        Some(client) if link.human_ready() => {
+            let choice = if allow { "allow" } else { "deny" };
+            let reply = client.request_line("prompt_answer", json!({"id": id, "choice": choice}));
+            let (tx, epoch) = (link.done.clone(), link.epoch);
+            tokio::task::spawn_local(async move {
+                let answer = reply.await.map(|_| Value::Null);
+                let _ = tx.send((epoch, Done::Answered(id, answer)));
+            });
+        }
+        _ => model.unsent(&id),
+    }
+}
+
+/// whether the terminal is still the size of the frame last flushed to it
+fn same_size<B: Backend>(terminal: &Terminal<B>, laid: Option<Rect>) -> bool {
+    match (terminal.size(), laid) {
+        (Ok(size), Some(laid)) => size.width == laid.width && size.height == laid.height,
+        _ => false,
+    }
 }
 
 async fn next(fleet: &mut Option<mpsc::UnboundedReceiver<Vec<u8>>>) -> Option<Vec<u8>> {
@@ -585,6 +619,13 @@ pub async fn run<B: Backend>(
     let stamp = |at: std::time::Instant| {
         u64::try_from(at.saturating_duration_since(started).as_millis()).unwrap_or(u64::MAX)
     };
+    let at_ms = |ms: u64| {
+        started
+            .checked_add(Duration::from_millis(ms))
+            .map(Instant::from_std)
+    };
+    // the area of the frame last flushed, which an answer needs the terminal still to have
+    let mut laid: Option<Rect> = None;
     // a quit draws once more, to say what it waits for, and then no more
     let mut farewell = false;
     loop {
@@ -599,8 +640,12 @@ pub async fn run<B: Backend>(
         tell(&mut link, model);
         let draws = quit_at.is_none() || std::mem::take(&mut farewell);
         if draws && signalled.load(Ordering::SeqCst) == 0 {
+            model.clock = stamp(std::time::Instant::now());
             match terminal.draw(|frame| render::draw(frame, model)) {
-                Ok(_) => model.drawn(stamp(std::time::Instant::now())),
+                Ok(frame) => {
+                    laid = Some(frame.area);
+                    model.drawn(stamp(std::time::Instant::now()));
+                }
                 Err(error) => return ended(&mut link, model, Some(error.to_string())),
             }
         }
@@ -611,9 +656,17 @@ pub async fn run<B: Backend>(
         let start_at = model.starting.as_ref().and_then(|s| s.ends).map(|ends| {
             Instant::now() + Duration::from_millis(u64::try_from(ends - now_ms()).unwrap_or(0))
         });
+        // an answer due, and a redraw when a chord starts to count, so that the hint says so
+        let clock = stamp(std::time::Instant::now());
+        let review = [model.due_at(), model.live_at(false), model.live_at(true)]
+            .into_iter()
+            .flatten()
+            .filter(|at| *at > clock || model.due_at() == Some(*at))
+            .filter_map(at_ms);
         let wake = [link.retry_at, quit_at, start_at]
             .into_iter()
             .flatten()
+            .chain(review)
             .fold(reconcile_at, Instant::min);
         tokio::select! {
             line = next(&mut prompts) => {
@@ -669,23 +722,32 @@ pub async fn run<B: Backend>(
             event = events.recv(), if quit_at.is_none() => {
                 let action = match event {
                     None => Some(Action::Quit),
-                    Some((Event::Paste(text), _)) => {
-                        model.paste(&text);
-                        None
-                    }
                     Some((Event::Key(key), at)) => {
-                        key_of(key).and_then(|key| model.key(key, stamp(at)))
+                        let action = match key_of(key) {
+                            Some(key) => model.key(key, stamp(at)),
+                            None => {
+                                model.hear(stamp(at));
+                                None
+                            }
+                        };
+                        // a chord counts only against the layout the terminal shows: a resize not read yet starts the reading over
+                        if model.decision.is_some() && !same_size(terminal, laid) {
+                            model.relaid();
+                        }
+                        action
                     }
-                    // a resize reads a reviewed prompt again from its top, which restarts the answer keys' delay
-                    Some((Event::Resize(..), _)) => {
-                        model.read = None;
+                    // every input event calls off an answer not sent yet and is what a chord must stand apart from
+                    Some((event, at)) => {
+                        model.hear(stamp(at));
+                        match event {
+                            Event::Paste(text) => model.paste(&text),
+                            // a resize reads a reviewed prompt again from its top, which restarts the chords' delay
+                            Event::Resize(..) => model.read = None,
+                            Event::FocusLost => model.unfocused(),
+                            _ => {}
+                        }
                         None
                     }
-                    Some((Event::FocusLost, _)) => {
-                        model.unfocused();
-                        None
-                    }
-                    Some(_) => None,
                 };
                 match action {
                     Some(Action::Quit) => {
@@ -711,20 +773,8 @@ pub async fn run<B: Backend>(
                         let to_id = ask.from_id.clone();
                         link.push(What::Answer(ask, text), to_id, params);
                     }
-                    Some(Action::Permission { id, allow }) => {
-                        match operator.clone().filter(|_| prompts.is_some()) {
-                            Some(client) if link.human_ready() => {
-                                let (tx, epoch) = (link.done.clone(), link.epoch);
-                                let choice = if allow { "allow" } else { "deny" };
-                                tokio::task::spawn_local(async move {
-                                    let answer = client.request("prompt_answer", json!({"id": id, "choice": choice})).await;
-                                    let _ = tx.send((epoch, Done::Answered(id, answer)));
-                                });
-                            }
-                            _ => model.unsent(&id),
-                        }
-                    }
-                    None => {}
+                    // an answer is sent only by `due`, when its quiet window passed
+                    Some(Action::Permission { .. }) | None => {}
                 }
             }
             Some((epoch, answer)) = done.recv() => {
@@ -829,6 +879,17 @@ pub async fn run<B: Backend>(
             }
             _ = tokio::time::sleep_until(wake) => {
                 model.expire(now_ms());
+                // an input read before the answer came due is handled first, and calls it off
+                let clock = stamp(std::time::Instant::now());
+                if model.due_at().is_some_and(|at| at <= clock) && events.is_empty() {
+                    if !same_size(terminal, laid) {
+                        model.relaid();
+                    }
+                    if let Some(Action::Permission { id, allow }) = model.due(clock) {
+                        let operator = operator.as_ref().filter(|_| prompts.is_some());
+                        answer_prompt(&link, operator, model, id, allow);
+                    }
+                }
                 let now = Instant::now();
                 if now >= reconcile_at {
                     reconcile_at = now + link.pace.reconcile;
@@ -860,12 +921,15 @@ mod tests {
     }
 
     #[test]
-    fn every_key_pressed_reaches_the_model_and_one_begun_with_esc_is_esc() {
+    fn only_a_press_of_t_or_x_with_exactly_control_is_a_chord_and_a_key_with_alt_meta_or_super_never_types()
+     {
+        use crossterm::event::KeyEventState;
         let none = KeyModifiers::NONE;
         let ctrl = KeyModifiers::CONTROL;
-        assert_eq!(pressed(KeyCode::Char('y'), ctrl), Some(Key::Allow));
-        assert_eq!(pressed(KeyCode::Char('n'), ctrl), Some(Key::Deny));
+        assert_eq!(pressed(KeyCode::Char('t'), ctrl), Some(Key::Allow));
+        assert_eq!(pressed(KeyCode::Char('x'), ctrl), Some(Key::Deny));
         assert_eq!(pressed(KeyCode::Char('a'), none), Some(Key::Char('a')));
+        assert_eq!(pressed(KeyCode::Esc, none), Some(Key::Esc));
         for code in [
             KeyCode::Left,
             KeyCode::Right,
@@ -876,21 +940,128 @@ mod tests {
         ] {
             assert_eq!(pressed(code, none), Some(Key::Other), "{code:?}");
         }
-        assert_eq!(pressed(KeyCode::Char('u'), ctrl), Some(Key::Other));
+        // the pager keys of less and vim, and every chord with another modifier or a lock state
+        for (code, modifiers) in [
+            (KeyCode::Char('y'), ctrl),
+            (KeyCode::Char('n'), ctrl),
+            (KeyCode::Char('u'), ctrl),
+            (KeyCode::Char('T'), ctrl),
+            (KeyCode::Char('X'), ctrl),
+            (KeyCode::Char('T'), ctrl | KeyModifiers::SHIFT),
+            (KeyCode::Char('t'), ctrl | KeyModifiers::SHIFT),
+            (KeyCode::Char('t'), ctrl | KeyModifiers::HYPER),
+            (KeyCode::Char('x'), ctrl | KeyModifiers::HYPER),
+            (KeyCode::Char('t'), ctrl | KeyModifiers::ALT),
+            (KeyCode::Char('t'), ctrl | KeyModifiers::SUPER),
+            (KeyCode::Char('t'), ctrl | KeyModifiers::META),
+        ] {
+            assert_eq!(
+                pressed(code, modifiers),
+                Some(Key::Other),
+                "{modifiers:?} {code:?}"
+            );
+        }
+        let mut locked = KeyEvent::new(KeyCode::Char('t'), ctrl);
+        locked.state = KeyEventState::CAPS_LOCK;
+        assert_eq!(key_of(locked), Some(Key::Other));
         for merged in [KeyModifiers::ALT, KeyModifiers::META, KeyModifiers::SUPER] {
-            for code in [KeyCode::Char('a'), KeyCode::Enter, KeyCode::Char('y')] {
-                assert_eq!(pressed(code, merged), Some(Key::Esc), "{merged:?} {code:?}");
+            for code in [
+                KeyCode::Char('a'),
+                KeyCode::Enter,
+                KeyCode::Up,
+                KeyCode::Char('t'),
+            ] {
+                assert_eq!(
+                    pressed(code, merged),
+                    Some(Key::Other),
+                    "{merged:?} {code:?}"
+                );
             }
         }
-        assert_eq!(
-            pressed(KeyCode::Char('y'), ctrl | KeyModifiers::ALT),
-            Some(Key::Esc)
-        );
-        let mut repeat = KeyEvent::new(KeyCode::Char('a'), none);
-        repeat.kind = KeyEventKind::Repeat;
-        assert_eq!(key_of(repeat), Some(Key::Other));
-        repeat.kind = KeyEventKind::Release;
-        assert_eq!(key_of(repeat), None);
+        for code in [KeyCode::Char('t'), KeyCode::Char('x'), KeyCode::Char('a')] {
+            let mut repeat = KeyEvent::new(code, ctrl);
+            repeat.kind = KeyEventKind::Repeat;
+            assert_eq!(key_of(repeat), Some(Key::Other), "{code:?}");
+            repeat.kind = KeyEventKind::Release;
+            assert_eq!(key_of(repeat), None, "{code:?}");
+        }
+    }
+
+    /// Alt-Up in the picker is no Esc there, so it does not quit
+    #[test]
+    fn a_key_with_alt_in_the_picker_does_not_quit() {
+        let mut model = Model::new("local/".into(), "ep_me".into(), None);
+        let key = pressed(KeyCode::Up, KeyModifiers::ALT).unwrap();
+        assert_eq!(model.key(key, 0), None);
+        assert_eq!(model.key(Key::Esc, 1), Some(Action::Quit));
+    }
+
+    /// the operator side of a socket pair, and the client of the other end
+    async fn pair(dir: &std::path::Path, name: &str) -> (Client, tokio::net::UnixStream) {
+        let path = dir.join(name);
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let client = Client::connect(&path).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        (client, peer)
+    }
+
+    /// what reached `peer` within `ms`
+    async fn received(peer: &mut tokio::net::UnixStream, ms: u64) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut got = vec![0u8; 4096];
+        match tokio::time::timeout(Duration::from_millis(ms), peer.read(&mut got)).await {
+            Ok(Ok(n)) => String::from_utf8_lossy(&got[..n]).into_owned(),
+            _ => String::new(),
+        }
+    }
+
+    #[test]
+    fn an_answer_goes_out_only_in_the_turn_that_finds_the_human_client_open() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let dir = std::env::temp_dir().join(format!("meta-send-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (human, human_peer) = pair(&dir, "h").await;
+            let (operator, mut operator_peer) = pair(&dir, "o").await;
+            let operator = Rc::new(operator);
+            let (tx, _done) = mpsc::unbounded_channel();
+            let mut link = Link::new(tx, Pace::default());
+            link.client = Some(Rc::new(human));
+            link.ready = true;
+            let mut model = Model::new("local/".into(), "ep_me".into(), None);
+            model.prompt(&json!({"id": "prm_1", "endpoint": {"id": "ep_lead", "address": "local/lead"}, "tool_name": "Bash", "tool_input": {}}));
+            model.prompts[0].sent = Some(true);
+            answer_prompt(&link, Some(&operator), &mut model, "prm_1".into(), true);
+            let sent = received(&mut operator_peer, 2_000).await;
+            assert!(
+                sent.contains("\"prompt_answer\"") && sent.contains("\"prm_1\"") && sent.contains("\"allow\""),
+                "{sent}"
+            );
+            assert_eq!(model.prompts[0].sent, Some(true));
+
+            // the broker closed the human connection and the loop has not handled it: `ready` still says so
+            drop(human_peer);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while link.client.as_ref().is_some_and(|c| !c.closed()) {
+                assert!(Instant::now() < deadline, "the client never saw the close");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(link.ready);
+            answer_prompt(&link, Some(&operator), &mut model, "prm_1".into(), false);
+            assert_eq!(received(&mut operator_peer, 300).await, "", "nothing reached the operator connection");
+            assert_eq!(model.prompts[0].sent, None, "the model hears it was not sent");
+            let noted = format!("{:?}", model.timeline.back());
+            assert!(noted.contains("was not sent: the connection to the relay broker closed"), "{noted}");
+
+            model.prompts[0].sent = Some(false);
+            answer_prompt(&link, None, &mut model, "prm_1".into(), false);
+            assert_eq!(model.prompts[0].sent, None, "no operator connection, nothing sent");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[test]

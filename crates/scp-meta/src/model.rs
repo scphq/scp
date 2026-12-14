@@ -60,8 +60,15 @@ pub struct Prompt {
 }
 
 /// how long, in ms, a review's first frame at its width, and for an allow the end of its operation, must have been on the terminal
-/// before Ctrl-Y or Ctrl-N counts: a chord that comes sooner was pressed ahead of what the human saw
+/// before Ctrl-T or Ctrl-X counts, and a prompt shown selected before Enter opens it: a key that comes sooner was pressed ahead of
+/// what the human saw
 pub const SETTLE_MS: u64 = 600;
+
+/// the quiet, in ms, a chord needs on both sides: no input event of any kind in the 300 ms before it, and its answer is sent only once
+/// 300 ms more passed without one. Key repeat comes every 30 to 100 ms and the bytes of one paste within a few ms, so a held key or a
+/// paste that starts with the chord's byte never stands alone, and most typists' keys are closer than 300 ms; it is short enough that
+/// a deliberate press is answered at once to the eye
+pub const QUIET_MS: u64 = 300;
 
 /// the fewest columns a reviewed operation's input gets after its gutter: a narrower dock shows none of it and counts none of it read
 pub const READABLE: usize = 24;
@@ -87,6 +94,14 @@ pub struct Read {
     pub upto: usize,
     pub whole: bool,
     pub end: Option<u64>,
+}
+
+/// a chord accepted on the review of prompt `id` at `at` (app clock, ms), sent once `QUIET_MS` pass without any input event
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decision {
+    pub id: String,
+    pub allow: bool,
+    pub at: u64,
 }
 
 /// whether the permission prompts of the orchestrator's tree are answered here, and why not
@@ -208,9 +223,9 @@ pub enum Key {
     Down,
     PageUp,
     PageDown,
-    /// Ctrl-Y: allow the prompt under review once
+    /// Ctrl-T: allow the prompt under review once
     Allow,
-    /// Ctrl-N: deny the prompt under review
+    /// Ctrl-X: deny the prompt under review
     Deny,
     /// any other key pressed: it means nothing, but it is seen
     Other,
@@ -295,6 +310,14 @@ pub struct Model {
     /// the reviewed prompt's reading, which the allow key needs whole
     pub read: Option<Read>,
     pub review: Option<Review>,
+    /// the answer a chord gave, not sent yet
+    pub decision: Option<Decision>,
+    /// the prompt the focused dock showed selected, and since when (app clock, ms) a frame showing it reached the terminal
+    pub shown: Option<(String, u64)>,
+    /// the app clock (ms) when the frame being drawn was laid out, which the hints are chosen by
+    pub clock: u64,
+    /// when the last input event of any kind was read (app clock, ms)
+    heard: Option<u64>,
     pub approvals: Approvals,
     /// a notice of swarm meta's to send the orchestrator by its endpoint id: permission prompts no longer show here
     pub relay: Option<String>,
@@ -455,13 +478,57 @@ impl Model {
                 read.end = Some(now);
             }
         }
+        if let Some((_, since)) = &mut self.shown
+            && *since == PENDING
+        {
+            *since = now;
+        }
     }
 
     /// a review ends, and the focus goes to the message input, so that what is typed next never lands on the prompt
     fn end_review(&mut self) {
+        self.call_off("the review ended");
         if self.review.take().is_some() {
             self.focus(Focus::Input);
         }
+    }
+
+    /// an answer not sent yet is not sent, `why`
+    fn call_off(&mut self, why: &str) {
+        if let Some(decision) = self.decision.take() {
+            let what = if decision.allow { "allow" } else { "deny" };
+            self.note(format!("your {what} was not sent: {why}"));
+        }
+    }
+
+    /// an input event of any kind, read at `now`: it calls off an answer not sent yet. Whether `QUIET_MS` passed since the one before
+    pub fn hear(&mut self, now: u64) -> bool {
+        self.call_off("input came within 0.3 s of the chord");
+        let quiet = self
+            .heard
+            .is_none_or(|at| now >= at.saturating_add(QUIET_MS));
+        self.heard = Some(now);
+        quiet
+    }
+
+    /// from when (app clock, ms) a chord on the open review counts: `SETTLE_MS` after its first frame at this width reached the
+    /// terminal and, for an allow, after the end of its operation, every line before it shown, came on screen to stay. None for an
+    /// allow while the operation was not read to its end
+    pub fn live_at(&self, allow: bool) -> Option<u64> {
+        let review = self.review.as_ref()?;
+        let read = self.read.as_ref().filter(|r| r.id == review.id);
+        let mut from = review.since.max(read.map_or(PENDING, |r| r.since));
+        if allow {
+            from = from.max(read.filter(|r| r.whole).and_then(|r| r.end)?);
+        }
+        Some(from.saturating_add(SETTLE_MS))
+    }
+
+    /// when (app clock, ms) the answer not sent yet is due
+    pub fn due_at(&self) -> Option<u64> {
+        self.decision
+            .as_ref()
+            .map(|d| d.at.saturating_add(QUIET_MS))
     }
 
     /// what the dock lists, prompts first
@@ -765,72 +832,126 @@ impl Model {
         })
     }
 
-    /// Enter on the selected prompt: it opens for review, from `now`, read from its top
+    /// Enter on the selected prompt, read at `now`: it opens for review, read from its top, once a frame showing it selected in the
+    /// focused dock reached the terminal `SETTLE_MS` before, so that keys pressed before it showed never open it
     fn open_review(&mut self, now: u64) {
         let Some(prompt) = self.prompt_at() else {
             return;
         };
-        if prompt.sent.is_none() && self.approvals == Approvals::On && self.link.is_none() {
-            let id = prompt.id.clone();
-            self.review = Some(Review { id, since: now });
-            self.read = None;
-            self.dock_scroll = 0;
+        if prompt.sent.is_some() || self.approvals != Approvals::On || self.link.is_some() {
+            return;
+        }
+        let id = prompt.id.clone();
+        let seen = self
+            .shown
+            .as_ref()
+            .is_some_and(|(shown, since)| *shown == id && now >= since.saturating_add(SETTLE_MS));
+        if !seen {
+            self.refuse(
+                "Enter came before the selected prompt was on screen for 0.6 s, so it did nothing: press it again to review it"
+                    .into(),
+            );
+            return;
+        }
+        self.review = Some(Review { id, since: now });
+        self.read = None;
+        self.dock_scroll = 0;
+    }
+
+    /// a note, unless the newest entry is the same note: a held key would repeat it
+    fn refuse(&mut self, line: String) {
+        if !matches!(self.timeline.back(), Some(Item { entry: Entry::Note(last), .. }) if *last == line)
+        {
+            self.note(line);
         }
     }
 
-    /// Ctrl-Y or Ctrl-N in a review, checked as it was read at `now`: an answer to the reviewed prompt only once the review's first frame
-    /// at this width reached the terminal `SETTLE_MS` before, and an allow only with every line of the operation shown in order at this
-    /// width and its end on screen, without a break, for `SETTLE_MS`. Too soon or unread, it changes nothing but a note
-    fn answer(&mut self, allow: bool, now: u64) -> Option<Action> {
-        let review = self.review.clone()?;
+    /// Ctrl-T or Ctrl-X in a review, read at `now`, `quiet` when no input event came in the `QUIET_MS` before it: once the review's first
+    /// frame at this width reached the terminal `SETTLE_MS` before, and for an allow every line of the operation was shown in order at
+    /// this width and its end has been on screen, without a break, for `SETTLE_MS`, it becomes the answer `due` sends. Otherwise it
+    /// changes nothing but a note
+    fn chord(&mut self, allow: bool, now: u64, quiet: bool) {
+        let Some(review) = self.review.clone() else {
+            return;
+        };
         if !self.answerable() {
-            return None;
+            return;
         }
-        let read = self.read.as_ref().filter(|r| r.id == review.id).cloned();
-        let shown = read.as_ref().map_or(PENDING, |r| r.since);
-        let mut settled = review.since.max(shown);
-        if allow {
-            let narrow = read.as_ref().is_some_and(|r| r.width < READABLE + 2);
-            match read.as_ref().filter(|r| r.whole).and_then(|r| r.end) {
-                Some(end) => settled = settled.max(end),
-                None if narrow => {
-                    self.note(
-                        "the dock is too narrow to read the operation: widen the terminal to allow it; Ctrl-N still denies it".into(),
-                    );
-                    return None;
-                }
-                None => {
-                    self.note(
-                        "read the whole operation, its end on screen, then Ctrl-Y allows it once"
-                            .into(),
-                    );
-                    return None;
-                }
+        let name = if allow { "Ctrl-T" } else { "Ctrl-X" };
+        if !quiet {
+            self.refuse(format!(
+                "{name} came within 0.3 s of another key or input, so it did nothing: press it on its own"
+            ));
+            return;
+        }
+        match self.live_at(allow) {
+            None if self.read.as_ref().is_some_and(|r| r.width < READABLE + 2) => self.refuse(
+                "the dock is too narrow to read the operation: widen the terminal to allow it; Ctrl-X still denies it".into(),
+            ),
+            None => self.refuse(
+                "read the whole operation, its end on screen, then Ctrl-T allows it once".into(),
+            ),
+            Some(at) if now < at => self.refuse(format!(
+                "{name} came too soon after the prompt changed on screen, so it did nothing: press it again"
+            )),
+            Some(_) => {
+                self.decision = Some(Decision {
+                    id: review.id,
+                    allow,
+                    at: now,
+                });
             }
         }
-        if now < settled.saturating_add(SETTLE_MS) {
-            let chord = if allow { "Ctrl-Y" } else { "Ctrl-N" };
-            self.note(format!(
-                "{chord} came too soon after the prompt changed on screen, so it did nothing: press it again"
-            ));
+    }
+
+    /// the answer a chord gave, at `now`: once `QUIET_MS` passed without input it is sent, if the review is still open on that prompt
+    /// and every condition the chord met still holds; otherwise nothing is sent and a note says why
+    pub fn due(&mut self, now: u64) -> Option<Action> {
+        let decision = self
+            .decision
+            .take_if(|d| now >= d.at.saturating_add(QUIET_MS))?;
+        let why = if self.review.as_ref().is_none_or(|r| r.id != decision.id) {
+            Some("the review ended")
+        } else if !self.answerable() {
+            Some("the connection to the relay or approvals ended")
+        } else if self
+            .live_at(decision.allow)
+            .is_none_or(|at| at > decision.at)
+        {
+            Some("what the review shows changed")
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            let what = if decision.allow { "allow" } else { "deny" };
+            self.note(format!("your {what} was not sent: {why}"));
             return None;
         }
-        if let Some(prompt) = self.prompts.iter_mut().find(|p| p.id == review.id) {
-            prompt.sent = Some(allow);
+        if let Some(prompt) = self.prompts.iter_mut().find(|p| p.id == decision.id) {
+            prompt.sent = Some(decision.allow);
         }
         self.end_review();
         Some(Action::Permission {
-            id: review.id,
-            allow,
+            id: decision.id,
+            allow: decision.allow,
         })
     }
 
-    /// a key in a review: the scroll keys scroll it, Ctrl-Y and Ctrl-N answer it, and Esc or any other key ends it, a typed one going to
+    /// the layout on the terminal is not the one last drawn: an answer not sent yet is not sent, and the reviewed prompt is read again
+    /// from its top
+    pub fn relaid(&mut self) {
+        self.call_off("the terminal's size changed");
+        self.read = None;
+    }
+
+    /// a key in a review: the scroll keys scroll it, Ctrl-T and Ctrl-X answer it, and Esc or any other key ends it, a typed one going to
     /// the message input, so that nothing typed is lost or read as a decision
-    fn reviewing(&mut self, key: Key, now: u64) -> Option<Action> {
+    fn reviewing(&mut self, key: Key, now: u64, quiet: bool) -> Option<Action> {
         match key {
-            Key::Allow => return self.answer(true, now),
-            Key::Deny => return self.answer(false, now),
+            Key::Allow | Key::Deny => {
+                self.chord(key == Key::Allow, now, quiet);
+                return None;
+            }
             Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
                 let by = if matches!(key, Key::Up | Key::PageUp) {
                     -1
@@ -1135,8 +1256,8 @@ impl Model {
     }
 
     /// `id`, at `at` in the dock, left it: a selection on it moves to what took its place, and with `hold` (a request, which the human
-    /// types for, taken by anything but their own answer) keys wait when the human had it in hand. A prompt takes no typing, and `a`
-    /// and `d` answer only the review that its leaving ends, so it holds nothing
+    /// types for, taken by anything but their own answer) keys wait when the human had it in hand. A prompt takes no typing, and its
+    /// chords answer only the review that its leaving ends, so it holds nothing
     fn unselect(&mut self, id: &str, at: usize, hold: bool) {
         if self.dock_at.as_deref() == Some(id) {
             self.lost |= hold && self.focus == Focus::Dock;
@@ -1214,8 +1335,9 @@ impl Model {
         }
     }
 
-    /// `key`, read at `now` on the app's clock (ms)
+    /// `key`, read at `now` on the app's clock (ms): an input event, which `hear` takes first
     pub fn key(&mut self, key: Key, now: u64) -> Option<Action> {
+        let quiet = self.hear(now);
         if key == Key::Quit {
             return Some(Action::Quit);
         }
@@ -1228,7 +1350,7 @@ impl Model {
             return None;
         }
         if self.review.is_some() {
-            return self.reviewing(key, now);
+            return self.reviewing(key, now, quiet);
         }
         if self.focus == Focus::Dock && self.prompt_at().is_some() {
             match key {
@@ -1267,7 +1389,7 @@ impl Model {
                     draft.push(c);
                 }
             }
-            // Ctrl-Y and Ctrl-N mean nothing outside a review
+            // Ctrl-T and Ctrl-X mean nothing outside a review
             Key::Allow | Key::Deny | Key::Other | Key::Quit => {}
         }
         None
@@ -2189,20 +2311,47 @@ mod tests {
         })
     }
 
+    /// Enter at `at` on the selected prompt, shown selected since 0, with a Tab first when the dock is not focused
+    fn open(model: &mut Model, at: u64) {
+        if model.focus != Focus::Dock {
+            model.key(Key::Tab, at);
+        }
+        model.shown = model.dock_at.clone().map(|id| (id, 0));
+        model.key(Key::Enter, at);
+    }
+
+    /// `key` read at `at`, then what is due once its quiet window passed with no other input
+    fn chord(model: &mut Model, key: Key, at: u64) -> Option<Action> {
+        assert_eq!(model.key(key, at), None, "a chord sends nothing at once");
+        assert_eq!(
+            model.due(at + QUIET_MS - 1),
+            None,
+            "nor before its quiet window passed"
+        );
+        model.due(at + QUIET_MS)
+    }
+
     #[test]
-    fn ctrl_y_allows_and_ctrl_n_denies_the_reviewed_prompt_once_it_settled_and_allow_once_read_whole()
+    fn ctrl_t_allows_and_ctrl_x_denies_the_reviewed_prompt_once_it_settled_and_allow_once_read_whole()
      {
         let mut model = operated();
         model.prompt(&prompt("prm_1", "Bash"));
         model.prompt(&prompt("prm_2", "Write"));
         model.key(Key::Tab, 0);
-        for key in [Key::Allow, Key::Deny] {
-            assert_eq!(model.key(key, 5_000), None, "no review");
+        for (at, key) in [(1_000, Key::Allow), (1_500, Key::Deny)] {
+            assert_eq!(chord(&mut model, key, at), None, "no review");
         }
         assert!(
             model.timeline.is_empty(),
             "outside a review the chords mean nothing"
         );
+        model.shown = Some(("prm_1".into(), 2_000));
+        model.key(Key::Enter, 2_599);
+        assert_eq!(
+            model.review, None,
+            "the prompt was shown selected 599 ms before"
+        );
+        assert!(noted(&model).starts_with("Enter came before the selected prompt was on screen"));
         model.key(Key::Enter, 3_000);
         assert_eq!(
             model.review,
@@ -2212,27 +2361,34 @@ mod tests {
             })
         );
         assert_eq!(model.read, None, "a review is read from its top");
-        assert_eq!(model.key(Key::Allow, 3_700), None);
+        assert_eq!(chord(&mut model, Key::Allow, 3_700), None);
         assert!(noted(&model).starts_with("read the whole operation"));
         model.read = Some(read("prm_2"));
-        assert_eq!(model.key(Key::Allow, 4_400), None, "prm_2 was read");
+        assert_eq!(chord(&mut model, Key::Allow, 4_100), None, "prm_2 was read");
         model.read = Some(Read {
             since: 4_500,
             end: Some(4_700),
             ..read("prm_1")
         });
-        assert_eq!(model.key(Key::Allow, 5_299), None);
+        assert_eq!(model.live_at(true), Some(5_300));
+        assert_eq!(model.live_at(false), Some(5_100));
+        assert_eq!(chord(&mut model, Key::Allow, 5_299), None);
         assert_eq!(
             noted(&model),
-            "Ctrl-Y came too soon after the prompt changed on screen, so it did nothing: press it again"
+            "Ctrl-T came too soon after the prompt changed on screen, so it did nothing: press it again"
         );
         assert!(model.review.is_some(), "a refused chord keeps the review");
         assert_eq!(model.input, "", "and types nothing");
-        model.key(Key::Down, 5_250);
+        model.key(Key::Down, 5_650);
+        assert_eq!(chord(&mut model, Key::Allow, 5_949), None);
         assert_eq!(
-            model.key(Key::Allow, 5_300),
+            noted(&model),
+            "Ctrl-T came within 0.3 s of another key or input, so it did nothing: press it on its own"
+        );
+        assert_eq!(
+            chord(&mut model, Key::Allow, 6_300),
             answered("prm_1", true),
-            "right after a scroll key, once the end was on screen 600 ms"
+            "on its own, the end on screen 600 ms"
         );
         assert_eq!(
             (model.review.as_ref(), model.focus),
@@ -2243,25 +2399,28 @@ mod tests {
         model.key(Key::Enter, 7_000);
         assert_eq!(model.review, None, "an answered prompt opens no review");
         model.key(Key::Down, 7_100);
+        model.shown = Some(("prm_2".into(), 6_000));
         model.key(Key::Enter, 7_200);
         assert_eq!(
-            model.key(Key::Deny, 9_000),
+            chord(&mut model, Key::Deny, 9_000),
             None,
             "no frame of it flushed yet"
         );
         model.read = Some(Read {
-            since: 7_250,
+            since: 9_400,
             whole: false,
             end: None,
             ..read("prm_2")
         });
         assert_eq!(
-            model.key(Key::Deny, 7_849),
+            chord(&mut model, Key::Deny, 9_999),
             None,
             "too soon after its first frame"
         );
+        assert_eq!(model.live_at(false), Some(10_000));
+        assert_eq!(model.live_at(true), None, "not read to its end");
         assert_eq!(
-            model.key(Key::Deny, 7_850),
+            chord(&mut model, Key::Deny, 10_400),
             answered("prm_2", false),
             "a deny needs no reading"
         );
@@ -2279,23 +2438,22 @@ mod tests {
     fn an_allow_needs_the_end_on_screen_without_a_break_for_the_delay() {
         let mut model = operated();
         model.prompt(&prompt("prm_1", "Bash"));
-        model.key(Key::Tab, 0);
-        model.key(Key::Enter, 0);
+        open(&mut model, 1_000);
         model.read = Some(Read {
             end: None,
             ..read("prm_1")
         });
         assert_eq!(
-            model.key(Key::Allow, 5_000),
+            chord(&mut model, Key::Allow, 5_000),
             None,
             "read whole, its end scrolled away"
         );
         model.read = Some(Read {
-            end: Some(4_800),
+            end: Some(5_200),
             ..read("prm_1")
         });
         assert_eq!(
-            model.key(Key::Allow, 5_000),
+            chord(&mut model, Key::Allow, 5_400),
             None,
             "its end back 200 ms ago"
         );
@@ -2304,7 +2462,7 @@ mod tests {
             ..read("prm_1")
         });
         assert_eq!(
-            model.key(Key::Allow, 5_000),
+            chord(&mut model, Key::Allow, 5_800),
             None,
             "its end in a frame not flushed"
         );
@@ -2313,21 +2471,113 @@ mod tests {
             ..read("prm_1")
         });
         assert_eq!(
-            model.key(Key::Allow, 5_000),
+            chord(&mut model, Key::Allow, 6_200),
             None,
             "an end shown without every line before it"
         );
         model.read = Some(read("prm_1"));
-        assert_eq!(model.key(Key::Allow, 5_000), answered("prm_1", true));
+        model.key(Key::Allow, 6_600);
+        model.read = Some(Read {
+            end: Some(6_700),
+            ..read("prm_1")
+        });
+        assert_eq!(
+            model.due(6_900),
+            None,
+            "its end left the screen and came back before the answer was due"
+        );
+        assert_eq!(
+            noted(&model),
+            "your allow was not sent: what the review shows changed"
+        );
+        model.read = Some(read("prm_1"));
+        assert_eq!(
+            chord(&mut model, Key::Allow, 7_000),
+            answered("prm_1", true)
+        );
+    }
+
+    #[test]
+    fn a_chord_must_stand_alone_and_any_input_before_its_answer_is_due_calls_it_off() {
+        let ready = |model: &mut Model, at: u64| {
+            open(model, at);
+            model.read = Some(read("prm_1"));
+        };
+        let mut model = operated();
+        model.prompt(&prompt("prm_1", "Bash"));
+        ready(&mut model, 1_000);
+        // a held chord: the first press too soon, then a repeat every 33 ms, long past the settle line
+        let mut at = 1_400;
+        model.key(Key::Allow, at);
+        for _ in 0..100 {
+            at += 33;
+            model.key(Key::Allow, at);
+            assert_eq!(model.due(at + 32), None);
+        }
+        assert_eq!(model.decision, None);
+        assert_eq!(
+            entries(&model).len(),
+            2,
+            "one note for the press too soon and one for the repeats: {:?}",
+            entries(&model)
+        );
+        // a paste that starts with the chord's byte: the rest of it comes at once and calls the chord off
+        let mut model = operated();
+        model.prompt(&prompt("prm_1", "Bash"));
+        ready(&mut model, 1_000);
+        model.key(Key::Allow, 2_000);
+        assert!(model.decision.is_some());
+        model.key(Key::Char('o'), 2_000);
+        model.key(Key::Char('k'), 2_000);
+        assert_eq!(model.due(9_000), None);
+        assert_eq!((model.review.as_ref(), model.input.as_str()), (None, "ok"));
+        assert!(entries(&model).contains(&&Entry::Note(
+            "your allow was not sent: input came within 0.3 s of the chord".into()
+        )));
+        // a scroll key, a resize or a paste inside the window calls it off and the review stays for a key on its own
+        for input in ["Down", "resize", "focus", "paste"] {
+            let mut model = operated();
+            model.prompt(&prompt("prm_1", "Bash"));
+            ready(&mut model, 1_000);
+            model.key(Key::Deny, 2_000);
+            match input {
+                "Down" => {
+                    model.key(Key::Down, 2_299);
+                }
+                "resize" => model.relaid(),
+                "focus" => {
+                    model.hear(2_299);
+                }
+                _ => {
+                    model.hear(2_299);
+                    model.paste("x");
+                }
+            }
+            assert_eq!(model.due(2_300), None, "{input}");
+            assert_eq!(model.decision, None, "{input}");
+            assert!(
+                noted(&model).starts_with("your deny was not sent"),
+                "{input}"
+            );
+        }
+        // pending, the review ends or the connection drops: nothing is sent
+        let mut model = operated();
+        model.prompt(&prompt("prm_1", "Bash"));
+        ready(&mut model, 1_000);
+        model.key(Key::Allow, 2_000);
+        model.link = Some("reconnecting".into());
+        assert_eq!(model.due(2_300), None);
+        assert_eq!(
+            noted(&model),
+            "your allow was not sent: the connection to the relay or approvals ended"
+        );
+        assert!(model.prompts[0].sent.is_none());
     }
 
     #[test]
     fn a_review_takes_its_own_keys_and_any_other_ends_it_with_what_was_typed_in_the_input() {
-        let open = |model: &mut Model, at: u64| {
-            if model.focus != Focus::Dock {
-                model.key(Key::Tab, at);
-            }
-            model.key(Key::Enter, at);
+        let review = |model: &mut Model, at: u64| {
+            open(model, at);
             assert!(model.review.is_some(), "{:?}", model.focus);
             model.read = Some(Read {
                 since: at,
@@ -2340,30 +2590,30 @@ mod tests {
         model.prompt(&prompt("prm_2", "Bash"));
         model.prompt(&prompt("prm_3", "Bash"));
         model.mail(&[request(1, "msg_1", "local/lead", "ep_lead", "deploy?")]);
-        open(&mut model, 0);
+        review(&mut model, 1_000);
         model.prompt_end("prm_3", "withdrawn");
         model.prompt(&prompt("prm_4", "Edit"));
         for key in [Key::Down, Key::PageDown, Key::Up, Key::PageUp, Key::Allow] {
-            assert_eq!(model.key(key, 100), None);
+            assert_eq!(model.key(key, 1_100), None);
         }
         assert_eq!(
             (model.dock_at.as_deref(), model.review.is_some()),
             (Some("prm_1"), true),
             "scrolls and a refused chord keep it, whatever arrives or leaves"
         );
-        model.key(Key::Esc, 200);
+        model.key(Key::Esc, 1_200);
         assert_eq!(
             (model.review.as_ref(), model.focus),
             (None, Focus::Input),
             "Esc ends it in the input"
         );
         for (at, key, typed) in [
-            (1_000, Key::Char('a'), "a"),
-            (2_000, Key::Backspace, ""),
-            (3_000, Key::Enter, ""),
-            (4_000, Key::Other, ""),
+            (2_000, Key::Char('a'), "a"),
+            (3_000, Key::Backspace, ""),
+            (4_000, Key::Enter, ""),
+            (5_000, Key::Other, ""),
         ] {
-            open(&mut model, at);
+            review(&mut model, at);
             model.key(key, at + 700);
             assert_eq!(
                 (model.review.as_ref(), model.focus, model.input.as_str()),
@@ -2371,14 +2621,14 @@ mod tests {
                 "{key:?}"
             );
         }
-        open(&mut model, 5_000);
-        model.key(Key::Tab, 5_100);
+        review(&mut model, 6_000);
+        model.key(Key::Tab, 6_100);
         assert_eq!(
             (model.review.as_ref(), model.focus),
             (None, Focus::Timeline)
         );
-        model.key(Key::BackTab, 5_200);
-        open(&mut model, 6_000);
+        model.key(Key::BackTab, 6_200);
+        review(&mut model, 7_000);
         model.paste("a\nb");
         assert_eq!(
             (model.review.as_ref(), model.input.as_str()),
@@ -2451,15 +2701,16 @@ mod tests {
         let mut model = operated();
         model.prompt(&prompt("prm_1", "Bash"));
         model.key(Key::Tab, 0);
+        model.shown = Some(("prm_1".into(), 0));
         model.link = Some("reconnecting".into());
-        model.key(Key::Enter, 0);
+        model.key(Key::Enter, 1_000);
         assert_eq!(model.review, None, "no review while disconnected");
         model.link = None;
         model.key(Key::Enter, 1_000);
         model.read = Some(read("prm_1"));
         model.link = Some("reconnecting".into());
         assert_eq!(
-            model.key(Key::Allow, 2_000),
+            chord(&mut model, Key::Allow, 2_000),
             None,
             "no answer while disconnected"
         );
@@ -2467,21 +2718,25 @@ mod tests {
         assert_eq!((model.review.as_ref(), model.focus), (None, Focus::Input));
         model.link = None;
         assert_eq!(
-            model.key(Key::Allow, 2_001),
+            chord(&mut model, Key::Allow, 2_400),
             None,
             "a review does not survive a reconnect"
         );
-        model.key(Key::Tab, 3_000);
-        model.key(Key::Enter, 3_000);
+        open(&mut model, 3_000);
         model.read = Some(read("prm_1"));
+        model.key(Key::Allow, 3_700);
         model.unfocused();
         assert_eq!((model.review.as_ref(), model.focus), (None, Focus::Input));
-        assert_eq!(model.key(Key::Allow, 9_000), None);
+        assert_eq!(model.due(4_000), None, "the review ended under the answer");
+        assert_eq!(noted(&model), "your allow was not sent: the review ended");
+        assert_eq!(chord(&mut model, Key::Allow, 9_000), None);
         assert!(model.prompts[0].sent.is_none());
-        model.key(Key::Tab, 9_100);
-        model.key(Key::Enter, 9_100);
+        open(&mut model, 9_100);
         model.read = Some(read("prm_1"));
-        assert_eq!(model.key(Key::Allow, 9_800), answered("prm_1", true));
+        assert_eq!(
+            chord(&mut model, Key::Allow, 9_800),
+            answered("prm_1", true)
+        );
         model.unsent("prm_1");
         assert_eq!(
             model.prompts[0].sent, None,
@@ -2494,23 +2749,24 @@ mod tests {
     fn a_review_reads_from_the_top_each_time_and_a_frame_counts_once_it_reached_the_terminal() {
         let mut model = operated();
         model.prompt(&prompt("prm_1", "Bash"));
-        model.key(Key::Tab, 0);
-        model.key(Key::Enter, 0);
+        open(&mut model, 1_000);
         model.read = Some(Read {
             since: PENDING,
             end: Some(PENDING),
             ..read("prm_1")
         });
         assert_eq!(
-            model.key(Key::Deny, 5_000),
+            chord(&mut model, Key::Deny, 5_000),
             None,
             "a frame not flushed counts for nothing"
         );
+        model.shown = Some(("prm_1".into(), PENDING));
         model.drawn(5_100);
         assert_eq!(
             model.read.as_ref().map(|r| (r.since, r.end)),
             Some((5_100, Some(5_100)))
         );
+        assert_eq!(model.shown, Some(("prm_1".into(), 5_100)));
         model.key(Key::Esc, 6_000);
         model.key(Key::Tab, 6_100);
         model.key(Key::Enter, 6_200);
@@ -2525,10 +2781,9 @@ mod tests {
         let mut model = operated();
         model.prompt(&prompt("prm_1", "Bash"));
         model.prompt(&prompt("prm_2", "Write"));
-        model.key(Key::Tab, 0);
-        model.key(Key::Enter, 0);
+        open(&mut model, 1_000);
         model.read = Some(read("prm_1"));
-        assert!(model.key(Key::Allow, SETTLE_MS).is_some());
+        assert!(chord(&mut model, Key::Allow, 1_000 + SETTLE_MS).is_some());
         model.operator_lost();
         assert!(model.prompts.is_empty() && model.dock_at.is_none());
         let notes: Vec<&Entry> = entries(&model);
@@ -2612,10 +2867,12 @@ mod tests {
             "a worker's end leaves the tree on"
         );
         assert!(noted(&model).starts_with("approvals ended for local/impl (takeover)"));
-        model.key(Key::Tab, 0);
-        model.key(Key::Enter, 0);
+        open(&mut model, 1_000);
         model.read = Some(read("prm_1"));
-        assert_eq!(model.key(Key::Allow, SETTLE_MS), answered("prm_1", true));
+        assert_eq!(
+            chord(&mut model, Key::Allow, 1_000 + SETTLE_MS),
+            answered("prm_1", true)
+        );
         model.member_end(
             &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "reason": "reclaim"}),
         );

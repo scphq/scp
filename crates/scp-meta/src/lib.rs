@@ -324,12 +324,20 @@ async fn screen(
             return failed(error);
         }
     };
+    if let Err(error) =
+        crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste)
+    {
+        model.note(format!(
+            "turning on bracketed paste failed ({error}): a paste arrives as typed keys, which end a review and never answer it"
+        ));
+    }
     // focus reporting lets a review end when the terminal loses the focus
-    let _ = crossterm::execute!(
-        std::io::stdout(),
-        crossterm::event::EnableBracketedPaste,
-        crossterm::event::EnableFocusChange
-    );
+    if let Err(error) = crossterm::execute!(std::io::stdout(), crossterm::event::EnableFocusChange)
+    {
+        model.note(format!(
+            "turning on focus reporting failed ({error}): a review stays open when the terminal loses the focus"
+        ));
+    }
     let (keys, mut events) = mpsc::unbounded_channel();
     let reader = keys.clone();
     std::thread::spawn(move || {

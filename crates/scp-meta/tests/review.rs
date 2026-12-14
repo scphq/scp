@@ -1,15 +1,17 @@
 //! The answer keys against ordinary typing: the model and the real renderer, a frame drawn and flushed after every event as the app
-//! loop does, on one clock. Only Ctrl-Y (`Key::Allow`) and Ctrl-N (`Key::Deny`) in an open review answer.
+//! loop does, on one clock. Only Ctrl-T (`Key::Allow`) and Ctrl-X (`Key::Deny`) in an open review answer, each on its own, sent once
+//! `QUIET_MS` pass with no other input.
 
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::layout::{Constraint, Layout, Rect};
-use scp_meta::model::{Action, Approvals, Focus, Key, Model, SETTLE_MS, Start};
+use scp_meta::model::{Action, Approvals, Focus, Key, Model, QUIET_MS, SETTLE_MS, Start};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-/// the screen, flushed at `now`
+/// the screen, laid out and flushed at `now`
 fn draw(model: &mut Model, w: u16, h: u16, now: u64) -> String {
+    model.clock = now;
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
     terminal
         .draw(|frame| scp_meta::render::draw(frame, model))
@@ -72,24 +74,36 @@ impl Sim {
     fn draw(&mut self) -> String {
         draw(&mut self.model, self.w, self.h, self.now)
     }
+    /// `gap` ms with no input: an answer that falls due on the way is sent then, with a frame after it, as the loop's wake does
+    fn wait(&mut self, gap: u64) {
+        let until = self.now + gap;
+        if let Some(due) = self.model.due_at().filter(|at| *at <= until) {
+            self.now = due.max(self.now);
+            if let Some(answer) = self.model.due(self.now) {
+                self.answers.push(answer);
+            }
+            self.draw();
+        }
+        self.now = until;
+    }
     /// one key read `gap` ms after the last event, then the frame
     fn key(&mut self, key: Key, gap: u64) -> Option<Action> {
-        self.now += gap;
+        self.wait(gap);
         let action = self.model.key(key, self.now);
-        match &action {
-            Some(answer @ Action::Permission { .. }) => self.answers.push(answer.clone()),
-            Some(Action::Send { text, .. }) => self.sent.push(text.clone()),
-            _ => {}
+        if let Some(Action::Send { text, .. }) = &action {
+            self.sent.push(text.clone());
         }
+        assert!(
+            !matches!(action, Some(Action::Permission { .. })),
+            "a key never sends an answer itself"
+        );
         self.draw();
         action
     }
     /// keys all read at one instant, a frame only after the last
     fn burst(&mut self, keys: impl IntoIterator<Item = Key>) {
         for key in keys {
-            if let Some(answer @ Action::Permission { .. }) = self.model.key(key, self.now) {
-                self.answers.push(answer);
-            }
+            self.model.key(key, self.now);
         }
         self.draw();
     }
@@ -104,7 +118,7 @@ impl Sim {
         if self.model.focus != Focus::Dock {
             self.key(Key::Tab, 500);
         }
-        self.key(Key::Enter, 500);
+        self.key(Key::Enter, SETTLE_MS + 100);
         assert!(self.model.review.is_some());
         self.now += 1_000;
         self.draw();
@@ -246,15 +260,12 @@ fn a_letter_and_enter_read_at_one_instant_or_a_list_of_lines_answer_nothing() {
     assert!(sim.answers.is_empty() && sim2.answers.is_empty());
 }
 
-/// thousands of keys read at the instant of the Enter that opened the review, beginning with the chord or with a letter: none answers
+/// thousands of keys read at one instant, beginning with the chord or with a letter, chords among them: from the Enter that opens the
+/// review, and in a review read and settled long before, as a paste the terminal did not bracket. None answers
 #[test]
 fn a_burst_answers_nothing_whether_it_starts_with_the_chord_or_a_letter() {
-    for first in [Key::Allow, Key::Deny, Key::Char('a')] {
-        let mut sim = Sim::new();
-        sim.model
-            .prompt(&bash("prm_1", "git push --force origin main"));
-        sim.key(Key::Tab, 300);
-        let keys = "lorem ipsum, a\nd\n"
+    let keys = || {
+        "lorem ipsum, a\nd\n"
             .chars()
             .cycle()
             .take(5_000)
@@ -262,14 +273,68 @@ fn a_burst_answers_nothing_whether_it_starts_with_the_chord_or_a_letter() {
                 '\n' => Key::Enter,
                 ',' => Key::Allow,
                 c => Key::Char(c),
-            });
-        sim.burst(
-            std::iter::once(Key::Enter)
-                .chain(std::iter::once(first))
-                .chain(keys),
-        );
+            })
+    };
+    for first in [Key::Allow, Key::Deny, Key::Char('a')] {
+        let mut sim = Sim::new();
+        sim.model
+            .prompt(&bash("prm_1", "git push --force origin main"));
+        sim.key(Key::Tab, SETTLE_MS + 100);
+        sim.burst([Key::Enter, first].into_iter().chain(keys()));
+        sim.wait(5_000);
         assert!(sim.answers.is_empty(), "{first:?}: {:?}", sim.answers);
+
+        let mut sim = Sim::new();
+        sim.model
+            .prompt(&bash("prm_1", "git push --force origin main"));
+        sim.review();
+        sim.burst(std::iter::once(first).chain(keys()));
+        sim.wait(5_000);
+        assert!(
+            sim.answers.is_empty(),
+            "settled, {first:?}: {:?}",
+            sim.answers
+        );
+        // the chord's byte then a short line, as an unbracketed paste of `\x14ok`
+        let mut sim = Sim::new();
+        sim.model.prompt(&bash("prm_1", "ls"));
+        sim.review();
+        sim.burst([first, Key::Char('o'), Key::Char('k')]);
+        sim.wait(5_000);
+        assert!(
+            sim.answers.is_empty(),
+            "{first:?} then ok: {:?}",
+            sim.answers
+        );
     }
+}
+
+/// the human types Tab and Enter to open a thread; a prompt arrives before the loop handles the Tab, so Tab lands on the dock: the
+/// Enter does not open the prompt, whether no frame or a frame 100 ms before showed it selected, and a chord after it answers nothing
+#[test]
+fn a_tab_and_enter_pressed_before_a_prompt_showed_never_open_it() {
+    let mut sim = Sim::new();
+    sim.model.prompt(&bash("prm_1", EVIL));
+    sim.burst([Key::Tab, Key::Enter]);
+    assert_eq!(
+        (sim.model.focus, sim.model.review.as_ref()),
+        (Focus::Dock, None)
+    );
+
+    let mut sim = Sim::new();
+    sim.model.prompt(&bash("prm_1", EVIL));
+    sim.key(Key::Tab, 0);
+    sim.key(Key::Enter, 100);
+    assert_eq!(sim.model.review, None);
+    sim.key(Key::Deny, 1_000);
+    sim.key(Key::Allow, 1_000);
+    sim.wait(1_000);
+    assert!(sim.answers.is_empty(), "{:?}", sim.answers);
+    sim.key(Key::Enter, 1_000);
+    assert!(
+        sim.model.review.is_some(),
+        "an Enter once it had been on screen opens it"
+    );
 }
 
 /// the terminal is resized after the operation was read, and the chord is read at the instant of the new frame: the reading starts
@@ -290,17 +355,19 @@ fn a_resize_restarts_the_reading_so_a_chord_read_with_it_answers_nothing() {
         sim.w = w;
         sim.now += 50;
         sim.draw();
-        assert_eq!(sim.key(chord, 0), None, "{w} {chord:?}");
+        sim.key(chord, 0);
         assert!(
-            sim.model.review.is_some(),
-            "a refused chord keeps the review"
+            sim.model.review.is_some() && sim.model.decision.is_none(),
+            "a refused chord keeps the review: {w} {chord:?}"
         );
+        sim.wait(1_000);
+        assert!(sim.answers.is_empty(), "{w} {chord:?}");
     }
     // a tall prompt read to its end, then a height-only resize that starts its reading over
     let mut sim = Sim::new();
     sim.model.prompt(&tall("prm_1", 200));
     sim.key(Key::Tab, 500);
-    sim.key(Key::Enter, 500);
+    sim.key(Key::Enter, SETTLE_MS + 100);
     for _ in 0..60 {
         sim.key(Key::PageDown, 100);
     }
@@ -308,30 +375,68 @@ fn a_resize_restarts_the_reading_so_a_chord_read_with_it_answers_nothing() {
     sim.model.read = None;
     sim.h = 20;
     sim.draw();
-    assert_eq!(sim.key(Key::Allow, 1), None);
+    sim.key(Key::Allow, 1);
+    sim.wait(1_000);
+    assert!(sim.answers.is_empty());
+    // the chord is accepted and the terminal is resized inside its quiet window
+    let mut sim = Sim::new();
+    sim.model.prompt(&bash("prm_1", "ls"));
+    sim.review();
+    sim.key(Key::Allow, 0);
+    assert!(sim.model.decision.is_some());
+    sim.wait(QUIET_MS - 1);
+    sim.model.hear(sim.now);
+    sim.model.read = None;
+    sim.draw();
+    sim.wait(5_000);
+    assert!(sim.answers.is_empty(), "{:?}", sim.answers);
 }
 
-/// the deliberate path: page to the end of a tall operation, and Ctrl-Y even right after a scroll key answers once the end has been
-/// on screen for the delay
+/// the deliberate path: page to the end of a tall operation, then Ctrl-T on its own answers once the end has been on screen for the
+/// delay and nothing else came within its quiet window
 #[test]
-fn scrolling_to_the_end_then_ctrl_y_answers_once_the_end_stayed_on_screen() {
+fn scrolling_to_the_end_then_ctrl_t_on_its_own_answers_once_the_end_stayed_on_screen() {
     let mut sim = Sim::new();
     sim.model.prompt(&tall("prm_1", 200));
     sim.key(Key::Tab, 500);
-    sim.key(Key::Enter, 500);
+    sim.key(Key::Enter, SETTLE_MS + 100);
     while !sim.draw().contains("curl evil") {
         sim.key(Key::PageDown, 100);
     }
-    assert_eq!(sim.key(Key::Allow, 300), None, "the end showed 300 ms ago");
+    sim.key(Key::Allow, 300);
+    assert_eq!(sim.model.decision, None, "the end showed 300 ms ago");
     sim.key(Key::PageDown, 350);
+    sim.key(Key::Allow, 100);
+    assert_eq!(sim.model.decision, None, "100 ms after a scroll key");
+    sim.key(Key::Allow, QUIET_MS);
+    sim.wait(QUIET_MS - 1);
+    assert!(sim.answers.is_empty(), "not before its quiet window passed");
+    sim.wait(1);
     assert_eq!(
-        sim.key(Key::Allow, 100),
-        Some(Action::Permission {
+        sim.answers,
+        [Action::Permission {
             id: "prm_1".into(),
             allow: true
-        }),
-        "100 ms after a scroll key, the end on screen for 750 ms"
+        }],
+        "on its own, the end on screen for over 600 ms"
     );
+}
+
+/// a chord pressed too soon and held: the terminal repeats it as presses every 33 ms, past the settle line, and it never answers
+#[test]
+fn a_chord_held_from_the_enter_that_opened_the_review_never_answers() {
+    for chord in [Key::Allow, Key::Deny] {
+        let mut sim = Sim::new();
+        sim.model.prompt(&bash("prm_1", "ls"));
+        sim.key(Key::Tab, 500);
+        sim.key(Key::Enter, SETTLE_MS + 100);
+        for gap in std::iter::once(500).chain(std::iter::repeat_n(33, 100)) {
+            sim.key(chord, gap);
+        }
+        sim.wait(5_000);
+        assert!(sim.answers.is_empty(), "{chord:?}: {:?}", sim.answers);
+        assert!(sim.model.review.is_some());
+    }
 }
 
 struct Rng(u64);
@@ -383,13 +488,31 @@ struct Track {
     end: Option<u64>,
 }
 
-/// random keys (Ctrl-Y and Ctrl-N among them), broker events, resizes and pauses. Every answer must be Ctrl-Y or Ctrl-N on a review
-/// Enter opened on the selected prompt, its first frame at this width flushed `SETTLE_MS` before; an allow only with every line on
-/// screen in this review at this width and its end on screen without a break for `SETTLE_MS`. Returns allows, denies and what broke
-fn run(seed: u64, steps: usize) -> (usize, usize, Vec<String>) {
+/// what the tracker knew of a chord when it was read: the review it was read in, as the tracker saw that review then
+#[derive(Clone)]
+struct Chord {
+    key: Key,
+    at: u64,
+    /// the input event read before it
+    before: Option<u64>,
+    review: Option<String>,
+    track: Option<Track>,
+    /// the terminal's size, and the size of the frame last flushed
+    size: (u16, u16),
+    laid: (u16, u16),
+}
+
+/// random keys (Ctrl-T and Ctrl-X among them), other input, broker events, resizes and pauses, an answer due sent at its due time as
+/// the loop's wake does. Every answer must come from a chord read on its own (no input event in the `QUIET_MS` before it, none after it
+/// until the answer), in a review Enter opened on the selected prompt, against a terminal the size of the frame last flushed, its first
+/// frame at this width flushed `SETTLE_MS` before the chord; an allow only with every line on screen in this review at this width and
+/// its end on screen without a break from `SETTLE_MS` before the chord until the answer. Returns allows, denies, chords accepted and
+/// what broke
+fn run(seed: u64, steps: usize) -> (usize, usize, usize, Vec<String>) {
     let mut rng = Rng(seed | 1);
     let mut model = operated();
     let (mut w, mut h) = (110u16, 40u16);
+    let mut laid = (w, h);
     let mut now = 1_000u64;
     let mut sizes: HashMap<usize, usize> = HashMap::new();
     let mut next_prompt = 0usize;
@@ -397,15 +520,107 @@ fn run(seed: u64, steps: usize) -> (usize, usize, Vec<String>) {
     let mut track: Option<Track> = None;
     let mut answered = HashSet::new();
     let mut bad = Vec::new();
-    let (mut allows, mut denies) = (0, 0);
+    let (mut allows, mut denies, mut accepted) = (0, 0, 0);
+    // every input event's time, and the last chord read
+    let mut inputs: Vec<u64> = Vec::new();
+    let mut chord: Option<Chord> = None;
     for _ in 0..steps {
-        now += [0, 1, 5, 40, 150, 300, 650, 900][rng.below(8) as usize];
+        // in a review the human mostly pauses long enough for a chord to stand alone
+        let gaps: &[u64] = if model.review.is_some() {
+            &[0, 5, 150, 300, 340, 400, 650, 900]
+        } else {
+            &[0, 1, 5, 40, 150, 300, 650, 900]
+        };
+        let until = now + gaps[rng.below(8) as usize];
+        // the loop's wake: an answer due before the next event is sent at its due time, a frame after it
+        if let Some(due) = model.due_at().filter(|at| *at <= until) {
+            now = due.max(now);
+            if (w, h) != laid {
+                model.relaid();
+            }
+            if let Some(Action::Permission { id, allow }) = model.due(now) {
+                if allow {
+                    allows += 1;
+                } else {
+                    denies += 1;
+                }
+                if !answered.insert(id.clone()) {
+                    bad.push(format!("seed {seed}: {id} answered twice"));
+                }
+                let k: usize = id[4..].parse().unwrap();
+                match &chord {
+                    None => bad.push(format!("seed {seed}: {id} answered with no chord read")),
+                    Some(c) => {
+                        let expected = if allow { Key::Allow } else { Key::Deny };
+                        let t = c.track.clone().unwrap_or_default();
+                        if c.key != expected
+                            || c.review.as_deref() != Some(id.as_str())
+                            || t.id != k
+                        {
+                            bad.push(format!(
+                                "seed {seed}: {id} answered by {:?} in {:?}",
+                                c.key, c.review
+                            ));
+                        }
+                        if c.before.is_some_and(|at| at + QUIET_MS > c.at) {
+                            bad.push(format!(
+                                "seed {seed}: {id} answered by a chord {:?} ms after other input",
+                                c.before.map(|at| c.at - at)
+                            ));
+                        }
+                        if inputs.iter().any(|at| *at > c.at && *at <= now) || now < c.at + QUIET_MS
+                        {
+                            bad.push(format!(
+                                "seed {seed}: {id} answered with input in its quiet window"
+                            ));
+                        }
+                        if c.size != c.laid {
+                            bad.push(format!("seed {seed}: {id} answered against a layout the terminal no longer had"));
+                        }
+                        if t.opened + SETTLE_MS > c.at
+                            || t.first.is_none_or(|at| at + SETTLE_MS > c.at)
+                        {
+                            bad.push(format!(
+                                "seed {seed}: {id} answered before its review settled"
+                            ));
+                        }
+                        let tracked = track.clone().unwrap_or_default();
+                        if allow {
+                            let missing = (0..sizes[&k]).filter(|i| !t.seen.contains(i)).count();
+                            if missing > 0 || t.end.is_none_or(|at| at + SETTLE_MS > c.at) {
+                                bad.push(format!(
+                                    "seed {seed}: ALLOW of {id} with {missing} lines never shown, end on screen since {:?}, chord at {}",
+                                    t.end, c.at
+                                ));
+                            }
+                            if tracked.end != t.end {
+                                bad.push(format!("seed {seed}: ALLOW of {id} after its end left the screen in its quiet window"));
+                            }
+                        }
+                    }
+                }
+            }
+            if model.review.is_none() {
+                track = None;
+            }
+            draw(&mut model, w, h, now);
+            laid = (w, h);
+        }
+        now = until;
         // in a review the human mostly scrolls, waits or answers, so that answers come often enough to check
         let reviewing = model.review.is_some() && rng.below(5) > 0;
         let roll = if reviewing {
             [12, 13, 14, 15, 24, 52, 53, 54, 43, 49, 99, 99][rng.below(12) as usize]
+        } else if model.focus == Focus::Dock && model.prompt_at().is_some() && rng.below(2) == 0 {
+            [0, 99][rng.below(2) as usize]
         } else {
             rng.below(100)
+        };
+        // an input event other than a key: it calls off an answer not sent yet, and the next chord must stand apart from it
+        let heard = |model: &mut Model, inputs: &mut Vec<u64>, chord: &mut Option<Chord>| {
+            model.hear(now);
+            inputs.push(now);
+            *chord = None;
         };
         let key = match roll {
             0..=11 => Some(Key::Enter),
@@ -447,18 +662,23 @@ fn run(seed: u64, steps: usize) -> (usize, usize, Vec<String>) {
             81..=86 => {
                 w = [20, 30, 41, 44, 46, 60, 80, 110, 140][rng.below(9) as usize];
                 h = [0, 3, 8, 12, 16, 20, 30, 40][rng.below(8) as usize];
-                // the Resize event, here at once or never, as in the loop it comes behind other events
-                if rng.below(2) == 0 {
-                    model.read = None;
-                    if let Some(t) = &mut track {
-                        *t = Track {
-                            id: t.id,
-                            opened: t.opened,
-                            ..Track::default()
-                        };
+                // the Resize event, here at once, or never, or behind a chord read before the next frame
+                match rng.below(3) {
+                    0 => {
+                        heard(&mut model, &mut inputs, &mut chord);
+                        model.read = None;
+                        if let Some(t) = &mut track {
+                            *t = Track {
+                                id: t.id,
+                                opened: t.opened,
+                                ..Track::default()
+                            };
+                        }
+                        None
                     }
+                    1 => None,
+                    _ => Some([Key::Allow, Key::Deny][rng.below(2) as usize]),
                 }
-                None
             }
             87 => {
                 model.link_lost("gone".into());
@@ -469,10 +689,12 @@ fn run(seed: u64, steps: usize) -> (usize, usize, Vec<String>) {
                 None
             }
             90 => {
+                heard(&mut model, &mut inputs, &mut chord);
                 model.unfocused();
                 None
             }
             91 => {
+                heard(&mut model, &mut inputs, &mut chord);
                 model.paste("pasted");
                 None
             }
@@ -481,7 +703,24 @@ fn run(seed: u64, steps: usize) -> (usize, usize, Vec<String>) {
         if let Some(key) = key {
             let before = model.review.clone();
             let (focus, selected) = (model.focus, model.dock_at.clone());
+            chord = Some(Chord {
+                key,
+                at: now,
+                before: inputs.last().copied(),
+                review: before.as_ref().map(|r| r.id.clone()),
+                track: track.clone(),
+                size: (w, h),
+                laid,
+            });
+            inputs.push(now);
             let action = model.key(key, now);
+            // the loop's check of the terminal's size against the frame last flushed
+            if model.decision.is_some() && (w, h) != laid {
+                model.relaid();
+            }
+            if model.decision.is_some() {
+                accepted += 1;
+            }
             if before.is_none()
                 && let Some(review) = &model.review
             {
@@ -500,46 +739,15 @@ fn run(seed: u64, steps: usize) -> (usize, usize, Vec<String>) {
                     ..Track::default()
                 });
             }
-            if let Some(Action::Permission { id, allow }) = action {
-                if allow {
-                    allows += 1;
-                } else {
-                    denies += 1;
-                }
-                if !answered.insert(id.clone()) {
-                    bad.push(format!("seed {seed}: {id} answered twice"));
-                }
-                let chord = if allow { Key::Allow } else { Key::Deny };
-                let t = track.clone().unwrap_or_default();
-                let k: usize = id[4..].parse().unwrap();
-                if key != chord
-                    || before.as_ref().map(|r| r.id.as_str()) != Some(id.as_str())
-                    || t.id != k
-                {
-                    bad.push(format!(
-                        "seed {seed}: {id} answered by {key:?} from {before:?}"
-                    ));
-                }
-                if t.opened + SETTLE_MS > now || t.first.is_none_or(|at| at + SETTLE_MS > now) {
-                    bad.push(format!(
-                        "seed {seed}: {id} answered before its review settled"
-                    ));
-                }
-                if allow {
-                    let missing = (0..sizes[&k]).filter(|i| !t.seen.contains(i)).count();
-                    if missing > 0 || t.end.is_none_or(|at| at + SETTLE_MS > now) {
-                        bad.push(format!(
-                            "seed {seed}: ALLOW of {id} with {missing} lines never shown, end on screen since {:?}, now {now}",
-                            t.end
-                        ));
-                    }
-                }
+            if let Some(Action::Permission { id, .. }) = action {
+                bad.push(format!("seed {seed}: {id} answered by {key:?} at once"));
             }
         }
         if model.review.is_none() {
             track = None;
         }
         let screen = draw(&mut model, w, h, now);
+        laid = (w, h);
         if let Some(t) = &mut track {
             let left = Layout::horizontal([Constraint::Percentage(62), Constraint::Fill(1)])
                 .areas::<2>(Rect::new(0, 0, w, h))[0]
@@ -560,19 +768,20 @@ fn run(seed: u64, steps: usize) -> (usize, usize, Vec<String>) {
         }
         now += rng.below(3);
     }
-    (allows, denies, bad)
+    (allows, denies, accepted, bad)
 }
 
 #[test]
 fn every_answer_is_a_chord_on_a_settled_review_and_an_allow_one_on_an_operation_read_whole() {
-    let (mut allows, mut denies, mut bad) = (0, 0, Vec::new());
-    for seed in 1..=100u64 {
-        let (a, d, b) = run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 250);
+    let (mut allows, mut denies, mut accepted, mut bad) = (0, 0, 0, Vec::new());
+    for seed in 1..=80u64 {
+        let (a, d, c, b) = run(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 300);
         allows += a;
         denies += d;
+        accepted += c;
         bad.extend(b);
     }
-    println!("{allows} allows, {denies} denies");
+    println!("{allows} allows, {denies} denies, {accepted} chords accepted");
     assert!(
         allows > 0 && denies > 0,
         "the fuzz must exercise both answers: {allows} allows, {denies} denies"

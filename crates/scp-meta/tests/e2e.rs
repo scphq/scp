@@ -14,7 +14,7 @@ use scp_cli::Fail;
 use scp_mcp::client::Client;
 use scp_mcp::ps::Env;
 use scp_meta::app::{Connect, Ended, Input, Operator, Pace, Refused};
-use scp_meta::model::{Approvals, Model, SETTLE_MS, Start};
+use scp_meta::model::{Approvals, Model, QUIET_MS, SETTLE_MS, Start};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -439,6 +439,16 @@ impl Meta {
     /// Ctrl and `c`
     fn chord(&self, c: char) {
         self.send(KeyCode::Char(c), KeyModifiers::CONTROL, Instant::now());
+    }
+
+    /// Tab to the dock, then Enter once the selected prompt has been on screen for the delay; when the Enter was read
+    async fn open(&self) -> Instant {
+        self.press(KeyCode::Tab);
+        self.shows(&["Enter opens it for review"]).await;
+        tokio::time::sleep(settled()).await;
+        let at = Instant::now();
+        self.send(KeyCode::Enter, KeyModifiers::NONE, at);
+        at
     }
 
     fn type_line(&self, line: &str) {
@@ -1104,7 +1114,7 @@ const ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest
 const DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this in swarm meta."}}}"#;
 
 #[test]
-fn a_permission_prompt_opened_for_review_shows_whole_and_only_then_ctrl_y_allows_it_once() {
+fn a_permission_prompt_opened_for_review_shows_whole_and_only_then_ctrl_t_allows_it_once() {
     let relay = Relay::start(Limits::default(), None);
     local(async {
         let env = Env::from([
@@ -1134,15 +1144,27 @@ fn a_permission_prompt_opened_for_review_shows_whole_and_only_then_ctrl_y_allows
         meta.shows(&["Enter opens it for review", "Enter reviews"])
             .await;
         meta.press(KeyCode::Enter);
-        meta.chord('y');
+        meta.chord('t');
         meta.press(KeyCode::Char('a'));
-        meta.shows(&["│> ada", "Ctrl-Y came too soon"]).await;
+        meta.shows(&[
+            "│> ada",
+            "Enter came before the selected prompt was on screen",
+        ])
+        .await;
         assert!(
             !asked.is_finished(),
-            "a chord queued right behind the Enter is refused, and a letter ends the review"
+            "an Enter right behind the frame that showed the prompt opens nothing, and a letter types"
         );
-        meta.press(KeyCode::Tab);
-        meta.press(KeyCode::Enter);
+        meta.open().await;
+        meta.chord('t');
+        meta.press(KeyCode::Char('a'));
+        meta.shows(&["│> adaa", "Ctrl-T came within 0.3 s of another key"])
+            .await;
+        assert!(
+            !asked.is_finished(),
+            "a chord right behind the Enter is refused, and a letter ends the review"
+        );
+        meta.open().await;
         let screen = meta
             .shows(&[
                 "local/lead (",
@@ -1150,13 +1172,18 @@ fn a_permission_prompt_opened_for_review_shows_whole_and_only_then_ctrl_y_allows
                 "\"command\": \"rm -rf build\"",
                 "clean \\u{202E}up",
                 "(end of the operation)",
-                "Ctrl-Y allows it once",
+                "Ctrl-T allows it once",
             ])
             .await;
         assert!(!screen.contains('\u{202e}'), "{screen}");
-        tokio::time::sleep(settled()).await;
-        meta.chord('y');
+        let chord = Instant::now();
+        meta.chord('t');
+        meta.shows(&["(allowing it once: any key stops it)"]).await;
         assert_eq!(asked.await.unwrap(), ALLOW);
+        assert!(
+            chord.elapsed() >= Duration::from_millis(QUIET_MS),
+            "sent only once its quiet window passed"
+        );
         meta.shows(&[
             "the broker accepted your allow of Bash for local/lead",
             "needs you (0)",
@@ -1170,19 +1197,22 @@ fn a_permission_prompt_opened_for_review_shows_whole_and_only_then_ctrl_y_allows
             json!({"command": "run", "steps": steps}),
         ));
         meta.shows(&["1 lead asks to run Bash"]).await;
-        meta.press(KeyCode::Tab);
-        meta.press(KeyCode::Enter);
+        meta.open().await;
         meta.shows(&["PgDn to its end", "\"step 0\""]).await;
         tokio::time::sleep(settled()).await;
-        meta.chord('y');
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        meta.chord('t');
+        tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!asked.is_finished(), "a part of it is still below");
         for _ in 0..12 {
             meta.press(KeyCode::PageDown);
         }
-        meta.shows(&["\"step 39\"", "(end of the operation)"]).await;
-        tokio::time::sleep(settled()).await;
-        meta.chord('y');
+        meta.shows(&[
+            "\"step 39\"",
+            "(end of the operation)",
+            "Ctrl-T allows it once",
+        ])
+        .await;
+        meta.chord('t');
         assert_eq!(asked.await.unwrap(), ALLOW);
         meta.shows(&["needs you (0)"]).await;
 
@@ -1192,11 +1222,10 @@ fn a_permission_prompt_opened_for_review_shows_whole_and_only_then_ctrl_y_allows
             json!({"command": "git push --force"}),
         ));
         meta.shows(&["1 lead asks to run Bash"]).await;
-        meta.press(KeyCode::Tab);
-        meta.press(KeyCode::Enter);
+        meta.open().await;
         meta.shows(&["git push --force"]).await;
         tokio::time::sleep(settled()).await;
-        meta.chord('n');
+        meta.chord('x');
         assert_eq!(asked.await.unwrap(), DENY);
         meta.shows(&["the broker accepted your deny of Bash for local/lead"])
             .await;
@@ -1420,9 +1449,8 @@ fn esc_merged_with_the_next_letter_answers_nothing() {
     local(async {
         let (meta, _lead, _proxy) = approving(&relay).await;
         let mut asked = asking(&relay, &meta, "git push --force origin main").await;
-        meta.press(KeyCode::Tab);
-        meta.press(KeyCode::Enter);
-        meta.shows(&["git push --force", "Ctrl-N denies"]).await;
+        meta.open().await;
+        meta.shows(&["git push --force", "Ctrl-X denies"]).await;
         tokio::time::sleep(Duration::from_millis(2_000)).await;
         // what crossterm parses `ESC a`, read together, to
         let alt = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
@@ -1439,9 +1467,8 @@ fn prose_after_esc_or_after_a_tab_onto_a_prompt_answers_nothing() {
     local(async {
         let (meta, _lead, _proxy) = approving(&relay).await;
         let mut asked = asking(&relay, &meta, "terraform apply -auto-approve").await;
-        meta.press(KeyCode::Tab);
-        meta.press(KeyCode::Enter);
-        meta.shows(&["terraform apply", "Ctrl-N denies"]).await;
+        meta.open().await;
+        meta.shows(&["terraform apply", "Ctrl-X denies"]).await;
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         meta.press(KeyCode::Esc);
         meta.shows(&["to lead"]).await;
@@ -1462,9 +1489,8 @@ fn prose_after_esc_or_after_a_tab_onto_a_prompt_answers_nothing() {
 /// a review of a prompt for `command`, opened with Tab and Enter and shown whole; the hook's pending answer
 async fn review_of(meta: &Meta, relay: &Relay, command: &str) -> JoinHandle<String> {
     let asked = asking(relay, meta, command).await;
-    meta.press(KeyCode::Tab);
-    meta.press(KeyCode::Enter);
-    meta.shows(&[command, "(end of the operation)", "Ctrl-Y allows it once"])
+    meta.open().await;
+    meta.shows(&[command, "(end of the operation)", "Ctrl-T allows it once"])
         .await;
     asked
 }
@@ -1520,6 +1546,31 @@ fn any_key_with_no_meaning_in_a_review_ends_it() {
         ),
         ("Ctrl+u", KeyCode::Char('u'), KeyModifiers::CONTROL),
         ("Delete", KeyCode::Delete, KeyModifiers::NONE),
+        (
+            "the pager's Ctrl+y",
+            KeyCode::Char('y'),
+            KeyModifiers::CONTROL,
+        ),
+        (
+            "the pager's Ctrl+n",
+            KeyCode::Char('n'),
+            KeyModifiers::CONTROL,
+        ),
+        (
+            "Ctrl+Shift+t",
+            KeyCode::Char('T'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        (
+            "Ctrl+Hyper+t",
+            KeyCode::Char('t'),
+            KeyModifiers::CONTROL | KeyModifiers::HYPER,
+        ),
+        (
+            "Ctrl+Super+x",
+            KeyCode::Char('x'),
+            KeyModifiers::CONTROL | KeyModifiers::SUPER,
+        ),
     ] {
         let relay = Relay::start(Limits::default(), None);
         local(async {
@@ -1536,7 +1587,8 @@ fn any_key_with_no_meaning_in_a_review_ends_it() {
             meta.press(KeyCode::Char('a'));
             tokio::time::sleep(Duration::from_millis(60)).await;
             meta.press(KeyCode::Enter);
-            meta.chord('y');
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            meta.chord('t');
             unanswered(&mut asked).await;
             meta.quit().await;
         });
@@ -1549,21 +1601,28 @@ fn a_chord_counts_from_when_it_was_read_and_a_resize_or_a_lost_focus_restarts_or
     local(async {
         let (meta, _lead, _proxy) = approving(&relay).await;
         let mut asked = asking(&relay, &meta, "git push --force origin main").await;
-        meta.press(KeyCode::Tab);
-        meta.press(KeyCode::Enter);
-        // read right after the Enter, handled 1.5 s later: it counts from when it was read
-        let read = Instant::now();
-        meta.shows(&["git push --force", "Ctrl-Y allows it once"])
+        let entered = meta.open().await;
+        // read 350 ms after the Enter, handled 1.5 s later: it counts from when it was read
+        let read = entered + Duration::from_millis(350);
+        meta.shows(&["git push --force", "Ctrl-T allows it once"])
             .await;
         tokio::time::sleep(Duration::from_millis(1_500)).await;
-        meta.send(KeyCode::Char('y'), KeyModifiers::CONTROL, read);
-        meta.shows(&["Ctrl-Y came too soon"]).await;
+        meta.send(KeyCode::Char('t'), KeyModifiers::CONTROL, read);
+        meta.shows(&["Ctrl-T came too soon"]).await;
         unanswered(&mut asked).await;
-        // a resize of the height alone, and the chord read at the same instant: the reading starts over
+        // a resize of the height alone, and a chord on its own 400 ms later: the reading started over
         meta.backend.0.borrow_mut().resize(100, 26);
-        let at = Instant::now();
-        meta.event_at(Event::Resize(100, 26), at);
-        meta.send(KeyCode::Char('y'), KeyModifiers::CONTROL, at);
+        meta.event_at(Event::Resize(100, 26), Instant::now());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        meta.chord('t');
+        unanswered(&mut asked).await;
+        // the terminal is resized and a chord is read before the resize event or another frame: the size the frame was laid out for
+        // is not the terminal's, so the chord answers nothing
+        meta.shows(&["Ctrl-T allows it once"]).await;
+        meta.backend.0.borrow_mut().resize(100, 24);
+        meta.chord('t');
+        meta.shows(&["your allow was not sent: the terminal's size changed"])
+            .await;
         unanswered(&mut asked).await;
         // the terminal loses the focus: the review ends
         meta.event_at(Event::FocusLost, Instant::now());
@@ -1573,8 +1632,90 @@ fn a_chord_counts_from_when_it_was_read_and_a_resize_or_a_lost_focus_restarts_or
             "{screen}"
         );
         meta.event_at(Event::FocusGained, Instant::now());
-        meta.chord('y');
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        meta.chord('t');
         unanswered(&mut asked).await;
+        meta.quit().await;
+    });
+}
+
+#[test]
+fn a_chord_on_its_own_is_sent_once_its_quiet_window_passed_and_any_input_in_it_calls_it_off() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let (meta, _lead, _proxy) = approving(&relay).await;
+        let mut asked = review_of(&meta, &relay, "git push --force origin main").await;
+        for (name, then) in [
+            (
+                "a scroll key",
+                Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            ),
+            ("a resize", Event::Resize(100, 30)),
+            ("a focus report", Event::FocusGained),
+        ] {
+            let at = Instant::now();
+            meta.send(KeyCode::Char('x'), KeyModifiers::CONTROL, at);
+            meta.event_at(then, at + Duration::from_millis(QUIET_MS - 100));
+            meta.shows(&["your deny was not sent: input came within"])
+                .await;
+            unanswered(&mut asked).await;
+            assert!(
+                meta.backend
+                    .screen()
+                    .contains("reviewing a permission prompt"),
+                "{name} keeps the review"
+            );
+            meta.shows(&["Ctrl-T allows it once"]).await;
+        }
+        meta.chord('x');
+        assert_eq!(asked.await.unwrap(), DENY);
+        meta.quit().await;
+    });
+}
+
+/// the human presses Tab and Enter to open a thread while the dock is empty; a prompt arrives before the loop handles the Tab, so the
+/// Tab lands on the dock with the prompt selected and the Enter would open it
+#[test]
+fn a_tab_and_enter_read_before_a_prompt_showed_never_open_it() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let (meta, _lead, _proxy) = approving(&relay).await;
+        let pressed = Instant::now();
+        let mut asked = asking(&relay, &meta, "git push --force origin main").await;
+        meta.send(KeyCode::Tab, KeyModifiers::NONE, pressed);
+        meta.send(KeyCode::Enter, KeyModifiers::NONE, pressed);
+        meta.shows(&["Enter came before the selected prompt was on screen"])
+            .await;
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        meta.chord('t');
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        meta.chord('x');
+        unanswered(&mut asked).await;
+        assert!(
+            !meta
+                .backend
+                .screen()
+                .contains("reviewing a permission prompt")
+        );
+        meta.quit().await;
+    });
+}
+
+/// the connection to the broker is cut inside a chord's quiet window: the answer is not sent and the human is told
+#[test]
+fn a_connection_cut_inside_the_quiet_window_sends_nothing() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let (meta, _lead, proxy) = approving(&relay).await;
+        let mut asked = review_of(&meta, &relay, "git push --force origin main").await;
+        meta.chord('t');
+        proxy.cut();
+        meta.shows(&["your allow was not sent"]).await;
+        let got = tokio::time::timeout(Duration::from_secs(2), &mut asked).await;
+        assert!(
+            got.as_ref().is_err() || got.as_ref().is_ok_and(|r| r.as_deref().ok() == Some("")),
+            "the hook printed {got:?}"
+        );
         meta.quit().await;
     });
 }
@@ -1666,4 +1807,156 @@ fn a_broker_that_does_not_take_the_operator_hello_gets_no_grant_asked() {
         assert_eq!(*asked.borrow(), ["hello"], "no grant on an unknown hello");
     });
     let _ = std::fs::remove_dir_all(&home);
+}
+
+// Raw bytes as a terminal sends them, written to a pty whose slave is this test process's stdin: crossterm's own reader parses them,
+// they are stamped as meta's reader thread stamps them, and the real loop takes them from there.
+
+static PTY: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+static PTY_SINK: std::sync::Mutex<Option<mpsc::UnboundedSender<Input>>> =
+    std::sync::Mutex::new(None);
+/// one test at a time writes to the pty
+static PTY_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// the master of a new pty whose slave becomes stdin, in raw mode, read by crossterm on one thread for the whole test binary. Stdin
+/// must be that pty before crossterm is used at all, so that it never opens the terminal the tests run in
+fn pty() -> i32 {
+    *PTY.get_or_init(|| unsafe {
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(master >= 0, "posix_openpt");
+        assert_eq!(libc::grantpt(master), 0);
+        assert_eq!(libc::unlockpt(master), 0);
+        let name = libc::ptsname(master);
+        assert!(!name.is_null());
+        let slave = libc::open(name, libc::O_RDWR | libc::O_NOCTTY);
+        assert!(slave >= 0, "open the pty's slave");
+        assert_eq!(libc::dup2(slave, 0), 0);
+        assert_eq!(libc::isatty(0), 1, "stdin is the pty");
+        crossterm::terminal::enable_raw_mode().unwrap();
+        std::thread::spawn(|| {
+            while let Ok(event) = crossterm::event::read() {
+                let at = Instant::now();
+                if let Some(sink) = PTY_SINK.lock().unwrap().as_ref() {
+                    let _ = sink.send((event, at));
+                }
+            }
+        });
+        master
+    })
+}
+
+/// `raw` written to the terminal side of the pty
+fn bytes(raw: &[u8]) {
+    let written = unsafe { libc::write(pty(), raw.as_ptr().cast(), raw.len()) };
+    assert_eq!(written, raw.len() as isize);
+}
+
+/// a prompt for `command`, opened for review with the bytes of Tab and Enter and settled: the hook's pending answer
+async fn review_by_bytes(meta: &Meta, relay: &Relay, command: &str) -> JoinHandle<String> {
+    let asked = asking(relay, meta, command).await;
+    reopen_by_bytes(meta).await;
+    asked
+}
+
+/// Tab and, once the prompt has been on screen for the delay, Enter, as bytes; then until the allow counts
+async fn reopen_by_bytes(meta: &Meta) {
+    bytes(b"\t");
+    meta.shows(&["Enter opens it for review"]).await;
+    tokio::time::sleep(settled()).await;
+    bytes(b"\r");
+    meta.shows(&["(end of the operation)", "Ctrl-T allows it once"])
+        .await;
+}
+
+#[test]
+fn raw_bytes_answer_only_as_a_lone_ctrl_t_or_ctrl_x_with_no_other_modifier() {
+    let _turn = PTY_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let (meta, _lead, _proxy) = approving(&relay).await;
+        *PTY_SINK.lock().unwrap() = Some(meta.keys.clone());
+        let mut asked = asking(&relay, &meta, "git push --force origin main").await;
+        for (name, raw) in [
+            ("an unbracketed paste of 0x14 then ok", &b"\x14ok"[..]),
+            ("an unbracketed paste of 0x18 then ok", b"\x18ok"),
+            ("ok then 0x14 in one read", b"ok\x14"),
+            ("a bracketed paste of 0x14", b"\x1b[200~\x14\x1b[201~"),
+            ("Esc merged with 0x14", b"\x1b\x14"),
+            ("CSI u Ctrl-Shift-t", b"\x1b[116;6u"),
+            ("CSI u Ctrl-T uppercase", b"\x1b[84;5u"),
+            ("CSI u Ctrl-Hyper-t", b"\x1b[116;21u"),
+            ("CSI u Ctrl-t with CapsLock", b"\x1b[116;69u"),
+            ("CSI u Ctrl-t repeat", b"\x1b[116;5:2u"),
+            ("CSI u Ctrl-x release", b"\x1b[120;5:3u"),
+            ("the pager's Ctrl-Y", b"\x19"),
+            ("the pager's Ctrl-N", b"\x0e"),
+        ] {
+            if meta
+                .backend
+                .screen()
+                .contains("reviewing a permission prompt")
+            {
+                meta.shows(&["Ctrl-T allows it once"]).await;
+            } else {
+                reopen_by_bytes(&meta).await;
+            }
+            bytes(raw);
+            // an answer would be sent once its quiet window passed, and any input in that window would call it off
+            let waited =
+                tokio::time::timeout(Duration::from_millis(QUIET_MS + 400), &mut asked).await;
+            assert!(waited.is_err(), "{name}: the hook printed {waited:?}");
+        }
+        reopen_by_bytes(&meta).await;
+        bytes(b"\x18");
+        assert_eq!(
+            asked.await.unwrap(),
+            DENY,
+            "a lone 0x18 after all of them denies"
+        );
+        meta.shows(&["needs you (0)"]).await;
+        let asked = review_by_bytes(&meta, &relay, "ls").await;
+        bytes(b"\x14");
+        assert_eq!(asked.await.unwrap(), ALLOW, "a lone 0x14");
+        meta.shows(&["needs you (0)"]).await;
+        let asked = review_by_bytes(&meta, &relay, "ls -l").await;
+        bytes(b"\x1b[116;5u");
+        assert_eq!(asked.await.unwrap(), ALLOW, "CSI u Ctrl-t");
+        *PTY_SINK.lock().unwrap() = None;
+        meta.quit().await;
+    });
+}
+
+/// the chord pressed with the Enter that opened the review and held: the terminal repeats its byte every 33 ms, past the settle line
+#[test]
+fn a_chord_held_from_the_enter_as_raw_bytes_never_answers() {
+    let _turn = PTY_TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let (meta, _lead, _proxy) = approving(&relay).await;
+        *PTY_SINK.lock().unwrap() = Some(meta.keys.clone());
+        for byte in [b"\x14", b"\x18"] {
+            let mut asked = asking(&relay, &meta, "git push --force origin main").await;
+            bytes(b"\t");
+            meta.shows(&["Enter opens it for review"]).await;
+            tokio::time::sleep(settled()).await;
+            bytes(b"\r");
+            let held = Instant::now();
+            while held.elapsed() < Duration::from_millis(2_500) {
+                bytes(byte);
+                let waited = tokio::time::timeout(Duration::from_millis(33), &mut asked).await;
+                assert!(
+                    waited.is_err(),
+                    "{byte:?} held: the hook printed {waited:?}"
+                );
+            }
+            unanswered(&mut asked).await;
+            meta.shows(&["reviewing a permission prompt", "Ctrl-T allows it once"])
+                .await;
+            bytes(b"\x18");
+            assert_eq!(asked.await.unwrap(), DENY, "released, a lone 0x18 denies");
+            meta.shows(&["needs you (0)"]).await;
+        }
+        *PTY_SINK.lock().unwrap() = None;
+        meta.quit().await;
+    });
 }
