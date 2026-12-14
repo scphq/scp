@@ -155,7 +155,7 @@ fn given<'a>(arg: &str, flags: impl IntoIterator<Item = &'a &'static str>) -> Op
 fn refusal(harness: &str, flag: &str) -> Fail {
     if harness == "kimi" {
         return usage(format!(
-            "{CLI_NAME} kimi: {flag} picks the directory's latest session, which the launcher cannot reliably resume by id. Use -S <id> instead"
+            "{CLI_NAME} kimi: {flag} continues the directory's latest session, which can change before the turn starts; pass -S <id>"
         ));
     }
     usage(format!(
@@ -806,7 +806,7 @@ mod tests {
             assert_eq!(
                 resume_launch(Harness::Kimi, &w(&[flag]), &env),
                 Err(usage(format!(
-                    "{CLI_NAME} kimi: {flag} picks the directory's latest session, which the launcher cannot reliably resume by id. Use -S <id> instead"
+                    "{CLI_NAME} kimi: {flag} continues the directory's latest session, which can change before the turn starts; pass -S <id>"
                 )))
             );
         }

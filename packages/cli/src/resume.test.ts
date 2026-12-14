@@ -55,7 +55,7 @@ test("swarm kimi: a new session takes its agent on the turn that opens it, and a
   expect(resumeLaunch("kimi", ["--environment", "e", "--environment-cwd=/w", "-m", "m"], {}).opening).toEqual(["--environment", "e", "--environment-cwd", "/w"])
   for (const flag of ["-c", "--continue", "-C"])
     expect(() => resumeLaunch("kimi", [flag], {})).toThrow(
-      `swarm kimi: ${flag} picks the directory's latest session, which the launcher cannot reliably resume by id. Use -S <id> instead`,
+      `swarm kimi: ${flag} continues the directory's latest session, which can change before the turn starts; pass -S <id>`,
     )
   for (const flag of ["-S", "--session", "-r", "--resume"]) {
     for (const args of [[flag], [flag, "-p", "hi"], [`${flag}=`]])

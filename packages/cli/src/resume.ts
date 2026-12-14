@@ -56,11 +56,11 @@ const SPECS: Record<ResumeHarness, { bin: string; refused: string[]; prompt: str
 const REPORTED: Partial<Record<ResumeHarness, string>> = { agy: "SCP_AGY_CONVERSATION_FILE", kimi: "SCP_KIMI_SESSION_FILE" }
 
 export const AGY_HELP = `${CLI_NAME} agy [--name N | --as N] [--root] [--under ADDR] [--] [agy args...]
-  runs agy headless, wake on: a -p prompt is its first turn, and each new message resumes the same conversation as a
-  turn (agy --conversation <id> -p <message>); without a prompt the first message starts it. Refuses -i, -c,
-  --input-format and --remote-control: nothing local starts a turn in an interactive agy, so run plain agy for that
-  (its hooks still deliver before each model call). Refuses to start without the ${CLI_NAME} hooks, which report the
-  conversation; ${CLI_NAME} setup --write installs them.
+  runs agy headless, wake on: a -p prompt is its first turn, and each new message resumes the same conversation
+  as a turn (agy --conversation <id> -p <message>); without a prompt the first message starts it. Refuses -i,
+  --prompt-interactive, -c, --continue, --input-format, --remote-control and the remote-control command: nothing local
+  starts a turn in an interactive agy, so run plain agy for that (its hooks still deliver before each model call).
+  Refuses to start without the ${CLI_NAME} hooks, which report the conversation; ${CLI_NAME} setup --write installs them.
   $SCP_AGY_BIN picks the agy binary (default agy on PATH).
 ${ROOT_HELP}`
 
@@ -73,15 +73,15 @@ export const GROK_HELP = `${CLI_NAME} grok [--name N | --as N] [--root] [--under
 ${ROOT_HELP}`
 
 export const KIMI_HELP = `${CLI_NAME} kimi [--name N | --as N] [--root] [--under ADDR] [--] [kimi args...]
-  runs kimi headless with wake on. A -p prompt starts the first turn. Without one, the first message starts it.
-  New messages start a resumed turn (kimi -S <id> -p <message>), including for a kimi -p worker held or revived
-  by ${CLI_NAME} spawn. They never arrive through a held stop because print mode does not continue after a denied stop.
-  Kimi assigns each new session an id. Only the opening turn takes --agent, --agent-file, --environment,
-  --environment-cwd and -w/--worktree. ${CLI_NAME} kimi refuses them with a session id. It also refuses -c, --continue
-  and -C because they continue the directory's latest session. Use -S <id> to choose the session to resume.
-  Each of -S, --session, -r and --resume requires an id. Bare -S opens Kimi's picker only in an interactive
-  session. Print mode refuses it. Run plain kimi for an interactive session. Its hooks deliver messages at each
-  prompt, but nothing local can start a turn.
+  runs kimi headless with wake on. A -p prompt starts the first turn. Without one, the first message
+  starts it. New messages start a resumed turn (kimi -S <id> -p <message>), including for a kimi -p
+  worker held or revived by ${CLI_NAME} spawn. They never arrive through a held stop because print mode does
+  not continue after a denied stop. Kimi assigns each new session an id. Only the opening turn takes
+  --agent, --agent-file, --environment, --environment-cwd and -w/--worktree. ${CLI_NAME} kimi refuses them with
+  a session id. It also refuses -c, --continue and -C because they continue the directory's latest session.
+  Use -S <id> to choose the session to resume. Each of -S, --session, -r and --resume requires an id.
+  Bare -S opens Kimi's picker only in an interactive session. Print mode refuses it. Run plain kimi
+  for an interactive session. Its hooks deliver messages at each prompt, but nothing local can start a turn.
   ${CLI_NAME} kimi refuses to start without the hooks that report the session. ${CLI_NAME} setup --write installs them.
   $SCP_KIMI_BIN picks the kimi binary (default kimi on PATH).
 ${ROOT_HELP}`
@@ -138,9 +138,7 @@ export function resumeLaunch(harness: ResumeHarness, args: string[], env: Env, u
   const spec = SPECS[harness]
   const refusal = (flag: string) => {
     if (harness === "kimi")
-      return new RelayUsage(
-        `${CLI_NAME} kimi: ${flag} picks the directory's latest session, which the launcher cannot reliably resume by id. Use -S <id> instead`,
-      )
+      return new RelayUsage(`${CLI_NAME} kimi: ${flag} continues the directory's latest session, which can change before the turn starts; pass -S <id>`)
     return new RelayUsage(
       `${CLI_NAME} ${harness}: ${flag} is not supported: nothing local starts a turn in an interactive ${harness} session; run plain ${harness} for that`,
     )
