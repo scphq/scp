@@ -170,7 +170,7 @@ Keyword limits: map keys are constrained in descriptions only (there is no `prop
 - Reader: `swarm notify-telegram`, natively only, opening it once with `O_NOFOLLOW | O_NONBLOCK` and refusing it, with a message, unless it
   is a regular file owned by the effective uid with no access for group or others; it then reads that same descriptor.
 - Invariants: values taken as written. `bot_token` `<digits>:<secret>`; `chat_id` an integer, a string of up to 20 digits with an
-  optional leading `-`, or `@` and 1 to 32 letters, digits and `_`; `details` true, false or null (true); `api_url` https, or http to
+  optional leading `-`, or `@` and 1 to 32 letters, digits and `_`; `details` true, false or null (false); `api_url` https, or http to
   localhost. `SCP_TELEGRAM_BOT_TOKEN`, `SCP_TELEGRAM_CHAT_ID` and `SCP_TELEGRAM_API_URL` win over `bot_token`, `chat_id` and `api_url`;
   the file is read whenever it exists.
 

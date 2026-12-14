@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { hostname } from "node:os"
 import { join } from "node:path"
 import { daemonEnv } from "./common"
 import { nativeDaemonEnv } from "./native"
@@ -141,7 +142,9 @@ describe.skipIf(!swarmBinary)("notify-telegram on the native swarm", () => {
       expect(telegram.got).toHaveLength(1)
       expect(telegram.got[0]!.path).toBe(`/bot${TOKEN}/sendMessage`)
       expect(telegram.got[0]!.body.chat_id).toBe("42")
-      expect(telegram.got[0]!.body.text).toContain("From: local/asker\n\nShip it?\n\nOptions:\n- [yes] Ship")
+      expect(telegram.got[0]!.body.text).toBe(
+        `A decision has waited 10 min on ${hostname().split(".")[0]}\n\nAnswer it at the computer; a reply here does not reach it.`,
+      )
       expect(notified().map((row) => JSON.parse(row.detail))).toMatchObject([{ notifier: "telegram", decision: "msg_asked", ok: true, code: 0 }])
     } finally {
       telegram.stop()

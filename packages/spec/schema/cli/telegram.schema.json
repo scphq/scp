@@ -23,7 +23,7 @@
       ]
     },
     "details": {
-      "description": "false sends no text an agent wrote; default true",
+      "description": "true adds who asks, the title and the options; by default the message carries no text an agent wrote",
       "type": ["boolean", "null"]
     },
     "api_url": {

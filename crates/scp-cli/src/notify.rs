@@ -119,12 +119,12 @@ fn read_object(mut file: std::fs::File, path: &str) -> Result<Value, Fail> {
 struct Settings {
     token: String,
     chat: String,
-    /// whether the message carries the decision's title and options
+    /// whether the message carries the sender, the decision's title and its options; no agent text otherwise
     details: bool,
     api: String,
 }
 
-/// telegram.json in the config directory, read whenever it exists: `bot_token`, `chat_id`, `details` (default true) and `api_url`
+/// telegram.json in the config directory, read whenever it exists: `bot_token`, `chat_id`, `details` (default false) and `api_url`
 /// (default the Bot API's); `$SCP_TELEGRAM_BOT_TOKEN`, `$SCP_TELEGRAM_CHAT_ID` and `$SCP_TELEGRAM_API_URL` take the place of the first, the
 /// second and the last
 fn settings(env: &Env) -> Result<Settings, Fail> {
@@ -174,7 +174,7 @@ fn settings(env: &Env) -> Result<Settings, Fail> {
         ));
     }
     let details = match file.as_ref().map(|f| &f["details"]) {
-        None | Some(Value::Null) => true,
+        None | Some(Value::Null) => false,
         Some(Value::Bool(details)) => *details,
         Some(_) => return Err(thrown(format!("details in {shown} is true or false"))),
     };

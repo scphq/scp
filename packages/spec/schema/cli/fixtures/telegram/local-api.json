@@ -1,1 +1,1 @@
-{ "bot_token": "123456:ABC-def_9", "chat_id": 42, "api_url": "http://127.0.0.1:8081" }
+{ "bot_token": "123456:ABC-def_9", "chat_id": 42, "details": true, "api_url": "http://127.0.0.1:8081" }

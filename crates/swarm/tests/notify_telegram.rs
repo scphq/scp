@@ -13,7 +13,10 @@ const TOKEN: &str = "123456:SECRETsecret_-9";
 const SECRET: &str = "SECRETsecret_-9";
 /// where every run posts unless a test names its own server: the discard port of this machine, never Telegram
 const NOWHERE: &str = "http://127.0.0.1:9";
-const TEXT: &str = "A decision has waited 7 min on mini\nFrom: local/worker\n\nShip it?\n\nOptions:\n- [yes] Ship\n- [no] Hold\n\nAnswer it at the computer; a reply here does not reach it.";
+/// the message by default: no text an agent wrote
+const TEXT: &str = "A decision has waited 7 min on mini\n\nAnswer it at the computer; a reply here does not reach it.";
+/// the message with `"details": true`
+const DETAILED: &str = "A decision has waited 7 min on mini\nFrom: local/worker\n\nShip it?\n\nOptions:\n- [yes] Ship\n- [no] Hold\n\nAnswer it at the computer; a reply here does not reach it.";
 
 struct Temp(PathBuf);
 
@@ -164,22 +167,27 @@ fn posts_one_plain_message_without_the_context_or_a_link_preview() {
 }
 
 #[test]
-fn details_false_sends_no_agent_text() {
+fn only_details_true_sends_the_sender_the_title_and_the_options() {
     let temp = Temp::new();
-    temp.config(
-        0o600,
-        json!({"bot_token": TOKEN, "chat_id": 42, "details": false}),
-    );
     let (url, got) = fake(200, r#"{"ok":true}"#.into());
-    let output = temp.run(&[("SCP_TELEGRAM_API_URL", &url)]);
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
-    let (_, body) = got.recv_timeout(Duration::from_secs(5)).unwrap();
-    let body: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(body["chat_id"], "42");
-    assert_eq!(
-        body["text"],
-        "A decision has waited 7 min on mini\n\nAnswer it at the computer; a reply here does not reach it."
-    );
+    for (details, sent) in [
+        (None, TEXT),
+        (Some(json!(null)), TEXT),
+        (Some(json!(false)), TEXT),
+        (Some(json!(true)), DETAILED),
+    ] {
+        let mut settings = json!({"bot_token": TOKEN, "chat_id": 42});
+        if let Some(details) = &details {
+            settings["details"] = details.clone();
+        }
+        temp.config(0o600, settings);
+        let output = temp.run(&[("SCP_TELEGRAM_API_URL", &url)]);
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+        let (_, body) = got.recv_timeout(Duration::from_secs(5)).unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["chat_id"], "42");
+        assert_eq!(body["text"], sent, "details {details:?}");
+    }
     temp.config(
         0o600,
         json!({"bot_token": TOKEN, "chat_id": 42, "details": "no"}),
