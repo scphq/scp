@@ -321,9 +321,7 @@ describe("swarm", () => {
     await swarm(["inbox", "--as", "b", "--harness", "codex"])
     const sent = await swarm(["send", "b", "ping from a"], { SCP_NAME: "a", SCP_LABELS: "role=impl,lane=relay" })
     expect(sent.stdout).toEqual(
-      expect.stringMatching(
-        /^sent msg_\S+ to local\/b\n {2}local\/b: delivered; it sees this at its next tool call or when its turn ends\n {2}swarm status [0-9a-z]{6} shows when it is read\n$/,
-      ),
+      expect.stringMatching(/^sent msg_\S+ to local\/b\n {2}local\/b: stored for its next prompt\n {2}swarm status [0-9a-z]{6} shows when it is read\n$/),
     )
     const inbox = await swarm(["inbox", "--as", "b", "--harness", "codex", "--ack"])
     expect(inbox.stdout).toContain('<relay-message from="local/a" harness="cli" auth="local-uid" kind="message"')
@@ -480,9 +478,11 @@ describe("swarm", () => {
     const asked = await swarm(["ask", "slow-answerer", "still there?", "--wait", "0"], { SCP_NAME: "patient" })
     expect(asked.code).toBe(2)
     const id = /swarm ask-wait (\S+)$/m.exec(asked.stderr)?.[1]
-    expect(asked.stderr).toContain(`no reply yet: slow-answerer sees the request on its next tool turn or prompt; wait more with: swarm ask-wait ${id}`)
+    expect(asked.stderr).toContain(`no reply yet; wait more with: swarm ask-wait ${id}`)
+    expect(asked.stderr).toContain("local/slow-answerer: stored for its next prompt")
     const again = await swarm(["ask-wait", id!, "--wait", "0"], { SCP_NAME: "patient" })
-    expect([again.code, again.stderr]).toEqual([2, asked.stderr.replace("slow-answerer", "the receiver")])
+    expect(again.code).toBe(2)
+    expect(again.stderr).toContain(`no reply yet: the receiver sees the request on its next tool turn or prompt; wait more with: swarm ask-wait ${id}`)
   })
 
   test("an ask whose recipient ends without replying stops waiting and says the request stays queued", async () => {
@@ -871,12 +871,12 @@ describe("swarm", () => {
     expect(asked.stderr).not.toContain("sees the request on its next tool turn")
   })
 
-  test("status <id> says per recipient of a message you sent when it read it, else unread; only for the sender, one id at a time", async () => {
+  test("status <id> shows the age before a message is shown, then when it was read, only for the sender", async () => {
     await swarm(["whoami", "--as", "rcpt-b", "--harness", "codex"])
     const sent = await swarm(["send", "rcpt-b", "read me"], { SCP_NAME: "rcpt-a" })
     const id = /^sent (msg_\S+) /.exec(sent.stdout)![1]!
     const status = (args: string[]) => swarm(["status", ...args], { SCP_NAME: "rcpt-a" })
-    expect((await status([id.slice(-6)])).stdout).toBe(`${id}:\n  local/rcpt-b: unread\n`)
+    expect((await status([id.slice(-6)])).stdout).toMatch(new RegExp(`^${id}:\\n  local/rcpt-b: not shown yet \\(sent \\d+s ago\\)\\n$`))
     await swarm(["inbox", "--as", "rcpt-b", "--harness", "codex"])
     expect((await status([id])).stdout).toMatch(new RegExp(`^${id}:\\n  local/rcpt-b: read at \\d\\d:\\d\\d:\\d\\d\\n$`))
     const receipts = JSON.parse((await status(["last", "--json"])).stdout) as { id: string; recipients: { address: string; read_at: string | null }[] }
@@ -898,7 +898,9 @@ describe("swarm", () => {
     expect([replied.code, replied.stdout.trim()]).toEqual([
       0,
       expect.stringMatching(
-        new RegExp(`^replied msg_\\S+ to local/reply-asker, answering ${request.id.slice(-6)} from local/reply-asker \\(${request.id}\\)$`),
+        new RegExp(
+          `^replied msg_\\S+ to local/reply-asker, answering ${request.id.slice(-6)} from local/reply-asker \\(${request.id}\\)\\n  local/reply-asker: stored for its next prompt$`,
+        ),
       ),
     ])
     const answer = await asking

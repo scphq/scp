@@ -294,6 +294,8 @@ export interface EndpointRow {
   session_key: string | null
   process_key: string | null
   hook_seen: number | null
+  /** Last prompt or tool hook in the current turn. A transient claim alone refreshes hook_seen. */
+  hook_turn: number | null
   hook_ended: number | null
   process: string | null
   stop_blocks: number | null
@@ -1072,6 +1074,7 @@ export class RelayCore {
       ["obj_provider", "TEXT"],
       ["session_key", "TEXT"],
       ["process_key", "TEXT"],
+      ["hook_turn", "INTEGER"],
     ] as const) {
       if (!endpointColumns.includes(column)) this.sql.all(`ALTER TABLE endpoints ADD COLUMN ${column} ${type}`)
     }
@@ -1965,6 +1968,7 @@ export class RelayCore {
        harness_origin = ${field("harness_origin")},
        process_key = ?, process = ${keep ? "COALESCE(process, ?)" : "?"}, token_hash = ${keep ? "token_hash" : "?"}, connections = connections + ?, last_seen = ?,
        hook_seen = CASE WHEN ? IS NOT NULL AND (hook_ended IS NULL OR hook_ended < ?) THEN ? ELSE hook_seen END,
+       hook_turn = CASE WHEN ? THEN ? WHEN hook_seen IS NULL OR session IS NOT ? OR hook_turn <= reset_at THEN NULL ELSE hook_turn END,
        stop_blocks = CASE WHEN ? IS NOT NULL THEN ? WHEN ? IS NOT NULL AND session IS NOT ? THEN 0 ELSE stop_blocks END,
        briefed = CASE WHEN ? IS NOT NULL AND session IS NOT ? THEN NULL ELSE briefed END, introduced = CASE WHEN ? IS NOT NULL AND session IS NOT ? THEN NULL ELSE introduced END,
        directive_holds = CASE WHEN ? IS NOT NULL AND session IS NOT ? THEN NULL ELSE directive_holds END,
@@ -1984,6 +1988,9 @@ export class RelayCore {
       transient ? now : null,
       now - LIMITS.hookEndedGraceS * 1000,
       now,
+      scope.subagent ? 1 : 0,
+      scope.subagent?.stop ? null : now,
+      session,
       stopBlocks,
       stopBlocks,
       session,
@@ -5089,6 +5096,8 @@ export class RelayCore {
         const offline = view.presence === "offline" && now - Math.max(recipient.last_seen ?? 0, recipient.hook_seen ?? 0) >= ASK_ENDED_GRACE_MS
         const state = this.reach(sender, recipient, offline, now)
         const woken = state === "running" && recipient.status_state === "done"
+        const needsHook = state === "running" && !woken && !hibernated && !hasPush(recipient)
+        const midTurn = needsHook && recipient.hook_seen !== null && recipient.hook_turn !== null && recipient.hook_turn >= now - LIMITS.hookOnlineS * 1000
         deliveries.push({
           endpoint: recipient.id,
           address: view.address,
@@ -5097,8 +5106,9 @@ export class RelayCore {
           ...(queued ? { queued } : {}),
           last_seen: view.last_seen,
           ...(state ? { state } : {}),
+          ...(needsHook && !midTurn ? { reach: "prompt" as const } : {}),
           ...(hibernated && recipient.wake_declined ? { wake: "declined" as const } : view.wake ? { wake: view.wake } : {}),
-          ...(view.presence === "idle" || woken ? { idle: true as const } : {}),
+          ...((view.presence === "idle" && !midTurn) || woken ? { idle: true as const } : {}),
           ...(hibernated ? { hibernated: true as const } : {}),
           ...(hibernated && recipient.wake_eta ? { wake_eta_s: recipient.wake_eta } : {}),
         })
@@ -5140,7 +5150,7 @@ export class RelayCore {
     if (recipient.kind !== "agent" || !this.localRow(recipient)) return undefined
     const done = recipient.status_state === "done"
     if ((done || this.presence(recipient, now) === "offline") && this.unjoinedSpawn(sender, recipient.handle, now)) return "starting"
-    if (done) return this.rootWake(recipient, now) || resumes(recipient) ? "running" : "ended"
+    if (done) return resumes(recipient) || this.rootWake(recipient, now)?.root.wakers ? "running" : "ended"
     return offline ? "offline" : "running"
   }
 
@@ -5600,14 +5610,18 @@ export class RelayCore {
     if (!this.holds(me, options)) return false
     this.finishStop(me, options.steerSession ? { kind: "steer", session: options.steerSession } : undefined)
     this.sql.all(`UPDATE endpoints SET prompts = COALESCE(prompts, 0) + 1, pushes = 0 WHERE id = ?`, endpoint)
-    this.turnRuns(endpoint)
+    this.turnRuns(endpoint, options.transient ? this.now() : null)
     this.settle(endpoint)
     return true
   }
 
   /** a turn of the session runs, so its hooks deliver: a broker wake clears until its stop sets it again */
-  private turnRuns(endpoint: string): void {
-    this.sql.all(`UPDATE endpoints SET wake = NULL WHERE id = ? AND hibernate IS NULL AND ${BROKER_WAKE_SQL}`, endpoint)
+  private turnRuns(endpoint: string, hook: number | null): void {
+    this.sql.all(
+      `UPDATE endpoints SET hook_turn = ?, wake = CASE WHEN hibernate IS NULL AND ${BROKER_WAKE_SQL} THEN NULL ELSE wake END WHERE id = ?`,
+      hook,
+      endpoint,
+    )
   }
 
   /** whether a prompt should remind the agent to refresh its status note: `every` prompts passed since the note or the last reminder; counts the reminder */
@@ -5940,8 +5954,8 @@ export class RelayCore {
    */
   receipts(endpoint: string, id: unknown): MessageReceipts {
     if (typeof id !== "string" || !id.trim()) throw new RelayError("invalid_params", "id is a message id")
-    type Row = { id: string; thread: string }
-    const sent = `SELECT id, thread FROM messages WHERE from_ep = ?`
+    type Row = { id: string; thread: string; created_at: number }
+    const sent = `SELECT id, thread, created_at FROM messages WHERE from_ep = ?`
     let rows =
       id === "last" ? this.sql.all<Row>(`${sent} ORDER BY created_at DESC, id DESC LIMIT 1`, endpoint) : this.sql.all<Row>(`${sent} AND id = ?`, endpoint, id)
     if (!rows.length && MESSAGE_SUFFIX.test(id))
@@ -5968,6 +5982,7 @@ export class RelayCore {
     return {
       id: message.id,
       thread: message.thread,
+      age_s: Math.max(0, Math.floor((this.now() - message.created_at) / 1000)),
       recipients: deliveries.map((d) => ({
         address: address(d.endpoint),
         ...(d.deferred_ack ? { read_at: null, delivered_at: iso(d.acked_at) } : { read_at: iso(d.acked_at) }),
@@ -6439,8 +6454,9 @@ export class RelayCore {
     }
     if (own && !agent && params.kind === "tool") {
       this.settle(endpoint)
-      this.turnRuns(endpoint)
+      this.turnRuns(endpoint, options.transient ? now : null)
     }
+    if (own && !agent && params.kind === "stop") this.sql.all(`UPDATE endpoints SET hook_turn = NULL WHERE id = ?`, endpoint)
     if (own && !agent && eventSession) {
       if (params.kind === "session_end" || (params.kind === "stop" && params.stop_hook_active === true))
         this.finishStop(current, { kind: params.kind, session: eventSession })
@@ -6457,7 +6473,7 @@ export class RelayCore {
     if (params.kind === "session_end") {
       if (own)
         this.sql.all(
-          `UPDATE endpoints SET hook_seen = NULL, hook_ended = ?, session = CASE WHEN connections = 0 THEN NULL ELSE session END,
+          `UPDATE endpoints SET hook_seen = NULL, hook_turn = NULL, hook_ended = ?, session = CASE WHEN connections = 0 THEN NULL ELSE session END,
            wake = CASE WHEN wakers = 0 AND NOT ${BROKER_WAKE_SQL} THEN NULL ELSE wake END WHERE id = ?`,
           now,
           endpoint,
@@ -6465,7 +6481,7 @@ export class RelayCore {
     } else if (params.kind === "session_start") {
       if (this.awaitsTicket(this.mustEndpoint(endpoint))) this.sql.all(`UPDATE endpoints SET wake_tried = ? WHERE id = ?`, now, endpoint)
       else this.wakeDone(endpoint, "session_start")
-      if (own) this.turnRuns(endpoint)
+      if (own) this.turnRuns(endpoint, null)
       const fresh = own && summary !== "compact" && summary !== "resume"
       this.sql.all(
         `UPDATE endpoints SET hook_seen = COALESCE(?, hook_seen), hook_ended = NULL, stop_blocks = CASE WHEN ? THEN 0 ELSE stop_blocks END, pushes = CASE WHEN ? THEN 0 ELSE pushes END,
@@ -11530,6 +11546,10 @@ function presenceOf(row: EndpointRow, now: number): Presence {
 function wakes(row: EndpointRow): boolean {
   const wake = wakeOf(row)
   return wake !== null && wake !== "spawn-resume" && row.wakers > 0 && !row.hibernate
+}
+
+function hasPush(row: EndpointRow): boolean {
+  return (row.wakers > 0 && wakeOf(row) !== null) || (brokerWake(row) && !!row.harness_session && row.wake_declined === null)
 }
 
 /** a wake with a live waker, or a hook waker that left within LIMITS.restartGraceS */

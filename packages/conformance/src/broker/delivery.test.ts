@@ -10,6 +10,40 @@ type Page = { messages: Message[]; next: number };
 type Sent = { id: string; thread: string; hop: number; deliveries: { address: string; seq: number }[] };
 
 brokerSuite("broker delivery", (start) => {
+  test("a send reports the recipient's own waker, active hooks, next prompt or idle subagent's root", async () => {
+    const broker = await start();
+    const sender = await broker.agent("sender");
+    const session = { process: `pid:${process.pid}:conformance`, session: "main" };
+    const root = await broker.agent("root", "claude-code", {}, session);
+    await root.request("wake", { via: "channels" });
+    const hook = await broker.hook({ handle: "hooked", session: "other" });
+    await hook.request("event", { kind: "tool", tool: "Read" });
+    await broker.agent("quiet");
+    const sent = await sender.request<Sent>("send", { to: ["root", "hooked", "quiet"], body: "check" });
+    const delivery = (name: string) => sent.deliveries.find((d) => d.address === `local/${name}`);
+    expect(delivery("root")).toMatchObject({ state: "running", wake: "channels" });
+    expect(delivery("root")).not.toHaveProperty("reach");
+    expect(delivery("hooked")).toMatchObject({ state: "running" });
+    expect(delivery("hooked")).not.toHaveProperty("reach");
+    expect(delivery("quiet")).toMatchObject({ state: "running", reach: "prompt" });
+    expect(await sender.request("receipts", { id: sent.id })).toMatchObject({ age_s: expect.any(Number) });
+
+    await hook.request("event", { kind: "stop" });
+    expect(await sender.request("send", { to: "hooked", body: "after stop" })).toMatchObject({ deliveries: [{ state: "running", reach: "prompt" }] });
+    await hook.request("prompted");
+    const next = await sender.request<Sent>("send", { to: "hooked", body: "after prompt" });
+    expect(next.deliveries[0]).not.toHaveProperty("reach");
+
+    const child = await broker.hook({ handle: "root", ...session, subagent: { id: "aceb553c19f223c70", type: "Explore" } });
+    const working = await root.request<Sent>("send", { to: child.hello.endpoint!.address, body: "check" });
+    expect(working.deliveries[0]).toMatchObject({ state: "running" });
+    expect(working.deliveries[0]).not.toHaveProperty("reach");
+    await child.request("status", { state: "done" });
+    const resumed = await root.request<Sent>("send", { to: child.hello.endpoint!.address, body: "resume" });
+    expect(resumed.deliveries[0]).toMatchObject({ state: "running", wake: "channels", idle: true });
+    expect(resumed.deliveries[0]).not.toHaveProperty("reach");
+  });
+
   test("waiting inbox wakes, preserves sender claims and repeats until an owner acknowledges", async () => {
     const broker = await start();
     const a = await broker.agent("a", "claude-code", {}, { model: "opus" });

@@ -15,6 +15,7 @@ use crate::session::clean_text;
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
 use crate::views::{address, presence};
+use crate::wake::{broker_wake, wake_of};
 
 /// how long a recipient that dropped off counts as still there for an ask
 const ASK_ENDED_GRACE_MS: i64 = 10_000;
@@ -465,11 +466,25 @@ impl Core {
     }
 
     /// a local agent recipient's reach for a send
-    fn reach(recipient: &Row, offline: bool) -> Option<&'static str> {
-        if text(recipient, "kind") != Some("agent") {
-            return None;
+    async fn reach(
+        &self,
+        sender: &Row,
+        recipient: &Row,
+        presence: &str,
+        offline: bool,
+        now: i64,
+    ) -> Result<Option<&'static str>, RpcError> {
+        if text(recipient, "kind") != Some("agent") || !Self::is_local_row(recipient) {
+            return Ok(None);
         }
-        if text(recipient, "status_state") == Some("done") {
+        let done = text(recipient, "status_state") == Some("done");
+        if (done || presence == "offline")
+            && let Some(handle) = text(recipient, "handle")
+            && self.unjoined_spawn(sender, handle, now).await?.is_some()
+        {
+            return Ok(Some("starting"));
+        }
+        if done {
             let resumes = if text(recipient, "hibernate").is_some() {
                 recipient
                     .get("wake_declined")
@@ -478,9 +493,21 @@ impl Core {
                 text(recipient, "wake") == Some("spawn-resume")
                     && optional_ms(recipient, "wakers") > 0
             };
-            return Some(if resumes { "running" } else { "ended" });
+            let woken = resumes
+                || self
+                    .root_wake(recipient, now)
+                    .await?
+                    .is_some_and(|(root, _)| optional_ms(&root, "wakers") > 0);
+            return Ok(Some(if woken { "running" } else { "ended" }));
         }
-        Some(if offline { "offline" } else { "running" })
+        Ok(Some(if offline { "offline" } else { "running" }))
+    }
+
+    fn has_push(row: &Row) -> bool {
+        (optional_ms(row, "wakers") > 0 && wake_of(row).is_some())
+            || (broker_wake(row)
+                && text(row, "harness_session").is_some_and(|s| !s.is_empty())
+                && text(row, "wake_declined").is_none())
     }
 
     /// `send` and `ask` from a connection: checks the policy and attachments, then sends as its endpoint
@@ -1033,8 +1060,11 @@ impl Core {
                 let queued = state == "offline" || hibernated;
                 let offline = state == "offline"
                     && now - optional_ms(recipient, "last_seen").max(optional_ms(recipient, "hook_seen")) >= ASK_ENDED_GRACE_MS;
-                let reach = Self::reach(recipient, offline);
+                let reach = self.reach(&sender, recipient, state, offline, now).await?;
                 let woken = reach == Some("running") && text(recipient, "status_state") == Some("done");
+                let needs_hook = reach == Some("running") && !woken && !hibernated && !Self::has_push(recipient);
+                let mid_turn = needs_hook && integer(recipient, "hook_seen").is_some()
+                    && integer(recipient, "hook_turn").is_some_and(|at| at >= now - LIMITS.hook_online_s as i64 * 1000);
                 let mut delivery = json!({"endpoint": endpoint, "address": view["address"], "seq": seq, "offline": offline});
                 if queued {
                     delivery["queued"] = json!(true);
@@ -1043,12 +1073,15 @@ impl Core {
                 if let Some(reach) = reach {
                     delivery["state"] = json!(reach);
                 }
+                if needs_hook && !mid_turn {
+                    delivery["reach"] = json!("prompt");
+                }
                 if hibernated && text(recipient, "wake_declined").is_some() {
                     delivery["wake"] = json!("declined");
                 } else if let Some(wake) = view["wake"].as_str().filter(|w| *w != "none") {
                     delivery["wake"] = json!(wake);
                 }
-                if state == "idle" || woken {
+                if (state == "idle" && !mid_turn) || woken {
                     delivery["idle"] = json!(true);
                 }
                 if hibernated {
@@ -1394,7 +1427,7 @@ impl Core {
             .and_then(Value::as_str)
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| RpcError::invalid_params("id is a message id"))?;
-        let sent = "SELECT id, thread FROM messages WHERE from_ep = ?";
+        let sent = "SELECT id, thread, created_at FROM messages WHERE from_ep = ?";
         let mut rows = if id == "last" {
             self.store
                 .all(
@@ -1446,7 +1479,13 @@ impl Core {
             entry["shown_at"] = iso(integer(delivery, "injected_at"));
             recipients.push(entry);
         }
-        Ok(json!({"id": message_id, "thread": text(&message, "thread"), "recipients": recipients}))
+        let age_s = (now_ms() - optional_ms(&message, "created_at")).max(0) / 1000;
+        Ok(json!({
+            "id": message_id,
+            "thread": text(&message, "thread"),
+            "age_s": age_s,
+            "recipients": recipients,
+        }))
     }
 
     async fn own_request(&self, endpoint: &str, request: &str) -> Result<Row, RpcError> {

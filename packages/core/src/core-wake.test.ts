@@ -84,6 +84,34 @@ describe("wake", () => {
     expect(sent.deliveries[1]).not.toHaveProperty("wake")
   })
 
+  test("only a live waker or a recent hook in this turn reaches a running recipient before its next prompt", () => {
+    const { core, peer, clock } = setup()
+    const process = key(9)
+    const { id } = core.claim({ handle: "lane", harness: "codex", process, session: process }).endpoint
+    const send = () => core.send(peer.id, { to: "lane", body: "check" }).deliveries[0]!
+    const hook = { transient: true, process }
+    core.event(id, { kind: "tool" }, hook)
+    clock.now += LIMITS.hookOnlineS * 1000
+    const active = send()
+    expect(active).not.toHaveProperty("reach")
+    expect(active).not.toHaveProperty("idle")
+    clock.now++
+    core.touch(id)
+    expect(send()).toMatchObject({ state: "running", reach: "prompt" })
+    core.setWake(id, "channels")
+    expect(send().reach).toBe("prompt")
+    core.waker(id, true)
+    expect(send()).not.toHaveProperty("reach")
+    core.waker(id, false)
+    expect(send().reach).toBe("prompt")
+    core.prompted(id, hook)
+    expect(send()).not.toHaveProperty("reach")
+    core.event(id, { kind: "stop", agent: "child" }, hook)
+    expect(send()).not.toHaveProperty("reach")
+    core.event(id, { kind: "stop" }, hook)
+    expect(send().reach).toBe("prompt")
+  })
+
   test("a lasting waker keeps a wakeable endpoint idle and listed, and it goes offline once the waker closes", () => {
     const { core, clock } = setup()
     const id = core.claim({ handle: "cx", harness: "codex", process: key(9), session: key(9) }, { transient: true }).endpoint.id

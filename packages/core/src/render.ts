@@ -136,9 +136,10 @@ const REACH_TEXT: Record<Reach, string> = {
   starting: "not joined yet; it is handed over when the worker starts",
 }
 
-type Delivery = Pick<SendResult["deliveries"][number], "address" | "offline" | "queued" | "state" | "wake" | "idle">
+type Delivery = Pick<SendResult["deliveries"][number], "address" | "offline" | "queued" | "state" | "reach" | "wake" | "idle">
 
 function reachText(d: Delivery & { state: Reach }): string {
+  if (d.state === "running" && d.reach === "prompt") return "stored for its next prompt"
   if (d.state !== "running" || !d.idle) return REACH_TEXT[d.state]
   return d.wake && d.wake !== "none" ? "delivered; waking it" : "delivered; it sees this at its next turn"
 }
@@ -150,7 +151,7 @@ function reachText(d: Delivery & { state: Reach }): string {
 export function reachLines(deliveries: Delivery[], late = false): string[] {
   if (!deliveries.some((d) => d.state)) return []
   return deliveries
-    .filter((d) => !late || (d.state && d.state !== "running"))
+    .filter((d) => !late || (d.state && (d.state !== "running" || d.reach === "prompt")))
     .map((d) => (d.state ? `${d.address}: ${reachText({ ...d, state: d.state })}` : deliveryText(d)))
 }
 
@@ -190,7 +191,8 @@ export function clock(at: number | string): string {
  * a sent message's recipients as lines, one each: when it read the message, else when a background hook delivered it, else when a hook or
  * channel showed it, else unread
  */
-export function receiptLines(receipts: Pick<MessageReceipts, "recipients">): string[] {
+export function receiptLines(receipts: Pick<MessageReceipts, "recipients" | "age_s">): string[] {
+  const pending = receipts.age_s === undefined ? "unread" : `not shown yet (sent ${receipts.age_s}s ago)`
   return receipts.recipients.map((r) => {
     const state = r.read_at
       ? `read at ${clock(r.read_at)}`
@@ -198,7 +200,7 @@ export function receiptLines(receipts: Pick<MessageReceipts, "recipients">): str
         ? `delivered at ${clock(r.delivered_at)} (it reaches the model with its next request)`
         : r.shown_at
           ? `shown by a hook at ${clock(r.shown_at)}`
-          : "unread"
+          : pending
     return `${r.address}: ${state}`
   })
 }

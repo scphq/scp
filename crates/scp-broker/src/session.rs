@@ -299,7 +299,7 @@ impl Core {
                 &[SqlValue::Text(endpoint.into())],
             )
             .await?;
-        self.turn_runs(endpoint).await?;
+        self.turn_runs(endpoint, hook.transient.then(now_ms)).await?;
         self.settle(endpoint).await?;
         self.state.wake(endpoint);
         let row = self.must_endpoint(endpoint).await?;
@@ -1428,8 +1428,8 @@ impl Core {
     }
 
     /// a turn runs, so its hooks deliver: a broker wake clears until its stop sets it again
-    pub(crate) async fn turn_runs(&self, endpoint: &str) -> Result<(), RpcError> {
-        self.store.all("UPDATE endpoints SET wake = NULL WHERE id = ? AND hibernate IS NULL AND COALESCE(wake IN ('codex-queue'), 0)", &[sv(endpoint)]).await?;
+    async fn turn_runs(&self, endpoint: &str, hook: Option<i64>) -> Result<(), RpcError> {
+        self.store.all("UPDATE endpoints SET hook_turn = ?, wake = CASE WHEN hibernate IS NULL AND COALESCE(wake IN ('codex-queue'), 0) THEN NULL ELSE wake END WHERE id = ?", &[hook.map_or(SqlValue::Null, SqlValue::Int), sv(endpoint)]).await?;
         Ok(())
     }
 
@@ -1561,7 +1561,12 @@ impl Core {
         };
         if own && agent.is_none() && kind == "tool" {
             self.settle(id).await?;
-            self.turn_runs(id).await?;
+            self.turn_runs(id, hook.transient.then_some(now)).await?;
+        }
+        if own && agent.is_none() && kind == "stop" {
+            self.store
+                .all("UPDATE endpoints SET hook_turn = NULL WHERE id = ?", &[sv(id)])
+                .await?;
         }
         if own
             && agent.is_none()
@@ -1597,7 +1602,7 @@ impl Core {
         }
         if kind == "session_end" {
             if own {
-                self.store.all("UPDATE endpoints SET hook_seen = NULL, hook_ended = ?, session = CASE WHEN connections = 0 THEN NULL ELSE session END, wake = CASE WHEN wakers = 0 AND NOT COALESCE(wake IN ('codex-queue'), 0) THEN NULL ELSE wake END WHERE id = ?", &[SqlValue::Int(now), sv(id)]).await?;
+                self.store.all("UPDATE endpoints SET hook_seen = NULL, hook_turn = NULL, hook_ended = ?, session = CASE WHEN connections = 0 THEN NULL ELSE session END, wake = CASE WHEN wakers = 0 AND NOT COALESCE(wake IN ('codex-queue'), 0) THEN NULL ELSE wake END WHERE id = ?", &[SqlValue::Int(now), sv(id)]).await?;
             }
         } else if kind == "session_start" {
             if self.awaits_ticket(&self.must_endpoint(id).await?) {
@@ -1611,7 +1616,7 @@ impl Core {
                 self.wake_done(id, "session_start").await?;
             }
             if own {
-                self.turn_runs(id).await?;
+                self.turn_runs(id, None).await?;
             }
             let fresh = own && !matches!(summary.as_deref(), Some("compact" | "resume"));
             let own = SqlValue::Int(i64::from(own));

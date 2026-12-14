@@ -375,7 +375,7 @@ pub fn sent_content(result: &Value) -> Value {
             if let Some(address) = get(d, "address") {
                 recipient.insert("address".into(), address.clone());
             }
-            for key in ["state", "wake"] {
+            for key in ["state", "reach", "wake"] {
                 if let Some(value) = get(d, key).filter(|v| truthy(Some(v))) {
                     recipient.insert(key.into(), value.clone());
                 }

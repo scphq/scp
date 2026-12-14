@@ -538,9 +538,9 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
       const running = await a.call("relay_send", { to: "reach-peer-mcp", body: "steer" })
       const sent = running.structuredContent as { id: string; thread: string }
       expect(textOf(running)).toBe(
-        `sent ${sent.id} (thread ${sent.thread}) to local/reach-peer-mcp\nlocal/reach-peer-mcp: delivered; it sees this at its next tool call or when its turn ends\nrelay_status with id ${sent.id.slice(-6)} shows when it is read`,
+        `sent ${sent.id} (thread ${sent.thread}) to local/reach-peer-mcp\nlocal/reach-peer-mcp: stored for its next prompt\nrelay_status with id ${sent.id.slice(-6)} shows when it is read`,
       )
-      expect(running.structuredContent).toMatchObject({ recipients: [{ address: "local/reach-peer-mcp", state: "running" }] })
+      expect(running.structuredContent).toMatchObject({ recipients: [{ address: "local/reach-peer-mcp", state: "running", reach: "prompt" }] })
       expect(textOf(await a.call("relay_ask", { to: "reach-peer-mcp", body: "still there?", wait_s: 0 }))).toStartWith(
         "no reply yet, call relay_ask_wait with id ",
       )
@@ -551,10 +551,11 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
         expect.stringMatching(/^local\/( |$)/),
       ])
       const unread = await a.call("relay_status", { id: sent.id.slice(-6) })
-      expect(textOf(unread)).toBe(`${sent.id}:\nlocal/reach-peer-mcp: unread`)
+      expect(textOf(unread)).toBe(`${sent.id}:\nlocal/reach-peer-mcp: not shown yet (sent ${(unread.structuredContent as { age_s: number }).age_s}s ago)`)
       expect(unread.structuredContent).toEqual({
         id: sent.id,
         thread: sent.thread,
+        age_s: expect.any(Number),
         recipients: [{ address: "local/reach-peer-mcp", read_at: null, shown_at: null }],
       })
       const { messages } = await peer.request<{ messages: { id: string; seq: number }[] }>("inbox")
