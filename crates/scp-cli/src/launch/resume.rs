@@ -246,7 +246,9 @@ pub fn resume_launch(harness: Harness, args: &[String], env: &Env) -> Result<Res
                 .as_deref()
                 .is_none_or(|id| id.is_empty() || id.starts_with('-'))
         {
-            return Err(usage(format!("{CLI_NAME} kimi: {valued} needs the session id")));
+            return Err(usage(format!(
+                "{CLI_NAME} kimi: {valued} needs the session id"
+            )));
         }
         let Some(value) = value else {
             return Err(usage(format!("{CLI_NAME} {word} {valued} takes a value")));
@@ -814,7 +816,9 @@ mod tests {
             for args in [w(&[flag]), w(&[flag, "-p", "hi"]), vec![format!("{flag}=")]] {
                 assert_eq!(
                     resume_launch(Harness::Kimi, &args, &env),
-                    Err(usage(format!("{CLI_NAME} kimi: {flag} needs the session id")))
+                    Err(usage(format!(
+                        "{CLI_NAME} kimi: {flag} needs the session id"
+                    )))
                 );
             }
         }
