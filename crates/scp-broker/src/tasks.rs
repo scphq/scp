@@ -31,10 +31,10 @@ pub fn claude_bg_every(env: &BTreeMap<String, String>) -> Duration {
             Duration::from_secs(seconds.ceil().max(1.0) as u64)
         }
         _ => {
-            eprintln!(
+            crate::core::log(&format!(
                 "relay broker: {CLAUDE_BG_EVERY_ENV}={raw} is not a positive number of seconds or a duration up to {CLAUDE_BG_EVERY_MAX_S} s; the claude-bg task runs every {} s",
                 CLAUDE_BG_EVERY.as_secs()
-            );
+            ));
             CLAUDE_BG_EVERY
         }
     }
@@ -142,10 +142,10 @@ async fn run(task: &Task, running: &TaskPid, failure: &mut Option<String>) {
     if ok {
         *failure = None;
         if !output.is_empty() {
-            eprintln!("{output}");
+            crate::core::log(&output);
         }
     } else if failure.as_deref() != Some(output.as_str()) {
-        eprintln!("relay broker: task claude-bg failed: {output}");
+        crate::core::log(&format!("relay broker: task claude-bg failed: {output}"));
         *failure = Some(output);
     }
 }

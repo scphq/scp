@@ -398,7 +398,11 @@ impl Core {
                 };
                 self.why(&actor, &field("from")?, &field("to")?).await
             }
-            "snapshot" => self.snapshot_for(conn, params).await,
+            "snapshot" => {
+                let mut snapshot = self.snapshot_for(conn, params).await?;
+                snapshot["broker"]["hooks"] = self.state.hooks.snapshot();
+                Ok(snapshot)
+            }
             "policy" => self.policy_view(conn).await,
             "policy_check" => self.policy_check(conn, params).await,
             "cloud_status" => Ok(self
@@ -604,7 +608,7 @@ impl Core {
         method: String,
         params: Map<String, Value>,
     ) -> Result<Value, RpcError> {
-        took(&method);
+        guard.state.holder.took(&method);
         if OFF_CORE_METHODS.contains(&method.as_str()) {
             return Self::read_off_core(shared, guard, conn, &method, &params).await;
         }
@@ -624,7 +628,7 @@ impl Core {
             ))
             .await;
             if out.is_err() {
-                Box::pin(shared.lock().await.obj_flush()).await;
+                Box::pin(shared.named("obj_flush").await.obj_flush()).await;
             }
             return out;
         }
@@ -711,7 +715,7 @@ impl Core {
                 _ = tokio::time::sleep_until(deadline) => return Ok(result),
             }
             guard = shared.clone().lock_owned().await;
-            took(&method);
+            guard.state.holder.took(&method);
             if !guard.state.connections.contains_key(&conn) {
                 return Ok(result);
             }
@@ -765,7 +769,7 @@ impl Core {
             drop(guard);
             let answers = futures_util::future::join_all(calls.iter().map(|c| c.ask())).await;
             guard = shared.clone().lock_owned().await;
-            took(method);
+            guard.state.holder.took(method);
             guard.judge.deposit(calls, answers);
             if let Some(shadow) = shadow {
                 let audited = guard.finish_shadow(shadow).await;
@@ -804,7 +808,7 @@ impl Core {
             Some(guard) => guard,
             None => {
                 let mut guard = shared.clone().lock_owned().await;
-                took(method);
+                guard.state.holder.took(method);
                 guard.admit_call(conn, method).await?;
                 guard
             }
@@ -966,23 +970,39 @@ const SCOPE_METHODS: [&str; 20] = [
     "topic_rm",
 ];
 
-static LAST_TAKEN: std::sync::Mutex<Option<(String, std::time::Instant)>> =
-    std::sync::Mutex::new(None);
+#[derive(Default)]
+pub(crate) struct Holder(std::sync::Mutex<Option<(String, tokio::time::Instant)>>);
 
-pub(crate) fn took(method: &str) {
-    let mut last = LAST_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
-    *last = Some((method.to_owned(), std::time::Instant::now()));
+impl Holder {
+    pub(crate) fn took(&self, name: &str) {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *last = Some((name.to_owned(), tokio::time::Instant::now()));
+    }
+
+    pub(crate) fn last(&self) -> Option<(String, tokio::time::Instant)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
-/// the request that took the core last and how long ago, for a log line about a core that stays held
-pub fn last_taken() -> String {
-    let last = LAST_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
-    match &*last {
-        Some((method, at)) => format!(
-            "the last request to take it was {method}, {} s ago",
-            at.elapsed().as_secs()
-        ),
-        None => "no request took it yet".to_owned(),
+pub(crate) trait NamedLock {
+    async fn named(&self, name: &'static str) -> tokio::sync::MutexGuard<'_, Core>;
+}
+
+impl NamedLock for Mutex<Core> {
+    async fn named(&self, name: &'static str) -> tokio::sync::MutexGuard<'_, Core> {
+        let guard = self.lock().await;
+        guard.state.holder.took(name);
+        guard
+    }
+}
+
+fn log_line(line: &str, at: i64) -> String {
+    format!("{} {line}", timestamp(at).unwrap_or_default())
+}
+
+pub(crate) fn log(line: &str) {
+    for line in line.lines() {
+        eprintln!("{}", log_line(line, now_ms()));
     }
 }
 
@@ -1020,7 +1040,15 @@ pub fn integer(row: &Row, key: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::timestamp;
+    use super::{log_line, timestamp};
+
+    #[test]
+    fn bridge_logs_have_a_utc_timestamp() {
+        assert_eq!(
+            log_line("relay bridge: linked", 120),
+            "1970-01-01T00:00:00.120Z relay bridge: linked"
+        );
+    }
 
     #[test]
     fn timestamps_always_carry_milliseconds() {

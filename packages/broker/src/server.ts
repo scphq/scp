@@ -416,6 +416,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const dir = privateDir(options.dir)
   const lock = takeBrokerLock(join(dir, "broker.lock"))
   const socket = socketPath(dir)
+  const hooks = { late: 0, abandoned: 0 }
   const connections = new Set<Conn<Connection>>()
   const waiters = new Map<string, Map<() => void, MailWait>>()
   const policyFile = options.policyPath ?? defaultPolicyPath()
@@ -1485,6 +1486,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         write(s, { jsonrpc: "2.0", id, error: { code: -32603, message: "internal error" } })
       }
     } finally {
+      if (hasId && request.method === "hook") {
+        const ends = s.data.hookCalls?.deadline(params)
+        if (ends !== undefined) {
+          if (s.data.closed || s.data.inputEnd === "eof") hooks.abandoned++
+          else if (Date.now() >= ends) hooks.late++
+        }
+      }
       pending--
       activity()
     }
@@ -3724,7 +3732,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
             },
             sessionPresence(),
           ),
-          broker: brokerInfo(),
+          broker: { ...brokerInfo(), hooks: { ...hooks } },
         }
       case "watch": {
         const snapshot = core.snapshot({ activity: 20, viewer }, sessionPresence())

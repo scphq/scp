@@ -6,7 +6,7 @@ use scp_core::protocol::ErrorCode;
 use serde_json::{Value, json};
 
 use super::{Bridge, MIRROR_NOW_BATCH, handle_in, retry_after};
-use crate::core::{Core, SharedCore, now_ms, text};
+use crate::core::{Core, NamedLock, SharedCore, now_ms, text};
 use crate::objectives::grants::{Answer, GrantJob, VISIBLE_MS, Work};
 use crate::proto::RpcError;
 use crate::store::{Row, SqlValue};
@@ -236,7 +236,7 @@ impl Bridge {
                 return;
             }
             if let Err(error) = self.drain_grants(&core).await {
-                tracing::warn!(%error, "relay bridge: grant mapping failed");
+                crate::core::log(&format!("relay bridge: grant mapping failed: {error}"));
             }
         }
     }
@@ -252,7 +252,11 @@ impl Bridge {
     /// One drain owns the queue. Each pass takes at most one job per worker.
     pub(super) async fn drain_grants(&self, shared: &SharedCore) -> Result<(), RpcError> {
         while let Some((generation, destination)) = self.grant_link() {
-            let jobs = shared.lock().await.obj_grant_due(self.grant_now()).await?;
+            let jobs = shared
+                .named("bridge:grants")
+                .await
+                .obj_grant_due(self.grant_now())
+                .await?;
             if jobs.is_empty() {
                 break;
             }
@@ -346,7 +350,7 @@ impl Bridge {
                     .is_some_and(|d| d.target == destination.target)
         };
         let (sent, views) = {
-            let core = shared.lock().await;
+            let core = shared.named("bridge:grant_placement").await;
             if !linked() {
                 return Ok(());
             }
@@ -367,7 +371,7 @@ impl Bridge {
         };
         for batch in views.chunks(MIRROR_NOW_BATCH) {
             let result = self.push_mirror_batch(batch, generation).await;
-            let core = shared.lock().await;
+            let core = shared.named("bridge:grant_mirror").await;
             if !linked() {
                 return Ok(());
             }
@@ -411,7 +415,7 @@ impl Bridge {
                 self.obj_forward_on(request, Some(generation)).await
             }
         };
-        let core = shared.lock().await;
+        let core = shared.named("bridge:grant_result").await;
         if !linked() {
             return Ok(());
         }

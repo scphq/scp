@@ -58,6 +58,8 @@ export interface Hello {
 }
 
 export interface BrokerInfo {
+  /** Local snapshot only, since broker start. */
+  hooks?: { late: number; abandoned: number }
   socket: string
   dir: string
   pid: number

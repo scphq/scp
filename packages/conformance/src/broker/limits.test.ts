@@ -205,7 +205,7 @@ brokerSuite("broker limits and hardening", (start) => {
     const observer = await broker.observer();
     expect(observer.hello.endpoint).toBeNull();
     expect(observer.hello.broker).toEqual(expect.any(Object));
-    expect((await observer.request("snapshot")).broker).toEqual(expect.any(Object));
+    expect((await observer.request("snapshot")).broker).toMatchObject({ hooks: { late: 0, abandoned: 0 } });
     expect(await refusal(observer.request("send", { to: "local/", body: "x" }))).toBe("unauthorized");
     expect(await refusal(observer.request("inbox"))).toBe("unauthorized");
   });
