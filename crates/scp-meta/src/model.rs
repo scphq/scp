@@ -161,6 +161,13 @@ pub enum Entry {
         answer: String,
     },
     Note(String),
+    /// a permission request of `endpoint` the broker did not offer, for `reason`, and how often that came: one entry for the pair
+    Withheld {
+        endpoint: String,
+        reason: String,
+        text: String,
+        count: usize,
+    },
 }
 
 /// a timeline entry; `key` names it while entries before it move or go
@@ -320,8 +327,6 @@ pub struct Model {
     pub clock: u64,
     /// when the last input event of any kind was read (app clock, ms)
     heard: Option<u64>,
-    /// how often each withheld notice came, by its text
-    withheld: HashMap<String, usize>,
     pub approvals: Approvals,
     /// a notice of swarm meta's to send the orchestrator by its endpoint id: permission prompts no longer show here
     pub relay: Option<String>,
@@ -781,25 +786,39 @@ impl Model {
     /// the operator connection's `prompt_withheld`: a permission request of an agent of this tree that the broker did not offer, which
     /// waits in that agent's own Claude Code session
     pub fn withheld(&mut self, params: &Value) {
-        let address = text(&params["endpoint"]["address"])
-            .or_else(|| text(&params["endpoint"]["id"]))
-            .unwrap_or_default();
+        let id = text(&params["endpoint"]["id"]).unwrap_or_default();
+        let address = text(&params["endpoint"]["address"]).unwrap_or_else(|| id.clone());
         let reason = text(&params["reason"]).unwrap_or_default();
         let line = strip_control(&format!(
             "a permission request of {address} waits in its own Claude Code session, not here: {reason}"
         ));
-        // the same notice again replaces its entry with a count, so that a session that keeps asking does not flood the timeline
-        let count = self.withheld.entry(line.clone()).or_insert(0);
-        *count += 1;
-        let again = format!("{line} (");
-        let count = *count;
-        self.timeline.retain(
-            |item| !matches!(&item.entry, Entry::Note(text) if *text == line || text.starts_with(&again)),
-        );
-        self.note(match count {
-            1 => line,
-            n => format!("{line} ({n} times)"),
-        });
+        // the same endpoint's notice for the same reason counts on its entry, which keeps its place, so that a session that keeps asking
+        // does not flood the timeline
+        let same = self
+            .timeline
+            .iter_mut()
+            .rev()
+            .find_map(|item| match &mut item.entry {
+                Entry::Withheld {
+                    endpoint,
+                    reason: why,
+                    text,
+                    count,
+                } if *endpoint == id && *why == reason => Some((text, count)),
+                _ => None,
+            });
+        match same {
+            Some((text, count)) => {
+                *text = line;
+                *count += 1;
+            }
+            None => self.push(Entry::Withheld {
+                endpoint: id,
+                reason,
+                text: line,
+                count: 1,
+            }),
+        }
     }
 
     /// a `prompt_end`: the prompt leaves the dock, saying how it ended
@@ -1725,6 +1744,8 @@ mod tests {
     fn noted(model: &Model) -> String {
         match entries(model).last() {
             Some(Entry::Note(note)) => note.clone(),
+            Some(Entry::Withheld { text, count: 1, .. }) => text.clone(),
+            Some(Entry::Withheld { text, count, .. }) => format!("{text} ({count} times)"),
             other => panic!("no note: {other:?}"),
         }
     }
@@ -2956,7 +2977,13 @@ mod tests {
                 &json!({"endpoint": {"id": "ep_w1", "address": "local/w1\u{1b}[2J"}, "reason": "its cwd is over 256 bytes"}),
             );
         }
-        assert_eq!(noted(&model), format!("{told} (2001 times)"));
+        assert_eq!(
+            entries(&model)
+                .iter()
+                .filter(|entry| matches!(entry, Entry::Withheld { count: 2001, .. }))
+                .count(),
+            1
+        );
         assert_eq!(model.timeline.len(), entries_before);
         assert!(entries(&model).contains(&&Entry::Note("before".into())));
         model.withheld(
@@ -2967,6 +2994,45 @@ mod tests {
             entries_before + 1,
             "another notice has its own entry"
         );
+    }
+
+    #[test]
+    fn withheld_notices_fold_by_endpoint_and_reason_in_place() {
+        let notice = |id: &str, address: &str| json!({"endpoint": {"id": id, "address": address}, "reason": "its cwd is over 256 bytes"});
+        // two endpoints that held one address at different times never share an entry
+        let mut model = operated();
+        model.withheld(&notice("ep_a", "local/build"));
+        model.withheld(&notice("ep_b", "local/build"));
+        assert_eq!(model.timeline.len(), 2);
+        // one endpoint keeps its entry across a rename, its count going up and its address the latest
+        let mut model = operated();
+        model.withheld(&notice("ep_w1", "local/w1"));
+        model.withheld(&notice("ep_w1", "local/renamed"));
+        assert_eq!(model.timeline.len(), 1);
+        assert_eq!(
+            noted(&model),
+            "a permission request of local/renamed waits in its own Claude Code session, not here: its cwd is over 256 bytes (2 times)"
+        );
+        // a cursor on the notice stays on it as the notice repeats under newer entries
+        let mut model = operated();
+        model.withheld(&notice("ep_w1", "local/w1"));
+        let key = model.timeline.back().unwrap().key;
+        model.note("later".into());
+        model.cursor = Some((key, 0));
+        model.withheld(&notice("ep_w1", "local/w1"));
+        assert_eq!(model.cursor, Some((key, 0)));
+        assert!(matches!(
+            model
+                .timeline
+                .iter()
+                .find(|item| item.key == key)
+                .map(|item| &item.entry),
+            Some(Entry::Withheld { count: 2, .. })
+        ));
+        assert!(matches!(
+            model.timeline.back().map(|item| &item.entry),
+            Some(Entry::Note(note)) if note == "later"
+        ));
     }
 
     #[test]

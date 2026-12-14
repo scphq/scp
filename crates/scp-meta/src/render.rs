@@ -247,6 +247,13 @@ fn entry_lines(model: &Model, entry: &Entry, width: usize, orch: &str, max: usiz
             max,
         ),
         Entry::Note(text) => wrap(&format!("! {text}"), width, "  ", max),
+        Entry::Withheld { text, count, .. } => {
+            let text = match count {
+                1 => format!("! {text}"),
+                n => format!("! {text} ({n} times)"),
+            };
+            wrap(&text, width, "  ", max)
+        }
     }
 }
 
