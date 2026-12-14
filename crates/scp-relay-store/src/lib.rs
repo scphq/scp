@@ -282,9 +282,9 @@ pub struct Hold {
     pub review: Option<String>,
 }
 
-/// Clear a bridge's topics flag. Only a previously true flag drops its unread
-/// topic mail and subscriptions. The event gets the machine and both row counts
-/// as its detail and is appended only if at least one row was dropped.
+/// Clear a bridge's topics flag. Drop unread topic mail and subscriptions if
+/// the flag was true or the binding checked in `require_bindings` was a client.
+/// Append the event with the machine and counts only if any rows were dropped.
 #[derive(Debug, Clone)]
 pub struct TopicMailDrop {
     pub state_key: String,

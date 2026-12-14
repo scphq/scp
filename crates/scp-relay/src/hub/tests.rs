@@ -934,8 +934,8 @@ async fn bridge_mail(topics: bool) -> (Arc<Hub>, Grant, String) {
     assert_eq!(result["result"]["changed"], 1, "{result}");
     let rows = hub.store.endpoints(&g.user_id, Some("desk")).await.unwrap();
     let endpoint = rows[0].id.clone();
-    let topic = format!("{}/#news", g.account);
     if topics {
+        let topic = format!("{}/#news", g.account);
         let create = request(
             3,
             "topic_forward",
@@ -944,7 +944,13 @@ async fn bridge_mail(topics: bool) -> (Arc<Hub>, Grant, String) {
         let result = hub.call(&account, &id, create, false).await;
         assert!(result.get("error").is_none(), "{result}");
     }
+    queue_topic_mail(&hub, &g, &endpoint).await;
+    (hub, g, endpoint)
+}
+
+async fn queue_topic_mail(hub: &Hub, g: &Grant, endpoint: &str) {
     let now = crate::now_ms();
+    let topic = format!("{}/#news", g.account);
     let item = format!("{}/#obj.work.1", g.account);
     let ask = json!({"via":item,"obj":{"type":"asked"}});
     for (id, kind, envelope) in [
@@ -966,7 +972,7 @@ async fn bridge_mail(topics: bool) -> (Arc<Hub>, Grant, String) {
                     envelope: envelope.to_string(),
                 },
                 vec![scp_relay_store::NewDelivery {
-                    endpoint: endpoint.clone(),
+                    endpoint: endpoint.into(),
                     expires_at: now + 60_000,
                     state: "{}".into(),
                 }],
@@ -975,7 +981,6 @@ async fn bridge_mail(topics: bool) -> (Arc<Hub>, Grant, String) {
             .await
             .unwrap();
     }
-    (hub, g, endpoint)
 }
 
 async fn topic_drops(hub: &Hub, g: &Grant) -> Vec<Value> {
@@ -1012,25 +1017,49 @@ async fn bridge_hello_without_prior_topics_keeps_mail_on_ten_reconnects() {
 }
 
 #[tokio::test]
+async fn bridge_hello_drops_direct_client_topic_mail_once() {
+    let (hub, g) = fixture().await;
+    let topic = format!("{}/#news", g.account);
+    let claimed = hub
+        .rpc(
+            g.clone(),
+            json!([
+                request(
+                    1,
+                    "hello",
+                    json!({"protocol":"scp/1","machine":"desk","claim":{"handle":"reader"}})
+                ),
+                request(2, "topic_create", json!({"topic":topic}))
+            ]),
+        )
+        .await;
+    assert!(claimed[1].get("error").is_none(), "{claimed}");
+    let endpoint = claimed[0]["result"]["endpoint"]["id"].as_str().unwrap();
+    queue_topic_mail(&hub, &g, endpoint).await;
+    check_topic_drop(&hub, &g, endpoint).await;
+}
+
+#[tokio::test]
 async fn bridge_hello_drops_topic_mail_once_when_topics_stop() {
     let (hub, g, endpoint) = bridge_mail(true).await;
+    bridge_with_topics(&hub, &g, "desk", true).await;
+    check_topic_drop(&hub, &g, &endpoint).await;
+}
+
+async fn check_topic_drop(hub: &Hub, g: &Grant, endpoint: &str) {
     let a = &g.user_id;
     let topic = hub.store.topic(a, "news").await.unwrap().unwrap();
-    bridge_with_topics(&hub, &g, "desk", true).await;
-    assert_eq!(
-        hub.store.deliveries(a, &endpoint, 0).await.unwrap().len(),
-        2
-    );
+    assert_eq!(hub.store.deliveries(a, endpoint, 0).await.unwrap().len(), 2);
     assert_eq!(hub.store.topic_subs(a, &topic.id).await.unwrap().len(), 1);
-    assert!(topic_drops(&hub, &g).await.is_empty());
-    for _ in 0..2 {
-        bridge(&hub, &g, "desk").await;
-        let left = hub.store.deliveries(a, &endpoint, 0).await.unwrap();
+    assert!(topic_drops(hub, g).await.is_empty());
+    for _ in 0..=10 {
+        bridge(hub, g, "desk").await;
+        let left = hub.store.deliveries(a, endpoint, 0).await.unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].message_id, "ask");
         assert!(hub.store.topic_subs(a, &topic.id).await.unwrap().is_empty());
         assert_eq!(
-            topic_drops(&hub, &g).await,
+            topic_drops(hub, g).await,
             [json!({"machine":"desk","deliveries":1,"subscriptions":1})]
         );
     }

@@ -566,12 +566,15 @@ export class FederatedCore extends RelayCore {
     this.changed(ids, before)
   }
 
-  private dropObjectiveMail(ids: string[]): void {
+  private dropObjectiveMail(ids: string[], adopting?: string): void {
     if (!ids.length) return
+    // a direct claim keeps its mail through adoption and the first mirror by the same controller
     this.sql.all(
       `DELETE FROM deliveries WHERE endpoint IN (SELECT value FROM json_each(?))
-      AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL)`,
+      AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM endpoints WHERE id = deliveries.endpoint AND auth = 'account' AND obj_controller = ?)`,
       JSON.stringify(ids),
+      adopting ? this.binder(adopting) : null,
     )
   }
 
@@ -893,11 +896,12 @@ export class FederatedCore extends RelayCore {
     return super.topicScopeRefusal(sender, row, unverified)
   }
 
-  /** Objectives can carry a virtual topic in via even without an obj tag. */
+  /** drops a machine's unread topic deliveries (xinbox too) and topic subscriptions, keeps objectives mail and returns both counts */
   dropTopicMail(machine: string): { deliveries: number; subscriptions: number } {
     const [from, to] = prefixRange(`${machine}/`)
     const endpoints = `SELECT id FROM endpoints WHERE remote >= ? AND remote < ?`
     const deleted = () => one<{ n: number }>(this.sql, `SELECT changes() AS n`)!.n
+    // a virtual item topic in via marks objectives mail even without an obj tag
     this.sql.all(
       `DELETE FROM deliveries WHERE acked_at IS NULL AND endpoint IN (${endpoints})
        AND EXISTS (SELECT 1 FROM messages WHERE id = deliveries.message_id
@@ -1572,7 +1576,7 @@ export class FederatedCore extends RelayCore {
             return row && auth && row.auth !== auth && row.token_hash === null && row.kind === "agent" ? [row.id] : []
           })
           previous = this.changing(ids)
-          this.dropObjectiveMail(ids)
+          this.dropObjectiveMail(ids, auth === "account+bridge" ? machine : undefined)
           if (affected.size) previous.push(...this.objDescendants([...affected]))
         }
         for (const { row } of moves) this.sql.all(`UPDATE endpoints SET remote = NULL WHERE id = ?`, row.id)
@@ -2068,7 +2072,7 @@ export class FederatedCore extends RelayCore {
         ...[...prefixRange(`${machine}/`), ...(endpoint ? [endpoint] : [])],
       )
       this.changed(ids, prior)
-      this.dropObjectiveMail(ids)
+      this.dropObjectiveMail(ids, machine)
       const adopted: { seq: number; endpoint: string }[] = []
       for (const { id } of rows) {
         const unread = this.sql.all<{ seq: number; message_id: string; expires_at: number }>(

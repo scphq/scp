@@ -53,14 +53,15 @@ test("dropping topic mail counts unread publishes from both inboxes and preserve
   const add = (id: string, via: string, obj?: object) => {
     const sent = core.send(core.humanId(), { to: "lab/worker", body: id })
     db.query("UPDATE messages SET via = ?, obj = ? WHERE id = ?").run(via, obj ? JSON.stringify(obj) : null, sent.id)
+    const xid = `x-${id}`
     return core.xinsert({
-      id,
+      id: xid,
       endpoint,
       from_account: "peer",
-      client_id: id,
+      client_id: xid,
       sender: "peer/desk/source",
       message: JSON.stringify({ via, obj }),
-      thread: id,
+      thread: xid,
       grant: null,
       at: START,
       expires_at: START + 60000,
@@ -74,7 +75,7 @@ test("dropping topic mail counts unread publishes from both inboxes and preserve
   add("unread", "peer/#news")
   const dropped = core.dropTopicMail("lab")
   expect(db.query("SELECT body FROM deliveries JOIN messages ON message_id = id ORDER BY seq").values()).toEqual([["read"], ["tagged"], ["virtual"]])
-  expect(db.query("SELECT id FROM xinbox ORDER BY seq").values()).toEqual([["read"], ["tagged"], ["virtual"]])
+  expect(db.query("SELECT id FROM xinbox ORDER BY seq").values()).toEqual([["x-read"], ["x-tagged"], ["x-virtual"]])
   expect(dropped).toEqual({ deliveries: 2, subscriptions: 0 })
 })
 

@@ -544,6 +544,7 @@ impl Transaction {
                 return Err(StoreError::Conflict);
             }
         }
+        let mut was_client = false;
         for (name, binding) in &changes.require_bindings {
             let machine: Option<Machine> = self
                 .one(
@@ -551,6 +552,11 @@ impl Transaction {
                     args![a, name],
                 )
                 .await?;
+            if let Some(drop) = &changes.drop_topic_unread
+                && drop.machine == *name
+            {
+                was_client = machine.as_ref().is_some_and(|m| m.kind == "client");
+            }
             if machine.and_then(|m| m.binding) != *binding {
                 return Err(StoreError::Conflict);
             }
@@ -834,7 +840,7 @@ impl Transaction {
         }
         let mut events = changes.events;
         if let Some(drop) = changes.drop_topic_unread {
-            let (deliveries, subscriptions) = self.drop_topic_unread(a, &drop).await?;
+            let (deliveries, subscriptions) = self.drop_topic_unread(a, &drop, was_client).await?;
             if deliveries > 0 || subscriptions > 0 {
                 let (log, mut event) = drop.event;
                 event.detail = serde_json::json!({
@@ -853,14 +859,19 @@ impl Transaction {
         Ok(())
     }
 
-    async fn drop_topic_unread(&mut self, a: &str, drop: &TopicMailDrop) -> Result<(u64, u64)> {
+    async fn drop_topic_unread(
+        &mut self,
+        a: &str,
+        drop: &TopicMailDrop,
+        was_client: bool,
+    ) -> Result<(u64, u64)> {
         let previous: Option<bool> = self
             .one(
                 "DELETE FROM hub_state WHERE account_id=$1 AND key=$2 RETURNING payload",
                 args![a, &drop.state_key],
             )
             .await?;
-        if previous != Some(true) {
+        if !was_client && previous != Some(true) {
             return Ok((0, 0));
         }
         let endpoints = "SELECT id FROM endpoints WHERE account_id=$1 AND machine=$2";

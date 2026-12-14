@@ -234,6 +234,7 @@ impl AccountHub {
             if topics.is_some() {
                 changes.states.push((state_key, topics));
             } else {
+                // The binding check sees a prior client under the same lock as the topics flag.
                 changes.drop_topic_unread = Some(TopicMailDrop {
                     state_key,
                     machine: machine.into(),

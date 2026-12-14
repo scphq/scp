@@ -29,14 +29,18 @@ async function fixture(
   });
 }
 
-async function objectives(owner: Wire, account: string, worker: Wire) {
+async function assign(owner: Wire, account: string) {
   await owner.result("obj_space_create", { slug: "work", key: "WORK", access: "org_write" });
-  const { id } = await owner.result<{ id: string }>("obj_create", {
+  return owner.result<{ id: string }>("obj_create", {
     space: `${account}/work`,
     kind: "issue",
     title: "decide",
     agent: `${account}/lab/worker`,
   });
+}
+
+async function objectives(owner: Wire, account: string, worker: Wire) {
+  const { id } = await assign(owner, account);
   const via = `${account}/#obj.work.1`;
   const status = await waitFor(() => deliveries(worker).find((d) => d.message.obj?.type === "assigned"), "assignment");
   expect(status).toMatchObject({ endpoint: "lab/worker", message: { kind: "status", via } });
@@ -60,6 +64,30 @@ describe.each(targetNames)("%s hub topic mail on reconnect", (name) => {
   const target = new ProcessTarget(name);
   beforeAll(() => target.start(), 20000);
   afterAll(() => target.stop());
+
+  test("a bridge without topics adopts a direct client's assignment and ask but drops its publish and subscription once", async () => {
+    await fixture(target, async (owner, account, bridge, connect) => {
+      const client = await connect(account);
+      await client.hello({ machine: "lab", claim: { handle: "worker", harness: "cli" } });
+      const topic = `${account}/#news`;
+      await owner.result("topic_create", { topic, open: "org", subscribe: false });
+      await client.result("subscribe", { topic });
+      const sent = await owner.result<{ id: string }>("publish", { topic, body: "news" });
+      const { id } = await assign(owner, account);
+      const ask = await owner.result<{ message: string }>("obj_ask", { item: id, text: "A or B?" });
+      const { messages } = await client.result<{ messages: Delivered["message"][] }>("inbox");
+      expect(messages).toMatchObject([{ id: sent.id, via: topic }, { obj: { type: "assigned" } }, { id: ask.message, obj: { type: "asked" } }]);
+      await client.close();
+
+      for (let i = 0; i <= 10; i++) {
+        const back = await bridge(false);
+        expect(ids(back)).toEqual([messages[1]!.id, ask.message]);
+        expect(await owner.result("topics", { topic })).toMatchObject({ topics: [{ subscribers: 0 }] });
+        expect(await drops(owner)).toEqual([{ machine: "lab", deliveries: 1, subscriptions: 1 }]);
+        await back.close();
+      }
+    });
+  }, 20000);
 
   test("a bridge that never served topics replays its unacked assignment and ask on all ten reconnects", async () => {
     await fixture(target, async (owner, account, bridge) => {

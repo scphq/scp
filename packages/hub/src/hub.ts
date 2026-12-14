@@ -1503,28 +1503,25 @@ export class RelayHub {
       const chats = params.objectives === true && info.capabilities.includes("objectives.chat")
       const chatSources = chats && params.chat_sources === true
       const binding = core.identityTransaction(() => {
+        const droppingTopics = params.topics !== true && this.topicMachine(machine)
         this.bind(machine, conn.grant, "bridge", held)
         if (!held) this.recordBinding(machine, "bridge")
         core.adoptClaimed(machine)
         core.record("bridge", null, machine, { machine })
-        const previous = one<{ topics: number | null; grant_binding: string }>(
-          this.deps.sql,
-          `SELECT topics, grant_binding FROM machines WHERE name = ?`,
-          machine,
-        )!
         this.deps.sql.all(`DELETE FROM hub_chat_sources WHERE machine = ?`, machine)
-        this.deps.sql.all(
-          `UPDATE machines SET topics = ?, objectives = ?, chat_sources = ? WHERE name = ?`,
+        const current = one<{ grant_binding: string }>(
+          this.deps.sql,
+          `UPDATE machines SET topics = ?, objectives = ?, chat_sources = ? WHERE name = ? RETURNING grant_binding`,
           params.topics === true ? 1 : 0,
           params.objectives === true ? 1 : 0,
           chatSources ? conn.id : null,
           machine,
-        )
-        if (previous.topics === 1 && params.topics !== true) {
+        )!
+        if (droppingTopics) {
           const { deliveries, subscriptions } = core.dropTopicMail(machine)
           if (deliveries || subscriptions) core.record("topic_mail_dropped", null, machine, { machine, deliveries, subscriptions })
         }
-        return previous.grant_binding
+        return current.grant_binding
       })
       conn.role = "bridge"
       conn.machine = machine
