@@ -18,7 +18,7 @@ function fixture(mount?: string[]) {
     join(bin, "claude"),
     [
       "#!/bin/sh",
-      `if [ "$1" = agents ]; then cat "${home}/agents.json" 2>/dev/null || echo '[]'; exit 0; fi`,
+      `if [ "$1" = agents ]; then env > "${record}.agents-env"; cat "${home}/agents.json" 2>/dev/null || echo '[]'; exit 0; fi`,
       `printf '%s\\n' "$@" > "${record}.args"`,
       `printf '%s\\n' "$SCP_NAME" "$${CHANNELS_ENV}" "$SCP_GRANT" > "${record}.env"`,
       `env > "${record}.all-env"`,
@@ -35,6 +35,7 @@ function fixture(mount?: string[]) {
     env,
     args: () => readFileSync(`${record}.args`, "utf8"),
     allEnv: () => readFileSync(`${record}.all-env`, "utf8"),
+    agentsEnv: () => readFileSync(`${record}.agents-env`, "utf8"),
     vars: () => readFileSync(`${record}.env`, "utf8"),
   }
 }
@@ -172,11 +173,13 @@ describe("swarm claude", () => {
 
   test("--bg --resume claims the name, grant and parent request the session's mount had, also when the resume forks a new id", async () => {
     const f = fixture(["mcp", "--harness", "claude", "--channels"])
-    const caller = { ...f.env, SCP_NAME: "lead", SCP_GRANT: "krt_lead" }
+    // no wait for the started session to show in claude agents, which this fixture lists as stopped
+    const caller = { ...f.env, SCP_NAME: "lead", SCP_GRANT: "krt_lead", SCP_CLAUDE_BG_CONFIRM_S: "0" }
     await claudeCommand(["--bg", "--name", "w1"], { ...f.env, SCP_GRANT: "krt_w1", SCP_UNDER: "local/lead" }, () => {}, f.home, { out: () => {} })
     const mountOf = () => JSON.parse(readFileSync(join(bgDir(caller), "1a2b3c4d.json"), "utf8")).mcpServers.scp.env
     const lines: string[] = []
     const session = "1a2b3c4d-0000-4000-8000-000000000000"
+    writeFileSync(join(f.home, "agents.json"), JSON.stringify([{ id: "1a2b3c4d", sessionId: session, state: "stopped" }]))
     expect(await claudeCommand(["--bg", "--resume", session], caller, () => {}, f.home, { out: (line) => lines.push(line) })).toBe(0)
     expect(f.args().split("\n").slice(0, 5)).toEqual(["--resume", session, "--bg", "--name", "w1"])
     expect(mountOf()).toEqual({ SCP_NAME: "w1", SCP_GRANT: "krt_w1", SCP_UNDER: "local/lead", SCP_HARNESS_ORIGIN: session })
@@ -204,10 +207,25 @@ describe("swarm claude", () => {
     await claudeCommand(["--bg", "--resume", transcript], { ...caller, SCP_ROOT: "1", SCP_GRANT: "krt_start" }, () => {}, f.home, { out: () => {} })
     expect(mountOf()).toMatchObject({ SCP_NAME: "w2", SCP_GRANT: "krt_w2", SCP_UNDER: "" })
     expect(mountOf().SCP_ROOT).toBeUndefined()
-    // a transcript whose name only starts like the recorded session is another session: the caller's own mount
-    const other = "/home/u/.claude/projects/p/0f0f0f0f-1111-4000-8000-000000000000.jsonl"
-    await claudeCommand(["--bg", "--resume", other], caller, () => {}, f.home, { out: () => {} })
-    expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead" })
+    expect(f.agentsEnv()).not.toContain("SCP_GRANT=")
+    expect(f.agentsEnv()).not.toContain("SCP_ROOT=")
+    // a full id or a transcript whose name only starts like the recorded session, or other text that does, is another session: the caller's own mount
+    for (const other of [
+      "/home/u/.claude/projects/p/0f0f0f0f-1111-4000-8000-000000000000.jsonl",
+      "0f0f0f0f-1111-4000-8000-000000000000",
+      "0f0f0f0f-not-a-session",
+      "0f0f0f0fzzzz",
+    ]) {
+      await claudeCommand(["--bg", "--resume", other], caller, () => {}, f.home, { out: () => {} })
+      expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead" })
+    }
+    // a listing that fails stops the resume rather than giving it the caller's mount
+    writeFileSync(join(f.home, "agents.json"), "not json")
+    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000"]) {
+      await expect(claudeCommand(["--bg", "--resume", target], caller, () => {}, f.home, { out: () => {} })).rejects.toThrow(
+        "cannot tell which background session --resume names",
+      )
+    }
   })
 
   test("--resume of a live background session attaches to it instead of starting a second claude", async () => {

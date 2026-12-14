@@ -206,14 +206,13 @@ function liveAgents(bin: string, env: Env): Agent[] {
 
 /**
  * the name, grant, parent request and root mark the scp mount of the background session `--resume` names ran with, from `<short id>.json`: a resumed
- * session, or a fork of it under a new id, claims them again rather than the caller's
+ * session, or a fork of it under a new id, claims them again rather than the caller's. Anything longer than a short id names a session only by its full
+ * id, given or as a `<id>.jsonl` transcript path, which Claude Code lists under its short id: never by its first characters
  */
 function priorMount(args: string[], env: Env, bin: string): Record<"SCP_NAME" | "SCP_GRANT" | "SCP_UNDER" | "SCP_ROOT", string> | undefined {
   const target = resumeTarget(args) ?? ""
-  // a transcript path names its session by its full id, which Claude Code lists under its short id
-  const path = target.includes("/") || target.endsWith(".jsonl")
   const session = resumedSession(args)
-  const short = path ? listedShort(bin, env, session) : /^[0-9a-f]{8}/.exec(target)?.[0]
+  const short = SHORT_ID.test(target) ? target : session === undefined ? undefined : listedShort(bin, env, session)
   if (!short) return undefined
   try {
     const vars = JSON.parse(readFileSync(join(bgDir(env), `${short}.json`), "utf8"))?.mcpServers?.scp?.env
@@ -256,17 +255,26 @@ function resumeName(args: string[]): string | undefined {
   return target === undefined ? undefined : basename(target).replace(/\.jsonl$/, "")
 }
 
-/** the short id Claude Code lists the background session `session` under, from `claude agents --json --all` */
-function listedShort(bin: string, env: Env, session: string | undefined): string | undefined {
-  if (session === undefined) return undefined
-  const run = spawnSync(bin, ["agents", "--json", "--all"], { env, encoding: "utf8", timeout: 15_000 })
+/**
+ * the short id Claude Code lists the background session `session` under, from `claude agents --json --all` run without the launcher's identity, so that
+ * the caller's grant and root mark never reach it; throws when that listing failed or printed no JSON list
+ */
+function listedShort(bin: string, env: Env, session: string): string | undefined {
+  const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !LAUNCHER_IDENTITY.includes(key)))
+  const run = spawnSync(bin, ["agents", "--json", "--all"], { env: clean, encoding: "utf8", timeout: 15_000 })
+  let listed: unknown
   try {
-    const listed = JSON.parse(run.stdout) as unknown
-    const agent = Array.isArray(listed) ? (listed as Agent[]).find((agent) => agent?.sessionId === session) : undefined
-    return typeof agent?.id === "string" && /^[0-9a-f]{8}$/.test(agent.id) ? agent.id : undefined
+    listed = JSON.parse(run.stdout) as unknown
   } catch {
-    return undefined
+    listed = undefined
   }
+  if (!Array.isArray(listed)) {
+    throw new Error(
+      `${CLI_NAME} claude: cannot tell which background session --resume names (claude agents --json --all failed or printed no JSON list), so it is not resumed under this shell's name and grant`,
+    )
+  }
+  const agent = (listed as Agent[]).find((agent) => agent?.sessionId === session)
+  return typeof agent?.id === "string" && SHORT_ID.test(agent.id) ? agent.id : undefined
 }
 
 /** runs claude with the terminal passed through; resolves with its exit code */
