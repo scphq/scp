@@ -1,26 +1,18 @@
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { ObjectivesClient, type ObjContext, type ObjItemFields, type ObjReviewPolicy, type ObjSpaceSettings } from "@scp-dev/core";
-import { ensureBuilt } from "../../../cli/src/testing/fixtures";
-import { BrokerTarget, brokerTargetEnabled } from "../broker/target";
-import { BrokerWire, violations } from "../broker/wire";
-import { objTargets } from "../environment";
+import type { ObjectivesClient, ObjContext, ObjItemFields, ObjReviewPolicy, ObjSpaceSettings } from "@scp-dev/core";
+import { brokerTargetEnabled } from "../broker/target";
+import { violations } from "../broker/wire";
+import { type Connection, connectTarget, targets } from "./targets";
 
 setDefaultTimeout(30_000);
-const engines = new Set(
-  (objTargets ?? "broker").split(",").flatMap((target) => {
-    const [kind, engine = "ts"] = target.trim().split(":");
-    return kind === "broker" ? [engine] : [];
-  }),
-);
 const required = { mode: "required", reviewer: "human" } as const;
 const none = { mode: "none" } as const;
 const opt = { reviews: true };
 
 let parts: string[];
 let c: ObjectivesClient;
-let wire: BrokerWire;
-let broker: BrokerTarget;
+let connection: Connection;
 
 function space(review?: ObjReviewPolicy, settings: Partial<ObjSpaceSettings> = {}) {
   const tag = crypto.randomUUID().slice(0, 8);
@@ -40,7 +32,7 @@ function gated(call: Promise<unknown>, reason = "review_required") {
 }
 
 function malformed(method: string, params: Record<string, unknown>) {
-  return refused(wire.request(method, params, { unchecked: true }), "invalid_params");
+  return refused(connection.raw(method, params), "invalid_params");
 }
 
 async function pins(item: string) {
@@ -59,43 +51,48 @@ function digest(title: string, body = "", links: [string, string | null][] = [],
     .digest("hex");
 }
 
-async function advertised(engine: string) {
-  ensureBuilt();
-  const probe = new BrokerTarget(engine);
-  let connection: BrokerWire | undefined;
-  try {
-    await probe.start();
-    connection = await BrokerWire.connect(probe.socket);
-    return (await connection.hello({ human: true, tty: true })).capabilities;
-  } finally {
-    await connection?.close();
-    await probe.dispose();
+for (const target of targets) {
+  const [kind, engine = "ts"] = target.split(":");
+  if ((kind === "broker" || kind === "broker-provider") && !brokerTargetEnabled(engine)) {
+    test.skip(`independent review [${target}] requires the selected broker engine`);
+    continue;
   }
-}
-
-for (const engine of engines) {
-  const capabilities = brokerTargetEnabled(engine) ? await advertised(engine) : [];
-  if (engine === "ts")
-    test("the local TypeScript broker advertises independent review", () => {
-      expect(capabilities).toContain("objectives.reviews");
+  const probe = await connectTarget(target);
+  const supported = probe.parts.includes("objectives.reviews");
+  await probe.close();
+  if (kind === "broker" && (engine === "ts" || engine === "ts-node"))
+    test(`[${target}] advertises independent review`, () => {
+      expect(probe.parts).toContain("objectives.reviews");
     });
-  describe.skipIf(!capabilities.includes("objectives.reviews"))(`portable independent review [broker:${engine}]`, () => reviewCases(engine));
+  if (!supported) {
+    test(`[${target}] without objectives.reviews rejects its methods and options`, async () => {
+      const { raw, client, close } = await connectTarget(target);
+      try {
+        for (const method of ["obj_reviews", "obj_review_request", "obj_review_decide"]) await refused(raw(method, {}), "method_not_found");
+        await refused(raw("obj_spaces", opt), "invalid_params");
+        const tag = crypto.randomUUID().slice(0, 8);
+        const { id } = await client.spaceCreate({ slug: `plain-${tag}`, key: `P${tag.toUpperCase()}` });
+        await refused(raw("obj_items", { space: id, filter: "review:requested" }), "invalid_params");
+        await refused(raw("obj_space_update", { space: id, set: { settings: { review: required } }, reason: "Unsupported policy" }), "invalid_params");
+      } finally {
+        await close();
+      }
+    });
+    continue;
+  }
+  describe(`portable independent review [${target}]`, () => reviewCases(target));
 }
 
-function reviewCases(engine: string) {
+function reviewCases(target: string) {
   beforeEach(async () => {
-    broker = new BrokerTarget(engine);
-    await broker.start();
-    wire = await BrokerWire.connect(broker.socket);
-    parts = (await wire.hello({ human: true, tty: true })).capabilities;
-    expect(parts).toContain("objectives");
+    connection = await connectTarget(target, true);
+    ({ parts, client: c } = connection);
+    if (!target.startsWith("provider")) expect(parts).toContain("objectives");
     expect(parts).toContain("objectives.reviews");
     expect(parts).toContain("objectives.wake");
-    c = new ObjectivesClient((method, params) => wire.request(method, params));
   });
   afterEach(async () => {
-    await wire?.close();
-    await broker?.dispose();
+    await connection?.close();
     expect(violations.splice(0)).toEqual([]);
   });
 
@@ -159,7 +156,7 @@ function reviewCases(engine: string) {
     await malformed("obj_space_update", { space: s.id, set, reason: "  " });
     await refused(c.spaceUpdate(s.id, { ...set, name: "Mixed" }, { reason }), "invalid_params");
     await refused(c.batch([{ method: "obj_space_update", params: { space: s.id, set, reason } }]), "invalid_params", { op: 0 });
-    const disable = () => c.spaceUpdate(s.id, set, { reason, client_id: "disable" });
+    const disable = () => c.spaceUpdate(s.id, set, { reason, client_id: `disable-${s.id}` });
     const changed = await disable();
     expect(changed.settings.review).toEqual(none);
     expect(await disable()).toEqual(changed);
