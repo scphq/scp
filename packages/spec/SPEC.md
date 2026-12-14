@@ -3144,6 +3144,8 @@ A broker or hub MAY serve objectives (section 21) from its own storage, its defa
 | `obj_chat_unsend {chat, seq}` | A chat turn could not be sent: its send failed or was refused, or a reviewer refused its hold. |
 | `obj_chat_failed {chat, reason, clean}` | A chat launcher could not start, or exited. |
 
+A provider MUST accept a replay of `obj_ask_sent` for a message it has already registered without changing the original mapping, extending its deadline or reopening an answered ask.
+
 **Sends.**
 
 - An `obj_ask` or `obj_chat_send` result carries `send: {to, address, text, thread, via?, obj?, comment?}`. The host sends it through its ordinary send path, reports it with the host calls above, and drops `send` from what it answers.
