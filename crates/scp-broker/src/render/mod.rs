@@ -153,6 +153,11 @@ impl Host for Live {
         core.lock().await.state.close_prompt(&id, reason);
         None
     }
+
+    async fn withheld(&self, process: String, session: String, why: String) {
+        let core = self.context.core();
+        core.lock().await.state.withhold(&process, &session, &why);
+    }
 }
 
 async fn watch(live: Arc<Live>) {

@@ -59,6 +59,8 @@ pub trait Host: Send + Sync {
     /// a permission prompt for the member whose tool surface holds harness session `session` of harness instance `process`, read
     /// only: Some(allow) once its operator answers in time, else None
     async fn permission(&self, process: String, session: String, fields: Json) -> Option<bool>;
+    /// the permission request of that session was not offered, `why`: the member's operator hears it, as it waits in the session
+    async fn withheld(&self, process: String, session: String, why: String);
 }
 
 /// a hook call's inputs, as the hook binary sent them
@@ -401,10 +403,21 @@ const KNOWN_TOOLS: [&str; 11] = [
     "LS",
 ];
 
-/// whether every number in `value` is an integer within ±(2^53 - 1), which every JSON reader reads the same
-/// a header field the operator can be shown on one line: at most 256 bytes, no control character, no run of spaces
-fn plain(value: &str) -> bool {
-    value.len() <= 256 && !value.chars().any(char::is_control) && !value.contains("  ")
+/// why a header field cannot be shown to the operator on one line, if it cannot: it must be a string of at most 256 bytes, with no
+/// control character and no two spaces in a row
+fn unplain(value: &Value) -> Option<&'static str> {
+    let Some(text) = value.as_str() else {
+        return Some("is not a string");
+    };
+    if text.len() > 256 {
+        Some("is over 256 bytes")
+    } else if text.chars().any(char::is_control) {
+        Some("holds a control character")
+    } else if text.contains("  ") {
+        Some("holds two spaces in a row")
+    } else {
+        None
+    }
 }
 
 /// `mcp__<server>__<tool>`, both names non-empty and free of whitespace and control characters, so none adds a line to the operation's
@@ -417,6 +430,7 @@ fn mcp_tool(name: &str) -> bool {
         .is_some_and(|(server, tool)| clean(server) && clean(tool))
 }
 
+/// whether every number in `value` is an integer within ±(2^53 - 1), which every JSON reader reads the same
 fn exact_numbers(value: &Value) -> bool {
     const MAX_SAFE: u64 = 9_007_199_254_740_991;
     match value {
@@ -480,14 +494,18 @@ pub async fn permission_hook(
     fields.insert("tool_name".into(), json!(tool));
     fields.insert("tool_input".into(), input.clone());
     // a header field that is not plain could draw lines of its own, and one left out would hide where the operation runs: the prompt
-    // is not offered at all
+    // is not offered, and the operator hears that this request waits in the session
     for key in ["cwd", "permission_mode"] {
-        if let Some(value) = text_of(key) {
-            if !plain(value) {
-                return None;
-            }
-            fields.insert(key.into(), json!(value));
+        let Some(value) = payload.get(key) else {
+            continue;
+        };
+        if let Some(why) = unplain(value) {
+            let why = format!("its {key} {why}");
+            host.withheld(process.to_owned(), session.to_owned(), why)
+                .await;
+            return None;
         }
+        fields.insert(key.into(), value.clone());
     }
     let allow = host
         .permission(process.to_owned(), session.to_owned(), fields)

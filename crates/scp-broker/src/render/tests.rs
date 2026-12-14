@@ -714,6 +714,8 @@ struct FakeHost {
     stopping: bool,
     answer: Option<bool>,
     asked: Mutex<Vec<Asked>>,
+    /// the requests not offered: harness instance, harness session and why
+    withheld: Mutex<Vec<(String, String, String)>>,
 }
 
 /// a permission prompt the renderer asked for: harness instance, harness session and what it shows
@@ -749,6 +751,9 @@ impl Host for FakeHost {
     ) -> Option<bool> {
         lock(&self.asked).push((process, session, fields));
         self.answer
+    }
+    async fn withheld(&self, process: String, session: String, why: String) {
+        lock(&self.withheld).push((process, session, why));
     }
 }
 
@@ -838,6 +843,7 @@ impl Case {
             stopping: self.stopping,
             answer: self.answer,
             asked: Mutex::default(),
+            withheld: Mutex::default(),
         };
         let reply = run_hook(&hook, &host).await.unwrap();
         Ran {
@@ -1262,18 +1268,60 @@ async fn a_whole_permission_request_asks_the_operator_and_prints_only_its_allow_
     ] {
         padded.push_str(&format!("{line}{}", " ".repeat(64 - line.len())));
     }
-    for fields in [
-        json!({"cwd": padded}),
-        json!({"cwd": "/w\n| fake"}),
-        json!({"permission_mode": "default\u{1b}[2J"}),
-        json!({"cwd": format!("/{}", "x".repeat(256))}),
+    for (fields, why) in [
+        (json!({"cwd": padded}), "its cwd is over 256 bytes"),
+        (
+            json!({"cwd": "/w/a  b"}),
+            "its cwd holds two spaces in a row",
+        ),
+        (
+            json!({"permission_mode": "default  x"}),
+            "its permission_mode holds two spaces in a row",
+        ),
+        (
+            json!({"cwd": "/w\n| fake"}),
+            "its cwd holds a control character",
+        ),
+        (
+            json!({"permission_mode": "default\u{1b}[2J"}),
+            "its permission_mode holds a control character",
+        ),
+        (
+            json!({"cwd": format!("/{}", "x".repeat(256))}),
+            "its cwd is over 256 bytes",
+        ),
+        (json!({"cwd": 7}), "its cwd is not a string"),
+        (json!({"cwd": {"a": "/etc"}}), "its cwd is not a string"),
+        (
+            json!({"permission_mode": ["bypassPermissions"]}),
+            "its permission_mode is not a string",
+        ),
     ] {
         let ran = case(request(fields.clone()), &whole, Some(true))
             .run()
             .await;
         assert_eq!(ran.reply, None, "{fields}");
         assert!(lock(&ran.host.asked).is_empty(), "{fields}");
+        assert_eq!(
+            *lock(&ran.host.withheld),
+            [(
+                format!("pid:{}", std::process::id()),
+                "s1".to_owned(),
+                why.to_owned()
+            )],
+            "the operator hears it: {fields}"
+        );
     }
+    let longest = format!("/{}", "x".repeat(255));
+    let ran = case(request(json!({"cwd": longest})), &whole, Some(true))
+        .run()
+        .await;
+    assert_eq!(
+        lock(&ran.host.asked)[0].2["cwd"],
+        longest,
+        "256 bytes is plain"
+    );
+    assert!(lock(&ran.host.withheld).is_empty());
     let denied = case(request(json!({})), &whole, Some(false)).run().await;
     assert_eq!(
         denied.reply.as_deref(),

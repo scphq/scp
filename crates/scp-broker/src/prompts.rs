@@ -275,6 +275,23 @@ impl State {
         Some((id, waiting))
     }
 
+    /// a permission request of harness session `session` of harness instance `process` that its hook did not offer, `why`: the
+    /// operator of the member the session is bound to hears it, as the request waits in the session's own dialog
+    pub fn withhold(&self, process: &str, session: &str, why: &str) {
+        let Some(endpoint) = self.bound(process, session) else {
+            return;
+        };
+        let Some(operator) = self.approvals().member_of(&endpoint) else {
+            return;
+        };
+        let endpoint = json!({"id": endpoint, "address": self.addresses.get(&endpoint)});
+        self.tell(
+            operator,
+            "prompt_withheld",
+            json!({"endpoint": endpoint, "reason": why}),
+        );
+    }
+
     /// the prompt ended unanswered; its operator hears it when it was still open
     pub fn close_prompt(&self, id: &str, reason: &str) {
         let closed = self.approvals().prompts.remove(id);
@@ -713,6 +730,27 @@ mod tests {
         for id in ["ep_fork", "ep_w1"] {
             assert_eq!(f.state.approvals().member_of(id), None, "{id}");
         }
+    }
+
+    #[test]
+    fn a_withheld_request_of_a_members_session_is_told_to_its_operator_alone() {
+        let mut f = fixture();
+        let _ = methods(&mut f.notes);
+        f.state.withhold("p1", "s1", "its cwd is over 256 bytes");
+        let told = f.notes.try_recv().unwrap();
+        assert_eq!(told["method"], "prompt_withheld");
+        assert_eq!(
+            told["params"],
+            json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "reason": "its cwd is over 256 bytes"})
+        );
+        f.state.withhold("p1", "s2", "its cwd is over 256 bytes");
+        f.state.unmember(&["ep_lead"], "takeover");
+        let _ = methods(&mut f.notes);
+        f.state.withhold("p1", "s1", "its cwd is over 256 bytes");
+        assert!(
+            methods(&mut f.notes).is_empty(),
+            "no surface holds s2, and ep_lead is no member any more"
+        );
     }
 
     #[test]

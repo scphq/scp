@@ -773,6 +773,18 @@ impl Model {
         self.dock_at.get_or_insert(id);
     }
 
+    /// the operator connection's `prompt_withheld`: a permission request of an agent of this tree that the broker did not offer, which
+    /// waits in that agent's own Claude Code session
+    pub fn withheld(&mut self, params: &Value) {
+        let address = text(&params["endpoint"]["address"])
+            .or_else(|| text(&params["endpoint"]["id"]))
+            .unwrap_or_default();
+        let reason = text(&params["reason"]).unwrap_or_default();
+        self.note(format!(
+            "a permission request of {address} waits in its own Claude Code session, not here: {reason}"
+        ));
+    }
+
     /// a `prompt_end`: the prompt leaves the dock, saying how it ended
     pub fn prompt_end(&mut self, id: &str, reason: &str) {
         let Some(prompt) = self.prompts.iter().find(|p| p.id == id).cloned() else {
@@ -2887,6 +2899,19 @@ mod tests {
             model.prompts.is_empty(),
             "closing the operator withdrew them"
         );
+    }
+
+    #[test]
+    fn a_withheld_request_is_a_note_of_where_it_waits() {
+        let mut model = operated();
+        model.withheld(
+            &json!({"endpoint": {"id": "ep_w1", "address": "local/w1\u{1b}[2J"}, "reason": "its cwd is over 256 bytes"}),
+        );
+        assert_eq!(
+            noted(&model),
+            "a permission request of local/w1[2J waits in its own Claude Code session, not here: its cwd is over 256 bytes"
+        );
+        assert!(model.prompts.is_empty());
     }
 
     #[test]

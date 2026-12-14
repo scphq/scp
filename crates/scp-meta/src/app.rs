@@ -689,6 +689,7 @@ pub async fn run<B: Backend>(
                     }
                     Some("prompt") => model.prompt(&params["prompt"]),
                     Some("member_end") => model.member_end(params),
+                    Some("prompt_withheld") => model.withheld(params),
                     Some("prompt_end") => model.prompt_end(
                         params["id"].as_str().unwrap_or_default(),
                         params["reason"].as_str().unwrap_or_default(),

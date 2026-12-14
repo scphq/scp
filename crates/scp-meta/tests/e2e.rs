@@ -1082,6 +1082,18 @@ async fn permission_of(
     pid: u32,
     input: Value,
 ) -> String {
+    permission_in(socket, home, session, pid, "default", input).await
+}
+
+/// `permission_of` with `mode` as its permission mode
+async fn permission_in(
+    socket: PathBuf,
+    home: PathBuf,
+    session: &str,
+    pid: u32,
+    mode: &str,
+    input: Value,
+) -> String {
     let client = Client::connect(&socket).await.unwrap();
     let mut hello = Map::new();
     hello.insert("observe".into(), json!(true));
@@ -1093,7 +1105,7 @@ async fn permission_of(
     let home = home.to_string_lossy().into_owned();
     let params = json!({
         "args": ["claude", "PermissionRequest", "--whole"],
-        "payload": {"hook_event_name": "PermissionRequest", "session_id": session, "cwd": home, "permission_mode": "default", "tool_name": "Bash", "tool_input": input},
+        "payload": {"hook_event_name": "PermissionRequest", "session_id": session, "cwd": home, "permission_mode": mode, "tool_name": "Bash", "tool_input": input},
         "env": {"CLAUDECODE": "1", "SCP_SESSION": session, "HOME": home},
         "origin": origin, "ends": origin + 3500, "ppid": 1, "harness_pid": pid,
         "procs": [{"pid": pid, "ppid": 1, "start": "conformance", "args": "claude", "comm": "claude"}],
@@ -1229,6 +1241,31 @@ fn a_permission_prompt_opened_for_review_shows_whole_and_only_then_ctrl_t_allows
         assert_eq!(asked.await.unwrap(), DENY);
         meta.shows(&["the broker accepted your deny of Bash for local/lead"])
             .await;
+        meta.quit().await;
+    });
+}
+
+/// a header field the broker cannot show on one line: no prompt, the hook prints nothing, and meta says where the request waits
+#[test]
+fn a_request_whose_header_is_not_plain_waits_in_its_session_and_meta_says_so() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let (meta, _lead, _proxy) = approving(&relay).await;
+        let asked = permission_in(
+            relay.socket(),
+            relay.home.clone(),
+            "perm",
+            999991,
+            "default  x",
+            json!({"command": "ls"}),
+        );
+        assert_eq!(asked.await, "");
+        meta.shows(&[
+            "a permission request of local/lead waits in its own",
+            "its permission_mode holds two spa",
+            "needs you (0) · approvals on",
+        ])
+        .await;
         meta.quit().await;
     });
 }
