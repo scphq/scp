@@ -294,14 +294,14 @@ impl Core {
             .filter(|_| flag(params, "steer"))
             .map_or(StopSignal::Release, StopSignal::Steer);
         self.finish_stop(&me, signal).await?;
+        let owned = hook.transient.then(now_ms);
         self.store
             .all(
-                "UPDATE endpoints SET prompts = COALESCE(prompts, 0) + 1, pushes = 0 WHERE id = ?",
-                &[SqlValue::Text(endpoint.into())],
+                "UPDATE endpoints SET prompts = COALESCE(prompts, 0) + 1, pushes = 0, hook_owned = COALESCE(?, hook_owned) WHERE id = ?",
+                &[owned.map_or(SqlValue::Null, SqlValue::Int), sv(endpoint)],
             )
             .await?;
-        self.turn_runs(endpoint, hook.transient.then(now_ms))
-            .await?;
+        self.turn_runs(endpoint, owned).await?;
         self.settle(endpoint).await?;
         self.state.wake(endpoint);
         let row = self.must_endpoint(endpoint).await?;
@@ -1630,6 +1630,14 @@ impl Core {
         };
         if own && agent.is_none() {
             self.report_hook(&me, &hook, reported, kind == "session_end")
+                .await?;
+        }
+        if own && agent.is_none() && hook.transient {
+            self.store
+                .all(
+                    "UPDATE endpoints SET hook_owned = ? WHERE id = ?",
+                    &[SqlValue::Int(now), sv(id)],
+                )
                 .await?;
         }
         if own && agent.is_none() && kind == "tool" {

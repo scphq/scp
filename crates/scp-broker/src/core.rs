@@ -20,6 +20,7 @@ pub type SharedCore = Arc<Mutex<Core>>;
 const TICKET_HOLD_S: i64 = 180;
 
 pub struct Core {
+    pub(crate) started: i64,
     pub store: Arc<dyn Storage>,
     pub endpoints: crate::endpoints::Endpoints,
     pub limits: Limits,
@@ -94,6 +95,7 @@ impl Core {
         let runners = Arc::new(crate::runners::Service::from_env(&policy_file));
         let obj = crate::objectives::Obj::new(store.clone(), paths.dir.clone());
         let mut core = Self {
+            started: now_ms(),
             store,
             endpoints,
             limits,
@@ -911,6 +913,7 @@ impl Core {
         };
         let store_for_obj = store.clone();
         Ok(Some(Self {
+            started: self.started,
             store,
             endpoints,
             limits: self.limits.clone(),

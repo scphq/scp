@@ -8,6 +8,8 @@ pub type ConnectionId = u64;
 #[derive(Clone, Default)]
 pub(crate) struct SurfaceSessions {
     pub(crate) ids: HashMap<String, HashSet<String>>,
+    pub(crate) counted_wakers: HashSet<String>,
+    pub(crate) process_keys: HashMap<String, HashSet<String>>,
     pub(crate) draining: HashSet<String>,
 }
 
@@ -317,6 +319,16 @@ impl State {
             }
             if !c.counts_presence() || c.mode != Mode::Agent {
                 continue;
+            }
+            if c.waker == c.endpoint {
+                sessions.counted_wakers.extend(c.endpoint.iter().cloned());
+            }
+            if let (Some(id), Some(key)) = (&c.endpoint, &c.caller_key) {
+                sessions
+                    .process_keys
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(key.clone());
             }
             if let (Some(id), Some(session)) = (
                 &c.endpoint,

@@ -21,6 +21,28 @@ async function poll<T>(peer: BrokerWire, recipient: BrokerWire, address: string,
 }
 
 brokerSuite("broker delivery", (start) => {
+  test("list shows delivery notes only for hook inboxes without a live push route", async () => {
+    const broker = await start();
+    const viewer = await broker.human();
+    const session = { process: `pid:${process.pid}:conformance`, session: "main" };
+    const hook = await broker.hook({ handle: "root", ...session });
+    const child = await broker.hook({ handle: "root", ...session, subagent: { id: "aceb553c19f223c70", type: "Explore" } });
+    const list = async () => (await viewer.request<{ endpoints: { id: string; delivery_note?: string }[] }>("list")).endpoints;
+    const rows = await list();
+    expect(rows.find((row) => row.id === hook.hello.endpoint!.id)?.delivery_note).toBe("no_push");
+    expect(rows.find((row) => row.id === child.hello.endpoint!.id)?.delivery_note).toBe("no_push");
+    for (const method of ["snapshot", "peers"]) expect(JSON.stringify(await viewer.request(method))).not.toContain("delivery_note");
+    const root = await broker.agent("root", "claude-code", {}, session);
+    expect(root.id).toBe(hook.hello.endpoint!.id);
+    await root.request("wake", { via: "channels" });
+    const connected = await list();
+    for (const id of [root.id, child.hello.endpoint!.id]) {
+      const row = connected.find((e) => e.id === id);
+      expect(row).toMatchObject({ wake: "channels" });
+      expect(row).not.toHaveProperty("delivery_note");
+    }
+  });
+
   test("a send reports the recipient's own waker, active hooks, next prompt or idle subagent's root", async () => {
     const broker = await start();
     const sender = await broker.agent("sender");

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import type { Envelope, PeekResult } from "./protocol"
 import {
   clock,
+  deliveryNoteText,
   depthText,
   peerPresenceText,
   presenceText,
@@ -14,6 +15,17 @@ import {
   wrapMessage,
   wrapPeek,
 } from "./render"
+
+test("delivery notes give one remedy and leave the released presence and wake columns alone", () => {
+  const remedy = "no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+  expect(deliveryNoteText("no_push")).toBe(remedy)
+  expect(deliveryNoteText("possible_split")).toBe(`possible split, ${remedy}`)
+  expect(deliveryNoteText("unattended")).toBe("unread mail, no push and no hook for over an hour: check this session; restarting its MCP server restores push")
+  expect(deliveryNoteText(undefined)).toBe("")
+  const old = { kind: "agent", presence: "idle", wake: null } as const
+  const newer = { ...old, delivery_note: "possible_split" }
+  expect([presenceText(newer), wakeText(newer)]).toEqual([presenceText(old), wakeText(old)])
+})
 
 test("peer wake suffixes", () => {
   expect(peerPresenceText({ presence: "idle", wake_note: "split", wake_on: "local/tool" })).toBe("idle (turn, wake on local/tool)")

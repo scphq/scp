@@ -502,7 +502,7 @@ impl Core {
         Ok(Some(if offline { "offline" } else { "running" }))
     }
 
-    fn has_push(row: &Row, declined: bool) -> bool {
+    pub(crate) fn has_push(row: &Row, declined: bool) -> bool {
         (optional_ms(row, "wakers") > 0 && wake_of(row).is_some())
             || (!declined
                 && (text(row, "hibernate").is_some()

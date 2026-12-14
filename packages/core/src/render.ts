@@ -173,6 +173,13 @@ export function wakeText(e: Pick<EndpointView, "kind" | "wake">): string {
   return e.wake && e.wake !== "none" ? e.wake : "turn"
 }
 
+export function deliveryNoteText(note: EndpointView["delivery_note"]): string {
+  if (note === "unattended") return "unread mail, no push and no hook for over an hour: check this session; restarting its MCP server restores push"
+  if (note !== "no_push" && note !== "possible_split") return ""
+  const remedy = "no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+  return note === "possible_split" ? `possible split, ${remedy}` : remedy
+}
+
 export function peerPresenceText(peer: Pick<PeerView, "presence" | "wake_note" | "wake_on">): string {
   if (peer.wake_note === "split") return `${peer.presence} (turn, ${peer.wake_on ? `wake on ${peer.wake_on}` : "split"})`
   if (peer.wake_note === "no_tool_surface") return `${peer.presence} (turn, no MCP)`
@@ -191,7 +198,8 @@ export function clock(at: number | string): string {
  * a sent message's recipients as lines, one each: when it read the message, else when a background hook delivered it, else when a hook or
  * channel showed it, else unread
  */
-export function receiptLines(receipts: Pick<MessageReceipts, "recipients" | "age_s">): string[] {
+export function receiptLines(receipts: Pick<MessageReceipts, "recipients" | "age_s">, endpoints: EndpointView[] = []): string[] {
+  const notes = new Map(endpoints.filter((e) => e.delivery_note).map((e) => [e.address, deliveryNoteText(e.delivery_note)]))
   const pending = receipts.age_s === undefined ? "unread" : `not shown yet (sent ${receipts.age_s}s ago)`
   return receipts.recipients.map((r) => {
     const state = r.read_at
@@ -201,7 +209,8 @@ export function receiptLines(receipts: Pick<MessageReceipts, "recipients" | "age
         : r.shown_at
           ? `shown by a hook at ${clock(r.shown_at)}`
           : pending
-    return `${r.address}: ${state}`
+    const note = !r.read_at && !r.delivered_at && !r.shown_at && notes.get(r.address)
+    return `${r.address}: ${state}${note ? `  ${note}` : ""}`
   })
 }
 
