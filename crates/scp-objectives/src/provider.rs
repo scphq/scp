@@ -150,6 +150,13 @@ pub enum ObjProviderFrame {
     },
 }
 
+/// The private host methods negotiated for one provider home (Appendix I).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderOps {
+    pub version: u8,
+    pub home: String,
+}
+
 /// Where the host keeps the provider's event cursor durably.
 pub trait CursorStore: Send + Sync {
     fn get(&self) -> Option<String>;
@@ -189,6 +196,12 @@ impl Drop for Subscription {
 #[async_trait]
 pub trait ObjectivesProvider: Send + Sync {
     fn name(&self) -> String;
+    fn destination(&self) -> String {
+        self.name()
+    }
+    fn provider_ops(&self) -> Option<ProviderOps> {
+        None
+    }
     /// the optional parts it serves
     fn capabilities(&self) -> Vec<String>;
     /// its limits, reported in `hello` beside the host's
@@ -274,6 +287,127 @@ mod http {
     struct Started {
         parts: Vec<String>,
         limits: Map<String, Value>,
+        ops: Option<ProviderOps>,
+    }
+
+    fn safe_integer(value: &Value) -> Option<i64> {
+        let n = value.as_f64()?;
+        (n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0).then_some(n as i64)
+    }
+
+    fn identifier<'a>(value: &'a Value, prefix: &str) -> Option<&'a str> {
+        let id = value.as_str()?;
+        let hex = id.strip_prefix(prefix)?;
+        (hex.len() == 32 && hex.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+            .then_some(id)
+    }
+
+    fn binding(value: Option<&Value>) -> Result<Option<ProviderOps>, RelayError> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let invalid =
+            || RelayError::new(ErrorCode::Unavailable, "invalid provider_ops advertisement");
+        if safe_integer(&value["version"]).ok_or_else(invalid)? != 1 {
+            return Ok(None);
+        }
+        let home = identifier(&value["home"], "h_").ok_or_else(invalid)?;
+        Ok(Some(ProviderOps {
+            version: 1,
+            home: home.to_owned(),
+        }))
+    }
+
+    fn nonempty(v: &Value) -> bool {
+        v.as_str().is_some_and(|s| !s.is_empty())
+    }
+
+    fn valid_send(ask: bool, value: &Value) -> bool {
+        let out = &value["result"];
+        let Some(result) = out.as_object() else {
+            return false;
+        };
+        let Some(expires) = value["expires_at"].as_str() else {
+            return false;
+        };
+        if expires.as_bytes().get(10) != Some(&b'T')
+            || !expires.ends_with('Z')
+            || scp_core::protocol::parse_timestamp(expires).is_none()
+        {
+            return false;
+        }
+        let duplicate = result.get("duplicate");
+        let send = result.get("send");
+        let size = result.len() - duplicate.is_some() as usize - send.is_some() as usize;
+        if ask {
+            if !nonempty(&out["ask"]["id"]) || out.get("answer") != Some(&Value::Null) {
+                return false;
+            }
+        } else if safe_integer(&out["seq"]).is_none_or(|n| n < 1) {
+            return false;
+        }
+        let repeated = duplicate == Some(&Value::Bool(true));
+        if duplicate.is_some() && !repeated {
+            return false;
+        }
+        let stored = match value["state"].as_str() {
+            Some("legacy") if repeated && value.get("op_id") == Some(&Value::Null) => {
+                send.is_none()
+            }
+            Some("planned" | "stored") if identifier(&value["op_id"], "s_").is_some() => {
+                value["state"] == "stored"
+            }
+            _ => return false,
+        };
+        if stored {
+            if !repeated || send.is_some() {
+                return false;
+            }
+            if !ask {
+                return size == 2 && nonempty(&out["id"]);
+            }
+            if nonempty(&out["message"]) {
+                return size == 4 && out["pending"] == true;
+            }
+            return size == 5
+                && out.get("message") == Some(&Value::Null)
+                && out["pending"] == false
+                && (out["held"] == true || nonempty(&out["error"]));
+        }
+        let Some(send) = send else {
+            return false;
+        };
+        nonempty(&send["to"])
+            && (send.get("address") == Some(&Value::Null) || nonempty(&send["address"]))
+            && nonempty(&send["text"])
+            && nonempty(&send["thread"])
+            && if ask {
+                size == 3 && send["comment"] == out["ask"]["id"] && out["pending"] == true
+            } else {
+                size == 1
+            }
+    }
+
+    fn valid_answer(method: &str, params: &Map<String, Value>, answer: &Value) -> bool {
+        match method {
+            "provider_send" => {
+                valid_send(params.get("method").is_some_and(|v| v == "obj_ask"), answer)
+            }
+            "provider_idem_store" => {
+                let expected = if params.get("result") == Some(&Value::Null) {
+                    "forgotten"
+                } else {
+                    "stored"
+                };
+                answer.as_object().is_some_and(|v| v.len() == 1)
+                    && (answer["status"] == "stale" || answer["status"] == expected)
+            }
+            "provider_grant_map" => answer.get("mapping").is_some_and(|m| {
+                m.is_null()
+                    || (nonempty(&m["item"]) && nonempty(&m["short_id"]) && nonempty(&m["address"]))
+            }),
+            _ => true,
+        }
     }
 
     struct HttpInner {
@@ -427,9 +561,11 @@ mod http {
                         Some(Value::Array(_)) => Map::new(),
                         _ => return Err(not_json()),
                     };
+                    let ops = binding(body.get("provider_ops"))?;
                     let parts = match body.get("capabilities") {
                         Some(Value::Array(parts)) => parts
                             .iter()
+                            .filter(|p| p.as_str() != Some("provider_ops"))
                             .filter_map(|p| p.as_str().map(str::to_owned))
                             .collect(),
                         _ => Vec::new(),
@@ -442,7 +578,7 @@ mod http {
                             .collect(),
                         _ => Map::new(),
                     };
-                    Ok(Started { parts, limits })
+                    Ok(Started { parts, limits, ops })
                 })
                 .await
         }
@@ -463,6 +599,14 @@ mod http {
     impl ObjectivesProvider for HttpObjectivesProvider {
         fn name(&self) -> String {
             format!("http {}", self.inner.origin)
+        }
+
+        fn destination(&self) -> String {
+            self.inner.base.clone()
+        }
+
+        fn provider_ops(&self) -> Option<ProviderOps> {
+            self.inner.started.get()?.ops.clone()
         }
 
         fn capabilities(&self) -> Vec<String> {
@@ -492,7 +636,21 @@ mod http {
             params: Map<String, Value>,
         ) -> Result<Value, RelayError> {
             let inner = &self.inner;
-            inner.start().await?;
+            let started = inner.start().await?;
+            let private = matches!(
+                method,
+                "provider_send" | "provider_idem_store" | "provider_grant_map"
+            );
+            if private
+                && started.ops.as_ref().is_none_or(|ops| {
+                    params.get("home").and_then(Value::as_str) != Some(ops.home.as_str())
+                })
+            {
+                return Err(RelayError::new(
+                    ErrorCode::Unavailable,
+                    "the provider binding changed",
+                ));
+            }
             let timeout = inner.timeout + wait_of(&params);
             let id = inner.next_id.fetch_add(1, Ordering::Relaxed) + 1;
             let body =
@@ -538,12 +696,22 @@ mod http {
                 return Err(rpc_error(
                     error,
                     "the objectives provider refused the call",
-                    |c| PROVIDER_ERROR_CODES.contains(&c),
+                    |c| {
+                        PROVIDER_ERROR_CODES.contains(&c)
+                            && !(private && c == ErrorCode::MethodNotFound)
+                    },
                     ErrorCode::Unavailable,
                     Some(500),
                 ));
             }
-            Ok(body.get("result").cloned().unwrap_or(Value::Null))
+            let result = body.get("result").cloned().unwrap_or(Value::Null);
+            if private && !valid_answer(method, &params, &result) {
+                return Err(RelayError::new(
+                    ErrorCode::Unavailable,
+                    "invalid provider operation answer",
+                ));
+            }
+            Ok(result)
         }
 
         async fn sync_principals(

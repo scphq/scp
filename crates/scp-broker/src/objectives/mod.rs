@@ -8,6 +8,8 @@ mod engine;
 mod external;
 pub(crate) mod grants;
 mod host;
+mod provider_grants;
+mod provider_sends;
 mod sql;
 #[cfg(test)]
 mod tests;
@@ -29,6 +31,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tokio::time::Instant;
 
+pub use calls::ProviderAsk;
 pub(crate) use calls::{
     execute, obj_topic, org_obj_topic, org_subscription, provider_subscription,
 };
@@ -625,7 +628,7 @@ pub struct Obj {
     pub(crate) dir: PathBuf,
     pub(crate) shared: OnceLock<Weak<Mutex<Core>>>,
     retry_armed: bool,
-    /// the `(caller, client_id)` of asks and chat turns whose send is in progress on the local engine
+    /// In-flight `(caller, client_id)` pairs for local and v1 provider asks and chat turns.
     pub(crate) sending: Shared<HashSet<(String, String)>>,
     ask_attempts: external::Attempts,
 }
@@ -1296,6 +1299,9 @@ impl Core {
                 .is_some_and(|bridge| bridge.grant_visible(spend, row));
             return Ok(shown.then_some(objective));
         }
+        if text(row, "obj_provider").is_some() && !self.obj_provider_visible(row) {
+            return Ok(None);
+        }
         if self.obj.external.is_some() {
             return Ok(Some(objective));
         }
@@ -1434,36 +1440,16 @@ impl Core {
                 .or_else(|| text(&row, "handle"))
                 .unwrap_or("worker");
             if let Some(external) = self.obj.external.clone() {
-                let clear_spend = async {
-                    if text(&row, "obj_spend").is_some() {
-                        self.store
-                            .all(
-                                "UPDATE endpoints SET objective = NULL, obj_spend = NULL
-                                 WHERE id = ?",
-                                &[s(endpoint)],
-                            )
-                            .await?;
-                    }
-                    Ok::<_, RpcError>(())
-                };
-                let mut job = json!({"granter": issuer, "endpoint": endpoint, "objective": spec,
-                    "title": title, "client_id": format!("grant:{endpoint}")});
-                if !org_parent && let Some(item) = &granter_item {
-                    job["granter_item"] = json!(item);
-                }
-                if writer().is_some() {
-                    self.obj_savepoint(async {
-                        clear_spend.await?;
-                        self.obj_job_add("obj_grant_map", &job, 0).await?;
-                        locked(&outbox).jobs = true;
-                        Ok(())
-                    })
-                    .await?;
-                } else {
-                    clear_spend.await?;
-                    external.map_grant(self.obj.core(), job);
-                }
-                return Ok(());
+                return self
+                    .obj_queue_provider_grant(
+                        external,
+                        grant,
+                        &granter,
+                        &row,
+                        spec,
+                        granter_item.filter(|_| !org_parent),
+                    )
+                    .await;
             }
             let caller = if text(&granter, "kind") == Some("agent") {
                 ObjCaller {
@@ -1494,7 +1480,8 @@ impl Core {
                 if mapped.is_object() {
                     self.store
                         .all(
-                            "UPDATE endpoints SET objective = ?, obj_spend = NULL WHERE id = ?",
+                            "UPDATE endpoints SET objective = ?, obj_spend = NULL,
+                             obj_provider = NULL WHERE id = ?",
                             &[s(mapped.to_string()), s(endpoint)],
                         )
                         .await?;

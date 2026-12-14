@@ -121,6 +121,7 @@ pub struct Origin<'a> {
     pub objectives: bool,
     /// the item topic and event supplied by the host
     pub obj_tag: Option<(Option<&'a str>, &'a Value)>,
+    pub provider_ask: Option<&'a crate::objectives::ProviderAsk<'a>>,
 }
 
 /// a send's or publish's own fields, checked
@@ -370,13 +371,24 @@ impl Core {
 
     /// a status message from the relay itself, into the human inbox unless `to` names another endpoint
     pub async fn notice(&self, body: &str, to: Option<&Row>) -> Result<(), RpcError> {
+        if let Some(endpoint) = self.insert_notice(body, to).await? {
+            self.state.wake(&endpoint);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn insert_notice(
+        &self,
+        body: &str,
+        to: Option<&Row>,
+    ) -> Result<Option<String>, RpcError> {
         let system = self.by_handle("_relay").await?;
         let target = match to {
             Some(row) => Some(row.clone()),
             None => self.by_handle("_human").await?,
         };
         let (Some(system), Some(target)) = (system, target) else {
-            return Ok(());
+            return Ok(None);
         };
         let now = now_ms();
         let id = new_id("msg", now);
@@ -386,8 +398,7 @@ impl Core {
         ]).await?;
         let to = text(&target, "id").unwrap_or("").to_owned();
         self.insert_delivery(&id, &to, expires).await?;
-        self.state.wake(&to);
-        Ok(())
+        Ok(Some(to))
     }
 
     /// the newest spawn grant `sender` issued for `handle` that no harness joined yet, while it may still be: unspent, unrevoked, unexpired
@@ -992,7 +1003,8 @@ impl Core {
         .to_string();
         let (via, obj) = origin.obj_tag.unzip();
         let obj = obj.filter(|o| !o.is_null()).map(Value::to_string);
-        let result = crate::store::transaction(self.store.clone(), async {
+        let mut notice = None;
+        let (result, registration) = crate::store::transaction(self.store.clone(), async {
             self.store.all("INSERT INTO messages (id,thread,reply_to,kind,from_ep,to_addr,body,mime,data_class,attachments,hop,created_at,expires_at,sender_tty,require_reply,link_parent,via,obj) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", &[
                 string(&id), string(&thread), parent.as_ref().and_then(|p| text(p,"id")).map_or(SqlValue::Null, string), string(kind), string(from), string(&to), string(body), string(&mime), string(data_class), string(&attachments_json), SqlValue::Int(hop), SqlValue::Int(now), SqlValue::Int(expires),
                 sender_tty.map_or(SqlValue::Null, SqlValue::Int),
@@ -1065,12 +1077,29 @@ impl Core {
             if let Some(auth) = origin.link {
                 self.audit("adopt_request", Some(from), Some(&id), json!({"by": address(&sender), "auth": auth, "target": addressed[0], "parent": address(&sender)})).await?;
             }
+            let registration = match origin.provider_ask {
+                Some(ask) => Some((ask, ask.queue(self, &id).await?)),
+                None => None,
+            };
             for recipient in &recipients {
-                self.detect_ping_pong(&sender, recipient, now).await?;
+                if registration.is_some() {
+                    if let Some(human) = self.ping_pong_notice(&sender, recipient, now).await? {
+                        notice = Some(human);
+                    }
+                } else {
+                    self.detect_ping_pong(&sender, recipient, now).await?;
+                }
             }
-            Ok::<_, RpcError>(sent)
+            Ok::<_, RpcError>((sent, registration))
         })
-        .await?;
+        .await
+        .map_err(|error| origin.provider_ask.map_or(error, |ask| ask.rolled_back()))?;
+        if let Some((ask, job)) = registration {
+            ask.committed(id, job);
+        }
+        if let Some(human) = notice {
+            self.state.wake(&human);
+        }
         for recipient in &recipients {
             if let Some(id) = text(recipient, "id") {
                 self.delivered(id).await;

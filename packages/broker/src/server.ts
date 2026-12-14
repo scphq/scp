@@ -504,6 +504,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         return supplied ? (supplied.get(pid) ?? undefined) : (options.startOf ?? startedAt)(pid, expected)
       },
     })
+    if (testHook(options.env ?? process.env, "SCP_TEST_ASK_REGISTER_FAULT") === "crash") {
+      const add = core.objJobAdd.bind(core)
+      core.objJobAdd = (kind, payload, delay) => {
+        if (kind === "obj_ask_sent" && typeof (payload as { message?: unknown })?.message === "string") process.exit(86)
+        return add(kind, payload, delay)
+      }
+    }
     core.migrate()
     launches = new ChatLaunches(
       db,

@@ -340,11 +340,6 @@ impl Core {
             "hibernate" => self.hibernate_rpc(conn, params).await,
             "holds" | "hold_show" | "hold_release" | "hold_refuse" => {
                 let result = self.review_hold(conn, method, params).await?;
-                if method == "hold_release"
-                    && let Some(id) = params.get("id").and_then(Value::as_str)
-                {
-                    Box::pin(self.obj_hold_released(id, &result)).await?;
-                }
                 if method == "hold_refuse"
                     && let Some(id) = params.get("id").and_then(Value::as_str)
                 {

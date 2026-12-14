@@ -5,29 +5,17 @@ use scp_broker::{
     core::Core,
     paths::Paths,
     proto::Limits,
-    store::{SqlValue, Storage, schema::migrate, sqlite::SqliteStore},
+    store::{SqlValue, sqlite::SqliteStore},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 async fn fixture() -> (Core, std::path::PathBuf) {
-    fixture_with_schema(None).await
-}
-
-async fn fixture_with_schema(setup: Option<&str>) -> (Core, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("scp-identity-{:032x}", rand::random::<u128>()));
     tokio::fs::create_dir(&dir)
         .await
         .expect("temporary directory");
     let paths = Paths::new(dir.clone());
-    if let Some(setup) = setup {
-        let store = SqliteStore::open(&paths.database).expect("seed store");
-        migrate(&store, scp_broker::core::now_ms())
-            .await
-            .expect("base schema");
-        store.all(setup, &[]).await.expect("shared schema");
-        store.close().await.expect("close seed store");
-    }
     let core = Core::new(
         Arc::new(SqliteStore::open(&paths.database).expect("store")),
         Limits::default(),
@@ -3022,18 +3010,18 @@ async fn shared_provider_and_bridge_bindings_keep_the_pair_split_until_settled()
             "UPDATE endpoints SET obj_spend = NULL",
         ),
         (
-            Some("ALTER TABLE endpoints ADD COLUMN obj_provider TEXT"),
+            None,
             r#"UPDATE endpoints SET obj_provider = '{"op_id":"op_1"}' WHERE id = 'b'"#,
             "UPDATE endpoints SET obj_provider = NULL",
         ),
         (
-            Some("ALTER TABLE endpoints ADD COLUMN obj_provider TEXT"),
+            None,
             r#"UPDATE endpoints SET objective = '{"item":"obj_1","short_id":"W-1","address":"local/work/W-1"}',
                obj_provider = '{"op_id":"op_1","target":"desk","home":"work","holder":"worker"}' WHERE id = 'b'"#,
             "UPDATE endpoints SET objective = NULL",
         ),
         (
-            Some("ALTER TABLE grants ADD COLUMN obj_provider TEXT"),
+            None,
             "INSERT INTO grants (token_hash, issuer, under, created_at, expires_at, obj_provider)
              VALUES ('hash', 'a', 'a', 1, 9000000000000, '{}')",
             "UPDATE grants SET expires_at = 1",
@@ -3073,7 +3061,10 @@ async fn shared_provider_and_bridge_bindings_keep_the_pair_split_until_settled()
             "DELETE FROM obj_host_state",
         ),
     ] {
-        let (mut core, dir) = fixture_with_schema(setup).await;
+        let (mut core, dir) = fixture().await;
+        if let Some(setup) = setup {
+            core.store.all(setup, &[]).await.expect("shared schema");
+        }
         let token = seed_split(&core).await;
         core.store.all(pending, &[]).await.expect("shared binding");
         let tool = assert_host_split(&mut core, &token).await;
@@ -3126,6 +3117,13 @@ async fn a_legacy_mapping_keeps_its_granter_split_before_the_first_retry() {
         json!({"name":"worker","objective":{"item":"local/work/W-1","kind":"issue"}}),
     )
     .await;
+    core.store
+        .all(
+            "UPDATE grants SET obj_provider = NULL WHERE issuer = 'a'",
+            &[],
+        )
+        .await
+        .expect("pre-upgrade grant");
     hello(
         &mut core,
         json!({"claim":{"handle":"worker","harness":"codex","grant":grant["token"]}}),
