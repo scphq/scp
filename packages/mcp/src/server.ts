@@ -632,7 +632,6 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
         const current = bound ?? options.claim
         const joined = options.membership?.(current.session ?? "") ?? {}
         const claim = "handle" in joined && joined.handle ? { ...current, handle: joined.handle } : current
-        if (client && !client.closed) await reportToolCall(client)
         const next = await options.connect()
         try {
           const hello = await next.hello({ transient: true, claim, join: { ...(name ? { handle: name } : {}), ...(under ? { under } : {}) } })

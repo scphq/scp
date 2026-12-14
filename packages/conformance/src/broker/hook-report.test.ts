@@ -38,26 +38,36 @@ brokerSuite("broker hook reports", (start) => {
     expect(await subject.request(method)).toEqual({});
   });
 
-  test("status and list name a marked root even when other roots are folded", async () => {
+  test("status groups marked roots under one action and list keeps each note inline", async () => {
     const broker = await start();
     const subject = await broker.agent("subject", "codex", {}, claim());
-    await subject.request(method);
-    for (const verb of ["status", "list"]) {
+    const another = await broker.agent("another", "codex", {}, { session: "env:another", process: harnessKey() });
+    const run = (verb: string) => {
       const result = Bun.spawnSync([process.execPath, "--no-env-file", cli, verb], { env: broker.target.env, stdin: "ignore" });
       expect(result.exitCode, result.stderr.toString()).toBe(0);
-      expect(result.stdout.toString()).toMatch(/local\/subject .*no swarm hook reported/);
-    }
+      return result.stdout.toString();
+    };
+    expect(run("status")).not.toContain("no swarm hook reported");
+    await subject.request(method);
+    await another.request(method);
+    const action = 'Run `codex` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the swarm hooks in /hooks).';
+    const status = run("status");
+    expect(status).toContain(`\nno swarm hook reported:\n  local/another\n  local/subject\n${action}\n`);
+    expect(status.split(action)).toHaveLength(2);
+    const list = run("list");
+    for (const name of ["subject", "another"]) expect(list).toMatch(new RegExp(`local/${name} .*no swarm hook reported`));
+    expect(list).not.toContain(action);
   });
 
   test("a rendered prompt before the shim counts even without an activity row", async () => {
     const broker = await start();
     await hookRpc(
       broker,
-      ["claude"],
+      ["codex"],
       { hook_event_name: "UserPromptSubmit", session_id: "one", prompt: "go", cwd: broker.target.home },
-      { ...broker.target.env, CLAUDECODE: "1", CLAUDE_PID: String(process.pid), SCP_SESSION: "subject", SCP_NAME: "subject" },
+      { ...broker.target.env, CODEX_THREAD_ID: "one", SCP_SESSION: "subject", SCP_NAME: "subject" },
     );
-    const subject = await broker.agent("subject", "claude-code", {}, { session: "env:subject", process: harnessKey(), harness_session: "one" });
+    const subject = await broker.agent("subject", "codex", {}, { ...claim(), harness_session: "one" });
     expect(await subject.request(method)).toEqual({});
     expect(await row(subject, subject.id)).not.toHaveProperty("hook_note");
     expect((await subject.request("snapshot")).activity).toEqual([]);
@@ -85,6 +95,45 @@ brokerSuite("broker hook reports", (start) => {
         expect(await row(resumed, agent.id)).not.toHaveProperty("hook_note");
       }
     }
+  });
+
+  test("a restarted shim with its launch thread honors the hook's new thread", async () => {
+    const broker = await start();
+    const identity = { ...claim(), harness_session: "one" };
+    const subject = await broker.agent("subject", "codex", {}, identity);
+    expect(await subject.request(method)).toEqual(marked);
+    const first = await broker.hook(identity);
+    await first.request("event", { kind: "session_end", session_id: "one" });
+    const second = await broker.hook({ ...identity, harness_session: "two" });
+    await second.request("event", { kind: "session_start", session_id: "two" });
+    await broker.restart();
+    const shim = await broker.wire();
+    const { session, process, harness_session } = identity;
+    expect((await shim.hello({ resume: subject.hello.token, session, process, harness_session, instance: "shim" })).endpoint?.id).toBe(subject.id);
+    expect(await shim.request(method)).toEqual({});
+    expect(await row(shim, subject.id)).not.toHaveProperty("hook_note");
+    const current = await broker.hook({ ...identity, harness_session: "two" });
+    await current.request("event", { kind: "session_end", session_id: "two" });
+    expect(await refusal(shim.request(method))).toBe("unauthorized");
+  });
+
+  test("a session changed by another broker cannot inherit the prior tool report", async () => {
+    const broker = await start();
+    const subject = await broker.agent("subject", "codex", {}, claim());
+    expect(await subject.request(method)).toEqual(marked);
+    await broker.target.stop();
+    await broker.closeWires();
+    const db = new Database(join(broker.target.dir, "relay.db"), { readwrite: true });
+    try {
+      db.query("UPDATE endpoints SET session = ?, session_key = ? WHERE id = ?").run("env:next", "env:next", subject.id);
+    } finally {
+      db.close();
+    }
+    await broker.target.start();
+    const resumed = await broker.wire();
+    expect((await resumed.hello({ resume: subject.hello.token, process: harnessKey(), session: "env:next" })).endpoint?.id).toBe(subject.id);
+    expect(await row(resumed, subject.id)).not.toHaveProperty("hook_note");
+    expect(await resumed.request(method)).toEqual(marked);
   });
 
   test("a released client stays unmarked through ordinary traffic and long idle", async () => {
@@ -143,9 +192,10 @@ brokerSuite("broker hook reports", (start) => {
     await own.request("event", { kind: "session_end", session_id: "one" });
     expect(await row(subject, subject.id)).not.toHaveProperty("hook_note");
     expect(await refusal(subject.request(method))).toBe("unauthorized");
+    expect(await refusal(subject.request(method, { endpoint: subject.id }, { unchecked: true }))).toBe("unauthorized");
   });
 
-  test("the broker accepts only a binding's own report and skips harnesses without hooks", async () => {
+  test("the broker accepts only a binding's own report and marks neither pi nor claude-code", async () => {
     const broker = await start();
     const subject = await broker.agent("subject", "codex", {}, claim());
     const other = await broker.agent("other", "pi");
@@ -153,8 +203,23 @@ brokerSuite("broker hook reports", (start) => {
       expect(await refusal(reader.request(method))).toBe("unauthorized");
     }
     expect(await refusal(subject.request(method, { endpoint: other.id }, { unchecked: true }))).toBe("invalid_params");
-    expect(await other.request(method)).toEqual({});
-    expect(await row(other, other.id)).not.toHaveProperty("hook_note");
+    for (const unsupported of [other, await broker.agent("claude", "claude-code")]) {
+      expect(await unsupported.request(method)).toEqual({});
+      expect(await row(unsupported, unsupported.id)).not.toHaveProperty("hook_note");
+    }
+    expect(await row(subject, subject.id)).not.toHaveProperty("hook_note");
+  });
+
+  test("only a full binding can be marked, and a bare hook of that pid clears it", async () => {
+    const broker = await start();
+    const bare = `pid:${process.pid}`;
+    const weak = await broker.agent("weak", "codex", {}, { process: bare, session: "env:weak" });
+    expect(await weak.request(method)).toEqual({});
+    expect(await row(weak, weak.id)).not.toHaveProperty("hook_note");
+    const subject = await broker.agent("subject", "codex", {}, claim());
+    expect(await subject.request(method)).toEqual(marked);
+    const hook = await broker.hook({ ...claim(), process: bare });
+    await hook.request("prompted");
     expect(await row(subject, subject.id)).not.toHaveProperty("hook_note");
   });
 });

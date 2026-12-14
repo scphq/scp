@@ -429,6 +429,47 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     }
   })
 
+  test.skipIf(native)("relay_join waits for a stalled report only on the joined binding", async () => {
+    const ready = Promise.withResolvers<void>()
+    const stalled = Promise.withResolvers<void>()
+    const calls: string[] = []
+    let first: RelayClient | undefined
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      first ??= client
+      const hello = client.hello.bind(client)
+      client.hello = async (params) => {
+        const result = await hello(params)
+        if (params.join) {
+          calls.push("join")
+          first!.close()
+        }
+        return result
+      }
+      const request = client.request.bind(client)
+      client.request = (async (method: string, params?: object) => {
+        if (method === "whoami") ready.resolve()
+        if (method === "first_tool_call") {
+          calls.push(client === first ? "before" : "after")
+          return stalled.promise
+        }
+        return request(method, params)
+      }) as RelayClient["request"]
+      return client
+    }
+    const proc = "pid:4344:fixture"
+    const s = shim(broker, { handle: "join-once", session: proc, claim: { process: proc }, connect, extra: { heartbeatMs: 50 } })
+    try {
+      await ready.promise
+      expect(textOf(await s.call("relay_join"))).toContain("joined the relay")
+      expect(calls).toEqual(["join", "after"])
+    } finally {
+      stalled.resolve()
+      s.close()
+      await s.done
+    }
+  })
+
   test("relay_join under links the session below that agent", async () => {
     const orch = await RelayClient.connect(broker.socket)
     await orch.hello({ claim: { handle: "mcp-orch", harness: "codex" } })

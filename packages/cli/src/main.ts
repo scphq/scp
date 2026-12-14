@@ -1912,8 +1912,13 @@ export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: b
         .join(", ")}`,
     )
   }
-  for (const e of counted.filter((e) => e.hook_note === "no_hook_reported").sort((a, b) => a.address.localeCompare(b.address)))
-    out(`  ${e.address}  ${hookNoteText(e)}`)
+  const missing = counted.filter((e) => e.hook_note === "no_hook_reported").sort((a, b) => a.address.localeCompare(b.address))
+  if (missing.length) {
+    out()
+    out(`no ${CLI_NAME} hook reported:`)
+    for (const e of missing) out(`  ${e.address}`)
+    out(`Run \`codex\` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the ${CLI_NAME} hooks in /hooks).`)
+  }
   const stuck = counted.filter((e) => e.status?.state === "waiting" || e.status?.state === "blocked").sort((a, b) => a.address.localeCompare(b.address))
   if (stuck.length) {
     out()

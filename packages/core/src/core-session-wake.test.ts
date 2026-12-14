@@ -2824,7 +2824,7 @@ test("zone an admitted subagent event rechecks the caller without triggering rep
   expect(row(a).hook_ended).toBeNull()
 })
 
-test("only installed harnesses show a missing hook, independently of wake and restart grace", () => {
+test("only codex shows a missing hook, independently of wake and restart grace", () => {
   const { core, clock } = setup()
   for (const name of ["claude-code", "codex", "grok", "agy", "kimi", "opencode", "muse", "pi", "cli"]) {
     const { endpoint, token } = core.claim({ handle: name, harness: name, session: `env:${name}`, process: processKey })
@@ -2833,7 +2833,7 @@ test("only installed harnesses show a missing hook, independently of wake and re
     clock.now += 3 * 86400_000
     expect(view()).not.toHaveProperty("hook_note")
     core.firstToolCall(endpoint.id)
-    const expected = name === "pi" || name === "cli" ? undefined : "no_hook_reported"
+    const expected = name === "codex" ? "no_hook_reported" : undefined
     expect(view().hook_note).toBe(expected)
     core.disconnect(endpoint.id)
     expect(view()).not.toHaveProperty("hook_note")
@@ -2855,7 +2855,7 @@ test("only accepted primary transient reports clear the mark, and a new process 
   core.event(id, { kind: "tool" })
   core.event(id, { kind: "tool", agent: "child" }, own)
   core.event(id, { kind: "tool", session_id: "another" }, own)
-  core.event(id, { kind: "tool" }, { transient: true, process: "pid:123" })
+  core.event(id, { kind: "tool" }, { transient: true, process: "pid:456" })
   core.prompted(id, { ...own, process: "pid:456:child" })
   expect(note()).toBe("no_hook_reported")
   core.event(id, { kind: "session_start", session_id: "one" }, own)
@@ -2888,14 +2888,135 @@ test("an in-process session change resets both reports and a hook-only claim is 
   expect(core.firstToolCall(id)).toEqual({ hook_note: "no_hook_reported" })
 })
 
+test("bare process or session keys never collect receipts", () => {
+  for (const [process, key] of [
+    ["pid:123", session],
+    [processKey, "pid:123"],
+    ["pid:123", "pid:123"],
+  ] as const) {
+    const { core, row } = setup()
+    const { id } = core.claim({ ...hook, harness: "codex", process, session: key }).endpoint
+    expect(core.firstToolCall(id)).toEqual({})
+    expect(core.prompted(id, { transient: true, process: processKey })).toBe(true)
+    expect(row(id)).toMatchObject({ tool_reported: 0, hook_reported: 0 })
+    expect(core.list().find((e) => e.id === id)).not.toHaveProperty("hook_note")
+  }
+})
+
+test("a bare hook process can report for a full key of the same pid", () => {
+  for (const key of [session, processKey]) {
+    const { core, row } = setup()
+    const claim = { ...hook, harness: "codex", session: key }
+    const { id } = core.claim(claim).endpoint
+    expect(core.firstToolCall(id)).toEqual({ hook_note: "no_hook_reported" })
+    core.claim(claim, { transient: true })
+    const bare = { ...claim, process: "pid:123", session: key === processKey ? "pid:123" : key }
+    expect(core.claim(bare, { transient: true }).endpoint.id).toBe(id)
+    const reportEpoch = core.reportEpoch(id, bare, undefined, true)
+    expect(reportEpoch).toBe(row(id).report_epoch)
+    core.prompted(id, { transient: true, process: bare.process, reportEpoch })
+    expect(row(id)).toMatchObject({ process: processKey, session: key, hook_reported: 1 })
+    expect(core.firstToolCall(id)).toEqual({})
+  }
+})
+
+test("a hook thread survives stale shim claims, resumes and tool calls", () => {
+  for (const reconnect of ["claim", "resume"]) {
+    const { core, row } = setup()
+    const claim = { ...hook, harness: "codex", harness_session: "one" }
+    const {
+      endpoint: { id },
+      token,
+    } = core.claim(claim)
+    const own = { transient: true, process: processKey }
+    core.firstToolCall(id)
+    core.event(id, { kind: "session_end", session_id: "one" }, own)
+    core.event(id, { kind: "session_start", session_id: "two" }, own)
+    const epoch = core.reportEpoch(id)
+    core.disconnect(id)
+    const current = reconnect === "claim" ? core.claim(claim).endpoint : core.resume(token!, claim)
+    expect(current.id).toBe(id)
+    expect(row(id)).toMatchObject({ report_epoch: epoch, report_session: "two", tool_reported: 0, hook_reported: 1 })
+    expect(core.firstToolCall(id, epoch, "one")).toEqual({})
+    expect(row(id)).toMatchObject({ report_session: "two", tool_reported: 1, hook_reported: 1 })
+    core.event(id, { kind: "session_end", session_id: "two" }, { ...own, reportEpoch: epoch })
+    expect(row(id)).toMatchObject({ report_session: null, tool_reported: 0, hook_reported: 0 })
+  }
+})
+
+test.each(["new", "launch"])("a handle return carries the hook receipt without adopting its harness session or transcript (shim %s)", (thread) => {
+  const { core, row } = setup()
+  const { id } = core.claim({ ...hook, process: "pid:456:old", session: "env:old" }).endpoint
+  core.event(id, { kind: "tool", session_id: "old", transcript_path: "/work/old.jsonl" })
+  core.disconnect(id)
+  const early = core.claim({ ...hook, handle: "early" }, { transient: true }).endpoint
+  core.event(early.id, { kind: "session_start", session_id: "new", transcript_path: "/work/new.jsonl" }, { transient: true, process: processKey })
+  expect(row(early.id)).toMatchObject({ hook_reported: 1, harness_session: "new", harness_transcript: "/work/new.jsonl" })
+  expect(core.claim({ ...hook, harness_session: thread }).endpoint.id).toBe(id)
+  expect(row(id)).toMatchObject({ hook_reported: 1, report_session: "new", harness_session: "old", harness_transcript: "/work/old.jsonl" })
+  expect(row(early.id)).toMatchObject({ hook_reported: 0, harness_session: null, harness_transcript: null })
+})
+
+test("a foreign binding change retires both receipts on resume or claim", () => {
+  for (const reconnect of ["resume", "claim"]) {
+    for (const reported of [false, true]) {
+      const { core, row, sql } = setup()
+      const claim = { ...hook, harness: "codex", harness_session: "one" }
+      const {
+        endpoint: { id },
+        token,
+      } = core.claim(claim)
+      const epoch = core.reportEpoch(id)
+      core.firstToolCall(id)
+      if (reported) core.prompted(id, { transient: true, process: processKey })
+      core.resetConnections()
+      const next = { ...claim, session: "env:next" }
+      sql.all("UPDATE endpoints SET session = ? WHERE id = ?", next.session, id)
+      expect(core.list().find((e) => e.id === id)).not.toHaveProperty("hook_note")
+      const current = reconnect === "claim" ? core.claim(next).endpoint : core.resume(token!, next)
+      expect(current.id).toBe(id)
+      expect(row(id)).toMatchObject({ tool_reported: 0, hook_reported: 0 })
+      expect(core.list().find((e) => e.id === id)).not.toHaveProperty("hook_note")
+      expect(refusal(() => core.firstToolCall(id, epoch))).toBe("unauthorized")
+      expect(core.firstToolCall(id)).toEqual({ hook_note: "no_hook_reported" })
+    }
+  }
+})
+
+test("a foreign process change invalidates receipts even when the session key is reused", () => {
+  const { core, row, sql } = setup()
+  const { endpoint, token } = core.claim({ ...hook, harness: "codex" })
+  expect(core.firstToolCall(endpoint.id)).toEqual({ hook_note: "no_hook_reported" })
+  core.resetConnections()
+  sql.all("UPDATE endpoints SET process = 'pid:456:next' WHERE id = ?", endpoint.id)
+  core.resume(token!, { session, process: "pid:456:next" })
+  expect(row(endpoint.id)).toMatchObject({ tool_reported: 0, hook_reported: 0, report_key: null })
+  expect(core.list().find((e) => e.id === endpoint.id)).not.toHaveProperty("hook_note")
+})
+
+test("a dead process takeover rejects the previous epoch on the taking hook", () => {
+  const { core, row, clock } = setup()
+  const { id } = core.claim({ ...hook, harness: "codex" }).endpoint
+  const next = { transient: true, process: "pid:456:next" }
+  const reportEpoch = row(id).report_epoch
+  core.firstToolCall(id)
+  clock.alive = false
+  expect(core.prompted(id, { ...next, reportEpoch })).toBe(true)
+  expect(row(id)).toMatchObject({ process: next.process, report_epoch: reportEpoch + 1, hook_reported: 0, tool_reported: 0 })
+  core.prompted(id, { ...next, reportEpoch: core.reportEpoch(id) })
+  expect(row(id).hook_reported).toBe(1)
+})
+
 test("migration never infers receipts from presence or stored session ids", () => {
   const { core, db, row } = setup()
-  const { id } = core.claim(hook).endpoint
-  core.claim(hook, { transient: true })
+  const claim = { ...hook, harness: "codex" }
+  const { id } = core.claim(claim).endpoint
+  core.claim(claim, { transient: true })
   core.event(id, { kind: "tool", session_id: "one" })
-  for (const column of ["tool_reported", "hook_reported", "report_session", "report_epoch"]) db.exec(`ALTER TABLE endpoints DROP COLUMN ${column}`)
+  for (const column of ["tool_reported", "hook_reported", "report_key", "report_session", "report_epoch"])
+    db.exec(`ALTER TABLE endpoints DROP COLUMN ${column}`)
   core.migrate()
-  expect(row(id)).toMatchObject({ tool_reported: 0, hook_reported: 0, report_session: null, report_epoch: 0, harness_session: "one" })
+  expect(row(id)).toMatchObject({ tool_reported: 0, hook_reported: 0, report_key: null, report_session: null, report_epoch: 0, harness_session: "one" })
   expect(core.firstToolCall(id)).toEqual({ hook_note: "no_hook_reported" })
   core.migrate()
   expect(row(id).tool_reported).toBe(1)
@@ -2918,7 +3039,7 @@ test("a spawn exit retires the receipts and invalidates the old connection", () 
 
 test("a local report stays off remote, draining and conflicting views", () => {
   const { core, db } = setup()
-  const { id } = core.claim({ ...hook, harness_session: "one" }).endpoint
+  const { id } = core.claim({ ...hook, harness: "codex", harness_session: "one" }).endpoint
   core.firstToolCall(id)
   const live = new Map<string, SessionPresence>([[id, { connections: 1, sessions: ["one"], wakers: 0 }]])
   const note = () => core.snapshot({}, live).endpoints.find((e) => e.id === id)?.hook_note
@@ -2934,11 +3055,10 @@ test("a local report stays off remote, draining and conflicting views", () => {
   expect(note()).toBeUndefined()
 })
 
-test("the same session in a new thread does not reuse either receipt", () => {
+test("an unconfirmed shim thread can change on resume", () => {
   const { core, row } = setup()
   const { endpoint, token } = core.claim({ ...hook, harness: "codex", harness_session: "one" })
   const epoch = core.reportEpoch(endpoint.id)
-  core.prompted(endpoint.id, { transient: true, process: processKey, harnessSession: "one" })
   core.firstToolCall(endpoint.id)
   core.disconnect(endpoint.id)
   core.resume(token!, { session, process: processKey, harness_session: "two" })
@@ -2953,7 +3073,8 @@ test("a repaired binding brings its tool report to the hook endpoint", () => {
   expect(repair().merge?.survivor).toBe(b)
   expect(row(a).tool_reported).toBe(0)
   expect(row(b)).toMatchObject({ tool_reported: 1, hook_reported: 0 })
-  expect(core.firstToolCall(b)).toEqual({ hook_note: "no_hook_reported" })
+  expect(core.firstToolCall(b)).toEqual({})
   core.prompted(b, { transient: true, process: processKey })
+  expect(row(b)).toMatchObject({ tool_reported: 1, hook_reported: 1 })
   expect(core.firstToolCall(b)).toEqual({})
 })

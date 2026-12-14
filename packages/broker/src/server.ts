@@ -1841,8 +1841,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           (s.data.surface && superseded.has(s.data.surface.instance))
         )
           throw new RelayError("unauthorized", "only the current agent session reports its tool calls")
-        if (Object.keys(params).length) throw new RelayError("invalid_params", "first_tool_call takes no parameters")
-        return core.firstToolCall(me, s.data.reportEpoch, s.data.harnessSession)
+        return core.firstToolCall(me, s.data.reportEpoch, s.data.harnessSession, params)
       }
       case "whoami":
         return s.data.transient ? core.whoami(me) : { ...core.whoami(me), ...core.peekState(me), ...core.linkPendingOf(me) }
