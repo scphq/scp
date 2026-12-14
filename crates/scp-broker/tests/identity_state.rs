@@ -1234,6 +1234,85 @@ async fn subagent_claim_clears_only_duplicate_live_bindings() {
 }
 
 #[tokio::test]
+async fn subagent_offer_requires_done_and_a_waker_of_the_current_root() {
+    let (mut core, dir) = fixture().await;
+    let mut claim = json!({
+        "handle":"root", "harness":"codex", "session":"λ".repeat(124), "process":process()
+    });
+    let (root, owner) = hello(&mut core, json!({"claim":claim})).await;
+    let (other, same) = hello(
+        &mut core,
+        json!({"claim":{"handle":"root","exact":true,"lineage":[process()]},"self":[process()]}),
+    )
+    .await;
+    assert_eq!(owner["endpoint"]["id"], same["endpoint"]["id"]);
+    let (peer, _) = hello(&mut core, json!({"claim":{"handle":"peer"}})).await;
+    for conn in [root, peer] {
+        call(&mut core, conn, "wake", json!({"via":"channels"})).await;
+    }
+    claim["subagent"] = json!({"id":"child-1234"});
+    let (hook, child) = hello(&mut core, json!({"transient":true,"claim":claim})).await;
+    let address = &child["endpoint"]["address"];
+    call(&mut core, hook, "status", json!({"state":"working"})).await;
+    let sent = call(
+        &mut core,
+        root,
+        "send",
+        json!({"to":address,"body":"follow up"}),
+    )
+    .await;
+    let offer = json!({"offer":true});
+    assert_eq!(
+        call(&mut core, root, "inbox", offer.clone()).await["messages"],
+        json!([])
+    );
+    call(&mut core, hook, "status", json!({"state":"done"})).await;
+    for conn in [other, peer] {
+        assert_eq!(
+            call(&mut core, conn, "inbox", offer.clone()).await["messages"],
+            json!([])
+        );
+    }
+    assert_eq!(
+        call(&mut core, root, "inbox", json!({})).await["messages"],
+        json!([])
+    );
+    let page = call(&mut core, root, "inbox", offer.clone()).await;
+    let message = &page["messages"][0];
+    assert_eq!(message["id"], sent["id"]);
+    assert_eq!(
+        message["for"],
+        json!({"address":address,"subagent":"child-1234"})
+    );
+    assert!(message.get("relation").is_none());
+    let seqs = json!([message["seq"]]);
+    let shown = call(
+        &mut core,
+        root,
+        "injected",
+        json!({"seqs":seqs,"hold":page["hold"]}),
+    )
+    .await;
+    assert_eq!(shown["injected"], 1);
+    core.store
+        .all("UPDATE deliveries SET offered_until = 0", &[])
+        .await
+        .expect("expire hold");
+    let again = call(&mut core, root, "inbox", offer).await;
+    assert_eq!(again["messages"], json!([]));
+    assert_eq!(again["hold"], Value::Null);
+    assert_eq!(
+        call(&mut core, root, "ack", json!({"seqs":seqs})).await["acked"],
+        0
+    );
+    let resumed = call(&mut core, hook, "inject", json!({})).await;
+    assert_eq!(resumed["unread"], 1);
+    assert_eq!(resumed["messages"], json!([]));
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
 async fn resume_clears_duplicate_memory_only_after_restoring_the_key() {
     use scp_broker::core::text;
     let (mut core, dir) = fixture().await;
