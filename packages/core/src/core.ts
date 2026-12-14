@@ -1093,7 +1093,7 @@ export class RelayCore {
     if (!messageColumns.includes("choice")) this.sql.all(`ALTER TABLE messages ADD COLUMN choice TEXT`)
     if (!messageColumns.includes("answered_at")) this.sql.all(`ALTER TABLE messages ADD COLUMN answered_at INTEGER`)
     this.sql.all(`CREATE INDEX IF NOT EXISTS messages_open_decisions ON messages (id) WHERE decision IS NOT NULL AND answered_at IS NULL`)
-    migrateObjectives(this.sql, this.objHome() === "local")
+    migrateObjectives(this.sql, this.sqliteReviewGuards())
     const endpointColumns = this.sql.all<{ name: string }>(`PRAGMA table_info(endpoints)`).map((c) => c.name)
     if (!endpointColumns.includes("session")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN session TEXT`)
     if (!endpointColumns.includes("hook_seen")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN hook_seen INTEGER`)
@@ -7366,7 +7366,7 @@ export class RelayCore {
    * and its hook presence ends, as at a session_end; a grant no one spent is revoked. Either way the actor gets the handback, the worker's
    * `output` (its last terminal output) framed with the exit as one unread message ({@link handback}), naming as not applied the `unapplied`
    * steers spawn took ({@link spawnSteers}) but could not hand the worker, and the tail of its `stderr` when it never joined, exited
-   * non-zero or left no output. A harness that never `started` (its spawn reported why) hands nothing back. The grant's issuer or an ancestor of that endpoint only
+   * non-zero or left no output. A harness that never `started` (its spawn reported why) hands nothing back. The grant's issuer or an ancestor of that endpoint only, and only for a spawn grant
    */
   spawnExit(
     actor: ScopeActor,
@@ -7402,6 +7402,7 @@ export class RelayCore {
     const me = this.actorRow(actor)
     return this.tx(() => {
       const { grant, spender } = this.spawnGrant(me, p.grant)
+      if (grant.spawn !== 1) throw new RelayError("not_found", "no such spawn grant")
       const now = this.now()
       const spawner = this.byId(grant.issuer) ?? me
       if (!spender && run > 1) return { joined: false, name: grant.name, endpoint: null, handback: null, spawner: spawner.id }
@@ -9934,14 +9935,20 @@ export class RelayCore {
   static readonly OBJ_RETRY_MS = 1000
   private readonly objFailures = new WeakMap<object, { attempts: number; countedAt: number }>()
 
-  private objIdentityChanged(endpoints: string[]): void {
-    if (!endpoints.length || this.objHome() !== "local") return
+  protected objIdentityChanged(endpoints: string[]): void {
+    if (!endpoints.length || !this.objReviews()) return
     this.objIdentityRevision++
     const events = this.objectives.identityChanged(endpoints)
     for (const event of events) this.objOut.events.push(event)
   }
 
-  private objDescendants(endpoints: string[]): string[] {
+  protected objControllerChanged(id: string): void {
+    if (!this.objReviews()) return
+    this.objIdentityRevision++
+    for (const event of this.objectives.controllerChanged(id)) this.objOut.events.push(event)
+  }
+
+  protected objDescendants(endpoints: string[]): string[] {
     return this.sql
       .all<{ id: string }>(
         `WITH RECURSIVE below(id) AS (
@@ -9953,7 +9960,7 @@ export class RelayCore {
       .map((r) => r.id)
   }
 
-  private objReviewPass(ids: string[], check: () => void): void {
+  protected objReviewPass(ids: string[], check: () => void): void {
     this.pass(() => {
       const principals = JSON.stringify(ids)
       this.known(
@@ -9980,7 +9987,7 @@ export class RelayCore {
 
   /** policy groups can select runtime groups and whole fleets. Only grants bound to the current group count. */
   private groupAuthorityChange(endpoint?: string, rename = false): (() => void) | undefined {
-    if (this.objHome() !== "local") return
+    if (!this.objReviews()) return
     const grants = this.sql.all<{ subject: string; scope: string; scope_id: string }>(
       "SELECT subject, scope, scope_id FROM admins WHERE scope_kind = 'group' AND revoked_at IS NULL AND scope_id IS NOT NULL ORDER BY subject",
     )
@@ -10049,7 +10056,7 @@ export class RelayCore {
     }
   }
 
-  protected objResolve(input: string): string | null {
+  protected objResolve(input: string, _caller?: ObjCaller): string | null {
     return this.byId(input)?.id ?? this.lookup(input)?.id ?? null
   }
 
@@ -10067,39 +10074,51 @@ export class RelayCore {
     return "all"
   }
 
+  protected objReviews(): boolean {
+    return this.objHome() === "local"
+  }
+
+  protected sqliteReviewGuards(): boolean {
+    return true
+  }
+
+  protected objHumanCount(): number {
+    return 1
+  }
+
+  protected objController(id: string): string | null {
+    if (!this.objReviews()) return null
+    const row = this.byId(id)
+    return row?.kind === "human" ? id : row?.kind === "agent" ? this.humanId() : null
+  }
+
+  protected objVerifiedRoot(id: string): boolean {
+    const row = this.byId(id)
+    return (
+      this.objReviews() && row?.kind === "agent" && !row.handle.startsWith(GONE_PREFIX) && row.depth === 0 && row.parent_ep === null && row.parent_addr === null
+    )
+  }
+
   objParts(): readonly string[] {
-    return objParts(this.objHome() === "local")
+    return objParts(this.objectives.reviewsEnabled)
   }
 
   protected objHost(): ObjHost {
     return {
       home: () => this.objHome(),
-      localSqlite: this.objHome() === "local",
+      sqliteReviewGuards: this.sqliteReviewGuards(),
       isHome: (segment) => this.objIsHome(segment),
       now: () => this.now(),
       hash: (value) => this.hash(value),
       principal: (id) => this.objPrincipal(id),
-      reviews: this.objHome() === "local",
+      reviews: this.objReviews(),
+      humanCount: () => this.objHumanCount(),
       identityRevision: () => this.objIdentityRevision,
       descendants: (ids) => this.objDescendants(ids),
       reviewPass: (ids, check) => this.objReviewPass(ids, check),
-      controller: (id) => {
-        if (this.objHome() !== "local") return null
-        const row = this.byId(id)
-        return row?.kind === "human" ? id : row?.kind === "agent" ? this.humanId() : null
-      },
-      verifiedRoot: (id) => {
-        const row = this.byId(id)
-        return (
-          this.objHome() === "local" &&
-          row?.kind === "agent" &&
-          !row.handle.startsWith(GONE_PREFIX) &&
-          row.depth === 0 &&
-          row.parent_ep === null &&
-          row.parent_addr === null
-        )
-      },
-      resolve: (input) => this.objResolve(input),
+      controller: (id) => this.objController(id),
+      verifiedRoot: (id) => this.objVerifiedRoot(id),
+      resolve: (input, caller) => this.objResolve(input, caller),
       ancestors: (ep) => {
         const row = this.byId(ep)
         return row ? this.objAncestors(row) : []

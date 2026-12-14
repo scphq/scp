@@ -56,10 +56,13 @@ export function startFakeHubServer(options: {
   tokens: Record<string, FakeToken>
   limits?: Partial<HubLimits> | undefined
   now?: (() => number) | undefined
+  grantLifetimeMs?: number | undefined
   contacts?: [string, string][] | undefined
   /** receives every account's dashboard events */
   dashboard?: ((account: string, event: DashboardEvent) => void) | undefined
 }): FakeHubServer {
+  const now = options.now ?? Date.now
+  const grantLifetimeMs = options.grantLifetimeMs ?? 30 * 86_400_000
   const accounts = new Map<string, Account>()
   let rollout: RolloutStatus | null = null
   const upgrades: number[] = []
@@ -95,7 +98,7 @@ export function startFakeHubServer(options: {
       ...(options.limits ? { limits: options.limits } : {}),
       hash: sha256Hex,
       transaction: (fn) => db.transaction(fn)(),
-      ...(options.now ? { now: options.now } : {}),
+      now,
       sockets: () => [...sockets.values()],
       save: () => {},
       ...(options.contacts ? { crossAccount: linkOf(name) } : {}),
@@ -117,7 +120,7 @@ export function startFakeHubServer(options: {
         tokenId: token.tokenId,
         userId: `usr_${token.user}`,
         actorId: token.actor ?? null,
-        expiresAt: Date.now() + 3_600_000,
+        expiresAt: now() + grantLifetimeMs,
         scoped: false,
         role: token.actor ? "member" : null,
       },

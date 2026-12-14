@@ -198,6 +198,7 @@ export {
   type HttpProviderOptions,
   LocalObjectivesProvider,
   OBJ_PARTS,
+  objParts,
   type ObjectivesProvider,
   type ObjProviderCaller,
   type ObjProviderChat,

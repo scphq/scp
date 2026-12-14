@@ -33,12 +33,13 @@ const POLICY: JudgePolicy = {
 }
 const answer = (verdict: string) => JSON.stringify({ verdict, categories: verdict === "pass" ? [] : ["private"], reason: "test", redactions: [] })
 
-function setup() {
+function setup(reviews = true) {
   const db = new Database(":memory:")
   const sql: Sql = { all: <T>(query: string, ...params: SqlValue[]) => db.query(query).all(...params) as T[] }
   const live = new Set<FakeSocket>()
   const hub = new RelayHub({
     sql,
+    reviews,
     hash: (value) => new Bun.CryptoHasher("sha256").update(value).digest("hex"),
     transaction: (fn) => db.transaction(fn)(),
     now: () => START,
@@ -91,6 +92,32 @@ function code(fn: () => unknown): string | undefined {
 }
 
 describe("hub judge", () => {
+  test("after review recovery a judged send follows a session merge on the live core", async () => {
+    const { hub, connect, ok } = setup(false)
+    const fake = new FakeJudgeClient([answer("pass")])
+    hub.configureJudge(POLICY, { env: { JUDGE_API_KEY: "k" }, client: () => fake })
+    expect(hub.holds()).toEqual([])
+    hub.enableReviews()
+    const helper = connect()
+    await ok(helper, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "helper" } })
+    // biome-ignore-start lint/complexity/useLiteralKeys: run a local session repair during a hub send
+    const core = hub["relay"]
+    const identity = { harness: "claude-code", process: "pid:123:fixture" }
+    const sender = core.claim({ ...identity, handle: "tool", harness_session: "one" }, { instance: "tool" }).endpoint.id
+    const hook = { ...identity, handle: "coordinator", session: "env:team" }
+    const survivor = core.joinSession(hook, hook.handle).id
+    const sent = hub["judged"]().send(sender, { to: "helper", body: "hello" }, { machine: "ci" }, hub["deliverJudged"])
+    // biome-ignore-end lint/complexity/useLiteralKeys: run a local session repair during a hub send
+    const { merge } = core.sessionOperation(
+      () => new Map([[sender, { connections: 1, wakers: 0, sessions: ["one"] }]]),
+      (probe) => core.claim(hook, { transient: true, probe }),
+    )
+    expect(merge).toMatchObject({ retired: sender, survivor })
+    const result = await sent
+    expect(fake.calls).toBe(1)
+    expect((await ok(helper, "inbox")).messages).toMatchObject([{ id: result.id, from: { endpoint: survivor } }])
+  })
+
   test("without a policy, or with mode off, the hub holds no judge, makes no judge tables and delivers as before", async () => {
     for (const policy of [undefined, { ...POLICY, mode: "off" as const }]) {
       const { hub, bridge, ok, tables } = setup()
