@@ -37,9 +37,13 @@ function setup(reviews = true) {
   const db = new Database(":memory:")
   const sql: Sql = { all: <T>(query: string, ...params: SqlValue[]) => db.query(query).all(...params) as T[] }
   const live = new Set<FakeSocket>()
+  const judgeLogs: string[] = []
   const hub = new RelayHub({
     sql,
     reviews,
+    log: (event, fields) => {
+      if (event === "relay_judge") judgeLogs.push(String(fields.line))
+    },
     hash: (value) => new Bun.CryptoHasher("sha256").update(value).digest("hex"),
     transaction: (fn) => db.transaction(fn)(),
     now: () => START,
@@ -78,7 +82,7 @@ function setup(reviews = true) {
   }
 
   const tables = () => db.query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'judge_%'`).all()
-  return { hub, connect, ok, bridge, tables }
+  return { hub, connect, ok, bridge, tables, sql, judgeLogs }
 }
 
 function code(fn: () => unknown): string | undefined {
@@ -92,6 +96,57 @@ function code(fn: () => unknown): string | undefined {
 }
 
 describe("hub judge", () => {
+  for (const [verdict, step, source] of [
+    ["pass", "judge_sent", "model"],
+    ["redact", "judge_sent", "model"],
+    ["pass", "audit", "error"],
+    ["redact", "audit", "model"],
+    ["redact", "audit", "error"],
+  ] as const) {
+    const outcome = source === "error" ? `${verdict} after a judge error` : verdict
+    for (const keyed of step === "audit" ? [true, false] : [true]) {
+      test(`${outcome} ${keyed ? "with" : "without"} client_id returns the delivered message after a failed ${step} write`, async () => {
+        const { hub, bridge, ok, sql, judgeLogs } = setup()
+        const prefiltered = source === "error" && verdict === "redact"
+        const body = prefiltered ? "email team@example.com" : "internal schedule"
+        const redact = JSON.stringify({ verdict, categories: ["private"], reason: "test", redactions: [{ quote: "internal", kind: "private" }] })
+        const reply = source === "error" ? new Error("judge unavailable") : verdict === "redact" ? redact : answer("pass")
+        hub.configureJudge(POLICY, { env: { JUDGE_API_KEY: "k" }, client: () => new FakeJudgeClient([reply]) })
+        const sender = await bridge("laptop", "impl")
+        const recipient = await bridge("desk", "review")
+        const send = () => ok(sender, "forward", { from: "impl", params: { to: "desk/review", body, client_id: keyed ? "retry" : undefined } })
+        const delivered = () => recipient.pushes("deliver").map((p) => p.message.id)
+        const statement = step === "judge_sent" ? "INSERT OR REPLACE INTO judge_sent" : "INSERT INTO audit"
+        const event = source === "error" ? "judge_skipped" : "judge_redact"
+        const all = sql.all
+        sql.all = (query, ...params) => {
+          if (query.includes(statement) && (step !== "audit" || params.includes(event))) {
+            sql.all = all
+            throw new TypeError(body)
+          }
+          return all(query, ...params)
+        }
+
+        const sent = await send()
+        expect(sent.id).toBeString()
+        expect(delivered()).toEqual([sent.id])
+        expect(sent.duplicate).toBeUndefined()
+        if (verdict === "redact") expect(sent.redacted).toEqual({ n: 1, kinds: [prefiltered ? "email" : "private"] })
+        if (prefiltered) expect(recipient.pushes("deliver")[0].message.body.text).toBe("email [redacted email]")
+        expect(judgeLogs).toHaveLength(1)
+        expect(judgeLogs[0]).toContain(step)
+        expect(judgeLogs[0]).toContain(sent.id)
+        expect(judgeLogs[0]).toContain("TypeError")
+        expect(judgeLogs[0]).not.toContain(body)
+        if (keyed) {
+          if (step === "audit") expect(sql.all("SELECT client_id FROM judge_sent")).toEqual([{ client_id: "retry" }])
+          expect(await send()).toEqual({ ...sent, duplicate: true })
+          expect(delivered()).toEqual([sent.id])
+        }
+      })
+    }
+  }
+
   test("after review recovery a judged send follows a session merge on the live core", async () => {
     const { hub, connect, ok } = setup(false)
     const fake = new FakeJudgeClient([answer("pass")])
