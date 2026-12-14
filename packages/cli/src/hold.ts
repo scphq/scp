@@ -81,6 +81,10 @@ export function kimiWorktree(command: string[]): boolean {
   return resumable(command) === "kimi" && parsedLaunch("kimi", command)?.worktree === true
 }
 
+/**
+ * a headless agy, grok or kimi command (a prompt flag, no `--` and not a kimi worktree) as its launch reads it,
+ * with the words before its arguments
+ */
 function headless(harness: "agy" | "grok" | "kimi", command: string[], uuid?: () => string) {
   const found = parsedLaunch(harness, command, uuid)
   return found?.launch.first && !found.launch.base.includes("--") && !found.worktree ? found : undefined

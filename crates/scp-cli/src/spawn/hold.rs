@@ -126,7 +126,8 @@ fn insert(args: &[String], extra: Vec<String>) -> Vec<String> {
     out
 }
 
-/// `resumeLaunch`'s words for `rest`, a harness's own arguments; None for what it refuses
+/// `resumeLaunch`'s words for `rest`, a harness's own arguments.
+/// Returns `None` if `resumeLaunch` refuses them or a kimi command opens a worktree.
 pub fn resume_words(
     harness: &str,
     rest: &[String],
