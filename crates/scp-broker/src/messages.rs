@@ -216,11 +216,11 @@ impl Core {
 
     /// a watcher event, with its time, to every connection that called watch
     pub async fn notify_watchers(&self, event: Value) {
-        let _ = self.notify_fleet(event, false).await;
+        let _ = self.notify_fleet(&event, false).await;
     }
 
     /// a retryable event passes every viewer lookup before any watcher receives it
-    pub(crate) async fn notify_fleet(&self, event: Value, retry: bool) -> Result<(), RpcError> {
+    pub(crate) async fn notify_fleet(&self, event: &Value, retry: bool) -> Result<(), RpcError> {
         let at = timestamp(now_ms());
         let mut views = HashMap::new();
         let mut frames = Vec::new();
@@ -233,7 +233,7 @@ impl Core {
                 let Some(Some(seen)) = views.get(&viewer) else {
                     continue;
                 };
-                let Some(mut shown) = filter_event(&event, seen) else {
+                let Some(mut shown) = filter_event(event, seen) else {
                     continue;
                 };
                 if let Some(via) = event["via"].as_str() {
@@ -1095,17 +1095,29 @@ impl Core {
         .await
         .map_err(|error| origin.provider_ask.map_or(error, |ask| ask.rolled_back()))?;
         if let Some((ask, job)) = registration {
-            ask.committed(id, job);
+            ask.committed(id.clone(), job);
         }
         if let Some(human) = notice {
             self.state.wake(&human);
         }
-        for recipient in &recipients {
-            if let Some(id) = text(recipient, "id") {
-                self.delivered(id).await;
+        let event = json!({
+            "type": "message", "id": result["id"], "thread": result["thread"], "kind": kind,
+            "from": address(&sender), "to": addressed, "hop": hop
+        });
+        if origin.objectives && self.obj.external.is_some() {
+            let endpoints = recipients
+                .iter()
+                .filter_map(|row| text(row, "id").map(str::to_owned))
+                .collect();
+            Box::pin(self.obj_provider_delivery(id, endpoints, event)).await;
+        } else {
+            for recipient in &recipients {
+                if let Some(id) = text(recipient, "id") {
+                    self.delivered(id).await;
+                }
             }
+            self.notify_watchers(event).await;
         }
-        self.notify_watchers(json!({"type": "message", "id": result["id"], "thread": result["thread"], "kind": kind, "from": address(&sender), "to": addressed, "hop": hop})).await;
         self.report_local(from, kind, &result);
         Ok(result)
     }

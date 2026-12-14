@@ -9,8 +9,10 @@ use std::time::Duration;
 
 use scp_core::protocol::{ErrorCode, LIMITS};
 use scp_objectives::engine::{ObjChatLaunch, ObjDelivery, ObjRef, ObjRequest};
-use scp_objectives::provider::{ObjProviderChat, ObjProviderEvent, ObjProviderMessage};
-use scp_objectives::types::ObjCallerKind;
+use scp_objectives::provider::{
+    ObjProviderChat, ObjProviderChatMessage, ObjProviderEvent, ObjProviderMessage,
+};
+use scp_objectives::types::{ObjCaller, ObjCallerKind};
 use scp_objectives::{
     CursorStore, HttpObjectivesProvider, HttpProviderOptions, ObjProviderCaller, ObjProviderFrame,
     ObjectivesProvider, ProviderSecret, Subscription,
@@ -19,10 +21,11 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc};
 
 use super::provider_grants::ProviderGrant;
-use super::{Shared, Watch, locked, rpc};
+use super::{ChatOut, Shared, Watch, locked, rpc};
 use crate::authority::Actor;
 use crate::core::{Core, SharedCore, integer, now_ms, text};
 use crate::proto::RpcError;
+use crate::state::ConnectionId;
 use crate::store::SqlValue;
 
 /// what becomes of a side chat launcher's failure or exit: `(reason, clean)`
@@ -197,6 +200,51 @@ struct Cursor(Shared<Option<String>>, mpsc::UnboundedSender<Event>, u64);
 pub(crate) enum Event {
     Frame(u64, Box<ObjProviderFrame>),
     Cursor(u64, String),
+}
+
+/// Retry publication without replaying the frame's changes or earlier frames in the same poll.
+pub(crate) enum Notice {
+    Chat(ObjProviderChatMessage),
+    Event(Box<ObjProviderEvent>),
+}
+
+impl Notice {
+    async fn queue(self, core: &mut Core) {
+        locked(&core.obj.outbox).chats.push(ChatOut::Provider(self));
+        core.obj_flush().await;
+    }
+
+    pub(super) fn publish(&self, core: &Core, watchers: &[(ConnectionId, Watch, ObjCaller)]) {
+        match self {
+            Self::Chat(m) => {
+                for (conn, _, caller) in watchers {
+                    if m.readers.contains(&caller.principal) {
+                        core.obj_write(
+                            *conn,
+                            "obj_chat",
+                            json!({"chat": m.chat, "message": m.message}),
+                        );
+                    }
+                }
+            }
+            Self::Event(frame) => {
+                let stewards = !super::engine::event_hides(frame.event.as_ref());
+                for (conn, watch, caller) in watchers {
+                    if watch.has(&frame.space)
+                        && (frame.readers.contains(&caller.principal) || caller.steward && stewards)
+                    {
+                        let mut params = json!({
+                            "space": frame.space, "seq": frame.seq, "event": frame.event
+                        });
+                        if let Some(item) = &frame.item {
+                            params["item"] = json!(item);
+                        }
+                        core.obj_write(*conn, "obj", params);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl CursorStore for Cursor {
@@ -817,20 +865,7 @@ impl External {
                 }
             }
             ObjProviderFrame::Purge { thread } => core.obj_purge_thread(&thread).await?,
-            ObjProviderFrame::ChatMessage(m) => {
-                for (conn, _) in core.obj_watchers() {
-                    let Ok(caller) = core.obj_conn_caller(conn).await else {
-                        continue;
-                    };
-                    if m.readers.contains(&caller.principal) {
-                        core.obj_write(
-                            conn,
-                            "obj_chat",
-                            json!({"chat": m.chat, "message": m.message}),
-                        );
-                    }
-                }
-            }
+            ObjProviderFrame::ChatMessage(m) => Notice::Chat(m).queue(core).await,
             ObjProviderFrame::ChatStart(c) => self.chat_start(core, c).await?,
             ObjProviderFrame::ChatEnd(c) => core.obj_chat_stop(&c.chat, None).await,
             ObjProviderFrame::Event(e) => self.event(core, e).await?,
@@ -945,26 +980,7 @@ impl External {
                 tokio::spawn(async move { this.jobs(&shared).await });
             }
         }
-        for (conn, watch) in core.obj_watchers() {
-            if let Watch::Spaces(set) = &watch
-                && !set.contains(&frame.space)
-            {
-                continue;
-            }
-            let Ok(caller) = core.obj_conn_caller(conn).await else {
-                continue;
-            };
-            if !frame.readers.contains(&caller.principal)
-                && !(caller.steward && !super::engine::event_hides(frame.event.as_ref()))
-            {
-                continue;
-            }
-            let mut params = json!({"space": frame.space, "seq": frame.seq, "event": frame.event});
-            if let Some(item) = &frame.item {
-                params["item"] = json!(item);
-            }
-            core.obj_write(conn, "obj", params);
-        }
+        Notice::Event(Box::new(frame)).queue(core).await;
         Ok(())
     }
 }

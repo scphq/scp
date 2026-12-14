@@ -59,17 +59,22 @@ async fn nested_rollback(store: Arc<dyn Storage>) {
     let (sql, outbox) = engine_sql(store.clone());
     let sql = &sql;
     let outbox = &outbox;
+    let notice = |seq| {
+        let mut frame = item_frame("updated", json!({}));
+        frame.seq = seq;
+        super::ChatOut::Provider(super::external::Notice::Event(Box::new(frame)))
+    };
     crate::store::transaction(store.clone(), async {
         store.all("INSERT INTO t (v) VALUES ('outer')", &[]).await?;
+        super::locked(outbox).chats.push(notice(1));
         let failed = sql
             .transaction(Box::pin(async {
                 sql.all("INSERT INTO t (v) VALUES ('failed')", &[]).await?;
+                super::locked(outbox).chats.push(notice(2));
                 super::locked(outbox).deliveries.push(Delivery {
                     id: "msg_x".into(),
-                    from: "local/".into(),
                     endpoints: vec![],
-                    addresses: vec![],
-                    via: None,
+                    event: Value::Null,
                 });
                 Err::<Value, _>(scp_core::protocol::RelayError::new(
                     scp_core::protocol::ErrorCode::InvalidParams,
@@ -79,6 +84,10 @@ async fn nested_rollback(store: Arc<dyn Storage>) {
             .await;
         assert!(failed.is_err());
         assert!(super::locked(outbox).deliveries.is_empty());
+        assert!(matches!(
+            super::locked(outbox).chats.as_slice(),
+            [super::ChatOut::Provider(super::external::Notice::Event(frame))] if frame.seq == 1
+        ));
         sql.transaction(Box::pin(async {
             sql.all(
                 "INSERT INTO t (v) VALUES (?)",
@@ -1053,10 +1062,8 @@ async fn a_flush_drops_what_a_rolled_back_change_queued() {
     let (_dir, mut core) = core().await;
     super::locked(&core.obj.outbox).deliveries.push(Delivery {
         id: "msg_never_written".into(),
-        from: "local/".into(),
         endpoints: vec!["ep_none".into()],
-        addresses: vec!["local/none".into()],
-        via: Some("local/#obj.scp.1".into()),
+        event: Value::Null,
     });
     core.obj_flush().await;
     assert!(super::locked(&core.obj.outbox).deliveries.is_empty());

@@ -78,16 +78,42 @@ pub(crate) fn locked<T>(shared: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'
 /// an inbox message objectives wrote, for the broker to wake its recipients and tell the fleet's watchers
 pub(crate) struct Delivery {
     pub id: String,
-    pub from: String,
     pub endpoints: Vec<String>,
-    pub addresses: Vec<String>,
-    pub via: Option<String>,
+    pub event: Value,
+}
+
+impl Delivery {
+    fn status(
+        id: String,
+        from: String,
+        endpoints: Vec<String>,
+        addresses: Vec<String>,
+        via: Option<String>,
+    ) -> Self {
+        let thread = format!("obj:{}", via.as_deref().unwrap_or("null"));
+        let event = json!({
+            "type": "message", "id": id, "thread": thread, "kind": "status",
+            "from": from, "to": addresses, "hop": 0, "via": via
+        });
+        Self {
+            id,
+            endpoints,
+            event,
+        }
+    }
 }
 
 pub(crate) enum ChatOut {
     Start(ObjChatLaunch),
     End(ObjChatStop),
     Message(ObjChatMessageOut),
+    Provider(external::Notice),
+}
+
+impl ChatOut {
+    fn is_provider(&self) -> bool {
+        matches!(self, Self::Provider(_))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -165,6 +191,7 @@ pub(crate) struct Outbox {
     delivery_failures: FlushFailures,
     chat_failures: FlushFailures,
     event_failures: FlushFailures,
+    provider_failures: FlushFailures,
     /// a host write in the open change failed: the change fails with it
     pub failed: Option<String>,
     pending: Option<Arc<Batch>>,
@@ -210,6 +237,7 @@ impl Outbox {
         self.delivery_failures.attempts != 0
             || self.chat_failures.attempts != 0
             || self.event_failures.attempts != 0
+            || self.provider_failures.attempts != 0
     }
 
     /// the first nonempty queue holds the entry whose publication failed
@@ -217,11 +245,14 @@ impl Outbox {
         if !self.deliveries.is_empty() {
             self.delivery_failures
                 .keep(&mut self.deliveries, "delivery", error, now)
-        } else if !self.chats.is_empty() {
+        } else if self.chats.last().is_some_and(|entry| !entry.is_provider()) {
             self.chat_failures.keep(&mut self.chats, "chat", error, now)
-        } else {
+        } else if !self.events.is_empty() {
             self.event_failures
                 .keep(&mut self.events, "event", error, now)
+        } else {
+            self.provider_failures
+                .keep(&mut self.chats, "provider", error, now)
         }
     }
 
@@ -1120,6 +1151,20 @@ impl Core {
         self.obj_flush().await;
     }
 
+    pub(crate) async fn obj_provider_delivery(
+        &mut self,
+        id: String,
+        endpoints: Vec<String>,
+        event: Value,
+    ) {
+        locked(&self.obj.outbox).deliveries.push(Delivery {
+            id,
+            endpoints,
+            event,
+        });
+        self.obj_flush().await;
+    }
+
     /// wakes the agents objectives messaged, starts and stops side chats, and sends each watcher the events of the spaces it sees
     pub(crate) async fn obj_flush(&mut self) {
         self.obj_flush_with_clock(Instant::now).await;
@@ -1147,6 +1192,8 @@ impl Core {
         {
             tokio::spawn(async move { external.jobs(&shared).await });
         }
+        // Provider notices share the chat checkpoint but follow local events in dispatch order.
+        out.chats.sort_by_key(ChatOut::is_provider);
         out.reverse();
         let mut dispatch = Dispatch {
             outbox: self.obj.outbox.clone(),
@@ -1197,9 +1244,7 @@ impl Core {
                 for root in roots {
                     self.state.wake(&root);
                 }
-                let thread = format!("obj:{}", d.via.as_deref().unwrap_or("null"));
-                let event = json!({"type": "message", "id": d.id, "thread": thread, "kind": "status", "from": d.from, "to": d.addresses, "hop": 0, "via": d.via});
-                self.notify_fleet(event, true).await?;
+                self.notify_fleet(&d.event, true).await?;
             }
             rest.deliveries.pop();
             rest.delivery_failures = FlushFailures::default();
@@ -1208,6 +1253,7 @@ impl Core {
         let mut watchers = Vec::new();
         while let Some(entry) = rest.chats.last() {
             match entry {
+                ChatOut::Provider(_) => break,
                 ChatOut::Start(chat) => {
                     let rows = self
                         .store
@@ -1281,6 +1327,14 @@ impl Core {
             }
             rest.events.pop();
             rest.event_failures = FlushFailures::default();
+        }
+        while let Some(ChatOut::Provider(notice)) = rest.chats.last() {
+            if let Some(connections) = watching.take() {
+                watchers = self.obj_watch_callers(connections).await?;
+            }
+            notice.publish(self, &watchers);
+            rest.chats.pop();
+            rest.provider_failures = FlushFailures::default();
         }
         Ok(())
     }
@@ -1911,10 +1965,8 @@ mod review_directory {
     fn delivery(id: &str) -> Delivery {
         Delivery {
             id: id.into(),
-            from: "local/".into(),
             endpoints: Vec::new(),
-            addresses: Vec::new(),
-            via: None,
+            event: Value::Null,
         }
     }
 

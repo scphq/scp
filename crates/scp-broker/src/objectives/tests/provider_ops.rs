@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use futures_util::FutureExt;
 use scp_core::protocol::{ErrorCode, RelayError};
-use scp_objectives::provider::ProviderOps;
-use scp_objectives::{ObjProviderCaller, ObjectivesProvider};
+use scp_objectives::provider::{ObjProviderChatMessage, ProviderOps};
+use scp_objectives::{ObjProviderCaller, ObjProviderFrame, ObjectivesProvider};
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 
@@ -16,9 +16,9 @@ use crate::core::{Core, SharedCore, integer, now_ms, text, timestamp};
 use crate::grants::json_column;
 use crate::identity::repair_tests::Split;
 use crate::objectives::calls::provider_call;
-use crate::objectives::external::{External, PROVIDER_NOW};
+use crate::objectives::external::{Event, External, PROVIDER_NOW};
 use crate::objectives::provider_sends::Plan;
-use crate::objectives::{code_of, locked, s};
+use crate::objectives::{Watch, code_of, locked, s};
 use crate::paths::Paths;
 use crate::proto::{Limits, RpcError};
 use crate::store::{Engine, Row, SqlValue, Storage};
@@ -1148,6 +1148,273 @@ async fn a_provider_turn_cannot_commit_without_its_tag() {
             vec![json!({"chat": "a", "seq": 1})]
         );
         assert_eq!(copy(&host, "key").await["state"], "forget");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_turn_retries_its_live_delivery_without_resending() {
+    for engine in engines() {
+        let p = Provider::new(Some(HOME));
+        let (failing, core) = failing_broker(engine, &p).await;
+        let (host, external, conn) = with_lead(core).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let mut core = host.lock().await;
+            assert!(core.obj.shared.set(Arc::downgrade(&host)).is_ok());
+            let watcher = core.state.connections.get_mut(&conn).unwrap();
+            watcher.watching = true;
+            watcher.events = Some(tx);
+        }
+        let turn = plan(A, "a", now_ms() + 86_400_000, true);
+        p.answer("provider_send", Ok(turn.clone()));
+        failing.arm(Some("SELECT 1 AS y FROM messages"));
+        let sent = chat(&host, &external, conn, "a").await.unwrap();
+        {
+            let core = host.lock().await;
+            let rows = core
+                .store
+                .all("SELECT id, obj FROM messages WHERE thread = 'chat:a'", &[])
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(text(&rows[0], "id"), sent["id"].as_str());
+            assert_eq!(
+                json_column(&rows[0], "obj", Value::Null),
+                turn["result"]["send"]["obj"]
+            );
+            assert!(rx.try_recv().is_err());
+            assert_eq!(locked(&core.obj.outbox).deliveries.len(), 1);
+            failing.arm(None);
+        }
+        let frame = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame["method"], "fleet");
+        assert_eq!(frame["params"]["thread"], "chat:a");
+        assert_eq!(frame["params"]["id"], sent["id"]);
+        p.answer("provider_send", Ok(duplicate(turn)));
+        assert_eq!(chat(&host, &external, conn, "a").await.unwrap(), sent);
+        assert_eq!(messages(&host, "a").await, 1);
+        assert_eq!(p.calls("obj_chat_sent").len(), 1);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provider_send_retries_only_its_fleet_event_after_a_failed_watcher_lookup() {
+    for engine in engines() {
+        let p = Provider::new(Some(HOME));
+        let (failing, core) = failing_broker(engine, &p).await;
+        let (host, external, conn) = with_lead(core).await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let waiter = {
+            let mut core = host.lock().await;
+            let lead = core
+                .state
+                .connections
+                .values_mut()
+                .find(|c| c.mode == crate::state::Mode::Agent)
+                .unwrap();
+            lead.watching = true;
+            lead.events = Some(tx);
+            let endpoint = lead.endpoint.clone().unwrap();
+            core.state.waiter(&endpoint)
+        };
+        let wake = waiter.notified();
+        let store = Arc::downgrade(&failing);
+        let delivering = AtomicBool::new(false);
+        *locked(&failing.before) = Some(Box::new(move |sql, _| {
+            if sql.starts_with("SELECT 1 AS y FROM messages") {
+                delivering.store(true, Ordering::SeqCst);
+            } else if delivering.load(Ordering::SeqCst)
+                && matches!(
+                    sql,
+                    "DELETE FROM endpoints_touched RETURNING id" | "SELECT * FROM endpoints"
+                )
+            {
+                // Only a tracked store also takes a snapshot for the wake root.
+                *locked(&store.upgrade().unwrap().fault) = Some(super::Fault {
+                    prefix: sql.into(),
+                    skip: usize::from(sql.starts_with("DELETE")),
+                    after: false,
+                    host: None,
+                });
+                delivering.store(false, Ordering::SeqCst);
+            }
+            None
+        }));
+        let gate = Arc::new(Gate::default());
+        *locked(&p.block) = Some(gate.clone());
+        p.answer(
+            "provider_send",
+            Ok(plan(A, "a", now_ms() + 86_400_000, true)),
+        );
+        let mut send = Box::pin(chat(&host, &external, conn, "a"));
+        tokio::select! {
+            _ = gate.entered.notified() => {}
+            result = &mut send => panic!("expected obj_chat_sent, got {result:?}"),
+        }
+        assert_eq!(failing.hits.load(Ordering::SeqCst), 1);
+        assert!(wake.now_or_never().is_some());
+        assert!(rx.try_recv().is_err());
+        let id = {
+            let core = host.lock().await;
+            let out = locked(&core.obj.outbox);
+            assert_eq!(out.deliveries.len(), 1);
+            out.deliveries[0].id.clone()
+        };
+        let again = waiter.notified();
+        *locked(&failing.before) = None;
+        failing.arm(None);
+        gate.release.notify_one();
+        let sent = send.await.unwrap();
+        assert_eq!(sent["id"], id);
+        let frame = rx.try_recv().unwrap();
+        assert_eq!(frame["method"], "fleet");
+        let event = &frame["params"];
+        assert_eq!(event["type"], "message");
+        assert_eq!(event["id"], id);
+        assert_eq!(event["thread"], "chat:a");
+        assert_eq!(event["kind"], "message");
+        assert_eq!(event["from"], "local/");
+        assert_eq!(event["to"], json!(["local/lead"]));
+        assert_eq!(event["hop"], 0);
+        let mut core = host.lock().await;
+        assert!(locked(&core.obj.outbox).deliveries.is_empty());
+        core.obj_flush().await;
+        assert!(again.now_or_never().is_none());
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_chat_and_provider_notices_keep_their_own_order_and_failures() {
+    use crate::objectives::external::Notice;
+    use crate::objectives::{ChatId, ChatOut, Launcher};
+    use scp_objectives::engine::ObjChatStop;
+
+    for engine in engines() {
+        let p = Provider::new(Some(HOME));
+        let (failing, core) = failing_broker(engine, &p).await;
+        let (host, _, conn) = connected(core).await;
+        let mut core = host.lock().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        core.state.connections.get_mut(&conn).unwrap().events = Some(tx);
+        core.obj.watch.insert(conn, Watch::All);
+        let human = core.human_id().await.unwrap().unwrap();
+        let stops = ["one", "two", "three"].map(|chat| {
+            let stop = Arc::new(Notify::new());
+            locked(&core.obj.chats).insert(
+                ChatId::Legacy(chat.into()),
+                Launcher {
+                    report: Arc::new(|_, _| {}),
+                    stop: stop.clone(),
+                },
+            );
+            (chat, stop)
+        });
+        let (stopped, mut local) = tokio::sync::mpsc::unbounded_channel();
+        // Each stop signals its launcher before looking up the chat endpoint.
+        *locked(&failing.before) = Some(Box::new(move |sql, _| {
+            if sql.starts_with("SELECT * FROM endpoints WHERE handle") {
+                for (chat, stop) in &stops {
+                    if stop.notified().now_or_never().is_some() {
+                        stopped.send(*chat).unwrap();
+                    }
+                }
+            }
+            None
+        }));
+        let end = |chat: &str| {
+            ChatOut::End(ObjChatStop {
+                chat: chat.into(),
+                endpoint: format!("chat-{chat}"),
+                machine: None,
+            })
+        };
+        let notice = |seq: i64| {
+            ChatOut::Provider(Notice::Chat(ObjProviderChatMessage {
+                chat: "a".into(),
+                message: json!({"seq": seq}),
+                readers: vec![human.clone()],
+            }))
+        };
+        locked(&core.obj.outbox)
+            .chats
+            .extend([notice(1), end("one"), notice(2), end("two")]);
+        let start = tokio::time::Instant::now();
+        for attempt in 1_u8..=3 {
+            *locked(&failing.once) = Some(("SELECT * FROM endpoints WHERE handle", s("_human")));
+            core.obj_flush_with_clock(|| start + Duration::from_secs(u64::from(attempt)))
+                .await;
+            assert!(locked(&failing.once).is_none());
+            assert!(rx.try_recv().is_err());
+            let mut out = locked(&core.obj.outbox);
+            assert_eq!(out.marks(), [0, 0, 2]);
+            assert_eq!(out.chat_failures.attempts, 0);
+            assert_eq!(out.provider_failures.attempts, attempt);
+            if attempt == 1 {
+                assert_eq!(local.try_recv().unwrap(), "one");
+                assert_eq!(local.try_recv().unwrap(), "two");
+                out.chats.push(end("three"));
+            } else if attempt == 2 {
+                assert_eq!(local.try_recv().unwrap(), "three");
+            }
+            assert!(local.try_recv().is_err());
+        }
+        core.obj_flush().await;
+        core.obj_flush().await;
+        for seq in [1, 2] {
+            let frame = rx.try_recv().unwrap();
+            assert_eq!(frame["method"], "obj_chat");
+            assert_eq!(
+                frame["params"],
+                json!({"chat": "a", "message": {"seq": seq}})
+            );
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(local.try_recv().is_err());
+        let out = locked(&core.obj.outbox);
+        assert_eq!(out.marks(), [0; 3]);
+        assert!(!out.retrying());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_chat_and_event_notices_retry_in_order_after_a_failed_watcher_lookup() {
+    for engine in engines() {
+        let p = Provider::new(Some(HOME));
+        let (failing, core) = failing_broker(engine, &p).await;
+        let (host, external, conn) = connected(core).await;
+        let mut core = host.lock().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        core.state.connections.get_mut(&conn).unwrap().events = Some(tx);
+        core.obj.watch.insert(conn, Watch::All);
+        let human = core.human_id().await.unwrap().unwrap();
+        let turn = ObjProviderFrame::ChatMessage(ObjProviderChatMessage {
+            chat: "a".into(),
+            message: json!({"seq": 1, "text": "hello"}),
+            readers: vec![human],
+        });
+        let event = ObjProviderFrame::Event(item_frame("updated", json!({})));
+        failing.arm(Some("SELECT * FROM endpoints WHERE handle"));
+        for frame in [turn, event] {
+            let incoming = Event::Frame(0, Box::new(frame));
+            assert!(external.process(&mut core, incoming).await);
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(locked(&core.obj.outbox).marks(), [0, 0, 2]);
+        failing.arm(None);
+        core.obj_flush().await;
+        core.obj_flush().await;
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first["method"], "obj_chat");
+        assert_eq!(first["params"]["message"]["seq"], 1);
+        let second = rx.try_recv().unwrap();
+        assert_eq!(second["method"], "obj");
+        assert_eq!(second["params"]["event"]["id"], "evt_1");
+        assert!(rx.try_recv().is_err());
     }
 }
 
@@ -2311,6 +2578,7 @@ async fn a_failed_ask_queue_write_releases_the_target_for_repair() {
         assert_eq!(p.calls("obj_ask_sent"), vec![refusal.clone()]);
         let core = host.lock().await;
         assert_requests(&core, &[]).await;
+        assert!(locked(&core.obj.outbox).deliveries.is_empty());
         assert!(jobs(&core, "obj_ask_sent").await.is_empty());
         let queued = jobs(&core, "provider_idem_store").await;
         assert_eq!(queued.len(), 1);
@@ -2346,10 +2614,18 @@ async fn a_failed_ask_queue_write_releases_the_target_for_repair() {
             .unwrap();
         let message = sent["message"].as_str().unwrap();
         assert!(wake.now_or_never().is_some());
-        assert_eq!(frames.try_recv().unwrap()["params"]["id"], message);
+        let frame = frames.try_recv().unwrap();
+        assert_eq!(frame["params"]["id"], message);
+        assert_eq!(frame["params"]["kind"], "request");
+        assert_eq!(frame["params"]["thread"], "obj:1");
+        assert_eq!(frame["params"]["from"], "local/");
+        assert_eq!(frame["params"]["to"], json!(["local/tool"]));
+        assert_eq!(frame["params"]["hop"], 0);
+        let again_wake = waiter.notified();
         p.answer("provider_send", Ok(duplicate(plan)));
         let again = call(&host, &external, human, "obj_ask", ask).await.unwrap();
         assert_eq!(again, sent);
+        assert!(again_wake.now_or_never().is_none());
         assert!(frames.is_empty());
         assert_eq!(
             p.calls("obj_ask_sent"),
