@@ -228,7 +228,7 @@ fn list<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
         let shown: Vec<&Json> = endpoints
             .iter()
             .copied()
-            .filter(|e| !folded.contains(&text(e.get("address"))))
+            .filter(|e| view::show_in_list(e, &folded))
             .collect();
         let home = home(call);
         print(if flags.on("tree") {

@@ -3,7 +3,7 @@
 use crate::render::{
     PREAMBLE, clock, js_space, list_of, presence_text, reach_lines, strings, wrap_message,
 };
-use scp_core::protocol::LIMITS;
+use scp_core::protocol::{CLI_NAME, LIMITS};
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 
@@ -710,6 +710,8 @@ pub fn list_line(e: &Value, me: Option<&Value>, home: Option<&str>) -> String {
         attach.map(|a| format!("attach: {}", js(Some(a)))),
         truthy(get(e, "peekable")).then(|| "peekable".to_string()),
         truthy(get(e, "historic")).then(|| "historic".to_string()),
+        (get(e, "hook_note").and_then(Value::as_str) == Some("no_hook_reported"))
+            .then(|| format!("no {CLI_NAME} hook reported")),
     ]
     .into_iter()
     .flatten()
@@ -837,6 +839,20 @@ mod tests {
                 "1 historic hidden (historic: true lists them)"
             ]
         );
+    }
+
+    #[test]
+    fn list_appends_only_the_missing_hook_note() {
+        let mut row = json!({
+            "address":"local/a", "harness":"codex", "presence":"online",
+            "peekable":"local", "hook_note":"no_hook_reported"
+        });
+        assert_eq!(
+            list_line(&row, None, None),
+            "local/a  codex  online  peekable  no swarm hook reported"
+        );
+        row["hook_note"] = json!("unknown");
+        assert_eq!(list_line(&row, None, None), "local/a  codex  online  peekable");
     }
 
     #[test]

@@ -228,6 +228,11 @@ const FLEET = [
   agent("local/loop-b", { parent: "local/loop-a" }),
 ];
 const ME = FLEET[2];
+const HOOKS = [
+  agent("local/z", { hook_note: "no_hook_reported" }),
+  agent("local/a", { presence: "idle", hook_note: "no_hook_reported", status: { state: "waiting", note: "review" } }),
+  agent("local/b"),
+];
 
 function fleetGoldens(): string {
   const saved = process.env.HOME;
@@ -249,6 +254,7 @@ function fleetGoldens(): string {
       { fleet: FLEET, me: ME },
       { fleet: FLEET.slice(0, 3), me: human },
       { fleet: [human], me: null },
+      { fleet: HOOKS, me: null },
     ].map(({ fleet, me }) => {
       const { shown, hidden, historic } = unlisted(fleet as never[], false);
       return {
@@ -268,6 +274,7 @@ function fleetGoldens(): string {
       },
       { snapshot: { endpoints: FLEET, activity: [] }, me: ME, all: true },
       { snapshot: { endpoints: [human], activity: [] }, me: human, all: false },
+      { snapshot: { endpoints: HOOKS, activity: [] }, me: null, all: false },
       { snapshot: { endpoints: FLEET, activity: [] }, me: { ...ME, title: 'say "hi"', harness: null }, all: false },
     ].map(({ snapshot, me, all }) => {
       const { lines, result } = printed(() => printSummary(snapshot as unknown as Snapshot, me as never, all));

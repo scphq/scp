@@ -1,6 +1,7 @@
 //! What list, peers, status and watch print, as lines: the tables, the tree, the summary and the event lines.
 
 use super::json::Json;
+use scp_core::protocol::CLI_NAME;
 use scp_mcp::render::{clock, js_space, presence_text};
 use scp_mcp::tools::js_num;
 use serde_json::Value;
@@ -272,8 +273,17 @@ fn runner_cell(e: &Json) -> String {
     format!("{}{tail}", text(runner.get("name")))
 }
 
-fn presence(e: &Json) -> String {
-    presence_text(&e.to_value())
+fn missing_hook(e: &Json) -> bool {
+    is(e.get("hook_note"), "no_hook_reported")
+}
+
+fn listed_presence(e: &Json) -> String {
+    let presence = presence_text(&e.to_value());
+    if missing_hook(e) {
+        format!("{presence} (no {CLI_NAME} hook reported)")
+    } else {
+        presence
+    }
 }
 
 /// rows under their group's name, in the order the names came
@@ -287,7 +297,7 @@ pub fn endpoints(list: &[&Json], me: &Value, host: &str, home: &str) -> Vec<Stri
         let mut cells = vec![
             format!("{indent}{}", address_cell(e, me)),
             or(e.get("title"), ""),
-            presence(e),
+            listed_presence(e),
             wake_text(e),
             status_cell(e),
             labels(e),
@@ -424,7 +434,7 @@ pub fn tree(list: &[&Json], me: &Value, home: &str) -> Vec<String> {
                 or(e.get("scope"), "open")
             },
             or(e.get("title"), ""),
-            presence(e),
+            listed_presence(e),
             wake_text(e),
             status_cell(e),
             labels(e),
@@ -551,6 +561,10 @@ pub fn unspawned(list: &[Json], me: &Value) -> HashSet<String> {
         .collect()
 }
 
+pub(super) fn show_in_list(e: &Json, folded: &HashSet<String>) -> bool {
+    missing_hook(e) || !folded.contains(&text(e.get("address")))
+}
+
 pub fn fold_note(folded: usize) -> Option<String> {
     (folded > 0).then(|| {
         format!(
@@ -595,7 +609,7 @@ pub fn you_line(me: &Value) -> Option<String> {
         "you: {} ({}{harness}) {}{title}{status}",
         text(me.get("address")),
         text(me.get("kind")),
-        presence(&me)
+        presence_text(&me.to_value())
     ))
 }
 
@@ -665,6 +679,22 @@ pub fn summary(snapshot: &Json, me: &Value, all: bool) -> (Vec<String>, bool) {
             .map(|(n, label)| format!("{n} {label}"))
             .collect();
         lines.push(format!("  {harness}: {}", parts.join(", ")));
+    }
+    let mut missing: Vec<String> = counted
+        .iter()
+        .filter(|e| missing_hook(e))
+        .map(|e| text(e.get("address")))
+        .collect();
+    if !missing.is_empty() {
+        missing.sort_by(|a, b| locale_cmp(a, b));
+        lines.push(String::new());
+        lines.push(format!("no {CLI_NAME} hook reported:"));
+        for address in missing {
+            lines.push(format!("  {address}"));
+        }
+        lines.push(format!(
+            r#"Run `codex` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the {CLI_NAME} hooks in /hooks)."#
+        ));
     }
     let mut stuck: Vec<&Json> = counted
         .iter()
@@ -854,6 +884,18 @@ pub fn broker_line(broker: &Value, engine: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_list_keeps_marked_solo_roots_unfolded() {
+        let rows = Json::from(&serde_json::json!([
+            {"id":"a", "address":"local/a", "kind":"agent", "hook_note":"no_hook_reported"},
+            {"id":"b", "address":"local/b", "kind":"agent"}
+        ]));
+        let folded = unspawned(rows.items(), &Value::Null);
+        assert_eq!(folded.len(), 2);
+        assert!(show_in_list(&rows.items()[0], &folded));
+        assert!(!show_in_list(&rows.items()[1], &folded));
+    }
 
     #[test]
     fn peer_wake_suffixes_and_json() {
