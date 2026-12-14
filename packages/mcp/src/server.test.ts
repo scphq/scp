@@ -672,9 +672,10 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
   )
 
   test.skipIf(native)("resume forwards bound keys", async () => {
-    const keys = { session: "env:bound", process: `pid:${process.pid}:bound` }
+    const hint = process.platform === "linux" ? `pid:${process.pid}:b0000000000000000000000001-10` : `pid:${process.pid}:u1`
+    const keys = { session: "env:bound", process: `pid:${process.pid}:bound`, process_key: hint }
     const surface = { instance: "surface", harness_session: "harness-id" }
-    for (const mode of ["surface", "thread", "plain"]) {
+    for (const mode of ["surface", "thread", "plain", "deferred"]) {
       const handle = `bound-${mode}`
       const clients: RelayClient[] = []
       const hellos: object[] = []
@@ -701,6 +702,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
       })
       try {
         expect(textOf(await s.call("relay_whoami"))).toContain(`local/${handle}`)
+        if (mode === "surface" || mode === "deferred") expect(hellos[0]).toMatchObject({ claim: keys })
         clients[0]!.close()
         expect(textOf(await s.call("relay_whoami"))).toContain(`local/${handle}`)
         expect(hellos[1]).toEqual({
@@ -708,7 +710,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
           capabilities: [LOCAL_ADDRESSES],
           resume: expect.stringMatching(/^kre_/),
           ...(mode === "thread" ? { session: thread.session, process: thread.process } : { cwd: "/work/proj" }),
-          ...(mode === "surface" ? { ...keys, ...surface } : {}),
+          ...(mode === "surface" ? { ...keys, ...surface } : mode === "deferred" ? keys : {}),
         })
         clients[1]!.close()
         expect(textOf(await s.call("relay_whoami"))).toContain(BROKER_STOPPING)
@@ -721,6 +723,195 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
         s.close()
         await s.done
       }
+    }
+  })
+
+  test.skipIf(native)("relay_inbox shows the original messages when the broker applied ack but lost its answer", async () => {
+    const acks: { acked: number }[] = []
+    let reads = 0
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      const request = client.request.bind(client)
+      client.request = (async (method: string, params?: object) => {
+        if (method === "inbox") reads++
+        if (method !== "ack") return request(method, params)
+        const result = await request<{ acked: number }>(method, params)
+        acks.push(result)
+        if (acks.length === 1) {
+          client.close()
+          throw new Error("lost answer")
+        }
+        return result
+      }) as RelayClient["request"]
+      return client
+    }
+    const a = shim(broker, { handle: "lost-ack", connect })
+    try {
+      await a.call("relay_whoami")
+      const sender = broker.core.claim({ handle: "ack-sender", harness: "cli" }).endpoint
+      broker.core.send(sender.id, { to: "lost-ack", body: "read this once" })
+      expect(textOf(await a.call("relay_inbox"))).toContain("read this once")
+      expect(acks).toEqual([{ acked: 1 }, { acked: 0 }])
+      expect(reads).toBe(1)
+      expect(textOf(await a.call("relay_inbox"))).toBe("no unread messages")
+    } finally {
+      a.close()
+      await a.done
+    }
+  })
+
+  test.skipIf(native)("a lost link_accept answer leaves the outcome unknown and the next call reconnects", async () => {
+    let connects = 0
+    let applied = 0
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      connects++
+      const request = client.request.bind(client)
+      client.request = (async (method: string, params?: object) => {
+        if (method !== "link_accept") return request(method, params)
+        if (++applied > 1) throw new RelayError("not_found", "already linked")
+        client.close()
+        throw new Error("lost answer")
+      }) as RelayClient["request"]
+      return client
+    }
+    const a = shim(broker, { handle: "lost-link", connect })
+    try {
+      const result = await a.call("relay_link_accept", { id: "request" })
+      expect(result.isError).toBe(true)
+      expect(textOf(result)).toContain("outcome is unknown")
+      expect(applied).toBe(1)
+      expect(textOf(await a.call("relay_whoami"))).toContain("address: local/lost-link")
+      expect(connects).toBe(2)
+    } finally {
+      a.close()
+      await a.done
+    }
+  })
+
+  test.skipIf(native)("a lost read or keyed send retries once with the same parameters, and a denial ends the call", async () => {
+    const calls: [number, string, object | undefined][] = []
+    let connects = 0
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      const at = ++connects
+      const request = client.request.bind(client)
+      client.request = (async (method: string, params?: object) => {
+        if (method === "whoami" || method === "send" || method === "link_accept") {
+          calls.push([at, method, params])
+          if (method === "link_accept") throw new RelayError("unauthorized", "denied")
+          if (calls.length === 1 || calls.length === 3) throw new Error("lost answer")
+          if (method === "send") return { id: "msg_1", thread: "t", deliveries: [] }
+        }
+        return request(method, params)
+      }) as RelayClient["request"]
+      return client
+    }
+    const a = shim(broker, { handle: "lost-send", connect })
+    try {
+      expect(textOf(await a.call("relay_whoami"))).toContain("address: local/lost-send")
+      expect(textOf(await a.call("relay_send", { to: "other", body: "hi" }))).toContain("sent msg_1")
+      expect(textOf(await a.call("relay_link_accept", { id: "request" }))).toBe("unauthorized: denied")
+      expect(calls.map(([at, method]) => [at, method])).toEqual([
+        [1, "whoami"],
+        [2, "whoami"],
+        [2, "send"],
+        [3, "send"],
+        [3, "link_accept"],
+      ])
+      expect(calls[2]![2]).toMatchObject({ client_id: expect.any(String) })
+      expect(calls[3]![2]).toEqual(calls[2]![2])
+    } finally {
+      a.close()
+      await a.done
+    }
+  })
+
+  test.skipIf(native)("a local close replaces the client before an unkeyed write", async () => {
+    const clients: RelayClient[] = []
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      clients.push(client)
+      return client
+    }
+    const s = shim(broker, { handle: "local-close", connect })
+    try {
+      await s.call("relay_whoami")
+      clients[0]!.close()
+      const result = await s.call("relay_set_title", { title: "ready" })
+      expect(textOf(result)).toContain("ready")
+      expect(clients).toHaveLength(2)
+    } finally {
+      s.close()
+      await s.done
+    }
+  })
+
+  test.skipIf(native)("a changed endpoint blocks a keyed send replay but whoami retries and refreshes self", async () => {
+    const calls: [number, string][] = []
+    let send: object | undefined
+    const endpoint = (id: string) => ({ id, address: `local/${id}`, kind: "agent", presence: "online", labels: {} })
+    let connects = 0
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      const at = ++connects
+      client.request = (async (method: string, params: object) => {
+        if (method === "hello") return { endpoint: endpoint(`ep${at}`), token: "resume" }
+        if (method === "status") return {}
+        calls.push([at, method])
+        if (method === "send") {
+          send = params
+          throw new Error("lost answer")
+        }
+        if (method === "whoami") {
+          if (at === 2) throw new Error("lost answer")
+          return endpoint("survivor")
+        }
+        if (method === "list") return { endpoints: [endpoint("ep3"), endpoint("survivor")] }
+        throw new Error(`unexpected ${method}`)
+      }) as RelayClient["request"]
+      return client
+    }
+    const s = shim(broker, { handle: "changed-endpoint", connect })
+    try {
+      const sent = await s.call("relay_send", { to: "other", body: "hi" })
+      expect(send).toMatchObject({ client_id: expect.any(String) })
+      expect(sent.isError).toBe(true)
+      expect(textOf(sent)).toContain("the relay endpoint changed while reconnecting for send")
+      const list = textOf(await s.call("relay_list"))
+      expect(list).toContain("local/survivor (you)")
+      expect(list).not.toContain("local/ep3 (you)")
+      expect(calls).toEqual([
+        [1, "send"],
+        [2, "whoami"],
+        [3, "whoami"],
+        [3, "list"],
+      ])
+    } finally {
+      s.close()
+      await s.done
+    }
+  })
+
+  test.skipIf(native)("a stopping refusal permits one link_accept retry but a lost second answer is ambiguous", async () => {
+    let calls = 0
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      const request = client.request.bind(client)
+      client.request = (async (method: string, params?: object) => {
+        if (method !== "link_accept") return request(method, params)
+        if (++calls === 1) throw new RelayError("unauthorized", BROKER_STOPPING)
+        throw new Error("lost answer")
+      }) as RelayClient["request"]
+      return client
+    }
+    const a = shim(broker, { handle: "refused-link", connect })
+    try {
+      expect(textOf(await a.call("relay_link_accept", { id: "request" }))).toContain("outcome is unknown")
+      expect(calls).toBe(2)
+    } finally {
+      a.close()
+      await a.done
     }
   })
 

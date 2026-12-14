@@ -122,6 +122,41 @@ fn stop_args(block_stop: bool, push_wait: Option<u32>) -> (Vec<String>, u32, boo
     (args, timeout, wait > 0)
 }
 
+/// one `[[hooks]]` table of Kimi's config.toml, which takes these three keys and a matcher only
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KimiRule {
+    pub event: &'static str,
+    pub command: String,
+    pub timeout: u32,
+}
+
+pub fn kimi_hook_rules(options: &HookOptions) -> Vec<KimiRule> {
+    let line = |extra: &[String]| {
+        let mut words = vec!["hook".to_owned(), "kimi".to_owned()];
+        words.extend_from_slice(extra);
+        hook_command(&options.launch, &words)
+    };
+    let mut stop = Vec::new();
+    if options.block_stop {
+        stop.push(BLOCK_STOP.to_owned());
+    }
+    if options.push_wait == Some(0) {
+        stop.extend([PUSH_WAIT.to_owned(), "0".to_owned()]);
+    }
+    let rule = |event, command, timeout| KimiRule {
+        event,
+        command,
+        timeout,
+    };
+    vec![
+        rule("SessionStart", line(&[]), HOOK_TIMEOUT_S),
+        rule("UserPromptSubmit", line(&[]), HOOK_TIMEOUT_S),
+        rule("PostToolUse", line(&[NO_INJECT.to_owned()]), HOOK_TIMEOUT_S),
+        rule("Stop", line(&stop), HOOK_TIMEOUT_S),
+        rule("SessionEnd", line(&[]), 2),
+    ]
+}
+
 fn strings(words: &[String]) -> Json {
     Json::Arr(words.iter().map(|w| Json::str(w.as_str())).collect())
 }

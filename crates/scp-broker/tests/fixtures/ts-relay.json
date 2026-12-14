@@ -1,7 +1,7 @@
 {
   "endpoints": [
     {
-      "id": "ep_0loyw3v286fabd60aaeabdd53",
+      "id": "ep_0loyw3v286b3db09f198fb0b8",
       "handle": "_relay",
       "kind": "system",
       "harness": "relay",
@@ -39,6 +39,7 @@
       "briefed": null,
       "introduced": null,
       "directive_holds": null,
+      "pending_stop": null,
       "harness_session": null,
       "harness_origin": null,
       "harness_transcript": null,
@@ -66,10 +67,13 @@
       "mail_at": null,
       "revive": null,
       "objective": null,
-      "session_key": null
+      "obj_spend": null,
+      "obj_provider": null,
+      "session_key": null,
+      "process_key": null
     },
     {
-      "id": "ep_0loyw3v289cfdbb1ad7dd1df0",
+      "id": "ep_0loyw3v28238d019314bf19b7",
       "handle": "_human",
       "kind": "human",
       "harness": "human",
@@ -107,6 +111,7 @@
       "briefed": null,
       "introduced": null,
       "directive_holds": null,
+      "pending_stop": null,
       "harness_session": null,
       "harness_origin": null,
       "harness_transcript": null,
@@ -134,7 +139,10 @@
       "mail_at": null,
       "revive": null,
       "objective": null,
-      "session_key": null
+      "obj_spend": null,
+      "obj_provider": null,
+      "session_key": null,
+      "process_key": null
     }
   ],
   "relay_migrations": [

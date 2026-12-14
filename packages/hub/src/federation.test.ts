@@ -46,7 +46,75 @@ const view = (address: string, extra: Record<string, unknown> = {}) => ({
   ...extra,
 })
 
+test("mirror candidates read local agents in the history window, plus live agents", () => {
+  const { core, clock } = setup({ machine: "desk", historicAfterS: 48 * 3600 })
+  const claim = (handle: string) => core.claim({ handle, harness: "codex" }).endpoint.id
+  core.disconnect(claim("stale"))
+  claim("live")
+  const mailed = claim("mailed")
+  core.disconnect(mailed)
+  clock.now += 36 * 3_600_000
+  core.disconnect(claim("recent"))
+  clock.now += 36 * 3_600_000
+  core.send(core.humanId(), { to: "local/mailed", body: "hello" })
+  core.mirror("peer", [view("local/remote")])
+  expect(core.mirrorCandidates().map((row) => row.address)).toEqual(["local/", "local/live", "local/mailed", "local/recent"])
+})
+
 describe("wake", () => {
+  test("a full mirror withdraws omitted broker wakes only after the last part", () => {
+    const { core: hub, clock, db } = setup({ user: "ada", auth: "account" })
+    const last_seen = new Date(clock.now).toISOString()
+    const offline = (name: string) => view(`local/${name}`, { presence: "offline", last_seen, wake: "channels" })
+    hub.mirror("desk", [
+      offline("quiet"),
+      offline("kept"),
+      view("local/live", { wake: "channels" }),
+      view("local/hook", { presence: "hibernated", wake: "hook:vm" }),
+    ])
+    hub.mirror("other", [offline("quiet")])
+    clock.now += 2 * 86_400_000
+    const seen = new Set<string>()
+    const reachable = () => hub.remoteViews({ reachable: true }).map((row) => row.address)
+    hub.mirror("desk", [offline("kept")], { seen })
+    expect(reachable()).toContain("ada/desk/quiet")
+    const changes = hub.mirror("desk", [view("local/last")], { full: true, seen })
+    expect(changes.find((c) => c.view.address === "ada/desk/quiet")).toMatchObject({
+      view: { presence: "offline", wake: null, last_seen },
+      presence: false,
+    })
+    expect(changes.find((c) => c.view.address === "ada/desk/live")?.view).toMatchObject({ presence: "offline", wake: null })
+    expect(db.query("SELECT wake FROM endpoints WHERE remote = 'desk/hook'").get()).toEqual({ wake: "hook:vm" })
+    expect(reachable()).toEqual(["ada/desk/kept", "ada/desk/last", "ada/desk/live", "ada/other/quiet"])
+    expect(hub.mirror("desk", [offline("kept"), view("local/last")], { full: true })).toEqual([])
+  })
+
+  test("a broker wake stays discoverable until its machine withdraws it", () => {
+    const { hub, hubClock } = pair()
+    const active_at = new Date(hubClock.now).toISOString()
+    const stale = (name: string) => view(`local/${name}`, { active_at, wake: "channels", presence: "offline" })
+    const handles = () => hub.remoteViews({ reachable: true }).map((row) => row.address.split("/").at(-1))
+    hub.mirror("desk", [view("local/quiet", { active_at, wake: "channels" })])
+    hubClock.now += 86_400_000
+    hub.mirror("desk", [stale("quiet")])
+    expect(handles()).toEqual(["quiet"])
+    hubClock.now++
+    expect(handles()).toEqual(["quiet"])
+    hub.mirror("desk", [
+      { ...stale("quiet"), wake: null },
+      { ...stale("parent"), wake: null },
+      view("local/child", { parent_ep: "parent", depth: 1 }),
+      view("local/sleeper", { active_at, presence: "hibernated", wake: "hook:vm" }),
+      view("local/hook", { active_at, presence: "offline", wake: "hook:vm" }),
+      view("local/recent", { active_at: new Date(hubClock.now - 7_200_000).toISOString(), presence: "offline", wake: "channels" }),
+    ])
+    expect(handles()).toEqual(["child", "parent", "recent", "sleeper"])
+    const quiet = hub.remoteRowsOf("desk").find((row) => row.address.endsWith("/quiet"))!
+    hub.observe(quiet.id)
+    const surfaced = hub.surfaced().get("desk")
+    expect(surfaced?.map((row) => row.id)).toEqual([quiet.id])
+  })
+
   test("a mirrored agent keeps the wake its machine sent, until a view changes it; an unknown value or none is null", () => {
     const { hub } = pair()
     const lead = () => hub.list().find((e) => e.address === "ada/desk/lead")!
@@ -340,9 +408,8 @@ describe("across machines", () => {
     const local = broker.claim({ handle: "chat-abcdef" })
     hub.mirror("laptop", [view("local/chat-abcdef")])
     const human = hub.claimHuman(false)
-    const sent = hub.send(human.id, { to: "laptop/chat-abcdef", body: "a turn", thread: "chat:chat_1" })
     const tag = { space: "ada/scp", item: "obj_1", seq: 3, type: "chat", chat: "chat_1" }
-    hub.objTag(sent.id, null, tag)
+    const sent = hub.send(human.id, { to: "laptop/chat-abcdef", body: "a turn", thread: "chat:chat_1" }, { obj: { via: null, obj: tag } })
     broker.admit(local.endpoint.id, delivered(hub, sent.deliveries[0]!.seq))
     const plain = hub.send(human.id, { to: "laptop/chat-abcdef", body: "plain", thread: "chat:chat_1" })
     broker.admit(local.endpoint.id, delivered(hub, plain.deliveries[0]!.seq))

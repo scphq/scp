@@ -101,6 +101,14 @@ describe("broker wire schemas", () => {
     }
   });
 
+  test("prompted accepts a session steer and keeps ordinary prompts valid", () => {
+    const ref = "methods/prompted.schema.json#/$defs/Params";
+    expect(validate(ref, {})).toEqual([]);
+    expect(validate(ref, { tldr_every: 10, session_id: "one", steer: true })).toEqual([]);
+    expect(validate(ref, { session_id: "one", steer: "true" }).length).toBeGreaterThan(0);
+    expect(validate(ref, { session_id: 1, steer: true }).length).toBeGreaterThan(0);
+  });
+
   test("a chat reply takes a client_id", () => {
     expect(validate("methods/obj_chat_reply.schema.json#/$defs/Params", { chat: "chat_1", text: "because", client_id: "chat_1:msg_1" })).toEqual([]);
   });

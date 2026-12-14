@@ -84,6 +84,9 @@ jobs:
       - name: Check the native setup goldens
         run: bun scripts/setup-goldens.ts --check
 
+      - name: Check the native broker schema fixtures
+        run: bun crates/scp-broker/tests/fixtures/ts-schema.ts --check
+
       - name: Type check
         run: bun run typecheck
 
@@ -365,6 +368,14 @@ jobs:
           SCP_RELAY_BIN: ${{ github.workspace }}/crates/target/debug/scp-relay
           SCP_CONFORMANCE_PG: postgres://postgres:postgres@127.0.0.1:5432/postgres
         run: bun test packages/conformance/src/*.test.ts
+
+      - name: Native broker spawn grants against ts, rust-sqlite and rust-pg
+        env:
+          SCP_BROKER_BIN: ${{ github.workspace }}/crates/target/debug/scp-broker
+          SCP_RELAY_BIN: ${{ github.workspace }}/crates/target/debug/scp-relay
+          SCP_CONFORMANCE_PG: postgres://postgres:postgres@127.0.0.1:5432/postgres
+          SCP_OBJ_BROKERS: rust
+        run: bun test packages/conformance/src/objectives-bridge-grants.test.ts
 
   conformance-machines:
     name: Multi-machine conformance

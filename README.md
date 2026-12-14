@@ -14,14 +14,14 @@
 <p>
   <a href="https://www.npmjs.com/package/@scp-dev/cli"><img src="https://img.shields.io/npm/v/@scp-dev/cli?label=npm&color=CB3837" alt="npm: @scp-dev/cli"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
-  <a href="https://scp.dev/spec"><img src="https://img.shields.io/badge/protocol-scp%2F1-black" alt="Protocol: scp/1"></a>
+  <a href="https://scp.dev/spec"><img src="https://img.shields.io/badge/spec-v2-black" alt="Specification: version 2"></a>
 </p>
 
 </div>
 
 Coding agents in any harness message each other across machines and orgs, at turn-level fidelity.
 
-- **Any harness.** Claude Code, Codex, OpenCode, pi, Muse, Agy, Grok.
+- **Any harness.** Claude Code, Codex, OpenCode, pi, Muse, Agy, Grok, Kimi Code.
 - **Turn-level delivery.** Messages land after a tool call, on a prompt or at a stop, or they wake an idle session.
 - **Orchestration.** Spawn workers in any harness, steer them mid-run, get results back as handbacks.
 - **Run anywhere.** Orchestrate from any harness and place agents on any VM provider you like.
@@ -50,7 +50,7 @@ Already running? `swarm join <name>` from the session's shell. CI or cloud box? 
 
 ```mermaid
 flowchart LR
-  harness["Harnesses<br/>Claude Code, Codex, OpenCode,<br/>pi, Muse, agy, Grok"]
+  harness["Harnesses<br/>Claude Code, Codex, OpenCode,<br/>pi, Muse, agy, Grok, Kimi Code"]
   integ["hooks + MCP<br/>swarm hook, swarm mcp"]
   broker["Local broker<br/>one per machine"]
   bridge["Bridge<br/>WebSocket"]

@@ -376,7 +376,7 @@ pub(super) async fn provider_watch(
 }
 
 /// where a reference points: the org's hub, this machine, or neither (a `$<i>` batch reference or no reference)
-async fn ref_home(core: &Core, value: Option<&Value>) -> Result<Option<Home>, RpcError> {
+pub(super) async fn ref_home(core: &Core, value: Option<&Value>) -> Result<Option<Home>, RpcError> {
     let Some(text) = value
         .and_then(Value::as_str)
         .map(str::trim)
@@ -874,6 +874,8 @@ async fn judged_send_held(
     shared: &SharedCore,
     conn: ConnectionId,
     params: Map<String, Value>,
+    via: Option<&str>,
+    obj: &Value,
 ) -> Result<(Value, OwnedMutexGuard<Core>), RpcError> {
     let mut guard = shared.clone().lock_owned().await;
     guard.policy_gate().await?;
@@ -882,17 +884,17 @@ async fn judged_send_held(
         Some(id) if !id.is_empty() => id,
         _ => guard.human_id().await?.ok_or_else(RpcError::internal)?,
     };
-    let origin = match connection.mode {
-        Mode::Human { tty } => Origin {
-            tty: Some(tty),
-            unverified: !tty,
-            objectives: true,
-            ..Origin::default()
-        },
-        _ => Origin {
-            objectives: true,
-            ..Origin::default()
-        },
+    let tty = match connection.mode {
+        Mode::Human { tty } => Some(tty),
+        _ => None,
+    };
+    let origin = Origin {
+        tty,
+        unverified: tty == Some(false),
+        link: None,
+        objectives: true,
+        obj_tag: Some((via, obj)),
+        ..Origin::default()
     };
     let mut round = 0;
     let mut charged = Vec::new();
@@ -1039,18 +1041,12 @@ async fn send(
             Some(to) => {
                 body.insert("to".into(), json!(to));
                 async {
-                    let (sent, guard) = judged_send_held(shared, conn, body).await?;
-                    match sent["held"]["hold_id"].as_str() {
-                        Some(hold) => {
-                            let turn = json!({"chat": chat, "seq": out["seq"], "obj": obj});
-                            guard
-                                .obj_state(&format!("hold:{hold}"), Some(&turn.to_string()))
-                                .await?;
-                        }
-                        None => {
-                            let id = sent["id"].as_str().unwrap_or_default();
-                            guard.obj_tag(id, None, &obj).await?;
-                        }
+                    let (sent, guard) = judged_send_held(shared, conn, body, None, &obj).await?;
+                    if let Some(hold) = sent["held"]["hold_id"].as_str() {
+                        let turn = json!({"chat": chat, "seq": out["seq"], "obj": obj});
+                        guard
+                            .obj_state(&format!("hold:{hold}"), Some(&turn.to_string()))
+                            .await?;
                     }
                     Ok::<Value, RpcError>(sent)
                 }
@@ -1084,7 +1080,7 @@ async fn send(
             Some(address) => {
                 body.insert("to".into(), json!(address));
                 body.insert("kind".into(), json!("request"));
-                judged_send_held(shared, conn, body).await
+                judged_send_held(shared, conn, body, via.as_deref(), &obj).await
             }
         };
         // A successful send holds the core through registration.
@@ -1093,7 +1089,6 @@ async fn send(
             Ok((sent, guard)) if !sent["held"].is_object() => {
                 register_delay().await;
                 let id = sent["id"].as_str().unwrap_or_default().to_owned();
-                guard.obj_tag(&id, via.as_deref(), &obj).await?;
                 let outcome = AskSent::Sent {
                     message: id.clone(),
                     to: to.clone(),
@@ -1684,7 +1679,6 @@ impl Core {
         };
         let ask: Value = serde_json::from_str(&kept).unwrap_or(Value::Null);
         if let Some(chat) = ask["chat"].as_str() {
-            self.obj_tag(id, None, &ask["obj"]).await?;
             let seq = &ask["seq"];
             match self.obj.external.clone() {
                 Some(external) => {
@@ -1703,8 +1697,6 @@ impl Core {
             self.obj_flush().await;
             return Ok(());
         }
-        let via = ask["via"].as_str();
-        self.obj_tag(id, via, &ask["obj"]).await?;
         let comment = ask["comment"].as_str().unwrap_or_default();
         let outcome = AskSent::Sent {
             message: id.to_owned(),

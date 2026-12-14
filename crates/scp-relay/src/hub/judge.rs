@@ -535,6 +535,10 @@ impl AccountHub {
                 },
             )
             .await?;
+        #[cfg(test)]
+        if c.obj_tag.is_some() {
+            self.pause_ask(obj_tests::AskPoint::Held).await;
+        }
         self.judge_audit("judge_hold", from, Some(&id), detail)
             .await?;
         Ok(held_result(&id, p))
@@ -934,16 +938,19 @@ impl Hub {
         by: &str,
     ) -> std::result::Result<Value, Value> {
         let hub = self.judge_account(account).await;
-        let mut local = hub.lock().await;
-        let result = async {
+        let account = hub.clone();
+        let id = id.to_owned();
+        let by = by.to_owned();
+        let result = tokio::spawn(async move {
+            let mut local = account.lock().await;
             local.initialize().await?;
             local.topic_fanout = None;
-            let result = local.hold_release(id, redacted, by).await?;
+            let result = local.hold_release(&id, redacted, &by).await?;
             local.surface().await?;
             Ok::<_, Error>((result, local.topic_fanout.take()))
-        }
-        .await;
-        drop(local);
+        })
+        .await
+        .map_err(|_| Error::new("unavailable", "hold release interrupted").wire())?;
         match result {
             Ok((result, Some(mut fanout))) => {
                 fanout.result = result;

@@ -28,9 +28,9 @@ import {
   shellQuote,
   shellWords,
 } from "../packages/cli/src/hooks";
-import { installHooks, mcpInstall } from "../packages/cli/src/install";
+import { hooksTarget, installHooks, mcpInstall } from "../packages/cli/src/install";
 import { mountVars, mountWith, pinMode } from "../packages/cli/src/native";
-import { hookContent, launcherPrefixes } from "../packages/cli/src/setup";
+import { hookContent, launcherPrefixes, mcpFile, setupSkip } from "../packages/cli/src/setup";
 
 process.env.TZ = "UTC";
 const FILE = join(import.meta.dir, "../crates/scp-cli/tests/fixtures/setup.json");
@@ -183,8 +183,23 @@ const EXISTING = [
   "[]",
   '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"swarm hook claude","timeout":5}]}],"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"swarm hook claude","timeout":5,"async":true},{"type":"command","command":"swarm hook claude --subagent","timeout":5}]}],"Stop":[{"hooks":[{"type":"command","command":"swarm hook claude --push-wait 0","timeout":5}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"swarm hook claude","timeout":2}]}]},"k":1}',
 ];
-const contents = (["claude", "codex", "agy", "opencode", "muse"] as const).flatMap((kind) =>
-  (kind === "opencode" || kind === "muse" ? [undefined] : EXISTING).flatMap((existing) =>
+/** Kimi config.toml texts: none, empty, a hook of the user's between other tables, hooks of ours in three spellings, five that are refused, a value neither parser compares to itself, and a table of ours with a key Kimi does not take */
+const KIMI_EXISTING = [
+  undefined,
+  "",
+  'default_model = "k"\n\n[[hooks]]\nevent = "Stop" # mine\ncommand = "say done"\n\n# keep me\n[mcp]\ndefault_deferred = true\n',
+  "[[ hooks ]] # ours\r\nevent = 'Stop'\r\ncommand = 'swarm hook kimi --push-wait 5'\r\n\r\n# next\r\n[a]\r\nb = 1\r\n\r\n[[hooks]]\r\ncommand = \"[ -x /gone/scp-hook ] && exec /gone/scp-hook swarm hook kimi || exec swarm hook kimi\"\r\nevent = \"SessionEnd\"",
+  '[[hooks]]\nevent = "Stop"\ncommand = "/usr/bin/node /opt/custom.js hook kimi --block-stop-on-unread"\ntimeout = 9\n[[hooks]]\nevent = "Stop"\ncommand = """\n[x]\n"""\n',
+  'hooks = [{ event = "Stop", command = "x" }]\n',
+  "hooks = 1\n",
+  "[x",
+  'api_key = "secret"\n[bad\n',
+  "hooks = []\n",
+  "rate = nan\n",
+  '[[hooks]]\nevent = "Stop"\ncommand = "swarm hook kimi"\nmine = 1\n',
+];
+const contents = (["claude", "codex", "agy", "opencode", "muse", "kimi"] as const).flatMap((kind) =>
+  (kind === "opencode" || kind === "muse" ? [undefined] : kind === "kimi" ? KIMI_EXISTING : EXISTING).flatMap((existing) =>
     [
       [false, {}],
       [true, { launcher: ["/usr/bin/node", "/opt/custom.js"], native: "/opt/scp-hook" }],
@@ -297,6 +312,43 @@ const SCENARIOS: Scenario[] = [
   {
     name: "muse plugin",
     runs: [{ harness: "muse" }, { harness: "muse", write: true, blockStop: true, pushWait: 0 }, { harness: "muse", scope: "project", write: true }],
+  },
+  {
+    name: "kimi config.toml",
+    files: { ".kimi-code/config.toml": KIMI_EXISTING[2]! },
+    modes: { ".kimi-code/config.toml": 0o600 },
+    runs: [
+      { harness: "kimi" },
+      { harness: "kimi", write: true },
+      { harness: "kimi", write: true },
+      { harness: "kimi", scope: "user", write: true, blockStop: true, pushWait: 3600 },
+      { harness: "kimi", pushWait: 15 },
+      { harness: "kimi", write: true, pushWait: 0, env: { KIMI_CODE_HOME: "<root>/elsewhere" } },
+      { harness: "kimi", scope: "project" },
+    ],
+  },
+  {
+    name: "kimi keeps CRLF on install and reinstall",
+    files: { ".kimi-code/config.toml": KIMI_EXISTING[2]!.replaceAll("\n", "\r\n") },
+    runs: [
+      { harness: "kimi", write: true },
+      { harness: "kimi", write: true },
+    ],
+  },
+  {
+    name: "kimi config.toml is a directory",
+    dirs: [".kimi-code/config.toml"],
+    runs: [{ harness: "kimi", write: true }],
+  },
+  {
+    name: "kimi names no line of a config that is not TOML",
+    files: { ".kimi-code/config.toml": KIMI_EXISTING[8]! },
+    runs: [{ harness: "kimi", write: true }],
+  },
+  {
+    name: "kimi refuses an inline hooks array",
+    files: { ".kimi-code/config.toml": KIMI_EXISTING[5]! },
+    runs: [{ harness: "kimi", write: true }, { harness: "kimi" }],
   },
   {
     name: "refusals",
@@ -414,7 +466,7 @@ function scenario(spec: Scenario) {
   }
 }
 
-const HARNESSES = ["claude", "codex", "grok", "opencode", "agy", "muse", "vim", undefined];
+const HARNESSES = ["claude", "codex", "grok", "opencode", "agy", "muse", "kimi", "vim", undefined];
 const NAMES = [undefined, "lane-impl", "me", "", "Bad Name", "a'b"];
 const mcp = HARNESSES.flatMap((harness) =>
   NAMES.map((name) => {
@@ -427,6 +479,29 @@ const mcp = HARNESSES.flatMap((harness) =>
     }
   }),
 );
+
+const KIMI_HOMES = [
+  { dir: ".kimi" },
+  { dir: ".kimi-code" },
+  { dir: ".kimi-code", override: "" },
+  { dir: ".kimi-code", override: "custom" },
+  { dir: ".kimi-code", override: "custom", file: "custom" },
+  { dir: "custom", override: "custom" },
+];
+const kimiSetup = KIMI_HOMES.map(({ dir, override, file }) => {
+  const root = mkdtempSync(join(tmpdir(), "setup-kimi-"));
+  try {
+    mkdirSync(join(root, dir));
+    if (file) writeFileSync(join(root, file), "");
+    const env = { HOME: root, KIMI_CODE_HOME: override && join(root, override) };
+    const skip = setupSkip("kimi", env) ?? null;
+    const strip = (path: string) => path.replaceAll(root, "<root>");
+    const targets = skip ? null : { mcp: strip(mcpFile("kimi", env)), hooks: strip(hooksTarget("kimi", "user", env, root)) };
+    return { dir, override, file, skip, targets };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 const MOUNT_ENVS = [
   {},
@@ -464,6 +539,7 @@ function goldens(): string {
     merges,
     contents,
     scenarios: SCENARIOS.map(scenario),
+    kimiSetup,
     mcp,
     mounts,
     vars,

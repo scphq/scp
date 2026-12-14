@@ -8,6 +8,12 @@
       "properties": {
         "tldr_every": {
           "type": "integer"
+        },
+        "steer": {
+          "type": "boolean"
+        },
+        "session_id": {
+          "type": "string"
         }
       },
       "additionalProperties": false

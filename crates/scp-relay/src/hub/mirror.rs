@@ -2,6 +2,38 @@ use super::*;
 use std::collections::{BTreeMap, HashSet};
 use validation::{handle, labels, no_secret, pattern};
 
+fn holder(f: &Value) -> Option<&str> {
+    string(f, "incarnation").split_once('.').map(|(h, _)| h)
+}
+
+pub(super) fn grant_mirror<'a>(
+    rows: &'a [Endpoint],
+    machine: &str,
+    handle: &str,
+    expected: Option<&str>,
+) -> Result<&'a Endpoint> {
+    let Some(row) = rows
+        .iter()
+        .find(|e| e.machine == machine && e.handle == handle)
+    else {
+        let mut error = Error::new("unavailable", "waiting for the grant mirror");
+        error.retry = Some(1);
+        return Err(error);
+    };
+    let f = fields(row);
+    let matches = match expected {
+        None => handle.is_empty() && row.kind == "human",
+        Some(h) => row.kind == "agent" && holder(&f) == Some(h),
+    };
+    if row.token_hash.is_some() || f["auth"] != "account+bridge" || !matches {
+        return Err(Error::new(
+            "unauthorized",
+            "the grant mirror or its holder changed",
+        ));
+    }
+    Ok(row)
+}
+
 impl AccountHub {
     pub(super) async fn mirror(&mut self, c: &Connection, p: &Value) -> Result<Value> {
         let list = p["endpoints"]
@@ -182,11 +214,6 @@ impl AccountHub {
                 if !fresh {
                     f["caps"] = scope::sticky_caps(&before["caps"], &f["caps"]);
                 }
-                let holder = |f: &Value| {
-                    string(f, "incarnation")
-                        .split_once('.')
-                        .map(|(h, _)| h.to_owned())
-                };
                 if fresh
                     && holder(&f)
                         .zip(holder(&before))
@@ -306,6 +333,12 @@ impl AccountHub {
             }
             if full && e.machine == c.machine && e.token_hash.is_none() && !seen.contains(&e.handle)
             {
+                if f["wake"]
+                    .as_str()
+                    .is_some_and(|wake| !wake.starts_with("hook:"))
+                {
+                    f["wake"] = Value::Null;
+                }
                 match string(&f, "presence") {
                     "online" | "idle" => {
                         f["presence"] = json!("offline");
@@ -351,6 +384,9 @@ impl AccountHub {
             changes
                 .require_machines
                 .push((c.machine.clone(), Some(g.token_id.clone())));
+            changes
+                .require_bindings
+                .push((c.machine.clone(), c.binding.clone()));
         }
         self.write_bound(changes).await?;
         if notifications.iter().any(|v| {

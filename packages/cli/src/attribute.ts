@@ -117,7 +117,8 @@ export async function attribute(
   if (!walk.keys.length) return undefined
   const grant = env.SCP_GRANT || undefined
   const self = grant || !(deps.tty ?? terminalAttached(process, false)) ? walk.self : []
-  const harnessed = walk.harness !== undefined || codexShell(env)
+  const codex = codexShell(env, walk.harness)
+  const harnessed = walk.harness !== undefined || codex
   const unlinked = (why: string) =>
     warn(`${CLI_NAME} ${launcher}: not linked under the agent that ran it (${why}); it starts as a root, ${CLI_NAME} adopt <name> links it later`)
   let client: RelayClient | undefined
@@ -137,7 +138,7 @@ export async function attribute(
     client = connected
     let bound: Awaited<ReturnType<RelayClient["hello"]>>
     try {
-      const thread = codexShell(env) ? env.CODEX_THREAD_ID : undefined
+      const thread = codex ? env.CODEX_THREAD_ID : undefined
       const session = thread && CODEX_THREAD.test(thread) ? { harness_session: thread } : {}
       bound = await client.hello({
         observe: true,

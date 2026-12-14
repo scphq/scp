@@ -38,6 +38,9 @@
             "string",
             "null"
           ]
+        },
+        "stop_hook_active": {
+          "type": "boolean"
         }
       },
       "required": [

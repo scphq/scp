@@ -23,6 +23,10 @@ const ERROR_CODES = new Set<string>([
 /** the optional parts of objectives a server or provider may serve, as `capabilities` name them (SPEC 21.11) */
 export const OBJ_PARTS = ["objectives.context", "objectives.chat", "objectives.ask", "objectives.wake", "objectives.cycles", "objectives.views"] as const
 
+export function objParts(reviews: boolean): readonly string[] {
+  return reviews ? [...OBJ_PARTS, "objectives.reviews"] : OBJ_PARTS
+}
+
 /** the caller a host authenticated, as a provider sees it: never a credential of the caller */
 export interface ObjProviderCaller {
   principal: string
@@ -352,11 +356,12 @@ export class LocalObjectivesProvider implements ObjectivesProvider {
         params: Record<string, unknown>,
       ): unknown
       limits: Record<string, number>
+      readonly reviewsEnabled?: boolean
     },
   ) {}
 
   capabilities(): readonly string[] {
-    return OBJ_PARTS
+    return objParts(this.engine.reviewsEnabled === true)
   }
 
   limits(): Record<string, number> {

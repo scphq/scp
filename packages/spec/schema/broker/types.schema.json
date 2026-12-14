@@ -1844,6 +1844,10 @@
         "process": {
           "type": "string"
         },
+        "process_key": {
+          "type": "string",
+          "pattern": "^pid:[1-9][0-9]{0,9}:(b[0-9a-z]{25}-(0|[1-9a-z][0-9a-z]{0,12})|u(0|[1-9][0-9]{0,11}))$"
+        },
         "harness_session": {
           "type": "string"
         },
@@ -3251,6 +3255,9 @@
           "additionalProperties": {
             "$ref": "#/$defs/ObjMirrorSettings"
           }
+        },
+        "review": {
+          "$ref": "#/$defs/ObjReviewPolicy"
         }
       },
       "required": [
@@ -4083,11 +4090,15 @@
         },
         "decision_reason": {
           "enum": [
+            "peer_review",
             "review",
             "blocked",
             "mention",
             "unassigned"
           ]
+        },
+        "review": {
+          "$ref": "#/$defs/ObjReviewSummary"
         }
       },
       "required": [
@@ -4424,7 +4435,8 @@
           "type": "object",
           "properties": {
             "field": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^(?!review(er)?$)"
             },
             "op": {
               "enum": [
@@ -4448,6 +4460,152 @@
           },
           "required": [
             "field"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "const": "review"
+            },
+            "op": {
+              "enum": [
+                "eq",
+                "neq"
+              ]
+            },
+            "value": {
+              "enum": [
+                "none",
+                "requested",
+                "approved",
+                "changes_requested",
+                "dismissed"
+              ]
+            }
+          },
+          "required": [
+            "field",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "const": "review"
+            },
+            "op": {
+              "enum": [
+                "in",
+                "nin"
+              ]
+            },
+            "value": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "none",
+                  "requested",
+                  "approved",
+                  "changes_requested",
+                  "dismissed"
+                ]
+              }
+            }
+          },
+          "required": [
+            "field",
+            "op",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "const": "reviewer"
+            },
+            "op": {
+              "enum": [
+                "eq",
+                "neq"
+              ]
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "field",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "const": "reviewer"
+            },
+            "op": {
+              "enum": [
+                "in",
+                "nin"
+              ]
+            },
+            "value": {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "\\S"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "required": [
+            "field",
+            "op",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "field": {
+              "const": "reviewer"
+            },
+            "op": {
+              "enum": [
+                "null",
+                "not_null"
+              ]
+            },
+            "value": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "field",
+            "op"
           ],
           "additionalProperties": false
         }
@@ -4614,6 +4772,304 @@
         "options"
       ],
       "additionalProperties": false
+    },
+    "ObjReviewPolicy": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "none"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "const": "required"
+            },
+            "reviewer": {
+              "enum": [
+                "human",
+                "orchestrator",
+                "either"
+              ]
+            },
+            "default_reviewer": {
+              "type": "string",
+              "pattern": "^(?!\\s*contact:)\\s*\\S"
+            }
+          },
+          "required": [
+            "mode",
+            "reviewer"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ObjReviewMaterial": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "ObjReview": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "item": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "requested_by": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "reviewer": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "material": {
+          "$ref": "#/$defs/ObjReviewMaterial"
+        },
+        "generation": {
+          "type": "integer"
+        },
+        "request_seq": {
+          "type": "integer"
+        },
+        "requested_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "request_note": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 16384
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "enum": [
+            "requested",
+            "approved",
+            "changes_requested",
+            "dismissed"
+          ]
+        },
+        "decided_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "enum": [
+                "approved",
+                "changes_requested"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "comment": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S",
+              "maxLength": 16384
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dismissed_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dismissal": {
+          "anyOf": [
+            {
+              "enum": [
+                "replaced",
+                "material_changed",
+                "policy_changed",
+                "ineligible",
+                "canceled",
+                "space_archived"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "used_version": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "item",
+        "requested_by",
+        "reviewer",
+        "version",
+        "material",
+        "generation",
+        "request_seq",
+        "requested_at",
+        "request_note",
+        "state",
+        "decided_at",
+        "decision",
+        "comment",
+        "dismissed_at",
+        "dismissal",
+        "used_version"
+      ],
+      "additionalProperties": false
+    },
+    "ObjReviewSummary": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "enum": [
+            "none",
+            "required"
+          ]
+        },
+        "material": {
+          "$ref": "#/$defs/ObjReviewMaterial"
+        },
+        "latest": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "reviewer": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "requested_by": {
+                  "type": "string",
+                  "pattern": "\\S"
+                },
+                "version": {
+                  "type": "integer"
+                },
+                "material": {
+                  "$ref": "#/$defs/ObjReviewMaterial"
+                },
+                "state": {
+                  "enum": [
+                    "requested",
+                    "approved",
+                    "changes_requested",
+                    "dismissed"
+                  ]
+                },
+                "used_version": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "id",
+                "reviewer",
+                "requested_by",
+                "version",
+                "material",
+                "state",
+                "used_version"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "mode",
+        "material",
+        "latest"
+      ],
+      "additionalProperties": false
+    },
+    "ObjContext": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/ObjItemView"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "enum": [
+                "peer_review",
+                "review",
+                "blocked",
+                "mention",
+                "unassigned"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "additionalProperties": true
     }
   }
 }

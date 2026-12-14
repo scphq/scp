@@ -1170,6 +1170,7 @@ for (const input of [
       SCP_NAME: "me",
       SCP_GRANT: "old",
       CLAUDE_CODE_SESSION_ID: "s",
+      KIMI_CODE_SESSION_ID: "session_k",
       SCP_SPAWN_RUNNER: "{}",
       SCP_LABELS: "x=1",
       SCP_AGY_CONVERSATION_FILE: "/f",

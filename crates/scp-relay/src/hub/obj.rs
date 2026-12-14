@@ -594,7 +594,7 @@ fn chat_ready(result: &Value) -> bool {
 const CHAT_STOP_MS: i64 = 86_400_000;
 
 impl Connection {
-    fn chat_binding(&self, machines: &[Machine]) -> Option<&str> {
+    pub(super) fn bridge_binding(&self, machines: &[Machine]) -> Option<&str> {
         let binding = self.binding.as_deref()?;
         let grant = self.grant.as_ref()?;
         if grant.expires_at <= crate::now_ms() {
@@ -1144,7 +1144,7 @@ impl AccountHub {
         }
         let machines = self.store.machines(&self.account_id).await?;
         let stale = || Error::new("unauthorized", "the machine binding is no longer current");
-        let binding = c.chat_binding(&machines).ok_or_else(stale)?;
+        let binding = c.bridge_binding(&machines).ok_or_else(stale)?;
         if !self.obj_machine(&c.machine, &machines).await? {
             return Err(stale());
         }
@@ -1339,36 +1339,9 @@ impl AccountHub {
             .to_owned();
         let narrow = p["narrow"] == true;
         let view = self.obj_read_view(&method, rows).await?;
-        let caller = if sender.kind == "human" {
-            let fetched;
-            let machines = if let Some(view) = &view {
-                &view.directory.machines
-            } else {
-                fetched = self.store.machines(&self.account_id).await?;
-                &fetched
-            };
-            let bound = machines
-                .iter()
-                .find(|m| m.name == c.machine)
-                .map(|m| m.actor_id.as_str())
-                .unwrap_or_default();
-            let actor = self.obj_member(bound, view.as_ref()).await?;
-            let full = c.grant.as_ref().is_some_and(|g| !g.scoped);
-            self.obj_member_caller(
-                actor.as_ref().map(|m| m.id.as_str()),
-                actor.as_ref().map(|m| m.role),
-                !full || narrow,
-                actor.as_ref().map(|m| m.name.as_str()),
-            )
-            .await?
-        } else {
-            ObjCaller {
-                principal: sender.id.clone(),
-                kind: ObjCallerKind::Agent,
-                steward: false,
-                read_only: narrow,
-            }
-        };
+        let caller = self
+            .bridge_obj_caller(c, &sender, narrow, view.as_ref())
+            .await?;
         let params = match p.get("params") {
             None => json!({}),
             Some(v) if v.is_object() => v.clone(),
@@ -1387,6 +1360,44 @@ impl AccountHub {
             &sender.id,
             LIMITS.wait_max_s,
             view,
+        )
+        .await
+    }
+
+    pub(super) async fn bridge_obj_caller(
+        &mut self,
+        c: &Connection,
+        sender: &Endpoint,
+        narrow: bool,
+        view: Option<&ReadView>,
+    ) -> Result<ObjCaller> {
+        if sender.kind != "human" {
+            return Ok(ObjCaller {
+                principal: sender.id.clone(),
+                kind: ObjCallerKind::Agent,
+                steward: false,
+                read_only: narrow,
+            });
+        }
+        let fetched;
+        let machines = if let Some(view) = view {
+            &view.directory.machines
+        } else {
+            fetched = self.store.machines(&self.account_id).await?;
+            &fetched
+        };
+        let bound = machines
+            .iter()
+            .find(|m| m.name == c.machine)
+            .map(|m| m.actor_id.as_str())
+            .unwrap_or_default();
+        let actor = self.obj_member(bound, view).await?;
+        let full = c.grant.as_ref().is_some_and(|g| !g.scoped);
+        self.obj_member_caller(
+            actor.as_ref().map(|m| m.id.as_str()),
+            actor.as_ref().map(|m| m.role),
+            !full || narrow,
+            actor.as_ref().map(|m| m.name.as_str()),
         )
         .await
     }
@@ -1903,6 +1914,8 @@ impl AccountHub {
             }
             Ok(sent) => {
                 let message = sent["id"].as_str().unwrap_or_default().to_owned();
+                #[cfg(test)]
+                self.pause_ask(obj_tests::AskPoint::Registering).await;
                 home.engine
                     .host_ask_sent(
                         &comment,
@@ -2007,6 +2020,8 @@ impl AccountHub {
             self.obj_flush().await;
             return;
         }
+        #[cfg(test)]
+        self.pause_ask(obj_tests::AskPoint::Registering).await;
         let done = async {
             home.engine
                 .host_ask_sent(
@@ -2595,7 +2610,7 @@ impl AccountHub {
             .connections
             .values()
             .find(|c| c.role == "bridge" && c.machine == machine)?;
-        Some((c.socket.as_ref()?, c.chat_binding(machines)?, c.chat_sync))
+        Some((c.socket.as_ref()?, c.bridge_binding(machines)?, c.chat_sync))
     }
 
     /// Writes an ask, a wake or a chat turn objectives checked when it asked for it.

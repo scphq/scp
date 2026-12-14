@@ -5,7 +5,7 @@ use super::files::{
     WriteOptions, exists, fs_error, read_json, read_rewritable_json, read_toml, write_file,
 };
 use crate::fleet::json::Json;
-use crate::fleet::mounts::{entry_argv, mount_mode};
+use crate::fleet::mounts::{entry_argv, kimi_home, mount_mode};
 use crate::spawn::argv::{Mount, executable, mount_with};
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::identity::home_dir;
@@ -18,9 +18,12 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-pub const SETUP_HARNESSES: [&str; 6] = ["claude", "codex", "opencode", "grok", "muse", "agy"];
+pub const SETUP_HARNESSES: [&str; 7] =
+    ["claude", "codex", "opencode", "grok", "muse", "agy", "kimi"];
 pub const SERVER: &str = "scp";
-pub const HOOKED: [&str; 5] = ["claude", "codex", "opencode", "agy", "muse"];
+pub const HOOKED: [&str; 6] = ["claude", "codex", "opencode", "agy", "muse", "kimi"];
+/// the harnesses whose mount setup writes into their file itself, since they have no `mcp add`
+pub const FILE_MOUNTED: [&str; 3] = ["opencode", "muse", "kimi"];
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
 /// keys of a remote server entry, dropped when a JSON entry becomes the local mount
 pub const REMOTE_KEYS: [&str; 5] = ["url", "httpUrl", "serverUrl", "headers", "oauth"];
@@ -47,6 +50,7 @@ fn known(harness: &str) -> &'static [&'static str] {
         "opencode" => &[".opencode/bin/opencode", ".local/bin/opencode"],
         "grok" => &[".grok/bin/grok", ".local/bin/grok"],
         "muse" => &[".local/bin/muse"],
+        "kimi" => &[".kimi-code/bin/kimi", ".local/bin/kimi"],
         _ => &[".local/bin/agy"],
     }
 }
@@ -65,6 +69,20 @@ pub fn detect_harnesses(env: &Env, which: Which) -> HashMap<&'static str, String
             Some((*harness, path))
         })
         .collect()
+}
+
+pub fn setup_skip(harness: &str, env: &Env) -> Option<String> {
+    if harness != "kimi" {
+        return None;
+    }
+    let dir = kimi_home(env);
+    if std::path::Path::new(&dir).is_dir() {
+        return None;
+    }
+    Some(format!(
+        "skipped, no Kimi Code home at {}: if this `kimi` is Kimi Code, run it once and rerun setup (the Python kimi-cli is not supported).",
+        tilde(&dir, env)
+    ))
 }
 
 /// where T3 Code is: t3 on PATH or $SCP_T3_BIN, else the desktop app, else its data directory
@@ -610,6 +628,45 @@ pub fn not_on_path() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::setup::files::make_temp_dir;
+
+    #[test]
+    fn kimi_needs_a_home_directory_for_setup_on_path_or_at_a_known_location() {
+        let prefix = std::env::temp_dir().join("setup-kimi-");
+        let root = make_temp_dir(&prefix.to_string_lossy()).unwrap();
+        let mut env = Env::from([("HOME".to_owned(), root.clone())]);
+        let which = |name: &str| (name == "kimi").then(|| "/bin/kimi".to_owned());
+        assert!(detect_harnesses(&env, &which).contains_key("kimi"));
+        assert!(setup_skip("kimi", &env).is_some());
+        assert_eq!(setup_skip("codex", &env), None);
+
+        let local = join(&[&root, ".local/bin/kimi"]);
+        std::fs::create_dir_all(join(&[&root, ".local/bin"])).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &local).unwrap();
+        assert_eq!(detect_harnesses(&env, &|_| None).get("kimi"), Some(&local));
+        assert_eq!(
+            setup_skip("kimi", &env).unwrap(),
+            "skipped, no Kimi Code home at ~/.kimi-code: if this `kimi` is Kimi Code, run it once and rerun setup (the Python kimi-cli is not supported)."
+        );
+
+        let bin = join(&[&root, ".kimi-code/bin"]);
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(setup_skip("kimi", &env), None);
+        let kimi = join(&[&bin, "kimi"]);
+        std::os::unix::fs::symlink("/bin/sh", &kimi).unwrap();
+        assert_eq!(detect_harnesses(&env, &|_| None).get("kimi"), Some(&kimi));
+        env.insert("KIMI_CODE_HOME".into(), String::new());
+        assert_eq!(setup_skip("kimi", &env), None);
+
+        let custom = join(&[&root, "custom"]);
+        env.insert("KIMI_CODE_HOME".into(), custom.clone());
+        assert!(setup_skip("kimi", &env).is_some());
+        std::fs::create_dir(&custom).unwrap();
+        assert_eq!(setup_skip("kimi", &env), None);
+        env.insert("KIMI_CODE_HOME".into(), kimi);
+        assert!(setup_skip("kimi", &env).is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn colours_come_off_and_other_brackets_stay() {

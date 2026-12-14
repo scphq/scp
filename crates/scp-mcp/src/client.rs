@@ -17,6 +17,9 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
+pub(crate) const RETIRED_CLOSE: Duration = Duration::from_secs(5);
+const SANDBOX_BLOCKED: &str = "the sandbox blocks the relay socket";
+
 /// a broker refusal (`code: message`) or a transport failure
 #[derive(Debug, Clone, PartialEq)]
 pub enum CallError {
@@ -52,7 +55,118 @@ impl CallError {
     pub fn is_broker_stopping(&self) -> bool {
         matches!(self, CallError::Relay { code, message, .. } if broker_stopping(code, message))
     }
+
+    pub fn is_sandbox_blocked(&self) -> bool {
+        matches!(self, Self::Io(message) if message.starts_with(SANDBOX_BLOCKED))
+    }
+
+    pub(crate) fn check_replay(
+        &self,
+        method: &str,
+        params: &Value,
+        last: bool,
+    ) -> Result<(), Self> {
+        let keyed = KEYED.contains(&method)
+            && params["client_id"]
+                .as_str()
+                .is_some_and(|id| !crate::render::strip_control(id).trim().is_empty());
+        if self.is_broker_stopping() {
+            if (method == "ask" && (!keyed || last)) || (method == "ask_wait" && last) {
+                let sent = match (method, params["id"].as_str()) {
+                    ("ask_wait", Some(id)) => format!("message {id} was sent"),
+                    _ => "the message may have been sent".to_owned(),
+                };
+                return Err(Self::Io(format!(
+                    "{sent}, but the wait was interrupted because the relay broker is stopping"
+                )));
+            }
+            return Ok(());
+        }
+        if self.is_relay() {
+            return Err(self.clone());
+        }
+        if keyed
+            || IDEMPOTENT_WRITES.contains(&method)
+            || is_broker_read(method, params)
+            || (method == "injected"
+                && params["stop"] != true
+                && params["push"] != true
+                && params.get("pending_stop").is_none())
+        {
+            Ok(())
+        } else {
+            Err(Self::Io(format!(
+                "the outcome is unknown for {method} because the broker reply was lost"
+            )))
+        }
+    }
 }
+
+/// Only reads can follow a reconnect to a different endpoint.
+pub(crate) fn is_broker_read(method: &str, params: &Value) -> bool {
+    match method {
+        "inbox" => params["offer"] != true,
+        "spawn_steers" => params["take"] != true,
+        "group" => matches!(params["action"].as_str(), Some("ls" | "show")),
+        "admin" => params["action"] == "ls",
+        _ => READS.contains(&method),
+    }
+}
+
+// The standalone shim builds without the objectives engine's method tables.
+const READS: &[&str] = &[
+    "agents",
+    "cloud_status",
+    "hold_show",
+    "holds",
+    "list",
+    "log",
+    "message",
+    "peek_who",
+    "peers",
+    "policy",
+    "policy_check",
+    "receipts",
+    "rules",
+    "snapshot",
+    "topics",
+    "whoami",
+    "why",
+    "obj_spaces",
+    "obj_get",
+    "obj_items",
+    "obj_records",
+    "obj_events",
+    "obj_inbox",
+    "obj_context",
+    "obj_chat_messages",
+    "obj_chats",
+];
+// ask_wait acknowledges the reply when it arrives.
+const IDEMPOTENT_WRITES: &[&str] = &["ack", "ask_wait", "peek_set"];
+const KEYED: &[&str] = &[
+    "send",
+    "ask",
+    "publish",
+    "obj_space_create",
+    "obj_space_update",
+    "obj_space_member",
+    "obj_create",
+    "obj_update",
+    "obj_claim",
+    "obj_release",
+    "obj_put",
+    "obj_rm",
+    "obj_subscribe",
+    "obj_inbox_mark",
+    "obj_batch",
+    "obj_ask",
+    "obj_wake",
+    "obj_chat_start",
+    "obj_chat_send",
+    "obj_chat_end",
+    "obj_chat_reply",
+];
 
 /// the broker's longest request line, in bytes
 pub const MAX_LINE: usize = 256 * 1024;
@@ -87,12 +201,32 @@ struct Inner {
     pending: RefCell<HashMap<u64, Pending>>,
     closed: RefCell<Option<String>>,
     writer: RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>,
+    retired_writer: RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>,
     notifications: RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>,
 }
 
 impl Inner {
+    /// Stop accepting requests, but keep the socket open for replies already due.
+    fn retire(self: &Rc<Self>) {
+        let Some(writer) = self.writer.borrow_mut().take() else {
+            return;
+        };
+        if self.pending.borrow().is_empty() {
+            return;
+        }
+        *self.retired_writer.borrow_mut() = Some(writer);
+        let weak = Rc::downgrade(self);
+        tokio::task::spawn_local(async move {
+            tokio::time::sleep(RETIRED_CLOSE).await;
+            if let Some(inner) = weak.upgrade() {
+                inner.fail(CLOSED);
+            }
+        });
+    }
+
     fn fail(&self, error: &str) {
         self.writer.borrow_mut().take();
+        self.retired_writer.borrow_mut().take();
         self.notifications.borrow_mut().take();
         if self.closed.borrow().is_some() {
             return;
@@ -124,6 +258,9 @@ impl Inner {
         let Some(reply) = self.pending.borrow_mut().remove(&id) else {
             return Ok(());
         };
+        if self.pending.borrow().is_empty() {
+            self.retired_writer.borrow_mut().take();
+        }
         let failed = match get(&message, "error").filter(|e| crate::tools::truthy(Some(e))) {
             Some(error) => {
                 let data = get(error, "data");
@@ -171,9 +308,35 @@ impl Feed {
     }
 }
 
+pub type Connect = Rc<dyn Fn() -> crate::LocalFuture<'static, Result<Client, CallError>>>;
+
+/// Only a local command opts in. Concurrent failures on the same connection share its replacement.
+struct Reconnect {
+    open: Connect,
+    opening: tokio::sync::Mutex<()>,
+    replacement: RefCell<Option<Rc<Client>>>,
+    lost_ack: Cell<bool>,
+}
+
+impl Reconnect {
+    async fn replace(&self, first: &Rc<Inner>) -> Result<Rc<Client>, CallError> {
+        let _opening = self.opening.lock().await;
+        if let Some(current) = self.replacement.borrow().as_ref()
+            && !Rc::ptr_eq(first, &current.inner)
+        {
+            return Ok(current.clone());
+        }
+        first.retire();
+        let next = Rc::new((self.open)().await?);
+        *self.replacement.borrow_mut() = Some(next.clone());
+        Ok(next)
+    }
+}
+
 /// one connection to the broker; needs a tokio LocalSet, which runs its reader and writer
 pub struct Client {
     inner: Rc<Inner>,
+    reconnect: Option<Rc<Reconnect>>,
     /// what `hello` answers without asking the broker, for a connection already bound
     bound: RefCell<Option<Value>>,
 }
@@ -196,12 +359,14 @@ impl Client {
             pending: RefCell::new(HashMap::new()),
             closed: RefCell::new(None),
             writer: RefCell::new(Some(tx)),
+            retired_writer: RefCell::new(None),
             notifications: RefCell::new(None),
         });
         tokio::task::spawn_local(read_loop(inner.clone(), read));
         tokio::task::spawn_local(write_loop(inner.clone(), write, rx));
         Ok(Client {
             inner,
+            reconnect: None,
             bound: RefCell::new(None),
         })
     }
@@ -216,11 +381,13 @@ impl Client {
             pending: RefCell::new(HashMap::new()),
             closed: RefCell::new(None),
             writer: RefCell::new(Some(tx)),
+            retired_writer: RefCell::new(None),
             notifications: RefCell::new(None),
         });
         (
             Client {
                 inner: inner.clone(),
+                reconnect: None,
                 bound: RefCell::new(None),
             },
             rx,
@@ -228,16 +395,33 @@ impl Client {
         )
     }
 
+    pub fn reconnect_with(&mut self, open: Connect) {
+        self.reconnect = Some(Rc::new(Reconnect {
+            open,
+            opening: tokio::sync::Mutex::new(()),
+            replacement: RefCell::new(None),
+            lost_ack: Cell::new(false),
+        }));
+    }
+
+    fn replacement(&self) -> Option<Rc<Client>> {
+        self.reconnect.as_ref()?.replacement.borrow().clone()
+    }
+
+    /// A replay cannot recover how many deliveries the first ack marked read.
+    pub fn lost_ack(&self) -> bool {
+        self.reconnect.as_ref().is_some_and(|r| r.lost_ack.get())
+    }
+
     /// whether the connection is closed, by either side
     pub fn closed(&self) -> bool {
-        self.inner.closed.borrow().is_some()
+        let next = self.replacement();
+        let current = next.as_deref().unwrap_or(self);
+        current.inner.writer.borrow().is_none()
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, CallError> {
-        let (tx, rx) = oneshot::channel();
-        self.send(method, params, Pending::Value(tx))?;
-        rx.await
-            .unwrap_or_else(|_| Err(CallError::Io(CLOSED.into())))
+        self.request_with(method, params, Pending::Value).await
     }
 
     /// `request`, sent at once and answered with the whole reply line as the broker wrote it, for a caller that keeps its key order
@@ -246,17 +430,59 @@ impl Client {
         method: &str,
         params: Value,
     ) -> impl std::future::Future<Output = Result<Vec<u8>, CallError>> + 'static {
+        self.request_with(method, params, Pending::Line)
+    }
+
+    fn request_with<T: 'static>(
+        &self,
+        method: &str,
+        params: Value,
+        wrap: fn(oneshot::Sender<Result<T, CallError>>) -> Pending,
+    ) -> impl std::future::Future<Output = Result<T, CallError>> + 'static {
+        let current = self.replacement();
+        let first = current.as_deref().unwrap_or(self);
         let (tx, rx) = oneshot::channel();
-        let sent = self.send(method, params, Pending::Line(tx));
+        let sent = first.send(method, &params, wrap(tx));
+        let retry = self.reconnect.as_ref().map(|state| {
+            (
+                state.clone(),
+                first.inner.clone(),
+                method.to_owned(),
+                params,
+            )
+        });
         async move {
-            sent?;
-            rx.await
-                .unwrap_or_else(|_| Err(CallError::Io(CLOSED.into())))
+            let lost = |_| Err(CallError::Io(CLOSED.into()));
+            let queued = sent.is_ok();
+            let result = match sent {
+                Ok(()) => rx.await.unwrap_or_else(lost),
+                Err(error) => Err(error),
+            };
+            let (Err(error), Some((state, first, method, params))) = (&result, retry) else {
+                return result;
+            };
+            if queued || error.is_relay() {
+                error.check_replay(&method, &params, false)?;
+            }
+            if queued && method == "ack" && !error.is_broker_stopping() {
+                state.lost_ack.set(true);
+            }
+            let next = state.replace(&first).await?;
+            let (tx, rx) = oneshot::channel();
+            next.send(&method, &params, wrap(tx))?;
+            let result = rx.await.unwrap_or_else(lost);
+            if let Err(error) = &result {
+                error.check_replay(&method, &params, true)?;
+            }
+            result
         }
     }
 
     /// the notification lines the broker sends from now on, as it wrote them; the stream ends when the connection does
     pub fn notifications(&self) -> mpsc::UnboundedReceiver<Vec<u8>> {
+        if let Some(next) = self.replacement() {
+            return next.notifications();
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         if self.inner.closed.borrow().is_none() {
             *self.inner.notifications.borrow_mut() = Some(tx);
@@ -264,7 +490,7 @@ impl Client {
         rx
     }
 
-    fn send(&self, method: &str, params: Value, reply: Pending) -> Result<(), CallError> {
+    fn send(&self, method: &str, params: &Value, reply: Pending) -> Result<(), CallError> {
         if let Some(error) = self.inner.closed.borrow().clone() {
             return Err(CallError::Io(error));
         }
@@ -321,6 +547,9 @@ impl Client {
 
     /// ends the connection once what was written is flushed
     pub fn close(&self) {
+        if let Some(next) = self.replacement() {
+            next.close();
+        }
         self.inner.writer.borrow_mut().take();
     }
 }
@@ -590,7 +819,7 @@ pub async fn connect_within(
     let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let refuse = |code: &str| {
         CallError::Io(format!(
-            "the sandbox blocks the relay socket ({code}); allow {} or run outside the sandbox",
+            "{SANDBOX_BLOCKED} ({code}); allow {} or run outside the sandbox",
             path.display()
         ))
     };
@@ -657,6 +886,122 @@ pub async fn connect_within(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scp_core::protocol::BROKER_STOPPING;
+
+    #[test]
+    fn a_local_close_prevents_reuse_before_eof() {
+        let (client, _requests, _feed) = Client::framed();
+        assert!(!client.closed());
+        client.close();
+        assert!(client.closed());
+    }
+
+    #[test]
+    fn a_lost_answer_replays_idempotent_writes_but_not_counters_or_audits() {
+        let lost = CallError::Io("lost answer".into());
+        for method in ["ack", "injected", "peek_set"] {
+            assert_eq!(lost.check_replay(method, &json!({}), false), Ok(()));
+        }
+        for method in ["status", "title", "rules_set", "peek"] {
+            assert!(lost.check_replay(method, &json!({}), false).is_err());
+        }
+        for params in [json!({ "push": true }), json!({ "stop": true })] {
+            assert!(lost.check_replay("injected", &params, false).is_err());
+        }
+    }
+
+    #[test]
+    fn a_pending_stop_retries_a_stopping_refusal_but_not_a_lost_answer() {
+        let lost = CallError::Io("lost answer".into());
+        let stopped = CallError::relay("unauthorized", BROKER_STOPPING);
+        let receipt = json!({ "seqs": [1], "hold": "h" });
+        assert_eq!(lost.check_replay("injected", &receipt, false), Ok(()));
+        for push in [false, true] {
+            let mut pending = json!({ "session_id": "s", "seqs": [1], "hold": "h" });
+            if push {
+                pending["push"] = json!(true);
+            }
+            let params = json!({ "seqs": [], "hold": null, "pending_stop": pending });
+            assert_eq!(stopped.check_replay("injected", &params, false), Ok(()));
+            let error = lost.check_replay("injected", &params, false).unwrap_err();
+            assert!(error.message().contains("outcome is unknown for injected"));
+        }
+    }
+
+    #[test]
+    fn only_reads_can_replay_across_endpoints() {
+        let lost = CallError::Io("lost answer".into());
+        for method in ["list", "peers", "inbox", "spawn_steers", "obj_get"] {
+            assert!(is_broker_read(method, &json!({})));
+            assert_eq!(lost.check_replay(method, &json!({}), false), Ok(()));
+        }
+        let keyed = json!({"client_id":"one"});
+        for method in ["send", "ask", "publish", "obj_create"] {
+            assert!(!is_broker_read(method, &keyed));
+            assert_eq!(lost.check_replay(method, &keyed, false), Ok(()));
+        }
+        for method in ["ack", "injected", "ask_wait", "peek_set"] {
+            assert!(!is_broker_read(method, &json!({})));
+            assert_eq!(lost.check_replay(method, &json!({}), false), Ok(()));
+        }
+        assert!(!is_broker_read("inbox", &json!({"offer":true})));
+        assert!(!is_broker_read("spawn_steers", &json!({"take":true})));
+        assert!(is_broker_read("group", &json!({"action":"show"})));
+        assert!(!is_broker_read("group", &json!({"action":"create"})));
+        assert!(is_broker_read("admin", &json!({"action":"ls"})));
+        assert!(!is_broker_read("admin", &json!({"action":"grant"})));
+    }
+
+    #[test]
+    fn an_interrupted_wait_names_the_message_when_known() {
+        let stopped = CallError::relay("unauthorized", BROKER_STOPPING);
+        let ask = json!({ "client_id": "one", "wait_s": 30 });
+        assert_eq!(stopped.check_replay("ask", &ask, false), Ok(()));
+        let error = stopped.check_replay("ask", &ask, true).unwrap_err();
+        assert!(error.message().contains("message may have been sent"));
+        assert!(error.message().contains("wait was interrupted"));
+        let error = stopped
+            .check_replay("ask_wait", &json!({ "id": "msg_1" }), true)
+            .unwrap_err();
+        assert!(error.message().contains("msg_1 was sent"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replacing_a_connection_leaves_an_outstanding_write_to_its_answer() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (mut client, mut first, feed) = Client::framed();
+                let (next, mut second, next_feed) = Client::framed();
+                let next = RefCell::new(Some(next));
+                client.reconnect_with(Rc::new(move || {
+                    let client = next.take().unwrap();
+                    Box::pin(async move { Ok(client) })
+                }));
+                let write = client.request_line("link_accept", json!({ "id": "r" }));
+                let read = client.request_line("list", json!({}));
+                first.recv().await.unwrap();
+                first.recv().await.unwrap();
+                let refusal = json!({
+                    "id": 2,
+                    "error": { "message": BROKER_STOPPING, "data": { "code": "unauthorized" } }
+                });
+                feed.message(refusal.to_string().as_bytes());
+                let answer = br#"{"id":1,"result":{"ok":true}}"#;
+                let broker = async {
+                    let line = second.recv().await.unwrap();
+                    let request: Value = serde_json::from_slice(&line).unwrap();
+                    assert_eq!(request["method"], "list");
+                    assert!(!first.is_closed());
+                    next_feed.message(answer);
+                    feed.message(answer);
+                    assert!(first.is_closed());
+                };
+                let (read, write, ()) = tokio::join!(read, write, broker);
+                assert_eq!(read.unwrap(), answer.to_vec());
+                assert_eq!(write.unwrap(), answer.to_vec());
+            })
+            .await;
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn resume_forwards_session_and_process() {
@@ -719,6 +1064,7 @@ mod tests {
             pending: RefCell::new(HashMap::new()),
             closed: RefCell::new(None),
             writer: RefCell::new(None),
+            retired_writer: RefCell::new(None),
             notifications: RefCell::new(None),
         };
         let (tx, mut rx) = oneshot::channel();
@@ -745,6 +1091,7 @@ mod tests {
             pending: RefCell::new(HashMap::new()),
             closed: RefCell::new(None),
             writer: RefCell::new(None),
+            retired_writer: RefCell::new(None),
             notifications: RefCell::new(Some(sink)),
         };
         let (tx, mut rx) = oneshot::channel();
