@@ -177,7 +177,11 @@ mod tests {
         write_manifest(&env, 1_800_000_000, &change).unwrap();
         let manifest = fs::read(manifest_file(&env)).unwrap();
         let agy = join(&[&home, "agy"]);
-        fs::write(&agy, "#!/bin/sh\necho \"scp: $HOME/swarm mcp --harness agy\"\n").unwrap();
+        fs::write(
+            &agy,
+            "#!/bin/sh\necho \"scp: $HOME/swarm mcp --harness agy\"\n",
+        )
+        .unwrap();
         fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
         let mcp = mcp_file("agy", &env);
         fs::create_dir_all(dirname(&mcp)).unwrap();
@@ -209,7 +213,9 @@ mod tests {
                 let (stdout, stderr) = run();
                 assert_eq!(
                     stderr,
-                    ["swarm up: agy settings ~/.gemini/antigravity-cli/settings.json still allow mcp(scp/relay_spawn). Run swarm setup --write to remove the listed rules."]
+                    [
+                        "swarm up: agy settings ~/.gemini/antigravity-cli/settings.json still allow mcp(scp/relay_spawn). Run swarm setup --write to remove the listed rules."
+                    ]
                 );
                 assert!(!stdout.contains("relay_spawn"));
                 assert!(!stdout.contains("marked !"));

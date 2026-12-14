@@ -361,7 +361,10 @@ fn agy_binaries(env: &Env, home: &str, installed: bool) {
     };
     executable("swarm", "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
     if installed {
-        executable("agy", "#!/bin/sh\necho \"scp: $HOME/swarm mcp --harness agy\"\n");
+        executable(
+            "agy",
+            "#!/bin/sh\necho \"scp: $HOME/swarm mcp --harness agy\"\n",
+        );
         let mcp = mcp_file("agy", env);
         std::fs::create_dir_all(Path::new(&mcp).parent().unwrap()).unwrap();
         let entry = serde_json::json!({
