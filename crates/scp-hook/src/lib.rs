@@ -632,28 +632,55 @@ impl Rpc {
         bytes.push(b'\n');
         self.reader.get_mut().write_all(&bytes)
     }
-    fn response(&mut self, id: u64) -> io::Result<Value> {
+    /// one line, read whole before the deadline however many reads it takes, and refused once the deadline passed
+    fn line(&mut self) -> io::Result<Vec<u8>> {
+        const CAP: usize = 64 * 1024 * 1024;
+        let mut bytes = Vec::new();
         loop {
             let left = self.deadline.ends().saturating_sub(now());
             if left == 0 {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            self.reader
-                .get_mut()
-                .set_read_timeout(Some(Duration::from_millis(left)))?;
-            let mut bytes = Vec::new();
-            let size = (&mut self.reader)
-                .take(64 * 1024 * 1024 + 1)
-                .read_until(b'\n', &mut bytes)?;
-            if size == 0 || size > 64 * 1024 * 1024 || bytes.last() != Some(&b'\n') {
+            if self.reader.buffer().is_empty() {
+                let timeout = Some(Duration::from_millis(left));
+                match self.reader.get_mut().set_read_timeout(timeout) {
+                    // macOS refuses a timeout on a socket its peer shut down, whose reads no longer block
+                    Err(error) if error.raw_os_error() != Some(libc::EINVAL) => return Err(error),
+                    _ => {}
+                }
+            }
+            let buffer = self.reader.fill_buf()?;
+            if buffer.is_empty() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
+            let (taken, whole) = match buffer.iter().position(|b| *b == b'\n') {
+                Some(at) => (at + 1, true),
+                None => (buffer.len(), false),
+            };
+            bytes.extend_from_slice(&buffer[..taken]);
+            self.reader.consume(taken);
+            if bytes.len() > CAP {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if whole {
+                break;
+            }
+        }
+        if now() >= self.deadline.ends() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(bytes)
+    }
+    /// the result of request `id`; a `hook_deadline` moves the deadline only with `extend`, while the hook result is awaited
+    fn response(&mut self, id: u64, extend: bool) -> io::Result<Value> {
+        loop {
+            let bytes = self.line()?;
             if bytes.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
             let frame: Value = serde_json::from_slice(&bytes)?;
             if frame["method"] == "hook_deadline" {
-                if let Some(ends) = frame["params"]["ends"].as_u64() {
+                if extend && let Some(ends) = frame["params"]["ends"].as_u64() {
                     self.deadline.move_to(ends);
                 }
             } else if frame["id"].as_u64() == Some(id) {
@@ -965,7 +992,7 @@ fn run_rpc(
         deadline: deadline.clone(),
     };
     rpc.send(&json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":"scp/1","capabilities":["local_addresses"],"observe":true}}))?;
-    let hello = rpc.response(1)?;
+    let hello = rpc.response(1, false)?;
     if !hello["capabilities"]
         .as_array()
         .is_some_and(|a| a.iter().any(|c| c == "hook"))
@@ -1033,7 +1060,7 @@ fn permission_rpc(
         deadline: reach,
     };
     rpc.send(&json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":"scp/1","capabilities":["local_addresses"],"observe":true}}))?;
-    let hello = rpc.response(1)?;
+    let hello = rpc.response(1, false)?;
     let serves = |name: &str| {
         hello["capabilities"]
             .as_array()
@@ -1054,7 +1081,7 @@ fn permission_rpc(
 
 /// prints the `hook` result and confirms what was printed
 fn deliver(mut rpc: Rpc, deadline: &Deadline) -> io::Result<()> {
-    let result = rpc.response(2)?;
+    let result = rpc.response(2, true)?;
     if let Some(stderr) = result["stderr"].as_str().filter(|s| !s.is_empty()) {
         let _ = writeln!(io::stderr(), "{}", stderr.lines().next().unwrap_or(""));
     }
@@ -1068,7 +1095,7 @@ fn deliver(mut rpc: Rpc, deadline: &Deadline) -> io::Result<()> {
         rpc.send(
             &json!({"jsonrpc":"2.0","id":3,"method":"hook_commit","params":{"commit":commit}}),
         )?;
-        rpc.response(3)?;
+        rpc.response(3, false)?;
     }
     Ok(())
 }
@@ -1079,6 +1106,73 @@ mod tests {
 
     fn params(payload: Value) -> Value {
         json!({"args": ["claude", "PermissionRequest"], "payload": payload, "env": {}, "origin": 1, "ends": 2, "ppid": 3, "procs": []})
+    }
+
+    /// an RPC with `ms` left, whose broker side `script` writes
+    fn scripted(ms: u64, script: impl FnOnce(UnixStream) + Send + 'static) -> Rpc {
+        let (client, broker) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || script(broker));
+        Rpc {
+            reader: BufReader::new(client),
+            deadline: Deadline::new(now() + ms, false),
+        }
+    }
+
+    fn frame(value: Value) -> Vec<u8> {
+        format!("{value}\n").into_bytes()
+    }
+
+    #[test]
+    fn a_hello_counts_against_one_deadline_and_only_the_hook_result_may_move_it() {
+        let hello = frame(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"capabilities": ["hook", "approvals"]}}),
+        );
+        let dribbled = hello.clone();
+        let mut rpc = scripted(300, move |mut broker| {
+            for byte in dribbled {
+                std::thread::sleep(Duration::from_millis(15));
+                let _ = broker.write_all(&[byte]);
+            }
+        });
+        let started = now();
+        assert!(
+            rpc.response(1, false).is_err(),
+            "a hello in parts past the budget"
+        );
+        assert!(
+            now() - started < 1_000,
+            "given up at the deadline, not per read"
+        );
+
+        let moved = frame(
+            json!({"jsonrpc": "2.0", "method": "hook_deadline", "params": {"ends": now() + 60_000}}),
+        );
+        let late = hello.clone();
+        let mut rpc = scripted(300, move |mut broker| {
+            let _ = broker.write_all(&moved);
+            std::thread::sleep(Duration::from_millis(600));
+            let _ = broker.write_all(&late);
+        });
+        let ends = rpc.deadline.ends();
+        assert!(
+            rpc.response(1, false).is_err(),
+            "no extension before the hello"
+        );
+        assert_eq!(rpc.deadline.ends(), ends);
+
+        let moved = frame(
+            json!({"jsonrpc": "2.0", "method": "hook_deadline", "params": {"ends": now() + 60_000}}),
+        );
+        let result = frame(json!({"jsonrpc": "2.0", "id": 2, "result": {"stdout": ""}}));
+        let mut rpc = scripted(300, move |mut broker| {
+            let _ = broker.write_all(&moved);
+            std::thread::sleep(Duration::from_millis(600));
+            let _ = broker.write_all(&result);
+        });
+        assert!(
+            rpc.response(2, true).is_ok(),
+            "the hook result may take the time it asks for"
+        );
     }
 
     /// a request whose line is `size` bytes, newline included
