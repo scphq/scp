@@ -22,12 +22,6 @@ const FEDERATED: [(&str, &str); 8] = [
 ];
 
 const TS_ONLY_OBJECTS: &[(&str, &str)] = &[
-    // Until the native broker maps org grants through the hub.
-    ("table", "obj_bridge_grants"),
-    ("index", "sqlite_autoindex_obj_bridge_grants_1"),
-    ("index", "obj_bridge_due"),
-    ("index", "obj_bridge_expiry"),
-    ("index", "obj_bridge_worker"),
     // Until the native objectives engine runs independent review.
     ("table", "obj_review_policy"),
     ("index", "sqlite_autoindex_obj_review_policy_1"),
@@ -44,9 +38,6 @@ const TS_ONLY_OBJECTS: &[(&str, &str)] = &[
 ];
 
 const TS_ONLY_COLUMNS: &[(&str, &str)] = &[
-    // Until the native broker maps org grants through the hub.
-    ("endpoints", "obj_spend TEXT"),
-    ("grants", "obj_bridge TEXT"),
     // Until the native broker sends with provider operation IDs.
     ("endpoints", "obj_provider TEXT"),
     ("grants", "obj_provider TEXT"),
@@ -110,6 +101,27 @@ fn expected_schema(mut rows: Vec<Value>) -> Value {
     json!(rows)
 }
 
+fn remove_reference_column(rows: &mut [Value], table: &str, definition: &str) {
+    let row = rows
+        .iter_mut()
+        .find(|row| row["type"] == "table" && row["name"] == table)
+        .unwrap_or_else(|| panic!("missing TypeScript table {table}"));
+    let sql = row["sql"].as_str().expect("table DDL");
+    let mut parts = sql
+        .strip_suffix(')')
+        .expect("closing parenthesis")
+        .split(", ")
+        .collect::<Vec<_>>();
+    let count = parts.len();
+    parts.retain(|part| *part != definition);
+    assert_eq!(
+        count - parts.len(),
+        1,
+        "expected exactly one {definition} in TypeScript table {table}"
+    );
+    row["sql"] = json!(format!("{})", parts.join(", ")));
+}
+
 async fn expected_fresh_schema(temp: &TempStore, native: &Value) -> Value {
     let mut rows = reference_schema();
     let native = native.as_array().expect("native schema");
@@ -126,24 +138,7 @@ async fn expected_fresh_schema(temp: &TempStore, native: &Value) -> Value {
         );
     }
     for &(table, definition) in TS_ONLY_COLUMNS {
-        let row = rows
-            .iter_mut()
-            .find(|row| row["type"] == "table" && row["name"] == table)
-            .unwrap_or_else(|| panic!("missing TypeScript table {table}"));
-        let sql = row["sql"].as_str().expect("table DDL");
-        let mut parts = sql
-            .strip_suffix(')')
-            .expect("closing parenthesis")
-            .split(", ")
-            .collect::<Vec<_>>();
-        let count = parts.len();
-        parts.retain(|part| *part != definition);
-        assert_eq!(
-            count - parts.len(),
-            1,
-            "expected exactly one {definition} in TypeScript table {table}"
-        );
-        row["sql"] = json!(format!("{})", parts.join(", ")));
+        remove_reference_column(&mut rows, table, definition);
 
         // Turso omits table DDL from the comparison, so check column names directly.
         let column = definition.split_once(' ').expect("column definition").0;
@@ -153,6 +148,7 @@ async fn expected_fresh_schema(temp: &TempStore, native: &Value) -> Value {
             .all(&format!("PRAGMA table_info({table})"), &[])
             .await
             .expect("native columns");
+        assert!(!columns.is_empty(), "missing native table {table}");
         assert!(
             !columns.iter().any(|row| row["name"] == name),
             "native {table}.{column} exists, remove it from TS_ONLY_COLUMNS"
@@ -396,6 +392,57 @@ async fn tree_preset_rewrite_and_audits_match_reference() {
             )),
             expected,
             "{table}"
+        );
+    }
+    temp.close().await;
+}
+
+#[tokio::test]
+async fn bridge_grants_upgrade_preserves_objectives_and_leaves_existing_grants_unbound() {
+    let temp = TempStore::new().await;
+    let mut schema = reference_schema();
+    let columns = [("endpoints", "obj_spend"), ("grants", "obj_bridge")];
+    for (table, column) in columns {
+        remove_reference_column(&mut schema, table, "obj_provider TEXT");
+        remove_reference_column(&mut schema, table, &format!("{column} TEXT"));
+        let entry = schema.iter().find(|row| row["name"] == table).unwrap();
+        temp.store
+            .all(entry["sql"].as_str().unwrap(), &[])
+            .await
+            .expect("previous table");
+    }
+    temp.store
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, created_at, objective)
+             VALUES ('w', 'worker', 'agent', 1, '{}')",
+            &[],
+        )
+        .await
+        .unwrap();
+    temp.store
+        .all(
+            "INSERT INTO grants (token_hash, issuer, under, created_at, expires_at, objective)
+             VALUES ('old', 'w', 'w', 1, 2, '{}')",
+            &[],
+        )
+        .await
+        .unwrap();
+    for now in [NOW, NOW + 1] {
+        migrate(temp.store.as_ref(), now).await.expect("upgrade");
+        for (table, column) in columns {
+            let sql =
+                format!("SELECT objective, {column} FROM {table} WHERE objective IS NOT NULL");
+            let rows = temp.store.all(&sql, &[]).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["objective"], SqlValue::Text("{}".into()));
+            assert_eq!(rows[0][column], SqlValue::Null);
+        }
+        assert!(
+            temp.store
+                .all("SELECT * FROM obj_bridge_grants", &[])
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
     temp.close().await;

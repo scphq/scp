@@ -206,6 +206,7 @@ const ENDPOINT_COLUMNS: &[(&str, &str)] = &[
     ("mail_at", "INTEGER"),
     ("revive", "TEXT"),
     ("objective", "TEXT"),
+    ("obj_spend", "TEXT"),
     ("session_key", "TEXT"),
     ("process_key", "TEXT"),
     ("remote", "TEXT"),
@@ -427,6 +428,7 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
             ("pushed_at", "INTEGER"),
             ("steer", "TEXT"),
             ("objective", "TEXT"),
+            ("obj_bridge", "TEXT"),
             ("run", "INTEGER"),
             ("ended_at", "INTEGER"),
         ],
@@ -437,6 +439,15 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
         "CREATE INDEX IF NOT EXISTS grants_bound ON grants (bound_process)",
         "CREATE INDEX IF NOT EXISTS grants_issuer ON grants (issuer)",
         "CREATE INDEX IF NOT EXISTS grants_used ON grants (used_by)",
+        "CREATE TABLE IF NOT EXISTS obj_bridge_grants (
+            id INTEGER PRIMARY KEY, op_id TEXT NOT NULL UNIQUE, worker TEXT NOT NULL,
+            holder TEXT NOT NULL, target TEXT NOT NULL, spend TEXT, answer TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL)",
+        "CREATE INDEX IF NOT EXISTS obj_bridge_worker ON obj_bridge_grants (worker, id)",
+        "CREATE INDEX IF NOT EXISTS obj_bridge_due ON obj_bridge_grants (next_at)",
+        "CREATE INDEX IF NOT EXISTS obj_bridge_expiry ON obj_bridge_grants (expires_at)
+         WHERE spend IS NOT NULL",
     ] {
         store.all(statement, &[]).await?;
     }

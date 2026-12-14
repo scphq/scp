@@ -254,14 +254,7 @@ impl Core {
                 Ok(result)
             }
             "rename" => {
-                let was = self
-                    .by_id(&endpoint)
-                    .await?
-                    .and_then(|r| text(&r, "handle").map(str::to_owned));
                 let view = self.rename(conn, params).await?;
-                if let (Some(id), Some(was)) = (view["id"].as_str(), was) {
-                    self.bridge_renamed(id, &was);
-                }
                 if let Some(id) = view["id"].as_str() {
                     if let Some(row) = self.by_id(id).await? {
                         self.note_membership(&row, text(&row, "session"), true);

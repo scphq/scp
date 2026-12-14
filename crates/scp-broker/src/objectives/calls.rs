@@ -376,7 +376,7 @@ pub(super) async fn provider_watch(
 }
 
 /// where a reference points: the org's hub, this machine, or neither (a `$<i>` batch reference or no reference)
-async fn ref_home(core: &Core, value: Option<&Value>) -> Result<Option<Home>, RpcError> {
+pub(super) async fn ref_home(core: &Core, value: Option<&Value>) -> Result<Option<Home>, RpcError> {
     let Some(text) = value
         .and_then(Value::as_str)
         .map(str::trim)

@@ -83,12 +83,11 @@ impl Core {
             ),
         )
         .await?;
-        self.view(
-            &self
-                .must_endpoint(text(&target, "id").unwrap_or(""))
-                .await?,
-        )
-        .await
+        let id = text(&target, "id").ok_or_else(RpcError::internal)?;
+        if let Some(was) = text(&target, "handle") {
+            self.bridge_renamed(id, was);
+        }
+        self.view(&self.must_endpoint(id).await?).await
     }
     pub async fn rename_row(
         &mut self,
@@ -176,6 +175,9 @@ impl Core {
     pub async fn move_handle(&mut self, row: &Row, handle: &str) -> Result<(), RpcError> {
         let id = text(row, "id").ok_or_else(RpcError::internal)?;
         let from = text(row, "handle").unwrap_or("");
+        if let Some(bridge) = self.bridge() {
+            bridge.remember_rename(self, row, from).await?;
+        }
         self.store
             .all(
                 "UPDATE endpoints SET handle = ?,named = ? WHERE id = ?",
