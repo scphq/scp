@@ -3152,6 +3152,8 @@ A broker or hub MAY serve objectives (section 21) from its own storage, its defa
 
 A provider MUST accept a replay of `obj_ask_sent` for a message it has already registered without changing the original mapping, extending its deadline or reopening an answered ask.
 
+The host may deliver the held report and the registration out of order. Once a provider has registered a message for an ask, it MUST ignore any later `obj_ask_sent` with `error` for the same comment. If the host's first report that an unanswered ask was sent follows a held report for the same comment and arrives no more than 7 days after the ask was made (section 21.10), the provider MUST register the message and clear the comment's `error`.
+
 **Sends.**
 
 - An `obj_ask` or `obj_chat_send` result carries `send: {to, address, text, thread, via?, obj?, comment?}`. The host sends it through its ordinary send path, reports it with the host calls above, and drops `send` from what it answers.

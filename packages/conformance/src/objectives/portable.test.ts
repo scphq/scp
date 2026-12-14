@@ -48,8 +48,8 @@ async function space(client: ObjectivesClient) {
 
 for (const target of targets) {
   describe(`portable objectives [${target}]`, () => {
-    if (target === "provider" || target === "provider-url")
-      test("replaying obj_ask_sent keeps the mapping and deadline and never reopens an answered ask", async () => {
+    if (target === "provider" || target === "provider-url") {
+      async function providerAsk() {
         let now = Date.now();
         connection = await connectTarget(target, false, () => now);
         if (!connection.parts.includes("objectives.ask")) return;
@@ -68,37 +68,77 @@ for (const target of targets) {
         const message = newId("msg");
         const report = { comment: ask.id, message, to: agent };
         const sent = () => provider.call(system, "obj_ask_sent", report);
+        const held = () => provider.call(system, "obj_ask_sent", { comment: ask.id, error: "held" });
         const answer = (from: string, body: string) => provider.call(system, "obj_answered", { message, from, body });
-        const answers = async () => {
-          const replies: ObjRecord[] = [];
+        const comments = async (kind: string) => {
+          const records: ObjRecord[] = [];
           let cursor: string | null = null;
           do {
             const page = await c.records("comment", { item }, { cursor });
-            replies.push(...page.records.filter((r) => r.kind === "answer"));
+            records.push(...page.records.filter((r) => r.kind === kind));
             cursor = page.cursor;
           } while (cursor);
+          return records;
+        };
+        const answers = () => comments("answer");
+        const askError = async () => {
+          const [current] = await comments("ask");
+          expect(current?.id).toBe(ask.id);
+          return current?.error;
+        };
+        const expectLinkedAnswer = async () => {
+          await answer(agent, "yes");
+          const replies = await answers();
+          expect(replies).toHaveLength(1);
+          expect(replies[0]).toMatchObject({ reply_to: ask.id, author: agent, body: "yes" });
           return replies;
         };
 
         // The binding exposes answers but no registration deadline.
-        const registrations = () => db?.query("SELECT message, comment, target, expires_at FROM obj_asks").all();
-        await sent();
-        const original = registrations();
-        if (target === "provider") expect(original).toEqual([{ message, comment: ask.id, target: agent, expires_at: now + 7 * 86_400_000 }]);
-        now += 86_400_000;
-        await sent();
-        if (target === "provider") expect(registrations()).toEqual(original);
-        await answer(HUMAN.principal, "wrong target");
-        expect(await answers()).toEqual([]);
-        await answer(agent, "yes");
-        const first = await answers();
-        expect(first).toHaveLength(1);
-        expect(first[0]).toMatchObject({ reply_to: ask.id, author: agent, body: "yes" });
-        await sent();
-        if (target === "provider") expect(registrations()).toEqual([]);
-        await answer(agent, "second");
-        expect(await answers()).toEqual(first);
+        const registrations = () => db?.query("SELECT * FROM obj_asks").all();
+        const expectRegistrationKept = async (later: () => Promise<unknown>) => {
+          await sent();
+          const original = registrations();
+          if (target === "provider") expect(original).toMatchObject([{ message, comment: ask.id, target: agent, expires_at: now + 7 * 86_400_000 }]);
+          now += 86_400_000;
+          await later();
+          if (target === "provider") expect(registrations()).toEqual(original);
+        };
+        return { agent, sent, held, answer, answers, askError, expectLinkedAnswer, registrations, expectRegistrationKept };
+      }
+
+      test("replaying obj_ask_sent keeps the mapping and deadline and never reopens an answered ask", async () => {
+        const fixture = await providerAsk();
+        if (!fixture) return;
+        await fixture.expectRegistrationKept(fixture.sent);
+        await fixture.answer(HUMAN.principal, "wrong target");
+        expect(await fixture.answers()).toEqual([]);
+        const first = await fixture.expectLinkedAnswer();
+        await fixture.sent();
+        if (target === "provider") expect(fixture.registrations()).toEqual([]);
+        await fixture.answer(fixture.agent, "second");
+        expect(await fixture.answers()).toEqual(first);
       });
+
+      test("obj_ask_sent ignores a held report after registration", async () => {
+        const fixture = await providerAsk();
+        if (!fixture) return;
+        await fixture.expectRegistrationKept(fixture.held);
+        const error = await fixture.askError();
+        await fixture.expectLinkedAnswer();
+        expect(error).toBeFalsy();
+      });
+
+      test("obj_ask_sent registers a released ask after a held report", async () => {
+        const fixture = await providerAsk();
+        if (!fixture) return;
+        await fixture.held();
+        if (target === "provider") expect(await fixture.askError()).toBe("held");
+        await fixture.sent();
+        if (target === "provider") expect(await fixture.askError()).toBeFalsy();
+        await fixture.expectLinkedAnswer();
+      });
+    }
 
     test("a space gets its key and default states, and items get short ids, addresses and a project path", async () => {
       const c = await connect(target);
