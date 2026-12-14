@@ -856,6 +856,19 @@ test("a provider ask release prevents a late held failure from queuing a stale r
   expect(jobs()).toEqual([]);
 });
 
+test("a provider ask keeps its hold when its held report cannot be queued", async () => {
+  const { ask, broker, provider, db } = await providerAsk(true);
+  provider.barriers.before = async ({ method, params }) => {
+    if (method === "obj_ask_sent" && params.error === "held") throw new RelayError("unavailable", "offline");
+  };
+  db.exec(`CREATE TRIGGER no_report BEFORE INSERT ON obj_host_jobs
+    WHEN NEW.kind = 'obj_ask_sent' BEGIN SELECT RAISE(FAIL, 'storage failure'); END`);
+  const sent = await ask("key");
+  expect(sent).toMatchObject({ held: true, message: null, pending: false });
+  expect(await ask("key")).toEqual(sent);
+  expect(broker.judge.holds()).toHaveLength(1);
+});
+
 test("a provider ask release drops the pending held report for just that comment", async () => {
   const { ask, release, provider, db, core } = await providerAsk(true);
   provider.failHostCalls = true;

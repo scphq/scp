@@ -435,7 +435,7 @@ test("a dashboard that keeps failing loses the frame after 20 spaced attempts wi
 })
 
 async function askFixture(verdict?: "hold" | "redact") {
-  const { hub, bridge, member, call, ok, sql, frames } = setup()
+  const { hub, bridge, member, call, ok, sql, frames, logs } = setup()
   const laptop = await bridge("laptop", true, "tok_l", "ana")
   const owner = member("ana", "owner")
   await call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
@@ -460,7 +460,7 @@ async function askFixture(verdict?: "hold" | "redact") {
   const ask = () => call(owner, "obj_ask", params)
   const forward = () => ok(laptop, "obj_forward", { from: "", method: "obj_ask", params })
   const requests = () => laptop.pushes("deliver").filter((d) => d.message.kind === "request")
-  return { hub, sql, laptop, ok, ask, forward, requests, frames }
+  return { hub, sql, laptop, ok, ask, forward, requests, frames, logs }
 }
 
 test("a retried ask through the hub returns its first result and sends once", async () => {
@@ -526,6 +526,49 @@ function failOnce(sql: Sql, statement: string, event?: string) {
     return all(query, ...params)
   }
 }
+
+for (const step of ["askSent", "objState"]) {
+  test(`a held ask survives failed ${step} bookkeeping`, async () => {
+    const { ask, hub, sql, logs } = await askFixture("hold")
+    if (step === "askSent") failOnce(sql, "UPDATE obj_comments SET error = ?", "held")
+    else failOnce(sql, "INSERT OR REPLACE INTO obj_host_state")
+    const sent = await ask()
+    expect(sent).toMatchObject({ held: true, message: null, pending: false })
+    expect(await ask()).toEqual(sent)
+    expect(hub.holds()).toHaveLength(1)
+    const id = hub.holds()[0]!.id
+    expect(logs).toContainEqual(
+      expect.objectContaining({
+        event: "relay_obj_bookkeeping_failed",
+        step: step === "askSent" ? "hold marker" : "hold record",
+        hold: id,
+        comment: sent.ask.id,
+      }),
+    )
+    const saved = sql.all<{ value: string }>("SELECT value FROM obj_host_state WHERE key = ?", `hold:${id}`)
+    if (step === "askSent") expect(JSON.parse(saved[0]!.value)).toMatchObject({ comment: sent.ask.id })
+    else {
+      expect(saved).toEqual([])
+      expect(sql.all("SELECT error FROM obj_comments WHERE id = ?", sent.ask.id)).toEqual([{ error: "held" }])
+    }
+  })
+}
+
+test("a held ask can be released and answered after the hold record write fails", async () => {
+  const { ask, hub, sql, laptop, ok, requests } = await askFixture("hold")
+  failOnce(sql, "INSERT OR REPLACE INTO obj_host_state")
+  const sent = await ask()
+  expect(sent.held).toBe(true)
+  const id = hub.holds()[0]!.id
+  expect(sql.all("SELECT value FROM obj_host_state WHERE key = ?", `hold:${id}`)).toEqual([])
+  expect(requests()).toHaveLength(0)
+  const released = await hub.holdRelease(id, { by: "ana" })
+  expect(requests().map((d) => d.message.id)).toEqual([released.id])
+  const { message } = requests()[0]
+  const reply = { to: message.from.address, kind: "reply", reply_to: message.id, body: "B" }
+  await ok(laptop, "forward", { from: "impl", params: reply })
+  expect(sql.all("SELECT body, reply_to FROM obj_comments WHERE kind = 'answer'")).toEqual([{ body: "B", reply_to: sent.ask.id }])
+})
 
 for (const held of [false, true]) {
   test(`a failed ask registration rolls back the ${held ? "release" : "send"} and allows a retry`, async () => {

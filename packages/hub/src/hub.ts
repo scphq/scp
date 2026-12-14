@@ -2862,20 +2862,33 @@ export class RelayHub {
         throw error
       }
     }
+    let sent: SendResult
     try {
       if (!spec.address) throw new RelayError("not_found", "the item's agent is gone")
-      const sent = await go()
-      if (sent.held) {
-        core.objectives.askSent(spec.comment!, { error: "held" })
-        core.objState(`hold:${sent.held.hold_id}`, JSON.stringify(obj))
-        return { ...out, message: null, pending: false, held: true }
-      }
-      return { ...out, message: sent.id }
+      sent = await go()
     } catch (error) {
       const code = error instanceof RelayError ? error.code : "unavailable"
       core.objectives.askSent(spec.comment!, { error: code })
       return { ...out, message: null, pending: false, error: code }
     }
+    const hold = sent.held
+    if (!hold) return { ...out, message: sent.id }
+    const record = (step: string, write: () => void) => {
+      try {
+        write()
+      } catch (error) {
+        this.deps.log?.("relay_obj_bookkeeping_failed", {
+          account: this.account,
+          step,
+          hold: hold.hold_id,
+          comment: spec.comment,
+          error: error instanceof Error ? error.name : "error",
+        })
+      }
+    }
+    record("hold marker", () => core.objectives.askSent(spec.comment!, { error: "held" }))
+    record("hold record", () => core.objState(`hold:${hold.hold_id}`, JSON.stringify(obj)))
+    return { ...out, message: null, pending: false, held: true }
   }
 
   /** Remember only completed publications, so the host can retry a failed callback. */

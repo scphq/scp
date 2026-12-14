@@ -2404,6 +2404,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         throw error
       }
     } else {
+      const failed = (step: string, id: string, error: unknown) => {
+        log(`Objectives ${step} failed for comment ${spec.comment} ${id} (${error instanceof Error ? error.name : "error"})`)
+      }
+      const saveHold = (hold: string, tag: ObjTag) => {
+        try {
+          core.objState(`hold:${hold}`, JSON.stringify(tag))
+        } catch (error) {
+          failed("hold record", `hold:${hold}`, error)
+        }
+      }
       try {
         if (objProvider && !spec.to) throw new RelayError("unavailable", "the provider omitted the ask target")
         if (!spec.address) throw new RelayError("not_found", "the item's agent is gone")
@@ -2414,18 +2424,22 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         try {
           sent = await send({ to: spec.address, body: spec.text, thread: spec.thread, kind: "request" })
           if (sent.held) {
-            if (sent.held.side !== "local") core.objState(`hold:${sent.held.hold_id}`, JSON.stringify(tag))
+            if (sent.held.side !== "local") saveHold(sent.held.hold_id, tag)
           } else if (!origin.recordedAsk) await registerAsk(sent.id, () => sink.askSent(spec.comment!, { message: sent.id, to: spec.to }))
         } finally {
           if (attempt) objAttempts.delete(attempt)
         }
         if (sent.held) {
-          await sink.askSent(spec.comment!, { error: "held" })
+          try {
+            await sink.askSent(tag.comment, { error: "held" })
+          } catch (error) {
+            failed("hold marker", `hold:${sent.held.hold_id}`, error)
+          }
           final = { ...out, message: null, pending: false, held: true }
         } else final = { ...out, message: sent.id }
       } catch (error) {
         if (origin.recordedAsk) {
-          log(`Objectives ask bookkeeping failed (${error instanceof Error ? error.name : "error"})`)
+          failed("ask bookkeeping", `message ${origin.recordedAsk}`, error)
           final = { ...out, message: origin.recordedAsk }
         } else {
           const code = error instanceof RelayError ? error.code : "unavailable"

@@ -517,6 +517,43 @@ test("a forwarded local ask keeps the trusted tag through judging and registers 
   expect(trusted).toMatchObject({ comment: result.ask.id, to: source, via: "local/#obj.scp.1", obj: { item: item.id } })
 })
 
+test("a forwarded ask keeps its hold when the side record fails", async () => {
+  const { broker, core, db, ask, logs } = await localAsk()
+  core.isRemote = () => true
+  let forwards = 0
+  broker.bridge!.forward = async (_, params) => {
+    const id = `hold_remote_${++forwards}`
+    return { id, thread: params.thread!, hop: 0, deliveries: [], held: { hold_id: id, side: "egress" } }
+  }
+  const objState = core.objState.bind(core)
+  spyOn(core, "objState").mockImplementation((key, value) => {
+    if (key === "hold:hold_remote_1" && value !== undefined) throw new Error("storage failure")
+    return objState(key, value)
+  })
+  const sent = await ask()
+  expect(sent).toMatchObject({ held: true, message: null, pending: false })
+  expect(await ask()).toEqual(sent)
+  expect(forwards).toBe(1)
+  expect(core.objState("hold:hold_remote_1")).toBeNull()
+  expect(db.query("SELECT error FROM obj_comments WHERE id = ?").get(sent.ask.id)).toEqual({ error: "held" })
+  expect(logs).toContainEqual(expect.stringContaining("hold_remote_1"))
+})
+
+test("a local ask keeps its hold when reporting the hold fails", async () => {
+  const { broker, core, db, ask, logs } = await localAsk(true)
+  spyOn(core.objectives, "askSent").mockImplementationOnce(() => {
+    throw new Error("storage failure")
+  })
+  const sent = await ask()
+  expect(sent).toMatchObject({ held: true, message: null, pending: false })
+  expect(await ask()).toEqual(sent)
+  expect(broker.judge.holds()).toHaveLength(1)
+  const id = broker.judge.holds()[0]!.id
+  expect(JSON.parse(core.objState(`hold:${id}`)!)).toMatchObject({ comment: sent.ask.id })
+  expect(db.query("SELECT error FROM obj_comments WHERE id = ?").get(sent.ask.id)).toEqual({ error: null })
+  expect(logs).toContainEqual(expect.stringContaining(`Objectives hold marker failed for comment ${sent.ask.id} hold:${id}`))
+})
+
 test("a forwarded ask keeps its message id when local registration fails", async () => {
   const { broker, core, db, ask, logs } = await localAsk()
   core.isRemote = () => true
