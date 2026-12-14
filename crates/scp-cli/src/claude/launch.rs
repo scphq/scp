@@ -436,11 +436,39 @@ fn field<'a>(agent: &'a Json, key: &str) -> Option<&'a str> {
     agent.get(key).and_then(Json::as_str)
 }
 
+/// the short id Claude Code lists the background session `session` under, from `claude agents --json --all`
+fn listed_short(bin: &str, env: &Env, session: &str) -> Option<String> {
+    let listed = stdout_of(
+        bin,
+        &["agents", "--json", "--all"],
+        env,
+        AGENTS_TIMEOUT_MS,
+        AGENTS_MAX_BUFFER,
+    )?;
+    let Json::Arr(agents) = Json::parse(listed.as_bytes())? else {
+        return None;
+    };
+    let agent = agents
+        .iter()
+        .find(|agent| field(agent, "sessionId") == Some(session))?;
+    field(agent, "id").map(str::to_owned)
+}
+
 /// the name, grant, parent request and root mark the scp mount of the background session `--resume` names ran with, from
-/// `<short id>.json`: a resumed session, or a fork of it under a new id, claims them again rather than the caller's
-fn prior_mount(args: &[String], env: &Env) -> Option<[(&'static str, String); 4]> {
-    let target = resume_name(args)?;
-    let short = target.get(..8).filter(|short| short_id(short))?;
+/// `<short id>.json`: a resumed session, or a fork of it under a new id, claims them again rather than the caller's. A transcript path
+/// names its session by its full id, whose short id `short_of` looks up, never by the first characters of the file name
+fn prior_mount(
+    args: &[String],
+    env: &Env,
+    short_of: impl Fn(&str) -> Option<String>,
+) -> Option<[(&'static str, String); 4]> {
+    let target = resume_target(args)?;
+    let short = if target.contains('/') || target.ends_with(".jsonl") {
+        short_of(&resumed_session(args)?)?
+    } else {
+        target.get(..8)?.to_owned()
+    };
+    let short = Some(short).filter(|short| short_id(short))?;
     let bytes = std::fs::read(bg_dir(env).join(format!("{short}.json"))).ok()?;
     let config = Json::parse(String::from_utf8_lossy(&bytes).as_bytes())?;
     let vars = config
@@ -937,7 +965,9 @@ pub fn claude(call: &Call, argv: &[String]) -> Done {
         let prior = if attribution.is_some() || parsed.root {
             None
         } else {
-            prior_mount(args, &env)
+            prior_mount(args, &env, |session| {
+                listed_short(&launch.bin, &env, session)
+            })
         };
         if let Some(prior) = prior {
             let mut resumed = env.clone();
@@ -1086,7 +1116,7 @@ mod tests {
         let resumed = |short: &str, caller: &Env| {
             let args = w(&["--resume", &format!("{short}-0000-4000-8000-000000000000")]);
             let mut env = caller.clone();
-            for (key, value) in prior_mount(&args, &env).unwrap() {
+            for (key, value) in prior_mount(&args, &env, |_| None).unwrap() {
                 env.insert(key.to_owned(), value);
             }
             env
@@ -1108,10 +1138,22 @@ mod tests {
             "--resume",
             "/home/u/.claude/projects/p/0f0f0f0f-0000-4000-8000-000000000000.jsonl",
         ]);
+        let listed = |session: &str| {
+            (session == "0f0f0f0f-0000-4000-8000-000000000000").then(|| "0f0f0f0f".to_owned())
+        };
         let mut worker = marked.clone();
-        for (key, value) in prior_mount(&transcript, &marked).unwrap() {
+        for (key, value) in prior_mount(&transcript, &marked, listed).unwrap() {
             worker.insert(key.to_owned(), value);
         }
+        let other = w(&[
+            "--resume",
+            "/home/u/.claude/projects/p/0f0f0f0f-1111-4000-8000-000000000000.jsonl",
+        ]);
+        assert_eq!(
+            prior_mount(&other, &marked, listed),
+            None,
+            "a transcript whose name only starts like a recorded session is not that session"
+        );
         assert_eq!(
             worker.get("SCP_GRANT").map(String::as_str),
             Some("krt_spawn")

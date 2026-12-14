@@ -199,10 +199,15 @@ describe("swarm claude", () => {
     expect(f.allEnv()).not.toContain("SCP_ROOT")
     await claudeCommand(["--bg", "--resume=0f0f0f0f"], { ...caller, SCP_ROOT: "1" }, () => {}, f.home, { out: () => {} })
     expect(mountOf()).toEqual({ SCP_NAME: "w2", SCP_GRANT: "krt_w2", SCP_UNDER: "" })
+    writeFileSync(join(f.home, "agents.json"), JSON.stringify([{ id: "0f0f0f0f", sessionId: "0f0f0f0f-0000-4000-8000-000000000000", state: "stopped" }]))
     const transcript = "/home/u/.claude/projects/p/0f0f0f0f-0000-4000-8000-000000000000.jsonl"
     await claudeCommand(["--bg", "--resume", transcript], { ...caller, SCP_ROOT: "1", SCP_GRANT: "krt_start" }, () => {}, f.home, { out: () => {} })
     expect(mountOf()).toMatchObject({ SCP_NAME: "w2", SCP_GRANT: "krt_w2", SCP_UNDER: "" })
     expect(mountOf().SCP_ROOT).toBeUndefined()
+    // a transcript whose name only starts like the recorded session is another session: the caller's own mount
+    const other = "/home/u/.claude/projects/p/0f0f0f0f-1111-4000-8000-000000000000.jsonl"
+    await claudeCommand(["--bg", "--resume", other], caller, () => {}, f.home, { out: () => {} })
+    expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead" })
   })
 
   test("--resume of a live background session attaches to it instead of starting a second claude", async () => {

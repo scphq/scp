@@ -208,8 +208,12 @@ function liveAgents(bin: string, env: Env): Agent[] {
  * the name, grant, parent request and root mark the scp mount of the background session `--resume` names ran with, from `<short id>.json`: a resumed
  * session, or a fork of it under a new id, claims them again rather than the caller's
  */
-function priorMount(args: string[], env: Env): Record<"SCP_NAME" | "SCP_GRANT" | "SCP_UNDER" | "SCP_ROOT", string> | undefined {
-  const short = /^[0-9a-f]{8}/.exec(resumeName(args) ?? "")?.[0]
+function priorMount(args: string[], env: Env, bin: string): Record<"SCP_NAME" | "SCP_GRANT" | "SCP_UNDER" | "SCP_ROOT", string> | undefined {
+  const target = resumeTarget(args) ?? ""
+  // a transcript path names its session by its full id, which Claude Code lists under its short id
+  const path = target.includes("/") || target.endsWith(".jsonl")
+  const session = resumedSession(args)
+  const short = path ? listedShort(bin, env, session) : /^[0-9a-f]{8}/.exec(target)?.[0]
   if (!short) return undefined
   try {
     const vars = JSON.parse(readFileSync(join(bgDir(env), `${short}.json`), "utf8"))?.mcpServers?.scp?.env
@@ -250,6 +254,19 @@ export function resumedSession(args: string[]): string | undefined {
 function resumeName(args: string[]): string | undefined {
   const target = resumeTarget(args)
   return target === undefined ? undefined : basename(target).replace(/\.jsonl$/, "")
+}
+
+/** the short id Claude Code lists the background session `session` under, from `claude agents --json --all` */
+function listedShort(bin: string, env: Env, session: string | undefined): string | undefined {
+  if (session === undefined) return undefined
+  const run = spawnSync(bin, ["agents", "--json", "--all"], { env, encoding: "utf8", timeout: 15_000 })
+  try {
+    const listed = JSON.parse(run.stdout) as unknown
+    const agent = Array.isArray(listed) ? (listed as Agent[]).find((agent) => agent?.sessionId === session) : undefined
+    return typeof agent?.id === "string" && /^[0-9a-f]{8}$/.test(agent.id) ? agent.id : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** runs claude with the terminal passed through; resolves with its exit code */
@@ -434,7 +451,7 @@ export async function claudeCommand(
   if (bg) {
     const objective = spawnObjective({}, undefined, "project", env)
     const attribution = await attribute("claude", { name, root, under, resume: resumes(args), objective }, env, cwd, err, deps.attribute)
-    const prior = attribution || root ? undefined : priorMount(args, env)
+    const prior = attribution || root ? undefined : priorMount(args, env, bin)
     if (prior) return backgroundCommand(name ?? (prior.SCP_NAME || undefined), args, { ...env, ...prior }, cwd, bin, out, err)
     return backgroundCommand(name, args, attributed(env, attribution), cwd, bin, out, err, attribution)
   }
