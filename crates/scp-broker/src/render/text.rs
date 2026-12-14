@@ -1,5 +1,6 @@
 //! The hook renderer's pure parts: payload mapping, the text a hook hands a model and each harness's reply shape.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -30,7 +31,7 @@ const SUMMARY_CHARS: usize = 120;
 const PEEK_RAW_CHARS: usize = LIMITS.body_bytes as usize;
 const MAX_LINE: usize = 256 * 1024;
 /// the harnesses whose stop takes a block's reason as the model's next input
-pub const PUSHES: [&str; 4] = ["claude-code", "codex", "grok", "muse"];
+pub const PUSHES: [&str; 5] = ["claude-code", "codex", "grok", "muse", "kimi"];
 /// background tool hooks reach the model with its next request
 pub const DEFERS: [&str; 2] = ["claude-code", "codex"];
 pub const TLDR_EVERY_DEFAULT: u32 = 10;
@@ -458,6 +459,19 @@ pub fn map_hook_payload(payload: &Json, event_arg: Option<&str>) -> Option<HookE
     })
 }
 
+/// a prompt's text: a string, or Kimi's content parts, whose text parts it joins
+pub fn prompt_text(prompt: Option<&Value>) -> Option<Cow<'_, str>> {
+    let Some(Value::Array(parts)) = prompt else {
+        return as_string(prompt).map(Cow::Borrowed);
+    };
+    let joined = parts
+        .iter()
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    as_string(Some(&Value::String(joined))).map(|text| Cow::Owned(text.to_owned()))
+}
+
 /// the turn a prompt or a named stop adds to the peek digest, capped before it is sent
 pub fn peek_turn(event: &HookEvent, named: &str, payload: &Json) -> Option<(&'static str, String)> {
     if event.agent.is_some() {
@@ -468,22 +482,23 @@ pub fn peek_turn(event: &HookEvent, named: &str, payload: &Json) -> Option<(&'st
         "stop" if named == "stop" => "assistant",
         _ => return None,
     };
-    let key = if role == "user" {
-        "prompt"
+    let said = if role == "user" {
+        prompt_text(payload.get("prompt"))?
     } else {
-        "last_assistant_message"
+        let last = field(payload, &["last_assistant_message", "response_text"]);
+        Cow::Borrowed(as_string(last)?)
     };
-    let mut text = take_units(as_string(payload.get(key))?, PEEK_RAW_CHARS);
+    let mut text = take_units(&said, PEEK_RAW_CHARS);
     while serde_json::to_string(text).map_or(0, |s| s.len()) > MAX_LINE / 2 {
         text = take_units(text, units(text) / 2);
     }
     Some((role, text.to_string()))
 }
 
-/// where a harness takes text from a hook: Grok after a tool only, agy before each model call
+/// where a harness takes text from a hook: Grok after a tool only, agy before each model call, Kimi with prompts only
 pub fn injects_at(harness: &str, kind: &str) -> bool {
     match harness {
-        "agy" => kind == "prompt",
+        "agy" | "kimi" => kind == "prompt",
         "grok" => kind == "tool",
         _ => kind == "tool" || kind == "prompt",
     }
@@ -630,6 +645,14 @@ pub fn unread_pointer(unread: i64, awaiting: i64) -> Option<String> {
 
 fn strings(values: &[Value]) -> Vec<String> {
     values.iter().map(|v| js(Some(v))).collect()
+}
+
+pub fn immediate_push(result: &Value) -> String {
+    let messages = list(result, "messages");
+    let mut parts = preamble_lines(flag(result, "brief"), from_parent(messages));
+    parts.extend(messages.iter().map(wrap_message));
+    parts.extend(unread_pointer(int(result, "more"), 0));
+    parts.join("\n\n")
 }
 
 /// a stop's push: worker messages, unread counts and the workers still to wait on
@@ -858,7 +881,7 @@ pub fn inferred_title(
         return None;
     }
     if event.kind == "prompt" && named == "userpromptsubmit" {
-        return prompt_title(as_string(payload.get("prompt"))).map(|t| (t, "prompt"));
+        return prompt_title(prompt_text(payload.get("prompt")).as_deref()).map(|t| (t, "prompt"));
     }
     if event.kind != "stop" || named != "stop" {
         return None;
@@ -868,7 +891,7 @@ pub fn inferred_title(
             as_string(field(payload, &["transcript_path", "transcriptPath"])),
             as_string(field(payload, &["session_id", "sessionId"])),
         )
-    } else if harness == "opencode" {
+    } else if harness == "opencode" || harness == "kimi" {
         as_string(payload.get("session_title"))
             .filter(|own| !OPENCODE_UNNAMED.is_match(own))
             .and_then(|own| title_text(Some(own)))
@@ -1034,6 +1057,9 @@ pub fn hook_reply(harness: &str, kind: &str, raw: &str, unread: i64, continues: 
     }
     if kind == "stop" {
         return match harness {
+            "kimi" => format!(
+                r#"{{"hookSpecificOutput":{{"permissionDecision":"deny","permissionDecisionReason":{text}}}}}"#
+            ),
             "agy" => format!(r#"{{"decision":"continue","reason":{text}}}"#),
             "opencode" => format!(r#"{{"decision":"block","reason":{text},"unread":{unread}}}"#),
             _ => format!(r#"{{"decision":"block","reason":{text}}}"#),

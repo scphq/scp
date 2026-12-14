@@ -150,7 +150,48 @@ impl Core {
         let steer = spawn.then(steer_key);
         let now = now_ms();
         let expires = now + ttl * 1000;
-        self.store.all("INSERT INTO grants (token_hash,issuer,under,name,labels,title,caps,groups,created_at,expires_at,bound_process,peek,spawn,no_push,prompt,steer,objective) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",&[opt(Some(&hash(&value))),opt(text(&me,"id")),opt(text(&under,"id")),opt(name.as_deref()),opt(Some(&labels.to_string())),opt(title.as_deref()),opt(Some(&json!(caps).to_string())),opt(Some(&json!(groups).to_string())),SqlValue::Int(now),SqlValue::Int(expires),opt(bound.as_deref()),opt(peek),if spawn {SqlValue::Int(1)} else {SqlValue::Null},if no_push {SqlValue::Int(1)} else {SqlValue::Null},opt(prompt.as_deref()),opt(steer.as_deref()),opt(objective.as_deref())]).await?;
+        let obj_bridge = match (&objective, self.bridge()) {
+            (Some(_), Some(bridge)) => bridge
+                .grant_target(self)
+                .await?
+                .map(|target| json!([target, Self::mirror_holder(&me)]).to_string()),
+            _ => None,
+        };
+        self.store
+            .all(
+                "INSERT INTO grants (token_hash, issuer, under, name, labels, title, caps, groups,
+                    created_at, expires_at, bound_process, peek, spawn, no_push, prompt, steer,
+                    objective, obj_bridge) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                &[
+                    opt(Some(&hash(&value))),
+                    opt(text(&me, "id")),
+                    opt(text(&under, "id")),
+                    opt(name.as_deref()),
+                    opt(Some(&labels.to_string())),
+                    opt(title.as_deref()),
+                    opt(Some(&json!(caps).to_string())),
+                    opt(Some(&json!(groups).to_string())),
+                    SqlValue::Int(now),
+                    SqlValue::Int(expires),
+                    opt(bound.as_deref()),
+                    opt(peek),
+                    if spawn {
+                        SqlValue::Int(1)
+                    } else {
+                        SqlValue::Null
+                    },
+                    if no_push {
+                        SqlValue::Int(1)
+                    } else {
+                        SqlValue::Null
+                    },
+                    opt(prompt.as_deref()),
+                    opt(steer.as_deref()),
+                    opt(objective.as_deref()),
+                    opt(obj_bridge.as_deref()),
+                ],
+            )
+            .await?;
         let mut detail = json!({
             "by": address(&me),
             "auth": actor.auth(),

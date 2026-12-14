@@ -49,6 +49,6 @@ export function checkBrokerReplay(method: string, params: object, error: unknown
   }
   if (error instanceof RelayError) throw error
   if (keyed || IDEMPOTENT_WRITES.has(method) || isBrokerRead(method, params)) return
-  if (method === "injected" && stop !== true && push !== true) return
+  if (method === "injected" && stop !== true && push !== true && !("pending_stop" in params)) return
   throw new Error(`the outcome is unknown for ${method} because the broker reply was lost`, { cause: error })
 }

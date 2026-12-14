@@ -19,7 +19,7 @@
       "type": "object",
       "required": ["harness", "kind", "file"],
       "properties": {
-        "harness": { "enum": ["claude", "codex", "opencode", "grok", "muse", "agy"] },
+        "harness": { "enum": ["claude", "codex", "opencode", "grok", "muse", "agy", "kimi"] },
         "kind": { "enum": ["mcp", "rules", "hooks"] },
         "file": { "$ref": "common.schema.json#/$defs/AbsolutePath" },
         "created": { "description": "what the agy rules edit created or replaced", "enum": ["file", "permissions", "allow", "permissions:null", "allow:null"] },

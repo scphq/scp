@@ -1,6 +1,7 @@
 //! The hub socket: hello, the full mirror, watch and subscribe; deltas out, endpoints and deliveries in.
 
 mod chats;
+mod grants;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -488,6 +489,7 @@ struct Link {
     objectives: bool,
     chat_sync: bool,
     chat_retry: Arc<Notify>,
+    grants: grants::GrantLink,
 }
 
 impl Link {
@@ -534,6 +536,10 @@ pub struct Bridge {
     receiver: StdMutex<Option<Commands>>,
     up: watch::Sender<bool>,
     kick: Notify,
+    grant_wake: Notify,
+    grant_clock_file: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    grant_clock: AtomicU64,
 }
 
 impl Bridge {
@@ -585,6 +591,7 @@ impl Bridge {
                 objectives: false,
                 chat_sync: false,
                 chat_retry: Arc::default(),
+                grants: grants::GrantLink::default(),
             }),
             config,
             pending: Pending::default(),
@@ -593,6 +600,11 @@ impl Bridge {
             receiver: StdMutex::new(Some(receiver)),
             up: watch::channel(false).0,
             kick: Notify::new(),
+            grant_wake: Notify::new(),
+            grant_clock_file: crate::objectives::test_hook("SCP_TEST_OBJ_GRANT_CLOCK")
+                .map(Into::into),
+            #[cfg(test)]
+            grant_clock: AtomicU64::new(0),
         });
         core.federation.machine = Some(bridge.config.machine.clone());
         core.federation.bridge = Some(bridge.clone());
@@ -854,6 +866,7 @@ impl Bridge {
             link.writer.take()
         };
         self.up.send_replace(false);
+        self.wake_grants();
         self.reject_pending("the bridge stopped");
         if let Some(writer) = writer {
             let _ = writer.send(Message::Close(Some(CloseFrame {
@@ -1004,7 +1017,10 @@ impl Bridge {
     }
 
     pub fn renamed(&self, endpoint: &str, was: &str) {
-        self.command(Command::Renamed(endpoint.to_owned(), was.to_owned()));
+        if let Some(generation) = self.ready_generation() {
+            let command = Command::Renamed(endpoint.to_owned(), was.to_owned());
+            let _ = self.commands.send((generation, command));
+        }
     }
 
     pub fn activity(&self, endpoint: &str, row: &Value) {
@@ -1069,8 +1085,16 @@ impl Bridge {
 
     /// an `obj_*` call on the org's spaces; never call it holding the core
     pub async fn obj_forward(&self, request: Value) -> Result<Value, RpcError> {
+        self.obj_forward_on(request, None).await
+    }
+
+    async fn obj_forward_on(
+        &self,
+        request: Value,
+        generation: Option<u64>,
+    ) -> Result<Value, RpcError> {
         let wait = forward_wait(&request["params"]["wait_s"]);
-        self.request_until("obj_forward", request, None, wait, None)
+        self.request_until("obj_forward", request, None, wait, generation)
             .await
             .map_err(|f| f.error)
     }
@@ -1111,6 +1135,15 @@ impl Bridge {
 
     /// the deltas of these endpoints for [`Bridge::push_mirror`], read while the caller holds the core
     pub async fn mirror_views(&self, core: &Core, ids: &[String]) -> Option<MirrorBatch> {
+        self.mirror_rows(core, ids, false).await
+    }
+
+    async fn mirror_rows(
+        &self,
+        core: &Core,
+        ids: &[String],
+        required: bool,
+    ) -> Option<MirrorBatch> {
         let generation = self.ready_generation()?;
         let world = core.world().await.ok()?;
         let now = now_ms();
@@ -1130,12 +1163,17 @@ impl Bridge {
             };
             let handle = handle_in(view["address"].as_str().unwrap_or("")).to_owned();
             let mut link = self.link();
-            if in_mirror(&view, now, link.day_only) {
+            if !link.current(generation) {
+                return None;
+            }
+            let reach = in_mirror(&view, now, link.day_only);
+            if required || reach {
                 link.known.insert(handle);
-            } else if link.known.remove(&handle) {
-                retire(&mut out);
-            } else {
+            } else if !link.known.remove(&handle) {
                 continue;
+            }
+            if !reach {
+                retire(&mut out);
             }
             link.sent.insert(id.clone(), fingerprint(&out));
             drop(link);
@@ -1144,13 +1182,20 @@ impl Bridge {
         (!views.is_empty()).then_some(MirrorBatch { generation, views })
     }
 
+    async fn push_mirror_batch(&self, batch: &[Value], generation: u64) -> Result<(), RpcError> {
+        let params = json!({"endpoints": batch, "full": false});
+        self.request_on(generation, "mirror", params)
+            .await
+            .map(|_| ())
+            .map_err(|f| f.error)
+    }
+
     /// sends deltas from [`Bridge::mirror_views`]: true once the hub took them within the barrier; never call it holding the core
     pub async fn push_mirror(&self, batch: MirrorBatch) -> bool {
         let MirrorBatch { generation, views } = batch;
         let pushed = async {
             for batch in views.chunks(MIRROR_NOW_BATCH) {
-                let params = json!({"endpoints": batch, "full": false});
-                if self.request_on(generation, "mirror", params).await.is_err() {
+                if self.push_mirror_batch(batch, generation).await.is_err() {
                     return false;
                 }
             }
@@ -1181,6 +1226,7 @@ impl Bridge {
             return;
         };
         tokio::spawn(self.clone().commands(core.clone(), receiver));
+        tokio::spawn(self.clone().run_grants(core.clone()));
         tokio::spawn(self.clone().run(core));
     }
 
@@ -1620,9 +1666,13 @@ impl Bridge {
                     .is_some_and(|caps| caps.iter().any(|c| c == "objectives"));
                 link.chat_sync = link.objectives && hello["chat_sync"] == true;
                 link.chat_retry = Arc::default();
+                link.grants = self.grant_hello(&hello, link.objectives);
                 link.hello_complete = true;
             }
             super::set_others(&account, others);
+            self.grant_reconnect(&guard)
+                .await
+                .map_err(|error| Failure { error, hub: false })?;
             let follow: HashSet<String> = hello["follow"]
                 .as_array()
                 .into_iter()
@@ -1686,6 +1736,7 @@ impl Bridge {
         link.relinked = false;
         self.apply_state(&mut link, true, None);
         self.retry_local(&mut link);
+        self.wake_grants();
         Ok(())
     }
 
@@ -1697,7 +1748,7 @@ impl Bridge {
         limit: u64,
         day_only: bool,
     ) -> Result<(), Failure> {
-        let replies = {
+        let (replies, saved) = {
             let mut guard = core.lock().await;
             {
                 let mut link = self.link();
@@ -1708,8 +1759,12 @@ impl Bridge {
                 link.known.clear();
                 link.sent.clear();
             }
+            let renames = self
+                .grant_renames(&guard)
+                .await
+                .map_err(|error| Failure { error, hub: false })?;
             let frames = self
-                .full_mirror(&mut guard, limit)
+                .full_mirror(&mut guard, generation, limit, &renames.handles)
                 .await
                 .map_err(|error| Failure { error, hub: false })?;
             let mut replies = Vec::with_capacity(frames.len());
@@ -1721,10 +1776,19 @@ impl Bridge {
                 return Ok(());
             }
             link.ready = true;
-            replies
+            (replies, renames.saved)
         };
         for reply in replies {
             self.answer(reply, "mirror", None, Duration::ZERO).await?;
+        }
+        if let Some(saved) = saved {
+            let guard = core.lock().await;
+            if !self.link().current(generation) {
+                return Ok(());
+            }
+            self.ack_renames(&guard, &saved)
+                .await
+                .map_err(|error| Failure { error, hub: false })?;
         }
         Ok(())
     }
@@ -1832,7 +1896,13 @@ impl Bridge {
     }
 
     /// the full mirror: the reachable rows and their parents, plus what the hub may still show reachable so it learns otherwise
-    async fn full_mirror(&self, core: &mut Core, limit: u64) -> Result<Vec<Value>, RpcError> {
+    async fn full_mirror(
+        &self,
+        core: &mut Core,
+        generation: u64,
+        limit: u64,
+        renames: &HashMap<String, String>,
+    ) -> Result<Vec<Value>, RpcError> {
         let world = core.world().await?;
         let day_only = self.link().day_only;
         let rows: Vec<(Row, Value)> = core
@@ -1871,7 +1941,8 @@ impl Bridge {
                 }
             }
         }
-        let known = self.link().known.clone();
+        let mut known = self.link().known.clone();
+        known.extend(renames.keys().map(|address| handle_in(address).to_owned()));
         let mut parents: HashMap<&str, usize> = HashMap::new();
         for (i, (_, v)) in all.iter().enumerate() {
             if let Some(address) = v["address"].as_str() {
@@ -1966,11 +2037,18 @@ impl Bridge {
                 format!("the mirror needs {count} endpoints, over the hub's limit of {limit}"),
             ));
         }
+        for view in &mut views {
+            if let Some(was) = view["address"].as_str().and_then(|a| renames.get(a)) {
+                view["was"] = json!(was);
+            }
+        }
         let frames = mirror_frames(views, &crate::messages::new_id("sync", now_ms()))?;
         let mut link = self.link();
-        link.known = known;
-        link.sent.extend(prints);
-        link.next_history = tokio::time::Instant::now() + HISTORY_EVERY;
+        if link.current(generation) {
+            link.known = known;
+            link.sent.extend(prints);
+            link.next_history = tokio::time::Instant::now() + HISTORY_EVERY;
+        }
         Ok(frames)
     }
 
@@ -2112,7 +2190,10 @@ impl Bridge {
                     if !self.link().current(generation) {
                         continue;
                     }
-                    match self.full_mirror(&mut guard, SYNC_ENDPOINTS).await {
+                    match self
+                        .full_mirror(&mut guard, generation, SYNC_ENDPOINTS, &HashMap::new())
+                        .await
+                    {
                         Ok(frames) => {
                             for frame in frames {
                                 self.fire_and_forget(generation, "mirror", frame);
@@ -2146,6 +2227,12 @@ impl Bridge {
                     };
                     {
                         let mut link = self.link();
+                        if !link.current(generation) {
+                            continue;
+                        }
+                        if !in_mirror(&view, now_ms(), link.day_only) {
+                            retire(&mut out);
+                        }
                         link.known.remove(&was);
                         link.known
                             .insert(handle_in(view["address"].as_str().unwrap_or("")).to_owned());
@@ -2543,6 +2630,8 @@ fn forward_wait(wait_s: &Value) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    mod grants;
+
     use super::*;
 
     #[test]
@@ -3249,7 +3338,10 @@ mod tests {
                 &mut core,
             );
             let mut sent = linked(&bridge, &[]);
-            let frames = bridge.full_mirror(&mut core, SYNC_ENDPOINTS).await.unwrap();
+            let frames = bridge
+                .full_mirror(&mut core, 0, SYNC_ENDPOINTS, &HashMap::new())
+                .await
+                .unwrap();
             let rows = frames[0]["endpoints"].as_array().unwrap();
             let quiet = rows.iter().find(|v| v["address"] == "local/quiet").unwrap();
             assert_eq!(quiet["presence"], "offline");
@@ -3429,7 +3521,10 @@ mod tests {
             &mut core,
         );
         let _sent = linked(&bridge, &["napper"]);
-        let frames = bridge.full_mirror(&mut core, SYNC_ENDPOINTS).await.unwrap();
+        let frames = bridge
+            .full_mirror(&mut core, 0, SYNC_ENDPOINTS, &HashMap::new())
+            .await
+            .unwrap();
         let views: Vec<Value> = frames
             .iter()
             .flat_map(|f| f["endpoints"].as_array().cloned().unwrap_or_default())

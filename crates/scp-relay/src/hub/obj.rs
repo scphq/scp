@@ -1914,6 +1914,8 @@ impl AccountHub {
             }
             Ok(sent) => {
                 let message = sent["id"].as_str().unwrap_or_default().to_owned();
+                #[cfg(test)]
+                self.pause_ask(obj_tests::AskPoint::Registering).await;
                 home.engine
                     .host_ask_sent(
                         &comment,
@@ -2018,6 +2020,8 @@ impl AccountHub {
             self.obj_flush().await;
             return;
         }
+        #[cfg(test)]
+        self.pause_ask(obj_tests::AskPoint::Registering).await;
         let done = async {
             home.engine
                 .host_ask_sent(

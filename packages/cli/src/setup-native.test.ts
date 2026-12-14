@@ -11,8 +11,8 @@ setDefaultTimeout(180_000)
 
 const entry = join(import.meta.dir, "cli.ts")
 const fake = join(import.meta.dir, "setup-fake-harness.ts")
-const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_|SCP_)/
-const HARNESSES = ["claude", "codex", "opencode", "grok", "muse", "agy"]
+const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_|SCP_)/
+const HARNESSES = ["claude", "codex", "opencode", "grok", "muse", "agy", "kimi"]
 const root = mkdtempSync(join(process.env.HOME!, "setup-native-"))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 
@@ -37,6 +37,7 @@ function home(installed: string[] = HARNESSES, cli: string | undefined = HELP) {
   const dir = join(root, `home-${homes++}`)
   mkdirSync(join(dir, "work", ".git"), { recursive: true })
   for (const name of installed) stub(dir, name)
+  if (installed.includes("kimi")) mkdirSync(join(dir, ".kimi-code"))
   if (cli !== undefined) put(join(dir, "bin", "swarm"), cli, 0o755)
   return dir
 }
@@ -47,6 +48,7 @@ function swarm(engine: Engine, dir: string, args: string[], vars: Vars = {}) {
   for (const [key, value] of Object.entries(process.env)) if (value !== undefined && !MARKERS.test(key)) env[key] = value
   delete env.CLAUDE_CONFIG_DIR
   delete env.GEMINI_CLI_HOME
+  delete env.KIMI_CODE_HOME
   Object.assign(env, {
     HOME: dir,
     CODEX_HOME: join(dir, ".codex"),
@@ -200,6 +202,18 @@ function lived(dir: string) {
     '{\n    "model": "opus",\n    "n": 1e3,\n    "hooks": {"Notification": [{"hooks": [{"type": "command", "command": "notify"}]}]}\n}',
   )
   put(join(dir, ".codex", "hooks.json"), '{"hooks": {"Stop": [{"hooks": [{"command": "swarm hook codex --block-stop-on-unread"}]}]}}')
+  put(
+    join(dir, ".kimi-code", "mcp.json"),
+    JSON.stringify({
+      mcpServers: { other: { url: "https://x" }, scp: { command: "swarm", args: ["mcp"], enabled: false, startupTimeoutMs: 5000, env: { A: "b" } } },
+    }),
+    0o600,
+  )
+  put(
+    join(dir, ".kimi-code", "config.toml"),
+    'default_model = "k" # mine\n\n[[hooks]]\nevent = "Stop"\ncommand = "swarm hook kimi --block-stop-on-unread --push-wait 5"\n\n# keep me\n[[hooks]]\nevent = "Notification"\nmatcher = "task"\ncommand = "notify"\n\n[mcp]\ndefault_deferred = true\n',
+    0o600,
+  )
 }
 
 const noBinary = !swarmBinary
@@ -461,6 +475,33 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
         ["setup", "--undo", "--write"],
       ])
     }
+  })
+
+  test("a kimi on PATH without a Kimi Code home gets one skip line and no files", () => {
+    const runs = [["setup"], ["setup", "--write"], ["setup", "--no-hooks", "--write"], ["setup", "--undo", "--write"]]
+    const steps = same((dir) => stub(dir, "kimi"), runs, { installed: [] })
+    for (const step of steps.slice(0, 3)) {
+      expect(step.code).toBe(0)
+      expect(step.stdout.split("\n").filter((line) => line.includes("skipped"))).toEqual([
+        "  skipped, no Kimi Code home at ~/.kimi-code: if this `kimi` is Kimi Code, run it once and rerun setup (the Python kimi-cli is not supported).",
+      ])
+      expect(step.stdout).toContain("no changes planned")
+      expect(step.stdout).not.toContain("everything is in place")
+      expect(step.stdout).not.toContain("kimi: configured")
+      expect(step.files).toEqual({})
+    }
+    expect(steps[3]!.stdout).not.toContain("skipped")
+  })
+
+  test("a directory at Kimi's config.toml reports the read error on both engines", () => {
+    const runs = (["ts", "native"] as const).map((engine) => {
+      const dir = home(["kimi"])
+      mkdirSync(join(dir, ".kimi-code", "config.toml"), { recursive: true })
+      const result = swarm(engine, dir, ["setup", "--harness", "kimi"])
+      expect(result.stdout + result.stderr).toContain("config.toml is unreadable (EISDIR: illegal operation on a directory, read)")
+      return result
+    })
+    expect(runs[1]).toEqual(runs[0]!)
   })
 
   test("what JSON.parse refuses is left alone with the same line", () => {

@@ -106,9 +106,20 @@ pub fn mcp_install(harness: Option<&str>, name: Option<&str>) -> Result<Vec<Stri
                 ],
             ),
         ],
+        Some("kimi") => vec![
+            "# Kimi has no mcp add: merge this into ~/.kimi-code/mcp.json (or <repo>/.kimi-code/mcp.json for one project)".into(),
+            snippet(
+                "mcpServers",
+                vec![
+                    ("command", Json::str(CLI_NAME)),
+                    ("args", strings(&args(&["--harness", "kimi"]))),
+                    ("deferred", Json::Bool(false)),
+                ],
+            ),
+        ],
         _ => {
             return Err(usage(
-                "mcp install takes --harness claude, codex, opencode, grok, muse or agy",
+                "mcp install takes --harness claude, codex, opencode, grok, muse, agy or kimi",
             ));
         }
     })

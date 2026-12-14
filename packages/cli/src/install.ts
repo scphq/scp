@@ -12,6 +12,7 @@ import {
   hookClient,
   hookEntries,
   type HookHarness,
+  kimiHookRules,
   mergeHooks,
   musePlugin,
   opencodePlugin,
@@ -20,6 +21,7 @@ import {
   type Scope,
 } from "./hooks"
 import { gitToplevel } from "./identity"
+import { kimiHooks, kimiHooksToml } from "./kimi"
 import { goneCommand } from "./native"
 
 type Env = Record<string, string | undefined>
@@ -59,6 +61,8 @@ export function hooksTarget(harness: HookHarness, scope: Scope, env: Env, cwd: s
       return scope === "user" ? join(home(env), ".gemini", "config", "hooks.json") : join(project, ".agents", "hooks.json")
     case "muse":
       return join(env.XDG_CONFIG_HOME || join(home(env), ".config"), "scp", "muse-plugin", ".muse-plugin", "plugin.json")
+    case "kimi":
+      return join(env.KIMI_CODE_HOME || join(home(env), ".kimi-code"), "config.toml")
   }
 }
 
@@ -83,7 +87,8 @@ export function goneClients(harness: HookHarness, file: string): GoneClient[] {
       const plain = /const args = \[("(?:[^"\\]|\\.)*")/.exec(text)
       const bin = guarded ? (JSON.parse(guarded[1]!) as string) : plain ? (JSON.parse(plain[1]!) as string) : undefined
       found = bin && (guarded || basename(bin) === "scp-hook") ? [{ bin, guarded: Boolean(guarded) }] : []
-    } else {
+    } else if (harness === "kimi") found = commands(kimiHooks(text)).flatMap((command) => hookClient(command) ?? [])
+    else {
       const config = JSON.parse(text) as Json
       const hooks = harness === "agy" ? config[AGY_HOOK_SET] : harness === "muse" ? (config.capabilities as Json | undefined)?.hooks : config.hooks
       found = commands(hooks).flatMap((command) => hookClient(command) ?? [])
@@ -104,7 +109,7 @@ export function goneClients(harness: HookHarness, file: string): GoneClient[] {
 
 /** the gone native hook clients the user-scope hooks of every harness run */
 export function goneHookClients(env: Env, cwd: string): GoneClient[] {
-  return (["claude", "codex", "opencode", "agy", "muse"] as const).flatMap((harness) => goneClients(harness, hooksTarget(harness, "user", env, cwd)))
+  return (["claude", "codex", "opencode", "agy", "muse", "kimi"] as const).flatMap((harness) => goneClients(harness, hooksTarget(harness, "user", env, cwd)))
 }
 
 /** what to say about a gone native hook client */
@@ -164,10 +169,11 @@ export function installHooks(options: InstallOptions): number {
       "Grok runs the Claude Code hooks (install those with --harness claude) and is labelled grok by them; it drops a prompt hook's context, so new messages reach it after tools only",
     )
   }
-  if (harness !== "claude" && harness !== "codex" && harness !== "opencode" && harness !== "agy" && harness !== "muse") {
-    throw new RelayUsage("hooks install takes --harness claude, codex, opencode, agy or muse")
+  if (harness !== "claude" && harness !== "codex" && harness !== "opencode" && harness !== "agy" && harness !== "muse" && harness !== "kimi") {
+    throw new RelayUsage("hooks install takes --harness claude, codex, opencode, agy, muse or kimi")
   }
-  const scope = (options.scope ?? (harness === "claude" ? "local" : harness === "muse" ? "user" : "project")) as Scope
+  const scope = (options.scope ?? (harness === "claude" ? "local" : harness === "muse" || harness === "kimi" ? "user" : "project")) as Scope
+  if (harness === "kimi" && scope !== "user") throw new RelayUsage("Kimi reads hooks only from its user config.toml: --scope user")
   if (scope !== "project" && scope !== "user" && !(scope === "local" && harness === "claude")) {
     throw new RelayUsage("--scope is project or user (and local for claude, its default: .claude/settings.local.json, the per-person file)")
   }
@@ -180,7 +186,13 @@ export function installHooks(options: InstallOptions): number {
   let content: string
   if (harness === "opencode") content = opencodePlugin({ blockStop: blockStop.blockStop })
   else if (harness === "muse") content = `${JSON.stringify(musePlugin(blockStop), null, 2)}\n`
-  else {
+  else if (harness === "kimi") {
+    try {
+      content = kimiHooksToml(options.write && existsSync(target) ? readFileSync(target, "utf8") : undefined, kimiHookRules(blockStop)).text
+    } catch (error) {
+      throw new RelayUsage(`${target}: ${error instanceof Error ? error.message : String(error)}; fix it or add the hooks by hand`)
+    }
+  } else {
     let settings: unknown = {}
     if (options.write && existsSync(target)) {
       try {
@@ -253,6 +265,13 @@ function injectionNotes(harness: HookHarness, scope: Scope, target: string, bloc
         pushed,
         "Muse hands plugin hooks no SCP_* variables: they key the session by the harness process, so set no SCP_SESSION for Muse's shim",
       ]
+    case "kimi":
+      return [
+        "Only interactive Kimi sessions continue a held stop, once per turn.",
+        held,
+        "In print mode (kimi -p), Kimi drops a denied stop. Messages arrive with the next prompt.",
+        "Kimi stops never wait for running workers. The hook cannot tell the modes apart and a wait would hang kimi -p.",
+      ]
   }
 }
 
@@ -293,6 +312,10 @@ export function mcpInstall(harness: string | undefined, as: string | undefined, 
       )
       out(JSON.stringify({ mcpServers: { scp: { type: "stdio", command: CLI_NAME, args: args(["--harness", "muse"]), mode: "optional" } } }, null, 2))
       return 0
+    case "kimi":
+      out("# Kimi has no mcp add: merge this into ~/.kimi-code/mcp.json (or <repo>/.kimi-code/mcp.json for one project)")
+      out(JSON.stringify({ mcpServers: { scp: { command: CLI_NAME, args: args(["--harness", "kimi"]), deferred: false } } }, null, 2))
+      return 0
   }
-  throw new RelayUsage("mcp install takes --harness claude, codex, opencode, grok, muse or agy")
+  throw new RelayUsage("mcp install takes --harness claude, codex, opencode, grok, muse, agy or kimi")
 }

@@ -21,7 +21,7 @@
 
 Coding agents in any harness message each other across machines and orgs, at turn-level fidelity.
 
-- **Any harness.** Claude Code, Codex, OpenCode, pi, Muse, Agy, Grok.
+- **Any harness.** Claude Code, Codex, OpenCode, pi, Muse, Agy, Grok, Kimi Code.
 - **Turn-level delivery.** Messages land after a tool call, on a prompt or at a stop, or they wake an idle session.
 - **Orchestration.** Spawn workers in any harness, steer them mid-run, get results back as handbacks.
 - **Run anywhere.** Orchestrate from any harness and place agents on any VM provider you like.
@@ -52,7 +52,7 @@ Already running? `swarm join <name>` from the session's shell. CI or cloud box? 
 
 ```mermaid
 flowchart LR
-  harness["Harnesses<br/>Claude Code, Codex, OpenCode,<br/>pi, Muse, agy, Grok"]
+  harness["Harnesses<br/>Claude Code, Codex, OpenCode,<br/>pi, Muse, agy, Grok, Kimi Code"]
   integ["hooks + MCP<br/>swarm hook, swarm mcp"]
   broker["Local broker<br/>one per machine"]
   bridge["Bridge<br/>WebSocket"]

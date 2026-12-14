@@ -367,8 +367,7 @@ export function walkNow(env = process.env, pid = process.ppid, ...given: [table?
  * reach is a usage error naming `tool`, the MCP tool that does the same from outside the sandbox (the scp MCP server runs outside it), or the
  * codex setting that opens the socket
  */
-export async function connectShell(dir: string, tool: string): Promise<RelayClient> {
-  const codex = codexShell(process.env)
+export async function connectShell(dir: string, tool: string, codex: boolean): Promise<RelayClient> {
   try {
     return await connectBroker(dir, codex ? undefined : () => startDaemon(dir))
   } catch (error) {
@@ -585,13 +584,14 @@ export async function open(verb: string, values: Identity, cwd: string, bodyFrom
   const joined = !values.as && named && self.length ? membership(process.env, sessionKey(process.env, self.at(-1)!)) : {}
   const handle = "handle" in joined && joined.handle ? joined.handle : named ? localHandle(named) : undefined
   const harnessPid = self.length ? Number(/^pid:(\d+)/.exec(self.at(-1)!)?.[1]) : undefined
-  const thread = codexShell(process.env) ? process.env.CODEX_THREAD_ID : undefined
+  const codex = codexShell(process.env, here.harness)
+  const thread = codex ? process.env.CODEX_THREAD_ID : undefined
   const lineageClaim = keys.length ? { lineage: keys, ...(thread && CODEX_THREAD.test(thread) ? { harness_session: thread } : {}) } : {}
   const dir = relayDir()
   const tool = "the scp MCP tools (relay_*)"
   let client: RelayClient | undefined
   const greet = async (params: Hello): Promise<HelloResult> => {
-    const opened = await openCommand(() => connectShell(dir, tool), params)
+    const opened = await openCommand(() => connectShell(dir, tool, codex), params)
     client = opened.client
     return opened.hello
   }
@@ -768,6 +768,7 @@ const SPAWNER_IDENTITY = [
   SPAWN_RUNNER,
   "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
   "SCP_AGY_CONVERSATION_FILE",
+  "KIMI_CODE_SESSION_ID",
 ]
 
 /** the harness's environment: ours without the spawner's identity, plus the grant's variables and --labels */

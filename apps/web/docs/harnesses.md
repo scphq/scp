@@ -32,7 +32,7 @@ Every hook runs `swarm hook <harness> [event]` with the harness's JSON payload o
 | Stop | Names each unanswered request; holds the stop while a `--require-reply` request waits; with running workers, waits for their next message (stop push) |
 | Session end | Sets status `done` |
 
-Stop push: while workers you started with `swarm spawn` run, a stop waits up to 600 s for their next message or handback and continues the turn with it. Claude Code and Codex show "waiting for worker messages (swarm)" meanwhile, and a prompt hook that runs ends the wait. A session that a message wakes anyway (one that wakes when idle, below) does not wait: its turn ends and the worker's message wakes it. A worker counts only while it, or the `swarm spawn` that started it, still runs. `--push-wait <s>` changes the wait, `0` turns it off, and `SCP_PUSH_WAIT` lowers it for one session.
+Stop push: while workers you started with `swarm spawn` run, Claude Code, Codex, Grok and Muse can wait up to 600 s at a stop for their next message or handback and continue the turn with it. Claude Code and Codex show "waiting for worker messages (swarm)" meanwhile, and a prompt hook that runs ends the wait. A session that a message wakes anyway (one that wakes when idle, below) does not wait: its turn ends and the worker's message wakes it. A worker counts only while it, or the `swarm spawn` that started it, still runs. `--push-wait <s>` changes the wait, `0` turns it off, and `SCP_PUSH_WAIT` lowers it for one session.
 
 ## Per harness
 
@@ -48,6 +48,7 @@ Stop push: while workers you started with `swarm spawn` run, a stop waits up to 
 | Claude desktop app, chat | None (an extension mounts MCP) | No, pull only | No | No | No |
 | Codex desktop app | Codex's `hooks.json` | As Codex | Yes | No | Yes, queued into the thread |
 | Gemini / Antigravity (agy) | `hooks.json` | Before each model call | No | No | Headless, under `swarm agy` |
+| Kimi Code | `config.toml` hooks | On prompts only | Ready messages only, once per interactive turn | No | No |
 | OpenCode | A plugin | Appended to tool output | Emulated | Child sessions as activity | Yes, by the plugin |
 | Pi | An extension, no hooks | Each message as it arrives | No | No | Yes, under `swarm pi` |
 
@@ -79,13 +80,19 @@ Desktop apps start the mount and the hooks without your shell's `PATH`, so `swar
 
 **Gemini / Antigravity (agy).** agy reads nothing back from an after-tool hook, so messages go in before each model call as ephemeral steps. The stop hook continues only when the turn ended without a tool call, and shows directives as a count and a pointer. Shown messages are marked injected, not acknowledged. `swarm agy [--name N] [agy args...]` runs agy headless and wakes it: see [Headless wake](#headless-wake).
 
+**Kimi Code.** Run `kimi` once before `swarm setup`, which configures Kimi Code only when its home directory (`$KIMI_CODE_HOME` or `~/.kimi-code`) exists. The Python kimi-cli is not supported.
+
+Kimi reads hooks for SessionStart, UserPromptSubmit, PostToolUse, Stop and SessionEnd only from `[[hooks]]` tables in its home directory's `config.toml`, so `hooks install --harness kimi` takes `--scope user` only. The mount goes in `mcp.json` beside it. New messages arrive with prompts. Kimi runs hooks in the foreground, so each tool call waits for `PostToolUse` to report activity. Only interactive Kimi sessions continue a held stop, once per turn. In print mode (`kimi -p`), Kimi drops a denied stop. Messages stay unread and arrive with the next prompt. Kimi stops never wait for running workers. The hook cannot tell the modes apart and a wait would hang `kimi -p`. An interactive session asks you to approve each relay tool the first time; approve it for the session. A session joins the relay with its first prompt.
+
+If you use `swarm spawn` in another harness to start a Kimi worker, the worker can inherit an environment variable that identifies the parent harness (such as `CLAUDECODE`, `CODEX_THREAD_ID`, `GROK_SESSION_ID`, `GROK_HOOK_EVENT`, `MUSE_SESSION_ID`, `OPENCODE`, `ANTIGRAVITY_AGENT` or `ANTIGRAVITY_CONVERSATION_ID`). In the worker's shell, `swarm` can report the parent's harness if it cannot read the process table, and plain `swarm join` defaults to it even when Kimi is visible, so use `swarm join --harness kimi`.
+
 **OpenCode.** A plugin appends new messages to tool output; a prompt shows only the unread count. OpenCode has no stop hook: when the session goes idle, the plugin submits a held stop's text as a new prompt. While the session is idle, the plugin keeps one `swarm hook opencode --wake 50` waiting and submits the messages it returns as a new prompt, so a message wakes the session; a message to an OpenCode with no session open yet opens one and runs a turn in it. `SCP_WAKE=0` turns that off. `swarm opencode [--name N] [opencode args...]` starts OpenCode with your own config and arguments, wake on, and refuses to start without the current plugin.
 
 **Pi.** Install pi with `npm i -g @earendil-works/pi-coding-agent`, then run `swarm pi --name N`. It starts pi with the extension that ships inside the CLI: the relay tools, and each new message as a turn that steers a running one or wakes an idle session. `SCP_PI=0` turns the extension off.
 
 A session that a message can wake advertises how: `channels` (`swarm claude`), `claude-inbox` (a Claude Code session without channels, such as `claude --bg`, through its own inbox socket), `codex-app-server` (`swarm codex`), `agy-resume` (`swarm agy`), `grok-resume` (`swarm grok`), `muse-serve` (`swarm muse`), `t3code` (`swarm t3code`), `opencode-plugin` or `pi`. `swarm list` shows it in the `WAKE` column, and `turn` for a session that reads new messages at its next turn.
 
-If you see `turn`, check `swarm peers` for a missing MCP connection or a wake on another endpoint. After a repair, the session keeps the name its hooks used, and messages sent to the former MCP name reach the same inbox.
+If you see `turn` for a Claude Code session, check `swarm peers` for a missing MCP connection or a wake on another endpoint. After a repair, the session keeps the name its hooks used, and messages sent to the former MCP name reach the same inbox.
 
 ## Headless workers
 

@@ -18,6 +18,7 @@ import {
   MESSAGE_KINDS,
   type MessageKind,
   type MessageReceipts,
+  type PendingStop,
   type PeekLevel,
   type PeekResult,
   type PeekSeen,
@@ -306,6 +307,7 @@ export interface EndpointRow {
   introduced: number | null
   /** the stops late parent directives held since the session started */
   directive_holds: number | null
+  pending_stop: string | null
   /** the harness's own session id, from the hook of the process that holds the endpoint: what `codex exec resume` takes */
   harness_session: string | null
   /** the harness session this one continues, as a fork of it: a claim that resumes none takes that one's offline endpoint back */
@@ -444,6 +446,14 @@ export interface LocalAgent {
 }
 
 const OBJ_FLUSH_ATTEMPTS = 20
+
+/** Trusted Objectives metadata for a chat turn or an ask to its original target. */
+export interface ObjTag {
+  via: string | null
+  obj: unknown
+  comment?: string
+  to?: string
+}
 
 export interface ObjOutbox {
   deliveries: { id: string; from: string; endpoints: string[]; addresses: string[]; seqs: number[]; via: string | null }[]
@@ -1023,6 +1033,7 @@ export class RelayCore {
       ["briefed", "INTEGER"],
       ["introduced", "INTEGER"],
       ["directive_holds", "INTEGER"],
+      ["pending_stop", "TEXT"],
       ["harness_session", "TEXT"],
       ["harness_origin", "TEXT"],
       ["harness_transcript", "TEXT"],
@@ -4847,7 +4858,7 @@ export class RelayCore {
   send(
     from: string,
     params: SendParams,
-    origin: { tty?: boolean; unverified?: boolean; link?: "session" | "self"; objectives?: boolean; obj?: { via: string | null; obj: unknown } } = {},
+    origin: { tty?: boolean; unverified?: boolean; link?: "session" | "self"; objectives?: boolean; obj?: ObjTag } = {},
   ): SendResult {
     if ("link" in params) throw new RelayError("invalid_params", "link is set by the relay, not the sender")
     const { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
@@ -4994,6 +5005,7 @@ export class RelayCore {
         origin.obj?.via ?? null,
         origin.obj?.obj ? JSON.stringify(origin.obj.obj) : null,
       )
+      if (origin.obj?.comment) this.objectives.askSent(origin.obj.comment, { message: id, to: origin.obj.to })
       if (parent) this.sql.all(`UPDATE deliveries SET acked_at = ? WHERE message_id = ? AND endpoint = ? AND acked_at IS NULL`, now, parent.id, from)
       if (parent && kind === "reply" && parent.thread.startsWith("obj:")) {
         if (this.objExternal) this.objExternal.answered(parent.id, from, params.body)
@@ -5210,7 +5222,7 @@ export class RelayCore {
    * The unread deliveries no hook has shown the agent yet, oldest first: up to ${LIMITS.injectMessages} whose wrapped text fits in
    * ${LIMITS.injectBytes} bytes, the rest counted in `more` and left for a later hook, and one too big for any hook counted once. `offered` holds
    * their seqs, held from other hooks for ${LIMITS.injectHoldS} s under `hold`: the hook confirms them with {@link injected} once it printed them,
-   * else they are offered again. A stop, or a call with `count`, offers nothing and only counts what is unread and, in `awaiting`, the
+   * else they are offered again. A stop with `pushNow` includes a ready push unless held. A count reports what is unread and, in `awaiting`, the
    * require_reply requests it has not replied to, read or not; a `count` also says in `waiting` how many unread no hook has shown or holds, so a
    * hook recounts its `more` after another hook's offer. A stop is `forced` while `awaiting` (or, with `holdUnread`, the unread count) is
    * above zero and fewer than ${LIMITS.stopBlocks} printed holds ({@link stopHeld}) since the session started; it also lists in `nudge` the other
@@ -5222,11 +5234,21 @@ export class RelayCore {
    * `directive_seqs`. Any call says `brief` once the session was shown the full preamble ({@link briefed}), and one that is no stop names in
    * `intro` the spawner of an endpoint a `swarm spawn` grant placed, with the grant's steer key in `intro_key`, until a hook showed it
    * ({@link introduced}). A hook of another process than the one holding the endpoint (a child that inherited the session key) gets nothing.
-   * A wake also offers live workers' messages.
+   * A wake or a prompt with `promptOnly` also offers live workers' messages. The latter uses `LIMITS.pushBytes`.
    */
   inject(
     endpoint: string,
-    options: { stop?: boolean; count?: boolean; holdUnread?: boolean; directives?: boolean; transient?: boolean; process?: string; wake?: boolean } = {},
+    options: {
+      stop?: boolean
+      count?: boolean
+      holdUnread?: boolean
+      directives?: boolean
+      transient?: boolean
+      process?: string
+      wake?: boolean
+      pushNow?: boolean
+      promptOnly?: boolean
+    } = {},
   ): {
     messages: Envelope[]
     offered: number[]
@@ -5287,17 +5309,19 @@ export class RelayCore {
         .map((row) => ({ seq: row.seq, from: this.addressOf(row.from_ep), id: row.id, unread: row.acked_at === null }))
       const { workers, starting } = this.liveWorkers(me, now)
       const fromWorkers = this.workerUnread(me, now, true)
-      const late = options.directives === true && (me.directive_holds ?? 0) < LIMITS.directiveHolds ? this.lateDirectives(me, now) : []
+      const late = options.directives === true && (me.directive_holds ?? 0) < LIMITS.directiveHolds ? this.lateDirectives(me, now, options.promptOnly) : []
+      const block = forced || nudge.length > 0 || late.length > 0
+      const push = options.pushNow && !block && fromWorkers ? this.stopWait(endpoint, options) : undefined
       const { shown, offered } = this.budget(late, LIMITS.pushBytes)
       const hold = this.hold(offered, now)
       this.received(endpoint, shown, now)
       return {
-        messages: [],
-        offered,
-        hold,
-        more: 0,
+        messages: push?.messages ?? [],
+        offered: push?.offered ?? offered,
+        hold: push?.hold ?? hold,
+        more: push?.offered.length ? push.more + push.others : 0,
         unread,
-        block: forced || nudge.length > 0 || late.length > 0,
+        block,
         forced,
         ...(awaiting ? { awaiting } : {}),
         ...(nudge.length ? { nudge } : {}),
@@ -5319,7 +5343,8 @@ export class RelayCore {
       now,
       LIMITS.inboxPage,
     )
-    const { shown, offered } = this.budget(rows, LIMITS.injectBytes, options.wake ? undefined : () => this.pushable(me, now))
+    const bytes = options.promptOnly ? LIMITS.pushBytes : LIMITS.injectBytes
+    const { shown, offered } = this.budget(rows, bytes, options.wake || options.promptOnly ? undefined : () => this.pushable(me, now))
     const hold = this.hold(offered, now)
     this.received(endpoint, shown, now)
     return { messages: shown.map((row) => this.envelope(row, row.seq)), offered, hold, more: waiting - shown.length, unread, block: false, ...brief, ...intro }
@@ -5329,7 +5354,7 @@ export class RelayCore {
    * the parent's messages to `me` a stop restates, oldest first: not restated yet and either unread or injected at or after its last tool
    * event, whose hook context may never reach the model before it ends; one injected before a later tool event was seen
    */
-  private lateDirectives(me: EndpointRow, now: number): (MessageRow & { seq: number })[] {
+  private lateDirectives(me: EndpointRow, now: number, promptOnly = false): (MessageRow & { seq: number })[] {
     const tool =
       one<{ at: number | null }>(this.sql, `SELECT MAX(at) AS at FROM activity WHERE endpoint = ? AND kind = 'tool' AND agent IS NULL`, me.id)!.at ?? 0
     const steered = this.steerIssuers(me)
@@ -5348,7 +5373,7 @@ export class RelayCore {
        AND m.from_ep IN (SELECT value FROM json_each(?)) AND m.via IS NULL ORDER BY d.seq LIMIT ?`,
       me.id,
       now,
-      tool,
+      promptOnly ? null : tool,
       JSON.stringify(senders),
       LIMITS.inboxPage,
     )
@@ -5502,8 +5527,10 @@ export class RelayCore {
   }
 
   /** a hook saw the user submit a prompt: the push budget starts over and a stop waiting on workers ends; whether it counted */
-  prompted(endpoint: string, options: { transient?: boolean; process?: string } = {}): boolean {
-    if (!this.holds(this.mustEndpoint(endpoint), options)) return false
+  prompted(endpoint: string, options: { transient?: boolean; process?: string; steerSession?: string } = {}): boolean {
+    const me = this.mustEndpoint(endpoint)
+    if (!this.holds(me, options)) return false
+    this.finishStop(me, options.steerSession ? { kind: "steer", session: options.steerSession } : undefined)
     this.sql.all(`UPDATE endpoints SET prompts = COALESCE(prompts, 0) + 1, pushes = 0 WHERE id = ?`, endpoint)
     this.turnRuns(endpoint)
     this.settle(endpoint)
@@ -5617,6 +5644,57 @@ export class RelayCore {
   private workerUnread(me: EndpointRow, now: number, fresh: boolean): number {
     const { where, params } = this.workerMessages(me, now, fresh)
     return one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n ${where}`, ...params)!.n
+  }
+
+  /** A printed denial has no delivery receipt until the harness reports its continuation. */
+  pendingStop(endpoint: string, value: unknown, options: { transient?: boolean; process?: string } = {}): void {
+    const me = this.mustEndpoint(endpoint)
+    if (!this.holds(me, options)) return
+    const p = value as PendingStop
+    if (
+      !p ||
+      typeof p.session_id !== "string" ||
+      !HARNESS_SESSION.test(p.session_id) ||
+      !(p.hold === null || typeof p.hold === "string") ||
+      (p.push !== undefined && typeof p.push !== "boolean") ||
+      (p.preamble !== undefined && typeof p.preamble !== "boolean")
+    )
+      throw new RelayError("invalid_params", "invalid pending stop")
+    const pending: PendingStop = {
+      session_id: p.session_id,
+      hold: p.hold,
+      seqs: seqList(p.seqs),
+      ...(p.read !== undefined ? { read: seqList(p.read) } : {}),
+      ...(p.nudged !== undefined ? { nudged: seqList(p.nudged) } : {}),
+      ...(p.restated !== undefined ? { restated: seqList(p.restated) } : {}),
+      ...(p.push === true ? { push: true } : {}),
+      ...(p.preamble === true ? { preamble: true } : {}),
+    }
+    this.finishStop(me)
+    this.sql.all(`UPDATE endpoints SET pending_stop = ? WHERE id = ?`, JSON.stringify(pending), endpoint)
+  }
+
+  private finishStop(me: EndpointRow, signal?: { kind: "stop" | "session_end" | "steer"; session: string }): void {
+    if (!me.pending_stop) return
+    const pending = JSON.parse(me.pending_stop) as PendingStop
+    const same = signal?.session === pending.session_id
+    if (signal && signal.kind !== "steer" && !same) return
+    const { seqs, hold, read, restated, nudged, push, preamble } = pending
+    if (!same || signal?.kind === "session_end") {
+      if (hold) this.sql.all(`UPDATE deliveries SET offered_hold = NULL, offered_until = NULL WHERE endpoint = ? AND offered_hold = ?`, me.id, hold)
+    } else {
+      const current = new Set(
+        this.sql.all<{ seq: number }>(`SELECT seq FROM deliveries WHERE endpoint = ? AND offered_hold = ?`, me.id, hold).map((row) => row.seq),
+      )
+      const held = (seq: number) => current.has(seq)
+      const offered = seqs.filter(held)
+      this.injected(offered, hold, { endpoint: me.id, read })
+      if (restated) this.restated(me.id, restated.filter(held), undefined)
+      if (nudged) this.nudged(me.id, nudged)
+      if (push && offered.length) this.pushed(me.id, (read ?? []).filter(held))
+      if (preamble && offered.length) this.briefed(me.id)
+    }
+    this.sql.all(`UPDATE endpoints SET pending_stop = NULL WHERE id = ?`, me.id)
   }
 
   /** a hook printed a held stop: it counts toward the session's ${LIMITS.stopBlocks}; whether it was counted */
@@ -6234,7 +6312,7 @@ export class RelayCore {
    */
   event(
     endpoint: string,
-    params: { kind?: unknown; tool?: unknown; summary?: unknown; agent?: unknown; session_id?: unknown; transcript_path?: unknown },
+    params: { kind?: unknown; tool?: unknown; summary?: unknown; agent?: unknown; session_id?: unknown; transcript_path?: unknown; stop_hook_active?: unknown },
     options: {
       transient?: boolean
       process?: string
@@ -6295,6 +6373,8 @@ export class RelayCore {
       this.turnRuns(endpoint)
     }
     if (own && !agent && typeof params.session_id === "string" && HARNESS_SESSION.test(params.session_id)) {
+      if (params.kind === "session_end" || (params.kind === "stop" && params.stop_hook_active === true))
+        this.finishStop(current, { kind: params.kind, session: params.session_id })
       this.sql.all(
         `UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?`,
         params.session_id,

@@ -186,5 +186,7 @@ switch (name) {
     finish(0)
     break
   }
+  case "kimi":
+    finish(1, "error: unknown command 'mcp'. See 'kimi --help'.\n")
 }
 finish(127, `unexpected ${[name, ...args].join(" ")}\n`)

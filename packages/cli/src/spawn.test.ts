@@ -739,7 +739,9 @@ describe("swarm spawn", () => {
       const run = async (prompt: string, input?: string | ReturnType<typeof Bun.file>, shell: { agent?: boolean; delayMs?: number } = {}) => {
         const argv = [process.execPath, "--no-env-file", entry, "spawn", "--fg", "--", "codex", "exec", prompt]
         const base = Object.fromEntries(
-          Object.entries(process.env).filter(([key]) => !/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_THREAD_ID|ANTIGRAVITY_)/.test(key)),
+          Object.entries(process.env).filter(
+            ([key]) => !/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_THREAD_ID|ANTIGRAVITY_)/.test(key),
+          ),
         )
         const options = {
           stdout: "pipe",
@@ -1561,7 +1563,16 @@ describe("harness argv and environment", () => {
 
   test("the child environment drops the spawner's identity and never names the grant in argv", () => {
     const env = spawnEnvironment(
-      { SCP_NAME: "lead", SCP_SESSION: "s", SCP_GRANT: "old", SCP_PARENT: "p", SCP_HARNESS: "cli", SCP_LABELS: "role=lead", HOME: "/h" },
+      {
+        SCP_NAME: "lead",
+        SCP_SESSION: "s",
+        SCP_GRANT: "old",
+        SCP_PARENT: "p",
+        SCP_HARNESS: "cli",
+        SCP_LABELS: "role=lead",
+        KIMI_CODE_SESSION_ID: "k",
+        HOME: "/h",
+      },
       { SCP_GRANT: grant.SCP_GRANT },
     )
     expect(env).toEqual({ HOME: "/h", SCP_LABELS: "role=lead", SCP_GRANT: grant.SCP_GRANT })

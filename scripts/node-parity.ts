@@ -20,7 +20,8 @@ type Stdin = "empty" | "directory" | "closed";
 
 function baseEnv(home: string): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) if (value !== undefined && !/^(SCP_|CLAUDE|CODEX_|GROK_|MUSE_|OPENCODE)/.test(key)) env[key] = value;
+  for (const [key, value] of Object.entries(process.env))
+    if (value !== undefined && !/^(SCP_|CLAUDE|CODEX_|GROK_|MUSE_|KIMI_|OPENCODE)/.test(key)) env[key] = value;
   return {
     ...env,
     HOME: home,

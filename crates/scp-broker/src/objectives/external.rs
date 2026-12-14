@@ -519,7 +519,7 @@ impl External {
 
     /// a provider's grant mapping becomes the endpoint's objective, once a read of the item shows it still open and the endpoint's,
     /// with no frame about it in between
-    async fn granted(
+    pub(super) async fn granted(
         &self,
         shared: &SharedCore,
         endpoint: &str,
@@ -544,17 +544,18 @@ impl External {
             GrantCheck::Map(value) => Some(value),
             GrantCheck::Recheck(_) => None,
         };
-        let caller = {
-            let core = shared.lock().await;
-            core.obj_provider_caller(Some(&Actor::Endpoint {
-                id: endpoint.to_owned(),
-                auth: "session",
-            }))
-            .await?
-        };
         for _ in 0..5 {
-            let before = {
+            let (caller, before) = {
                 let core = shared.lock().await;
+                if has_org_spend(&core, endpoint).await? {
+                    return Ok(());
+                }
+                let caller = core
+                    .obj_provider_caller(Some(&Actor::Endpoint {
+                        id: endpoint.to_owned(),
+                        auth: "session",
+                    }))
+                    .await?;
                 // A late close may predate this grant. Either an open or a new close must invalidate the read.
                 if mapped.is_some() {
                     let key = format!("closed:{item}");
@@ -562,7 +563,7 @@ impl External {
                         core.obj_state(&key, Some("checking")).await?;
                     }
                 }
-                grant_marks(&core, item).await?
+                (caller, grant_marks(&core, item).await?)
             };
             let mut params = Map::new();
             params.insert("item".into(), json!(item));
@@ -601,14 +602,14 @@ impl External {
                 && category != Some("canceled")
                 && now["archived_at"].is_null();
             match (mapped, current) {
-                (Some(mapped), true) => {
+                (Some(mapped), true) if !has_org_spend(&core, endpoint).await? => {
                     advance_grant_revision(&core, item).await?;
                     core.obj_set_objective(endpoint, Some(mapped)).await?;
                 }
                 (None, false) => {
                     core.store
                         .all(
-                            "UPDATE endpoints SET objective = NULL WHERE id = ?
+                            "UPDATE endpoints SET objective = NULL WHERE id = ? AND obj_spend IS NULL
                              AND json_extract(CASE WHEN json_valid(objective) THEN objective END, '$.item') = ?",
                             &[s(endpoint), s(item)],
                         )
@@ -1231,7 +1232,7 @@ impl Core {
         for row in self
             .store
             .all(
-                "SELECT id FROM endpoints WHERE objective IS NOT NULL
+                "SELECT id FROM endpoints WHERE objective IS NOT NULL AND obj_spend IS NULL
                  AND json_extract(CASE WHEN json_valid(objective) THEN objective END, '$.item') = ?",
                 &[s(item)],
             )
@@ -1264,7 +1265,7 @@ impl Core {
     ) -> Result<(), RpcError> {
         self.store
             .all(
-                "UPDATE endpoints SET objective = ? WHERE id = ?",
+                "UPDATE endpoints SET objective = ? WHERE id = ? AND obj_spend IS NULL",
                 &[
                     objective.map_or(SqlValue::Null, |o| s(o.to_string())),
                     s(endpoint),
@@ -1370,6 +1371,13 @@ impl Core {
             read_only: caller.read_only,
         })
     }
+}
+
+async fn has_org_spend(core: &Core, endpoint: &str) -> Result<bool, RpcError> {
+    Ok(core
+        .endpoint(endpoint)
+        .await?
+        .is_some_and(|row| text(&row, "obj_spend").is_some()))
 }
 
 /// A grant read must retry if a frame moved the item or a new mapping landed during the read.
