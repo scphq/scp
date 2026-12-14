@@ -437,7 +437,8 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
             width,
             since: PENDING,
             upto: 0,
-            whole: None,
+            whole: false,
+            end: None,
         });
         model.dock_scroll = 0;
     }
@@ -467,14 +468,20 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
         model.dock_page = room.max(1);
         model.dock_scroll = model.dock_scroll.min(whole.len().saturating_sub(room));
         more = model.dock_scroll + room < whole.len();
-        // the whole operation was read once every line from the top was on screen without a gap
-        if let Some(read) = model.read.as_mut().filter(|_| prompt.is_some())
-            && model.dock_scroll <= read.upto
-        {
-            read.upto = read.upto.max(model.dock_scroll + room);
-            if read.whole.is_none() && read.upto >= whole.len() {
-                read.whole = Some(PENDING);
+        // the whole operation was read once every line from the top was on screen without a gap; its end counts from the frame it
+        // came on screen in, and starts over whenever it leaves
+        if let Some(read) = model.read.as_mut().filter(|_| prompt.is_some()) {
+            if model.dock_scroll <= read.upto {
+                read.upto = read.upto.max(model.dock_scroll + room);
+                read.whole |= read.upto >= whole.len();
             }
+            let end = whole.len().saturating_sub(1);
+            let shown = room > 0 && model.dock_scroll <= end && end < model.dock_scroll + room;
+            read.end = if shown {
+                read.end.or(Some(PENDING))
+            } else {
+                None
+            };
         }
         body = whole
             .into_iter()
@@ -485,20 +492,27 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
     }
     rows.extend(body);
     // chosen after this frame's reading is counted, so that it says what the next key does
-    let armed = model.review.as_ref().and_then(|r| r.armed);
-    let seen = model.read.as_ref().is_some_and(|r| r.whole.is_some());
+    let read = model.read.as_ref();
+    let (whole, end) = (
+        read.is_some_and(|r| r.whole),
+        read.is_some_and(|r| r.end.is_some()),
+    );
     let hint = hint.then_some(match (ids.is_empty(), focused) {
         (true, _) => "nothing waiting",
-        (false, true) if armed == Some(true) => "  allow it once? Enter confirms, any other key cancels",
-        (false, true) if armed == Some(false) => "  deny it? Enter confirms, any other key cancels",
         (false, true) if prompt.is_some() && !readable => {
-            "  (too narrow to read: widen the terminal to allow it; d then Enter denies it; Esc leaves)"
+            "  (too narrow to read: widen the terminal to allow it; Ctrl-N denies it; Esc leaves)"
         }
-        (false, true) if prompt.is_some() && seen => {
-            "  (a then Enter allows it once, d then Enter denies it, Esc leaves; PgUp/PgDn scroll)"
+        (false, true) if prompt.is_some() && whole && end => {
+            "  (Ctrl-Y allows it once, Ctrl-N denies it, Esc leaves; PgUp/PgDn scroll)"
+        }
+        (false, true) if prompt.is_some() && whole => {
+            "  (PgDn to its end, which Ctrl-Y needs on screen; Ctrl-N denies it; Esc leaves)"
         }
         (false, true) if prompt.is_some() => {
-            "  (PgDn to its end, then a and Enter allow it once; d then Enter denies it; Esc leaves)"
+            "  (PgDn to its end, then Ctrl-Y allows it once; Ctrl-N denies it; Esc leaves)"
+        }
+        (false, true) if model.prompt_at().is_some() && model.link.is_some() => {
+            "  (not connected: no review until the relay is back)"
         }
         (false, true) if model.prompt_at().is_some() => "  (Enter opens it for review)",
         (false, true) => "  (type an answer, Enter sends, PgUp/PgDn scroll)",
@@ -521,13 +535,11 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
 fn prompt(frame: &mut Frame, area: Rect, model: &Model, orch: &str) {
     let (width, _) = inner(area);
     let deciding = model.focus == Focus::Dock && model.prompt_at().is_some();
-    let armed = model.review.as_ref().and_then(|r| r.armed);
     let title = match model.selected().filter(|_| model.focus == Focus::Dock) {
         _ if model.lost => "the request you were typing for left: press Esc to go on".into(),
-        _ if armed == Some(true) => "allow it once? Enter confirms, any other key cancels".into(),
-        _ if armed == Some(false) => "deny it? Enter confirms, any other key cancels".into(),
         _ if model.review.is_some() => {
-            "reviewing a permission prompt: a or d, then Enter; Esc leaves".into()
+            "reviewing a permission prompt: Ctrl-Y allows it once, Ctrl-N denies it, Esc leaves"
+                .into()
         }
         _ if model.link.is_some() => "not connected: Enter sends nothing".into(),
         _ if deciding => "a permission prompt: Enter opens it for review".into(),
@@ -537,8 +549,7 @@ fn prompt(frame: &mut Frame, area: Rect, model: &Model, orch: &str) {
     // what Enter does here, for the footer
     let enter = match model.focus {
         _ if model.lost => "Enter does nothing",
-        _ if armed.is_some() => "Enter confirms",
-        _ if model.review.is_some() => "Enter does nothing",
+        _ if model.review.is_some() => "Enter leaves the review",
         Focus::Dock if deciding && model.link.is_some() => "Enter does nothing",
         Focus::Dock if deciding => "Enter reviews",
         Focus::Input | Focus::Dock if model.link.is_some() => "Enter sends nothing",
@@ -1029,11 +1040,10 @@ mod tests {
         model
     }
 
-    /// `letter` at `at` and Enter right after: whether the Enter allowed
+    /// Ctrl-Y at `at`: whether it allowed
     fn allows(model: &mut Model, at: u64) -> bool {
-        model.key(Key::Char('a'), at);
         matches!(
-            model.key(Key::Enter, at + 1),
+            model.key(Key::Allow, at),
             Some(Action::Permission { allow: true, .. })
         )
     }
@@ -1050,7 +1060,7 @@ mod tests {
             })
             .collect();
         let mut model = prompted(json!({"command": "run", "steps": steps}));
-        let whole = |model: &Model| model.read.as_ref().is_some_and(|r| r.whole.is_some());
+        let whole = |model: &Model| model.read.as_ref().is_some_and(|r| r.whole);
         let lines = screen(&mut model, 60, 30).join("\n");
         assert!(lines.contains("\"step 0\""), "{lines}");
         model.key(Key::PageDown, 0);
@@ -1073,13 +1083,38 @@ mod tests {
                 .contains("MIDDLE-SEGMENT");
         }
         assert!(whole(&model) && middle, "read whole only past its middle");
-        model.key(Key::Char('a'), 5_000 + SETTLE_MS - 1);
-        assert_eq!(
-            model.review.as_ref().and_then(|r| r.armed),
-            None,
+        assert!(
+            !allows(&mut model, 5_000 + SETTLE_MS - 1),
             "the new width restarted the delay"
         );
-        assert!(allows(&mut model, 5_000 + 2 * SETTLE_MS));
+        assert!(allows(&mut model, 5_000 + SETTLE_MS));
+    }
+
+    #[test]
+    fn the_end_counts_only_while_it_stays_on_screen() {
+        let steps: Vec<String> = (0..60).map(|i| format!("step {i}")).collect();
+        let mut model = prompted(json!({"command": "run", "steps": steps}));
+        screen_at(&mut model, 60, 30, 1_000);
+        for _ in 0..20 {
+            model.key(Key::PageDown, 1_000);
+            screen_at(&mut model, 60, 30, 1_000);
+        }
+        assert_eq!(model.read.as_ref().and_then(|r| r.end), Some(1_000));
+        model.key(Key::PageUp, 1_100);
+        screen_at(&mut model, 60, 30, 1_100);
+        assert_eq!(
+            model.read.as_ref().and_then(|r| r.end),
+            None,
+            "the end left the screen"
+        );
+        assert!(
+            !allows(&mut model, 3_000),
+            "read whole, but its end is not on screen"
+        );
+        model.key(Key::PageDown, 3_000);
+        screen_at(&mut model, 60, 30, 3_100);
+        assert!(!allows(&mut model, 3_600), "its end back for 500 ms");
+        assert!(allows(&mut model, 3_700));
     }
 
     #[test]
@@ -1087,24 +1122,33 @@ mod tests {
         let mut model = prompted(json!({"command": "ls"}));
         let lines = screen_at(&mut model, 100, 30, 1_000).join("\n");
         assert!(
-            lines.contains("(a then Enter allows it once, d then Enter denies"),
-            "the frame that shows the end says a allows: {lines}"
+            lines.contains("(Ctrl-Y allows it once, Ctrl-N denies it, Esc leaves"),
+            "the frame that shows the end says Ctrl-Y allows: {lines}"
         );
-        assert!(lines.contains("reviewing a permission prompt: a or d, then Enter"));
-        assert!(lines.contains("Enter does nothing"), "{lines}");
-        model.key(Key::Char('a'), 2_000);
-        let lines = screen(&mut model, 100, 30).join("\n");
-        assert!(
-            lines.contains("allow it once? Enter confirms, any other key cancels"),
-            "{lines}"
-        );
-        assert!(lines.contains("Enter confirms ·"), "{lines}");
+        assert!(lines.contains("reviewing a permission prompt: Ctrl-Y allows it once"));
+        assert!(lines.contains("Enter leaves the review"), "{lines}");
+        for said in [
+            "a allows",
+            "Enter confirms",
+            "any other key cancels",
+            "a then Enter",
+        ] {
+            assert!(!lines.contains(said), "{said}: {lines}");
+        }
         model.key(Key::Esc, 3_000);
         model.key(Key::Tab, 3_100);
         model.key(Key::Tab, 3_200);
         let lines = screen(&mut model, 100, 30).join("\n");
         assert!(lines.contains("(Tab, then Enter reviews it)"), "{lines}");
         assert!(!lines.contains("(Tab to answer)"), "{lines}");
+        model.key(Key::BackTab, 3_300);
+        model.link = Some("reconnecting".into());
+        let lines = screen(&mut model, 100, 30).join("\n");
+        assert!(
+            lines.contains("(not connected: no review until the relay is back)"),
+            "{lines}"
+        );
+        assert!(!lines.contains("Enter opens it for review"), "{lines}");
     }
 
     /// the dock alone, `width` columns wide, reaching the terminal at `now`
@@ -1132,13 +1176,15 @@ mod tests {
                 );
             }
             assert!(
-                model.read.as_ref().is_some_and(|r| r.whole.is_none()),
+                model
+                    .read
+                    .as_ref()
+                    .is_some_and(|r| !r.whole && r.end.is_none()),
                 "{inner}"
             );
             assert!(!allows(&mut model, 5_000), "{inner}");
-            model.key(Key::Char('d'), 6_000);
             assert_eq!(
-                model.key(Key::Enter, 6_001),
+                model.key(Key::Deny, 6_000),
                 Some(Action::Permission {
                     id: "prm_1".into(),
                     allow: false
@@ -1151,15 +1197,12 @@ mod tests {
         let mut model = prompted(json!({"command": "rm -rf build"}));
         let lines = docked(&mut model, READABLE as u16 + 4, 0);
         assert!(lines.contains("| {") && lines.contains("rm -rf"), "{lines}");
-        assert_eq!(model.read.as_ref().and_then(|r| r.whole), Some(0));
+        assert_eq!(model.read.as_ref().and_then(|r| r.end), Some(0));
         assert!(allows(&mut model, SETTLE_MS));
         for width in 0..8 {
             let mut model = prompted(json!({"command": "rm -rf build"}));
             screen(&mut model, width, 20);
-            assert!(
-                model.read.as_ref().is_none_or(|r| r.whole.is_none()),
-                "{width}"
-            );
+            assert!(model.read.as_ref().is_none_or(|r| !r.whole), "{width}");
         }
     }
 

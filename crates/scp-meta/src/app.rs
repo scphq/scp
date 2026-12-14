@@ -148,6 +148,44 @@ fn transport(error: &CallError) -> bool {
 }
 
 impl Link {
+    fn new(done: mpsc::UnboundedSender<(u64, Done)>, pace: Pace) -> Link {
+        Link {
+            client: None,
+            epoch: 0,
+            done,
+            backoff: pace.retry,
+            pace,
+            retry_at: None,
+            connecting: false,
+            ready: false,
+            dropped: false,
+            snaps: 0,
+            stale: false,
+            after: json!(0),
+            reading: false,
+            again: false,
+            read_failed: false,
+            read_noted: false,
+            sweep_due: false,
+            sweep: None,
+            acks: BTreeSet::new(),
+            acking: false,
+            page: 100,
+            outbox: Vec::new(),
+            attempts: 0,
+            sends: 0,
+            started: u128::try_from(now_ms()).unwrap_or(0),
+            human: String::new(),
+            quitting: false,
+            undone: Vec::new(),
+        }
+    }
+
+    /// whether the human connection is up: ready, and its client not closed, which it can be before the loop handles that
+    fn human_ready(&self) -> bool {
+        self.ready && self.client.as_ref().is_some_and(|c| !c.closed())
+    }
+
     fn ask(
         &self,
         method: &'static str,
@@ -452,18 +490,24 @@ fn tell(link: &mut Link, model: &mut Model) {
     }
 }
 
-/// a terminal key as the model reads it. A character or Enter with Alt, Meta or Super is none: an Esc that a multiplexer or a slow link
-/// merged with the next key arrives so, and must not reach a review as that key
+/// a terminal key as the model reads it: every press is one, a key it has no use for being `Other`, so that it still ends a review.
+/// A key with Alt, Meta or Super began with an Esc at the terminal (a multiplexer or a slow link merges Esc with the next key), so it
+/// is Esc: it never types and never answers
 fn key_of(key: KeyEvent) -> Option<Key> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let meta = key
-        .modifiers
-        .intersects(KeyModifiers::ALT | KeyModifiers::META | KeyModifiers::SUPER);
-    if meta && matches!(key.code, KeyCode::Char(_) | KeyCode::Enter) {
-        return None;
+    match key.kind {
+        KeyEventKind::Release => return None,
+        KeyEventKind::Repeat => return Some(Key::Other),
+        KeyEventKind::Press => {}
     }
+    let merged = KeyModifiers::ALT | KeyModifiers::META | KeyModifiers::SUPER;
+    if key.modifiers.intersects(merged) {
+        return Some(Key::Esc);
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     Some(match key.code {
         KeyCode::Char('c' | 'q') if ctrl => Key::Quit,
+        KeyCode::Char('y' | 'Y') if ctrl => Key::Allow,
+        KeyCode::Char('n' | 'N') if ctrl => Key::Deny,
         KeyCode::Char(c) if !ctrl => Key::Char(c),
         KeyCode::Enter => Key::Enter,
         KeyCode::Backspace => Key::Backspace,
@@ -474,7 +518,7 @@ fn key_of(key: KeyEvent) -> Option<Key> {
         KeyCode::Down => Key::Down,
         KeyCode::PageUp => Key::PageUp,
         KeyCode::PageDown => Key::PageDown,
-        _ => return None,
+        _ => Key::Other,
     })
 }
 
@@ -527,36 +571,7 @@ pub async fn run<B: Backend>(
     signalled: &AtomicUsize,
 ) -> Ended {
     let (tx, mut done) = mpsc::unbounded_channel();
-    let mut link = Link {
-        client: None,
-        epoch: 0,
-        done: tx,
-        backoff: pace.retry,
-        pace,
-        retry_at: None,
-        connecting: false,
-        ready: false,
-        dropped: false,
-        snaps: 0,
-        stale: false,
-        after: json!(0),
-        reading: false,
-        again: false,
-        read_failed: false,
-        read_noted: false,
-        sweep_due: false,
-        sweep: None,
-        acks: BTreeSet::new(),
-        acking: false,
-        page: 100,
-        outbox: Vec::new(),
-        attempts: 0,
-        sends: 0,
-        started: u128::try_from(now_ms()).unwrap_or(0),
-        human: String::new(),
-        quitting: false,
-        undone: Vec::new(),
-    };
+    let mut link = Link::new(tx, pace);
     model.link = Some("loading the fleet".into());
     let mut fleet = Some(link.up(bound.0, bound.1, model));
     let (mut operator, mut prompts) = match operator {
@@ -654,11 +669,11 @@ pub async fn run<B: Backend>(
             event = events.recv(), if quit_at.is_none() => {
                 let action = match event {
                     None => Some(Action::Quit),
-                    Some((Event::Paste(text), at)) => {
-                        model.paste(&text, stamp(at));
+                    Some((Event::Paste(text), _)) => {
+                        model.paste(&text);
                         None
                     }
-                    Some((Event::Key(key), at)) if key.kind == KeyEventKind::Press => {
+                    Some((Event::Key(key), at)) => {
                         key_of(key).and_then(|key| model.key(key, stamp(at)))
                     }
                     // a resize reads a reviewed prompt again from its top, which restarts the answer keys' delay
@@ -697,13 +712,16 @@ pub async fn run<B: Backend>(
                         link.push(What::Answer(ask, text), to_id, params);
                     }
                     Some(Action::Permission { id, allow }) => {
-                        if let Some(client) = operator.clone().filter(|_| prompts.is_some()) {
-                            let (tx, epoch) = (link.done.clone(), link.epoch);
-                            let choice = if allow { "allow" } else { "deny" };
-                            tokio::task::spawn_local(async move {
-                                let answer = client.request("prompt_answer", json!({"id": id, "choice": choice})).await;
-                                let _ = tx.send((epoch, Done::Answered(id, answer)));
-                            });
+                        match operator.clone().filter(|_| prompts.is_some()) {
+                            Some(client) if link.human_ready() => {
+                                let (tx, epoch) = (link.done.clone(), link.epoch);
+                                let choice = if allow { "allow" } else { "deny" };
+                                tokio::task::spawn_local(async move {
+                                    let answer = client.request("prompt_answer", json!({"id": id, "choice": choice})).await;
+                                    let _ = tx.send((epoch, Done::Answered(id, answer)));
+                                });
+                            }
+                            _ => model.unsent(&id),
                         }
                     }
                     None => {}
@@ -830,5 +848,81 @@ pub async fn run<B: Backend>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pressed(code: KeyCode, modifiers: KeyModifiers) -> Option<Key> {
+        key_of(KeyEvent::new(code, modifiers))
+    }
+
+    #[test]
+    fn every_key_pressed_reaches_the_model_and_one_begun_with_esc_is_esc() {
+        let none = KeyModifiers::NONE;
+        let ctrl = KeyModifiers::CONTROL;
+        assert_eq!(pressed(KeyCode::Char('y'), ctrl), Some(Key::Allow));
+        assert_eq!(pressed(KeyCode::Char('n'), ctrl), Some(Key::Deny));
+        assert_eq!(pressed(KeyCode::Char('a'), none), Some(Key::Char('a')));
+        for code in [
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Delete,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::F(5),
+        ] {
+            assert_eq!(pressed(code, none), Some(Key::Other), "{code:?}");
+        }
+        assert_eq!(pressed(KeyCode::Char('u'), ctrl), Some(Key::Other));
+        for merged in [KeyModifiers::ALT, KeyModifiers::META, KeyModifiers::SUPER] {
+            for code in [KeyCode::Char('a'), KeyCode::Enter, KeyCode::Char('y')] {
+                assert_eq!(pressed(code, merged), Some(Key::Esc), "{merged:?} {code:?}");
+            }
+        }
+        assert_eq!(
+            pressed(KeyCode::Char('y'), ctrl | KeyModifiers::ALT),
+            Some(Key::Esc)
+        );
+        let mut repeat = KeyEvent::new(KeyCode::Char('a'), none);
+        repeat.kind = KeyEventKind::Repeat;
+        assert_eq!(key_of(repeat), Some(Key::Other));
+        repeat.kind = KeyEventKind::Release;
+        assert_eq!(key_of(repeat), None);
+    }
+
+    #[test]
+    fn an_answer_needs_the_human_client_open_whatever_the_loop_handled_first() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, async {
+            let dir = std::env::temp_dir().join(format!("meta-gate-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("s");
+            let _ = std::fs::remove_file(&path);
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let client = Client::connect(&path).await.unwrap();
+            let (peer, _) = listener.accept().await.unwrap();
+            let (tx, _done) = mpsc::unbounded_channel();
+            let mut link = Link::new(tx, Pace::default());
+            link.client = Some(Rc::new(client));
+            assert!(!link.human_ready(), "not ready before its first snapshot");
+            link.ready = true;
+            assert!(link.human_ready());
+            // the broker closes it; the loop has not handled that yet, so `ready` still says so
+            drop(peer);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while link.client.as_ref().is_some_and(|c| !c.closed()) {
+                assert!(Instant::now() < deadline, "the client never saw the close");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(link.ready);
+            assert!(!link.human_ready(), "a closed client stops an answer");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }
