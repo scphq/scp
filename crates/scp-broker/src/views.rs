@@ -1037,7 +1037,11 @@ impl Core {
                 .filter(|other| *other != id);
             let no_tool = !tool_holder(hook)
                 && !tools.contains(key)
-                && holders.get(key).into_iter().flatten().all(|other| *other == id);
+                && holders
+                    .get(key)
+                    .into_iter()
+                    .flatten()
+                    .all(|other| *other == id);
             let pair = if cohort.len() > 1 {
                 session_pair(cohort, &sessions, None, None, &[], None)
             } else if let Some(p) = text(hook, "process")

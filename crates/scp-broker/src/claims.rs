@@ -1380,7 +1380,10 @@ impl Core {
         if harness == "claude-code"
             && (ticketed.is_some() || (by_origin && self.named_or_granted(&row).await?))
         {
-            let hook_id = moved_hooks.as_ref().and_then(|r| text(r, "id")).map(str::to_owned);
+            let hook_id = moved_hooks
+                .as_ref()
+                .and_then(|r| text(r, "id"))
+                .map(str::to_owned);
             let hook_session = moved_hooks
                 .as_ref()
                 .and_then(|r| text(r, "harness_session"))
@@ -1389,7 +1392,10 @@ impl Core {
                 .as_ref()
                 .and_then(|r| text(r, "harness_transcript"))
                 .map(str::to_owned);
-            let reported = fields.harness_session.clone().or_else(|| hook_session.clone());
+            let reported = fields
+                .harness_session
+                .clone()
+                .or_else(|| hook_session.clone());
             if let Some(reported) = reported
                 && !reported.is_empty()
                 && text(&row, "harness_session") != Some(reported.as_str())

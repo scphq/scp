@@ -377,7 +377,10 @@ async fn background_return(ticketed: bool, origin: bool) {
         assert_eq!(text(&row, "harness_session"), Some("before"));
         assert_eq!(text(&row, "harness_transcript"), Some("/work/before.jsonl"));
         let pending = core.must_endpoint(temp).await.unwrap();
-        assert_eq!(text(&pending, "harness_session"), early_start.then_some("after"));
+        assert_eq!(
+            text(&pending, "harness_session"),
+            early_start.then_some("after")
+        );
         assert_eq!(
             text(&pending, "harness_transcript"),
             early_start.then_some("/work/after.jsonl")
@@ -3981,7 +3984,8 @@ mod zone {
             ),
         )
         .await;
-        let (reported, joined) = with_observer(observe, hello(&mut core, reported_hook(&new))).await;
+        let (reported, joined) =
+            with_observer(observe, hello(&mut core, reported_hook(&new))).await;
         assert_eq!(joined["endpoint"]["id"], id);
         let before = history(&core).await;
         with_observer(
@@ -4580,7 +4584,10 @@ mod zone {
             let ended = core.must_endpoint(id).await.unwrap();
             assert!(scp_broker::core::integer(&ended, "hook_ended").is_some());
             assert_eq!(text(&ended, "harness_session"), Some("other"));
-            assert_eq!(text(&ended, "harness_transcript"), Some("/work/other.jsonl"));
+            assert_eq!(
+                text(&ended, "harness_transcript"),
+                Some("/work/other.jsonl")
+            );
             report(&mut core, conn, "session_start", "same", Some("resume")).await;
             let row = core.must_endpoint(id).await.unwrap();
             assert_eq!(text(&row, "harness_session"), Some("same"));
