@@ -439,9 +439,10 @@ async fn older_schema_columns_data_and_trigger_upgrade() {
         .expect("drop trigger");
     temp.store.all("CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'old trigger'); END", &[]).await.expect("old trigger");
     migrate(temp.store.as_ref(), NOW).await.expect("upgrade");
+    // Turso's writer can reuse table_info compiled before ALTER TABLE.
     let columns = temp
         .store
-        .all("PRAGMA table_info(endpoints)", &[])
+        .read("PRAGMA table_info(endpoints)", &[])
         .await
         .expect("endpoint columns");
     let name = SqlValue::Text("pending_stop".into());
