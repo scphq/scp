@@ -438,7 +438,11 @@ test("a live Claude session keeps its chat source revision across a time zone ch
   await hook.request("event", event)
   await hook.request("event", { kind: "tool", session_id: "other" })
   expect(await f.bridge.mirrorNow!([id])).toBe(true)
-  expect(reports().slice(count).map((v) => v.chat_source)).toEqual([source])
+  expect(
+    reports()
+      .slice(count)
+      .map((v) => v.chat_source),
+  ).toEqual([source])
 
   await tool.request("event", { kind: "tool", session_id: "other" })
   await until(() => reports().at(-1)?.chat_source?.rev !== source.rev)
