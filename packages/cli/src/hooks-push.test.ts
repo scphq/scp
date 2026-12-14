@@ -3,7 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Readable } from "node:stream"
 import { afterEach, describe, expect, test } from "bun:test"
-import { type Envelope, LIMITS, PREAMBLE, PREAMBLE_BRIEF, type StopWaitResult } from "@scp-dev/core"
+import { type Envelope, LIMITS, type MessageReceipts, PREAMBLE, PREAMBLE_BRIEF, type StopWaitResult } from "@scp-dev/core"
 import { RelayClient } from "@scp-dev/broker"
 import {
   BLOCK_STOP,
@@ -107,7 +107,7 @@ for (const mode of hookModes)
       args: string[],
       inject: Record<string, unknown>,
       waits: StopWaitResult[] = [],
-      options: { env?: Record<string, string>; payload?: Record<string, unknown> } = {},
+      options: { env?: Record<string, string>; payload?: Record<string, unknown>; failPrompted?: boolean } = {},
     ) {
       const calls: Call[] = []
       const deadlines: number[] = []
@@ -116,6 +116,7 @@ for (const mode of hookModes)
         hello: async () => ({ endpoint: { title: "t" } }),
         request: async (method: string, params: Record<string, unknown>) => {
           calls.push([method, params])
+          if (method === "prompted" && options.failPrompted) throw new Error("prompted failed")
           if (method === "inject") return { messages: [], offered: [], hold: null, more: 0, unread: 0, block: false, ...inject }
           if (method === "stop_wait") return waits.length > 1 ? waits.shift() : waits[0]
           return {}
@@ -304,20 +305,37 @@ for (const mode of hookModes)
         expect(sent("injected")).toEqual([{ seqs: [], hold: null, stop: true }])
       })
 
-      test("Kimi waits for a worker only on the first stop of a turn", async () => {
-        const run = (active: boolean) =>
-          stop(["kimi", PUSH_WAIT, "570"], { workers: 1 }, [{ ...EMPTY, messages: [DONE], offered: [12], hold: "hld_1" }], {
-            payload: { hook_event_name: "Stop", stop_hook_active: active, cwd: process.env.HOME },
-          })
-        const active = await run(true)
-        expect(active.reply).toBeUndefined()
-        expect(active.sent("inject")).toEqual([])
-        expect(active.sent("stop_wait")).toEqual([])
-        const first = await run(false)
-        expect(first.sent("stop_wait")).toHaveLength(1)
-        expect(JSON.parse(first.reply!)).toEqual({
-          hookSpecificOutput: { permissionDecision: "deny", permissionDecisionReason: expect.stringContaining("done-42") },
+      test("Kimi still delivers available messages when prompted fails", async () => {
+        const { reply, sent } = await stop(["kimi"], { messages: [DONE], offered: [12], hold: "hld_1" }, [], {
+          payload: { hook_event_name: "UserPromptSubmit", session_id: "one", prompt: "go", is_steer: "true" },
+          failPrompted: true,
         })
+        expect(sent("prompted")).toEqual([{ tldr_every: 10 }])
+        expect(reply ?? "").toContain("done-42")
+        expect(sent("injected")).toHaveLength(1)
+      })
+
+      test("Kimi never waits on workers, even with an installed push wait", async () => {
+        for (const args of [["kimi"], ["kimi", PUSH_WAIT, "570"]]) {
+          const { sent, reply, deadlines } = await stop(args, { workers: 1 }, [{ ...EMPTY, workers: [] }], {
+            payload: { hook_event_name: "Stop", session_id: "session_k" },
+          })
+          expect(sent("stop_wait")).toEqual([])
+          expect(deadlines).toEqual([])
+          expect(reply).toBeUndefined()
+        }
+      })
+
+      test("Kimi spends a printed unread hold immediately but leaves the nudge pending", async () => {
+        const nudge = [{ seq: 12, from: "local/w1", id: DONE.id, unread: true }]
+        const { sent, reply } = await stop(["kimi", BLOCK_STOP], { unread: 1, block: true, forced: true, nudge }, [], {
+          payload: { hook_event_name: "Stop", session_id: "session_k" },
+        })
+        expect(JSON.parse(reply!).hookSpecificOutput).toEqual({
+          permissionDecision: "deny",
+          permissionDecisionReason: expect.stringContaining("1 unread relay message"),
+        })
+        expect(sent("injected")).toEqual([{ seqs: [], hold: null, stop: true, pending_stop: { session_id: "session_k", seqs: [], hold: null, nudged: [12] } }])
       })
 
       test("codex, grok and muse wait too; agy, OpenCode and a subagent's stop never do", async () => {
@@ -339,6 +357,77 @@ for (const mode of hookModes)
         expect(sub.sent("stop_wait")).toEqual([])
       })
     })
+
+    for (const source of ["worker", "parent"] as const) {
+      for (const outcome of ["dropped", "honoured", "steered"]) {
+        test(`Kimi delivers a ${source} message once when a denied stop is ${outcome}`, async () => {
+          const root = mkdtempSync(join(tmpdir(), "hook-kimi-"))
+          const dir = join(root, "state")
+          const broker = await startBroker({ dir, policyPath: join(root, "policy.json"), idleMs: 0 })
+          cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+          cleanups.push(() => broker.stop())
+          const parent = await RelayClient.connect(broker.socket)
+          const worker = await RelayClient.connect(broker.socket)
+          cleanups.push(() => parent.close())
+          cleanups.push(() => worker.close())
+          const target = source === "worker" ? "orch" : "w1"
+          const identity = (handle: string) =>
+            handle === target
+              ? { handle, harness: "kimi", process: processKey(process.pid), session: "env:kimi-stop" }
+              : { handle, harness: "codex", process: "pid:999991:fixture", session: "peer" }
+          await parent.hello({ claim: identity("orch") })
+          const grant = await parent.grant({ name: "w1", spawn: true })
+          await worker.hello({ claim: { ...identity("w1"), grant: grant.token } })
+          const sender = source === "worker" ? worker : parent
+          const { id } = await sender.request<{ id: string }>("send", { to: target, body: "result-42" })
+          const receipt = async () => (await sender.request<MessageReceipts>("receipts", { id })).recipients[0]!
+          const run = (event: string, session = "session_k", extra: Record<string, unknown> = {}) =>
+            runHook(["kimi"], {
+              env: cleanEnv({ HOME: root, SCP_DIR: dir, SCP_SESSION: "kimi-stop", SCP_NAME: target }),
+              cwd: root,
+              stdin: Readable.from([
+                JSON.stringify({
+                  hook_event_name: event,
+                  session_id: session,
+                  ...(event === "Stop" ? { stop_hook_active: false } : event === "PostToolUse" ? { tool_name: "Read" } : { prompt: "go on" }),
+                  ...extra,
+                }),
+              ]),
+              connect: () => RelayClient.connect(broker.socket),
+              harnessPid: () => process.pid,
+              print: () => true,
+            })
+          expect(JSON.parse((await run("Stop"))!).hookSpecificOutput).toEqual({
+            permissionDecision: "deny",
+            permissionDecisionReason: expect.stringContaining("result-42"),
+          })
+          expect(await receipt()).toMatchObject({ read_at: null, shown_at: null })
+          expect(await run("Stop", "other", { stop_hook_active: true })).toBeUndefined()
+          await run("PostToolUse")
+          expect(await receipt()).toMatchObject({ read_at: null, shown_at: null })
+          const continued = outcome !== "dropped"
+          if (outcome === "honoured") expect(await run("Stop", "session_k", { stop_hook_active: true })).toBeUndefined()
+          if (outcome === "steered") {
+            await sender.request("send", { to: target, body: "result-43" })
+            const steer = await run("UserPromptSubmit", "session_k", { is_steer: true })
+            expect(steer ?? "").not.toContain("result-42")
+            expect(steer).toContain("result-43")
+          }
+          const before = await receipt()
+          expect(before.read_at !== null).toBe(continued)
+          const prompt = await run("UserPromptSubmit", "other")
+          if (continued) expect(prompt ?? "").not.toContain("result-42")
+          else expect(JSON.parse(prompt!).hookSpecificOutput.additionalContext).toContain("result-42")
+          const after = await receipt()
+          expect(after.read_at).not.toBeNull()
+          if (continued) expect(after).toEqual(before)
+          expect(await run("Stop", "session_k", { stop_hook_active: true })).toBeUndefined()
+          expect((await run("UserPromptSubmit")) ?? "").not.toContain("result-42")
+          expect((await run("Stop")) ?? "").not.toContain("result-42")
+          expect(await receipt()).toEqual(after)
+        })
+      }
+    }
 
     /** a broker where `orch`, held by this process, spawned a worker that has not joined yet from a live spawn process; `run` runs one of its Claude Code hooks */
     async function spawning() {

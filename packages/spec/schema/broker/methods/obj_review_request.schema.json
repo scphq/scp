@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_review_request",
+  "title": "obj_review_request",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "reviewer": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "if_version": {
+          "type": "integer"
+        },
+        "if_material": {
+          "$ref": "../types.schema.json#/$defs/ObjReviewMaterial"
+        },
+        "if_review": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request_note": {
+          "type": "string",
+          "pattern": "\\S",
+          "maxLength": 16384
+        },
+        "client_id": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "item",
+        "reviewer",
+        "if_version",
+        "if_material",
+        "if_review"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "review": {
+          "$ref": "../types.schema.json#/$defs/ObjReview"
+        },
+        "principals": {
+          "$ref": "../types.schema.json#/$defs/ObjPrincipals"
+        }
+      },
+      "required": [
+        "review",
+        "principals"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

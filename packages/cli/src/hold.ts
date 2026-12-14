@@ -3,8 +3,9 @@ import { randomBytes, randomUUID } from "node:crypto"
 import { closeSync, openSync, statSync, writeSync } from "node:fs"
 import { basename, isAbsolute } from "node:path"
 import { Writable } from "node:stream"
-import { connectBroker, type RelayClient, relayDir } from "@scp-dev/broker"
+import { BrokerUnavailable, connectBroker, type RelayClient, relayDir } from "@scp-dev/broker"
 import {
+  brokerStopping,
   type Claim,
   CLI_NAME,
   type EndpointView,
@@ -17,7 +18,7 @@ import {
   validHandle,
   wrapMessage,
 } from "@scp-dev/core"
-import { RelayUsage } from "./common"
+import { connectWithin, RelayUsage } from "./common"
 import { labelsFor, processKey } from "./identity"
 import { linkedHandbackBody } from "./remote-spawn"
 import { resumeLaunch } from "./resume"
@@ -157,34 +158,44 @@ export interface Held {
   token?: string
 }
 
-/**
- * claims the worker's endpoint and holds it with wake `spawn-resume`, durably with `durable` when the broker can (else held plainly, said in a
- * note); undefined, with a note, when the claim or the wake fails
- */
+const RECLAIM_MS = 10_000
+const RECLAIM_PAUSE_MS = 250
+
+/** Reclaim with the same grant or ticket. A resumed connection alone cannot install a durable wake. */
 export async function holdEndpoint(
   claim: Claim & { handle: string },
   durable: ((endpoint: EndpointView) => string | undefined) | undefined,
   log: (line: string) => void,
 ): Promise<Held | undefined> {
-  let client: RelayClient | undefined
-  try {
-    client = await connectBroker(relayDir())
-    const { endpoint: claimed, token } = await client.hello({ claim })
-    const endpoint = claimed!
+  const dir = relayDir()
+  const deadline = Date.now() + RECLAIM_MS
+  const install = async (client: RelayClient) => {
+    const { endpoint, token } = await client.hello({ claim })
+    if (!endpoint) throw new RelayError("unauthorized", "the claim returned no endpoint")
     let kept = durable?.(endpoint)
     try {
       await client.request("wake", { via: "spawn-resume", ...(kept ? { ref: kept } : {}) })
     } catch (error) {
       if (!kept || !(error instanceof RelayError) || error.code === "unauthorized") throw error
-      log(`${CLI_NAME} spawn: ${claim.handle} is held, not durably: ${error.message}`)
-      kept = undefined
       await client.request("wake", { via: "spawn-resume" })
+      kept = undefined
+      log(`${CLI_NAME} spawn: ${claim.handle} is held, not durably: ${error.message}`)
     }
     return { client, endpoint, ...(kept ? { durable: kept } : {}), ...(token ? { token } : {}) }
-  } catch (error) {
-    client?.close()
-    log(`${CLI_NAME} spawn: ${claim.handle} cannot be held for a resume: ${error instanceof Error ? error.message : String(error)}`)
-    return undefined
+  }
+  for (;;) {
+    const left = deadline - Date.now()
+    try {
+      return await connectWithin(left, () => connectBroker(dir, undefined, left), install)
+    } catch (error) {
+      const waiting = claim.ticket && error instanceof RelayError && error.code === "unavailable"
+      const lost = error instanceof RelayError ? brokerStopping(error) : !(error instanceof BrokerUnavailable && error.sandboxed)
+      if ((!waiting && !lost) || Date.now() + RECLAIM_PAUSE_MS >= deadline) {
+        log(`${CLI_NAME} spawn: ${claim.handle} cannot be held for a resume: ${error instanceof Error ? error.message : String(error)}`)
+        return undefined
+      }
+      await new Promise((resolve) => setTimeout(resolve, RECLAIM_PAUSE_MS))
+    }
   }
 }
 
@@ -274,8 +285,6 @@ function sink(): Writable {
 
 /** the decline the built-in waker prints for a ref it cannot resume */
 const UNRESUMABLE = JSON.stringify({ declined: "unresumable" })
-/** how long the runner tries to take the endpoint back, while the spawn that hibernated it lets go */
-const RECLAIM_MS = 10_000
 
 /**
  * `swarm spawn-wake`, the broker's built-in `spawn` waker: reads the wake request (SPEC section 19.2) on stdin and starts a detached runner that
@@ -351,7 +360,6 @@ async function wakeRunner(env: Env): Promise<number> {
     return 1
   }
   const session = randomBytes(16).toString("hex")
-  let held: Held | undefined
   let failure = `${address} could not be taken back`
   const claim = {
     handle,
@@ -362,14 +370,11 @@ async function wakeRunner(env: Env): Promise<number> {
     exact: true,
     ticket,
   }
-  for (const deadline = Date.now() + RECLAIM_MS; !held && Date.now() < deadline; ) {
-    held = await holdEndpoint(
-      claim,
-      () => JSON.stringify(ref),
-      (line) => (failure = line),
-    )
-    if (!held) await new Promise((resolve) => setTimeout(resolve, 250))
-  }
+  const held = await holdEndpoint(
+    claim,
+    () => JSON.stringify(ref),
+    (line) => (failure = line),
+  )
   if (!held) {
     reply({ error: failure })
     return 1
@@ -411,21 +416,15 @@ async function wakeRunner(env: Env): Promise<number> {
         })
         const code = Math.min(run.code, 255)
         const woke = wokeBy(messages)
-        const handBack = async (client: RelayClient) => {
-          if (parent)
-            await client.request("send", {
+        const message = parent
+          ? {
               to: parent,
-              kind: "message",
               body: linkedHandbackBody(held.endpoint.address, code, harnessOutput(run), stderrOutput(run)),
               ...(woke ? { reply_to: woke } : {}),
-            })
-          await client.request("status", { state: "done", note: `exited ${code}` })
-        }
+            }
+          : undefined
         try {
-          await handBack(held.client).catch(async (error: unknown) => {
-            if (!spare || !held.client.closed) throw error
-            await handBack(spare)
-          })
+          await handBack(held.client, spare, code, message)
         } catch (error) {
           note(`${CLI_NAME} spawn-wake: could not hand ${handle}'s result back: ${error instanceof Error ? error.message : String(error)}`)
         }
@@ -436,6 +435,20 @@ async function wakeRunner(env: Env): Promise<number> {
     spare?.close()
   }
   return 0
+}
+
+export async function handBack(held: RelayClient, spare: RelayClient | undefined, code: number, message?: { to: string; body: string; reply_to?: string }) {
+  const send = message && { ...message, kind: "message", client_id: randomUUID() }
+  const finish = async (client: RelayClient) => {
+    if (send) await client.request("send", send)
+    await client.request("status", { state: "done", note: `exited ${code}` })
+  }
+  try {
+    await finish(held)
+  } catch (error) {
+    if (!spare || !held.closed) throw error
+    await finish(spare)
+  }
 }
 
 /**

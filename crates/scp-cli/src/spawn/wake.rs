@@ -8,7 +8,7 @@ use super::hold::{
 };
 use super::output::{harness_output, stderr_output};
 use super::runner::Channel;
-use super::text::{hex, random_bytes};
+use super::text::{hex, random_bytes, random_uuid};
 use crate::args::js_string;
 use crate::open::block_on;
 use crate::{Call, Done, Fail, route, term};
@@ -21,11 +21,7 @@ use scp_mcp::ps::{Env, basename, process_key, ps_start};
 use scp_mcp::tools::{get, js_num};
 use serde_json::{Map, Value, json};
 use std::io::Read;
-use std::time::{Duration, Instant};
 
-/// how long the runner tries to take the endpoint back, while the spawn that hibernated it lets go
-const RECLAIM: Duration = Duration::from_secs(10);
-const RECLAIM_PAUSE: Duration = Duration::from_millis(250);
 /// the wake request's variables, which a resumed run does not get, with the grant and the parent
 const DROPPED: [&str; 11] = [
     "SCP_WAKE_HANDLE",
@@ -245,16 +241,8 @@ async fn wake_runner(call: &Call<'_>, mut channel: Channel) -> Done {
         "{} could not be taken back",
         env.get("SCP_WAKE_ENDPOINT").map_or("", String::as_str)
     );
-    let deadline = Instant::now() + RECLAIM;
-    let mut held = None;
-    while held.is_none() && Instant::now() < deadline {
-        let mut log = |line: &str| failure = line.to_owned();
-        held = hold_endpoint(env, claim.clone(), Some(&durable), &mut log).await;
-        if held.is_none() {
-            tokio::time::sleep(RECLAIM_PAUSE).await;
-        }
-    }
-    let Some(held) = held else {
+    let mut log = |line: &str| failure = line.to_owned();
+    let Some(held) = hold_endpoint(env, claim, Some(&durable), &mut log).await else {
         channel.send(&json!({ "error": failure }));
         return Ok(1);
     };
@@ -363,28 +351,15 @@ impl Runs<'_> {
         let parent = get(&self.held.endpoint, "parent")
             .and_then(Value::as_str)
             .filter(|parent| !parent.is_empty());
-        let hand_back = async |client: &Client| -> Result<(), CallError> {
-            if let Some(parent) = parent {
-                let mut send = Map::new();
-                send.insert("to".into(), Value::from(parent));
-                send.insert("kind".into(), Value::from("message"));
-                send.insert("body".into(), Value::from(body.as_str()));
-                if let Some(woke) = &woke {
-                    send.insert("reply_to".into(), Value::from(woke.as_str()));
-                }
-                client.request("send", Value::Object(send)).await?;
-            }
-            let status = json!({ "state": "done", "note": format!("exited {code}") });
-            client.request("status", status).await?;
-            Ok(())
-        };
-        let handed = match hand_back(&self.held.client).await {
-            Ok(()) => Ok(()),
-            Err(error) => match self.spare {
-                Some(spare) if self.held.client.closed() => hand_back(spare).await,
-                _ => Err(error),
-            },
-        };
+        let handed = hand_back(
+            &self.held.client,
+            self.spare,
+            code,
+            parent,
+            &body,
+            woke.as_deref(),
+        )
+        .await;
         if let Err(error) = handed {
             term::note(&format!(
                 "{CLI_NAME} spawn-wake: could not hand {}'s result back: {}",
@@ -392,6 +367,37 @@ impl Runs<'_> {
                 error.message()
             ));
         }
+    }
+}
+
+async fn hand_back(
+    held: &Client,
+    spare: Option<&Client>,
+    code: i32,
+    parent: Option<&str>,
+    body: &str,
+    woke: Option<&str>,
+) -> Result<(), CallError> {
+    let send = parent.map(|parent| {
+        let mut send = json!({
+            "to": parent, "kind": "message", "body": body, "client_id": random_uuid()
+        });
+        if let Some(woke) = woke {
+            send["reply_to"] = json!(woke);
+        }
+        send
+    });
+    let finish = async |client: &Client| -> Result<(), CallError> {
+        if let Some(send) = &send {
+            client.request("send", send.clone()).await?;
+        }
+        let status = json!({ "state": "done", "note": format!("exited {code}") });
+        client.request("status", status).await?;
+        Ok(())
+    };
+    match (finish(held).await, spare) {
+        (Err(_), Some(spare)) if held.closed() => finish(spare).await,
+        (result, _) => result,
     }
 }
 
@@ -414,6 +420,26 @@ async fn resumed(env: &Env, token: Option<&str>) -> Option<Client> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_handback_keeps_its_key_on_the_spare_connection() {
+        let (gave, seen) = crate::open::tests::scripted(
+            "handback-key",
+            |at, _| (at != 1).then(|| json!({ "result": {} })),
+            |env| async move {
+                let dir = relay_dir(&env);
+                let held = connect_broker(&dir, None).await.unwrap();
+                let spare = connect_broker(&dir, None).await.unwrap();
+                hand_back(&held, Some(&spare), 0, Some("lead"), "done", Some("msg_1")).await
+            },
+        );
+        assert_eq!(gave, Ok(()));
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].1["method"], "send");
+        assert!(seen[0].1["params"]["client_id"].is_string());
+        assert_eq!(seen[0].1["params"], seen[1].1["params"]);
+        assert_eq!(seen[2].1["method"], "status");
+    }
 
     #[test]
     fn a_ref_parses_only_as_spawn_wrote_it() {

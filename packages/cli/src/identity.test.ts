@@ -137,3 +137,30 @@ describe("relayIdentity", () => {
     expect(claim(fork, NEW, { CLAUDE_CODE_SESSION_KIND: "bg", CLAUDE_BG_SOURCE: "cli" }).harness_handoff).toBeUndefined()
   })
 })
+
+test("only a local full Claude Code identity opts into the second key", () => {
+  const reads: number[] = []
+  const input = {
+    harness: "claude-code",
+    fallbackHarness: "hook",
+    cwd: "/work",
+    env: {},
+    harnessPid: () => 40,
+    startOf: () => START,
+    lineageOf: () => [],
+    psTable: () => new Map(),
+    readProcessKey: (pid: number) => {
+      reads.push(pid)
+      return "pid:40:u1"
+    },
+  }
+  expect(relayIdentity(input)).toMatchObject({ process: `pid:40:${START}`, session: `pid:40:${START}`, process_key: "pid:40:u1" })
+  expect(relayIdentity({ ...input, env: { SCP_SESSION: "custom" } }).session).toBe("env:custom")
+  expect(relayIdentity({ ...input, harness: "codex" })).not.toHaveProperty("process_key")
+  expect(relayIdentity({ ...input, env: { SCP_TRANSPORT: "cloud" } })).not.toHaveProperty("process_key")
+  const bare = relayIdentity({ ...input, startOf: () => undefined })
+  expect(bare.process).toBe("pid:40")
+  expect(bare).not.toHaveProperty("process_key")
+  expect(relayIdentity({ ...input, readProcessKey: () => undefined })).not.toHaveProperty("process_key")
+  expect(reads).toEqual([40, 40])
+})

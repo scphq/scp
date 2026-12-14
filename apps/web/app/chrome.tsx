@@ -48,7 +48,7 @@ export function Footer() {
             <Mark />
             <span>SCP</span>
           </Link>
-          <p>Swarm Communication Protocol, version 1</p>
+          <p>Swarm Communication Protocol, version 2</p>
         </div>
         <nav className="foot-nav" aria-label="Footer">
           <Link href={SPEC}>Spec</Link>

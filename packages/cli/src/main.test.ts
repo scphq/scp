@@ -10,7 +10,7 @@ import { claimHarness, grantParams, localHandle, RelayUsage, selectorList, termi
 import { harnessLineage, hiddenHarness, lineage, parsePsCommTable, parsePsTable, processKey, relayIdentity, shortHostname } from "./identity"
 import { alive, waitFor } from "./testing/fixtures"
 import { walkNow } from "./common"
-import { detectHarness, writeShimBinding } from "./identity"
+import { codexShell, detectHarness, writeShimBinding } from "./identity"
 
 setDefaultTimeout(30_000)
 
@@ -23,6 +23,35 @@ test("codex sandbox markers identify a shell without a thread id", () => {
   expect(detectHarness({ OPENCODE: "1", CODEX_SANDBOX: "seatbelt" })).toBe("opencode")
 })
 
+test("with a Kimi session the nearest harness decides, falling back to Codex markers when hidden", () => {
+  const kimi = { KIMI_CODE_SESSION_ID: "k" }
+  for (const marker of [{ CODEX_THREAD_ID: "t" }, { CODEX_SANDBOX: "seatbelt" }, { CODEX_SANDBOX_NETWORK_DISABLED: "1" }]) {
+    const env = { ...kimi, ...marker }
+    expect(codexShell(env)).toBe(true)
+    expect(codexShell({ ...env, SCP_HARNESS_DETECT: "0" })).toBe(false)
+    expect(codexShell(env, "kimi")).toBe(false)
+    expect(codexShell({ ...marker, KIMI_CODE_SESSION_ID: "" }, "kimi")).toBe(true)
+    expect(codexShell(marker, "claude-code")).toBe(true)
+  }
+  for (const harness of ["codex", "codex-desktop"]) {
+    const explicit = { ...kimi, SCP_HARNESS: harness }
+    expect(codexShell(explicit)).toBe(true)
+    expect(codexShell(explicit, "kimi")).toBe(false)
+    expect(codexShell(kimi, harness)).toBe(true)
+    expect(codexShell({ ...kimi, SCP_HARNESS_DETECT: "0" }, harness)).toBe(true)
+    expect(codexShell({ ...explicit, SCP_HARNESS_DETECT: "0" }, "kimi")).toBe(false)
+    expect(codexShell({ ...explicit, SCP_HARNESS_DETECT: "0" })).toBe(true)
+  }
+})
+
+test("a T3 Code walk with a Kimi session uses the provider's markers", () => {
+  const kimi = { KIMI_CODE_SESSION_ID: "k" }
+  expect(codexShell({ ...kimi, CODEX_THREAD_ID: "t" }, "t3code")).toBe(true)
+  expect(codexShell({ ...kimi, SCP_HARNESS: "codex" }, "t3code")).toBe(true)
+  expect(codexShell({ ...kimi, CLAUDECODE: "1", CODEX_THREAD_ID: "t" }, "t3code")).toBe(false)
+  expect(codexShell(kimi, "t3code")).toBe(false)
+})
+
 test("a codex shell recovers a hidden parent from the shim's pid binding", () => {
   const dir = mkdtempSync(join(process.env.HOME!, "walk-binding-"))
   const env = { SCP_DIR: dir, CODEX_SANDBOX: "seatbelt" }
@@ -32,6 +61,10 @@ test("a codex shell recovers a hidden parent from the shim's pid binding", () =>
   try {
     const bound = [...lineage(600, table), claim.process]
     expect(walkNow(env, 600, table)).toEqual({ keys: bound, self: bound, harness: "codex" })
+    const kimi = { ...env, KIMI_CODE_SESSION_ID: "k" }
+    expect(walkNow(kimi, 600, table)).toEqual({ keys: bound, self: bound, harness: "codex" })
+    expect(walkNow(kimi, 500, undefined)).toEqual({ keys: [], self: [], unread: true })
+    expect(walkNow({ ...kimi, SCP_HARNESS_DETECT: "0" }, 600, table).self).toEqual([])
     expect(walkNow({ ...env, SCP_HARNESS_DETECT: "0" }, 600, table).self).toEqual([])
     expect(walkNow({ ...env, CODEX_SANDBOX: "" }, 600, table).self).toEqual([])
     expect(walkNow({ SCP_DIR: dir, SCP_HARNESS: "codex", SCP_HARNESS_DETECT: "0" }, 600, table)).toEqual({
@@ -58,6 +91,12 @@ test("a codex shell in a pid namespace recovers the host harness by launch key",
   try {
     const bound = [...lineage(3, table), claim.process]
     expect(walkNow(env, 3, table)).toEqual({ keys: bound, self: bound, harness: "codex" })
+    const kimi = { ...env, KIMI_CODE_SESSION_ID: "k", CODEX_THREAD_ID: "t" }
+    expect(walkNow(kimi, 3, undefined)).toEqual({ keys: [], self: [], unread: true })
+    const launched = { ...kimi, SCP_HARNESS: "codex" }
+    expect(walkNow(launched, 3, undefined)).toEqual({ keys: [], self: [], unread: true })
+    expect(walkNow(launched, 3, table)).toEqual({ keys: bound, self: bound, harness: "codex" })
+    expect(walkNow({ ...launched, KIMI_CODE_SESSION_ID: "" }, 3, undefined).self).toEqual([claim.process])
     expect(walkNow({ ...env, SCP_SHIM_BINDING: "" }, 3, table).self).toEqual([])
     const partial = parsePsCommTable("3 700 Thu Oct 16 09:00:00 2026 sh")
     expect(walkNow(env, 3, partial).self.at(-1)).toBe(claim.process)
@@ -212,8 +251,9 @@ describe("swarm help", () => {
   test("Kimi help distinguishes prompt delivery and the stop limits", () => {
     const help = RELAY_HELP.replace(/\s+/g, " ")
     expect(help).toContain("with prompts only for kimi")
-    expect(help).toContain("swarm caps --push-wait at 570 s in the stop hook it writes for Kimi")
-    expect(help).toContain("Kimi continues a held stop once a turn")
+    expect(help).toContain("Only interactive Kimi sessions continue a held stop, once per turn.")
+    expect(help).toContain("In print mode (kimi -p), Kimi drops a denied stop. Messages arrive with the next prompt.")
+    expect(help).toContain("Kimi stops never wait for running workers. The hook cannot tell the modes apart and a wait would hang kimi -p.")
   })
 
   test("a verb's --help prints its entries of the full reference, with the notes after them and the placeholders they use", async () => {

@@ -251,7 +251,8 @@ async fn caller_grant(
     } else {
         Vec::new()
     };
-    let harnessed = walk.harness.is_some() || codex_shell(env);
+    let codex = codex_shell(env, walk.harness.as_deref());
+    let harnessed = walk.harness.is_some() || codex;
     let unlinked = |why: &str| {
         warn(&format!(
             "{CLI_NAME} {launcher}: not linked under the agent that ran it ({why}); it starts as a root, {CLI_NAME} adopt <name> links it later"
@@ -267,7 +268,7 @@ async fn caller_grant(
             let mut hello = Map::new();
             hello.insert("observe".into(), Value::Bool(true));
             hello.insert("lineage".into(), Value::from(walk.keys.clone()));
-            let thread = codex_shell(env)
+            let thread = codex
                 .then(|| env.get("CODEX_THREAD_ID"))
                 .flatten()
                 .filter(|thread| codex_thread(thread));

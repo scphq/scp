@@ -5,6 +5,7 @@ mod calls;
 pub(crate) mod chat_sync;
 mod engine;
 mod external;
+pub(crate) mod grants;
 mod host;
 mod sql;
 #[cfg(test)]
@@ -24,6 +25,7 @@ use scp_objectives::engine::{
 use scp_objectives::types::{ObjCaller, ObjCallerKind};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
 
 pub(crate) use calls::{
     execute, obj_topic, org_obj_topic, org_subscription, provider_subscription,
@@ -44,14 +46,22 @@ const LAUNCHER_KILL_GRACE: Duration = Duration::from_secs(10);
 
 /// a test-only hook's value: read only while `SCP_TEST_HOOKS=1` is set as well, so no single production variable turns one on
 pub(crate) fn test_hook(name: &str) -> Option<String> {
-    if std::env::var("SCP_TEST_HOOKS").ok().as_deref() != Some("1") {
+    let hooks = std::env::var("SCP_TEST_HOOKS").ok();
+    test_hook_value(hooks.as_deref(), || std::env::var(name).ok())
+}
+
+fn test_hook_value(hooks: Option<&str>, read: impl FnOnce() -> Option<String>) -> Option<String> {
+    if hooks != Some("1") {
         return None;
     }
-    std::env::var(name).ok().filter(|v| !v.is_empty())
+    read().filter(|v| !v.is_empty())
 }
 
 /// the name objectives gives the human of this broker
 pub(crate) const HUMAN_NAME: &str = "local";
+
+const FLUSH_ATTEMPTS: u8 = 20;
+const FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) type Shared<T> = Arc<std::sync::Mutex<T>>;
 
@@ -98,12 +108,53 @@ pub(crate) struct Launcher {
     stop: Arc<Notify>,
 }
 
+/// consecutive failures of a queue's oldest entry
+#[derive(Default)]
+struct FlushFailures {
+    attempts: u8,
+    counted_at: Option<Instant>,
+}
+
+impl FlushFailures {
+    fn keep<T>(
+        &mut self,
+        entries: &mut Vec<T>,
+        queue: &str,
+        error: &RpcError,
+        now: Instant,
+    ) -> bool {
+        if self
+            .counted_at
+            .is_none_or(|last| now.duration_since(last) >= FLUSH_INTERVAL)
+        {
+            self.attempts += 1;
+            self.counted_at = Some(now);
+        }
+        let dropped = self.attempts >= FLUSH_ATTEMPTS;
+        tracing::warn!(
+            %error,
+            queue,
+            attempts = self.attempts,
+            dropped,
+            "objectives: live flush failed"
+        );
+        if dropped {
+            entries.pop();
+            *self = Self::default();
+        }
+        !dropped
+    }
+}
+
 /// what objectives made since the last flush: delivered once its change committed
 #[derive(Default)]
 pub(crate) struct Outbox {
     pub deliveries: Vec<Delivery>,
     pub events: Vec<ObjEmitted>,
     pub chats: Vec<ChatOut>,
+    delivery_failures: FlushFailures,
+    chat_failures: FlushFailures,
+    event_failures: FlushFailures,
     /// a host write in the open change failed: the change fails with it
     pub failed: Option<String>,
 }
@@ -119,6 +170,31 @@ pub(crate) fn hold_turns(outbox: &Shared<Outbox>, chat: &str, seq: &Value) -> Ve
 }
 
 impl Outbox {
+    fn retrying(&self) -> bool {
+        self.delivery_failures.attempts != 0
+            || self.chat_failures.attempts != 0
+            || self.event_failures.attempts != 0
+    }
+
+    /// the first nonempty queue holds the entry whose publication failed
+    fn keep_failed(&mut self, error: &RpcError, now: Instant) -> bool {
+        if !self.deliveries.is_empty() {
+            self.delivery_failures
+                .keep(&mut self.deliveries, "delivery", error, now)
+        } else if !self.chats.is_empty() {
+            self.chat_failures.keep(&mut self.chats, "chat", error, now)
+        } else {
+            self.event_failures
+                .keep(&mut self.events, "event", error, now)
+        }
+    }
+
+    fn reverse(&mut self) {
+        self.deliveries.reverse();
+        self.chats.reverse();
+        self.events.reverse();
+    }
+
     pub(crate) fn marks(&self) -> [usize; 3] {
         [self.deliveries.len(), self.events.len(), self.chats.len()]
     }
@@ -167,23 +243,26 @@ pub struct Obj {
     pub(crate) chats: Shared<HashMap<ChatId, Launcher>>,
     pub(crate) pending_chats: HashMap<HubChat, PendingChat>,
     pub(crate) reservations: HashMap<HubChat, Reservation>,
+    pub(crate) chat_grace: Duration,
     chat_changed: Arc<Notify>,
     /// the side chat launcher (`swarm obj-chat`); without it a chat start fails `unsupported`
     pub(crate) chat_command: Option<Vec<String>>,
     pub(crate) remote_peek: bool,
     pub(crate) dir: PathBuf,
     pub(crate) shared: OnceLock<Weak<Mutex<Core>>>,
+    retry_armed: bool,
     /// the `(caller, client_id)` of asks and chat turns whose send is in progress on the local engine
     pub(crate) sending: Shared<HashSet<(String, String)>>,
 }
 
 impl Obj {
     pub fn new(store: Arc<dyn Storage>, dir: PathBuf) -> Self {
-        Self::over(store, dir, false)
+        let grace = chat_sync::grace(test_hook("SCP_TEST_CHAT_GRACE_MS").as_deref());
+        Self::over(store, dir, false, grace)
     }
 
     /// over `store`; `snapshot` for a pinned read of it, whose reads already see one snapshot
-    fn over(store: Arc<dyn Storage>, dir: PathBuf, snapshot: bool) -> Self {
+    fn over(store: Arc<dyn Storage>, dir: PathBuf, snapshot: bool, chat_grace: Duration) -> Self {
         let outbox: Shared<Outbox> = Arc::default();
         let sql = Arc::new(sql::BrokerSql {
             store,
@@ -204,18 +283,20 @@ impl Obj {
             chats: Arc::default(),
             pending_chats: HashMap::new(),
             reservations: HashMap::new(),
+            chat_grace,
             chat_changed: Arc::default(),
             chat_command: None,
             remote_peek: false,
             dir,
             shared: OnceLock::new(),
+            retry_armed: false,
             sending: Arc::default(),
         }
     }
 
     /// the objectives of a read-only replica of the core, over its pinned store
     pub fn replica(&self, store: Arc<dyn Storage>) -> Self {
-        let mut obj = Self::over(store, self.dir.clone(), true);
+        let mut obj = Self::over(store, self.dir.clone(), true, self.chat_grace);
         obj.external = self.external.clone();
         obj.served = self.served.clone();
         obj.chat_command = self.chat_command.clone();
@@ -304,13 +385,14 @@ pub async fn configure(
     Ok(())
 }
 
-/// Starts what runs beside the core: an external provider's principal syncs, host call retries and frames.
+/// starts retries for any unfinished startup flush and the external provider's background work
 pub fn spawn(shared: &crate::core::SharedCore, core: &mut Core) {
     let _ = core.obj.shared.set(Arc::downgrade(shared));
     tokio::spawn(chat_sync::watchdog(
         Arc::downgrade(shared),
         core.obj.chat_changed.clone(),
     ));
+    core.arm_obj_retry();
     if let Some(external) = core.obj.external.clone() {
         tokio::spawn(external.run(shared.clone()));
     }
@@ -481,100 +563,177 @@ impl Core {
             .collect()
     }
 
+    fn arm_obj_retry(&mut self) {
+        if self.state.closing || self.obj.retry_armed || !locked(&self.obj.outbox).retrying() {
+            return;
+        }
+        let Some(shared) = self.obj.shared.get().cloned() else {
+            return;
+        };
+        self.obj.retry_armed = true;
+        tokio::spawn(async move {
+            tokio::time::sleep(FLUSH_INTERVAL).await;
+            if let Some(shared) = shared.upgrade() {
+                shared.lock().await.retry_obj_flush().await;
+            }
+        });
+    }
+
+    async fn retry_obj_flush(&mut self) {
+        self.obj.retry_armed = false;
+        if self.state.closing || !locked(&self.obj.outbox).retrying() {
+            return;
+        }
+        self.obj_flush().await;
+    }
+
     /// wakes the agents objectives messaged, starts and stops side chats, and sends each watcher the events of the spaces it sees
     pub(crate) async fn obj_flush(&mut self) {
-        let out = std::mem::take(&mut *locked(&self.obj.outbox));
-        for d in out.deliveries {
-            let kept = self
-                .store
-                .all("SELECT 1 AS y FROM messages WHERE id = ?", &[s(&d.id)])
-                .await
-                .is_ok_and(|rows| !rows.is_empty());
-            if !kept {
+        self.obj_flush_with_clock(Instant::now).await;
+    }
+
+    async fn obj_flush_with_clock(&mut self, now: impl Fn() -> Instant) {
+        let mut rest = std::mem::take(&mut *locked(&self.obj.outbox));
+        rest.reverse();
+        while let Err(error) = self.obj_flush_each(&mut rest).await {
+            if !rest.keep_failed(&error, now()) {
                 continue;
             }
-            for endpoint in &d.endpoints {
-                self.delivered(endpoint).await;
-            }
-            let via = d.via.clone().map_or(Value::Null, Value::String);
-            let thread = format!("obj:{}", d.via.as_deref().unwrap_or("null"));
-            self.notify_watchers(json!({"type": "message", "id": d.id, "thread": thread, "kind": "status", "from": d.from, "to": d.addresses, "hop": 0, "via": via})).await;
+            rest.reverse();
+            let mut out = locked(&self.obj.outbox);
+            rest.deliveries.append(&mut out.deliveries);
+            rest.chats.append(&mut out.chats);
+            rest.events.append(&mut out.events);
+            rest.failed = out.failed.take();
+            *out = rest;
+            drop(out);
+            self.arm_obj_retry();
+            break;
         }
-        let watchers = self.obj_watchers();
-        for entry in out.chats {
+    }
+
+    async fn obj_watch_callers(
+        &self,
+        watching: Vec<(ConnectionId, Watch)>,
+    ) -> Result<Vec<(ConnectionId, Watch, ObjCaller)>, RpcError> {
+        let mut watchers = Vec::new();
+        for (conn, watch) in watching {
+            match self.obj_conn_caller(conn).await {
+                Ok(caller) => watchers.push((conn, watch, caller)),
+                Err(error) if code_of(&error) == ErrorCode::Unauthorized => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(watchers)
+    }
+
+    /// the oldest entry is last, popped once its work is complete
+    async fn obj_flush_each(&mut self, rest: &mut Outbox) -> Result<(), RpcError> {
+        while let Some(d) = rest.deliveries.last_mut() {
+            let rows = self
+                .store
+                .all("SELECT 1 AS y FROM messages WHERE id = ?", &[s(&d.id)])
+                .await?;
+            if !rows.is_empty() {
+                let mut roots = Vec::new();
+                for endpoint in &d.endpoints {
+                    if let Some(root) = self.wakes_root(endpoint).await? {
+                        roots.push(root);
+                    }
+                }
+                for endpoint in d.endpoints.drain(..) {
+                    self.state.wake(&endpoint);
+                    self.wakers.kick(&endpoint);
+                }
+                for root in roots {
+                    self.state.wake(&root);
+                }
+                let thread = format!("obj:{}", d.via.as_deref().unwrap_or("null"));
+                let event = json!({"type": "message", "id": d.id, "thread": thread, "kind": "status", "from": d.from, "to": d.addresses, "hop": 0, "via": d.via});
+                self.notify_fleet(event, true).await?;
+            }
+            rest.deliveries.pop();
+            rest.delivery_failures = FlushFailures::default();
+        }
+        let mut watching = Some(self.obj_watchers());
+        let mut watchers = Vec::new();
+        while let Some(entry) = rest.chats.last() {
             match entry {
                 ChatOut::Start(chat) => {
-                    let started = self
+                    let rows = self
                         .store
                         .all(
                             "SELECT 1 AS y FROM obj_chats WHERE id = ?",
                             &[s(&chat.chat)],
                         )
-                        .await
-                        .is_ok_and(|rows| !rows.is_empty());
-                    if started {
-                        self.obj_chat_start(chat, ChatOrigin::Local, None).await;
+                        .await?;
+                    if !rows.is_empty() {
+                        self.obj_chat_start(chat.clone(), ChatOrigin::Local, None)
+                            .await;
                     }
                 }
                 ChatOut::End(chat) => {
                     self.obj_chat_stop(&chat.chat, Some(&chat.endpoint)).await;
                 }
                 ChatOut::Message(m) => {
-                    for (conn, _) in &watchers {
-                        let Ok(caller) = self.obj_conn_caller(*conn).await else {
-                            continue;
-                        };
-                        let reads = self
-                            .lend(self.obj.engine.for_host().chat_reader(&caller, &m.chat))
+                    if let Some(connections) = watching.take() {
+                        watchers = self.obj_watch_callers(connections).await?;
+                    }
+                    let mut readers = Vec::new();
+                    for (conn, _, caller) in &watchers {
+                        if self
+                            .lend(self.obj.engine.for_host().chat_reader(caller, &m.chat))
                             .await
-                            .unwrap_or(false);
-                        if reads {
-                            self.obj_write(
-                                *conn,
-                                "obj_chat",
-                                json!({"chat": m.chat, "message": m.message}),
-                            );
+                            .map_err(rpc)?
+                        {
+                            readers.push(*conn);
                         }
+                    }
+                    for conn in readers {
+                        self.obj_write(
+                            conn,
+                            "obj_chat",
+                            json!({"chat": m.chat, "message": m.message}),
+                        );
                     }
                 }
             }
+            rest.chats.pop();
+            rest.chat_failures = FlushFailures::default();
         }
-        if out.events.is_empty() {
-            return;
-        }
-        let mut events = Vec::new();
-        for e in out.events {
+        while let Some(e) = rest.events.last() {
             let kept = self
                 .store
                 .all(
                     "SELECT id FROM obj_events WHERE space = ? AND seq = ?",
                     &[s(&e.space), SqlValue::Int(e.seq)],
                 )
-                .await
-                .ok()
-                .and_then(|rows| rows.into_iter().next())
-                .is_some_and(|row| text(&row, "id") == Some(e.event.id.as_str()));
+                .await?
+                .first()
+                .is_some_and(|row| text(row, "id") == Some(e.event.id.as_str()));
             if kept {
-                events.push(e);
-            }
-        }
-        for (conn, watch) in watchers {
-            let Ok(caller) = self.obj_conn_caller(conn).await else {
-                continue;
-            };
-            for e in &events {
-                if !watch.has(&e.space) {
-                    continue;
+                if let Some(connections) = watching.take() {
+                    watchers = self.obj_watch_callers(connections).await?;
                 }
-                let frame = self
-                    .lend(self.obj.engine.for_host().watch_frame(&caller, e))
-                    .await;
-                let Ok(Some(params)) = frame else {
-                    continue;
-                };
-                self.obj_write(conn, "obj", params);
+                let mut frames = Vec::new();
+                for (conn, watch, caller) in &watchers {
+                    if watch.has(&e.space)
+                        && let Some(params) = self
+                            .lend(self.obj.engine.for_host().watch_frame(caller, e))
+                            .await
+                            .map_err(rpc)?
+                    {
+                        frames.push((*conn, params));
+                    }
+                }
+                for (conn, params) in frames {
+                    self.obj_write(conn, "obj", params);
+                }
             }
+            rest.events.pop();
+            rest.event_failures = FlushFailures::default();
         }
+        Ok(())
     }
 
     /// the open item a grant mapped this agent to, while it is still its agent
@@ -585,6 +744,12 @@ impl Core {
         else {
             return Ok(None);
         };
+        if let Some(spend) = text(row, "obj_spend") {
+            let shown = self
+                .bridge()
+                .is_some_and(|bridge| bridge.grant_visible(spend, row));
+            return Ok(shown.then_some(objective));
+        }
         if self.obj.external.is_some() {
             return Ok(Some(objective));
         }
@@ -689,29 +854,44 @@ impl Core {
         let issuer = text(grant, "issuer").unwrap_or_default();
         let marks = locked(&self.obj.outbox).marks();
         let mapping = async {
-            let row = self.by_id(endpoint).await?;
-            let granter = self.by_id(issuer).await?;
-            let granter_item = granter
-                .as_ref()
-                .and_then(|g| text(g, "objective"))
+            let (Some(row), Some(granter)) =
+                (self.by_id(endpoint).await?, self.by_id(issuer).await?)
+            else {
+                return Ok(());
+            };
+            let granter_item = text(&granter, "objective")
                 .and_then(|o| serde_json::from_str::<Value>(o).ok())
                 .and_then(|o| o["item"].as_str().map(str::to_owned));
-            let title = row
-                .as_ref()
-                .and_then(|r| text(r, "title").or_else(|| text(r, "handle")))
-                .unwrap_or("worker")
-                .to_owned();
+            let org_parent = text(&granter, "obj_spend").is_some();
+            let org = match spec.get("item").filter(|v| !v.is_null()) {
+                Some(item) => calls::ref_home(self, Some(item)).await? == Some(calls::Home::Org),
+                None => org_parent,
+            };
+            if org {
+                return self
+                    .obj_queue_grant(grant, &granter, &row, spec, granter_item.as_deref())
+                    .await;
+            }
+            let title = text(&row, "title")
+                .or_else(|| text(&row, "handle"))
+                .unwrap_or("worker");
             if let Some(external) = self.obj.external.clone() {
-                let mut job = json!({"granter": issuer, "endpoint": endpoint, "objective": spec, "title": title, "client_id": format!("grant:{endpoint}")});
-                if let Some(item) = &granter_item {
+                if text(&row, "obj_spend").is_some() {
+                    self.store
+                        .all(
+                            "UPDATE endpoints SET objective = NULL, obj_spend = NULL WHERE id = ?",
+                            &[s(endpoint)],
+                        )
+                        .await?;
+                }
+                let mut job = json!({"granter": issuer, "endpoint": endpoint, "objective": spec,
+                    "title": title, "client_id": format!("grant:{endpoint}")});
+                if !org_parent && let Some(item) = &granter_item {
                     job["granter_item"] = json!(item);
                 }
                 external.map_grant(self.obj.core(), job);
                 return Ok(());
             }
-            let (Some(granter), Some(_)) = (granter, row) else {
-                return Ok(());
-            };
             let caller = if text(&granter, "kind") == Some("agent") {
                 ObjCaller {
                     principal: text(&granter, "id").unwrap_or_default().to_owned(),
@@ -733,7 +913,7 @@ impl Core {
                         &caller,
                         endpoint,
                         &spec,
-                        &title,
+                        title,
                         granter_item.as_deref(),
                     ))
                     .await
@@ -741,7 +921,7 @@ impl Core {
                 if mapped.is_object() {
                     self.store
                         .all(
-                            "UPDATE endpoints SET objective = ? WHERE id = ?",
+                            "UPDATE endpoints SET objective = ?, obj_spend = NULL WHERE id = ?",
                             &[s(mapped.to_string()), s(endpoint)],
                         )
                         .await?;
@@ -772,6 +952,12 @@ impl Core {
     /// the side chats objectives ends during the sweep, and its retention purge
     pub(crate) async fn obj_sweep(&mut self) {
         self.sweep_chat_markers(crate::core::now_ms()).await;
+        let now = self
+            .bridge()
+            .map_or_else(crate::core::now_ms, |bridge| bridge.grant_now());
+        if let Err(error) = self.obj_expire_grants(now).await {
+            tracing::warn!(%error, "objectives: grant expiry failed");
+        }
         let due = self
             .store
             .all(
@@ -1099,24 +1285,16 @@ impl Core {
         Ok(Some(Value::Object(out).to_string()))
     }
 
-    /// marks a message the broker sent for objectives (an ask) with its item topic and event
-    pub(crate) async fn obj_tag(
-        &self,
-        message: &str,
-        via: Option<&str>,
-        obj: &Value,
-    ) -> Result<(), RpcError> {
-        let obj = (!obj.is_null()).then(|| obj.to_string());
-        self.store
-            .all(
-                "UPDATE messages SET via = ?, obj = ? WHERE id = ?",
-                &[
-                    via.map_or(SqlValue::Null, s),
-                    obj.map_or(SqlValue::Null, SqlValue::Text),
-                    s(message),
-                ],
-            )
-            .await?;
-        Ok(())
+    /// the host record of an objectives hold, needed before its message can be delivered
+    pub(crate) async fn obj_held(&self, hold: &str) -> Result<Value, RpcError> {
+        let kept = self.obj_state(&format!("hold:{hold}"), None).await?;
+        kept.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(Value::is_object)
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::Unavailable,
+                    "this hold can only be refused because its Objectives record is missing",
+                )
+            })
     }
 }

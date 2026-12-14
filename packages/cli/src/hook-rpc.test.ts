@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { type HookParams, RelayClient, startBroker, readOwnedFile } from "@scp-dev/broker"
 import { tmpdir } from "node:os"
@@ -148,4 +148,72 @@ test("server hooks use supplied process starts and confine file access", async (
     await broker.stop()
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test.skipIf(!["darwin", "linux"].includes(process.platform))("direct hook fallback reads a hint only on Linux", async () => {
+  const root = mkdtempSync(join(tmpdir(), "hook-direct-"))
+  const dir = join(root, "state")
+  const broker = await startBroker({ dir, idleMs: 0 })
+  const claim = spyOn(broker.core, "claim")
+  try {
+    const entry = JSON.stringify(join(import.meta.dir, "hooks.ts"))
+    const code = `import { relayHookCommand } from ${entry}; await relayHookCommand(["claude", "--no-inject"], () => {})`
+    const child = Bun.spawn([process.execPath, "--no-env-file", "-e", code], {
+      env: { PATH: process.env.PATH, HOME: root, SCP_DIR: dir, SCP_NAME: "direct", CLAUDECODE: "1", CLAUDE_PID: String(process.pid) },
+      stdin: new Blob([JSON.stringify({ hook_event_name: "PostToolUse", tool_name: "Read" })]),
+      stderr: "pipe",
+    })
+    expect(await child.exited, await new Response(child.stderr).text()).toBe(0)
+    const literal = processKey(process.pid)
+    const fields = claim.mock.calls[0]?.[0]
+    expect(fields).toMatchObject({ process: literal, session: literal })
+    if (process.platform === "darwin") expect(fields).not.toHaveProperty("process_key")
+    else expect(fields).toHaveProperty("process_key", expect.any(String))
+  } finally {
+    claim.mockRestore()
+    await broker.stop()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("only the direct hook contributes a process hint, keeping the legacy literal and RPC frame", async () => {
+  const { runHook } = await import("./hooks")
+  const { Readable } = await import("node:stream")
+  const payload = { hook_event_name: "PostToolUse", tool_name: "Read", session_id: "one" }
+  const start = "Mon-Jan-1-01:00:00-2024"
+  const input = { ...params(), args: ["claude", "--no-inject"], payload, procs: [{ pid: 30, ppid: 1, start, args: "claude", comm: "claude" }] }
+  const hellos: object[] = []
+  const events: boolean[] = []
+  let bound = false
+  const client = {
+    hello: async (params: object) => {
+      hellos.push(params)
+      await Promise.resolve()
+      bound = true
+      return {}
+    },
+    request: async (method: string) => {
+      if (method === "event") events.push(bound)
+      return {}
+    },
+    close: () => {},
+  } as unknown as RelayClient
+  for (const direct of [true, false]) {
+    bound = false
+    await runHook(input.args, {
+      env: input.env,
+      cwd: "/tmp",
+      stdin: Readable.from([JSON.stringify(payload)]),
+      connect: async () => client,
+      ...procOptions(input),
+      ...(direct ? { readProcessKey: (pid: number) => `pid:${pid}:u1704067200` } : {}),
+    })
+  }
+  expect(events).toEqual([true, false])
+  expect(hellos).toHaveLength(2)
+  const process = `pid:30:${start}`
+  expect(hellos[0]).toMatchObject({ transient: true, claim: { process, session: process, process_key: "pid:30:u1704067200" } })
+  expect(hellos[1]).toMatchObject({ transient: true, claim: { process, session: process } })
+  expect(hellos[1]).not.toHaveProperty("claim.process_key")
+  expect(JSON.stringify(input)).not.toContain("process_key")
 })

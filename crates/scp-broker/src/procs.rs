@@ -4,6 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use scp_mcp::ps::start_key::{self, HOST, Observation, Platform};
+
 use tokio::{
     io::AsyncReadExt,
     process::Command,
@@ -128,6 +130,10 @@ impl Procs {
     }
 
     pub async fn alive(&self, process_key: &str) -> bool {
+        self.alive_on(process_key, HOST).await
+    }
+
+    async fn alive_on(&self, process_key: &str, platform: Platform) -> bool {
         let Some((pid, expected)) = parse_key(process_key) else {
             return true;
         };
@@ -137,7 +143,40 @@ impl Procs {
         let Some(expected) = expected else {
             return true;
         };
-        if let Ok(started) = SUPPLIED.try_with(|starts| starts.get(&pid).cloned().flatten()) {
+        if platform == Platform::Other
+            && (start_key::valid_key(Platform::Mac, process_key)
+                || start_key::valid_key(Platform::Linux, process_key))
+        {
+            return true;
+        }
+        let supplied = SUPPLIED.try_with(|starts| starts.get(&pid).cloned().flatten());
+        if platform != Platform::Other && start_key::recognized(platform, process_key) {
+            let canonical = start_key::valid_key(platform, process_key);
+            if !canonical {
+                match &supplied {
+                    Ok(None) => return true,
+                    Ok(Some(start)) if start == expected => return true,
+                    Err(_) => {
+                        let state = self.state.lock().await;
+                        if state.table.as_ref().is_some_and(|table| {
+                            table.at.elapsed() < STARTS_TTL
+                                && table.by_pid.get(&pid).is_some_and(|s| s == expected)
+                        }) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(o) = observe(pid) {
+                return start_key::canonical(platform, process_key, None, Some(&o), false)
+                    .is_some();
+            }
+            if canonical {
+                return true;
+            }
+        }
+        if let Ok(started) = supplied {
             return started.is_none_or(|start| start == expected);
         }
         let Some(mut table) = self.table(None).await else {
@@ -179,6 +218,72 @@ pub type Starts = Arc<HashMap<u32, Option<String>>>;
 
 tokio::task_local! {
     static SUPPLIED: Starts;
+}
+
+tokio::task_local! {
+    static SAMPLE: std::sync::OnceLock<Option<Observation>>;
+}
+
+tokio::task_local! {
+    static OBSERVER: Arc<dyn Fn(u32) -> Option<Observation> + Send + Sync>;
+}
+
+/// The broker reads kernel evidence independently of the hook's ancestry table.
+pub(crate) fn observe(pid: u32) -> Option<Observation> {
+    OBSERVER
+        .try_with(|read| read(pid))
+        .unwrap_or_else(|_| scp_mcp::ps::observe_start(pid))
+        .filter(|o| o.pid == pid)
+}
+
+pub(crate) fn sample(pid: u32) -> Option<Observation> {
+    SAMPLE
+        .try_with(|sample| {
+            sample
+                .get_or_init(|| observe(pid))
+                .clone()
+                .filter(|o| o.pid == pid)
+        })
+        .unwrap_or_else(|_| observe(pid))
+}
+
+/// A changed kernel start rolls the whole tentative binding back. Retry once without new evidence.
+pub(crate) async fn checked_transaction<T>(
+    store: Arc<dyn crate::store::Storage>,
+    retry: bool,
+    work: impl std::future::Future<Output = Result<T, crate::proto::RpcError>>,
+) -> Result<Option<T>, crate::proto::RpcError> {
+    let sample = std::sync::OnceLock::new();
+    if retry {
+        let _ = sample.set(None);
+    }
+    let mut changed = false;
+    let result = SAMPLE
+        .scope(
+            sample,
+            crate::store::transaction(store, async {
+                let result = work.await;
+                changed = SAMPLE.with(|cell| {
+                    cell.get()
+                        .and_then(Option::as_ref)
+                        .is_some_and(|o| observe(o.pid).as_ref() != Some(o))
+                });
+                if changed {
+                    return Err(crate::proto::RpcError::internal());
+                }
+                result
+            }),
+        )
+        .await;
+    if changed { Ok(None) } else { result.map(Some) }
+}
+
+#[doc(hidden)]
+pub async fn with_observer<F: std::future::Future>(
+    read: impl Fn(u32) -> Option<Observation> + Send + Sync + 'static,
+    future: F,
+) -> F::Output {
+    OBSERVER.scope(Arc::new(read), future).await
 }
 
 /// runs `future` with `alive` reading `starts` instead of the process table, as for a hook run's in-process connections: a pid they
@@ -259,6 +364,67 @@ mod tests {
         assert!(with_starts(Arc::new(HashMap::new()), procs.alive(&key)).await);
         assert_eq!(procs.spawns.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(!procs.alive(&key).await);
+    }
+
+    #[tokio::test]
+    async fn a_host_without_an_observer_uses_the_legacy_table() {
+        let procs = Procs::new();
+        let pid = std::process::id();
+        let key = format!("pid:{pid}:Mon-Jan-1-01:00:00-2024");
+        let canonical = [
+            format!("pid:{pid}:u1704067200"),
+            start_key::linux_key(pid, 1, 36),
+        ];
+        for (start, running) in [
+            (Some("Mon-Jan-1-01:00:00-2024"), true),
+            (Some("Mon-Jan-1-02:00:00-2024"), false),
+            (None, true),
+        ] {
+            let starts = Arc::new(HashMap::from([(pid, start.map(str::to_owned))]));
+            let check = with_starts(starts, async {
+                assert_eq!(procs.alive_on(&key, Platform::Other).await, running);
+                for key in &canonical {
+                    assert!(procs.alive_on(key, Platform::Other).await);
+                }
+            });
+            with_observer(|_| None, check).await;
+        }
+        assert_eq!(procs.spawns.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn cached_mcp_start_survives_a_zone_change() {
+        let procs = Procs::new();
+        let pid = std::process::id();
+        let key = format!("pid:{pid}:Mon-Jan-1-01:00:00-2024");
+        let starts = Arc::new(HashMap::from([(
+            pid,
+            Some("Mon-Jan-1-02:00:00-2024".into()),
+        )]));
+        let canonical = if cfg!(target_os = "macos") {
+            format!("pid:{pid}:u1704067200")
+        } else {
+            start_key::linux_key(pid, 1, 36)
+        };
+        let observed = Observation {
+            pid,
+            key: canonical.clone(),
+            seconds: 1_704_067_200,
+        };
+        with_observer(
+            move |_| Some(observed.clone()),
+            with_starts(starts, async {
+                assert!(procs.alive(&key).await);
+                assert!(procs.alive(&canonical).await);
+                assert!(!procs.alive(&key.replace("01:00:00", "01:00:01")).await);
+                assert!(!procs.alive(&format!("{canonical}1")).await);
+                assert!(!with_observer(|_| None, procs.alive(&key)).await);
+                assert!(with_observer(|_| None, procs.alive(&canonical)).await);
+            }),
+        )
+        .await;
+        assert_eq!(procs.spawns.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

@@ -65,7 +65,7 @@ pub struct Plan {
 }
 
 impl Plan {
-    fn note(&mut self, harness: &'static str, text: impl Into<String>) {
+    pub(super) fn note(&mut self, harness: &'static str, text: impl Into<String>) {
         self.lines.push((harness, Line::Text(text.into())));
     }
 

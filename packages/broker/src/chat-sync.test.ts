@@ -3,6 +3,7 @@ import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { GRACE } from "./chat-launches"
 import { RelayClient } from "./client"
 import { type BrokerOptions, startBroker } from "./server"
 import { startFakeHubServer } from "./testing"
@@ -47,7 +48,7 @@ const ready = { chat: start.chat, state: "ready", token: start.token }
 const end = { chat: start.chat, endpoint: start.chat_endpoint }
 type Call = { id: number; method: string; params: { chats: (typeof end)[]; chat_sync?: boolean; method?: string; params?: Record<string, unknown> } }
 
-async function fixture(provider = false, legacy = false) {
+async function fixture(provider = false, legacy = false, env?: BrokerOptions["env"]) {
   const fake = startFakeHubServer({ tokens: { t: { user: "ada", tokenId: "tok" } } })
   cleanups.push(() => fake.stop())
   const dir = mkdtempSync(join(tmpdir(), "scp-sync-"))
@@ -87,6 +88,7 @@ async function fixture(provider = false, legacy = false) {
   const logs: string[] = []
   const options: BrokerOptions = {
     dir,
+    env,
     idleMs: 0,
     log: (msg) => logs.push(msg),
     policyPath: join(dir, "policy"),
@@ -186,6 +188,43 @@ async function fixture(provider = false, legacy = false) {
     syncs,
   }
 }
+
+test("chat_sync defaults to a minute and only accepts a positive test grace with hooks enabled", async () => {
+  expect(GRACE).toBe(60_000)
+  for (const [hooks, raw, grace] of [
+    [undefined, "1000", GRACE],
+    ["0", "1000", GRACE],
+    ["1", "0", GRACE],
+    ["1", "-1", GRACE],
+    ["1", "1.5", GRACE],
+    ["1", "1e3", GRACE],
+    ["1", "2147483648", GRACE],
+    ["1", "1000", 1000],
+  ] as const) {
+    const f = await fixture(false, false, { SCP_TEST_HOOKS: hooks, SCP_TEST_CHAT_GRACE_MS: raw })
+    f.control.hold = true
+    f.launch()
+    await until(() => !!f.pending.length)
+    f.time.advance(grace - 1)
+    expect(f.row().state).toBe("active")
+    f.time.advance(1)
+    expect(f.row().state).toBe("stopped")
+  }
+})
+
+test("chat_sync shortens reconciliation and expiry for a bound launcher", async () => {
+  const f = await fixture(false, false, { SCP_TEST_HOOKS: "1", SCP_TEST_CHAT_GRACE_MS: "1000" })
+  await f.launched()
+  await f.bind()
+  f.control.hold = true
+  expect(f.time.next()).toBe(500)
+  f.time.advance(500)
+  await until(() => !!f.pending.length)
+  f.time.advance(499)
+  expect(f.row().state).toBe("active")
+  f.time.advance(1)
+  expect(f.row().state).toBe("stopped")
+})
 
 test("chat_sync reserves once before spawning, stores only identities and ignores a duplicate with a missing source", async () => {
   const f = await fixture()

@@ -81,7 +81,7 @@ console.log(JSON.stringify({ ts, native }))
 `
 
 type Plan = {
-  harness: "claude" | "codex"
+  harness: "claude" | "codex" | "kimi"
   verb?: string
   env?: Record<string, string>
   values?: { as?: string; harness?: string; human?: boolean }
@@ -148,7 +148,7 @@ describe.skipIf(!swarmBinary)("native open() against this CLI's", () => {
     mkdirSync(bin, { recursive: true })
     mkdirSync(join(project, ".git"), { recursive: true })
     mkdirSync(join(dir, "sessions"), { recursive: true, mode: 0o700 })
-    for (const name of ["claude", "codex"]) symlinkSync(process.execPath, join(bin, name))
+    for (const name of ["claude", "codex", "kimi"]) symlinkSync(process.execPath, join(bin, name))
     writeFileSync(join(root, "probe.ts"), PROBE)
     writeFileSync(join(root, "harness.js"), HARNESS)
     const marker = createHash("sha256").update("env:joined-session").digest("hex").slice(0, 32)
@@ -176,5 +176,11 @@ describe.skipIf(!swarmBinary)("native open() against this CLI's", () => {
     const hello = await same({ harness: "codex", env, values: { as: "cx" }, shell: true })
     expect(hello.claim).toMatchObject({ harness_session: THREAD })
     await same({ harness: "codex", env, verb: "list" })
+  })
+
+  test("a Kimi shell omits its parent's Codex thread, a nested Codex shell forwards its own", async () => {
+    const env = { KIMI_CODE_SESSION_ID: "k", CODEX_THREAD_ID: THREAD, SCP_HARNESS_DETECT: "1" }
+    expect(await same({ harness: "kimi", env: { ...env, SCP_HARNESS: "codex" } })).not.toHaveProperty("harness_session")
+    expect(await same({ harness: "codex", env })).toMatchObject({ harness_session: THREAD })
   })
 })

@@ -17,6 +17,9 @@
             "local",
             "org"
           ]
+        },
+        "reviews": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false

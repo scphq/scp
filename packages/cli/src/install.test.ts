@@ -44,18 +44,15 @@ describe("swarm hooks install", () => {
     expect(existsSync(join(root, ".config"))).toBe(false)
   })
 
-  test("Kimi reports the installed wait and the single continuation per turn", () => {
-    for (const [pushWait, effective] of [
-      [3600, 570],
-      [15, 15],
-      [0, 0],
-    ] as const) {
+  test("Kimi installs no worker wait and explains when a held stop works", () => {
+    for (const pushWait of [3600, 15, 0]) {
       const { lines, install } = setup()
-      install({ harness: "kimi", pushWait })
-      expect(lines.join("\n")).toContain(`swarm hook kimi --push-wait ${effective}`)
-      expect(lines.at(-1)).toContain(effective ? `waits up to ${effective} s` : "never waits")
-      expect(lines.at(-1)).toContain("Kimi continues a held stop once a turn")
-      expect(lines.at(-1)).not.toContain("caps the wait")
+      install({ harness: "kimi", pushWait, blockStop: true })
+      const text = lines.join("\n")
+      expect(text).toContain(`swarm hook kimi ${BLOCK_STOP}${pushWait ? "" : " --push-wait 0"}"`)
+      expect(text).toContain("Only interactive Kimi sessions continue a held stop, once per turn.")
+      expect(text).toContain("In print mode (kimi -p), Kimi drops a denied stop. Messages arrive with the next prompt.")
+      expect(text).toContain("Kimi stops never wait for running workers. The hook cannot tell the modes apart and a wait would hang kimi -p.")
     }
   })
 

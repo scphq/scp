@@ -647,6 +647,14 @@ fn strings(values: &[Value]) -> Vec<String> {
     values.iter().map(|v| js(Some(v))).collect()
 }
 
+pub fn immediate_push(result: &Value) -> String {
+    let messages = list(result, "messages");
+    let mut parts = preamble_lines(flag(result, "brief"), from_parent(messages));
+    parts.extend(messages.iter().map(wrap_message));
+    parts.extend(unread_pointer(int(result, "more"), 0));
+    parts.join("\n\n")
+}
+
 /// a stop's push: worker messages, unread counts and the workers still to wait on
 pub fn push_text(result: &Value) -> Option<String> {
     let messages = list(result, "messages");

@@ -1,8 +1,18 @@
 import { spawn } from "node:child_process"
 import { closeSync, openSync, statSync, truncateSync } from "node:fs"
 import { join } from "node:path"
-import { brokerStopping, CLI_NAME, type EndpointView, RelayError, type ScopePreset, withoutLocal } from "@scp-dev/core"
-import { type BrokerInfo, BrokerUnavailable, type HelloResult, connectBroker, privateDir, type RelayClient, relayDir } from "@scp-dev/broker"
+import { brokerStopping, checkBrokerReplay, CLI_NAME, type EndpointView, RelayError, type ScopePreset, withoutLocal } from "@scp-dev/core"
+import {
+  type BrokerInfo,
+  BrokerUnavailable,
+  CONNECT_BUDGET_MS,
+  type Hello,
+  type HelloResult,
+  connectBroker,
+  privateDir,
+  RelayClient,
+  relayDir,
+} from "@scp-dev/broker"
 import {
   CODEX_THREAD,
   codexShell,
@@ -357,8 +367,7 @@ export function walkNow(env = process.env, pid = process.ppid, ...given: [table?
  * reach is a usage error naming `tool`, the MCP tool that does the same from outside the sandbox (the scp MCP server runs outside it), or the
  * codex setting that opens the socket
  */
-export async function connectShell(dir: string, tool: string): Promise<RelayClient> {
-  const codex = codexShell(process.env)
+export async function connectShell(dir: string, tool: string, codex: boolean): Promise<RelayClient> {
   try {
     return await connectBroker(dir, codex ? undefined : () => startDaemon(dir))
   } catch (error) {
@@ -367,6 +376,153 @@ export async function connectShell(dir: string, tool: string): Promise<RelayClie
       `${error.message}. In a codex sandbox use ${tool} instead: the scp MCP server runs outside the sandbox. Or let the sandbox reach the socket (codex: sandbox_workspace_write.network_access = true)`,
     )
   }
+}
+
+/** Bounds connection setup, including a broker that accepts but never answers. The caller keeps only a successful connection. */
+export async function connectWithin<T>(budget: number, connect: () => Promise<RelayClient>, setup: (client: RelayClient) => Promise<T>): Promise<T> {
+  const late = new BrokerUnavailable("the relay broker did not answer in time")
+  if (budget <= 0) throw late
+  let client: RelayClient | undefined
+  let expired = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      expired = true
+      reject(late)
+    }, budget)
+  })
+  const ready = async () => {
+    const next = await connect()
+    if (expired) {
+      next.close()
+      throw late
+    }
+    client = next
+    return setup(next)
+  }
+  try {
+    return await Promise.race([ready(), timeout])
+  } catch (error) {
+    client?.close()
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+const RETIRED_CLOSE_MS = 5_000
+
+/** The typed RelayClient methods all go through request, including calls made after a reconnect. */
+export class CommandClient extends RelayClient {
+  lostAck = false
+  private opening: Promise<RelayClient> | undefined
+  private ended = false
+  private readonly callbacks: Parameters<RelayClient["onNotification"]>[0][] = []
+  private readonly active = new Map<RelayClient, { count: number; timer?: ReturnType<typeof setTimeout> }>()
+
+  constructor(
+    private current: RelayClient,
+    private readonly reconnect: () => Promise<RelayClient>,
+  ) {
+    super()
+  }
+
+  private async send<T>(client: RelayClient, method: string, params: object): Promise<T> {
+    const active = this.active.get(client) ?? { count: 0 }
+    this.active.set(client, active)
+    active.count++
+    try {
+      return await client.request<T>(method, params)
+    } finally {
+      if (--active.count === 0) {
+        this.active.delete(client)
+        if (active.timer) {
+          clearTimeout(active.timer)
+          client.close()
+        }
+      }
+    }
+  }
+
+  private async replace(first: RelayClient): Promise<RelayClient> {
+    if (first !== this.current) return this.current
+    const active = this.active.get(first)
+    if (!active) first.close()
+    else if (!active.timer) {
+      active.timer = setTimeout(() => first.close(), RETIRED_CLOSE_MS)
+      active.timer.unref?.()
+    }
+    const next = await this.reconnect()
+    if (this.ended) {
+      next.close()
+      throw new Error("the relay connection was closed")
+    }
+    for (const fn of this.callbacks) next.onNotification(fn)
+    this.current = next
+    return next
+  }
+
+  override async request<T = unknown>(method: string, params: object = {}): Promise<T> {
+    if (this.ended) throw new Error("the relay connection was closed")
+    const first = this.current
+    if (!first.closed && !this.opening && !this.active.get(first)?.timer) {
+      try {
+        return await this.send<T>(first, method, params)
+      } catch (error) {
+        checkBrokerReplay(method, params, error, this.ended)
+        if (this.ended) throw error
+        if (method === "ack" && !brokerStopping(error)) this.lostAck = true
+      }
+    }
+    this.opening ??= this.replace(first).finally(() => (this.opening = undefined))
+    const next = await this.opening
+    try {
+      return await this.send<T>(next, method, params)
+    } catch (error) {
+      checkBrokerReplay(method, params, error, true)
+      throw error
+    }
+  }
+
+  override onNotification(fn: Parameters<RelayClient["onNotification"]>[0]) {
+    this.callbacks.push(fn)
+    this.current.onNotification(fn)
+  }
+
+  override get closed() {
+    return this.ended || this.current.closed
+  }
+
+  override close() {
+    this.ended = true
+    for (const [client, { timer }] of this.active) {
+      clearTimeout(timer)
+      if (client !== this.current) client.close()
+    }
+    this.current.close()
+  }
+}
+
+export async function openCommand(connect: () => Promise<RelayClient>, params: Hello) {
+  const greet = async (client: RelayClient) => ({ client, hello: await client.hello(params) })
+  const retry = () => connectWithin(CONNECT_BUDGET_MS, connect, greet)
+  const initial = await connect()
+  const opened = await greet(initial).catch((error: unknown) => {
+    initial.close()
+    if (!brokerStopping(error)) throw error
+    return retry()
+  })
+  const reconnect = async () => {
+    const next = await retry()
+    if (next.hello.endpoint?.id !== opened.hello.endpoint?.id || (opened.hello.grant_bound && !next.hello.grant_bound)) {
+      next.client.close()
+      throw new Error("the relay broker did not bind the same endpoint on reconnect")
+    }
+    opened.hello = next.hello
+    return next.client
+  }
+  opened.client = new CommandClient(opened.client, reconnect)
+  return opened
 }
 
 /** an `--as` claim's harness: --harness or $SCP_HARNESS, else the harness this shell's walk or environment shows, else cli */
@@ -428,21 +584,16 @@ export async function open(verb: string, values: Identity, cwd: string, bodyFrom
   const joined = !values.as && named && self.length ? membership(process.env, sessionKey(process.env, self.at(-1)!)) : {}
   const handle = "handle" in joined && joined.handle ? joined.handle : named ? localHandle(named) : undefined
   const harnessPid = self.length ? Number(/^pid:(\d+)/.exec(self.at(-1)!)?.[1]) : undefined
-  const thread = codexShell(process.env) ? process.env.CODEX_THREAD_ID : undefined
+  const codex = codexShell(process.env, here.harness)
+  const thread = codex ? process.env.CODEX_THREAD_ID : undefined
   const lineageClaim = keys.length ? { lineage: keys, ...(thread && CODEX_THREAD.test(thread) ? { harness_session: thread } : {}) } : {}
   const dir = relayDir()
   const tool = "the scp MCP tools (relay_*)"
-  let client = await connectShell(dir, tool)
-  /** the hello; a stopping broker's refusal is a lost connection: the broker is connected to again, within the connect budget, and asked once more */
-  const greet = async (params: Parameters<RelayClient["hello"]>[0]): Promise<HelloResult> => {
-    try {
-      return await client.hello(params)
-    } catch (error) {
-      if (!brokerStopping(error)) throw error
-      client.close()
-      client = await connectShell(dir, tool)
-      return client.hello(params)
-    }
+  let client: RelayClient | undefined
+  const greet = async (params: Hello): Promise<HelloResult> => {
+    const opened = await openCommand(() => connectShell(dir, tool, codex), params)
+    client = opened.client
+    return opened.hello
   }
   try {
     let bound: Bound | null
@@ -485,7 +636,7 @@ export async function open(verb: string, values: Identity, cwd: string, bodyFrom
       }
     }
     return {
-      client,
+      client: client!,
       me: hello.endpoint,
       broker: hello.broker,
       where: brokerLine(hello.broker),
@@ -495,7 +646,7 @@ export async function open(verb: string, values: Identity, cwd: string, bodyFrom
       limits: hello.limits ?? undefined,
     }
   } catch (error) {
-    client.close()
+    client?.close()
     if (unread && error instanceof RelayError && error.code === "unauthorized" && !brokerStopping(error))
       throw new RelayError(error.code, `${error.message}; ${PS_UNREAD}`, error.retryAfterS, error.detail)
     throw error

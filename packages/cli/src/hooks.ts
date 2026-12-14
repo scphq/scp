@@ -8,10 +8,15 @@ import {
   type Claim,
   type EndpointView,
   type Envelope,
+  type EventParams,
+  type InjectedParams,
+  type InjectionReceipt,
+  type InjectParams,
   LIMITS,
   PEEK,
   PREAMBLE,
   PREAMBLE_BRIEF,
+  type PromptedParams,
   RelayError,
   redactSecrets,
   shortId,
@@ -24,6 +29,7 @@ import {
 } from "@scp-dev/core"
 import {
   BrokerUnavailable,
+  readProcessKey,
   type ConnectRetry,
   connectBroker,
   type HelloResult,
@@ -247,7 +253,7 @@ function peekTurn(event: HookEvent, named: string, payload: Json): { role: "user
   return { role, text }
 }
 
-export interface HookOptions extends Pick<IdentityInput, "startOf" | "psTable" | "inferHarness" | "stateDir"> {
+export interface HookOptions extends Pick<IdentityInput, "readProcessKey" | "startOf" | "psTable" | "inferHarness" | "stateDir"> {
   env: Env
   cwd: string
   stdin: AsyncIterable<string | Uint8Array>
@@ -596,7 +602,7 @@ export function fitText(text: string, cap: { chars: number; lines: number }): st
   }
 }
 
-/** Formats harness replies; older Claude Code needs a blocking reason instead of Stop context, and its text is fitted to Claude Code's caps. Kimi continues a stop it is denied, with the reason as the next turn. */
+/** Formats harness replies; older Claude Code needs a blocking reason instead of Stop context, and its text is fitted to Claude Code's caps. Interactive Kimi continues a denied stop with the reason as the next turn. */
 export function hookReply(harness: string, kind: HookEvent["kind"], raw: string, unread = 0, continues = true): string {
   const claude = harness === "claude-code"
   const text = claude ? fitText(raw, kind === "stop" && !continues ? CLAUDE_CAPS.reason : CLAUDE_CAPS.context) : raw
@@ -745,7 +751,8 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
     if (!("value" in table)) table.value = readPsTable()
     return table.value
   }
-  if (hookFormat(harness, harness) === "claude-code" && unclaimedSpare(options.env, () => (options.psTable ?? psTable)()?.get(pid)?.args)) return
+  const harnessArgs = () => (options.psTable ?? psTable)()?.get(pid)?.args
+  if (hookFormat(harness, harness) === "claude-code" && unclaimedSpare(options.env, harnessArgs)) return
   const identify = (as: string | undefined) =>
     relayIdentity({
       ...(as ? { as } : {}),
@@ -762,6 +769,7 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
           ? {}
           : { inferHarness: (at: number) => harnessAt(at, (options.psTable ?? psTable)() ?? new Map(), options.env) }),
       startOf: () => started,
+      ...(!sub && options.readProcessKey ? { readProcessKey: options.readProcessKey } : {}),
       psTable: options.psTable ?? psTable,
     })
   let claim = identify("dark" in keyed ? undefined : keyed.handle)
@@ -770,12 +778,14 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   if (joined !== keyed) claim = identify(joined.handle)
   if (!validHandle(claim.handle)) return
   const format = hookFormat(claim.harness, harness)
-  if (joinsOnly(options.env, format, () => (options.psTable ?? psTable)()?.get(pid)?.args)) claim = { ...claim, join_only: true }
+  if (joinsOnly(options.env, format, harnessArgs)) claim = { ...claim, join_only: true }
   const transcript = "transcript_path" in payload ? payload.transcript_path : payload.transcriptPath
-  if (transcript === null && format === "codex" && appServer((options.psTable ?? psTable)()?.get(pid)?.args)) return
+  if (transcript === null && format === "codex" && appServer(harnessArgs())) return
   const named = eventName(asString(field(payload, "hook_event_name", "hookEventName")) ?? eventArg)
-  const ended = format === "kimi" ? payload.stop_hook_active !== true : format !== "agy" || payload.terminationReason === "NO_TOOL_CALL"
-  const stop = event.kind === "stop" && named === "stop" && ended
+  const stop =
+    event.kind === "stop" &&
+    named === "stop" &&
+    (format === "kimi" ? payload.stop_hook_active !== true : format !== "agy" || payload.terminationReason === "NO_TOOL_CALL")
   const counts = stop || (format === "opencode" && event.kind === "prompt")
   if (sub && !SUBAGENT_HARNESSES.has(format)) return
   const client = await options.connect(event.kind === "session_start", { ...hookRetry(options), env: options.env })
@@ -788,10 +798,18 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   }
   const inject = takes && !event.agent && (stop || injectsAt(format, event.kind)) && (options.remaining?.() ?? Number.POSITIVE_INFINITY) >= INJECT_MIN_MS
   try {
-    const posted: Promise<unknown>[] = [client.hello({ transient: true, claim })]
+    const binding = client.hello({ transient: true, claim })
+    // A strict older broker may need a second hello before it can accept events.
+    if (claim.process_key !== undefined && !(await binding.catch(() => undefined))) return
+    const posted: Promise<unknown>[] = [binding]
     const every = tldrEvery(options.env)
     const prompted =
-      event.kind === "prompt" && named === "userpromptsubmit" ? client.request<{ tldr?: boolean }>("prompted", every ? { tldr_every: every } : {}) : undefined
+      event.kind === "prompt" && named === "userpromptsubmit"
+        ? client.request<{ tldr?: boolean }>("prompted", {
+            ...(every ? { tldr_every: every } : {}),
+            ...(format === "kimi" && payload.is_steer === true && harnessSession ? { steer: true, session_id: harnessSession } : {}),
+          } satisfies PromptedParams)
+        : undefined
     if (prompted) posted.push(prompted)
     if (event.kind !== "prompt") {
       const session = event.agent ? undefined : asString(field(payload, "session_id", "sessionId"))
@@ -803,8 +821,9 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
           ...(event.summary ? { summary: event.summary } : {}),
           ...(event.agent ? { agent: event.agent } : {}),
           ...(session ? { session_id: session } : {}),
+          ...(format === "kimi" && named === "stop" && payload.stop_hook_active === true ? { stop_hook_active: true } : {}),
           ...(transcript ? { transcript_path: transcript } : {}),
-        }),
+        } satisfies EventParams),
       )
     }
     if (event.status) posted.push(client.request("status", { state: event.status }))
@@ -814,12 +833,13 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
     if (title) posted.push(client.request("title_infer", title))
     const launched = launchedSubagent(format, event, payload)
     if (launched) posted.push(client.request("subagent_title", launched))
-    const injected = inject
-      ? client.request<Injected>(
-          "inject",
-          counts ? { count: true, ...(stop ? { stop: true, directives: true, ...(blockStop ? { hold_unread: true } : {}) } : {}) } : {},
-        )
-      : undefined
+    const params: InjectParams = {
+      ...(counts ? { count: true } : {}),
+      ...(stop ? { stop: true, directives: true, ...(blockStop ? { hold_unread: true } : {}) } : {}),
+      ...(format === "kimi" ? { prompt_only: true, ...(stop && waits !== undefined ? { push_now: true } : {}) } : {}),
+    }
+    const offer = () => client.request<Injected>("inject", params)
+    const injected = !inject ? undefined : format === "kimi" && prompted ? prompted.then(offer, offer) : offer()
     const [result, hello] = await Promise.allSettled([injected, ...posted])
     const ended = async () => {
       if (stop && hello?.status === "fulfilled") await queueWake(client, claim, format, (hello.value as HelloResult).endpoint, options.env)
@@ -834,7 +854,9 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
       return tldr ? hookReply(format, event.kind, tldr) : undefined
     }
     const continues = !stop || format !== "claude-code" || stopContinues(claudeVersion(payload, options.env, options.stateDir ? () => "/" : undefined))
-    if (stop && !result.value.block) {
+    const immediate = stop && format === "kimi" && !result.value.block
+    if (immediate && !result.value.offered?.length) return
+    if (stop && !result.value.block && !immediate) {
       if (waits === undefined || !PUSHES.has(format) || !(result.value.workers || result.value.worker_unread) || result.value.pushes_left === 0) {
         await ended()
         return
@@ -848,9 +870,15 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
     const pointer = forced ? unreadPointer(blockStop ? result.value.unread - (directive?.read.length ?? 0) : 0, result.value.awaiting) : undefined
     const nudged = stop ? (result.value.nudge ?? []) : []
     const intro = !stop && result.value.intro ? introText(result.value.intro, result.value.intro_key) : undefined
-    const shown = stop || counts ? undefined : injectionText({ ...result.value, more: await moreNow(client, result.value) }, format !== "agy")
+    const shown = immediate
+      ? [...preambleLines(result.value.brief, fromParent(result.value.messages)), ...result.value.messages.map(wrapMessage), unreadPointer(result.value.more)]
+          .filter(Boolean)
+          .join("\n\n")
+      : stop || counts
+        ? undefined
+        : injectionText({ ...result.value, more: await moreNow(client, result.value) }, format !== "agy")
     const text = stop
-      ? [directive?.text, [pointer, nudgeText(nudged, result.value.nudge_more)].filter(Boolean).join("\n")].filter(Boolean).join("\n\n")
+      ? [shown, directive?.text, [pointer, nudgeText(nudged, result.value.nudge_more)].filter(Boolean).join("\n")].filter(Boolean).join("\n\n")
       : [intro, counts ? unreadPointer(result.value.unread, result.value.awaiting) : shown, tldr].filter(Boolean).join("\n\n")
     if (!text || (options.remaining?.() ?? Number.POSITIVE_INFINITY) < CONFIRM_MIN_MS) {
       await ended()
@@ -865,19 +893,21 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
           ? []
           : result.value.messages.flatMap((message) => (message.seq === undefined ? [] : [message.seq]))
       const full = directive ? directive.full : shown !== undefined && !result.value.brief && result.value.messages.length > 0
-      await client
-        .request("injected", {
-          seqs: directive && !PUSHES.has(format) ? [] : offered,
-          hold: result.value.hold,
-          ...(read.length ? { read } : {}),
-          ...(forced && (pointer || !directive) ? { stop: true } : {}),
-          ...(nudged.length ? { nudged: nudged.map((n) => n.seq) } : {}),
-          ...(directive ? { restated: directive.restated } : {}),
-          ...(full ? { preamble: true } : {}),
-          ...(intro ? { intro: true } : {}),
-          ...(event.kind === "tool" && DEFERS.has(format) ? { deferred: true } : {}),
-        })
-        .catch(() => {})
+      const confirmation: InjectionReceipt = {
+        seqs: directive && !PUSHES.has(format) ? [] : offered,
+        hold: result.value.hold,
+        ...(read.length ? { read } : {}),
+        ...(immediate ? { push: true } : {}),
+        ...(nudged.length ? { nudged: nudged.map((n) => n.seq) } : {}),
+        ...(directive ? { restated: directive.restated } : {}),
+        ...(full ? { preamble: true } : {}),
+      }
+      const held = forced && (pointer || !directive) ? { stop: true } : {}
+      const receipt: InjectedParams =
+        stop && format === "kimi"
+          ? { seqs: [], hold: null, ...held, ...(harnessSession ? { pending_stop: { session_id: harnessSession, ...confirmation } } : {}) }
+          : { ...confirmation, ...held, ...(intro ? { intro: true } : {}), ...(event.kind === "tool" && DEFERS.has(format) ? { deferred: true } : {}) }
+      await client.request("injected", receipt).catch(() => {})
     }
     return reply
   } finally {
@@ -925,6 +955,7 @@ async function wakeHook(harnessArg: string | undefined, payload: Json, waitS: nu
         ? {}
         : { inferHarness: (at: number) => harnessAt(at, psTable() ?? new Map(), options.env) }),
     startOf: () => started,
+    ...(options.readProcessKey ? { readProcessKey: options.readProcessKey } : {}),
     psTable,
   })
   const claim = joinsOnly(options.env, hookFormat(identity.harness, harness), () => psTable()?.get(pid)?.args) ? { ...identity, join_only: true } : identity
@@ -1168,6 +1199,7 @@ export async function relayHookCommand(args: string[], startDaemon: (dir: string
     else
       print(
         await runHook(args, {
+          ...(process.platform === "linux" ? { readProcessKey: (pid: number) => readProcessKey(pid, ends - Date.now()) } : {}),
           env: process.env,
           cwd: safeCwd(),
           stdin: Readable.from([stdin]),
@@ -1603,18 +1635,14 @@ export const AGY_HOOK_SET = "scp"
 
 /** one `[[hooks]]` table of Kimi's config.toml, which takes these three keys and a matcher only */
 export type KimiRule = { event: string; command: string; timeout: number }
-/** the longest timeout Kimi gives a hook, in seconds */
-const KIMI_TIMEOUT_MAX_S = 600
-export const KIMI_PUSH_WAIT_MAX_S = KIMI_TIMEOUT_MAX_S - PUSH_TIMEOUT_MARGIN_S
 
-/** Kimi awaits every hook and takes nothing from one after a tool, which so offers none; its stop's push wait is cut so its timeout stays within Kimi's 600 s. */
 export function kimiHookRules(options: { blockStop?: boolean; pushWait?: number } & HookLaunch = {}): KimiRule[] {
   const line = (...extra: string[]) => hookCommand(options, ["hook", "kimi", ...extra])
-  const stop = stopArgs({ ...options, pushWait: Math.min(options.pushWait ?? PUSH_WAIT_DEFAULT_S, KIMI_PUSH_WAIT_MAX_S) })
+  const stop = [...(options.blockStop ? [BLOCK_STOP] : []), ...(options.pushWait === 0 ? [PUSH_WAIT, "0"] : [])]
   return [
     ...["SessionStart", "UserPromptSubmit"].map((event) => ({ event, command: line(), timeout: HOOK_TIMEOUT_S })),
     { event: "PostToolUse", command: line(NO_INJECT), timeout: HOOK_TIMEOUT_S },
-    { event: "Stop", command: line(...stop.args), timeout: stop.timeout },
+    { event: "Stop", command: line(...stop), timeout: HOOK_TIMEOUT_S },
     { event: "SessionEnd", command: line(), timeout: 2 },
   ]
 }

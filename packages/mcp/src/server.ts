@@ -36,10 +36,12 @@ import { isAbsolute } from "node:path"
 import {
   type AskResult,
   brokerStopping,
+  checkBrokerReplay,
   type Claim,
   CLI_NAME,
   deliveryText,
   type EndpointView,
+  isBrokerRead,
   type LinkPending,
   type Envelope,
   LIMITS,
@@ -355,6 +357,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
             resume: token,
             ...(claim.session === undefined ? {} : { session: claim.session }),
             ...(claim.process === undefined ? {} : { process: claim.process }),
+            ...(claim.process_key === undefined ? {} : { process_key: claim.process_key }),
             ...(instance === undefined ? {} : { instance }),
             ...(instance === undefined || claim.harness_session === undefined ? {} : { harness_session: claim.harness_session }),
             ...(claim.cwd === undefined ? {} : { cwd: claim.cwd }),
@@ -410,7 +413,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
 
   function ensure(): Promise<RelayClient> {
     if (retired) return Promise.reject(new RelayError("superseded", retired))
-    if (client) {
+    if (client && !client.closed) {
       void advertise()
       return Promise.resolve(client)
     }
@@ -418,32 +421,38 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
     return connecting
   }
 
-  /** a broker call; a dropped connection, or one a stopping broker refused over, is reopened (resume, else the same claim) and the call tried once more */
+  /** A stopping broker still answers the connection's other calls before it closes it. */
+  function disconnect(first: RelayClient, refused: boolean) {
+    if (client !== first) return
+    client = undefined
+    if (!refused) return first.close()
+    const timer = setTimeout(() => {
+      retiring.delete(first)
+      first.close()
+    }, RETIRED_CLOSE_MS)
+    timer.unref?.()
+    retiring.set(first, timer)
+  }
+
   async function call<T>(method: string, params: object = {}): Promise<T> {
     const request = async (connection: RelayClient) => {
       const result = await connection.request<T>(method, params)
       if (method === "whoami" && connection === client) me = result as EndpointView
       return result
     }
-    const first = await ensure()
-    try {
-      return await request(first)
-    } catch (error) {
-      const refused = brokerStopping(error)
-      if ((error instanceof RelayError && !refused) || stopped) throw error
-      if (client === first) {
-        client = undefined
-        // a stopping broker still answers the connection's other calls before it closes it
-        if (refused) {
-          const timer = setTimeout(() => {
-            retiring.delete(first)
-            first.close()
-          }, RETIRED_CLOSE_MS)
-          timer.unref?.()
-          retiring.set(first, timer)
-        } else first.close()
+    let current = await ensure()
+    const endpoint = me?.id
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await request(current)
+      } catch (error) {
+        const refused = brokerStopping(error)
+        if (!(error instanceof RelayError) || refused) disconnect(current, refused)
+        checkBrokerReplay(method, params, error, attempt > 0 || stopped)
+        if (attempt || stopped) throw error
+        current = await ensure()
+        if (endpoint !== me?.id && !isBrokerRead(method, params)) throw new Error(`the relay endpoint changed while reconnecting for ${method}`)
       }
-      return request(await ensure())
     }
   }
 

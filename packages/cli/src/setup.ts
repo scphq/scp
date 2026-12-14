@@ -64,11 +64,14 @@ export const SETUP_HELP = `${CLI_NAME} setup [--cowork] [--write] [--no-hooks] [
   the ${CLI_NAME} PATH finds (by that path) or --bin, and installs the relay hooks at user scope (Muse's as a plugin). Prints
   the plan; --write applies it (each file backed up next to itself as <file>.bak-<time>, its mode kept), then checks
   each harness's own MCP listing. Rerunning changes nothing.
-  The hooks report activity and hand the model new messages after tools and with prompts; a stop names each request
-  not yet answered once, and is held while a require_reply request waits. --block-stop-on-unread also holds it while
-  messages are unread; without it a hooks file keeps the stop hook it has. ${CLI_NAME} spawn returns at once from an
-  agent's shell; while the workers it started run, a stop waits up to 600 s for their next message or handback (hooks
-  install --push-wait), so results arrive by themselves. --no-hooks mounts the MCP shim only.
+  The hooks report activity and hand the model new messages after tools and with prompts (with prompts only for Kimi).
+  A stop names each unanswered request once and is held while a require_reply request waits. --block-stop-on-unread
+  also holds it while messages are unread. Without it a hooks file keeps the stop hook it has. ${CLI_NAME} spawn returns
+  at once from an agent's shell. Claude Code, Codex, Grok and Muse can wait up to 600 s at a stop for worker messages
+  or handbacks (hooks install --push-wait). Only interactive Kimi sessions continue a held stop, once per turn.
+  In print mode (kimi -p), Kimi drops a denied stop. Messages arrive with the next prompt.
+  Kimi stops never wait for workers. The hook cannot tell the modes apart and a wait would hang kimi -p.
+  --no-hooks mounts the MCP shim only.
   --join auto (the default) puts every hooked session on the relay when it starts; --join manual keeps a session off it
   until it runs ${CLI_NAME} join <name> (or calls relay_join); saved in ~/.config/scp/config.json with --write.
   --engine auto uses a matching native hook client when installed; ts forces Node, native requires it.
@@ -213,6 +216,15 @@ export function mcpFile(harness: SetupHarness, env: Env): string {
 /** Kimi's data directory, which holds its config.toml and mcp.json */
 export function kimiHome(env: Env): string {
   return env.KIMI_CODE_HOME || join(home(env), ".kimi-code")
+}
+
+export function setupSkip(harness: SetupHarness, env: Env): string | undefined {
+  if (harness !== "kimi") return
+  const dir = kimiHome(env)
+  try {
+    if (statSync(dir).isDirectory()) return
+  } catch {}
+  return `skipped, no Kimi Code home at ${tilde(dir, env)}: if this \`kimi\` is Kimi Code, run it once and rerun setup (the Python kimi-cli is not supported).`
 }
 
 export function agySettingsFile(env: Env): string {
@@ -1373,7 +1385,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   else throw new RelayUsage(`${CLI_NAME} is not on PATH: pass --bin /absolute/path/to/${CLI_NAME} (the mounts then run that path)`)
   const found = detectHarnesses(env, which)
   const wanted = SETUP_HARNESSES.filter((harness) => options.harness === undefined || options.harness === harness)
-  const selected = wanted.filter((harness) => found.has(harness))
+  const detected = wanted.filter((harness) => found.has(harness))
   const missing = wanted.filter((harness) => !found.has(harness))
   out(`${CLI_NAME} setup${options.undo ? " --undo" : ""}: ${options.write ? "applying" : "dry run, nothing is written (add --write to apply)"}`)
   let hooks = options.hooks !== false
@@ -1441,7 +1453,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       )
     }
   }
-  out(`found: ${selected.map((harness) => `${harness} (${found.get(harness)})`).join(", ") || "none"}`)
+  out(`found: ${detected.map((harness) => `${harness} (${found.get(harness)})`).join(", ") || "none"}`)
   if (missing.length) out(`not installed: ${missing.join(", ")}`)
   const t3 = options.undo ? undefined : (deps.t3 ?? (() => detectT3(env, which)))()
   if (t3)
@@ -1450,6 +1462,11 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
     )
 
   const plan: Plan = { steps: [], lines: [], problems: 0, hooks: new Map() }
+  const selected = detected.filter((harness) => {
+    const skip = options.undo ? undefined : setupSkip(harness, env)
+    if (skip) note(plan, harness, skip)
+    return !skip
+  })
   const ctx: Ctx = {
     env,
     cwd: deps.cwd,
@@ -1484,7 +1501,8 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   }
   unresolved += plan.problems
   out("")
-  if (!plan.steps.length) out(options.undo ? "nothing to remove" : "everything is in place; nothing to do")
+  if (!selected.length && detected.length) out("no changes planned")
+  else if (!plan.steps.length) out(options.undo ? "nothing to remove" : "everything is in place; nothing to do")
   else if (!options.write) out(`${plan.steps.length} change${plan.steps.length === 1 ? "" : "s"} planned; rerun with --write to apply`)
   if (unresolved) out(`${unresolved} item${unresolved === 1 ? "" : "s"} marked ! ${options.write ? "need" : "will need"} a fix by hand or a rerun`)
   if (!options.write) return 0

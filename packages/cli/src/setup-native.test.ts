@@ -34,6 +34,7 @@ function home(installed: string[] = HARNESSES, cli: string | undefined = HELP) {
   const dir = join(root, `home-${homes++}`)
   mkdirSync(join(dir, "work", ".git"), { recursive: true })
   for (const name of installed) stub(dir, name)
+  if (installed.includes("kimi")) mkdirSync(join(dir, ".kimi-code"))
   if (cli !== undefined) put(join(dir, "bin", "swarm"), cli, 0o755)
   return dir
 }
@@ -470,6 +471,22 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
         ["setup", "--undo", "--write"],
       ])
     }
+  })
+
+  test("a kimi on PATH without a Kimi Code home gets one skip line and no files", () => {
+    const runs = [["setup"], ["setup", "--write"], ["setup", "--no-hooks", "--write"], ["setup", "--undo", "--write"]]
+    const steps = same((dir) => stub(dir, "kimi"), runs, { installed: [] })
+    for (const step of steps.slice(0, 3)) {
+      expect(step.code).toBe(0)
+      expect(step.stdout.split("\n").filter((line) => line.includes("skipped"))).toEqual([
+        "  skipped, no Kimi Code home at ~/.kimi-code: if this `kimi` is Kimi Code, run it once and rerun setup (the Python kimi-cli is not supported).",
+      ])
+      expect(step.stdout).toContain("no changes planned")
+      expect(step.stdout).not.toContain("everything is in place")
+      expect(step.stdout).not.toContain("kimi: configured")
+      expect(step.files).toEqual({})
+    }
+    expect(steps[3]!.stdout).not.toContain("skipped")
   })
 
   test("a directory at Kimi's config.toml reports the read error on both engines", () => {

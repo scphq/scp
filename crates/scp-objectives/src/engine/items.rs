@@ -13,8 +13,7 @@ use futures_util::future::BoxFuture;
 use indexmap::{IndexMap, IndexSet};
 use unicode_normalization::UnicodeNormalization;
 
-/// The failure of a native mapping's own work, which its savepoint rolled back: the mapping answers null. Any other
-/// failure is the savepoint's, and the host's transaction cannot go on.
+/// A savepoint rollback that answers null. A receipt reserves this marker for mapping refusals.
 const MAPPING_FAILED: &str = "the objective mapping failed";
 /// Rows a bulk change reads or writes per statement.
 const RELEASE_PAGE: i64 = 200;
@@ -80,6 +79,13 @@ impl Labels {
 pub(super) struct Side {
     pub labels: IndexSet<String>,
     pub initiatives: IndexSet<String>,
+}
+
+struct GrantReceipt<'a> {
+    scope: &'a str,
+    op_id: &'a str,
+    spent: i64,
+    inputs: String,
 }
 
 /// Where a release hands an agent's items.
@@ -2610,6 +2616,145 @@ impl Objectives {
         }
     }
 
+    /// Maps one authenticated spend under the host's binding. The host resolves the caller
+    /// and endpoints on every attempt. This entry owns its objectives transaction.
+    pub async fn map_grant_receipt(
+        &self,
+        scope: &str,
+        op_id: &str,
+        caller: &ObjCaller,
+        input: GrantInputs<'_>,
+    ) -> Res<Value> {
+        if self.host_transaction()? {
+            return Err(invalid("a grant receipt needs its own transaction"));
+        }
+        let receipt = GrantReceipt {
+            scope,
+            op_id,
+            spent: grant_spent(op_id).ok_or_else(|| invalid("invalid grant spend"))?,
+            inputs: input.stored()?,
+        };
+        let mut outbox = ObjOutbox::default();
+        let work = self.grant_receipt(receipt, caller, input, &mut outbox);
+        let (out, gate) = self.exclusive_held(true, Box::pin(work)).await;
+        if out.is_ok() {
+            self.enqueue(outbox);
+        }
+        drop(gate);
+        self.flush().await;
+        out
+    }
+
+    async fn grant_receipt(
+        &self,
+        receipt: GrantReceipt<'_>,
+        caller: &ObjCaller,
+        input: GrantInputs<'_>,
+        outbox: &mut ObjOutbox,
+    ) -> Res<Value> {
+        let GrantReceipt {
+            scope,
+            op_id,
+            spent,
+            inputs,
+        } = receipt;
+        let expires = spent + IDEMPOTENCY_MS;
+        let reserved = sql::one(
+            self.sql(),
+            "INSERT INTO obj_grant_receipts (scope, op_id, inputs, answer, expires_at) VALUES (?, ?, ?, '{}', ?) ON CONFLICT (scope, op_id) DO NOTHING RETURNING op_id",
+            &sql_args![scope, op_id, &inputs, expires],
+        )
+        .await?;
+        let now = self.host.now();
+        if spent > now.saturating_add(300_000) {
+            return Err(invalid("grant spend is in the future"));
+        }
+        self.sql
+            .all(
+                "DELETE FROM obj_grant_receipts WHERE expires_at <= ?",
+                &sql_args![now],
+            )
+            .await?;
+        if expires <= now {
+            return Ok(json!({ "mapping": null }));
+        }
+        if reserved.is_none() {
+            let seen = sql::one(
+                self.sql(),
+                "SELECT inputs, answer FROM obj_grant_receipts WHERE scope = ? AND op_id = ?",
+                &sql_args![scope, op_id],
+            )
+            .await?
+            .ok_or_else(|| gone("grant receipt"))?;
+            if seen.str("inputs")? != inputs {
+                return Err(invalid("op_id was already used for a different grant"));
+            }
+            let answer: Value = serde_json::from_str(&seen.str("answer")?)
+                .map_err(|e| sql::storage(format!("grant receipt answer: {e}")))?;
+            if answer.get("mapping") == Some(&Value::Null) {
+                return Ok(answer);
+            }
+            let id = answer["mapping"]["item"]
+                .as_str()
+                .ok_or_else(|| sql::storage("invalid grant receipt answer"))?;
+            let child = ObjCaller {
+                principal: input.child.to_owned(),
+                kind: ObjCallerKind::Agent,
+                steward: false,
+                read_only: false,
+            };
+            if let Some(item) = self.item_row(id).await?
+                && let Some(space) = self.space_by_id(&item.space).await?
+                && self.role_of(caller, &space).await?.is_some()
+                && self.role_of(&child, &space).await?.is_some()
+            {
+                return Ok(answer);
+            }
+            return Ok(json!({ "mapping": null }));
+        }
+
+        let mut ctx = Ctx::new(caller.clone());
+        ctx.in_tx = true;
+        let mapped = self
+            .sql
+            .transaction(Box::pin(async {
+                let mapping = self
+                    .map_objective_run(
+                        &mut ctx,
+                        input.child,
+                        input.objective,
+                        input.title,
+                        input.granter_item,
+                    )
+                    .await?;
+                if mapping.is_null() {
+                    return Err(err(ErrorCode::Unavailable, MAPPING_FAILED));
+                }
+                Ok(mapping)
+            }))
+            .await;
+        let answer = match mapped {
+            Ok(mapping) => json!({ "endpoint": input.child, "mapping": mapping }),
+            Err(e) if e.code == ErrorCode::Unavailable && e.message == MAPPING_FAILED => {
+                json!({ "mapping": null })
+            }
+            Err(e) => return Err(e),
+        };
+        sql::one(
+            self.sql(),
+            "UPDATE obj_grant_receipts SET answer = ? WHERE scope = ? AND op_id = ? RETURNING op_id",
+            &sql_args![answer.to_string(), scope, op_id],
+        )
+        .await?
+        .ok_or_else(|| gone("grant receipt"))?;
+        if !answer["mapping"].is_null() {
+            self.deliver(&mut ctx).await?;
+            self.stage(&ctx);
+            *outbox = ctx.outbox();
+        }
+        Ok(answer)
+    }
+
     pub(crate) async fn map_objective_run(
         &self,
         ctx: &mut Ctx,
@@ -2623,7 +2768,7 @@ impl Objectives {
             .await
         {
             Ok(v) => Ok(v),
-            Err(e) if sql::is_storage(&e) => Err(e),
+            Err(e) if e.code == ErrorCode::Unavailable => Err(e),
             Err(_) => Ok(Value::Null),
         }
     }

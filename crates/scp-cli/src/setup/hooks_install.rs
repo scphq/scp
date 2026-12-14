@@ -3,9 +3,9 @@
 
 use super::files::{read_bytes, read_text};
 use super::hook_cmd::{
-    AGY_HOOK_SET, AGY_UNVERIFIED, BLOCK_STOP, HookLaunch, HookOptions, KIMI_PUSH_WAIT_MAX_S,
-    PUSH_WAIT, PUSH_WAIT_DEFAULT_S, agy_hook_set, has_our_hooks, hook_entries, kimi_hook_rules,
-    merge_hooks, muse_plugin, opencode_plugin, shell_quote,
+    AGY_HOOK_SET, AGY_UNVERIFIED, BLOCK_STOP, HookLaunch, HookOptions, PUSH_WAIT,
+    PUSH_WAIT_DEFAULT_S, agy_hook_set, has_our_hooks, hook_entries, kimi_hook_rules, merge_hooks,
+    muse_plugin, opencode_plugin, shell_quote,
 };
 use super::kimi::kimi_hooks_toml;
 use crate::fleet::json::Json;
@@ -627,11 +627,6 @@ fn injection_notes(
     } else {
         format!("{stop}; add {BLOCK_STOP} to also hold it while messages are unread")
     };
-    let wait = if harness == "kimi" {
-        wait.min(KIMI_PUSH_WAIT_MAX_S)
-    } else {
-        wait
-    };
     let pushed = if wait > 0 {
         format!(
             "while workers you started with {CLI_NAME} spawn still run, a stop waits up to {wait} s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; {PUSH_WAIT} 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it"
@@ -668,10 +663,10 @@ fn injection_notes(
             ),
         ],
         "kimi" => vec![
-            format!(
-                "Kimi takes context from a prompt hook only, so new relay messages reach the model with each prompt, not after tools; {held}"
-            ),
-            format!("{pushed}; Kimi continues a held stop once a turn"),
+            "Only interactive Kimi sessions continue a held stop, once per turn.".into(),
+            held,
+            "In print mode (kimi -p), Kimi drops a denied stop. Messages arrive with the next prompt.".into(),
+            "Kimi stops never wait for running workers. The hook cannot tell the modes apart and a wait would hang kimi -p.".into(),
         ],
         _ => vec![
             format!(

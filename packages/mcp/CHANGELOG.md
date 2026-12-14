@@ -1,5 +1,21 @@
 # @scp-dev/mcp
 
+## 0.7.2
+
+### Patch Changes
+
+- ff1ea2b: Bun loaded TypeScript sources from npm, so `@scp-dev/broker` failed under Bun starting in 0.8.0 with `Cannot find module '../../spec/schema/broker/hook-env.json'`. This also broke `swarm` under Bun starting with `@scp-dev/cli` 0.13.0. The published packages now load their built files from `dist` on every runtime and no longer ship `src`.
+- a2eb55a: Claude Code sessions keep their address and inbox wake across broker restarts. After repair, messages sent to the former address also reach the session.
+- Updated dependencies [755ed47]
+- Updated dependencies [6e223bd]
+- Updated dependencies [b43bc68]
+- Updated dependencies [6c9d032]
+- Updated dependencies [ff1ea2b]
+- Updated dependencies [a2eb55a]
+- Updated dependencies [ed2ddbd]
+  - @scp-dev/broker@0.18.0
+  - @scp-dev/core@0.25.0
+
 ## 0.7.1
 
 ### Patch Changes
