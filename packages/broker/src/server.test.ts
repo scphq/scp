@@ -2037,3 +2037,250 @@ describe("broker, spawn bindings and ended asks", () => {
     expect(offline.ended).toBeUndefined()
   }, 30_000)
 })
+
+test("hello retries a hinted claim or resume just once and only on invalid_params", async () => {
+  const root = mkdtempSync(join(tmpdir(), "hello-"))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+  const path = socketPath(root)
+  const seen: Hello[] = []
+  let refusal: string | undefined
+  const server = new Server((socket) => {
+    const reader = new LineReader(4096)
+    socket.on("data", (chunk: Buffer) => {
+      for (const line of reader.push(chunk).lines) {
+        const { id, method, params } = JSON.parse(line)
+        expect(method).toBe("hello")
+        seen.push(params)
+        const code = refusal ?? (params.process_key || params.claim?.process_key ? "invalid_params" : undefined)
+        const reply = code
+          ? { error: { code: code === "invalid_params" ? -32602 : -32000, message: "refused", data: { code } } }
+          : { result: { endpoint: { id: "tool" } } }
+        socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...reply })}\n`)
+      }
+    })
+  })
+  await new Promise<void>((resolve, reject) => server.once("error", reject).listen(path, resolve))
+  cleanups.push(() => {
+    server.close()
+  })
+  const client = await RelayClient.connect(path)
+  cleanups.push(() => client.close())
+  const process = "pid:42:Mon-Jan-1-02:00:00-2024"
+  const keys = { process, session: process }
+  const hint = { process_key: "pid:42:u1704067200" }
+  const claim = { harness: "claude-code", handle: "tool", ...keys }
+  const resume = { resume: "token", instance: "shim", ...keys }
+  for (const [hinted, plain] of [
+    [
+      { transient: true, claim: { ...claim, ...hint }, join: { handle: "tool" } },
+      { transient: true, claim, join: { handle: "tool" } },
+    ],
+    [{ ...resume, ...hint }, resume],
+  ] as const) {
+    const original = structuredClone(hinted)
+    refusal = undefined
+    expect((await client.hello(hinted)).endpoint?.id).toBe("tool")
+    const wire = { protocol: "scp/1", capabilities: ["local_addresses"] }
+    expect(seen.splice(0)).toEqual([
+      { ...wire, ...original },
+      { ...wire, ...plain },
+    ])
+    expect(hinted).toEqual(original)
+    refusal = "unauthorized"
+    expect(await code(client.hello(hinted))).toBe(refusal)
+    expect(seen.splice(0)).toHaveLength(1)
+    refusal = "invalid_params"
+    expect(await code(client.hello(plain))).toBe(refusal)
+    expect(seen.splice(0)).toHaveLength(1)
+    expect(await code(client.hello(hinted))).toBe(refusal)
+    expect(seen.splice(0)).toHaveLength(2)
+  }
+})
+
+test("hello rejects malformed process hints on both claim and token resume, releasing the binding gate", async () => {
+  const { broker } = await setup()
+  const { hello } = await agent(broker, "tool")
+  const client = await RelayClient.connect(broker.socket)
+  cleanups.push(() => client.close())
+  const full = "pid:42:Mon-Jan-1-02:00:00-2024"
+  for (const process_key of [
+    null,
+    42,
+    "pid:42:u01",
+    "pid:43:u1",
+    "pid:42:u253402300800",
+    "pid:42:u1\n",
+    "pid:42:bf5lxx1zz5pnorynqglhzmsp34-0",
+    "pid:42:b0000000000000000000000000-3w5e11264sgsg",
+    process.platform === "linux" ? "pid:42:u1" : "pid:42:b0000000000000000000000001-10",
+  ]) {
+    const keys = { process: full, process_key }
+    for (const params of [{ claim: { harness: "claude-code", ...keys } }, { resume: hello.token, ...keys }])
+      expect(await code(client.request("hello", { protocol: "scp/1", ...params }))).toBe("invalid_params")
+  }
+  expect((await client.hello({ resume: hello.token! })).endpoint?.id).toBe(hello.endpoint!.id)
+})
+
+test("a resume with an unverified process does not become a surface of the token owner's process", async () => {
+  const { broker } = await setup()
+  const connect = async () => {
+    const client = await RelayClient.connect(broker.socket)
+    cleanups.push(() => client.close())
+    return client
+  }
+  const claim = { harness: "claude-code", handle: "tool", process: "pid:42:owner", session: "env:team", harness_session: "one" }
+  const original = await (await connect()).hello({ instance: "first", claim })
+  const foreign = await connect()
+  await foreign.hello({ resume: original.token!, process: "pid:43:other", instance: "foreign", harness_session: "one" })
+  const next = await (await connect()).hello({ instance: "next", claim })
+  expect(next.endpoint?.id).toBe(original.endpoint!.id)
+  expect(await foreign.request("whoami")).toMatchObject({ id: original.endpoint!.id })
+})
+
+test("pipelined hello, event and status use the confirmed local binding", async () => {
+  const { broker } = await setup()
+  const { ProcessReader } = await import("./process-key")
+  const pid = process.pid
+  const key = process.platform === "linux" ? `pid:${pid}:b0000000000000000000000001-10` : `pid:${pid}:u1704067200`
+  const observed = { pid, key, seconds: 1704067200 }
+  const sample = spyOn(ProcessReader.prototype, "sample").mockImplementation(async () => {
+    await Bun.sleep(5)
+    return new Map([[pid, observed]])
+  })
+  cleanups.push(() => {
+    sample.mockRestore()
+  })
+  const a = `pid:${pid}:Mon-Jan-1-02:00:00-2024`
+  const b = `pid:${pid}:Mon-Jan-1-01:00:00-2024`
+  const tool = await RelayClient.connect(broker.socket)
+  const hook = await RelayClient.connect(broker.socket)
+  cleanups.push(() => {
+    tool.close()
+    hook.close()
+  })
+  const claim = { harness: "claude-code", handle: "tool", process: a, session: a }
+  const hello = await tool.hello({ claim })
+  const id = hello.endpoint!.id
+  const [joined] = await Promise.all([
+    hook.hello({ transient: true, claim: { ...claim, process: b, session: b } }),
+    hook.request("event", { kind: "stop", session_id: "one" }),
+    hook.request("status", { state: "working" }),
+  ])
+  expect(joined.endpoint?.id).toBe(id)
+  expect(broker.core.processOf(id)).toBe(a)
+  expect(broker.core.whoami(id).status?.state).toBe("working")
+  const exact = await RelayClient.connect(broker.socket)
+  cleanups.push(() => exact.close())
+  sample.mockClear()
+  expect((await exact.hello({ transient: true, claim })).endpoint?.id).toBe(id)
+  expect(sample).not.toHaveBeenCalled()
+})
+
+test("macOS shares a pending and cached observation across different caller spellings", async () => {
+  const { broker } = await setup()
+  const { ProcessReader } = await import("./process-key")
+  const pid = process.pid
+  const key = process.platform === "linux" ? `pid:${pid}:b0000000000000000000000001-10` : `pid:${pid}:u1704067200`
+  const rows = new Map([[pid, { pid, key, seconds: 1704067200 }]])
+  const gate = Promise.withResolvers<void>()
+  let reads = 0
+  const reader = new ProcessReader("darwin", async () => {
+    reads++
+    await gate.promise
+    return rows
+  })
+  const read = reader.sample.bind(reader)
+  let arrivals = 0
+  const sample = spyOn(ProcessReader.prototype, "sample").mockImplementation((...args) => {
+    if (args[1]) return Promise.resolve(rows)
+    if (++arrivals === 2) gate.resolve()
+    return read(...args)
+  })
+  cleanups.push(() => {
+    sample.mockRestore()
+  })
+  const claim = (hour: string) => {
+    const process = `pid:${pid}:Mon-Jan-1-${hour}:00:00-2024`
+    return { harness: "claude-code", handle: "tool", process, session: process }
+  }
+  const id = broker.core.joinSession(claim("02")).id
+  const contact = async (hour: string) => {
+    const client = await RelayClient.connect(broker.socket)
+    cleanups.push(() => client.close())
+    return (await client.hello({ transient: true, claim: { ...claim(hour), join_only: true } })).endpoint?.id
+  }
+  const tool = await RelayClient.connect(broker.socket)
+  cleanups.push(() => tool.close())
+  const [opened, joined] = await Promise.all([tool.hello({ instance: "mcp", claim: claim("01") }), contact("03")])
+  expect(opened.endpoint?.id).toBe(id)
+  expect(joined).toBe(id)
+  expect(await contact("04")).toBe(id)
+  expect(reads).toBe(1)
+})
+
+test("a hint-less hook cannot use a cached macOS start to join a legacy row after PID reuse", async () => {
+  const { ProcessReader } = await import("./process-key")
+  const pid = process.pid
+  let seconds = 1704067200
+  const { broker } = await setup({ now: () => (seconds + 1) * 1000 })
+  const reader = new ProcessReader("darwin", async () => new Map([[pid, { pid, seconds, key: `pid:${pid}:u${seconds}` }]]))
+  const read = reader.sample.bind(reader)
+  await read([pid])
+  const a = `pid:${pid}:Mon-Jan-1-02:00:00-2024`
+  const b = `pid:${pid}:Mon-Jan-1-01:00:00-2024`
+  const claim = { harness: "claude-code", handle: "tool", process: a, session: a }
+  const old = broker.core.joinSession(claim).id
+  seconds += 900
+  const sample = spyOn(ProcessReader.prototype, "sample").mockImplementation(read)
+  cleanups.push(() => {
+    sample.mockRestore()
+  })
+  const client = await RelayClient.connect(broker.socket)
+  cleanups.push(() => client.close())
+  const hello = client.hello({ transient: true, claim: { ...claim, process: b, session: b, join_only: true } })
+  expect(await code(hello)).toBe("not_found")
+  expect(broker.core.processOf(old)).toBe(a)
+})
+
+test("repair discards an observation that changed before binding", async () => {
+  const { broker } = await setup()
+  const { ProcessReader } = await import("./process-key")
+  const pid = process.pid
+  const key = process.platform === "linux" ? `pid:${pid}:b0000000000000000000000001-10` : `pid:${pid}:u1704067200`
+  const a = `pid:${pid}:Mon-Jan-1-02:00:00-2024`
+  const b = `pid:${pid}:Mon-Jan-1-01:00:00-2024`
+  const claim = { harness: "claude-code", handle: "hook", process: b, session: b, harness_session: "one" }
+  const tool = broker.core.claim({ ...claim, handle: "tool", process: a, session: a }).endpoint.id
+  const hook = broker.core.joinSession(claim).id
+  for (const id of [tool, hook]) broker.core.event(id, { kind: "stop", session_id: "one" })
+  let changed = true
+  const sample = spyOn(ProcessReader.prototype, "sample").mockImplementation(
+    async (_pids, fresh) => new Map([[pid, { pid, key, seconds: fresh && changed ? 1704067201 : 1704067200 }]]),
+  )
+  cleanups.push(() => {
+    sample.mockRestore()
+  })
+  const contact = async () => {
+    const client = await RelayClient.connect(broker.socket)
+    cleanups.push(() => client.close())
+    expect((await client.hello({ transient: true, claim })).endpoint?.id).toBe(hook)
+  }
+  await contact()
+  expect(sample.mock.calls.map((args) => args[1])).toEqual([false, true])
+  expect(broker.core.processOf(tool)).toBe(a)
+  changed = false
+  const rules = (id: string, value: string) => broker.core.rulesSet({ kind: "endpoint", id, auth: "session" }, { in: [value] })
+  rules(tool, "ep:foo")
+  rules(hook, "ep:bar")
+  sample.mockClear()
+  await contact()
+  expect(sample.mock.calls.map((args) => args[1])).toEqual(process.platform === "linux" ? [false, true] : [false])
+  expect(broker.core.processOf(tool)).toBe(a)
+
+  rules(hook, "ep:foo")
+  sample.mockClear()
+  await contact()
+  expect(sample.mock.calls.map((args) => args[1])).toEqual([false, true])
+  expect(broker.core.processOf(tool)).toBeNull()
+  expect(broker.core.processOf(hook)).toBe(b)
+})

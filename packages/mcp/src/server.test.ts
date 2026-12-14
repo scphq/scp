@@ -671,9 +671,10 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
   )
 
   test.skipIf(native)("resume forwards bound keys", async () => {
-    const keys = { session: "env:bound", process: `pid:${process.pid}:bound` }
+    const hint = process.platform === "linux" ? `pid:${process.pid}:b0000000000000000000000001-10` : `pid:${process.pid}:u1`
+    const keys = { session: "env:bound", process: `pid:${process.pid}:bound`, process_key: hint }
     const surface = { instance: "surface", harness_session: "harness-id" }
-    for (const mode of ["surface", "thread", "plain"]) {
+    for (const mode of ["surface", "thread", "plain", "deferred"]) {
       const handle = `bound-${mode}`
       const clients: RelayClient[] = []
       const hellos: object[] = []
@@ -700,6 +701,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
       })
       try {
         expect(textOf(await s.call("relay_whoami"))).toContain(`local/${handle}`)
+        if (mode === "surface" || mode === "deferred") expect(hellos[0]).toMatchObject({ claim: keys })
         clients[0]!.close()
         expect(textOf(await s.call("relay_whoami"))).toContain(`local/${handle}`)
         expect(hellos[1]).toEqual({
@@ -707,7 +709,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
           capabilities: [LOCAL_ADDRESSES],
           resume: expect.stringMatching(/^kre_/),
           ...(mode === "thread" ? { session: thread.session, process: thread.process } : { cwd: "/work/proj" }),
-          ...(mode === "surface" ? { ...keys, ...surface } : {}),
+          ...(mode === "surface" ? { ...keys, ...surface } : mode === "deferred" ? keys : {}),
         })
         clients[1]!.close()
         expect(textOf(await s.call("relay_whoami"))).toContain(BROKER_STOPPING)

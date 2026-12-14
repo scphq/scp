@@ -52,6 +52,7 @@ import {
   type StopWaitResult,
   stripControl,
   type Surface,
+  type ProcessObservation,
   type SessionPresence,
   type SessionProbe,
   type Wake,
@@ -64,6 +65,7 @@ import { type Deliver, type JudgeClientFactory, JudgeGate } from "./judge-gate"
 import { ownsBrokerLock, releaseBrokerLock, sameFile, takeBrokerLock } from "./lock"
 import { encodeLine, LineReader, LineWriter, MAX_LINE } from "./ndjson"
 import { accountHome, accountHomeVerified, policyPath as defaultPolicyPath, privateDir, shortHostname, socketPath } from "./paths"
+import { ProcessReader } from "./process-key"
 import { runnerService } from "./runners"
 import { writeSessionMarker } from "./sessions"
 import { Conn } from "./socket"
@@ -189,8 +191,13 @@ interface Connection {
   ticket?: string
   /** a hook's connection: it posts activity and status, and never counts as connected */
   transient?: boolean
-  /** a hook connection's harness process key, from its claim */
+  /** The admitted binding and the original hook claim, kept separately across repairs. */
   process?: string
+  caller?: string
+  callerSession?: string
+  processKey?: string
+  binding?: Promise<void>
+  hookDeadline?: number
   harnessSession?: string
   sessionHook?: boolean
   /** a one-shot CLI command's connection: its comings and goings are not fleet presence events */
@@ -442,6 +449,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   let wakers: Wakers | null = null
   let listener!: Server
   const hookProcesses = new AsyncLocalStorage<Map<number, string | null>>()
+  const reader = new ProcessReader(process.platform, undefined, undefined, Date.now, (pid) => starts?.byPid.get(pid))
+  const observations = new AsyncLocalStorage<{ rows: Map<number, ProcessObservation>; confirmed?: number }>()
   /** the side chat launchers this broker started, by chat */
   const objChats = new Map<string | Reservation, ChildProcess>()
   const chatClock = options.chatClock ?? monotonic
@@ -478,6 +487,12 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       ...compact({ hostWriteFails: testHook(options.env ?? process.env, "SCP_TEST_HOST_WRITE_FAILS") }),
       ...compact({ historicAfterS: options.historicAfterS ?? historicAfter((options.env ?? process.env).SCP_HISTORIC_AFTER_S) }),
       alive: running,
+      processPlatform: process.platform,
+      observeProcess: (pid, purpose) => {
+        const prepared = observations.getStore()
+        if (purpose === "confirm" && prepared?.confirmed !== pid) return
+        return prepared?.rows.get(pid) ?? (purpose === "liveness" ? reader.liveness(pid) : undefined)
+      },
       startOf: (pid, expected) => {
         const supplied = hookProcesses.getStore()
         return supplied ? (supplied.get(pid) ?? undefined) : (options.startOf ?? startedAt)(pid, expected)
@@ -1001,15 +1016,34 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   function sessionOperation<T extends { endpoint: EndpointView }>(run: (probe: SessionProbe) => T) {
     const offline: Conn<Connection>[] = []
-    const result = core.sessionOperation(sessionPresence, run, (visibleTo) => {
-      for (const s of connections) {
-        if (!s.data.watching || s.data.closed) continue
-        const viewer = viewerOf(s)
-        if (viewer === undefined || visibleTo(viewer)) offline.push(s)
+    let binding!: SessionProbe
+    const result = core.sessionOperation(
+      sessionPresence,
+      (probe) => {
+        binding = probe
+        return run(probe)
+      },
+      (visibleTo) => {
+        for (const s of connections) {
+          if (!s.data.watching || s.data.closed) continue
+          const viewer = viewerOf(s)
+          if (viewer === undefined || visibleTo(viewer)) offline.push(s)
+        }
+      },
+    )
+    const align = (id: string, from: string, to: string) => {
+      for (const { data } of connections) {
+        if (data.endpoint !== id) continue
+        if (data.process === from) data.process = to
+        if (data.surface?.process === from) data.surface.process = to
       }
-    })
+    }
+    if (binding.aligned) align(binding.aligned.id, binding.aligned.from, binding.aligned.to)
     if (result.merge) {
       const { retired, from, survivor, session } = result.merge
+      const prior = binding.attempt?.before.find((row) => row.id === retired)?.process
+      const accepted = core.processOf(survivor)
+      if (prior && accepted && prior !== accepted) align(retired, prior, accepted)
       for (const { data } of connections) {
         if (data.endpoint === retired) data.endpoint = survivor
         if (data.lineage === retired) data.lineage = survivor
@@ -1025,7 +1059,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       subagentsMoved(survivor)
       bridge?.resync()
     }
-    return result
+    return { ...result, admitted: result.merge ? core.processOf(result.merge.survivor) : binding.admitted?.process }
   }
 
   /** the tool surfaces other connections than `s` hold `endpoint` with */
@@ -1426,6 +1460,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   async function internalHookClient(params: HookParams): Promise<RelayClient> {
     const state: Connection = {
+      hookDeadline: params.ends,
       reader: new LineReader(MAX_LINE),
       writer: new LineWriter(),
       observer: false,
@@ -1454,6 +1489,68 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
 
   async function dispatch(s: Conn<Connection>, method: string, params: Record<string, unknown>): Promise<unknown> {
+    const prior = s.data.binding
+    const gate = method === "hello" || method === "event" ? Promise.withResolvers<void>() : undefined
+    if (gate) s.data.binding = gate.promise
+    try {
+      if (prior) await prior
+      return await prepare(s, method, params)
+    } finally {
+      if (gate) {
+        if (s.data.binding === gate.promise) delete s.data.binding
+        gate.resolve()
+      }
+    }
+  }
+
+  async function prepare(s: Conn<Connection>, method: string, params: Record<string, unknown>): Promise<unknown> {
+    const { data } = s
+    const endpoint = data.endpoint
+    const valid = () => {
+      if (data.closed || data.endpoint !== endpoint) throw new RelayError("unauthorized", "connection changed during process verification")
+    }
+    valid()
+    const run = () => dispatchNow(s, method, params)
+    if ((method === "list" && params.contacts !== true) || method === "peers") {
+      if (!data.observer && !endpoint) return await run()
+      const plan = core.discoveryPlan()
+      if (!plan.size) return await run()
+      const rows = await reader.sample([...plan.keys()], false, data.hookDeadline)
+      valid()
+      const current = core.discoveryPlan()
+      for (const pid of rows.keys()) if (current.get(pid) !== plan.get(pid)) rows.delete(pid)
+      return await observations.run({ rows }, run)
+    }
+    let plan: ReturnType<FederatedCore["processPlan"]>
+    if (method === "hello") {
+      const claim = params.claim as Claim | undefined
+      core.checkProcessHint(claim?.process, claim?.process_key)
+      core.checkProcessHint(params.process, params.process_key)
+      if (typeof params.resume === "string") plan = core.processPlan(params.process, { token: params.resume, hint: params.process_key })
+      else if (claim?.harness === "claude-code" && !claim.exact && !claim.ticket && !claim.subagent && !params.observe && !params.human)
+        plan = core.processPlan(claim.process, { hint: claim.process_key })
+    } else if (method === "event" && data.sessionHook && endpoint && (data.caller !== data.process || (!params.agent && params.kind !== "session_end"))) {
+      plan = core.processPlan(data.caller, { endpoint, hint: data.processKey })
+    }
+    if (!plan) return await run()
+    const { pid } = plan
+    const rows = await reader.sample([pid], false, data.hookDeadline)
+    valid()
+    const first = rows.get(pid)
+    const hookKey = method === "event" ? data.process : params.transient === true ? (params.claim as Claim | undefined)?.session : undefined
+    const confirm =
+      !!first &&
+      (plan.checkAge || (plan.stored && plan.stored !== first.key) || (plan.merge && (!hookKey || core.hookMayRepair(first, hookKey, sessionPresence()))))
+    if (first && (confirm || process.platform === "linux")) {
+      const confirmed = (await reader.sample([pid], true, data.hookDeadline)).get(pid)
+      if (confirmed?.key !== first.key || confirmed.seconds !== first.seconds || confirmed.pid !== first.pid) rows.delete(pid)
+    }
+    valid()
+    if (data.hookDeadline !== undefined && Date.now() >= data.hookDeadline) rows.clear()
+    return await observations.run({ rows, ...(confirm ? { confirmed: pid } : {}) }, run)
+  }
+
+  async function dispatchNow(s: Conn<Connection>, method: string, params: Record<string, unknown>): Promise<unknown> {
     if (method === "hello") {
       if (s.data.endpoint || s.data.observer) throw new RelayError("invalid_params", "hello was already called on this connection")
       s.data.legacy = !(Array.isArray(params.capabilities) && params.capabilities.includes(LOCAL_ADDRESSES))
@@ -1470,7 +1567,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const before = join === undefined ? core.claimViews(params.claim) : new Map(core.list({ all: true }).map((view) => [view.id, view]))
         let joinedOff: { from: string; retired: string } | undefined
         const claim = (params.claim ?? {}) as Claim
-        const { endpoint, subagent, created, rehomed, handedOff, merge } = sessionOperation((probe) =>
+        const { endpoint, subagent, created, rehomed, handedOff, merge, admitted } = sessionOperation((probe) =>
           join === undefined
             ? core.claim(claim, { transient: true, probe })
             : {
@@ -1493,7 +1590,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         s.data.endpoint = endpoint.id
         s.data.transient = true
         const key = (params.claim as Claim | undefined)?.process
-        if (typeof key === "string") s.data.process = key
+        if (typeof key === "string") {
+          s.data.caller = key
+          s.data.process = admitted ?? key
+        }
+        if (typeof claim.session === "string") s.data.callerSession = claim.session
+        if (typeof claim.process_key === "string") s.data.processKey = claim.process_key
+        if (typeof claim.harness_session === "string") s.data.harnessSession = claim.harness_session
         const was = before.get(endpoint.id)?.address
         if (join !== undefined && !merge) membership(endpoint, core.sessionOf(endpoint.id), true, was?.slice(was.lastIndexOf("/") + 1))
         if (rehomed) membership(endpoint, core.sessionOf(endpoint.id), true, rehomed.from)
@@ -1564,10 +1667,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         params.resume === undefined ? core.claimViews(params.human === true ? undefined : params.claim, params.human === true) : new Map<string, EndpointView>()
       if (typeof params.resume === "string") {
         const token = params.resume
-        endpoint = sessionOperation((probe) => ({ endpoint: core.resume(token, params, probe) })).endpoint
+        const resumed = sessionOperation((probe) => ({ endpoint: core.resume(token, params, probe) }))
+        endpoint = resumed.endpoint
         if (typeof params.harness_session === "string") s.data.harnessSession = params.harness_session
         if (instance !== undefined && endpoint.kind === "agent")
-          surface = { process: core.processOf(endpoint.id), harness_session: typeof params.harness_session === "string" ? params.harness_session : null }
+          surface = {
+            process: resumed.admitted ?? (typeof params.process === "string" ? params.process : core.processOf(endpoint.id)),
+            harness_session: typeof params.harness_session === "string" ? params.harness_session : null,
+          }
       } else if (params.human === true) {
         s.data.tty = params.tty === true
         endpoint = core.claimHuman(s.data.tty)
@@ -1590,7 +1697,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         tookOver = claimed.superseded === true
         if (instance !== undefined && claim.exact !== true && claim.subagent === undefined && endpoint.kind === "agent")
           surface = {
-            process: typeof claim.process === "string" ? claim.process : null,
+            process: claimed.admitted ?? (typeof claim.process === "string" ? claim.process : null),
             harness_session: typeof claim.harness_session === "string" ? claim.harness_session : null,
           }
         if (claimed.linkRefused) {
@@ -1602,7 +1709,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
       s.data.endpoint = endpoint.id
       if (surface && typeof instance === "string") s.data.surface = { ...surface, instance }
-      if (tookOver) supersede(s, endpoint, (params.claim as Claim).process)
+      if (tookOver) supersede(s, endpoint, surface?.process ?? undefined)
       if (handedOff) {
         handOver(s, endpoint, handedOff)
         bridge?.resync()
@@ -1915,7 +2022,17 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const wake = core.whoami(me).wake
         if (s.data.sessionHook) loadPolicy()
         const row = s.data.sessionHook
-          ? sessionOperation((probe) => ({ row: core.event(me, params, { ...hookOf(s), probe }), endpoint: core.whoami(me) })).row
+          ? sessionOperation((probe) => ({
+              row: core.event(me, params, {
+                ...hookOf(s),
+                probe,
+                ...(s.data.caller ? { caller: s.data.caller } : {}),
+                ...(s.data.callerSession ? { callerSession: s.data.callerSession } : {}),
+                ...(s.data.processKey ? { processKey: s.data.processKey } : {}),
+                ...(s.data.harnessSession ? { harnessSession: s.data.harnessSession } : {}),
+              }),
+              endpoint: core.whoami(me),
+            })).row
           : core.event(me, params, hookOf(s))
         notifyFleet({ type: "activity", ...row })
         bridge?.activity(me, row)
