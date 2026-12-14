@@ -52,3 +52,4 @@ build_release() {
 
 build_release 2.0.1 550f59e034d44dcc0b7e461af5042bc03c004a32
 build_release 2.1.0 0929e1b84b26155a1662f9f96ac703770b53899a
+build_release 2.2.0 c348837b3c19bdfe413e208d90a555cadd3c3b9a

@@ -9,6 +9,7 @@ import { waitFor } from "../targets";
 const pins = {
   "2.0.1": "550f59e034d44dcc0b7e461af5042bc03c004a32",
   "2.1.0": "0929e1b84b26155a1662f9f96ac703770b53899a",
+  "2.2.0": "c348837b3c19bdfe413e208d90a555cadd3c3b9a",
 };
 type Binary = { path: string; tag: string; sha: string; sha256: string; backend: "sqlite" | "turso" };
 type Params = Record<string, unknown>;
@@ -45,7 +46,7 @@ function artifacts() {
       releases.push(build);
     }
   }
-  assert.equal(new Set([candidate, ...releases].map((b) => b.sha256)).size, 5);
+  assert.equal(new Set([candidate, ...releases].map((b) => b.sha256)).size, 7);
   return { candidate, releases };
 }
 
@@ -84,7 +85,7 @@ function unchanged(before: ReturnType<typeof snapshot>, after: ReturnType<typeof
   }
 }
 
-// Neither release names the store in hello. Check the process that answered and its open file and worker threads.
+// No pinned release names the store in hello. Check the process that answered and its open file and worker threads.
 function runtime(pid: number, build: Binary, dir: string) {
   const proc = `/proc/${pid}`;
   assert.equal(realpathSync(join(proc, "exe")), build.path);
@@ -486,13 +487,32 @@ function expectSuccess(test: Attempt, result: unknown, fixture: Fixture) {
   }
 }
 
+function hasFence(build: Binary) {
+  return build.sha === pins["2.1.0"] || build.sha === pins["2.2.0"];
+}
+
+function reviewRefusal(build: Binary, store: Store, test: Attempt) {
+  if (build.sha !== pins["2.2.0"] || (store !== "bare" && store !== "trigger")) return;
+  // Only the probe leaves review enabled without host support, so the 2.2.0 engine
+  // requires review for completed creates and reports a storage failure for closes.
+  switch (test.name) {
+    case "completed-create":
+      return "review-required";
+    case "close-X":
+    case "close-replay":
+    case "edit-close":
+    case "sixty":
+      return "store-failure";
+  }
+}
+
 async function exercise(candidate: Binary, build: Binary, fixture: Fixture, store: Store, test: Attempt, dir: string, record: Params) {
   const marked = store === "active" || store === "repaired" || store === "disabled";
-  const fence = marked && build.sha === pins["2.1.0"];
-  // The newer release merges unknown settings. Without the marker this does not remove review.
-  const merges = test.name === "settings-loss" && build.sha === pins["2.1.0"];
+  const fence = marked && hasFence(build);
+  // Both 2.1.0 and 2.2.0 merge unknown settings. Without the marker this does not remove review.
+  const merges = test.name === "settings-loss" && hasFence(build);
   const guarded = test.guard && !merges && (store === "trigger" || store === "active" || store === "repaired");
-  const expected = fence ? "fence" : guarded ? "trigger" : test.internal ? "host-only" : "success";
+  const expected = reviewRefusal(build, store, test) ?? (fence ? "fence" : guarded ? "trigger" : test.internal ? "host-only" : "success");
   record.expected = expected;
   if (!test.method.startsWith("obj_")) {
     // Topic dispatch touches last_seen even on refusal. Leave connection changes and every objectives write observable.
@@ -549,7 +569,17 @@ async function exercise(candidate: Binary, build: Binary, fixture: Fixture, stor
         if (expected !== "success") {
           assert(frame.error, `accepted ${expected} write`);
           assert.equal(frame.error.code, -32000);
-          assert.equal(frame.error.data?.code, expected === "host-only" ? "unauthorized" : "unavailable");
+          if (expected === "review-required") {
+            assert.equal(frame.error.data?.code, "scope_refused");
+            assert.equal(frame.error.data?.reason, "review_required");
+            assert.equal(frame.error.message, "An independent review is required");
+          } else {
+            assert.equal(frame.error.data?.code, expected === "host-only" ? "unauthorized" : "unavailable");
+          }
+          if (expected === "store-failure") {
+            assert.equal(frame.error.data?.retry_after, 1);
+            assert.equal(frame.error.message, "the objectives store failed");
+          }
           if (expected === "fence") assert.equal(frame.error.message, "this home requires review support");
           if (expected === "trigger") {
             assert.equal(frame.error.message, `${test.op === undefined ? "" : `op ${test.op}: `}the objectives store failed`);
@@ -631,7 +661,7 @@ async function main() {
         for (const test of cases(fixture, store)) {
           if (store === "failed" && test.name !== "close-Q") continue;
           if ((store === "bare" || store === "trigger") && !test.guard) continue;
-          if (test.internal && build.sha !== pins["2.1.0"]) continue;
+          if (test.internal && !hasFence(build)) continue;
           const dir = join(root, "case");
           await check({ build, store, name: test.name, rpc: test.method }, async (record) => {
             try {
