@@ -527,6 +527,25 @@ function failOnce(sql: Sql, statement: string, event?: string) {
   }
 }
 
+for (const step of ["askSent", "objState"]) {
+  test(`a held ask survives failed ${step} bookkeeping`, async () => {
+    const { ask, hub, sql } = await askFixture("hold")
+    if (step === "askSent") failOnce(sql, "UPDATE obj_comments SET error = ?", "held")
+    else failOnce(sql, "INSERT OR REPLACE INTO obj_host_state")
+    const sent = await ask()
+    expect(sent).toMatchObject({ held: true, message: null, pending: false })
+    expect(await ask()).toEqual(sent)
+    expect(hub.holds()).toHaveLength(1)
+    const id = hub.holds()[0]!.id
+    const saved = sql.all<{ value: string }>("SELECT value FROM obj_host_state WHERE key = ?", `hold:${id}`)
+    if (step === "askSent") expect(JSON.parse(saved[0]!.value)).toMatchObject({ comment: sent.ask.id })
+    else {
+      expect(saved).toEqual([])
+      expect(sql.all("SELECT error FROM obj_comments WHERE id = ?", sent.ask.id)).toEqual([{ error: "held" }])
+    }
+  })
+}
+
 for (const held of [false, true]) {
   test(`a failed ask registration rolls back the ${held ? "release" : "send"} and allows a retry`, async () => {
     const { ask, hub, sql, requests } = await askFixture(held ? "hold" : undefined)
@@ -830,7 +849,7 @@ test("hub alarms count spaced failures without sockets and drop only the event t
 })
 
 async function chatSetup(held: boolean) {
-  const { hub, bridge, member, call, db, clock } = setup()
+  const { hub, bridge, member, call, db, clock, sql, logs } = setup()
   const judge = new FakeJudgeClient([JSON.stringify({ verdict: "hold", categories: ["private"], reason: "test", redactions: [] })])
   if (held)
     hub.configureJudge(
@@ -852,10 +871,24 @@ async function chatSetup(held: boolean) {
   db.query("UPDATE endpoints SET harness_session = 's1' WHERE id = ?").run(item.agent)
   const chat = await call(owner, "obj_chat_start", { item: item.id })
   db.query("UPDATE obj_chats SET state = 'ready', endpoint_id = ? WHERE id = ?").run(item.agent, chat.id)
-  return { hub, call, owner, db, clock, chat, item }
+  return { hub, call, owner, db, clock, chat, item, sql, logs }
 }
 
 for (const held of [false, true]) {
+  test(`a ${held ? "held" : "delivered"} chat turn survives failed bookkeeping`, async () => {
+    const { hub, call, owner, sql, chat, logs } = await chatSetup(held)
+    failOnce(sql, held ? "INSERT OR REPLACE INTO obj_host_state" : "UPDATE obj_chat_messages SET from_kind = 'human'")
+    const send = () => call(owner, "obj_chat_send", { chat: chat.id, text: "a turn", client_id: "turn" })
+    const sent = await send()
+    expect(await send()).toEqual(sent)
+    const turns = held ? hub.holds() : sql.all("SELECT id FROM messages WHERE thread = ?", `chat:${chat.id}`)
+    expect(turns).toMatchObject([{ id: sent.id }])
+    expect(sql.all("SELECT seq, from_kind, text FROM obj_chat_messages WHERE chat = ?", chat.id)).toEqual([
+      { seq: sent.seq, from_kind: "pending", text: "a turn" },
+    ])
+    expect(logs).toContainEqual(expect.objectContaining({ step: held ? "objState" : "chatSent", chat: chat.id, seq: sent.seq }))
+  })
+
   test(`a ${held ? "released" : "direct"} chat turn cannot commit without its tag`, async () => {
     const { hub, call, owner, db, chat, item } = await chatSetup(held)
     const send = () => call(owner, "obj_chat_send", { chat: chat.id, text: "a turn" })

@@ -517,6 +517,38 @@ test("a forwarded local ask keeps the trusted tag through judging and registers 
   expect(trusted).toMatchObject({ comment: result.ask.id, to: source, via: "local/#obj.scp.1", obj: { item: item.id } })
 })
 
+test("a forwarded ask keeps its hold when the side record fails", async () => {
+  const { broker, core, db, ask, logs } = await localAsk()
+  core.isRemote = () => true
+  let forwards = 0
+  broker.bridge!.forward = async (_, params) => {
+    const id = `hold_remote_${++forwards}`
+    return { id, thread: params.thread!, hop: 0, deliveries: [], held: { hold_id: id, side: "egress" } }
+  }
+  spyOn(core, "objState").mockImplementationOnce(() => {
+    throw new Error("storage failure")
+  })
+  const sent = await ask()
+  expect(sent).toMatchObject({ held: true, message: null, pending: false })
+  expect(await ask()).toEqual(sent)
+  expect(forwards).toBe(1)
+  expect(core.objState("hold:hold_remote_1")).toBeNull()
+  expect(db.query("SELECT error FROM obj_comments WHERE id = ?").get(sent.ask.id)).toEqual({ error: "held" })
+  expect(logs).toContainEqual(expect.stringContaining("hold_remote_1"))
+})
+
+test("a local ask keeps its hold when reporting the hold fails", async () => {
+  const { broker, core, ask } = await localAsk(true)
+  spyOn(core.objectives, "askSent").mockImplementationOnce(() => {
+    throw new Error("storage failure")
+  })
+  const sent = await ask()
+  expect(sent).toMatchObject({ held: true, message: null, pending: false })
+  expect(await ask()).toEqual(sent)
+  expect(broker.judge.holds()).toHaveLength(1)
+  expect(JSON.parse(core.objState(`hold:${broker.judge.holds()[0]!.id}`)!)).toMatchObject({ comment: sent.ask.id })
+})
+
 test("a forwarded ask keeps its message id when local registration fails", async () => {
   const { broker, core, db, ask, logs } = await localAsk()
   core.isRemote = () => true
@@ -670,6 +702,26 @@ for (const held of [false, true]) {
     db.exec("DROP TRIGGER fail_insert; DROP TRIGGER fail_update")
     await deliver()
     expect(turns().map((row) => JSON.parse(row.obj))).toEqual([expect.objectContaining({ type: "chat", chat: chat.id, item: item.id })])
+  })
+}
+
+for (const held of [false, true]) {
+  test(`a ${held ? "held" : "delivered"} chat turn survives failed bookkeeping`, async () => {
+    const { broker, human, db, chat, logs } = await chatSetup(held)
+    const fail = (): never => {
+      throw new Error("storage failure")
+    }
+    if (held) spyOn(broker.core, "objState").mockImplementationOnce(fail)
+    else spyOn(broker.core.objectives, "chatSent").mockImplementationOnce(fail)
+    const send = () => human.request<{ id: string; seq: number }>("obj_chat_send", { chat: chat.id, text: "a turn", client_id: "turn" })
+    const sent = await send()
+    expect(await send()).toEqual(sent)
+    const turns = held ? broker.judge.holds() : db.query("SELECT id FROM messages WHERE thread = ?").all(`chat:${chat.id}`)
+    expect(turns).toMatchObject([{ id: sent.id }])
+    expect(db.query("SELECT seq, from_kind, text FROM obj_chat_messages WHERE chat = ?").all(chat.id)).toEqual([
+      { seq: sent.seq, from_kind: "pending", text: "a turn" },
+    ])
+    expect(logs).toContainEqual(expect.stringContaining(sent.id))
   })
 }
 
