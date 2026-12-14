@@ -2091,7 +2091,7 @@ test("a stale HTTP role and observer cannot spend a bridged approval", async () 
 
 test("retry of a bridged review event rechecks readers", async () => {
   const f = await reviewHub("private")
-  const { create, asM, deps, hub, m, n, frames, sql, members } = f
+  const { create, asM, deps, hub, m, n, frames, sql, members, clock } = f
   members[1]!.role = "admin"
   const { id: item, address } = await create()
   const request = await bridgedRequest(f, item)
@@ -2105,7 +2105,7 @@ test("retry of a bridged review event rechecks readers", async () => {
         failures++
         throw new Error("offline")
       }
-      for (const reader of [m, n]) {
+      for (const reader of [m, { ...n, role: "admin" }]) {
         if (!sees(reader)) continue
         delivered.push({ reader: reader.member, event: render!(reader) })
       }
@@ -2120,6 +2120,7 @@ test("retry of a bridged review event rechecks readers", async () => {
   held = false
   await asM("obj_reviews", { item })
   expect((await request()).review.id).toBe(first.review.id)
+  clock.now += RelayCore.OBJ_RETRY_MS
   hub.objFlush()
   expect(delivered.map((d) => d.reader)).toEqual([m.member])
   expect(JSON.stringify({ frames, delivered })).not.toContain("private context")

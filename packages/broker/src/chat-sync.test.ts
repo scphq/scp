@@ -1097,13 +1097,13 @@ test("objective route is withdrawn on a local mirror failure, write failure or t
   for (const failure of ["resync", "write", "timeout"]) {
     const f = await objectiveLink({}, "", { replyTimeoutMs: 100 })
     if (failure === "resync") {
-      const list = spyOn(f.core, "list").mockImplementationOnce(() => {
+      const candidates = spyOn(f.core, "mirrorCandidates").mockImplementationOnce(() => {
         throw new Error("cannot build")
       })
       try {
         f.bridge.resync()
       } finally {
-        list.mockRestore()
+        candidates.mockRestore()
       }
     } else {
       if (failure === "write") f.control.fail = "obj_forward"
@@ -1250,13 +1250,13 @@ test("objective sender cannot use an excluded or absent full-sync row", async ()
   expect(await f.bridge.mirrorNow!([excluded])).toBe(false)
   await expect(f.forward(excluded)).rejects.toMatchObject({ code: "policy_refused" })
   expect(await f.bridge.mirrorNow!([included])).toBe(true)
-  const list = spyOn(f.core, "list").mockReturnValueOnce([f.core.whoami(f.human)])
+  const candidates = spyOn(f.core, "mirrorCandidates").mockReturnValueOnce([f.core.whoami(f.human)])
   try {
     f.bridge.resync()
     await expect(f.forward(included)).rejects.toMatchObject({ code: "unavailable" })
     expect(f.sent()).toEqual([])
   } finally {
-    list.mockRestore()
+    candidates.mockRestore()
   }
   expect(await f.forward()).toEqual({})
 })
