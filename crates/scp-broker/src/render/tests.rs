@@ -1242,6 +1242,18 @@ async fn a_whole_permission_request_asks_the_operator_and_prints_only_its_allow_
         lock(&allowed.host.client.calls).is_empty(),
         "it claims nothing"
     );
+    let fields = case(
+        request(json!({"cwd": "/w\n| fake", "permission_mode": "default\u{1b}[2J"})),
+        &whole,
+        Some(true),
+    )
+    .run()
+    .await;
+    let shown = lock(&fields.host.asked)[0].2.clone();
+    assert!(
+        shown.get("cwd").is_none() && shown.get("permission_mode").is_none(),
+        "a header field with a control character is left out: {shown:?}"
+    );
     let denied = case(request(json!({})), &whole, Some(false)).run().await;
     assert_eq!(
         denied.reply.as_deref(),

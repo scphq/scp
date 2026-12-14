@@ -123,6 +123,10 @@
             "parent"
           ],
           "additionalProperties": false
+        },
+        "expires_at": {
+          "type": "string",
+          "description": "An operator's start grant only: when it runs out."
         }
       },
       "required": [

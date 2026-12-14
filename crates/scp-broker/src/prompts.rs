@@ -406,7 +406,9 @@ impl Core {
         if let Some(operator) = self.state.approvals().operators.get_mut(&conn) {
             operator.grants.insert(hash);
         }
-        Ok(json!({"token": value, "env": {"SCP_GRANT": value, "SCP_NAME": name}}))
+        Ok(
+            json!({"token": value, "env": {"SCP_GRANT": value, "SCP_NAME": name}, "expires_at": timestamp(now + ttl * 1000)}),
+        )
     }
 
     /// `prompt_answer {id, choice}`: the operator's allow once or deny

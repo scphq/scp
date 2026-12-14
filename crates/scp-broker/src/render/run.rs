@@ -474,8 +474,9 @@ pub async fn permission_hook(
     let mut fields = Json::new();
     fields.insert("tool_name".into(), json!(tool));
     fields.insert("tool_input".into(), input.clone());
+    // a header field with a control character could draw lines of its own, so it is left out
     for key in ["cwd", "permission_mode"] {
-        if let Some(value) = text_of(key) {
+        if let Some(value) = text_of(key).filter(|v| !v.chars().any(char::is_control)) {
             fields.insert(key.into(), json!(value));
         }
     }
