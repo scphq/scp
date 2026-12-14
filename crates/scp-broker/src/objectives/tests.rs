@@ -2151,6 +2151,7 @@ mod review_native {
                 .open(&Paths::new(dir.clone()).database)
                 .unwrap(),
             fault: Default::default(),
+            once: Default::default(),
             builtin: true,
             hits: Default::default(),
         });
@@ -5468,6 +5469,7 @@ async fn a_failed_queue_write_rolls_back_only_the_mapping_and_a_failed_claim_sen
     failing.arm(Some("UPDATE endpoints SET objective = NULL, obj_spend"));
     let (_, worker) = claim_grant(&mut core, "worker", &grant).await;
     failing.arm(None);
+    assert_eq!(failing.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(bridge_jobs(&core).await.is_empty());
     let row = core.must_endpoint(&worker).await.unwrap();
     assert_eq!(text(&row, "obj_spend"), None);

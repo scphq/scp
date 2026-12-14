@@ -1354,7 +1354,7 @@ impl Core {
         }
     }
 
-    /// Standalone mappings are best effort. Enlisted storage errors abort the enclosing change.
+    /// Standalone mappings and hub queue writes are best effort.
     pub(crate) async fn obj_map_grant(&self, grant: &Row, endpoint: &str) -> Result<(), RpcError> {
         let Some(spec) =
             text(grant, "objective").and_then(|o| serde_json::from_str::<Value>(o).ok())
@@ -1385,9 +1385,13 @@ impl Core {
                 None => org_parent,
             };
             if org {
-                return self
+                if let Err(error) = self
                     .obj_queue_grant(grant, &granter, &row, spec, granter_item.as_deref())
-                    .await;
+                    .await
+                {
+                    tracing::warn!(error = %error.message, "objectives: a hub grant's mapping could not be queued");
+                }
+                return Ok(());
             }
             let title = text(&row, "title")
                 .or_else(|| text(&row, "handle"))

@@ -724,6 +724,7 @@ impl Core {
 mod tests {
     use super::*;
     use crate::authority::Actor;
+    use crate::claims::grant_fields;
     use crate::endpoints::tests::fixture;
     use std::sync::atomic::Ordering;
 
@@ -737,25 +738,6 @@ mod tests {
             exact: false,
             subagent: None,
             ticket: None,
-        }
-    }
-
-    fn fields() -> Fields {
-        Fields {
-            model: None,
-            cwd: Some("/work".into()),
-            parent: None,
-            labels: json!({}),
-            session: None,
-            process: None,
-            harness_session: None,
-            harness_origin: None,
-            harness_handoff: false,
-            under: None,
-            derived: false,
-            join_only: false,
-            instance: None,
-            connecting: true,
         }
     }
 
@@ -793,7 +775,7 @@ mod tests {
         for by_session in [true, false] {
             let mut core = fixture().await?;
             let scope = issue(&mut core).await?;
-            let fields = fields();
+            let fields = grant_fields();
             let tx = core.obj_directory();
             let generation = core.obj_cache_epoch();
             let worker = core.must_endpoint("worker").await?;
@@ -866,7 +848,7 @@ mod tests {
         let before = epoch.load(Ordering::Acquire);
         let worker = core.must_endpoint("worker").await?;
         let tx = core.obj_directory();
-        tx.run(core.place(&worker, &scope, &fields())).await?;
+        tx.run(core.place(&worker, &scope, &grant_fields())).await?;
         let worker = core.must_endpoint("worker").await?;
         assert_eq!(json_column(&worker, "labels", Value::Null)["team"], "ops");
         assert_eq!(epoch.load(Ordering::Acquire), before + 1);

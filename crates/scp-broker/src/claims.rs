@@ -3326,10 +3326,79 @@ pub async fn retry_link_under(core: &mut Core) -> Result<Retried, RpcError> {
     Ok(retried)
 }
 
+#[cfg(test)]
+pub(crate) fn grant_fields() -> Fields {
+    Fields {
+        model: None,
+        cwd: Some("/work".into()),
+        parent: None,
+        labels: json!({}),
+        session: None,
+        process: None,
+        original_process: None,
+        process_key: None,
+        harness_session: None,
+        harness_origin: None,
+        harness_handoff: false,
+        under: None,
+        derived: false,
+        join_only: false,
+        instance: None,
+        connecting: true,
+    }
+}
+
 #[cfg(all(test, not(feature = "turso")))]
 mod review_claims {
     use super::*;
     use crate::identity::review_identity::{dismissed, execute, history, home, revision, rounds};
+
+    #[tokio::test]
+    async fn changed_process_rolls_back_the_binding_and_review_dismissals() {
+        use crate::procs::{checked_transaction, sample, with_observer};
+        use scp_mcp::ps::start_key::Observation;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut core = home().await;
+        rounds(&mut core, "ep_review").await;
+        execute(
+            &core,
+            "UPDATE endpoints SET parent_addr = 'desk/next' WHERE id = 'ep_other'",
+        )
+        .await;
+        execute(&core, "UPDATE obj_items SET last_agent = 'ep_other'").await;
+        let before = history(&core).await;
+        let initial = revision(&core).await;
+        let row = core.must_endpoint("ep_review").await.unwrap();
+        let first = AtomicBool::new(true);
+        let result = with_observer(
+            move |pid| {
+                first.swap(false, Ordering::SeqCst).then(|| Observation {
+                    pid,
+                    key: format!("pid:{pid}:u1"),
+                    seconds: 1,
+                })
+            },
+            checked_transaction(core.obj_directory(), false, async {
+                assert!(sample(12).is_some());
+                Box::pin(core.move_handle(&row, "next")).await?;
+                dismissed(&core, "ep_review").await;
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, None);
+        Box::pin(core.obj_flush()).await;
+        assert_eq!(history(&core).await, before);
+        assert_eq!(revision(&core).await, initial);
+        assert_eq!(
+            text(&core.must_endpoint("ep_review").await.unwrap(), "handle"),
+            Some("review")
+        );
+        assert_eq!(core.state.addresses["ep_review"], "local/review");
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+    }
 
     #[tokio::test]
     async fn a_reused_id_and_a_stale_handle_both_end_the_old_rounds() {
