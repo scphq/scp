@@ -3890,7 +3890,10 @@ mod zone {
                 _ => join(&literal),
             };
             let (_, result) = with_observer(observe, hello(&mut core, request)).await;
-            assert_eq!(result["endpoint"]["id"], "b", "{trigger}, resumed={resumed}");
+            assert_eq!(
+                result["endpoint"]["id"], "b",
+                "{trigger}, resumed={resumed}"
+            );
             let survivor = core.must_endpoint("b").await.unwrap();
             assert_eq!(text(&survivor, "handle"), Some("coordinator"));
             for column in ["process", "session", "session_key"] {
