@@ -439,7 +439,7 @@ fn field<'a>(agent: &'a Json, key: &str) -> Option<&'a str> {
 /// the name, grant, parent request and root mark the scp mount of the background session `--resume` names ran with, from
 /// `<short id>.json`: a resumed session, or a fork of it under a new id, claims them again rather than the caller's
 fn prior_mount(args: &[String], env: &Env) -> Option<[(&'static str, String); 4]> {
-    let target = resume_target(args)?;
+    let target = resume_name(args)?;
     let short = target.get(..8).filter(|short| short_id(short))?;
     let bytes = std::fs::read(bg_dir(env).join(format!("{short}.json"))).ok()?;
     let config = Json::parse(String::from_utf8_lossy(&bytes).as_bytes())?;
@@ -491,10 +491,14 @@ pub fn resume_target(args: &[String]) -> Option<String> {
 /// the session id `--resume` names, by id or `<id>.jsonl` transcript path: Claude Code may resume a background session under a new id,
 /// whose claims then carry it as their origin
 pub fn resumed_session(args: &[String]) -> Option<String> {
+    resume_name(args).filter(|id| session_id(id))
+}
+
+/// what `--resume` names with a `<id>.jsonl` transcript path read as its id
+fn resume_name(args: &[String]) -> Option<String> {
     let target = resume_target(args)?;
     let base = basename(&target);
-    let id = base.strip_suffix(".jsonl").unwrap_or(base);
-    session_id(id).then(|| id.to_owned())
+    Some(base.strip_suffix(".jsonl").unwrap_or(base).to_owned())
 }
 
 /// `128 + n` for the signals Node numbers here, else 129
@@ -1095,9 +1099,26 @@ mod tests {
         );
         let mut marked = env.clone();
         marked.insert("SCP_ROOT".into(), "1".into());
+        marked.insert("SCP_GRANT".into(), "krt_start".into());
         assert!(
             parented_mount(&resumed("0f0f0f0f", &marked)),
             "a resumed worker takes no mark from the caller"
+        );
+        let transcript = w(&[
+            "--resume",
+            "/home/u/.claude/projects/p/0f0f0f0f-0000-4000-8000-000000000000.jsonl",
+        ]);
+        let mut worker = marked.clone();
+        for (key, value) in prior_mount(&transcript, &marked).unwrap() {
+            worker.insert(key.to_owned(), value);
+        }
+        assert_eq!(
+            worker.get("SCP_GRANT").map(String::as_str),
+            Some("krt_spawn")
+        );
+        assert!(
+            parented_mount(&worker),
+            "a worker resumed by its transcript path takes no mark or grant from the caller"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

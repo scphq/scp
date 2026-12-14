@@ -209,7 +209,7 @@ function liveAgents(bin: string, env: Env): Agent[] {
  * session, or a fork of it under a new id, claims them again rather than the caller's
  */
 function priorMount(args: string[], env: Env): Record<"SCP_NAME" | "SCP_GRANT" | "SCP_UNDER" | "SCP_ROOT", string> | undefined {
-  const short = /^[0-9a-f]{8}/.exec(resumeTarget(args) ?? "")?.[0]
+  const short = /^[0-9a-f]{8}/.exec(resumeName(args) ?? "")?.[0]
   if (!short) return undefined
   try {
     const vars = JSON.parse(readFileSync(join(bgDir(env), `${short}.json`), "utf8"))?.mcpServers?.scp?.env
@@ -242,9 +242,14 @@ const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
  * then carry it as their origin
  */
 export function resumedSession(args: string[]): string | undefined {
-  const target = resumeTarget(args)
-  const id = target === undefined ? undefined : basename(target).replace(/\.jsonl$/, "")
+  const id = resumeName(args)
   return id !== undefined && SESSION_ID.test(id) ? id : undefined
+}
+
+/** what `--resume` names, a `<id>.jsonl` transcript path read as its id */
+function resumeName(args: string[]): string | undefined {
+  const target = resumeTarget(args)
+  return target === undefined ? undefined : basename(target).replace(/\.jsonl$/, "")
 }
 
 /** runs claude with the terminal passed through; resolves with its exit code */
