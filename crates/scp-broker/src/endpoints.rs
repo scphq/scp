@@ -58,6 +58,7 @@ const VOLATILE: &[&str] = &[
     "hook_seen",
     "hook_ended",
     "process",
+    "process_key",
     "stop_blocks",
     "title",
     "reset_at",

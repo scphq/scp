@@ -2,6 +2,7 @@
 
 pub use crate::client::Connect;
 use crate::client::{CallError, Client, RETIRED_CLOSE, is_broker_read};
+use crate::identity::hello_with_process_key;
 use crate::inbox::{SessionInbox, send_to_session_inbox};
 use crate::render::{
     INSTRUCTIONS, PREAMBLE, delivery_text, list_of, reach_lines, receipt_lines, short_id, strings,
@@ -472,10 +473,10 @@ impl Shim {
                 self.instance.clone().map(Value::String),
             );
             fields.extend(Self::cwd_of(&claim));
-            fields
+            hello_with_process_key(fields, move |fields| next.hello(fields))
         };
         if !claim.contains_key("ticket") {
-            return next.hello(hello(claim.clone())).await;
+            return hello(claim.clone()).await;
         }
         let mut plain = claim.clone();
         plain.remove("ticket");
@@ -484,7 +485,7 @@ impl Shim {
                 bound.remove("ticket");
             }
         };
-        match next.hello(hello(claim.clone())).await {
+        match hello(claim.clone()).await {
             Ok(result) => {
                 spend();
                 return Ok(result);
@@ -498,7 +499,7 @@ impl Shim {
             Err(error) => return Err(error),
         }
         spend();
-        next.hello(hello(plain)).await
+        hello(plain).await
     }
 
     async fn open(self: &Rc<Self>) -> Result<Rc<Client>, CallError> {
@@ -530,7 +531,7 @@ impl Shim {
             if let Some(token) = token {
                 let mut fields = Map::new();
                 fields.insert("resume".into(), Value::String(token));
-                for key in ["session", "process"] {
+                for key in ["session", "process", "process_key"] {
                     put(
                         &mut fields,
                         key,
@@ -546,7 +547,7 @@ impl Shim {
                     );
                 }
                 fields.extend(Self::cwd_of(&claim));
-                match next.hello(fields).await {
+                match hello_with_process_key(fields, |fields| next.hello(fields)).await {
                     Ok(result) => hello = Some(result),
                     Err(CallError::Relay { code, .. }) if code == "superseded" => {
                         return Err(CallError::relay("superseded", ""));
@@ -1110,7 +1111,7 @@ impl Shim {
                 fields.insert("transient".into(), Value::Bool(true));
                 fields.insert("claim".into(), Value::Object(claim));
                 fields.insert("join".into(), Value::Object(join));
-                let joined = next.hello(fields).await;
+                let joined = hello_with_process_key(fields, |fields| next.hello(fields)).await;
                 next.close();
                 let hello = joined?;
                 *self.me.borrow_mut() = get(&hello, "endpoint").filter(|e| !e.is_null()).cloned();
@@ -2412,7 +2413,7 @@ mod tests {
         local
             .run_until(async {
                 let keys = json!({
-                    "session": "env:team", "process": "pid:7:start", "harness_session": "thread"
+                    "session": "env:team", "process": "pid:7:start", "process_key": "pid:7:u1", "harness_session": "thread"
                 });
                 for (deferred, claim) in [(false, keys.clone()), (true, keys), (true, json!({}))] {
                     let hellos = Rc::new(RefCell::new(Vec::new()));
@@ -2457,6 +2458,7 @@ mod tests {
                         assert_eq!(resume["resume"], token);
                         assert_eq!(resume.get("session"), claim.get("session"));
                         assert_eq!(resume.get("process"), claim.get("process"));
+                        assert_eq!(resume.get("process_key"), claim.get("process_key"));
                         assert_eq!(resume.get("instance"), hellos[0].get("instance"));
                         assert_eq!(resume.get("instance").is_some(), !deferred);
                         assert_eq!(

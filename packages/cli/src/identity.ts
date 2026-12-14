@@ -688,6 +688,7 @@ export function harnessVariant(
 
 export interface IdentityInput {
   stateDir?: string
+  readProcessKey?: (pid: number) => string | undefined
 
   as?: string
   harness?: string
@@ -844,6 +845,8 @@ export function relayIdentity(input: IdentityInput): Claim & { handle: string; h
   const harnessProcess = launched?.launcher ?? own
   const claimed = launched?.launcher ? Number(BINDING_PROCESS.exec(launched.launcher)![1]) : pid
   const env = launched?.session ? { ...input.env, SCP_SESSION: launched.session } : input.env
+  const hint =
+    harness === "claude-code" && input.env.SCP_TRANSPORT !== "cloud" && BINDING_PROCESS.test(harnessProcess) ? input.readProcessKey?.(claimed) : undefined
   const keys = input.lineageOf ? input.lineageOf(claimed) : lineage(claimed, ps() ?? new Map())
   const harnessSession =
     provider === "claude-code"
@@ -870,6 +873,7 @@ export function relayIdentity(input: IdentityInput): Claim & { handle: string; h
     cwd,
     session: threaded ? `${CODEX_THREAD_KEY}${harnessSession}` : sessionKey(env, harnessProcess),
     process: harnessProcess,
+    ...(hint ? { process_key: hint } : {}),
     labels: labelsFor(input.env),
     ...(input.env.SCP_PARENT ? { parent: input.env.SCP_PARENT } : {}),
     ...(under ? { under } : {}),

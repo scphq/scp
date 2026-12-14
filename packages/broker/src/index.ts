@@ -22,6 +22,7 @@ export { readSessionMarker, type SessionMarker, writeSessionMarker } from "./ses
 export type { HookParams, HookProc, HookResult, HookContext, HookHandler } from "./hook"
 export { openOwnedFile, readOwnedFile } from "./owned-file"
 
+export { readProcessKey } from "./process-key"
 export { parseRunnerConfig, type Runner } from "./runners"
 export { parseWakers, type WakerConfigs } from "./wakers"
 export { runRunner } from "./runner-exec"

@@ -178,3 +178,34 @@ describe("hook RPC", () => {
     await (await client()).request("hook", params())
   })
 })
+
+test("a supplied hook process table cannot prove a different start or overtake hello", async () => {
+  const { broker, client } = await setup(async (params, context) => {
+    const internal = await context.connect()
+    try {
+      const key = `pid:${params.ppid}:${params.procs[0]!.start}`
+      const [hello] = await Promise.all([
+        internal.hello({ transient: true, claim: { harness: "claude-code", handle: "hook", process: key, session: key } }),
+        internal.request("event", { kind: "stop", session_id: "one" }),
+      ])
+      return { stdout: hello.endpoint!.id, exit: 0 }
+    } finally {
+      internal.close()
+    }
+  })
+  const tool = await RelayClient.connect(broker.socket)
+  try {
+    const pid = process.pid
+    const a = `pid:${pid}:Mon-Jan-1-02:00:00-2024`
+    const hello = await tool.hello({ claim: { handle: "tool", harness: "claude-code", process: a, session: a } })
+    const reply = await (await client()).request<HookResult>("hook", {
+      ...params(),
+      ppid: pid,
+      procs: [{ pid, ppid: 1, start: "Mon-Jan-1-01:00:00-2024", comm: "claude", args: "claude" }],
+    })
+    expect(reply.stdout).toBeString()
+    expect(reply.stdout).not.toBe(hello.endpoint!.id)
+  } finally {
+    tool.close()
+  }
+})

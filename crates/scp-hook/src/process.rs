@@ -248,3 +248,19 @@ pub fn home() -> Option<String> {
         Some(CStr::from_ptr(pwd.pw_dir).to_string_lossy().into_owned())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn legacy_start_keeps_the_local_calendar() {
+        let start = super::start_string(1_704_067_200).unwrap();
+        let parts: Vec<_> = start.split('-').collect();
+        assert_eq!(parts.len(), 5);
+        assert!(matches!(
+            (parts[0], parts[1], parts[2], parts[4]),
+            ("Sun", "Dec", "31", "2023") | ("Mon", "Jan", "1", "2024")
+        ));
+        assert_eq!(parts[3].len(), 8);
+        assert!(parts[3].ends_with(":00"));
+    }
+}

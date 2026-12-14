@@ -208,6 +208,7 @@ const ENDPOINT_COLUMNS: &[(&str, &str)] = &[
     ("revive", "TEXT"),
     ("objective", "TEXT"),
     ("session_key", "TEXT"),
+    ("process_key", "TEXT"),
     ("remote", "TEXT"),
     ("auth", "TEXT"),
     ("incarnation", "TEXT"),

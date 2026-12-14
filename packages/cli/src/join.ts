@@ -1,5 +1,5 @@
 import { CLI_NAME } from "@scp-dev/core"
-import { readSessionMarker, relayDir } from "@scp-dev/broker"
+import { readProcessKey, readSessionMarker, relayDir } from "@scp-dev/broker"
 import { connectShell, localHandle, PS_UNREAD, RelayUsage, walkNow } from "./common"
 import { CODEX_THREAD_KEY, codexShell, harnessAt, readPsTable, relayIdentity, sessionKey, SHELL_PS_TIMEOUT_MS, hookFormat, joinsOnly } from "./identity"
 
@@ -31,6 +31,7 @@ export async function joinCommand(values: Values, positionals: string[], cwd: st
       ...(known ? { as: known } : {}),
       ...(typeof values.harness === "string" ? { harness: values.harness } : {}),
       fallbackHarness: "cli",
+      readProcessKey,
       cwd,
       env: process.env,
       harnessPid: () => Number(match[1]),

@@ -594,7 +594,7 @@ impl Core {
         }
         self.store
             .all(
-                "UPDATE endpoints SET process = ? WHERE id = ? AND process = ?",
+                "UPDATE endpoints SET process = ?,process_key = NULL WHERE id = ? AND process = ?",
                 &[sv(process), sv(text(row, "id").unwrap_or("")), sv(held)],
             )
             .await?;
@@ -1379,11 +1379,19 @@ impl Core {
         if session_hook {
             self.load_policy().await?;
         }
-        let (result, merged) = crate::store::transaction(
-            self.store.clone(),
-            Box::pin(self.event_transaction(conn, params, session_hook)),
-        )
-        .await?;
+        let mut retry = false;
+        let (result, merged) = loop {
+            if let Some(result) = crate::procs::checked_transaction(
+                self.store.clone(),
+                retry,
+                Box::pin(self.event_transaction(conn, params, session_hook)),
+            )
+            .await?
+            {
+                break result;
+            }
+            retry = true;
+        };
         if let Some(merged) = merged {
             self.apply_merge(&merged);
             self.report_merge(text(&merged.row, "id").ok_or_else(RpcError::internal)?)
@@ -1436,25 +1444,47 @@ impl Core {
             )
             .await?;
         let me = self.must_endpoint(id).await?;
-        let own = self.holds(&me, &hook).await?;
+        let mut own = self.holds(&me, &hook).await?;
         let reported = params
             .get("session_id")
             .and_then(Value::as_str)
             .filter(|v| crate::claims::harness_session(v));
+        let caller = self.connection(conn)?;
+        let mismatch = caller.caller_process != hook.process;
         let proof = if own
-            && agent.is_none()
-            && kind != "session_end"
             && hook.transient
             && session_hook
+            && caller.process_owner
+            && self.hook_owns(&me, hook.process.as_deref())
             && text(&me, "harness") == Some("claude-code")
+            && (mismatch || (agent.is_none() && kind != "session_end"))
         {
-            self.session_proof(
-                crate::identity::SessionCall::Hook,
-                hook.process.as_deref(),
-                crate::identity::session_key(&me),
-                reported,
-            )
-            .await?
+            let proof = self
+                .session_proof(crate::identity::SessionInput {
+                    call: crate::identity::SessionCall::Hook,
+                    process: caller.caller_process.as_deref(),
+                    hint: caller.caller_key.as_deref(),
+                    key: if mismatch {
+                        caller.caller_session.as_deref()
+                    } else {
+                        crate::identity::session_key(&me)
+                    },
+                    reported: caller.harness_session.as_deref(),
+                    event: reported,
+                    target: Some(&me),
+                })
+                .await?;
+            if mismatch && !proof.as_ref().is_some_and(|p| p.admits(&me)) {
+                own = false;
+            }
+            proof.filter(|p| {
+                own && agent.is_none()
+                    && kind != "session_end"
+                    && (!p.skew()
+                        || caller.caller_session.as_deref().is_none_or(|key| {
+                            key.is_empty() || Some(key) == caller.caller_process.as_deref()
+                        }))
+            })
         } else {
             None
         };
@@ -1514,7 +1544,8 @@ impl Core {
         let result = json!({"id":activity,"at":crate::core::timestamp(now),"endpoint":crate::views::address(&me),"kind":kind,"tool":tool.as_deref().map(redact_secrets),"summary":stored_summary,"agent":agent.as_deref().map(redact_secrets)});
         let merged = match proof {
             Some(proof) => {
-                Box::pin(self.reconcile(proof, &mut self.must_endpoint(id).await?)).await?
+                let mut trigger = self.must_endpoint(id).await?;
+                Box::pin(self.reconcile(proof, &mut trigger, false)).await?
             }
             None => None,
         };

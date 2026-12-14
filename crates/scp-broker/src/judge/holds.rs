@@ -126,18 +126,26 @@ impl Core {
             redactions = Some(json!({"n":applied.n,"kinds":applied.kinds}));
         }
         let origin = stored(row, "origin")?;
-        let delivery = self
-            .send_message(
+        let delivery = async {
+            let kept = if origin["objectives"] == true {
+                Some(self.obj_held(id).await?)
+            } else {
+                None
+            };
+            self.send_message(
                 from,
                 &sent,
                 crate::messages::Origin {
                     tty: origin["tty"].as_bool(),
                     unverified: origin["unverified"] == true,
                     link: origin["link"].as_str().map(|_| "session"),
-                    objectives: origin["objectives"] == true,
+                    objectives: kept.is_some(),
+                    obj_tag: kept.as_ref().map(|k| (k["via"].as_str(), &k["obj"])),
                 },
             )
-            .await;
+            .await
+        }
+        .await;
         let mut result = match delivery {
             Ok(result) => result,
             Err(error) => {

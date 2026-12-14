@@ -2,12 +2,13 @@
 //! one endpoint.
 
 use crate::Claim;
+use crate::client::CallError;
 use crate::ps::{
     Env, PS_TIMEOUT_MS, PsCommTable, T3CODE, Table, app_server, basename, codex_desktop, dirname,
     inferring, join, js_trim, lineage, process_key, ps_start, read_ps_table, resolve, t3_hosted,
 };
 use scp_core::address::valid_handle;
-use scp_core::protocol::{GENERIC_HARNESSES, valid_harness};
+use scp_core::protocol::{CLI_NAME, ErrorCode, GENERIC_HARNESSES, valid_harness};
 use serde_json::{Map, Value};
 use std::cell::OnceCell;
 use std::collections::HashSet;
@@ -960,6 +961,48 @@ pub fn wake_ticket(env: &Env) -> Option<String> {
     .then(|| ticket.clone())
 }
 
+/// Only direct local clients add evidence to the final claim.
+pub fn attach_process_key(claim: &mut Claim, env: &Env) {
+    if !is(env, "SCP_TRANSPORT", "cloud")
+        && field(claim, "harness") == "claude-code"
+        && !claim.contains_key("subagent")
+        && !field(claim, "session").starts_with("sub:")
+        && let Some(pid) = crate::ps::start_key::full_pid(field(claim, "process"))
+        && let Some(key) = crate::ps::start_hint(pid)
+    {
+        claim.insert("process_key".into(), Value::String(key));
+    }
+}
+
+/// A broker validating the closed 1.2 hello schema can refuse the optional hint.
+pub async fn hello_with_process_key<T, F>(
+    mut fields: Map<String, Value>,
+    send: impl Fn(Map<String, Value>) -> F,
+) -> Result<T, CallError>
+where
+    F: std::future::Future<Output = Result<T, CallError>>,
+{
+    if !fields.contains_key("process_key")
+        && fields
+            .get("claim")
+            .and_then(|c| c.get("process_key"))
+            .is_none()
+    {
+        return send(fields).await;
+    }
+    let reply = send(fields.clone()).await;
+    if matches!(&reply, Err(CallError::Relay { code, .. }) if code == ErrorCode::InvalidParams.as_str())
+    {
+        fields.remove("process_key");
+        if let Some(claim) = fields.get_mut("claim").and_then(Value::as_object_mut) {
+            claim.remove("process_key");
+        }
+        eprintln!("{CLI_NAME}: hello returned invalid_params, retrying without process_key");
+        return send(fields).await;
+    }
+    reply
+}
+
 /// a claim field as text
 pub fn field<'a>(claim: &'a Claim, key: &str) -> &'a str {
     claim.get(key).and_then(Value::as_str).unwrap_or("")
@@ -968,6 +1011,72 @@ pub fn field<'a>(claim: &'a Claim, key: &str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_invalid_params_retries_a_hinted_hello_once() {
+        use serde_json::json;
+        use std::cell::RefCell;
+
+        for (hinted, plain) in [
+            (
+                json!({"claim":{"process":"pid:7:start","process_key":"pid:7:u1"},"transient":true}),
+                json!({"claim":{"process":"pid:7:start"},"transient":true}),
+            ),
+            (
+                json!({"resume":"token","process":"pid:7:start","process_key":"pid:7:u1"}),
+                json!({"resume":"token","process":"pid:7:start"}),
+            ),
+        ] {
+            for (request, code, retry) in [
+                (&hinted, "invalid_params", true),
+                (&hinted, "unauthorized", false),
+                (&plain, "invalid_params", false),
+            ] {
+                let sent = RefCell::new(Vec::new());
+                let result =
+                    hello_with_process_key(request.as_object().unwrap().clone(), |fields| {
+                        sent.borrow_mut().push(Value::Object(fields));
+                        std::future::ready(Err::<(), _>(CallError::relay(code, "refused")))
+                    })
+                    .await;
+                assert_eq!(result, Err(CallError::relay(code, "refused")));
+                let mut expected = vec![request.clone()];
+                if retry {
+                    expected.push(plain.clone());
+                }
+                assert_eq!(sent.into_inner(), expected);
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn hint_preserves_the_claimed_spelling() {
+        let pid = std::process::id();
+        let process = format!("pid:{pid}:Mon-Jan-1-00:00:00-2024");
+        let mut claim =
+            serde_json::json!({"process":process, "session":process, "harness":"claude-code"})
+                .as_object()
+                .unwrap()
+                .clone();
+        attach_process_key(&mut claim, &env(&[("SCP_TRANSPORT", "cloud")]));
+        assert!(!claim.contains_key("process_key"));
+        attach_process_key(&mut claim, &Env::new());
+        assert_eq!(
+            field(&claim, "process_key"),
+            crate::ps::observe_start(pid).unwrap().key
+        );
+        assert_eq!(field(&claim, "process"), process);
+        assert_eq!(field(&claim, "session"), process);
+        claim.remove("process_key");
+        claim.insert("process".into(), Value::String(format!("pid:{pid}")));
+        attach_process_key(&mut claim, &Env::new());
+        assert!(!claim.contains_key("process_key"));
+        claim.insert("process".into(), Value::String(process));
+        claim.insert("harness".into(), Value::String("cli".into()));
+        attach_process_key(&mut claim, &Env::new());
+        assert!(!claim.contains_key("process_key"));
+    }
 
     fn env(pairs: &[(&str, &str)]) -> Env {
         pairs
