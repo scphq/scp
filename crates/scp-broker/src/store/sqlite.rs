@@ -24,12 +24,14 @@ const READERS: u32 = 4;
 /// how many kept touches one statement writes
 const TOUCHES_PER_WRITE: usize = 200;
 
+type Touches = Arc<std::sync::Mutex<HashMap<String, i64>>>;
+
 pub struct SqliteStore {
     path: PathBuf,
     connections: OnceCell<Connections>,
     writes: Writes,
     /// `last_seen` by endpoint id, not yet written
-    touches: std::sync::Mutex<HashMap<String, i64>>,
+    touches: Touches,
 }
 
 struct Connections {
@@ -47,7 +49,7 @@ impl SqliteStore {
             path: path.to_owned(),
             connections: OnceCell::new(),
             writes: Writes::default(),
-            touches: std::sync::Mutex::default(),
+            touches: Touches::default(),
         })
     }
 
@@ -55,15 +57,31 @@ impl SqliteStore {
         self.touches.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// writes the kept touches on `writer`, which the caller holds outside any transaction; each stays kept until it is written
-    async fn write_touches(&self, writer: &mut SqliteConnection) -> StoreResult<()> {
+    /// Only a membership writer can carry the terminal's touch through BEGIN.
+    async fn write_touches(
+        &self,
+        writer: &mut SqliteConnection,
+        terminal: Option<&str>,
+    ) -> StoreResult<Option<DeferredTouch>> {
+        let mut deferred = None;
         let touches: Vec<(String, i64)> = self
             .touches()
             .iter()
-            .map(|(id, at)| (id.clone(), *at))
+            .filter_map(|(id, &at)| {
+                if Some(id.as_str()) != terminal {
+                    return Some((id.clone(), at));
+                }
+                deferred = Some(DeferredTouch {
+                    kept: self.touches.clone(),
+                    id: id.clone(),
+                    at,
+                    written: false,
+                });
+                None
+            })
             .collect();
         if touches.is_empty() {
-            return Ok(());
+            return Ok(deferred);
         }
         let _bump = self.writes.guard();
         for chunk in touches.chunks(TOUCHES_PER_WRITE) {
@@ -88,7 +106,7 @@ impl SqliteStore {
                 }
             }
         }
-        Ok(())
+        Ok(deferred)
     }
 
     /// gives endpoint rows the touches kept for them
@@ -146,6 +164,29 @@ impl SqliteStore {
                 })
             })
             .await
+    }
+
+    async fn begin_writer(
+        &self,
+        terminal: Option<&str>,
+    ) -> StoreResult<Box<dyn super::Transaction>> {
+        let mut writer = self.connections().await?.writer.clone().lock_owned().await;
+        let touch = self.write_touches(&mut writer, terminal).await?;
+        let mut transaction = SqliteTransaction {
+            writer: Mutex::new(Writer {
+                connection: writer,
+                touch,
+            }),
+            open: true,
+            writes: self.writes.clone(),
+        };
+        SqliteTransactionManager::begin(
+            &mut transaction.writer.get_mut().connection,
+            Some("BEGIN IMMEDIATE".into()),
+        )
+        .await
+        .map_err(database)?;
+        Ok(Box::new(transaction))
     }
 
     pub async fn close(self) -> StoreResult<()> {
@@ -220,7 +261,7 @@ impl Storage for SqliteStore {
         }
         let mut writer = self.connections().await?.writer.lock().await;
         if statement.contains("last_seen") {
-            self.write_touches(&mut writer).await?;
+            self.write_touches(&mut writer, None).await?;
         }
         let _bump = self.writes.after(statement);
         let mut rows = rows(
@@ -245,20 +286,11 @@ impl Storage for SqliteStore {
     }
 
     async fn begin(&self) -> StoreResult<Box<dyn super::Transaction>> {
-        let mut writer = self.connections().await?.writer.clone().lock_owned().await;
-        self.write_touches(&mut writer).await?;
-        let mut transaction = SqliteTransaction {
-            writer: Mutex::new(writer),
-            open: true,
-            writes: self.writes.clone(),
-        };
-        SqliteTransactionManager::begin(
-            transaction.writer.get_mut(),
-            Some("BEGIN IMMEDIATE".into()),
-        )
-        .await
-        .map_err(database)?;
-        Ok(Box::new(transaction))
+        self.begin_writer(None).await
+    }
+
+    async fn begin_membership(&self, terminal: &str) -> StoreResult<Box<dyn super::Transaction>> {
+        self.begin_writer(Some(terminal)).await
     }
 
     async fn pinned(&self) -> StoreResult<Option<Arc<dyn Storage>>> {
@@ -308,7 +340,8 @@ impl Storage for SqliteStore {
             return Ok(());
         }
         let mut writer = self.connections().await?.writer.lock().await;
-        self.write_touches(&mut writer).await
+        self.write_touches(&mut writer, None).await?;
+        Ok(())
     }
 }
 
@@ -340,8 +373,39 @@ impl Storage for Pinned {
     }
 }
 
+struct DeferredTouch {
+    kept: Touches,
+    id: String,
+    at: i64,
+    written: bool,
+}
+
+struct Writer {
+    connection: OwnedMutexGuard<SqliteConnection>,
+    touch: Option<DeferredTouch>,
+}
+
+impl Writer {
+    async fn flush_touch(&mut self, writes: &Writes) -> StoreResult<()> {
+        let Some(touch) = self.touch.as_mut().filter(|t| !t.written) else {
+            return Ok(());
+        };
+        let _bump = writes.guard();
+        let unsettled = writes.unsettled();
+        sqlx::query("UPDATE endpoints SET last_seen = ? WHERE id = ?")
+            .bind(touch.at)
+            .bind(&touch.id)
+            .execute(&mut *self.connection)
+            .await
+            .map_err(database)?;
+        unsettled.settled();
+        touch.written = true;
+        Ok(())
+    }
+}
+
 struct SqliteTransaction {
-    writer: Mutex<OwnedMutexGuard<SqliteConnection>>,
+    writer: Mutex<Writer>,
     open: bool,
     writes: Writes,
 }
@@ -350,22 +414,53 @@ struct SqliteTransaction {
 impl super::Transaction for SqliteTransaction {
     async fn all(&self, statement: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
         let mut writer = self.writer.lock().await;
+        // A rollback to a savepoint must not undo the touch while leaving it marked written.
+        if writer.touch.is_some()
+            && (statement.contains("last_seen")
+                || statement
+                    .trim_start()
+                    .get(..9)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("savepoint")))
+        {
+            writer.flush_touch(&self.writes).await?;
+        }
         let _bump = self.writes.after(statement);
         let unsettled = self.writes.unsettled();
         let fetched = query(statement, params)
-            .fetch_all(&mut **writer)
+            .fetch_all(&mut *writer.connection)
             .await
             .map_err(database)?;
         unsettled.settled();
-        rows(fetched)
+        let mut rows = rows(fetched)?;
+        if let Some(touch) = writer.touch.as_ref().filter(|t| !t.written) {
+            for row in &mut rows {
+                if matches!(row.get("id"), Some(SqlValue::Text(id)) if id == &touch.id)
+                    && let Some(at) = row.get_mut("last_seen")
+                {
+                    *at = SqlValue::Int(touch.at);
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    async fn flush_touches(&mut self) -> StoreResult<()> {
+        self.writer.get_mut().flush_touch(&self.writes).await
     }
 
     async fn commit(&mut self) -> StoreResult<()> {
         let _bump = self.writes.guard();
-        SqliteTransactionManager::commit(self.writer.get_mut())
+        let writer = self.writer.get_mut();
+        SqliteTransactionManager::commit(&mut writer.connection)
             .await
             .map_err(database)?;
         self.open = false;
+        if let Some(touch) = writer.touch.take().filter(|t| t.written) {
+            let mut kept = touch.kept.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.get(&touch.id) == Some(&touch.at) {
+                kept.remove(&touch.id);
+            }
+        }
         Ok(())
     }
 }
@@ -373,8 +468,57 @@ impl super::Transaction for SqliteTransaction {
 impl Drop for SqliteTransaction {
     fn drop(&mut self) {
         if self.open {
-            SqliteTransactionManager::start_rollback(self.writer.get_mut());
+            SqliteTransactionManager::start_rollback(&mut self.writer.get_mut().connection);
             self.writes.rolled_back();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::integer;
+    use crate::endpoints::tests::fixture;
+    use crate::proto::RpcError;
+    use crate::store::Engine;
+
+    #[tokio::test]
+    async fn deferred_touch_survives_rollback_and_newer_activity() -> Result<(), RpcError> {
+        let core = fixture().await?;
+        let store = &core.store;
+        let other = Engine::Sqlite.open(&core.paths.database)?;
+        let id = core.human_id().await?.unwrap();
+        let row = "SELECT * FROM endpoints WHERE handle = '_human'";
+        let reset = "UPDATE endpoints SET last_seen = 1 WHERE handle = '_human'";
+        store.all(reset, &[]).await?;
+        assert!(store.touch(&id, 2).await?);
+        {
+            let tx = store.begin_membership(&id).await?;
+            let inside = tx.all(row, &[]).await?;
+            assert_eq!(integer(&inside[0], "last_seen"), Some(2));
+            let predicate = "SELECT 1 FROM endpoints WHERE handle = '_human' AND last_seen = 2";
+            assert_eq!(tx.all(predicate, &[]).await?.len(), 1);
+        }
+        let disk = other.all(row, &[]).await?;
+        assert_eq!(integer(&disk[0], "last_seen"), Some(1));
+        let kept = store.all(row, &[]).await?;
+        assert_eq!(integer(&kept[0], "last_seen"), Some(2));
+
+        {
+            let mut tx = store.begin_membership(&id).await?;
+            tx.all("SAVEPOINT s", &[]).await?;
+            tx.flush_touches().await?;
+            tx.all("ROLLBACK TO s", &[]).await?;
+            tx.all("RELEASE s", &[]).await?;
+            assert!(store.touch(&id, 3).await?);
+            tx.commit().await?;
+        }
+        let disk = other.all(row, &[]).await?;
+        assert_eq!(integer(&disk[0], "last_seen"), Some(2));
+        store.flush().await?;
+        let disk = other.all(row, &[]).await?;
+        assert_eq!(integer(&disk[0], "last_seen"), Some(3));
+        drop(other);
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
     }
 }

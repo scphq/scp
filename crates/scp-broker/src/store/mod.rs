@@ -9,8 +9,10 @@ pub mod turso;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
@@ -110,6 +112,10 @@ pub trait Storage: Send + Sync {
     async fn read(&self, query: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>>;
     /// owns the writer until commit or rollback on drop
     async fn begin(&self) -> StoreResult<Box<dyn Transaction>>;
+    /// A membership writer can keep the terminal's touch until presence is needed.
+    async fn begin_membership(&self, _terminal: &str) -> StoreResult<Box<dyn Transaction>> {
+        self.begin().await
+    }
     /// a read-only store over what is committed now, kept as of this call until dropped; `None` when no reader is free, or the
     /// store has no such reads. It never waits for a reader.
     async fn pinned(&self) -> StoreResult<Option<Arc<dyn Storage>>> {
@@ -126,7 +132,7 @@ pub trait Storage: Send + Sync {
         None
     }
     /// sets endpoint `id`'s `last_seen` to `at`. True when the store keeps it to write later: until then every row it returns
-    /// carries it, and it is written before any statement that names `last_seen`, any transaction and any pinned read.
+    /// carries it, and it is written before any statement that names `last_seen`, ordinary begin and any pinned read.
     async fn touch(&self, id: &str, at: i64) -> StoreResult<bool> {
         self.all(
             "UPDATE endpoints SET last_seen = ? WHERE id = ?",
@@ -231,6 +237,9 @@ impl Drop for Bump<'_> {
 #[async_trait]
 pub trait Transaction: Send + Sync {
     async fn all(&self, query: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>>;
+    async fn flush_touches(&mut self) -> StoreResult<()> {
+        Ok(())
+    }
     async fn commit(&mut self) -> StoreResult<()>;
 }
 
@@ -306,15 +315,25 @@ pub(crate) async fn settle_statement(store: &dyn Storage, statement: &str) -> St
     Ok(())
 }
 
+pub(crate) async fn flush_writer_touches(store: &dyn Storage) -> StoreResult<()> {
+    let tx = active(store).ok_or_else(|| StoreError::Database("missing writer".into()))?;
+    tx.lock().await.0.flush_touches().await
+}
+
 async fn prepare<T, E>(
     store: Arc<dyn Storage>,
+    terminal: Option<&str>,
     work: impl Future<Output = Result<T, E>>,
 ) -> Result<(T, ActiveTransaction), E>
 where
     E: From<StoreError>,
 {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
-    let transaction = Arc::new(Mutex::new(OpenTransaction(store.begin().await?)));
+    let tx = match terminal {
+        Some(id) => store.begin_membership(id).await?,
+        None => store.begin().await?,
+    };
+    let transaction = Arc::new(Mutex::new(OpenTransaction(tx)));
     let active = Active {
         owner: Arc::as_ptr(&store) as *const () as usize,
         key: NEXT.fetch_add(1, Ordering::Relaxed),
@@ -343,7 +362,7 @@ pub async fn transaction<T, E>(
 where
     E: From<StoreError>,
 {
-    let (value, transaction) = prepare(store, work).await?;
+    let (value, transaction) = prepare(store, None, work).await?;
     transaction.lock().await.0.commit().await?;
     Ok(value)
 }
@@ -358,15 +377,77 @@ where
     E: From<StoreError>,
     F: FnOnce(&StoreResult<()>) + Send + 'static,
 {
-    let (value, transaction) = prepare(store, work).await?;
-    tokio::spawn(async move {
-        let result = transaction.lock().await.0.commit().await;
-        drop(transaction);
-        finish(&result);
+    let (value, transaction) = prepare(store, None, work).await?;
+    tokio::spawn(commit_with_finish(transaction, finish))
+        .await
+        .map_err(|error| StoreError::Database(error.to_string()))??;
+    Ok(value)
+}
+
+async fn commit_with_finish(
+    transaction: ActiveTransaction,
+    finish: impl FnOnce(&StoreResult<()>),
+) -> StoreResult<()> {
+    let result = transaction.lock().await.0.commit().await;
+    drop(transaction);
+    #[cfg(test)]
+    if let Ok(gate) = review_completion::ACKNOWLEDGED.try_with(Clone::clone) {
+        gate.started.notify_one();
+        gate.release.notified().await;
+    }
+    finish(&result);
+    result
+}
+
+/// A pending commit owns its SQL acknowledgement and observer even if the caller goes away.
+struct PendingCommit {
+    work: Option<futures_util::future::BoxFuture<'static, StoreResult<()>>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Future for PendingCommit {
+    type Output = StoreResult<()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut work = self.work.take().expect("commit already finished");
+        let result = work.as_mut().poll(cx);
+        if result.is_pending() {
+            self.work = Some(work);
+        }
         result
-    })
-    .await
-    .map_err(|error| StoreError::Database(error.to_string()))??;
+    }
+}
+
+impl Drop for PendingCommit {
+    fn drop(&mut self) {
+        if let Some(work) = self.work.take() {
+            self.runtime.spawn(work);
+        }
+    }
+}
+
+pub(crate) async fn membership_with_finish<T, E>(
+    store: Arc<dyn Storage>,
+    terminal: &str,
+    work: impl Future<Output = Result<(T, bool), E>>,
+    finish: impl FnOnce(&StoreResult<()>) + Send + 'static,
+) -> Result<T, E>
+where
+    E: From<StoreError>,
+{
+    let ((value, inline), transaction) = prepare(store, Some(terminal), work).await?;
+    let commit = commit_with_finish(transaction, finish);
+    if inline {
+        PendingCommit {
+            work: Some(Box::pin(commit)),
+            runtime: tokio::runtime::Handle::current(),
+        }
+        .await?;
+    } else {
+        tokio::spawn(commit)
+            .await
+            .map_err(|error| StoreError::Database(error.to_string()))??;
+    }
     Ok(value)
 }
 
@@ -374,6 +455,10 @@ where
 pub(crate) mod review_completion {
     use super::*;
     use tokio::sync::{Notify, oneshot};
+
+    tokio::task_local! {
+        pub(crate) static ACKNOWLEDGED: Gate;
+    }
 
     #[derive(Clone, Default)]
     pub(crate) struct Gate {
@@ -442,6 +527,37 @@ pub(crate) mod review_completion {
             assert_eq!(value, 1);
             gate.release.notify_one();
             assert_eq!(receive.await.expect("completion"), !fail);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_inline_commit_resumes_the_pending_acknowledgement() {
+        for fail in [false, true] {
+            let gate = Arc::new(Gate {
+                fail,
+                ..Gate::default()
+            });
+            let (send, receive) = oneshot::channel();
+            {
+                let work = membership_with_finish(
+                    gate.clone(),
+                    "terminal",
+                    async { Ok::<_, StoreError>(((), true)) },
+                    move |result| send.send(result.is_ok()).expect("waiter"),
+                );
+                tokio::pin!(work);
+                tokio::select! {
+                    _ = gate.started.notified() => {}
+                    _ = &mut work => panic!("commit has not been released"),
+                }
+            }
+            gate.release.notify_one();
+            assert_eq!(receive.await.expect("completion"), !fail);
+            tokio::select! {
+                biased;
+                _ = gate.started.notified() => panic!("commit started twice"),
+                _ = std::future::ready(()) => {}
+            }
         }
     }
 

@@ -344,6 +344,7 @@ pub(crate) struct DirectoryWrite {
 struct Changes {
     revision: u64,
     effects: Vec<ObjOutbox>,
+    unmarked_membership: bool,
 }
 
 #[derive(Default)]
@@ -454,6 +455,14 @@ impl DirectoryWrite {
         &self,
         work: impl Future<Output = Result<T, RpcError>>,
     ) -> Result<T, RpcError> {
+        self.run_with_terminal(None, work).await
+    }
+
+    pub(crate) async fn run_with_terminal<T>(
+        &self,
+        terminal: Option<&str>,
+        work: impl Future<Output = Result<T, RpcError>>,
+    ) -> Result<T, RpcError> {
         // Nested units would otherwise embed the full work future in each transaction layer.
         let work = Box::pin(work);
         if let Some(writer) = writer() {
@@ -471,9 +480,13 @@ impl DirectoryWrite {
         {
             return Err(rpc(unavailable()));
         }
-        let guard = self.directory.barrier.clone().write_owned().await;
+        let guard = match self.directory.barrier.clone().try_write_owned() {
+            Ok(guard) => guard,
+            Err(_) => self.directory.barrier.clone().write_owned().await,
+        };
         let batch = Arc::new(Batch::default());
-        locked(&batch.changes).revision = self.directory.revision().map_err(rpc)?;
+        let initial = self.directory.revision().map_err(rpc)?;
+        locked(&batch.changes).revision = initial;
         let completion = Completion {
             tx: self.clone(),
             batch: batch.clone(),
@@ -498,10 +511,22 @@ impl DirectoryWrite {
             batch.committing.store(true, Ordering::Release);
             Ok(value)
         };
-        store::transaction_with_finish(self.store.clone(), unit, move |result| {
-            completion.finish(result)
-        })
-        .await
+        let finish = move |result: &store::StoreResult<()>| completion.finish(result);
+        if let Some(terminal) = terminal {
+            let membership = async {
+                let value = unit.await?;
+                let changes = locked(&batch.changes);
+                let queue = locked(&batch.outbox);
+                let inline = (changes.unmarked_membership || changes.revision == initial)
+                    && changes.effects.is_empty()
+                    && queue.marks() == [0; 3]
+                    && !queue.jobs;
+                Ok((value, inline))
+            };
+            store::membership_with_finish(self.store.clone(), terminal, membership, finish).await
+        } else {
+            store::transaction_with_finish(self.store.clone(), unit, finish).await
+        }
     }
 
     /// The commit task itself was lost. A revision alone cannot prove that the writer committed.
@@ -913,8 +938,11 @@ impl Core {
         let writer = self.advance_directory()?;
         if writer.tx.enlist && self.obj.engine.reviews_enabled() {
             match row.get("marked") {
-                Some(SqlValue::Int(0)) => {}
-                Some(SqlValue::Int(1)) => self.reconcile_identities(&writer, Impact::All).await?,
+                Some(SqlValue::Int(0)) => locked(&writer.batch.changes).unmarked_membership = true,
+                Some(SqlValue::Int(1)) => {
+                    store::flush_writer_touches(self.store.as_ref()).await?;
+                    self.reconcile_identities(&writer, Impact::All).await?;
+                }
                 _ => return Err(rpc(unavailable())),
             }
         }
@@ -1094,7 +1122,9 @@ impl Core {
         if store::has_active() || self.obj.driver.snapshot {
             return;
         }
-        drop(self.obj.directory.barrier.read().await);
+        if self.obj.directory.barrier.try_read().is_err() {
+            drop(self.obj.directory.barrier.read().await);
+        }
         if self.obj.directory.uncertain.load(Ordering::Acquire)
             && !self.obj_directory().recover().await
         {
@@ -1102,6 +1132,9 @@ impl Core {
         }
         self.lend(self.obj.engine.flush()).await;
         let mut out = std::mem::take(&mut *locked(&self.obj.outbox));
+        if !out.jobs && out.marks() == [0; 3] && self.obj.watch.is_empty() {
+            return;
+        }
         if out.jobs
             && let (Some(external), Some(shared)) = (self.obj.external.clone(), self.obj.core())
         {

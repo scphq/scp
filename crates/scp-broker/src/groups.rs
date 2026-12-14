@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use scp_core::protocol::ScopeDirection;
 use scp_core::scope::valid_group_name;
@@ -267,9 +269,9 @@ impl Core {
             && let Some(row) = self.endpoint(id).await?
             && text(&row, "handle") == Some(crate::world::HUMAN_HANDLE)
         {
-            (*row).clone()
+            row
         } else {
-            self.actor_endpoint(&actor).await?
+            Arc::new(self.actor_endpoint(&actor).await?)
         };
         let target_text = params.get("name").map(|n| {
             format!(
@@ -484,9 +486,9 @@ impl Core {
             .as_deref()
             .and_then(|v| self.local_member(world, actor, v));
         let target = match (cached, endpoint) {
-            (Some(row), _) => row.clone(),
-            (_, None) => me.clone(),
-            (_, Some(value)) => self.scope_target(world, me, &value).await?,
+            (Some(row), _) => Cow::Borrowed(row),
+            (_, None) => Cow::Borrowed(me),
+            (_, Some(value)) => Cow::Owned(self.scope_target(world, me, &value).await?),
         };
         if text(&target, "kind") != Some("agent") {
             return Err(RpcError::invalid_params("only agent endpoints join groups"));
@@ -522,24 +524,25 @@ impl Core {
                 .await);
         }
         let tx = self.obj_directory();
-        tx.run(async {
+        let terminal = (actor.at_terminal() && self.obj.reconciles_reviews()).then_some(me_id);
+        tx.run_with_terminal(terminal, async {
             self.join(&group.name, id, me_id).await?;
-            self.audit_membership(&target, detail.clone(), cached.is_some())
-                .await?;
             // A membership can widen other limits, never the joining group's own caps.
-            if id != me_id
+            let widen = id != me_id
                 && world.authority(me_id, id)
                 && (self.policy.is_some()
                     || text(&target, "caps").is_some()
                     || text(&target, "parent_ep").is_some()
-                    || !world.groups_of(id).is_empty())
-            {
+                    || !world.groups_of(id).is_empty());
+            let allowance = widen.then(|| detail.clone());
+            self.audit_membership(&target, detail, cached.is_some())
+                .await?;
+            if let Some(mut row) = allowance {
                 let sel = vec![format!("group:{}", group.name)];
                 let lists = HashMap::from([
                     (ScopeDirection::In, sel.clone()),
                     (ScopeDirection::Out, sel),
                 ]);
-                let mut row = detail;
                 row["via"] = json!(address(me));
                 row["target"] = json!(address(&target));
                 row["group"] = json!(group.name);
@@ -593,15 +596,15 @@ impl Core {
             .and_then(|v| self.local_member(world, actor, v))
             .filter(|r| world.is_member(&group.name, row_id(r)));
         let named = match (cached, &endpoint, world.stewards(me_id, group)) {
-            (Some(row), _, _) => Some(row.clone()),
-            (_, Some(value), true) => self.lookup(value).await.ok(),
+            (Some(row), _, _) => Some(Cow::Borrowed(row)),
+            (_, Some(value), true) => self.lookup(value).await.ok().map(Cow::Owned),
             _ => None,
         };
         let target = match named.filter(|r| world.is_member(&group.name, row_id(r))) {
             Some(row) => row,
             None => match &endpoint {
-                None => me.clone(),
-                Some(value) => self.scope_target(world, me, value).await?,
+                None => Cow::Borrowed(me),
+                Some(value) => Cow::Owned(self.scope_target(world, me, value).await?),
             },
         };
         let id = row_id(&target);
@@ -653,7 +656,8 @@ impl Core {
                 .await);
         }
         let tx = self.obj_directory();
-        tx.run(async {
+        let terminal = (actor.at_terminal() && self.obj.reconciles_reviews()).then_some(me_id);
+        tx.run_with_terminal(terminal, async {
             self.leave_group(&group.name, id).await?;
             self.audit_membership(&target, detail, cached.is_some())
                 .await?;
@@ -1383,9 +1387,113 @@ mod tests {
 
     #[cfg(not(feature = "turso"))]
     #[tokio::test]
+    async fn unmarked_membership_coalesces_terminal_touches() -> Result<(), RpcError> {
+        use crate::state::Mode;
+        use crate::store::Engine;
+
+        let mut core = fixture().await?;
+        assert!(core.obj.local_review_writer());
+        let human = core.human_id().await?.unwrap();
+        let conn = core.state.connect();
+        core.state
+            .bind(conn, Some(human.clone()), Mode::Human { tty: true });
+        let reset = "UPDATE endpoints SET last_seen = 1 WHERE handle = '_human'";
+        core.store.all(reset, &[]).await?;
+        assert!(core.store.touch("worker", 7).await?);
+        let other = Engine::Sqlite.open(&core.paths.database)?;
+        let seen = "SELECT last_seen FROM endpoints WHERE handle = '_human'";
+        let mut last = 0;
+        for action in ["add", "remove"] {
+            let params = json!({"action":action,"name":"ops","endpoint":"local/worker"});
+            let args = params.as_object().unwrap();
+            let result = Box::pin(core.dispatch(conn, "group", args)).await?;
+            assert_eq!(result["member"], action == "add");
+            let row = core.must_endpoint(&human).await?;
+            last = integer(&row, "last_seen").unwrap();
+            assert!(last > 1);
+            let overlaid = core.by_handle("_human").await?.unwrap();
+            assert_eq!(integer(&overlaid, "last_seen"), Some(last));
+            let disk = other.all(seen, &[]).await?;
+            assert_eq!(integer(&disk[0], "last_seen"), Some(1));
+        }
+        let worker = "SELECT last_seen FROM endpoints WHERE id = 'worker'";
+        let disk = other.all(worker, &[]).await?;
+        assert_eq!(integer(&disk[0], "last_seen"), Some(7));
+        core.store.flush().await?;
+        let disk = other.all(seen, &[]).await?;
+        assert_eq!(integer(&disk[0], "last_seen"), Some(last));
+        drop(other);
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn lost_membership_waiter_publishes_only_a_committed_revision() -> Result<(), RpcError> {
+        use crate::identity::review_identity::revision;
+        use crate::store::review_completion::{ACKNOWLEDGED, Gate};
+
+        let mut core = fixture().await?;
+        assert!(core.obj.local_review_writer());
+        let conn = terminal(&mut core);
+        let human = core.human_id().await?.unwrap();
+        let before = revision(&core).await;
+        for sql in [
+            "PRAGMA foreign_keys = ON",
+            "CREATE TABLE check_commit (
+                id TEXT REFERENCES endpoints(id) DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TRIGGER reject_commit AFTER INSERT ON group_members
+             BEGIN INSERT INTO check_commit VALUES ('missing'); END",
+        ] {
+            core.store.all(sql, &[]).await?;
+        }
+        let members = "SELECT 1 FROM group_members WHERE name = 'ops' AND endpoint = 'worker'";
+        let audits = "SELECT 1 FROM audit WHERE event = 'scope_group' AND endpoint = 'worker'";
+        for commit in [false, true] {
+            if commit {
+                core.store.all("DROP TRIGGER reject_commit", &[]).await?;
+            }
+            assert!(core.store.touch(&human, 42).await?);
+            let gate = Gate::default();
+            ACKNOWLEDGED
+                .scope(gate.clone(), async {
+                    let work = group(&mut core, conn, "add");
+                    tokio::pin!(work);
+                    tokio::select! {
+                        _ = gate.started.notified() => {}
+                        _ = &mut work => panic!("missing inline commit acknowledgement"),
+                    }
+                })
+                .await;
+            assert_eq!(revision(&core).await, before);
+            for sql in [members, audits] {
+                assert_eq!(core.store.all(sql, &[]).await?.len(), usize::from(commit));
+            }
+            gate.release.notify_one();
+            let gone = core.state.connect();
+            core.obj.watch.insert(gone, crate::objectives::Watch::All);
+            let _ = core.state.disconnect(gone);
+            for _ in 0..2 {
+                Box::pin(core.obj_flush()).await;
+                assert_eq!(revision(&core).await, before + u64::from(commit));
+                assert!(!core.obj.watch.contains_key(&gone));
+            }
+            assert_eq!(core.world().await?.is_member("ops", "worker"), commit);
+            let overlaid = core.by_handle("_human").await?.unwrap();
+            assert_eq!(integer(&overlaid, "last_seen"), Some(42));
+        }
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
     async fn stale_member_snapshot_rolls_back_the_group_write() -> Result<(), RpcError> {
+        use crate::identity::review_identity::revision;
+
         let mut core = fixture().await?;
         let conn = terminal(&mut core);
+        let before = revision(&core).await;
         core.store
             .all(
                 "CREATE TRIGGER move_member AFTER INSERT ON group_members
@@ -1395,12 +1503,14 @@ mod tests {
             .await?;
         let err = group(&mut core, conn, "add").await.unwrap_err();
         assert_eq!(err.data.unwrap().code, ErrorCode::Unavailable);
+        assert_eq!(revision(&core).await, before);
         assert!(!core.world().await?.is_member("ops", "worker"));
         assert!(core.by_handle("worker").await?.is_some());
         let audit = "SELECT 1 FROM audit WHERE event = 'scope_group' AND endpoint = 'worker'";
         assert!(core.store.all(audit, &[]).await?.is_empty());
         core.store.all("DROP TRIGGER move_member", &[]).await?;
         group(&mut core, conn, "add").await?;
+        assert_eq!(revision(&core).await, before + 1);
         assert_eq!(core.store.all(audit, &[]).await?.len(), 1);
         let _ = std::fs::remove_dir_all(&core.paths.dir);
         Ok(())
@@ -1565,7 +1675,12 @@ mod tests {
         rounds(&mut other, "admin").await;
         execute(&other, "UPDATE obj_items SET last_agent = 'worker'").await;
         assert_eq!(core.store.all(marker, &[]).await?.len(), 1);
+        let human = core.human_id().await?.unwrap();
+        assert!(core.store.touch(&human, 42).await?);
         group(&mut core, conn, "add").await?;
+        let seen = "SELECT last_seen FROM endpoints WHERE handle = '_human'";
+        let disk = other.store.all(seen, &[]).await?;
+        assert_eq!(integer(&disk[0], "last_seen"), Some(42));
         dismissed(&core, "admin").await;
         group(&mut core, conn, "remove").await?;
         dismissed(&core, "admin").await;
