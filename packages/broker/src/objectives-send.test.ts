@@ -525,8 +525,10 @@ test("a forwarded ask keeps its hold when the side record fails", async () => {
     const id = `hold_remote_${++forwards}`
     return { id, thread: params.thread!, hop: 0, deliveries: [], held: { hold_id: id, side: "egress" } }
   }
-  spyOn(core, "objState").mockImplementationOnce(() => {
-    throw new Error("storage failure")
+  const objState = core.objState.bind(core)
+  spyOn(core, "objState").mockImplementation((key, value) => {
+    if (key === "hold:hold_remote_1" && value !== undefined) throw new Error("storage failure")
+    return objState(key, value)
   })
   const sent = await ask()
   expect(sent).toMatchObject({ held: true, message: null, pending: false })
@@ -702,26 +704,6 @@ for (const held of [false, true]) {
     db.exec("DROP TRIGGER fail_insert; DROP TRIGGER fail_update")
     await deliver()
     expect(turns().map((row) => JSON.parse(row.obj))).toEqual([expect.objectContaining({ type: "chat", chat: chat.id, item: item.id })])
-  })
-}
-
-for (const held of [false, true]) {
-  test(`a ${held ? "held" : "delivered"} chat turn survives failed bookkeeping`, async () => {
-    const { broker, human, db, chat, logs } = await chatSetup(held)
-    const fail = (): never => {
-      throw new Error("storage failure")
-    }
-    if (held) spyOn(broker.core, "objState").mockImplementationOnce(fail)
-    else spyOn(broker.core.objectives, "chatSent").mockImplementationOnce(fail)
-    const send = () => human.request<{ id: string; seq: number }>("obj_chat_send", { chat: chat.id, text: "a turn", client_id: "turn" })
-    const sent = await send()
-    expect(await send()).toEqual(sent)
-    const turns = held ? broker.judge.holds() : db.query("SELECT id FROM messages WHERE thread = ?").all(`chat:${chat.id}`)
-    expect(turns).toMatchObject([{ id: sent.id }])
-    expect(db.query("SELECT seq, from_kind, text FROM obj_chat_messages WHERE chat = ?").all(chat.id)).toEqual([
-      { seq: sent.seq, from_kind: "pending", text: "a turn" },
-    ])
-    expect(logs).toContainEqual(expect.stringContaining(sent.id))
   })
 }
 

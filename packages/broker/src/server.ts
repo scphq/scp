@@ -2389,41 +2389,38 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (policyError) throw new RelayError("policy_refused", policyError)
       return judge.send(from, body, origin, deliver)
     }
-    const failed = (step: string, id: string, error: unknown) => {
-      const target = method === "obj_chat_send" ? `chat ${String(params.chat)} turn ${result.seq}` : `comment ${spec.comment}`
-      log(`Objectives ${step} failed for ${target} ${id} (${error instanceof Error ? error.name : "error"})`)
-    }
-    const saveHold = (hold: string, value: ObjTag | { chat: string; seq: number }) => {
-      try {
-        core.objState(`hold:${hold}`, JSON.stringify(value))
-      } catch (error) {
-        failed("objState", `hold:${hold}`, error)
-      }
-    }
-    const report = async (step: string, sent: SendResult, write: () => Promise<unknown> | undefined) => {
-      try {
-        await write()
-      } catch (error) {
-        failed(step, sent.held ? `hold:${sent.held.hold_id}` : `message ${sent.id}`, error)
-      }
-    }
     let final: Record<string, unknown>
     if (method === "obj_chat_send") {
-      const chat = String(params.chat)
-      const seq = (out as { seq: number }).seq
-      let sent: SendResult
       try {
         if (!spec.address) throw new RelayError("not_found", "the chat's endpoint is gone")
-        sent = await send({ to: spec.address, body: spec.text, thread: spec.thread })
+        const sent = await send({ to: spec.address, body: spec.text, thread: spec.thread })
+        const seq = (out as { seq: number }).seq
+        if (sent.held) core.objState(`hold:${sent.held.hold_id}`, JSON.stringify({ chat: String(params.chat), seq }))
+        else await sink.chatSent(String(params.chat), seq)
+        final = { ...out, id: sent.id }
       } catch (error) {
-        await sink.chatUnsend(chat, seq)
+        await sink.chatUnsend(String(params.chat), (out as { seq: number }).seq)
         sink.idemStore(caller, params.client_id, null)
         throw error
       }
-      if (sent.held) saveHold(sent.held.hold_id, { chat, seq })
-      else await report("chatSent", sent, () => sink.chatSent(chat, seq))
-      final = { ...out, id: sent.id }
     } else {
+      const failed = (step: string, id: string, error: unknown) => {
+        log(`Objectives ${step} failed for comment ${spec.comment} ${id} (${error instanceof Error ? error.name : "error"})`)
+      }
+      const saveHold = (hold: string, tag: ObjTag) => {
+        try {
+          core.objState(`hold:${hold}`, JSON.stringify(tag))
+        } catch (error) {
+          failed("hold record", `hold:${hold}`, error)
+        }
+      }
+      const report = async (step: string, sent: SendResult, write: () => Promise<unknown> | undefined) => {
+        try {
+          await write()
+        } catch (error) {
+          failed(step, sent.held ? `hold:${sent.held.hold_id}` : `message ${sent.id}`, error)
+        }
+      }
       try {
         if (objProvider && !spec.to) throw new RelayError("unavailable", "the provider omitted the ask target")
         if (!spec.address) throw new RelayError("not_found", "the item's agent is gone")
@@ -2436,13 +2433,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           if (sent.held) {
             if (sent.held.side !== "local") saveHold(sent.held.hold_id, tag)
           } else if (!origin.recordedAsk) {
-            await report("registerAsk", sent, () => registerAsk(sent.id, () => sink.askSent(tag.comment, { message: sent.id, to: tag.to })))
+            await report("ask registration", sent, () => registerAsk(sent.id, () => sink.askSent(tag.comment, { message: sent.id, to: tag.to })))
           }
         } finally {
           if (attempt) objAttempts.delete(attempt)
         }
         if (sent.held) {
-          await report("askSent", sent, () => sink.askSent(tag.comment, { error: "held" }))
+          await report("hold marker", sent, () => sink.askSent(tag.comment, { error: "held" }))
           final = { ...out, message: null, pending: false, held: true }
         } else final = { ...out, message: sent.id }
       } catch (error) {

@@ -1190,23 +1190,8 @@ async function turns() {
   const row = () => db.query("SELECT * FROM obj_idem WHERE client_id='turn'").get() as { op_id: string; result: string; send_state: string };
   const jobs = () => host.query("SELECT payload FROM obj_host_jobs WHERE kind='provider_idem_store'").all();
   const messages = (id: string) => host.query("SELECT id FROM messages WHERE thread=?").all(`chat:${id}`);
-  return { ...s, lead, a, b, send, row, db, jobs, messages, host };
+  return { ...s, lead, a, b, send, row, db, jobs, messages };
 }
-
-test("a provider chat turn survives failed bookkeeping when its delivery report cannot be queued", async () => {
-  const { provider, host, db, send, a, messages } = await turns();
-  provider.barriers.before = async ({ method }) => {
-    if (method === "obj_chat_sent") throw new RelayError("unavailable", "offline");
-  };
-  host.exec(`CREATE TRIGGER no_report BEFORE INSERT ON obj_host_jobs
-    WHEN NEW.kind = 'obj_chat_sent' BEGIN SELECT RAISE(FAIL, 'storage failure'); END`);
-  const sent = await send(a, "a turn");
-  expect(await send(a, "a turn")).toEqual(sent);
-  expect(messages(a)).toEqual([{ id: sent.id }]);
-  expect(db.query("SELECT seq, from_kind, text FROM obj_chat_messages WHERE chat = ?").all(a)).toEqual([
-    { seq: sent.seq, from_kind: "pending", text: "a turn" },
-  ]);
-});
 
 for (const forget of [true, false])
   test(`a delayed provider ${forget ? "forget" : "store"} cannot change a later turn or drop its finish`, async () => {

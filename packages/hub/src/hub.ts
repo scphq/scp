@@ -2849,19 +2849,30 @@ export class RelayHub {
     const machine = core.machineOf(from)
     const obj: ObjTag = { via: spec.via ?? null, obj: spec.obj, ...(method === "obj_ask" ? { comment: spec.comment!, to: spec.to! } : {}) }
     const go = () => (gate ? gate.send(from, send, { machine, obj }, this.deliverJudged) : this.deliverOn(machine, from, send, { obj }))
-    let sent: SendResult
-    try {
-      if (!spec.address) throw new RelayError("not_found", method === "obj_chat_send" ? "the chat's endpoint is gone" : "the item's agent is gone")
-      sent = await go()
-    } catch (error) {
-      if (method === "obj_chat_send") {
+    if (method === "obj_chat_send") {
+      try {
+        if (!spec.address) throw new RelayError("not_found", "the chat's endpoint is gone")
+        const sent = await go()
+        const seq = (out as { seq: number }).seq
+        if (sent.held) core.objState(`hold:${sent.held.hold_id}`, JSON.stringify({ chat: String(chat), seq }))
+        else core.objectives.chatSent(String(chat), seq)
+        return { ...out, id: sent.id }
+      } catch (error) {
         core.objectives.chatUnsend(String(chat), (out as { seq: number }).seq)
         throw error
       }
+    }
+    let sent: SendResult
+    try {
+      if (!spec.address) throw new RelayError("not_found", "the item's agent is gone")
+      sent = await go()
+    } catch (error) {
       const code = error instanceof RelayError ? error.code : "unavailable"
       core.objectives.askSent(spec.comment!, { error: code })
       return { ...out, message: null, pending: false, error: code }
     }
+    const hold = sent.held
+    if (!hold) return { ...out, message: sent.id }
     const record = (step: string, write: () => void) => {
       try {
         write()
@@ -2871,22 +2882,14 @@ export class RelayHub {
           method,
           step,
           id: sent.id,
-          hold: sent.held?.hold_id,
-          ...(method === "obj_chat_send" ? { chat, seq: result.seq } : { comment: spec.comment }),
+          hold: hold.hold_id,
+          comment: spec.comment,
           error: error instanceof Error ? error.name : "error",
         })
       }
     }
-    const hold = sent.held
-    if (method === "obj_chat_send") {
-      const seq = (out as { seq: number }).seq
-      if (hold) record("objState", () => core.objState(`hold:${hold.hold_id}`, JSON.stringify({ chat: String(chat), seq })))
-      else record("chatSent", () => core.objectives.chatSent(String(chat), seq))
-      return { ...out, id: sent.id }
-    }
-    if (!hold) return { ...out, message: sent.id }
-    record("askSent", () => core.objectives.askSent(spec.comment!, { error: "held" }))
-    record("objState", () => core.objState(`hold:${hold.hold_id}`, JSON.stringify(obj)))
+    record("hold marker", () => core.objectives.askSent(spec.comment!, { error: "held" }))
+    record("hold record", () => core.objState(`hold:${hold.hold_id}`, JSON.stringify(obj)))
     return { ...out, message: null, pending: false, held: true }
   }
 
