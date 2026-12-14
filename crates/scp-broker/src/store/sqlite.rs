@@ -16,7 +16,7 @@ use sqlx::{
 };
 use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 
-use super::{Row, SqlValue, Storage, StoreError, StoreResult, Writes};
+use super::{Engine, Row, SqlValue, Storage, StorageOrigin, StoreError, StoreResult, Writes};
 
 /// the reader pool's size: at most this many pinned reads run at once
 const READERS: u32 = 4;
@@ -210,6 +210,10 @@ fn rows(rows: Vec<SqliteRow>) -> StoreResult<Vec<Row>> {
 
 #[async_trait]
 impl Storage for SqliteStore {
+    fn origin(&self) -> StorageOrigin {
+        StorageOrigin::Builtin(Engine::Sqlite)
+    }
+
     async fn all(&self, statement: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
         if let Some(transaction) = super::active(self) {
             return transaction.lock().await.all(statement, params).await;

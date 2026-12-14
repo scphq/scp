@@ -15,17 +15,18 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use scp_core::protocol::{ErrorCode, RelayError};
 use scp_objectives::engine::{
-    ObjChatLaunch, ObjChatMessageOut, ObjChatStop, ObjEmitted, Objectives,
+    ObjChatLaunch, ObjChatMessageOut, ObjChatStop, ObjEmitted, ObjOutbox, Objectives, Res,
+    ReviewPin,
 };
 use scp_objectives::types::{ObjCaller, ObjCallerKind};
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tokio::time::Instant;
 
 pub(crate) use calls::{
@@ -39,7 +40,7 @@ use crate::bridge::link::{SOURCE_CHANGED, SourcePin};
 use crate::core::{Core, text};
 use crate::proto::RpcError;
 use crate::state::{ConnectionId, Mode};
-use crate::store::{Row, SqlValue, Storage};
+use crate::store::{self, Engine, Row, SqlValue, Storage, StorageOrigin};
 use chat_sync::{HubChat, Reservation};
 use engine::ForHostExt;
 
@@ -163,6 +164,8 @@ pub(crate) struct Outbox {
     event_failures: FlushFailures,
     /// a host write in the open change failed: the change fails with it
     pub failed: Option<String>,
+    pending: Option<Arc<Batch>>,
+    jobs: bool,
 }
 
 /// takes a chat turn's frames out of the outbox until its message is sent: a turn whose send fails reaches no watcher
@@ -173,6 +176,30 @@ pub(crate) fn hold_turns(outbox: &Shared<Outbox>, chat: &str, seq: &Value) -> Ve
     );
     out.chats = kept;
     held
+}
+
+/// Return unfinished entries to the front on failure or cancellation.
+struct Dispatch {
+    outbox: Shared<Outbox>,
+    rest: Outbox,
+}
+
+impl Drop for Dispatch {
+    fn drop(&mut self) {
+        if self.rest.marks() == [0; 3] {
+            return;
+        }
+        let mut rest = std::mem::take(&mut self.rest);
+        rest.reverse();
+        let mut out = locked(&self.outbox);
+        rest.deliveries.append(&mut out.deliveries);
+        rest.chats.append(&mut out.chats);
+        rest.events.append(&mut out.events);
+        rest.failed = out.failed.take();
+        rest.pending = out.pending.take();
+        rest.jobs = out.jobs;
+        *out = rest;
+    }
 }
 
 impl Outbox {
@@ -237,9 +264,309 @@ enum ReviewPolicy {
     Required,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ReviewDriver {
+    origin: StorageOrigin,
+    snapshot: bool,
+}
+
+impl ReviewDriver {
+    pub(super) fn can_guard(self) -> bool {
+        !self.snapshot && self.origin == StorageOrigin::Builtin(Engine::Sqlite)
+    }
+
+    pub(super) fn local(self) -> bool {
+        self.can_guard() && !cfg!(feature = "turso")
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Directory {
+    barrier: Arc<RwLock<()>>,
+    revision: AtomicU64,
+    uncertain: AtomicBool,
+}
+
+struct DirectoryPin {
+    _guard: OwnedRwLockReadGuard<()>,
+}
+
+impl ReviewPin for DirectoryPin {}
+
+fn unavailable() -> RelayError {
+    RelayError::new(ErrorCode::Unavailable, "review directory unavailable")
+}
+
+impl Directory {
+    fn check(&self) -> Res<()> {
+        if self.uncertain.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn pin(&self) -> Res<Box<dyn ReviewPin>> {
+        let core = lent().ok_or_else(unavailable)?;
+        if !std::ptr::eq(self, &*core.obj.directory) || store::has_active() {
+            return Err(unavailable());
+        }
+        let guard = self.barrier.clone().read_owned().await;
+        self.check()?;
+        Ok(Box::new(DirectoryPin { _guard: guard }))
+    }
+
+    pub(super) fn revision(&self) -> Res<u64> {
+        self.check()?;
+        if let Some(writer) = writer() {
+            writer.check(self)?;
+            return Ok(locked(&writer.batch.changes).revision);
+        }
+        Ok(self.revision.load(Ordering::Acquire))
+    }
+}
+
+pub(crate) enum Impact<'a> {
+    Ids(&'a [String]),
+    All,
+}
+
+#[derive(Clone)]
+pub(crate) struct DirectoryWrite {
+    directory: Arc<Directory>,
+    store: Arc<dyn Storage>,
+    engine: Arc<Objectives>,
+    outbox: Shared<Outbox>,
+    cache_epoch: Arc<AtomicU64>,
+    enlist: bool,
+}
+
+#[derive(Default)]
+struct Changes {
+    revision: u64,
+    effects: Vec<ObjOutbox>,
+}
+
+#[derive(Default)]
+struct Batch {
+    changes: Shared<Changes>,
+    outbox: Shared<Outbox>,
+    abandoned: sql::Abandoned,
+    committing: AtomicBool,
+}
+
+struct Writer {
+    tx: DirectoryWrite,
+    key: usize,
+    batch: Arc<Batch>,
+}
+
+tokio::task_local! {
+    static WRITER: Arc<Writer>;
+}
+
+fn writer() -> Option<Arc<Writer>> {
+    WRITER.try_with(Arc::clone).ok()
+}
+
+impl Writer {
+    fn check(&self, directory: &Directory) -> Res<()> {
+        if !std::ptr::eq(directory, &*self.tx.directory)
+            || store::active_key(self.tx.store.as_ref()) != Some(self.key)
+            || self.tx.engine.sql().in_write_transaction() != Some(true)
+        {
+            return Err(unavailable());
+        }
+        directory.check()
+    }
+
+    fn stage(&self, out: ObjOutbox) {
+        if !out.is_empty() {
+            locked(&self.batch.changes).effects.push(out);
+        }
+    }
+
+    async fn binding(&self, core: &Core, principal: &str) -> Result<(), RpcError> {
+        if self.tx.enlist {
+            let out = core
+                .lend(self.tx.engine.controller_changed_in_tx(principal))
+                .await
+                .map_err(rpc)?;
+            self.stage(out);
+        }
+        Ok(())
+    }
+}
+
+struct Completion {
+    tx: DirectoryWrite,
+    batch: Arc<Batch>,
+    _guard: OwnedRwLockWriteGuard<()>,
+    complete: bool,
+}
+
+impl Completion {
+    fn finish(mut self, result: &store::StoreResult<()>) {
+        if result.is_ok() {
+            self.tx.publish(&self.batch);
+            self.complete = true;
+        } else {
+            self.batch.committing.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        if self.complete {
+            return;
+        }
+        self.tx.cache_epoch.fetch_add(1, Ordering::SeqCst);
+        if self.batch.committing.load(Ordering::Acquire) {
+            locked(&self.tx.outbox).pending = Some(self.batch.clone());
+            self.tx.directory.uncertain.store(true, Ordering::Release);
+        } else {
+            *locked(&self.batch.outbox) = Outbox::default();
+            *locked(&self.batch.changes) = Changes::default();
+        }
+    }
+}
+
+impl DirectoryWrite {
+    fn publish(&self, batch: &Batch) {
+        let changes = std::mem::take(&mut *locked(&batch.changes));
+        let queued = std::mem::take(&mut *locked(&batch.outbox));
+        self.directory
+            .revision
+            .store(changes.revision, Ordering::Release);
+        {
+            let mut out = locked(&self.outbox);
+            out.deliveries.extend(queued.deliveries);
+            out.events.extend(queued.events);
+            out.chats.extend(queued.chats);
+            out.jobs |= queued.jobs;
+        }
+        for out in changes.effects {
+            self.engine.enqueue_committed(out);
+        }
+    }
+
+    pub(crate) async fn run<T>(
+        &self,
+        work: impl Future<Output = Result<T, RpcError>>,
+    ) -> Result<T, RpcError> {
+        if let Some(writer) = writer() {
+            writer.check(&self.directory).map_err(rpc)?;
+            if store::active_key(self.store.as_ref()) != Some(writer.key) {
+                return Err(rpc(unavailable()));
+            }
+            return sql::Scope::directory(writer)
+                .savepoint(self.store.as_ref(), work)
+                .await;
+        }
+        if store::has_active()
+            || !self.engine.sql().snapshots()
+            || sql::reading(self.store.as_ref())
+        {
+            return Err(rpc(unavailable()));
+        }
+        let guard = self.directory.barrier.clone().write_owned().await;
+        let batch = Arc::new(Batch::default());
+        locked(&batch.changes).revision = self.directory.revision().map_err(rpc)?;
+        let completion = Completion {
+            tx: self.clone(),
+            batch: batch.clone(),
+            _guard: guard,
+            complete: false,
+        };
+        let unit = async {
+            let key = store::active_key(self.store.as_ref()).ok_or_else(|| rpc(unavailable()))?;
+            let writer = Arc::new(Writer {
+                tx: self.clone(),
+                key,
+                batch: batch.clone(),
+            });
+            writer.check(&self.directory).map_err(rpc)?;
+            let value = WRITER.scope(writer, work).await?;
+            if let Some(error) = locked(&batch.outbox).failed.take() {
+                return Err(rpc(scp_objectives::engine::sql::storage(error)));
+            }
+            if store::poisoned() {
+                return Err(rpc(unavailable()));
+            }
+            batch.committing.store(true, Ordering::Release);
+            Ok(value)
+        };
+        store::transaction_with_finish(self.store.clone(), unit, move |result| {
+            completion.finish(result)
+        })
+        .await
+    }
+
+    /// The commit task itself was lost. A revision alone cannot prove that the writer committed.
+    async fn recover(&self) -> bool {
+        let _guard = self.directory.barrier.clone().write_owned().await;
+        let pending = locked(&self.outbox).pending.clone();
+        let Some(batch) = pending else {
+            return !self.directory.uncertain.load(Ordering::Acquire);
+        };
+        let event = {
+            let changes = locked(&batch.changes);
+            changes
+                .effects
+                .iter()
+                .find_map(|out| out.events.first().cloned())
+        };
+        let event = event.or_else(|| locked(&batch.outbox).events.first().cloned());
+        let evidence = if let Some(e) = event {
+            self.store
+                .all(
+                    "SELECT 1 FROM obj_events WHERE space = ? AND seq = ? AND id = ?",
+                    &[s(e.space), SqlValue::Int(e.seq), s(e.event.id)],
+                )
+                .await
+        } else {
+            let message = locked(&batch.outbox)
+                .deliveries
+                .first()
+                .map(|d| d.id.clone());
+            let Some(id) = message else {
+                return false;
+            };
+            self.store
+                .all("SELECT 1 FROM messages WHERE id = ?", &[s(id)])
+                .await
+        };
+        let Ok(rows) = evidence else {
+            return false;
+        };
+        if !rows.is_empty() {
+            self.publish(&batch);
+        }
+        locked(&self.outbox).pending = None;
+        self.directory.uncertain.store(false, Ordering::Release);
+        true
+    }
+}
+
+pub(super) async fn publish_internal(engine: &Objectives, out: ObjOutbox) -> Res<()> {
+    match (writer(), engine.sql().in_transaction()) {
+        (Some(writer), Some(true)) if std::ptr::eq(engine, &*writer.tx.engine) => {
+            writer.check(&writer.tx.directory)?;
+            writer.stage(out);
+        }
+        (None, Some(false)) if !store::has_active() => engine.publish(out).await,
+        _ => return Err(unavailable()),
+    }
+    Ok(())
+}
+
 /// The broker's objectives: its engine over its own store, the external provider when one is bound, and per-connection watches.
 pub struct Obj {
     pub(crate) engine: Arc<Objectives>,
+    sql: Arc<sql::BrokerSql>,
+    driver: ReviewDriver,
+    directory: Arc<Directory>,
+    source_ready: bool,
     review: ReviewPolicy,
     pub(crate) outbox: Shared<Outbox>,
     pub(crate) external: Option<Arc<external::External>>,
@@ -277,11 +604,23 @@ impl Obj {
             snapshot,
             abandoned: Arc::default(),
         });
+        let driver = sql.driver();
+        let directory = Arc::default();
         let host = Arc::new(host::BrokerHost {
             outbox: outbox.clone(),
         });
+        let engine = Objectives::new(sql.clone(), host, None);
+        let engine = if snapshot {
+            engine
+        } else {
+            engine.with_optional_sqlite_guards()
+        };
         Self {
-            engine: Arc::new(Objectives::new(sql, host, None)),
+            engine: Arc::new(engine),
+            sql,
+            driver,
+            directory,
+            source_ready: false,
             review: ReviewPolicy::Unknown,
             outbox,
             external: None,
@@ -308,6 +647,7 @@ impl Obj {
         obj.external = self.external.clone();
         obj.ask_attempts = self.ask_attempts.clone();
         obj.served = self.served.clone();
+        obj.source_ready = self.source_ready || self.local_review_writer();
         obj.chat_command = self.chat_command.clone();
         obj.remote_peek = self.remote_peek;
         if let Some(shared) = self.shared.get() {
@@ -316,17 +656,26 @@ impl Obj {
         obj
     }
 
+    pub(crate) fn local_review_writer(&self) -> bool {
+        self.served.load(Ordering::SeqCst)
+            && self.external.is_none()
+            && self.driver.local()
+            && self.engine.reviews_enabled()
+    }
+
     /// `objectives` and the optional parts served, as `hello` lists them; nothing while an external provider is not ready
     pub fn capabilities(&self) -> Vec<String> {
         if !self.served.load(Ordering::SeqCst) {
             return Vec::new();
         }
         let parts = match &self.external {
-            Some(external) => external.provider.capabilities(),
-            None => scp_objectives::OBJ_PARTS
-                .iter()
-                .map(|p| (*p).to_owned())
+            Some(external) => external
+                .provider
+                .capabilities()
+                .into_iter()
+                .filter(|p| !matches!(p.as_str(), "objectives.reviews" | "objectives.reviews.org"))
                 .collect(),
+            None => scp_objectives::obj_parts(self.source_ready || self.local_review_writer()),
         };
         std::iter::once("objectives".to_owned())
             .chain(parts)
@@ -456,6 +805,103 @@ impl Core {
     /// runs engine work with this core lent to the host, as the TS engine reaches its core
     pub(crate) async fn lend<F: Future>(&self, work: F) -> F::Output {
         LENT.scope(Lent(self as *const Core), work).await
+    }
+
+    pub(crate) fn obj_directory(&self) -> DirectoryWrite {
+        DirectoryWrite {
+            directory: self.obj.directory.clone(),
+            store: self.store.clone(),
+            engine: self.obj.engine.clone(),
+            outbox: self.obj.outbox.clone(),
+            cache_epoch: self.obj_cache_epoch(),
+            enlist: self.obj.driver.local()
+                && self.obj.external.is_none()
+                && self.obj.engine.host().review_host().is_some(),
+        }
+    }
+
+    fn directory_writer(&self) -> Res<Arc<Writer>> {
+        let writer = writer().ok_or_else(unavailable)?;
+        writer.check(&self.obj.directory)?;
+        Ok(writer)
+    }
+
+    pub(super) fn enlisted_outbox(&self) -> Res<Shared<Outbox>> {
+        if self.obj.engine.sql().in_write_transaction() != Some(true) {
+            return Err(unavailable());
+        }
+        if writer().is_some() {
+            return Ok(self.directory_writer()?.batch.outbox.clone());
+        }
+        let key = store::active_key(self.store.as_ref()).ok_or_else(unavailable)?;
+        if !sql::engine_writer(key, &self.obj.outbox) {
+            return Err(unavailable());
+        }
+        Ok(self.obj.outbox.clone())
+    }
+
+    pub(super) async fn obj_savepoint<T>(
+        &self,
+        work: impl Future<Output = Result<T, RpcError>>,
+    ) -> Result<T, RpcError> {
+        if self.obj.engine.sql().in_write_transaction() != Some(true) {
+            return Err(rpc(unavailable()));
+        }
+        self.obj
+            .sql
+            .scope()
+            .map_err(rpc)?
+            .savepoint(self.store.as_ref(), work)
+            .await
+    }
+
+    pub(crate) async fn obj_before_binding(&self, principal: &str) -> Result<(), RpcError> {
+        self.directory_writer()
+            .map_err(rpc)?
+            .binding(self, principal)
+            .await
+    }
+
+    pub(crate) async fn obj_changed(
+        &self,
+        bindings: &[String],
+        impact: Impact<'_>,
+    ) -> Result<(), RpcError> {
+        let writer = self.directory_writer().map_err(rpc)?;
+        writer.tx.cache_epoch.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut changes = locked(&writer.batch.changes);
+            changes.revision = changes
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| rpc(unavailable()))?;
+        }
+        if !writer.tx.enlist {
+            return Ok(());
+        }
+        for principal in bindings {
+            writer.binding(self, principal).await?;
+        }
+        let out = match impact {
+            Impact::Ids([]) => return Ok(()),
+            Impact::Ids(ids) => self.lend(self.obj.engine.identity_changed_in_tx(ids)).await,
+            Impact::All => {
+                self.lend(self.obj.engine.all_identities_changed_in_tx())
+                    .await
+            }
+        };
+        writer.stage(out.map_err(rpc)?);
+        Ok(())
+    }
+
+    pub(crate) async fn obj_retire_in_tx(&self, agent: &str) -> Result<(), RpcError> {
+        self.directory_writer().map_err(rpc)?;
+        self.lend(self.obj_release(agent)).await
+    }
+
+    pub(crate) async fn obj_map_in_tx(&self, grant: &Row, endpoint: &str) -> Result<(), RpcError> {
+        self.directory_writer().map_err(rpc)?;
+        self.lend(self.obj_map_grant(grant, endpoint)).await
     }
 
     /// one `obj_*` method of the local engine as `caller`
@@ -602,22 +1048,33 @@ impl Core {
     }
 
     async fn obj_flush_with_clock(&mut self, now: impl Fn() -> Instant) {
-        let mut rest = std::mem::take(&mut *locked(&self.obj.outbox));
-        rest.reverse();
-        while let Err(error) = self.obj_flush_each(&mut rest).await {
-            if !rest.keep_failed(&error, now()) {
-                continue;
+        if store::has_active() || self.obj.driver.snapshot {
+            return;
+        }
+        drop(self.obj.directory.barrier.read().await);
+        if self.obj.directory.uncertain.load(Ordering::Acquire)
+            && !self.obj_directory().recover().await
+        {
+            return;
+        }
+        self.lend(self.obj.engine.flush()).await;
+        let mut out = std::mem::take(&mut *locked(&self.obj.outbox));
+        if out.jobs
+            && let (Some(external), Some(shared)) = (self.obj.external.clone(), self.obj.core())
+        {
+            tokio::spawn(async move { external.jobs(&shared).await });
+        }
+        out.reverse();
+        let mut dispatch = Dispatch {
+            outbox: self.obj.outbox.clone(),
+            rest: out,
+        };
+        while let Err(error) = self.obj_flush_each(&mut dispatch.rest).await {
+            if dispatch.rest.keep_failed(&error, now()) {
+                drop(dispatch);
+                self.arm_obj_retry();
+                break;
             }
-            rest.reverse();
-            let mut out = locked(&self.obj.outbox);
-            rest.deliveries.append(&mut out.deliveries);
-            rest.chats.append(&mut out.chats);
-            rest.events.append(&mut out.events);
-            rest.failed = out.failed.take();
-            *out = rest;
-            drop(out);
-            self.arm_obj_retry();
-            break;
         }
     }
 
@@ -627,7 +1084,7 @@ impl Core {
     ) -> Result<Vec<(ConnectionId, Watch, ObjCaller)>, RpcError> {
         let mut watchers = Vec::new();
         for (conn, watch) in watching {
-            match self.obj_conn_caller(conn).await {
+            match self.obj_live_caller(conn).await {
                 Ok(caller) => watchers.push((conn, watch, caller)),
                 Err(error) if code_of(&error) == ErrorCode::Unauthorized => continue,
                 Err(error) => return Err(error),
@@ -806,6 +1263,10 @@ impl Core {
         };
         let payload = json!({"agent": agent, "to": parent.unwrap_or_else(|| "none".into())});
         self.obj_job_add("obj_release", &payload, 0).await?;
+        if let Some(writer) = writer() {
+            locked(&writer.batch.outbox).jobs = true;
+            return Ok(());
+        }
         let shared = self.obj.core();
         tokio::spawn(async move {
             if let Some(shared) = shared {
@@ -850,7 +1311,7 @@ impl Core {
         }
     }
 
-    /// maps a spent spawn grant's objective onto the endpoint that spent it; never refuses the claim
+    /// Standalone mappings are best effort. Enlisted storage errors abort the enclosing change.
     pub(crate) async fn obj_map_grant(&self, grant: &Row, endpoint: &str) -> Result<(), RpcError> {
         let Some(spec) =
             text(grant, "objective").and_then(|o| serde_json::from_str::<Value>(o).ok())
@@ -861,7 +1322,11 @@ impl Core {
             return Ok(());
         };
         let issuer = text(grant, "issuer").unwrap_or_default();
-        let marks = locked(&self.obj.outbox).marks();
+        let outbox = match writer() {
+            Some(_) => self.enlisted_outbox().map_err(rpc)?,
+            None => self.obj.outbox.clone(),
+        };
+        let marks = locked(&outbox).marks();
         let mapping = async {
             let (Some(row), Some(granter)) =
                 (self.by_id(endpoint).await?, self.by_id(issuer).await?)
@@ -898,7 +1363,12 @@ impl Core {
                 if !org_parent && let Some(item) = &granter_item {
                     job["granter_item"] = json!(item);
                 }
-                external.map_grant(self.obj.core(), job);
+                if writer().is_some() {
+                    self.obj_job_add("obj_grant_map", &job, 0).await?;
+                    locked(&outbox).jobs = true;
+                } else {
+                    external.map_grant(self.obj.core(), job);
+                }
                 return Ok(());
             }
             let caller = if text(&granter, "kind") == Some("agent") {
@@ -940,7 +1410,10 @@ impl Core {
             .await
         };
         if let Err(error) = mapping.await {
-            locked(&self.obj.outbox).rollback(marks);
+            locked(&outbox).rollback(marks);
+            if writer().is_some() {
+                return Err(error);
+            }
             tracing::warn!(error = %error.message, "objectives: a spawn grant's mapping failed and maps nothing");
         }
         Ok(())
@@ -1331,5 +1804,480 @@ impl Core {
                     "this hold can only be refused because its Objectives record is missing",
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod review_directory {
+    use super::*;
+    use crate::paths::Paths;
+    use crate::proto::Limits;
+    use tokio::sync::mpsc;
+
+    async fn home() -> Core {
+        let dir =
+            std::env::temp_dir().join(format!("scp-directory-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&dir).expect("directory");
+        let paths = Paths::new(dir.clone());
+        let store = Engine::Sqlite.open(&paths.database).expect("store");
+        Core::new(store, Limits::default(), paths, dir.join("policy.json"))
+            .await
+            .expect("core")
+    }
+
+    fn delivery(id: &str) -> Delivery {
+        Delivery {
+            id: id.into(),
+            from: "local/".into(),
+            endpoints: Vec::new(),
+            addresses: Vec::new(),
+            via: None,
+        }
+    }
+
+    struct Provider;
+
+    #[async_trait::async_trait]
+    impl scp_objectives::ObjectivesProvider for Provider {
+        fn name(&self) -> String {
+            "test".into()
+        }
+
+        fn capabilities(&self) -> Vec<String> {
+            vec![
+                "objectives.reviews".into(),
+                "objectives.reviews.org".into(),
+                "objectives.wake".into(),
+            ]
+        }
+
+        fn limits(&self) -> Map<String, Value> {
+            Map::new()
+        }
+
+        async fn call(
+            &self,
+            _: &scp_objectives::ObjProviderCaller,
+            _: &str,
+            _: Map<String, Value>,
+        ) -> Res<Value> {
+            unreachable!()
+        }
+
+        async fn sync_principals(&self, _: Vec<Map<String, Value>>) -> Res<()> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn replica_inherits_description_only_and_provider_offers_are_filtered() {
+        let mut core = home().await;
+        let pinned = core.store.pinned().await.expect("pin").expect("reader");
+        core.obj.source_ready = true;
+        let replica = core.obj.replica(pinned);
+        assert!(replica.capabilities().contains(&"objectives.reviews".into()));
+        assert!(!replica.local_review_writer());
+        assert!(!replica.engine.reviews_enabled());
+        assert!(!replica.engine.sql().supports_sqlite_review_guards());
+        core.obj.external = Some(Arc::new(external::External::new(Arc::new(Provider), None)));
+        assert_eq!(core.obj.capabilities(), ["objectives", "objectives.wake"]);
+        assert!(!core.obj.local_review_writer());
+        core.obj.served.store(false, Ordering::SeqCst);
+        assert!(core.obj.capabilities().is_empty());
+        assert!(replica.capabilities().is_empty());
+    }
+
+    #[tokio::test]
+    async fn provider_housekeeping_is_ordered_and_transactional() {
+        let mut core = home().await;
+        core.obj.external = Some(Arc::new(external::External::new(Arc::new(Provider), None)));
+        let human = core.human_id().await.unwrap().unwrap();
+        let grant = Row::from([
+            ("issuer".into(), s(human)),
+            ("objective".into(), s(r#"{"kind":"issue"}"#)),
+        ]);
+        let tx = core.obj_directory();
+        assert!(!tx.enlist);
+        for rollback in [true, false] {
+            let result = tx
+                .run(async {
+                    core.obj_retire_in_tx("ep_old").await?;
+                    core.obj_map_in_tx(&grant, "ep_new").await?;
+                    if rollback {
+                        return Err(RpcError::internal());
+                    }
+                    Ok(())
+                })
+                .await;
+            assert_eq!(result.is_err(), rollback);
+            assert_eq!(locked(&core.obj.outbox).jobs, !rollback);
+            let jobs = core.obj_jobs_due(10).await.expect("due jobs");
+            if rollback {
+                assert!(jobs.is_empty());
+            } else {
+                assert_eq!(jobs.len(), 2);
+                assert_eq!(jobs[0].1, "obj_release");
+                assert_eq!(jobs[1].1, "obj_grant_map");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pins_and_writers_require_the_right_directory_and_transaction() {
+        let core = home().await;
+        let other = home().await;
+        let dir = &core.obj.directory;
+        let tx = core.obj_directory();
+        assert!(dir.pin().await.is_err());
+        assert!(other.lend(dir.pin()).await.is_err());
+        let pin = core.lend(dir.pin()).await.expect("pin");
+        assert!(dir.barrier.try_write().is_err());
+        drop(pin);
+        assert!(dir.barrier.try_write().is_ok());
+        assert!(core.enlisted_outbox().is_err());
+        assert!(core.obj_before_binding("missing").await.is_err());
+        assert!(core.obj_retire_in_tx("missing").await.is_err());
+        assert!(core.obj_map_in_tx(&Row::new(), "missing").await.is_err());
+        store::transaction(core.store.clone(), async {
+            assert!(core.lend(dir.pin()).await.is_err());
+            assert!(core.enlisted_outbox().is_err());
+            assert!(tx.run(async { Ok(()) }).await.is_err());
+            assert!(publish_internal(&core.obj.engine, ObjOutbox::default()).await.is_err());
+            Ok::<_, RpcError>(())
+        })
+        .await
+        .expect("unowned writer");
+        let sql = core.obj.engine.sql();
+        sql.transaction(Box::pin(async {
+            let queue = core.enlisted_outbox()?;
+            assert!(Arc::ptr_eq(&queue, &core.obj.outbox));
+            sql.read(Box::pin(async {
+                assert!(core.enlisted_outbox().is_err());
+                assert!(tx.run(async { Ok(()) }).await.is_err());
+                Ok(Value::Null)
+            }))
+            .await
+        }))
+        .await
+        .expect("engine writer");
+        tx.run(async {
+            assert!(other.obj_directory().run(async { Ok(()) }).await.is_err());
+            assert!(other.obj.directory.revision().is_err());
+            assert!(other.enlisted_outbox().is_err());
+            assert!(publish_internal(&other.obj.engine, ObjOutbox::default()).await.is_err());
+            Ok(())
+        })
+        .await
+        .expect("directory writer");
+        let replica = core.replica(0).await.expect("replica").expect("reader");
+        assert!(replica.obj_directory().run(async { Ok(()) }).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn nested_units_restore_revision_failure_and_both_queues() {
+        let core = home().await;
+        let tx = core.obj_directory();
+        let dir = &tx.directory;
+        let epoch = tx.cache_epoch.load(Ordering::SeqCst);
+        tx.run(async {
+            let queue = core.enlisted_outbox().map_err(rpc)?;
+            assert!(!Arc::ptr_eq(&queue, &core.obj.outbox));
+            locked(&queue).deliveries.push(delivery("kept"));
+            core.obj_changed(&[], Impact::Ids(&[])).await?;
+            assert_eq!(dir.revision().expect("staged"), 1);
+            assert_eq!(dir.revision.load(Ordering::Acquire), 0);
+            let failed = tx
+                .run(async {
+                    core.obj_changed(&[], Impact::All).await?;
+                    assert_eq!(dir.revision().expect("second"), 2);
+                    locked(&queue).deliveries.push(delivery("discarded"));
+                    publish_internal(
+                        &core.obj.engine,
+                        ObjOutbox {
+                            purges: vec!["chat:discarded".into()],
+                            ..ObjOutbox::default()
+                        },
+                    )
+                    .await
+                    .map_err(rpc)?;
+                    assert_eq!(locked(&writer().unwrap().batch.changes).effects.len(), 1);
+                    locked(&queue).failed = Some("failed host write".into());
+                    Ok(())
+                })
+                .await;
+            assert!(failed.is_err());
+            assert!(locked(&queue).failed.is_none());
+            assert_eq!(locked(&queue).deliveries.len(), 1);
+            assert!(locked(&writer().unwrap().batch.changes).effects.is_empty());
+            assert_eq!(dir.revision().expect("restored"), 1);
+            assert!(locked(&core.obj.outbox).deliveries.is_empty());
+            Ok(())
+        })
+        .await
+        .expect("commit");
+        assert_eq!(dir.revision().expect("published"), 1);
+        assert!(tx.cache_epoch.load(Ordering::SeqCst) >= epoch + 3);
+        assert_eq!(locked(&core.obj.outbox).deliveries[0].id, "kept");
+
+        let failed = tx
+            .run(async {
+                core.obj_changed(&[], Impact::All).await?;
+                let queue = core.enlisted_outbox().map_err(rpc)?;
+                locked(&queue).deliveries.push(delivery("lost"));
+                locked(&queue).failed = Some("abort".into());
+                Ok(())
+            })
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(dir.revision().expect("unchanged"), 1);
+        assert_eq!(locked(&core.obj.outbox).deliveries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn abandoned_host_savepoint_settles_before_engine_work() {
+        let core = home().await;
+        let tx = core.obj_directory();
+        core.store
+            .all("CREATE TABLE t (v INTEGER)", &[])
+            .await
+            .unwrap();
+        tx.run(async {
+            let queue = core.enlisted_outbox().map_err(rpc)?;
+            let started = Notify::new();
+            {
+                let work = core.obj_savepoint(async {
+                    core.store.all("INSERT INTO t VALUES (1)", &[]).await?;
+                    core.obj_changed(&[], Impact::Ids(&[])).await?;
+                    locked(&queue).deliveries.push(delivery("discarded"));
+                    started.notify_one();
+                    std::future::pending::<Result<(), RpcError>>().await
+                });
+                tokio::pin!(work);
+                tokio::select! {
+                    _ = started.notified() => {}
+                    _ = &mut work => panic!("savepoint should be pending"),
+                }
+            }
+            assert!(store::poisoned());
+            assert!(locked(&queue).deliveries.is_empty());
+            assert_eq!(tx.directory.revision().expect("restored"), 0);
+            let rows = core
+                .obj
+                .engine
+                .sql()
+                .all("SELECT v FROM t", &[])
+                .await
+                .map_err(rpc)?;
+            assert!(rows.is_empty());
+            assert!(!store::poisoned());
+            Ok(())
+        })
+        .await
+        .expect("settled writer");
+        assert!(locked(&core.obj.outbox).deliveries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropped_outer_work_releases_the_pin_without_publishing() {
+        let core = home().await;
+        let tx = core.obj_directory();
+        let started = Notify::new();
+        let epoch = tx.cache_epoch.load(Ordering::SeqCst);
+        {
+            let work = tx.run(async {
+                core.obj_changed(&[], Impact::Ids(&[])).await?;
+                let queue = core.enlisted_outbox().map_err(rpc)?;
+                locked(&queue).deliveries.push(delivery("cancelled"));
+                started.notify_one();
+                std::future::pending::<Result<(), RpcError>>().await
+            });
+            tokio::pin!(work);
+            tokio::select! {
+                _ = started.notified() => {}
+                _ = &mut work => panic!("writer should be pending"),
+            }
+        }
+        assert!(tx.directory.barrier.try_read().is_ok());
+        assert_eq!(tx.directory.revision().expect("revision"), 0);
+        assert!(tx.cache_epoch.load(Ordering::SeqCst) >= epoch + 2);
+        assert!(locked(&core.obj.outbox).deliveries.is_empty());
+        assert!(writer().is_none());
+        assert!(!store::has_active());
+    }
+
+    #[tokio::test]
+    async fn directory_completion_outlives_the_commit_waiter() {
+        use crate::store::review_completion::Gate;
+
+        let mut core = home().await;
+        for fail in [false, true] {
+            let gate = Arc::new(Gate {
+                fail,
+                ..Gate::default()
+            });
+            core.store = gate.clone();
+            core.obj = Obj::new(gate.clone(), core.paths.dir.clone());
+            let tx = core.obj_directory();
+            {
+                let work = tx.run(async {
+                    core.obj_changed(&[], Impact::All).await?;
+                    let queue = core.enlisted_outbox().map_err(rpc)?;
+                    locked(&queue).deliveries.push(delivery("staged"));
+                    Ok(())
+                });
+                tokio::pin!(work);
+                tokio::select! {
+                    _ = gate.started.notified() => {}
+                    _ = &mut work => panic!("commit has not been released"),
+                }
+            }
+            assert!(tx.directory.barrier.try_read().is_err());
+            assert_eq!(tx.directory.revision().unwrap(), 0);
+            assert!(locked(&tx.outbox).deliveries.is_empty());
+            gate.release.notify_one();
+            let _pin = core.lend(tx.directory.pin()).await.expect("released");
+            assert_eq!(tx.directory.revision().unwrap(), u64::from(!fail));
+            assert_eq!(locked(&tx.outbox).deliveries.len(), usize::from(!fail));
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_commit_requires_unique_evidence_before_resuming() {
+        let core = home().await;
+        let tx = core.obj_directory();
+        let dir = &tx.directory;
+        let human = core.human_id().await.unwrap().unwrap();
+        core.store
+            .all(
+                "INSERT INTO messages (id, thread, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at) VALUES ('msg_kept', 'obj:item', 'request', ?, 'local/', 'ask', 'text/plain', 'public', '[]', 0, 1, 2)",
+                &[s(human)],
+            )
+            .await
+            .expect("committed message");
+        let messages = [Some("msg_absent"), Some("msg_kept"), None];
+        for (index, id) in messages.into_iter().enumerate() {
+            let batch = Arc::new(Batch::default());
+            batch.committing.store(true, Ordering::Release);
+            locked(&batch.changes).revision = 1 + index as u64;
+            if let Some(id) = id {
+                locked(&batch.outbox).deliveries.push(delivery(id));
+            }
+            drop(Completion {
+                tx: tx.clone(),
+                batch,
+                _guard: dir.barrier.clone().write_owned().await,
+                complete: false,
+            });
+            assert!(core.lend(dir.pin()).await.is_err());
+            assert!(dir.revision().is_err());
+            assert!(tx.run(async { Ok(()) }).await.is_err());
+            assert_eq!(tx.recover().await, id.is_some());
+            match id {
+                Some("msg_absent") => {
+                    assert_eq!(dir.revision().unwrap(), 0);
+                    assert!(locked(&tx.outbox).deliveries.is_empty());
+                }
+                Some(_) => {
+                    assert_eq!(dir.revision().unwrap(), 2);
+                    assert!(tx.recover().await);
+                    assert_eq!(locked(&tx.outbox).deliveries.len(), 1);
+                }
+                None => {
+                    assert!(dir.revision().is_err());
+                    assert!(locked(&tx.outbox).pending.is_some());
+                }
+            }
+        }
+    }
+
+    fn watch(core: &mut Core, agent: Option<&str>) -> mpsc::UnboundedReceiver<Value> {
+        let id = core.state.connect();
+        let mode = if agent.is_some() {
+            Mode::Agent
+        } else {
+            Mode::Human { tty: true }
+        };
+        core.state.bind(id, agent.map(str::to_owned), mode);
+        let (send, receive) = mpsc::unbounded_channel();
+        core.state.connections.get_mut(&id).unwrap().events = Some(send);
+        core.obj.watch.insert(id, Watch::All);
+        receive
+    }
+
+    #[tokio::test]
+    async fn cancelled_dispatch_resumes_once_in_order_and_rechecks_membership() {
+        let mut core = home().await;
+        let caller = core
+            .obj_caller(Some(&Actor::Human { tty: true }))
+            .await
+            .expect("caller");
+        core.store
+            .all(
+                "INSERT INTO endpoints (id, handle, kind, harness, created_at, labels) VALUES ('ep_peer', 'peer', 'agent', 'test', 1, '{}')",
+                &[],
+            )
+            .await
+            .expect("endpoint");
+        for (method, params) in [
+            ("obj_space_create", json!({"slug": "alpha", "key": "ALP"})),
+            (
+                "obj_space_member",
+                json!({"space": "alpha", "principal": "local/peer", "role": "member"}),
+            ),
+        ] {
+            core.obj_call(&caller, method, params.as_object().unwrap().clone())
+                .await
+                .expect("seed event");
+        }
+        let events = std::mem::take(&mut locked(&core.obj.outbox).events);
+        assert_eq!(events.len(), 2);
+        let expected: Vec<_> = events.iter().map(|e| e.seq).collect();
+        let mut human = watch(&mut core, None);
+        let mut peer = watch(&mut core, Some("ep_peer"));
+        let tx = core.obj_directory();
+        tx.run(async {
+            for event in events {
+                publish_internal(
+                    &core.obj.engine,
+                    ObjOutbox {
+                        events: vec![event],
+                        ..ObjOutbox::default()
+                    },
+                )
+                .await
+                .map_err(rpc)?;
+            }
+            assert!(locked(&core.obj.outbox).events.is_empty());
+            Ok(())
+        })
+        .await
+        .expect("commit");
+        assert!(locked(&core.obj.outbox).events.is_empty());
+        let blocker = core.store.begin().await.expect("block dispatch");
+        tokio::task::yield_now().await;
+        {
+            let flush = core.obj_flush();
+            tokio::pin!(flush);
+            assert!(futures_util::poll!(&mut flush).is_pending());
+        }
+        drop(blocker);
+        assert_eq!(locked(&core.obj.outbox).events.len(), 2);
+        let removed = core
+            .store
+            .all(
+                "DELETE FROM obj_members WHERE principal = 'ep_peer' RETURNING space",
+                &[],
+            )
+            .await
+            .expect("lost access");
+        assert_eq!(removed.len(), 1);
+        core.obj_flush().await;
+        core.obj_flush().await;
+        for seq in expected {
+            assert_eq!(human.try_recv().expect("frame")["params"]["seq"], seq);
+        }
+        assert!(human.try_recv().is_err());
+        assert!(peer.try_recv().is_err());
+        assert_eq!(locked(&core.obj.outbox).marks(), [0; 3]);
     }
 }
