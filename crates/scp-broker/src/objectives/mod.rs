@@ -454,6 +454,8 @@ impl DirectoryWrite {
         &self,
         work: impl Future<Output = Result<T, RpcError>>,
     ) -> Result<T, RpcError> {
+        // Nested units would otherwise embed the full work future in each transaction layer.
+        let work = Box::pin(work);
         if let Some(writer) = writer() {
             writer.check(&self.directory).map_err(rpc)?;
             if store::active_key(self.store.as_ref()) != Some(writer.key) {

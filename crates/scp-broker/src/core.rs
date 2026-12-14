@@ -111,6 +111,9 @@ impl Core {
             audience: None,
             obj,
         };
+        core.lend(core.obj.engine.migrate())
+            .await
+            .map_err(crate::objectives::rpc)?;
         core.load_policy().await?;
         core.hibernate_held(None).await?;
         Ok(core)
@@ -1008,5 +1011,234 @@ mod tests {
             "2025-11-03T12:00:00.120Z"
         );
         assert_eq!(timestamp(-1).unwrap(), "1969-12-31T23:59:59.999Z");
+    }
+}
+
+#[cfg(test)]
+mod review_startup {
+    use super::*;
+    use crate::authority::Actor;
+    use crate::store::{self, Engine, StorageOrigin, StoreError, StoreResult, Transaction};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn home() -> Paths {
+        let dir =
+            std::env::temp_dir().join(format!("scp-startup-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&dir).unwrap();
+        Paths::new(dir)
+    }
+
+    async fn start(paths: &Paths, store: Arc<dyn Storage>) -> Result<Core, RpcError> {
+        Core::new(
+            store,
+            Limits::default(),
+            paths.clone(),
+            paths.dir.join("policy.json"),
+        )
+        .await
+    }
+
+    fn check_offer(core: &Core, ready: bool) {
+        assert_eq!(core.obj.engine.reviews_enabled(), ready);
+        assert_eq!(core.obj.local_review_writer(), ready);
+        let hello = core.hello_result(Value::Null, None);
+        let parts = hello["capabilities"].as_array().unwrap();
+        assert!(parts.contains(&json!("objectives")));
+        assert_eq!(parts.contains(&json!("objectives.reviews")), ready);
+        assert!(!parts.contains(&json!("objectives.reviews.org")));
+    }
+
+    async fn check_unmarked(core: &Core) {
+        for query in [
+            "SELECT 1 FROM obj_review_policy WHERE space = '' OR generation > 0",
+            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'obj_review_guard_*'",
+        ] {
+            assert!(
+                core.store.all(query, &[]).await.unwrap().is_empty(),
+                "{query}"
+            );
+        }
+    }
+
+    async fn call(core: &Core, method: &str, input: Value) -> Value {
+        let caller = core
+            .obj_caller(Some(&Actor::Human { tty: true }))
+            .await
+            .unwrap();
+        Box::pin(core.obj_call(&caller, method, input.as_object().unwrap().clone()))
+            .await
+            .expect(method)
+    }
+
+    async fn issue(core: &Core) -> Value {
+        call(core, "obj_space_create", json!({"slug":"work","key":"WK"})).await;
+        call(
+            core,
+            "obj_create",
+            json!({"space":"work","kind":"issue","title":"Task"}),
+        )
+        .await
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn fresh_sqlite_serves_reviews_only_on_the_live_engine() {
+        let paths = home();
+        let mut core = start(&paths, Engine::Sqlite.open(&paths.database).unwrap())
+            .await
+            .unwrap();
+        check_offer(&core, true);
+        let item = issue(&core).await;
+        let history = call(&core, "obj_reviews", json!({"item":item["id"]})).await;
+        assert_eq!(history["reviews"], json!([]));
+        check_unmarked(&core).await;
+
+        let conn = core.state.connect();
+        let replica = core.replica(conn).await.unwrap().expect("pinned reader");
+        assert_eq!(replica.obj.capabilities(), core.obj.capabilities());
+        assert!(!replica.obj.engine.reviews_enabled());
+        assert!(!replica.obj.local_review_writer());
+        drop(replica);
+        drop(core);
+        std::fs::remove_dir_all(paths.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn never_required_home_allows_done_after_reopen() {
+        let paths = home();
+        let open = || start(&paths, Engine::Sqlite.open(&paths.database).unwrap());
+        let core = open().await.unwrap();
+        let item = issue(&core).await;
+        drop(core);
+
+        let core = open().await.unwrap();
+        check_offer(&core, !cfg!(feature = "turso"));
+        check_unmarked(&core).await;
+        call(
+            &core,
+            "obj_update",
+            json!({"item":item["id"],"set":{"state":"done"}}),
+        )
+        .await;
+        let rows = core
+            .store
+            .all("SELECT state_cat FROM obj_items", &[])
+            .await
+            .unwrap();
+        assert_eq!(text(&rows[0], "state_cat"), Some("completed"));
+        check_unmarked(&core).await;
+        drop(core);
+        std::fs::remove_dir_all(paths.dir).unwrap();
+    }
+
+    struct RejectSql {
+        inner: Arc<dyn Storage>,
+        needle: &'static str,
+        hit: AtomicBool,
+    }
+
+    impl RejectSql {
+        fn open(paths: &Paths, engine: Engine, needle: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                inner: engine.open(&paths.database).unwrap(),
+                needle,
+                hit: AtomicBool::new(false),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Storage for RejectSql {
+        fn origin(&self) -> StorageOrigin {
+            self.inner.origin()
+        }
+
+        async fn all(&self, query: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
+            if query.contains(self.needle) {
+                self.hit.store(true, Ordering::SeqCst);
+                return Err(StoreError::Database("injected startup failure".into()));
+            }
+            if let Some(tx) = store::active(self) {
+                return tx.lock().await.all(query, params).await;
+            }
+            self.inner.all(query, params).await
+        }
+
+        async fn read(&self, query: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
+            self.inner.read(query, params).await
+        }
+
+        async fn begin(&self) -> StoreResult<Box<dyn Transaction>> {
+            self.inner.begin().await
+        }
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn failed_probe_keeps_writes_available_and_retries_on_reopen() {
+        let paths = home();
+        let store = RejectSql::open(&paths, Engine::Sqlite, "json_valid(settings) AS valid");
+        let core = start(&paths, store.clone()).await.unwrap();
+        assert!(store.hit.load(Ordering::SeqCst));
+        check_offer(&core, false);
+        let item = issue(&core).await;
+        check_unmarked(&core).await;
+        drop(core);
+        drop(store);
+
+        let core = start(&paths, Engine::Sqlite.open(&paths.database).unwrap())
+            .await
+            .unwrap();
+        check_offer(&core, true);
+        let history = call(&core, "obj_reviews", json!({"item":item["id"]})).await;
+        assert_eq!(history["reviews"], json!([]));
+        check_unmarked(&core).await;
+        drop(core);
+        std::fs::remove_dir_all(paths.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_marker_lookup_or_savepoint_release_aborts_startup() {
+        for needle in [
+            "SELECT 1 FROM obj_review_policy WHERE space = '' OR generation > 0",
+            "RELEASE obj_review_guards",
+        ] {
+            let paths = home();
+            let store = RejectSql::open(&paths, Engine::Sqlite, needle);
+            let Err(error) = start(&paths, store.clone()).await else {
+                panic!("startup accepted failed {needle}");
+            };
+            assert!(store.hit.load(Ordering::SeqCst), "{needle}");
+            assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable);
+            drop(store);
+            std::fs::remove_dir_all(paths.dir).unwrap();
+        }
+    }
+
+    #[cfg(feature = "turso")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turso_recovers_the_marker_without_offering_reviews_or_attempting_guard_ddl() {
+        let paths = home();
+        let store = RejectSql::open(&paths, Engine::Turso, "obj_review_guard_v1_");
+        let core = start(&paths, store.clone()).await.unwrap();
+        check_offer(&core, false);
+        assert!(!core.obj.engine.host().sqlite_review_guards());
+        assert!(!core.obj.engine.sql().supports_sqlite_review_guards());
+        issue(&core).await;
+        check_unmarked(&core).await;
+        drop(core);
+
+        store
+            .all("UPDATE obj_review_policy SET generation = 1", &[])
+            .await
+            .unwrap();
+        let core = start(&paths, store.clone()).await.unwrap();
+        check_offer(&core, false);
+        let marker = "SELECT 1 FROM obj_review_policy WHERE space = ''";
+        assert_eq!(store.all(marker, &[]).await.unwrap().len(), 1);
+        assert!(!store.hit.load(Ordering::SeqCst));
+        drop(core);
+        drop(store);
+        std::fs::remove_dir_all(paths.dir).unwrap();
     }
 }

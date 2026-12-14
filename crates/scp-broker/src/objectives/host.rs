@@ -657,8 +657,6 @@ pub(super) struct BrokerHost {
     outbox: Shared<Outbox>,
     directory: Arc<Directory>,
     driver: ReviewDriver,
-    #[cfg(test)]
-    test_reviews: bool,
 }
 
 impl BrokerHost {
@@ -671,8 +669,6 @@ impl BrokerHost {
             outbox,
             directory,
             driver,
-            #[cfg(test)]
-            test_reviews: false,
         }
     }
 
@@ -1052,15 +1048,11 @@ impl ReviewHost for BrokerHost {
 #[async_trait]
 impl ObjHost for BrokerHost {
     fn review_host(&self) -> Option<&dyn ReviewHost> {
-        (self.driver.local() && self.serve_reviews()).then_some(self)
+        self.driver.local().then_some(self)
     }
 
     fn serve_reviews(&self) -> bool {
-        #[cfg(test)]
-        if self.test_reviews {
-            return self.driver.local();
-        }
-        false
+        self.driver.local()
     }
 
     fn sqlite_review_guards(&self) -> bool {
@@ -1246,7 +1238,6 @@ pub(in crate::objectives) mod review_host {
         let other = home().await;
         let mut h = host(&core);
         assert!(h.sqlite_review_guards());
-        h.test_reviews = true;
         assert_eq!(h.serve_reviews(), !cfg!(feature = "turso"));
         assert_eq!(h.review_host().is_some(), !cfg!(feature = "turso"));
         assert!(h.pin().await.is_err());
@@ -1570,7 +1561,6 @@ pub(in crate::objectives) mod review_host {
     #[cfg(not(feature = "turso"))]
     mod decisions {
         use super::*;
-        use scp_objectives::engine::Objectives;
         use scp_objectives::types::ObjCallerKind;
 
         async fn call(core: &Core, actor: &ObjCaller, method: &str, input: Value) -> Value {
@@ -1578,11 +1568,7 @@ pub(in crate::objectives) mod review_host {
         }
 
         async fn setup() -> (Core, ObjCaller, ObjCaller) {
-            let mut core = home().await;
-            let mut h = host(&core);
-            h.test_reviews = true;
-            core.obj.engine = Arc::new(Objectives::new(core.obj.sql.clone(), Arc::new(h), None));
-            core.lend(core.obj.engine.migrate()).await.unwrap();
+            let core = home().await;
             assert!(core.obj.engine.reviews_enabled());
             let owner = human(&core).await;
             execute(&core, "INSERT INTO endpoints (id, handle, kind, created_at)
