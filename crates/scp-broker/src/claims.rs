@@ -598,6 +598,17 @@ impl Core {
             && fields.harness_session.is_some()
             && text(row, "harness_session") == fields.harness_session.as_deref())
     }
+    async fn named_or_granted(&self, row: &Row) -> Result<bool, RpcError> {
+        Ok(integer(row, "named").is_some()
+            || !self
+                .store
+                .all(
+                    "SELECT 1 AS y FROM grants WHERE used_by = ? AND name = ? LIMIT 1",
+                    &[opt(text(row, "id")), opt(text(row, "handle"))],
+                )
+                .await?
+                .is_empty())
+    }
     /// the row at the wanted handle that rule 6 takes back for a connecting claim's harness session, else its origin, once its hooks'
     /// endpoint lets go: a revivable row too, as a resumed session that forked under a new id takes back its stopped worker's name
     async fn resumed_for(
@@ -1361,32 +1372,45 @@ impl Core {
         if admitted && surfaced.is_none() && session.is_some() {
             session = fields.session.clone();
         }
-        if ticketed.is_some() && harness == "claude-code" {
-            let hooks = moved_hooks.as_ref();
-            let hook_session = hooks.and_then(|r| text(r, "harness_session"));
-            let transcript = hooks.and_then(|r| text(r, "harness_transcript"));
-            if let Some(reported) = fields.harness_session.as_deref().or(hook_session)
+        let by_origin = resumed
+            && fields.harness_origin.is_some()
+            && text(&row, "harness_session") == fields.harness_origin.as_deref()
+            && fields.harness_session.is_some()
+            && fields.harness_session != fields.harness_origin;
+        if harness == "claude-code"
+            && (ticketed.is_some() || (by_origin && self.named_or_granted(&row).await?))
+        {
+            let hook_id = moved_hooks.as_ref().and_then(|r| text(r, "id")).map(str::to_owned);
+            let hook_session = moved_hooks
+                .as_ref()
+                .and_then(|r| text(r, "harness_session"))
+                .map(str::to_owned);
+            let transcript = moved_hooks
+                .as_ref()
+                .and_then(|r| text(r, "harness_transcript"))
+                .map(str::to_owned);
+            let reported = fields.harness_session.clone().or_else(|| hook_session.clone());
+            if let Some(reported) = reported
                 && !reported.is_empty()
-                && text(&row, "harness_session") != Some(reported)
+                && text(&row, "harness_session") != Some(reported.as_str())
             {
+                let moved_transcript = if hook_session.as_deref() == Some(reported.as_str()) {
+                    transcript.clone()
+                } else {
+                    None
+                };
                 self.store
                     .all(
                         "UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?",
-                        &[
-                            opt(Some(reported)),
-                            opt(transcript.filter(|_| hook_session == Some(reported))),
-                            opt(Some(id)),
-                        ],
+                        &[opt(Some(reported.as_str())), opt(moved_transcript.as_deref()), opt(Some(id))],
                     )
                     .await?;
             }
-            if let Some(hooks) = hooks
-                && transcript.is_some()
-            {
+            if hook_id.is_some() && transcript.is_some() {
                 self.store
                     .all(
                         "UPDATE endpoints SET harness_transcript = NULL WHERE id = ?",
-                        &[opt(text(hooks, "id"))],
+                        &[opt(hook_id.as_deref())],
                     )
                     .await?;
             }

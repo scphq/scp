@@ -300,10 +300,21 @@ async fn hook_exit_checks_pid_existence_without_comparing_start_keys() {
 
 #[tokio::test]
 async fn a_wake_ticket_carries_the_background_session_from_the_shim_or_its_earlier_start() {
+    for origin in [false, true] {
+        background_return(true, origin).await;
+    }
+}
+
+#[tokio::test]
+async fn a_background_session_returning_by_origin_can_resume_by_its_new_id_alone() {
+    background_return(false, true).await;
+}
+
+async fn background_return(ticketed: bool, origin: bool) {
     use scp_broker::core::{now_ms, text};
     use scp_core::protocol::ErrorCode;
 
-    for (origin, early_start) in [(false, false), (true, false), (false, true)] {
+    for early_start in [false, true] {
         let (mut core, dir) = fixture().await;
         let (lead, _) = hello(&mut core, json!({"claim":{"handle":"lead"}})).await;
         let grant = call(&mut core, lead, "grant", json!({"name":"w1"})).await;
@@ -341,7 +352,7 @@ async fn a_wake_ticket_carries_the_background_session_from_the_shim_or_its_earli
         let temp = fresh["endpoint"]["id"].as_str().unwrap();
         assert_ne!(temp, id);
         let mut shim = json!({"claim":{"handle":"w1","harness":"claude-code","grant":grant["token"],
-            "process":process(),"session":process(),"ticket":scp_broker::claims::token("kwt")}});
+            "process":process(),"session":process()}});
         if origin {
             shim["claim"]["harness_origin"] = json!("before");
         }
@@ -354,16 +365,27 @@ async fn a_wake_ticket_carries_the_background_session_from_the_shim_or_its_earli
                     "transcript_path":"/work/after.jsonl"}),
             )
             .await;
-        } else {
+        }
+        if !ticketed || !early_start {
             shim["claim"]["harness_session"] = json!("after");
         }
-        let error = hello_error(&mut core, shim.clone()).await;
+        let mut wrong = shim.clone();
+        wrong["claim"]["ticket"] = json!(scp_broker::claims::token("kwt"));
+        let error = hello_error(&mut core, wrong).await;
         assert_eq!(error.data.unwrap().code, ErrorCode::Unauthorized);
         let row = core.must_endpoint(id).await.unwrap();
         assert_eq!(text(&row, "harness_session"), Some("before"));
         assert_eq!(text(&row, "harness_transcript"), Some("/work/before.jsonl"));
+        let pending = core.must_endpoint(temp).await.unwrap();
+        assert_eq!(text(&pending, "harness_session"), early_start.then_some("after"));
+        assert_eq!(
+            text(&pending, "harness_transcript"),
+            early_start.then_some("/work/after.jsonl")
+        );
 
-        shim["claim"]["ticket"] = json!(job.ticket.expect("wake ticket"));
+        if ticketed {
+            shim["claim"]["ticket"] = json!(job.ticket.expect("wake ticket"));
+        }
         let (conn, back) = hello(&mut core, shim).await;
         assert_eq!(back["endpoint"]["id"], id);
         assert_eq!(back["endpoint"]["address"], "local/w1");
@@ -392,6 +414,17 @@ async fn a_wake_ticket_carries_the_background_session_from_the_shim_or_its_earli
             call(&mut core, conn, "inbox", json!({})).await["messages"][0]["body"]["text"],
             "while stopped"
         );
+        core.disconnect(conn).await;
+        call(&mut core, next, "event", json!({"kind":"session_end"})).await;
+        let (_, again) = hello(
+            &mut core,
+            json!({"claim":{"handle":"other","harness":"claude-code","process":"pid:4194303:new",
+                "session":"later","harness_session":"after"}}),
+        )
+        .await;
+        assert_eq!(again["endpoint"]["id"], id);
+        assert_eq!(again["endpoint"]["address"], "local/w1");
+        assert_eq!(again["endpoint"]["parent"], "local/lead");
         drop(core);
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
