@@ -1638,6 +1638,8 @@ mod review_session {
             .bind(conn, Some("ep_other".into()), Mode::Transient);
         let hook = core.state.connections.get_mut(&conn).unwrap();
         hook.process = Some("pid:12:session".into());
+        hook.caller_process = hook.process.clone();
+        hook.process_owner = true;
         hook.session_hook = true;
         let event = json!({"kind":"note"});
         let before = history(&core).await;
@@ -1657,6 +1659,10 @@ mod review_session {
         assert_eq!(revision(&core).await, initial);
         assert_eq!(core.state.addresses["ep_review"], "local/review");
         assert_eq!(core.alias_target("review").await.unwrap(), None);
+        assert_eq!(
+            text(&core.must_endpoint("ep_child").await.unwrap(), "parent_ep"),
+            Some("ep_review")
+        );
         execute(&core, "DROP TRIGGER reject_merge").await;
         Box::pin(core.event(conn, event.as_object().unwrap()))
             .await

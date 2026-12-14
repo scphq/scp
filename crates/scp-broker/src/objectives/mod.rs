@@ -1975,6 +1975,15 @@ mod review_directory {
     async fn provider_housekeeping_is_ordered_and_transactional() {
         let mut core = home().await;
         core.obj.external = Some(Arc::new(external::External::new(Arc::new(Provider), None)));
+        core.store
+            .all(
+                "INSERT INTO endpoints (id, handle, kind, harness, created_at, depth) VALUES
+                 ('ep_old', 'old', 'agent', 'test', 1, 0),
+                 ('ep_new', 'new', 'agent', 'test', 2, 0)",
+                &[],
+            )
+            .await
+            .expect("workers");
         let human = core.human_id().await.unwrap().unwrap();
         let grant = Row::from([
             ("issuer".into(), s(human)),
@@ -1985,9 +1994,11 @@ mod review_directory {
         for rollback in [true, false] {
             let result = tx
                 .run(async {
-                    core.obj_retire_in_tx("ep_old").await?;
-                    core.obj_map_in_tx(&grant, "ep_new").await?;
+                    core.obj_retire_in_tx("ep_old").await.expect("release");
+                    core.obj_map_in_tx(&grant, "ep_new").await.expect("map");
+                    assert!(!locked(&core.obj.outbox).jobs);
                     if rollback {
+                        assert_eq!(core.obj_jobs_due(10).await.expect("staged jobs").len(), 2);
                         return Err(RpcError::internal());
                     }
                     Ok(())
@@ -2001,7 +2012,9 @@ mod review_directory {
             } else {
                 assert_eq!(jobs.len(), 2);
                 assert_eq!(jobs[0].1, "obj_release");
+                assert_eq!(jobs[0].2["agent"], "ep_old");
                 assert_eq!(jobs[1].1, "obj_grant_map");
+                assert_eq!(jobs[1].2["endpoint"], "ep_new");
             }
         }
     }
