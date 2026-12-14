@@ -24,7 +24,7 @@ function lines(file: string): string[] {
 }
 
 /** a stand-in harness binary: it logs its argv, reports the conversation as agy's hooks would, asks its own MCP shim who it is, and fails a turn that says please-fail */
-function fixture(harness: "agy" | "grok") {
+function fixture(harness: "agy" | "grok" | "kimi") {
   const root = mkdtempSync(join(tmpdir(), `scp-${harness}-e2e-`))
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
   const cwd = join(root, "work")
@@ -40,7 +40,13 @@ spawnSync(process.execPath, [cli, "hook", "agy", "SessionStart"], {
   input: JSON.stringify({ conversationId: at < 0 ? "conv-1" : args[at + 1], workspacePaths: [process.cwd()] }),
   stdio: ["pipe", "ignore", "ignore"],
 })`
-      : ""
+      : harness === "kimi"
+        ? `const at = args.indexOf("-S")
+spawnSync(process.execPath, [cli, "hook", "kimi"], {
+  input: JSON.stringify({ hook_event_name: "SessionStart", session_id: at < 0 ? "session_1" : args[at + 1], cwd: process.cwd() }),
+  stdio: ["pipe", "ignore", "ignore"],
+})`
+        : ""
   const bin = join(tools, harness)
   writeFileSync(
     bin,
@@ -75,11 +81,21 @@ process.exit(args.some((arg) => arg.includes("please-fail")) ? 3 : 0)
     XDG_CACHE_HOME: join(root, ".cache"),
     SCP_DIR: join(root, "scp"),
     SCP_IDLE: "30s",
-    [harness === "agy" ? "SCP_AGY_BIN" : "SCP_GROK_BIN"]: bin,
+    [`SCP_${harness.toUpperCase()}_BIN`]: bin,
   }
-  for (const key of ["SCP_SESSION", "SCP_GRANT", "SCP_PARENT", "SCP_NAME", "SCP_HARNESS", "SCP_HARNESS_PID", "SCP_AGY_CONVERSATION_FILE", "SCP_TRANSPORT"])
+  for (const key of [
+    "SCP_SESSION",
+    "SCP_GRANT",
+    "SCP_PARENT",
+    "SCP_NAME",
+    "SCP_HARNESS",
+    "SCP_HARNESS_PID",
+    "SCP_AGY_CONVERSATION_FILE",
+    "SCP_KIMI_SESSION_FILE",
+    "SCP_TRANSPORT",
+  ])
     delete env[key]
-  for (const key of Object.keys(env)) if (/^(ANTIGRAVITY_|GROK_|CLAUDECODE|CLAUDE_CODE_|CODEX_THREAD_ID)/.test(key)) delete env[key]
+  for (const key of Object.keys(env)) if (/^(ANTIGRAVITY_|GROK_|KIMI_|CLAUDECODE|CLAUDE_CODE_|CODEX_THREAD_ID)/.test(key)) delete env[key]
   const swarm = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { env, cwd, encoding: "utf8", timeout: 30_000 })
   cleanups.push(() => {
     swarm("daemon", "stop")
@@ -135,6 +151,32 @@ test("swarm agy runs its prompt, then resumes the conversation its hooks report 
   expect(resumed[3]).toContain("ping from tester")
   expect(resumed[3]).toContain("<relay-message")
   expect(f.whos()[1]).toContain("address: local/w\\n")
+  await stop(run.child)
+  expect(await run.exited).toBe(0)
+}, 120_000)
+
+test("swarm kimi runs its prompt with its agent, then resumes the session its hooks report without it", async () => {
+  const f = fixture("kimi")
+  const refused = f.swarm("kimi", "--name", "k", "--", "-p", "hi")
+  expect(refused.status).not.toBe(0)
+  expect(refused.stderr).toContain("setup --write")
+  expect(f.turns()).toEqual([])
+  expect(f.swarm("hooks", "install", "--harness", "kimi", "--write").status).toBe(0)
+  const run = f.launch(["--name", "k", "--", "--agent", "reviewer", "-p", "hi"])
+  await until(() => f.whos().length >= 1, 30_000, "the first turn")
+  expect(f.turns()[0]).toEqual(["--agent", "reviewer", "-p", "hi"])
+  expect(f.whos()[0]).toContain("address: local/k\\n")
+  const k = f.listed().find((e) => e.address === "local/k")
+  expect(k?.harness).toBe("kimi")
+  expect(k?.wake).toBe("kimi-resume")
+  expect(f.listed().filter((e) => e.address.startsWith("local/k-"))).toEqual([])
+
+  expect(f.swarm("send", "--as", "tester", "k", "ping from tester").status).toBe(0)
+  await until(() => f.whos().length >= 2, 30_000, "the resumed turn")
+  const resumed = f.turns()[1]!
+  expect(resumed.slice(0, 3)).toEqual(["-S", "session_1", "-p"])
+  expect(resumed[3]).toContain("ping from tester")
+  expect(f.whos()[1]).toContain("address: local/k\\n")
   await stop(run.child)
   expect(await run.exited).toBe(0)
 }, 120_000)

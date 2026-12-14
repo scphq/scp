@@ -75,6 +75,9 @@
             "HOME": {
               "type": "string"
             },
+            "KIMI_CODE_SESSION_ID": {
+              "type": "string"
+            },
             "MUSE_SESSION_ID": {
               "type": "string"
             },
@@ -112,6 +115,9 @@
               "type": "string"
             },
             "SCP_HOOK_DEADLINE_MS": {
+              "type": "string"
+            },
+            "SCP_KIMI_SESSION_FILE": {
               "type": "string"
             },
             "SCP_LABELS": {

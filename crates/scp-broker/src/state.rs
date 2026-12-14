@@ -40,6 +40,10 @@ pub struct Connection {
     pub(crate) session_hook: bool,
     pub own: bool,
     pub process: Option<String>,
+    pub(crate) caller_process: Option<String>,
+    pub(crate) caller_key: Option<String>,
+    pub(crate) caller_session: Option<String>,
+    pub(crate) process_owner: bool,
     pub terminal: bool,
     pub cwd: Option<String>,
     pub closed: Arc<Notify>,
@@ -118,6 +122,8 @@ impl Addresses {
 #[derive(Default)]
 pub struct State {
     pub connections: HashMap<ConnectionId, Connection>,
+    /// Skip repeat literal checks only for spellings this broker already verified.
+    pub(crate) checked_starts: HashMap<String, String>,
     pub(crate) frozen_sessions: Option<SurfaceSessions>,
     pub presence: HashMap<String, usize>,
     pub addresses: Addresses,
@@ -291,6 +297,21 @@ impl State {
         self.ask_recipients.retain(|ask| !ask.is_closed());
         self.ask_recipients.push(tx);
         rx
+    }
+
+    pub(crate) fn align_process(&mut self, endpoint: &str, from: &str, process: &str) {
+        for c in self.connections.values_mut().filter(|c| {
+            c.endpoint.as_deref() == Some(endpoint)
+                && c.lineage.is_none()
+                && c.process_owner
+                && c.process.as_deref() == Some(from)
+                && !c.ended
+        }) {
+            c.process = Some(process.into());
+            if let Some(surface) = &mut c.surface {
+                surface.process = c.process.clone();
+            }
+        }
     }
 
     pub(crate) fn rebind(&mut self, old: &str, id: &str, address: String) {

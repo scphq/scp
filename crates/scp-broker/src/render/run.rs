@@ -306,7 +306,8 @@ fn speaker(hook: &Hook, harness: &str, event: &HookEvent, child: bool) -> Option
         return None;
     }
     let format = hook_format(claim_field(&claim, "harness"), harness).to_string();
-    if joins_only(&hook.env, &format, procs.args_of(pid).as_deref()) {
+    let args = procs.args_of(pid);
+    if joins_only(&hook.env, &format, args.as_deref()) {
         claim.insert("join_only".into(), Value::Bool(true));
     }
     let transcript = if payload.contains_key("transcript_path") {
@@ -314,10 +315,7 @@ fn speaker(hook: &Hook, harness: &str, event: &HookEvent, child: bool) -> Option
     } else {
         payload.get("transcriptPath")
     };
-    if transcript.is_some_and(Value::is_null)
-        && format == "codex"
-        && app_server(procs.args_of(pid).as_deref())
-    {
+    if transcript.is_some_and(Value::is_null) && format == "codex" && app_server(args.as_deref()) {
         return None;
     }
     Some(Speaker { claim, format })
@@ -532,6 +530,9 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     if harness_arg == Some("agy") {
         record_agy_conversation(payload, env, &|path| host.allow_write(path));
     }
+    if harness_arg == Some("kimi") {
+        record_kimi_session(payload, env, &|path| host.allow_write(path));
+    }
     if wake_s.is_finite() && wake_s > 0.0 {
         return wake_hook(harness_arg, wake_s, hook, host).await;
     }
@@ -565,8 +566,11 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     };
     let named =
         event_name(as_string(field(payload, &["hook_event_name", "hookEventName"])).or(event_arg));
-    let ended = format != "agy"
-        || payload.get("terminationReason").and_then(Value::as_str) == Some("NO_TOOL_CALL");
+    let ended = match format.as_str() {
+        "kimi" => payload.get("stop_hook_active") != Some(&Value::Bool(true)),
+        "agy" => payload.get("terminationReason").and_then(Value::as_str) == Some("NO_TOOL_CALL"),
+        _ => true,
+    };
     let stop = event.kind == "stop" && named == "stop" && ended;
     let counts = stop || (format == "opencode" && event.kind == "prompt");
     if sub.is_some() && !SUBAGENT_HARNESSES.contains(&format.as_str()) {
@@ -584,27 +588,36 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     let hello = client
         .hello(map(json!({"transient": true, "claim": claim})))
         .await;
+    let session = if event.agent.is_some() {
+        None
+    } else {
+        as_string(field(payload, &["session_id", "sessionId"]))
+    };
     let every = tldr_every(env);
     let prompted = if event.kind == "prompt" && named == "userpromptsubmit" {
-        let params = if every > 0 {
-            map(json!({"tldr_every": every}))
-        } else {
-            Json::new()
-        };
+        let mut params = Json::new();
+        if every > 0 {
+            params.insert("tldr_every".into(), json!(every));
+        }
+        if format == "kimi"
+            && payload.get("is_steer") == Some(&Value::Bool(true))
+            && let Some(id) = session
+        {
+            params.insert("steer".into(), json!(true));
+            params.insert("session_id".into(), json!(id));
+        }
         Some(client.request("prompted", params).await)
     } else {
         None
     };
     if event.kind != "prompt" {
-        let session = if event.agent.is_some() {
-            None
-        } else {
-            as_string(field(payload, &["session_id", "sessionId"]))
-        };
         let transcript = session
             .filter(|_| format == "claude-code")
             .and_then(|_| as_string(field(payload, &["transcript_path", "transcriptPath"])));
         let mut params = map(json!({"kind": event.kind}));
+        if format == "kimi" && named == "stop" && !ended {
+            params.insert("stop_hook_active".into(), json!(true));
+        }
         for (key, value) in [
             ("tool", event.tool.as_deref()),
             ("summary", event.summary.as_deref()),
@@ -638,6 +651,12 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     }
     let injected = if inject {
         let mut params = Json::new();
+        if format == "kimi" {
+            params.insert("prompt_only".into(), json!(true));
+            if stop && waits.is_some() {
+                params.insert("push_now".into(), json!(true));
+            }
+        }
         if counts {
             params.insert("count".into(), json!(true));
             if stop {
@@ -663,8 +682,10 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
             .and_then(Value::as_object)
             .and_then(|e| e.get("title"))
             .is_some_and(Value::is_null);
-        return Ok((untitled && (format == "claude-code" || format == "codex"))
-            .then(|| hook_reply(&format, event.kind, &NUDGE, 0, true)));
+        return Ok(
+            (untitled && matches!(format.as_str(), "claude-code" | "codex" | "kimi"))
+                .then(|| hook_reply(&format, event.kind, &NUDGE, 0, true)),
+        );
     }
     let tldr = prompted
         .as_ref()
@@ -682,7 +703,11 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     let continues = !stop
         || format != "claude-code"
         || stop_continues(claude_version(payload, env, &|| "/".into()).as_deref());
-    if stop && !flag(&result, "block") {
+    let immediate = stop && format == "kimi" && !flag(&result, "block");
+    if immediate && list(&result, "offered").is_empty() {
+        return Ok(None);
+    }
+    if stop && !flag(&result, "block") && !immediate {
         let workers = flag(&result, "workers") || flag(&result, "worker_unread");
         let exhausted = result.get("pushes_left").and_then(Value::as_f64) == Some(0.0);
         let Some(waits) =
@@ -730,7 +755,9 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
             result.get("intro_key").and_then(Value::as_str),
         )
     });
-    let shown = if stop || counts {
+    let shown = if immediate {
+        Some(immediate_push(&result))
+    } else if stop || counts {
         None
     } else {
         let more = more_now(client, &result).await;
@@ -739,6 +766,7 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     let text = if stop {
         joined(
             [
+                shown.clone(),
                 directive.as_ref().map(|d| d.text.clone()),
                 Some(joined(
                     [
@@ -794,8 +822,8 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
         if !read.is_empty() {
             params.insert("read".into(), json!(read));
         }
-        if forced && (pointer.is_some() || directive.is_none()) {
-            params.insert("stop".into(), json!(true));
+        if immediate {
+            params.insert("push".into(), json!(true));
         }
         if !nudged.is_empty() {
             let ids: Vec<Value> = nudged
@@ -815,6 +843,17 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
         }
         if event.kind == "tool" && DEFERS.contains(&format.as_str()) {
             params.insert("deferred".into(), json!(true));
+        }
+        if stop && format == "kimi" {
+            let mut receipt = map(json!({"seqs": [], "hold": null}));
+            if let Some(session) = session {
+                params.insert("session_id".into(), json!(session));
+                receipt.insert("pending_stop".into(), Value::Object(params));
+            }
+            params = receipt;
+        }
+        if forced && (pointer.is_some() || directive.is_none()) {
+            params.insert("stop".into(), json!(true));
         }
         let _ = client.request("injected", params).await;
     }

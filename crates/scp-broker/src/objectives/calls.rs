@@ -12,7 +12,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::chat_sync::{self, HubChat};
 use super::engine::ForHostExt;
-use super::external::{External, boot, system};
+use super::external::{Attempt, External, boot, system};
 use super::{ReviewPolicy, Watch, code_of, rpc};
 use crate::authority::Actor;
 use crate::bridge::link::ChatState;
@@ -196,6 +196,20 @@ async fn objectives(
         ("obj_chat_send", Some(chat)) => super::hold_turns(&guard.obj.outbox, chat, &result["seq"]),
         _ => Vec::new(),
     };
+    let ask = if method == "obj_ask"
+        && !truthy(&result["duplicate"])
+        && let Some(comment) = result["send"]["comment"].as_str()
+        && let Some(to) = result["send"]["to"].as_str()
+    {
+        Some(
+            guard
+                .obj
+                .ask_attempts
+                .begin("obj_ask", json!({"comment": comment, "to": to})),
+        )
+    } else {
+        None
+    };
     drop(guard);
     if method == "obj_ask" || method == "obj_chat_send" {
         let sent = send(
@@ -205,7 +219,7 @@ async fn objectives(
             result,
             &params,
             &caller.principal,
-            &Sink::Local,
+            Sink::Local(ask),
         )
         .await;
         drop(sending);
@@ -376,7 +390,7 @@ pub(super) async fn provider_watch(
 }
 
 /// where a reference points: the org's hub, this machine, or neither (a `$<i>` batch reference or no reference)
-async fn ref_home(core: &Core, value: Option<&Value>) -> Result<Option<Home>, RpcError> {
+pub(super) async fn ref_home(core: &Core, value: Option<&Value>) -> Result<Option<Home>, RpcError> {
     let Some(text) = value
         .and_then(Value::as_str)
         .map(str::trim)
@@ -758,7 +772,7 @@ fn ask_sent_payload(comment: &str, outcome: AskSent) -> Value {
 
 /// where an objectives send reports back: the local engine, or the external provider through its host calls
 enum Sink {
-    Local,
+    Local(Option<Attempt>),
     Provider(Arc<External>),
 }
 
@@ -770,7 +784,7 @@ impl Sink {
         outcome: AskSent,
     ) -> Result<(), RpcError> {
         match self {
-            Sink::Local => {
+            Sink::Local(_) => {
                 let core = shared.lock().await;
                 core.lend(core.obj.engine.for_host().ask_sent(comment, outcome))
                     .await
@@ -792,7 +806,7 @@ impl Sink {
         seq: &Value,
     ) -> Result<(), RpcError> {
         match self {
-            Sink::Local => {
+            Sink::Local(_) => {
                 let seq = seq.as_f64().unwrap_or(f64::NAN);
                 let core = shared.lock().await;
                 core.lend(core.obj.engine.for_host().chat_unsend(chat, seq))
@@ -815,7 +829,7 @@ impl Sink {
         seq: &Value,
     ) -> Result<(), RpcError> {
         match self {
-            Sink::Local => {
+            Sink::Local(_) => {
                 let seq = seq.as_f64().unwrap_or(f64::NAN);
                 let core = shared.lock().await;
                 core.lend(core.obj.engine.for_host().chat_sent(chat, seq))
@@ -842,7 +856,7 @@ impl Sink {
             return Ok(());
         };
         match self {
-            Sink::Local => {
+            Sink::Local(_) => {
                 let core = shared.lock().await;
                 core.lend(core.obj.engine.for_host().idem_store(caller, key, result))
                     .await
@@ -874,6 +888,8 @@ async fn judged_send_held(
     shared: &SharedCore,
     conn: ConnectionId,
     params: Map<String, Value>,
+    via: Option<&str>,
+    obj: &Value,
 ) -> Result<(Value, OwnedMutexGuard<Core>), RpcError> {
     let mut guard = shared.clone().lock_owned().await;
     guard.policy_gate().await?;
@@ -882,17 +898,16 @@ async fn judged_send_held(
         Some(id) if !id.is_empty() => id,
         _ => guard.human_id().await?.ok_or_else(RpcError::internal)?,
     };
-    let origin = match connection.mode {
-        Mode::Human { tty } => Origin {
-            tty: Some(tty),
-            unverified: !tty,
-            link: None,
-            objectives: true,
-        },
-        _ => Origin {
-            objectives: true,
-            ..Origin::default()
-        },
+    let tty = match connection.mode {
+        Mode::Human { tty } => Some(tty),
+        _ => None,
+    };
+    let origin = Origin {
+        tty,
+        unverified: tty == Some(false),
+        link: None,
+        objectives: true,
+        obj_tag: Some((via, obj)),
     };
     let mut round = 0;
     let mut charged = Vec::new();
@@ -959,14 +974,15 @@ async fn send(
     result: Value,
     params: &Map<String, Value>,
     caller: &str,
-    sink: &Sink,
+    mut sink: Sink,
 ) -> Result<Value, RpcError> {
     let client_id = params.get("client_id");
     let duplicate = result.get("duplicate").is_some_and(truthy);
     // Both the generation write and the judge can wait without holding the core.
-    let ask = match (sink, method, result["send"]["to"].as_str()) {
+    let ask = match (&mut sink, method, result["send"]["to"].as_str()) {
+        (Sink::Local(ask), _, _) => ask.take(),
         (Sink::Provider(external), "obj_ask", Some(to)) if !duplicate => {
-            Some(external.attempt("obj_ask_sent", json!({"to": to})))
+            Some(external.attempts.begin("obj_ask_sent", json!({"to": to})))
         }
         _ => None,
     };
@@ -980,7 +996,7 @@ async fn send(
     }
     if duplicate {
         let cached = without(&result, &["duplicate", "send"]);
-        let (Sink::Provider(_), Some(Value::String(key))) = (sink, client_id) else {
+        let (Sink::Provider(_), Some(Value::String(key))) = (&sink, client_id) else {
             return Ok(cached);
         };
         let kept = shared
@@ -1039,18 +1055,12 @@ async fn send(
             Some(to) => {
                 body.insert("to".into(), json!(to));
                 async {
-                    let (sent, guard) = judged_send_held(shared, conn, body).await?;
-                    match sent["held"]["hold_id"].as_str() {
-                        Some(hold) => {
-                            let turn = json!({"chat": chat, "seq": out["seq"], "obj": obj});
-                            guard
-                                .obj_state(&format!("hold:{hold}"), Some(&turn.to_string()))
-                                .await?;
-                        }
-                        None => {
-                            let id = sent["id"].as_str().unwrap_or_default();
-                            guard.obj_tag(id, None, &obj).await?;
-                        }
+                    let (sent, guard) = judged_send_held(shared, conn, body, None, &obj).await?;
+                    if let Some(hold) = sent["held"]["hold_id"].as_str() {
+                        let turn = json!({"chat": chat, "seq": out["seq"], "obj": obj});
+                        guard
+                            .obj_state(&format!("hold:{hold}"), Some(&turn.to_string()))
+                            .await?;
                     }
                     Ok::<Value, RpcError>(sent)
                 }
@@ -1084,7 +1094,7 @@ async fn send(
             Some(address) => {
                 body.insert("to".into(), json!(address));
                 body.insert("kind".into(), json!("request"));
-                judged_send_held(shared, conn, body).await
+                judged_send_held(shared, conn, body, via.as_deref(), &obj).await
             }
         };
         // A successful send holds the core through registration.
@@ -1093,13 +1103,12 @@ async fn send(
             Ok((sent, guard)) if !sent["held"].is_object() => {
                 register_delay().await;
                 let id = sent["id"].as_str().unwrap_or_default().to_owned();
-                guard.obj_tag(&id, via.as_deref(), &obj).await?;
                 let outcome = AskSent::Sent {
                     message: id.clone(),
                     to: to.clone(),
                 };
-                match sink {
-                    Sink::Local => guard
+                match &sink {
+                    Sink::Local(_) => guard
                         .lend(guard.obj.engine.for_host().ask_sent(&comment, outcome))
                         .await
                         .map_err(rpc)?,
@@ -1267,7 +1276,7 @@ pub(super) async fn provider_call(
             out,
             params,
             &principal,
-            &Sink::Provider(external.clone()),
+            Sink::Provider(external.clone()),
         )
         .await?;
     }
@@ -1684,7 +1693,6 @@ impl Core {
         };
         let ask: Value = serde_json::from_str(&kept).unwrap_or(Value::Null);
         if let Some(chat) = ask["chat"].as_str() {
-            self.obj_tag(id, None, &ask["obj"]).await?;
             let seq = &ask["seq"];
             match self.obj.external.clone() {
                 Some(external) => {
@@ -1703,8 +1711,6 @@ impl Core {
             self.obj_flush().await;
             return Ok(());
         }
-        let via = ask["via"].as_str();
-        self.obj_tag(id, via, &ask["obj"]).await?;
         let comment = ask["comment"].as_str().unwrap_or_default();
         let outcome = AskSent::Sent {
             message: id.to_owned(),

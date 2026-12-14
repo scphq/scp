@@ -1,6 +1,8 @@
 use super::run::*;
 use super::text::*;
 use super::*;
+use crate::core::SharedCore;
+use crate::state::ConnectionId;
 use scp_core::protocol::LIMITS;
 use scp_mcp::render::PREAMBLE;
 use serde_json::json;
@@ -487,6 +489,18 @@ fn reply_shapes_per_harness() {
         r#"{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"a\"b\n"}}"#
     );
     assert!(hook_reply("muse", "prompt", "x", 0, true).contains("UserPromptSubmit"));
+    assert_eq!(
+        hook_reply("kimi", "stop", "x", 0, true),
+        r#"{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"x"}}"#
+    );
+    assert!(injects_at("kimi", "prompt") && !injects_at("kimi", "tool"));
+    assert_eq!(
+        prompt_text(Some(
+            &json!([{"type": "text", "text": " a"}, {"type": "image"}, {"text": "b "}])
+        ))
+        .as_deref(),
+        Some("a\nb")
+    );
 }
 
 fn reply(body: &str, id: &str) -> Value {
@@ -661,6 +675,15 @@ fn the_agy_conversation_is_recorded_once_where_writes_are_allowed() {
     record_agy_conversation(&obj(json!({"conversationId": "c1"})), &e, &|_| true);
     record_agy_conversation(&obj(json!({"conversationId": "c2"})), &e, &|_| true);
     assert_eq!(std::fs::read_to_string(file).unwrap(), "c1");
+    let kimi = scratch.0.join("session");
+    let kimi = kimi.to_str().unwrap();
+    let e = env(&[("SCP_KIMI_SESSION_FILE", kimi)]);
+    record_kimi_session(&obj(json!({"session_id": "session_1"})), &e, &|_| false);
+    record_kimi_session(&obj(json!({"session_id": "-bad"})), &e, &|_| true);
+    assert!(std::fs::metadata(kimi).is_err());
+    record_kimi_session(&obj(json!({"session_id": "session_1"})), &e, &|_| true);
+    record_kimi_session(&obj(json!({"session_id": "session_2"})), &e, &|_| true);
+    assert_eq!(std::fs::read_to_string(kimi).unwrap(), "session_1");
     let root = scratch.0.join("state");
     assert!(inside(root.join("x").to_str().unwrap(), &[root.as_path()]));
     assert!(!inside(
@@ -672,6 +695,7 @@ fn the_agy_conversation_is_recorded_once_where_writes_are_allowed() {
 type Calls = Mutex<Vec<(String, Map<String, Value>)>>;
 
 struct Fake {
+    broker: Option<(SharedCore, ConnectionId)>,
     hello: Value,
     inject: Value,
     waits: Mutex<Vec<Value>>,
@@ -686,6 +710,10 @@ impl Rpc for Fake {
     }
 
     async fn request(&self, method: &str, params: Map<String, Value>) -> Result<Value, RpcError> {
+        if let Some((core, conn)) = &self.broker {
+            lock(&self.calls).push((method.into(), params.clone()));
+            return core.lock().await.dispatch(*conn, method, &params).await;
+        }
         lock(&self.calls).push((method.into(), params));
         Ok(match method {
             "inject" => with(
@@ -807,6 +835,10 @@ impl Case {
     }
 
     async fn run(self) -> Ran {
+        self.run_with(None).await
+    }
+
+    async fn run_with(self, broker: Option<(SharedCore, ConnectionId)>) -> Ran {
         let scratch = Scratch::new();
         let home = scratch.0.to_str().unwrap().to_string();
         let mut vars = env(&[
@@ -831,6 +863,7 @@ impl Case {
         };
         let host = FakeHost {
             client: Arc::new(Fake {
+                broker,
                 hello: self.hello,
                 inject: self.inject,
                 waits: Mutex::new(self.waits),
@@ -1004,6 +1037,166 @@ async fn a_stop_passes_without_workers_budget_or_wait() {
     .run()
     .await;
     assert!(agy.sent("stop_wait").is_empty());
+}
+
+#[tokio::test]
+async fn kimi_never_waits_for_workers_and_only_spends_the_unread_hold_at_print() {
+    let stop = |inject| Case {
+        payload: json!({"hook_event_name":"Stop","session_id":"one"}),
+        ..Case::stop(
+            &["kimi", BLOCK_STOP, PUSH_WAIT, "570"],
+            inject,
+            vec![with(empty_wait(), json!({"workers":[]}))],
+        )
+    };
+    let idle = stop(json!({"workers":1})).run().await;
+    assert_eq!(idle.reply, None);
+    assert!(idle.sent("stop_wait").is_empty());
+    assert!(lock(&idle.host.deadlines).is_empty());
+    let held = stop(json!({
+        "unread":1,"block":true,"forced":true,
+        "nudge":[{"seq":12,"from":"local/w1","id":"msg_w1","unread":true}]
+    }))
+    .run()
+    .await;
+    let reply: Value = serde_json::from_str(held.reply.as_ref().unwrap()).unwrap();
+    let output = &reply["hookSpecificOutput"];
+    assert_eq!(output["permissionDecision"], "deny");
+    assert!(
+        output["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("1 unread relay message")
+    );
+    assert_eq!(
+        held.sent("injected"),
+        vec![json!({"seqs":[],"hold":null,"stop":true,"pending_stop":{
+            "session_id":"one","seqs":[],"hold":null,"nudged":[12]
+        }})]
+    );
+}
+
+#[tokio::test]
+async fn kimi_delivers_workers_and_directives_once_on_continuation_or_the_next_prompt() {
+    for parent in [false, true] {
+        for outcome in ["dropped", "honoured", "steered"] {
+            let (mut core, main, worker) = crate::session::worker_pair().await;
+            let (sender, recipient, to) = if parent {
+                (main, worker, "w1")
+            } else {
+                (worker, main, "main")
+            };
+            let sent = core
+                .dispatch(sender, "send", &obj(json!({"to":to,"body":"result-42"})))
+                .await
+                .unwrap();
+            let core = Arc::new(tokio::sync::Mutex::new(core));
+            let run = |event: &str, session: &str, active: bool| {
+                Case {
+                    payload: json!({
+                        "hook_event_name":event,"session_id":session,
+                        "stop_hook_active":event == "Stop" && active,
+                        "is_steer":event == "UserPromptSubmit" && active,
+                        "prompt":"go on","tool_name":"Read"
+                    }),
+                    ..Case::stop(&["kimi"], json!({}), vec![])
+                }
+                .run_with(Some((core.clone(), recipient)))
+            };
+            let receipt = async || {
+                let receipts = core
+                    .lock()
+                    .await
+                    .dispatch(sender, "receipts", &obj(json!({"id":sent["id"]})))
+                    .await
+                    .unwrap();
+                receipts["recipients"][0].clone()
+            };
+            let stop = run("Stop", "one", false).await;
+            let reply: Value = serde_json::from_str(stop.reply.as_ref().unwrap()).unwrap();
+            let output = &reply["hookSpecificOutput"];
+            assert_eq!(output["permissionDecision"], "deny");
+            assert!(
+                output["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("result-42")
+            );
+            assert!(stop.sent("stop_wait").is_empty());
+            assert!(receipt().await["shown_at"].is_null());
+            assert!(receipt().await["read_at"].is_null());
+            assert!(run("Stop", "two", true).await.reply.is_none());
+            run("PostToolUse", "one", false).await;
+            assert!(receipt().await["read_at"].is_null());
+            let continued = outcome != "dropped";
+            if outcome == "honoured" {
+                assert!(run("Stop", "one", true).await.reply.is_none());
+            } else if outcome == "steered" {
+                core.lock()
+                    .await
+                    .dispatch(sender, "send", &obj(json!({"to":to,"body":"result-43"})))
+                    .await
+                    .unwrap();
+                let steer = run("UserPromptSubmit", "one", true).await;
+                let reply = steer.reply.unwrap_or_default();
+                assert!(!reply.contains("result-42"));
+                assert!(reply.contains("result-43"));
+            }
+            let before = receipt().await;
+            assert_eq!(before["read_at"].is_string(), continued);
+            let prompt = run("UserPromptSubmit", "two", false).await;
+            assert_eq!(
+                prompt.reply.unwrap_or_default().contains("result-42"),
+                !continued
+            );
+            let after = receipt().await;
+            assert!(after["read_at"].is_string());
+            if continued {
+                assert_eq!(after, before);
+            }
+            assert!(run("Stop", "one", true).await.reply.is_none());
+            for event in ["UserPromptSubmit", "Stop"] {
+                let reply = run(event, "two", false).await.reply.unwrap_or_default();
+                assert!(!reply.contains("result-42"));
+            }
+            assert_eq!(receipt().await, after);
+        }
+    }
+}
+
+#[tokio::test]
+async fn kimi_infers_titles_and_records_peek_turns_from_prompt_parts_and_stop_fields() {
+    let run = |payload| Case {
+        payload,
+        ..Case::stop(&["kimi"], json!({}), vec![])
+    };
+    let user = run(json!({
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": [{"text": " "}, {"type": "image"}, {"text": "Fix the build"}, {"text": "Run tests"}]
+    }))
+    .run()
+    .await;
+    assert_eq!(
+        user.sent("title_infer"),
+        vec![json!({"from": "prompt", "text": "Fix the build"})]
+    );
+    assert_eq!(
+        user.sent("peek_turn"),
+        vec![json!({"role": "user", "text": "Fix the build\nRun tests"})]
+    );
+    let assistant = run(json!({
+        "hook_event_name": "Stop", "session_title": "Build fixes", "response_text": "Tests passed"
+    }))
+    .run()
+    .await;
+    assert_eq!(
+        assistant.sent("title_infer"),
+        vec![json!({"from": "summary", "text": "Build fixes"})]
+    );
+    assert_eq!(
+        assistant.sent("peek_turn"),
+        vec![json!({"role": "assistant", "text": "Tests passed"})]
+    );
 }
 
 #[tokio::test]

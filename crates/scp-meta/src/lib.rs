@@ -286,7 +286,8 @@ fn meta(args: &[String]) -> Result<i32, Fail> {
 /// a connection to the broker, started when none runs, bound as the human at this terminal
 async fn open(env: &Env) -> Result<(Client, Human), Fail> {
     let dir = relay_dir(env).to_string_lossy().into_owned();
-    let client = scp_cli::open::connect_shell(&dir, env, "the scp MCP tools (relay_*)").await?;
+    // meta runs at the human's terminal, which may start the broker
+    let client = scp_cli::open::connect_shell(&dir, env, "the scp MCP tools (relay_*)", false).await?;
     let human = bind_human(&client, env).await?;
     Ok((client, human))
 }
@@ -421,7 +422,8 @@ pub async fn bind_human(client: &Client, env: &Env) -> Result<Human, Fail> {
 /// for `name` comes back, for the orchestrator alone to redeem, with when the broker lets it run out (unix ms)
 pub async fn operate(env: &Env, name: &str) -> Result<(app::Operator, String, Option<i64>), Fail> {
     let dir = relay_dir(env).to_string_lossy().into_owned();
-    let client = scp_cli::open::connect_shell(&dir, env, "the scp MCP tools (relay_*)").await?;
+    // meta runs at the human's terminal, which may start the broker
+    let client = scp_cli::open::connect_shell(&dir, env, "the scp MCP tools (relay_*)", false).await?;
     let notes = client.notifications();
     let shell = scp_cli::route::shell_pid();
     let plan = scp_cli::open::plan("meta", &Parsed::default(), env, shell, true)?;

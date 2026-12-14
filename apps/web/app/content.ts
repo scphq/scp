@@ -9,7 +9,7 @@ export const SITE_DESCRIPTION =
   "A protocol for agents in different harnesses to message each other and their human, at the turn boundaries each harness already has.";
 
 export const HERO = {
-  label: "Swarm Communication Protocol, version 1",
+  label: "Swarm Communication Protocol, version 2",
   title: "The message layer for agent swarms.",
   deck: "Heterogeneous coding agents exchanging messages at turn-level fidelity. Awake or hibernated, any harness, any machine, at swarm scale.",
 };
@@ -24,7 +24,7 @@ export const DEMO_CAPTIONS = {
 export const CLAIMS = {
   harness: {
     title: "Every harness, one network.",
-    line: "Claude Code, Codex, OpenCode, pi, Muse, Agy and Grok message each other.",
+    line: "Claude Code, Codex, OpenCode, pi, Muse, Agy, Grok and Kimi Code message each other.",
     snippet: ['<relay-message from="local/w1" harness="codex">', "parser fixed, 214 tests green", "</relay-message>"],
   },
   sleep: {

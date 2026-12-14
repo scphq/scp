@@ -6,7 +6,7 @@ setDefaultTimeout(60_000)
 
 /** the native MCP server, when the run names one: its identity must equal this CLI's for the same process tree and environment */
 const nativeBin = process.env.SCP_NATIVE === "1" ? process.env.SCP_MCP_BIN : undefined
-const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|CLAUDE_BG_|OPENCODE|GROK_|MUSE_|ANTIGRAVITY_|CODEX_|SCP_)/
+const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|CLAUDE_BG_|OPENCODE|GROK_|MUSE_|KIMI_|ANTIGRAVITY_|CODEX_|SCP_)/
 const THREAD = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
 const SESSION = "11111111-2222-4333-8444-555555555555"
 
@@ -199,4 +199,62 @@ describe.skipIf(!nativeBin)("native shim identity", () => {
     const desktop = { CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "claude-desktop" }
     expect((await same({ harness: "claude", env: desktop }, true)).harness).toBe("claude-desktop")
   })
+})
+
+test.skipIf(!["darwin", "linux"].includes(process.platform))("shim identity preserves both start keys under conflicting time and locale settings", async () => {
+  const { readProcessKey } = await import("@scp-dev/broker")
+  const { processKey } = await import("./identity")
+  const expected = processKey(process.pid)
+  const key = readProcessKey(process.pid)
+  expect(key).toBeString()
+  const script = join(root, "zone-probe.ts")
+  writeFileSync(script, PROBE)
+  for (const TZ of ["UTC0", "Pacific/Auckland"]) {
+    const child = Bun.spawn([process.execPath, "--no-env-file", script, JSON.stringify({ harness: "claude" })], {
+      env: { ...process.env, TZ, LC_ALL: "C", LC_TIME: "de_DE.UTF-8", SCP_DIR: dir },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    const result = await new Response(child.stdout).text()
+    expect(await child.exited, await new Response(child.stderr).text()).toBe(0)
+    expect(JSON.parse(result)).toMatchObject({ process: expected, session: expected, process_key: key })
+  }
+})
+
+test.skipIf(!["darwin", "linux"].includes(process.platform))("explicit join supplies both keys of the selected harness", async () => {
+  const { startBroker } = await import("@scp-dev/broker")
+  const { spyOn } = await import("bun:test")
+  const state = join(root, "join")
+  const broker = await startBroker({ dir: state, idleMs: 0 })
+  const joined = spyOn(broker.core, "joinSession")
+  try {
+    const script = join(root, "claude.js")
+    const entry = join(import.meta.dir, "join.ts")
+    writeFileSync(
+      script,
+      `
+      import { processKey } from ${JSON.stringify(join(import.meta.dir, "identity.ts"))}
+      import { readProcessKey } from ${JSON.stringify(join(import.meta.dir, "../../broker/src/process-key.ts"))}
+      const literal = processKey(process.pid)
+      const key = readProcessKey(process.pid)
+      const code = 'import { joinCommand } from ' + JSON.stringify(${JSON.stringify(entry)}) + '; await joinCommand({ harness: "claude" }, [], process.cwd(), () => {})'
+      const child = Bun.spawn([process.execPath, "--no-env-file", "-e", code], { stderr: "inherit" })
+      if (await child.exited !== 0) process.exit(1)
+      console.log(JSON.stringify({ process: literal, session: literal, process_key: key }))
+    `,
+    )
+    const child = Bun.spawn([process.execPath, "--no-env-file", script], {
+      env: { PATH: process.env.PATH, HOME: root, SCP_DIR: state, SCP_NATIVE: "0", CLAUDECODE: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    const result = await new Response(child.stdout).text()
+    expect(await child.exited, await new Response(child.stderr).text()).toBe(0)
+    const expected = JSON.parse(result)
+    expect(expected.process_key).toBeString()
+    expect(joined.mock.calls[0]?.[0]).toMatchObject(expected)
+  } finally {
+    joined.mockRestore()
+    await broker.stop()
+  }
 })

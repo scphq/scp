@@ -73,6 +73,9 @@ async function setup(judge?: JudgeClient) {
     get core() {
       return broker.core
     },
+    get judge() {
+      return broker.judge
+    },
     stop: () => broker.stop(),
     boot: async () => {
       broker = await boot()
@@ -80,13 +83,17 @@ async function setup(judge?: JudgeClient) {
   }
 }
 
-async function judging() {
+async function judging(hold = false) {
   const entered = Promise.withResolvers<void>()
   const proceed = Promise.withResolvers<void>()
   const s = await setup({
     async judge() {
       entered.resolve()
       await proceed.promise
+      if (hold) {
+        hold = false
+        return { text: JSON.stringify({ verdict: "hold", categories: ["private"], reason: "review", redactions: [] }) }
+      }
       return { text: JSON.stringify({ verdict: "pass", categories: [], reason: "ok", redactions: [] }) }
     },
   })
@@ -96,6 +103,72 @@ async function judging() {
   const peer = await s.hello({ claim: { handle: "peer", harness: "codex" } })
   return { s, peer, entered: entered.promise, proceed: proceed.resolve }
 }
+
+test("a local Objectives ask keeps its target split through review, hold and registration", async () => {
+  for (const outcome of ["answer", "expire", "refuse"]) {
+    const { s, entered, proceed } = await judging(true)
+    const a = await s.hello({ claim: tool })
+    const b = s.core.joinSession(hook, hook.handle)
+    const { client: asker } = await s.hello({ human: true, tty: true })
+    const { client: reviewer } = await s.hello({ human: true, tty: true })
+    const agent = outcome === "refuse" ? b.address : a.endpoint!.address
+    await asker.request("obj_space_create", { slug: "work", key: "WORK" })
+    await asker.request("obj_space_member", { space: "work", principal: agent, role: "member" })
+    await asker.request("obj_create", { space: "work", kind: "issue", title: "work", agent })
+    const repair = () => s.hello({ claim: hook, transient: true })
+    const split = async (stage: string) => {
+      expect((await repair()).id).toBe(b.id)
+      expect(s.merges(), stage).toEqual([])
+    }
+    const asking = asker.request<{ ask: { id: string }; held: boolean }>("obj_ask", { item: "WORK-1", text: "status?" })
+    await entered
+    await reviewer.request("obj_update", { item: "WORK-1", set: { state: "done" } })
+    await repair()
+    const duringReview = s.merges()
+    proceed()
+    const asked = await asking
+    expect(duringReview, "under review").toEqual([])
+    expect(asked.held).toBe(true)
+    const row = s.db.query("SELECT id, origin, from_ep, params FROM judge_holds").get() as { id: string; origin: string; from_ep: string; params: string }
+    const key = `hold:${row.id}`
+    const side = s.core.objState(key)!
+    s.core.objState(key, "{")
+    await split("held by origin")
+    s.core.objState(key, side)
+    s.db.exec("UPDATE judge_holds SET origin = '{'")
+    await split("held by side record")
+    s.db.query("UPDATE judge_holds SET origin = ?, state = 'releasing'").run(row.origin)
+    await split("releasing")
+    s.db.exec("UPDATE judge_holds SET state = 'held'")
+    if (outcome === "refuse") {
+      await reviewer.request("hold_refuse", { id: row.id, reason: "declined" })
+      s.core.objState(key, side)
+    } else {
+      if (outcome === "expire") {
+        // A duplicate release registers after the judge marks the hold released.
+        s.core.send(row.from_ep, JSON.parse(row.params), { objectives: true })
+        const release = s.judge.release.bind(s.judge)
+        s.judge.release = async (...args) => {
+          const result = await release(...args)
+          expect(result.duplicate).toBe(true)
+          await split("awaiting registration")
+          return result
+        }
+      }
+      const sent = await reviewer.request<SendResult>("hold_release", { id: row.id })
+      expect(s.db.query("SELECT message, comment, target FROM obj_asks").all()).toEqual([{ message: sent.id, comment: asked.ask.id, target: a.id }])
+      await split("registered")
+      if (outcome === "answer") {
+        await a.client.request("send", { to: "local/", kind: "reply", reply_to: sent.id, body: "done" })
+        expect(s.db.query("SELECT reply_to FROM obj_comments WHERE kind = 'answer'").all()).toEqual([{ reply_to: asked.ask.id }])
+      } else s.clock.now += 7 * 86_400_000 + 1
+    }
+    await repair()
+    expect(s.merges(), outcome).toEqual([expect.objectContaining({ endpoint: b.id })])
+    expect(await a.client.request("whoami")).toMatchObject({ id: b.id })
+    await s.stop()
+  }
+})
 
 test("a hook cannot repair onto a tool draining a pending reply after EOF", async () => {
   const { s, entered, proceed } = await judging()

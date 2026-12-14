@@ -1,4 +1,4 @@
-//! The harness launchers: codex, muse, t3code, agy, grok, opencode and pi, the attribution they share, and how a harness started
+//! The harness launchers: codex, muse, t3code, agy, grok, kimi, opencode and pi, the attribution they share, and how a harness started
 //! without the login shell's PATH runs `swarm`.
 
 pub mod attribute;
@@ -36,6 +36,10 @@ pub const VERBS: &[Verb] = &[
     Verb {
         name: "grok",
         run: Run::Words(resume::grok),
+    },
+    Verb {
+        name: "kimi",
+        run: Run::Words(resume::kimi),
     },
     Verb {
         name: "opencode",

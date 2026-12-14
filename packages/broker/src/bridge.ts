@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto"
+import { accessSync, constants, statSync } from "node:fs"
+import { delimiter, isAbsolute, join } from "node:path"
 import {
   type ActivityRow,
   type EndpointView,
@@ -10,6 +12,7 @@ import {
   newId,
   OUTBOX_WARNING,
   PROTOCOL,
+  randomHex,
   ROLLOUT_CLOSE,
   ROLLOUT_DEFAULTS,
   RelayError,
@@ -24,10 +27,40 @@ import {
   XLIMITS,
   type XListed,
 } from "@scp-dev/core"
-import { endpointParts, type FederatedCore, type LOCAL_EVENT_KINDS, LOCAL_EVENTS, type RemoteView, SyncTracker, syncPart } from "@scp-dev/hub"
+import { endpointParts, type FederatedCore, type LOCAL_EVENT_KINDS, LOCAL_EVENTS, type RemoteView, SYNC_ENDPOINTS, SyncTracker, syncPart } from "@scp-dev/hub"
 import type { Outbox, OutboxEntry } from "./outbox"
 
 export type ChatStatus = "starting" | "ready" | "stop" | "unknown"
+
+type LocalSource = ReturnType<FederatedCore["objLocalSource"]>
+type ChatReport = { rev: string; harness: string; modes: string[] }
+type SourceCheck = () => LocalSource
+
+const HEADLESS = new Set(["codex", "agy", "grok", "pi", "opencode", "muse"])
+
+function launcherAvailable(program: string | undefined): boolean {
+  if (!program) return false
+  const paths = program.includes("/") ? [program] : (process.env.PATH ?? "").split(delimiter).map((dir) => join(dir, program))
+  return paths.some((path) => {
+    try {
+      accessSync(path, constants.X_OK)
+      return statSync(path).isFile()
+    } catch {
+      return false
+    }
+  })
+}
+
+function history(path: string | null): string | null {
+  if (!path || !isAbsolute(path)) return null
+  try {
+    accessSync(path, constants.R_OK)
+    const file = statSync(path, { bigint: true })
+    return file.isFile() && file.size > 0n ? `${file.dev}:${file.ino}` : null
+  } catch {
+    return null
+  }
+}
 
 /** One agreement, valid only for the lifetime of its socket. */
 export interface ChatLink {
@@ -46,7 +79,7 @@ export interface BridgeHooks {
   /** loads the local policy; a reason when it is unusable */
   policyError(): string | null
   /** the hub asks this machine to start a side chat of one of its endpoints (SPEC 21.10) */
-  objChat?(params: Record<string, unknown>): void
+  objChat?(params: Record<string, unknown>, check?: SourceCheck): void
   /** a hub chat that ended: its launcher stops */
   objChatEnd?(params: Record<string, unknown>): void
   reconcileChats?(link: ChatLink): Promise<void>
@@ -91,6 +124,7 @@ export interface BridgeConfig {
 
 export interface BridgeOptions extends BridgeConfig {
   core: FederatedCore
+  chatCommand?: string[] | undefined
   grantRetryMs?: number | undefined
   onRemote: BridgeHooks
   /** where forwards wait while the hub is updating; without it they are refused unavailable then too */
@@ -107,10 +141,10 @@ export const WAKEABLE_MIRROR_MS = 86_400_000
 export const EXPIRE_EVERY_MS = 60_000
 
 /** what a peer can still reach: a human, a live agent, one active within historicAfterS, or one a message wakes that was active within a day */
-export function reachable(view: EndpointView, now: number): boolean {
-  if (view.kind !== "agent" || view.presence === "online" || view.presence === "idle" || view.historic !== true) return true
+export function reachable(view: EndpointView, now: number, dayOnly = false): boolean {
+  if (view.kind !== "agent" || view.presence === "online" || view.presence === "idle" || (!dayOnly && view.historic !== true)) return true
   const wakeable = view.presence === "hibernated" || view.revivable === true || (view.wake ?? "none") !== "none"
-  return wakeable && typeof view.active_at === "string" && Date.parse(view.active_at) >= now - WAKEABLE_MIRROR_MS
+  return (view.historic !== true || wakeable) && typeof view.active_at === "string" && Date.parse(view.active_at) >= now - WAKEABLE_MIRROR_MS
 }
 
 /** `updating`: the hub is rolling out an update and the bridge links again once it is done; `parked`: the hub turned it away and it tries again every parkedMs (SPEC section 14.2) */
@@ -137,6 +171,7 @@ export interface Bridge {
   forward(from: string, params: SendParams, origin?: { tty?: boolean }): Promise<SendResult>
   /** a local endpoint was claimed, let go or changed its status: mirrored as a delta */
   changed(endpoint: string): void
+  sourceChanged?(view: EndpointView): void
   /** mirrors these endpoints now and resolves true once the hub took the delta, false when it did not or none is mirrored */
   mirrorNow?(endpoints: string[]): Promise<boolean>
   /** rows whose reachability changed with time alone go out as deltas; runs at most once per `expireEveryMs` */
@@ -256,6 +291,10 @@ export function startBridge(options: BridgeOptions): Bridge {
   let hubTopics = false
   let hubObjectives = false
   let chatLink: ChatLink | null = null
+  let chatSources = false
+  const sourceInputs = new Map<string, string>()
+  const reported = new Map<string, { key: string; report: ChatReport }>()
+  const sourceRetries = new Set<() => void>()
   const grantKey = `grant_maps:${JSON.stringify([options.url, machine])}`
   let grantBinding: string | null = null
   let grantRunning = false
@@ -288,6 +327,8 @@ export function startBridge(options: BridgeOptions): Bridge {
   const renameKey = `renames:${grantKey}`
   type OfflineRenames = { account: string; target: string; handles: Record<string, string> }
   let offlineRenames: OfflineRenames | null = JSON.parse(core.objState(renameKey) || "null")
+  let dayOnly = false
+  let historyFallbackCap: number | undefined
   /** the other machines' full lists the hub is sending in parts */
   const syncs = new SyncTracker()
   let localTimer: ReturnType<typeof setTimeout> | undefined
@@ -403,6 +444,9 @@ export function startBridge(options: BridgeOptions): Bridge {
       if (ws !== socket) return
       ws = null
       chatLink = null
+      chatSources = false
+      sourceInputs.clear()
+      reported.clear()
       ready = false
       const close = event as CloseEvent
       const wasUp = connected
@@ -484,7 +528,9 @@ export function startBridge(options: BridgeOptions): Bridge {
       others?: string[]
       capabilities?: unknown
       chat_sync?: unknown
+      chat_sources?: unknown
       grant_maps?: { version?: unknown; binding?: unknown }
+      limits?: { endpoints?: number | null }
     }>("hello", {
       protocol: PROTOCOL,
       machine,
@@ -493,12 +539,14 @@ export function startBridge(options: BridgeOptions): Bridge {
       topics: true,
       objectives: true,
       chat_sync: true,
+      chat_sources: true,
       ...(yielding ? { yield: true } : {}),
     })
-    if (socket !== ws) return
+    if (ws !== socket) return
     account = hello.account
     hubTopics = Array.isArray(hello.capabilities) && hello.capabilities.includes("topics")
     hubObjectives = Array.isArray(hello.capabilities) && hello.capabilities.includes("objectives")
+    chatSources = hubObjectives && hello.chat_sources === true && Array.isArray(hello.capabilities) && hello.capabilities.includes("objectives.chat")
     if (hubObjectives && hello.chat_sync === true) {
       chatLink = {
         hub: options.url,
@@ -528,14 +576,29 @@ export function startBridge(options: BridgeOptions): Bridge {
     core.setAliases([account])
     core.setOthers(account, Array.isArray(hello.others) ? hello.others.filter((name): name is string => typeof name === "string") : [])
     ready = true
+    const cap = hello.limits?.endpoints ?? Infinity
+    dayOnly = historyFallbackCap !== undefined && cap <= historyFallbackCap
     known = new Set()
     const follow = Array.isArray(hello.follow) ? hello.follow.filter((name): name is string => typeof name === "string") : []
     applyRemote(hello.endpoints, true, new Set(follow))
     linkPending(false)
     const renames =
       offlineRenames?.account === account && (!grantLink.target || offlineRenames.target === grantLink.target) ? offlineRenames.handles : undefined
-    await Promise.all(fullMirror(renames).map((params) => request("mirror", params)))
+    const limit = Math.min(cap, SYNC_ENDPOINTS)
+    const snapshot = () => Promise.all(fullMirror(limit, renames).map((params) => request("mirror", params)))
+    try {
+      await snapshot()
+    } catch (error) {
+      if (ws !== socket) return
+      if (dayOnly || !(error instanceof RelayError && error.code === "too_large" && error.message.includes(" endpoints") && core.extendedHistory)) throw error
+      dayOnly = true
+      known.clear()
+      if (historyFallbackCap === undefined) log(`relay bridge: limiting mirror history to one day until the endpoint limit increases: ${error.message}`)
+      historyFallbackCap = cap
+      await snapshot()
+    }
     if (ws !== socket) return
+    for (const retry of [...sourceRetries]) retry()
     if (offlineRenames) {
       core.objState(renameKey, "")
       offlineRenames = null
@@ -543,6 +606,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (chatLink) await hooks.reconcileChats?.(chatLink)
     if (ws !== socket) return
     await request("watch")
+    if (ws !== socket) return
     await request("subscribe", { after: cursor() })
     if (ws !== socket) return
     attempt = 0
@@ -695,10 +759,135 @@ export function startBridge(options: BridgeOptions): Bridge {
     return selectors.some((selector) => matches(selector, subject))
   }
 
-  function outward(view: EndpointView): object {
+  function sourceInput(view: EndpointView, incarnation: string | null | undefined) {
+    if (!incarnation || incarnation.indexOf(".") < 1) return null
+    const local = core.objLocalSource(view.id, true)
+    if (!local?.harness) return null
+    const { harness, session, cwd, transcript, revived } = local
+    const key = JSON.stringify([incarnation, handleIn(view.address), harness, session, revived, cwd, transcript])
+    return { key, local, harness }
+  }
+
+  function resolveSource(input: ReturnType<typeof sourceInput>) {
+    if (!input) return null
+    const { local, harness } = input
+    const { session, cwd, transcript } = local
+    const claude = harness === "claude" || harness.startsWith("claude-")
+    if (!claude && !HEADLESS.has(harness)) return null
+    const file = history(transcript)
+    const modes = [...(claude && session ? ["fork"] : []), ...(file ? ["seeded"] : [])]
+    if (!modes.length || !launcherAvailable(options.chatCommand?.[0])) return null
+    if (cwd !== null) {
+      try {
+        accessSync(cwd, constants.X_OK)
+        if (!statSync(cwd).isDirectory()) return null
+      } catch {
+        return null
+      }
+    }
+    const key = JSON.stringify([input.key, file, modes])
+    return { key, harness, modes, local }
+  }
+
+  function chatReport(view: EndpointView, incarnation: string | null | undefined): ChatReport | null {
+    const input = sourceInput(view, incarnation)
+    if (input) sourceInputs.set(view.id, input.key)
+    else sourceInputs.delete(view.id)
+    const source = resolveSource(input)
+    if (!source) {
+      reported.delete(view.id)
+      return null
+    }
+    const old = reported.get(view.id)
+    if (old?.key === source.key) return old.report
+    const report = { rev: randomHex(16), harness: source.harness, modes: source.modes }
+    reported.set(view.id, { key: source.key, report })
+    return report
+  }
+
+  function sourceChanged(view: EndpointView, refresh = false) {
+    if (!ready || !chatSources || view.kind !== "agent") return
+    if (!mirrored(view)) {
+      if (reported.has(view.id)) resync()
+      return
+    }
+    const at = now()
+    const input = reachable(view, at, dayOnly) ? sourceInput(view, core.mirrorScope(view.id).incarnation) : null
+    if (!refresh && sourceInputs.get(view.id) === input?.key) return
+    if (reported.get(view.id)?.key !== resolveSource(input)?.key) send(view, at)
+    else if (input) sourceInputs.set(view.id, input.key)
+    else sourceInputs.delete(view.id)
+  }
+
+  /** A failed launch can outlive its socket. Keep the token only for a bounded retry to the same owner. */
+  function sourceFailed(owner: string | null, binding: string | null, params: Record<string, unknown>) {
+    const state = { chat: params.chat, state: "failed", reason: "chat source changed", token: params.token }
+    const handle = typeof params.endpoint === "string" ? handleIn(params.endpoint) : ""
+    const until = performance.now() + 60_000
+    let delay = 1000
+    let timer: ReturnType<typeof setTimeout>
+    const retry = async () => {
+      clearTimeout(timer)
+      sourceRetries.delete(retry)
+      if (shutDown || performance.now() >= until) return
+      if (ready && hubObjectives) {
+        if (owner !== account || (binding && binding !== grantBinding)) return
+        try {
+          const from = handleOf(core.humanId()) ?? handle
+          await request("obj_forward", { from, method: "obj_chat_state", params: state })
+          return
+        } catch (e) {
+          if (!(e instanceof RelayError) || (e.code !== "unavailable" && e.code !== "rate_limited")) return
+        }
+      }
+      if (shutDown || performance.now() >= until) return
+      sourceRetries.add(retry)
+      timer = setTimeout(retry, Math.min(delay, until - performance.now()))
+      timer.unref()
+      delay = Math.min(delay * 2, 8000)
+    }
+    void retry()
+  }
+
+  /** Called after duplicate suppression, then again after any asynchronous preflight. */
+  function checkSource(params: Record<string, unknown>, socket: WebSocket | null): SourceCheck {
+    const owner = account
+    const binding = grantBinding
+    const { endpoint, mode, source_rev } = params
+    return () => {
+      if (socket === ws && socket?.readyState === 1 && typeof endpoint === "string") {
+        try {
+          const handle = handleIn(endpoint)
+          const id = core.localTarget(`${machine}/${handle}`)
+          const view = core.whoami(id)
+          const cached = reported.get(id)
+          if (mirrored(view) && reachable(view, now(), dayOnly)) {
+            if (
+              endpoint === `${owner}/${machine}/${handle}` &&
+              cached &&
+              cached.report.rev === source_rev &&
+              typeof mode === "string" &&
+              cached.report.modes.includes(mode)
+            ) {
+              const current = resolveSource(sourceInput(view, core.mirrorScope(id).incarnation))
+              if (current?.key === cached.key) return current.local
+            }
+            send(view, now())
+          } else resync()
+        } catch {
+          resync()
+        }
+      }
+      sourceFailed(owner, binding, params)
+      return null
+    }
+  }
+
+  function outward(view: EndpointView, active = true) {
     const { title, ...scope } = core.mirrorScope(view.id)
-    return {
+    const out = {
       ...scope,
+      ...(chatSources && view.kind === "agent" ? { chat_source: chatReport(view, active ? scope.incarnation : null) } : {}),
       ...(title === undefined ? {} : { title: options.redact ? null : title }),
       address: view.address,
       kind: view.kind,
@@ -711,19 +900,24 @@ export function startBridge(options: BridgeOptions): Bridge {
       last_seen: view.last_seen,
       ...(view.kind === "agent" ? { wake: view.wake ?? null, active_at: view.active_at ?? null } : {}),
     }
+    if (!active) {
+      if (out.presence === "hibernated") out.presence = "offline"
+      if (out.wake && !out.wake.startsWith("hook:")) out.wake = null
+    }
+    return out
   }
 
   /**
    * the full mirror: the reachable rows and their parents, plus what the hub may still show reachable so it learns otherwise
    */
   function localViews(renames?: OfflineRenames["handles"]): object[] {
-    const views = core.list({ historic: true }).filter(mirrored)
+    const views = core.mirrorCandidates(known, dayOnly).filter(mirrored)
     const at = now()
     const parentOf = parents(views)
     const kept = new Set<EndpointView>()
     const sent: EndpointView[] = []
     for (const view of views) {
-      if (!reachable(view, at)) {
+      if (!reachable(view, at, dayOnly)) {
         if (known.has(handleIn(view.address))) sent.push(view)
         continue
       }
@@ -733,39 +927,40 @@ export function startBridge(options: BridgeOptions): Bridge {
       }
     }
     known = new Set([...kept].map((view) => handleIn(view.address)))
+    sourceInputs.clear()
+    if (reported.size) {
+      const ids = new Set([...kept].map((view) => view.id))
+      for (const id of reported.keys()) if (!ids.has(id)) reported.delete(id)
+    }
     return [...new Set(sent)].map((view) => {
-      const row = kept.has(view) && reachable(view, at) ? outward(view) : retired(outward(view))
+      const row = outward(view, kept.has(view) && reachable(view, at, dayOnly))
       const was = renames?.[view.id]
       return was ? { ...row, was } : row
     })
   }
 
-  /** a row sent once more as it leaves the mirror: one asleep shows offline, so the hub stops showing it hibernated */
-  function retired(out: object): object {
-    return (out as { presence?: string }).presence === "hibernated" ? { ...out, presence: "offline" } : out
-  }
-
-  /** a mirrored row's local parent, looked up among `views` and, past them, among every row */
+  /** a mirrored row's local parent, including one outside the mirror window */
   function parents(views: EndpointView[]): (view: EndpointView) => EndpointView | undefined {
     const byAddress = new Map(views.map((view) => [view.address, view]))
-    let all: Map<string, EndpointView> | undefined
     return (view) => {
       if (!view.parent) return undefined
       const found = byAddress.get(view.parent)
       if (found) return found
-      all ??= new Map(
-        core
-          .list({ all: true })
-          .filter(mirrored)
-          .map((row) => [row.address, row]),
-      )
-      return all.get(view.parent)
+      if (!view.parent.startsWith("local/")) return
+      try {
+        const parent = core.whoami(core.localTarget(`${machine}/${handleIn(view.parent)}`))
+        if (!mirrored(parent)) return
+        byAddress.set(parent.address, parent)
+        return parent
+      } catch {
+        return
+      }
     }
   }
 
   /** a delta's rows: `view` after the parents the hub may not have on this link, so it is placed under them */
   function withParents(view: EndpointView, at: number): EndpointView[] {
-    if (!reachable(view, at) || !view.parent || known.has(handleIn(view.parent))) return [view]
+    if (!reachable(view, at, dayOnly) || !view.parent || known.has(handleIn(view.parent))) return [view]
     const parentOf = parents([])
     const chain = [view]
     for (let up = parentOf(view); up && !chain.includes(up) && !known.has(handleIn(up.address)); up = parentOf(up)) {
@@ -779,7 +974,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   function delta(view: EndpointView, at: number): boolean {
     if (!mirrored(view)) return false
     const handle = handleIn(view.address)
-    if (reachable(view, at)) known.add(handle)
+    if (reachable(view, at, dayOnly)) known.add(handle)
     else if (!known.delete(handle)) return false
     return true
   }
@@ -788,8 +983,14 @@ export function startBridge(options: BridgeOptions): Bridge {
    * the full mirror in frames that fit the hub's, sent back to back. Several frames share a `sync`, and the hub marks offline
    * only what the whole sync left out, once its last frame is in; the first keeps `full`.
    */
-  function fullMirror(renames?: OfflineRenames["handles"]): { endpoints: object[]; full: boolean; sync?: { id: string; part: number; parts: number } }[] {
-    const frames = endpointParts(localViews(renames))
+  function fullMirror(
+    limit = Infinity,
+    renames?: OfflineRenames["handles"],
+  ): { endpoints: object[]; full: boolean; sync?: { id: string; part: number; parts: number } }[] {
+    const views = localViews(renames)
+    // a hub keeps accepted parts even when it refuses a later one
+    if (views.length > limit) throw new RelayError("too_large", `the mirror needs ${views.length} endpoints, over the hub's limit of ${limit}`)
+    const frames = endpointParts(views)
     if (frames.length === 1) return [{ endpoints: frames[0]!, full: true }]
     const id = newId("sync")
     return frames.map((endpoints, i) => ({ endpoints, full: i === 0, sync: { id, part: i + 1, parts: frames.length } }))
@@ -866,7 +1067,7 @@ export function startBridge(options: BridgeOptions): Bridge {
         if (ready) hooks.objChatEnd?.(params)
         return
       case "obj_chat":
-        if (ready) hooks.objChat?.(params)
+        if (ready) hooks.objChat?.(params, chatSources ? checkSource(params, ws) : undefined)
         return
       case "revoked":
         revokedReason = typeof params.reason === "string" ? params.reason : null
@@ -1205,8 +1406,11 @@ export function startBridge(options: BridgeOptions): Bridge {
 
   /** a delta for `view` with the parents it needs, each sent offline when a peer can no longer reach it */
   function send(view: EndpointView, at: number) {
-    if (!delta(view, at)) return
-    const out = withParents(view, at).map((row) => (reachable(row, at) ? outward(row) : retired(outward(row))))
+    if (!delta(view, at)) {
+      if (reported.has(view.id)) resync()
+      return
+    }
+    const out = withParents(view, at).map((row) => outward(row, reachable(row, at, dayOnly)))
     fireAndForget("mirror", { endpoints: out, full: false })
   }
 
@@ -1215,9 +1419,13 @@ export function startBridge(options: BridgeOptions): Bridge {
     const at = now()
     if (!ready || at - expiredAt < (options.expireEveryMs ?? EXPIRE_EVERY_MS)) return
     expiredAt = at
-    for (const view of core.list({ historic: true }).filter(mirrored)) {
-      if (reachable(view, at) !== known.has(handleIn(view.address))) send(view, at)
+    const missing = new Set(reported.keys())
+    for (const view of core.mirrorCandidates(known, dayOnly).filter(mirrored)) {
+      missing.delete(view.id)
+      if (reachable(view, at, dayOnly) !== known.has(handleIn(view.address))) send(view, at)
+      else sourceChanged(view, true)
     }
+    if (missing.size) resync()
   }
 
   type GrantJob = ReturnType<FederatedCore["objGrantDue"]>[number]
@@ -1255,7 +1463,7 @@ export function startBridge(options: BridgeOptions): Bridge {
         })
       const sent = JSON.stringify(placement())
       for (let i = 0; i < views.length; i += MIRROR_NOW_BATCH) {
-        await request("mirror", { endpoints: views.slice(i, i + MIRROR_NOW_BATCH).map(outward), full: false })
+        await request("mirror", { endpoints: views.slice(i, i + MIRROR_NOW_BATCH).map((view) => outward(view, reachable(view, now(), dayOnly))), full: false })
         if (!active()) return
         if (JSON.stringify(placement()) !== sent) throw unavailable()
       }
@@ -1316,23 +1524,29 @@ export function startBridge(options: BridgeOptions): Bridge {
 
   async function mirrorNow(endpoints: string[]): Promise<boolean> {
     if (!ready) return false
-    const at = now()
-    const views = endpoints.flatMap((id) => {
-      try {
-        const view = core.whoami(id)
-        if (!mirrored(view)) return []
-        const handle = handleIn(view.address)
-        if (!reachable(view, at)) return known.delete(handle) ? [retired(outward(view))] : []
-        known.add(handle)
-        return [outward(view)]
-      } catch {
-        return []
-      }
-    })
-    if (!views.length) return false
+    const socket = ws
+    let sent = false
     try {
-      for (let i = 0; i < views.length; i += MIRROR_NOW_BATCH) await request("mirror", { endpoints: views.slice(i, i + MIRROR_NOW_BATCH), full: false })
-      return true
+      for (let i = 0; i < endpoints.length; i += MIRROR_NOW_BATCH) {
+        const at = now()
+        const views = endpoints.slice(i, i + MIRROR_NOW_BATCH).flatMap((id) => {
+          try {
+            const view = core.whoami(id)
+            if (!mirrored(view)) return []
+            const handle = handleIn(view.address)
+            if (!reachable(view, at, dayOnly)) return known.delete(handle) ? [outward(view, false)] : []
+            known.add(handle)
+            return [outward(view)]
+          } catch {
+            return []
+          }
+        })
+        if (!views.length) continue
+        await Promise.all(endpointParts(views).map((part) => ws === socket && request("mirror", { endpoints: part, full: false })))
+        if (ws !== socket) return false
+        sent = true
+      }
+      return sent
     } catch {
       return false
     }
@@ -1356,7 +1570,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (mirrored(view)) {
       known.delete(was)
       known.add(handleIn(view.address))
-      fireAndForget("mirror", { endpoints: [{ ...outward(view), was }], full: false })
+      fireAndForget("mirror", { endpoints: [{ ...outward(view, reachable(view, now(), dayOnly)), was }], full: false })
     } else resync()
   }
 
@@ -1448,6 +1662,10 @@ export function startBridge(options: BridgeOptions): Bridge {
     const socket = ws
     ws = null
     chatLink = null
+    chatSources = false
+    sourceInputs.clear()
+    reported.clear()
+    for (const retry of [...sourceRetries]) retry()
     connected = false
     ready = false
     for (const p of pending.values()) p.reject(new RelayError("unavailable", "the bridge stopped"))
@@ -1522,6 +1740,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   return {
     forward,
     changed,
+    sourceChanged,
     mirrorNow,
     expire,
     resync,

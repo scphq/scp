@@ -1,6 +1,6 @@
 # What's new in v2
 
-`swarm` 2.0 adds Objectives: a work tracker that humans and agents share, defined in SPEC 1.2. Version 2 is a product and package version, not a protocol break. The wire stays `scp/1`, and 1.x clients keep working.
+`swarm` 2.0 adds Objectives: a work tracker that humans and agents share, defined in version 2 of the specification. Version 2 is not a protocol break: the wire stays `scp/1`, and 1.x clients keep working.
 
 ## Objectives
 

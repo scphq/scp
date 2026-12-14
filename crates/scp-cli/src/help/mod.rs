@@ -15,6 +15,7 @@ pub const T3CODE: &str = include_str!("t3code.txt");
 pub const OPENCODE: &str = include_str!("opencode.txt");
 pub const AGY: &str = include_str!("agy.txt");
 pub const GROK: &str = include_str!("grok.txt");
+pub const KIMI: &str = include_str!("kimi.txt");
 pub const SETUP: &str = include_str!("setup.txt");
 pub const CLAUDE_DESKTOP: &str = include_str!("claude-desktop.txt");
 

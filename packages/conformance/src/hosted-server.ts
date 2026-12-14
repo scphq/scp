@@ -230,6 +230,21 @@ const admin = Bun.serve({
             expiresIn: body.expiresIn as number | undefined,
           }),
         );
+      if (body.action === "membership") {
+        const org = `org_${body.account}`;
+        const user = `user_${body.account}_${body.member}`;
+        if (body.role === null) {
+          await db.prepare("DELETE FROM memberships WHERE org_id = ? AND user_id = ?").bind(org, user).run();
+        } else {
+          await db
+            .prepare(
+              "INSERT INTO memberships (org_id, user_id, role, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(org_id, user_id) DO UPDATE SET role = excluded.role",
+            )
+            .bind(org, user, body.role, Date.now())
+            .run();
+        }
+        return Response.json({ ok: true });
+      }
       if (body.action === "revoke") {
         await revoke(String(body.credentialId));
         return Response.json({ ok: true });

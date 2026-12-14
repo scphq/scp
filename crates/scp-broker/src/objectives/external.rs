@@ -91,7 +91,7 @@ pub(crate) struct External {
     again: AtomicBool,
     pub retry_ms: u64,
     /// First attempts have no host job until they need a retry.
-    attempts: Shared<Vec<Arc<HostJob>>>,
+    pub(super) attempts: Attempts,
     cursor: Shared<Option<String>>,
     subscription: std::sync::Mutex<Option<Subscription>>,
     pub closing: AtomicBool,
@@ -110,11 +110,31 @@ impl HostJob {
         let job = &self.payload;
         match self.method {
             "obj_grant_map" => either(&job["endpoint"]) || either(&job["granter"]),
+            "grant_recheck" => either(&job["endpoint"]),
             "obj_idem_store" => either(&job["caller"]),
+            "obj_ask" => either(&job["to"]),
             "obj_ask_sent" => job["to"] == tool,
             "obj_answered" => job["from"] == tool,
             _ => false,
         }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Attempts(Shared<Vec<Arc<HostJob>>>);
+
+impl Attempts {
+    pub(super) fn begin(&self, method: &'static str, payload: Value) -> Attempt {
+        let job = Arc::new(HostJob { method, payload });
+        locked(&self.0).push(job.clone());
+        Attempt {
+            active: self.0.clone(),
+            job,
+        }
+    }
+
+    fn binds(&self, tool: &str, hook: &str) -> bool {
+        locked(&self.0).iter().any(|job| job.binds(tool, hook))
     }
 }
 
@@ -127,6 +147,12 @@ impl Drop for Attempt {
     fn drop(&mut self) {
         locked(&self.active).retain(|job| !Arc::ptr_eq(job, &self.job));
     }
+}
+
+#[derive(Clone, Copy)]
+enum GrantCheck<'a> {
+    Map(&'a Value),
+    Recheck(i64),
 }
 
 struct Cursor(Shared<Option<String>>, mpsc::UnboundedSender<Event>, u64);
@@ -165,7 +191,7 @@ impl External {
             running: AtomicBool::new(false),
             again: AtomicBool::new(false),
             retry_ms: retry_ms.unwrap_or(RETRY_MS),
-            attempts: Arc::default(),
+            attempts: Attempts::default(),
             cursor: Arc::default(),
             subscription: std::sync::Mutex::default(),
             closing: AtomicBool::new(false),
@@ -337,15 +363,6 @@ impl External {
         Ok(())
     }
 
-    pub(super) fn attempt(&self, method: &'static str, payload: Value) -> Attempt {
-        let job = Arc::new(HostJob { method, payload });
-        locked(&self.attempts).push(job.clone());
-        Attempt {
-            active: self.attempts.clone(),
-            job,
-        }
-    }
-
     /// Register before spawning, while the originating change still holds the core.
     pub fn job(
         self: &Arc<Self>,
@@ -353,7 +370,7 @@ impl External {
         method: &'static str,
         payload: Value,
     ) -> impl Future<Output = ()> + use<> {
-        let attempt = self.attempt(method, payload);
+        let attempt = self.attempts.begin(method, payload);
         let (external, shared) = (self.clone(), shared.clone());
         async move {
             if external.try_job(&attempt.job).await {
@@ -365,7 +382,7 @@ impl External {
 
     /// [`External::job`] for a caller that holds the core: it registers before another request takes the core
     pub async fn job_held(&self, core: &Core, method: &'static str, payload: Value) {
-        let attempt = self.attempt(method, payload);
+        let attempt = self.attempts.begin(method, payload);
         if self.try_job(&attempt.job).await {
             self.retry_job(core, &attempt.job).await;
         }
@@ -437,16 +454,25 @@ impl External {
                         return Ok(());
                     }
                 }
-                let params = payload.as_object().cloned().unwrap_or_default();
-                let answer = self
-                    .provider
-                    .call(&system(), &kind, params)
-                    .await
-                    .map_err(rpc)?;
-                if kind == "obj_grant_map"
-                    && let Some(endpoint) = payload["endpoint"].as_str()
-                {
-                    self.granted(shared, endpoint, &answer).await?;
+                if kind == "grant_recheck" {
+                    if let (Some(endpoint), Some(item)) =
+                        (payload["endpoint"].as_str(), payload["item"].as_str())
+                    {
+                        self.check_grant(shared, endpoint, item, GrantCheck::Recheck(id))
+                            .await?;
+                    }
+                } else {
+                    let params = payload.as_object().cloned().unwrap_or_default();
+                    let answer = self
+                        .provider
+                        .call(&system(), &kind, params)
+                        .await
+                        .map_err(rpc)?;
+                    if kind == "obj_grant_map"
+                        && let Some(endpoint) = payload["endpoint"].as_str()
+                    {
+                        self.granted(shared, endpoint, &answer).await?;
+                    }
                 }
                 if !self.closing() {
                     shared
@@ -476,7 +502,7 @@ impl External {
         let Some(shared) = shared else {
             return;
         };
-        let attempt = self.attempt("obj_grant_map", job);
+        let attempt = self.attempts.begin("obj_grant_map", job);
         tokio::spawn(async move {
             let job = &attempt.job.payload;
             let outcome: Result<(), RpcError> = async {
@@ -503,7 +529,7 @@ impl External {
 
     /// a provider's grant mapping becomes the endpoint's objective, once a read of the item shows it still open and the endpoint's,
     /// with no frame about it in between
-    async fn granted(
+    pub(super) async fn granted(
         &self,
         shared: &SharedCore,
         endpoint: &str,
@@ -512,40 +538,94 @@ impl External {
         let Some(item) = mapped["item"].as_str() else {
             return Ok(());
         };
-        let caller = {
-            let core = shared.lock().await;
-            core.obj_provider_caller(Some(&Actor::Endpoint {
-                id: endpoint.to_owned(),
-                auth: "session",
-            }))
-            .await?
+        self.check_grant(shared, endpoint, item, GrantCheck::Map(mapped))
+            .await
+    }
+
+    /// A grant can install a mapping. A frame can only remove the mapping it questioned.
+    async fn check_grant(
+        &self,
+        shared: &SharedCore,
+        endpoint: &str,
+        item: &str,
+        check: GrantCheck<'_>,
+    ) -> Result<(), RpcError> {
+        let mapped = match check {
+            GrantCheck::Map(value) => Some(value),
+            GrantCheck::Recheck(_) => None,
         };
         for _ in 0..5 {
-            let before = {
+            let (caller, before) = {
                 let core = shared.lock().await;
-                grant_marks(&core, item).await?
+                if has_org_spend(&core, endpoint).await? {
+                    return Ok(());
+                }
+                let caller = core
+                    .obj_provider_caller(Some(&Actor::Endpoint {
+                        id: endpoint.to_owned(),
+                        auth: "session",
+                    }))
+                    .await?;
+                // A late close may predate this grant. Either an open or a new close must invalidate the read.
+                if mapped.is_some() {
+                    let key = format!("closed:{item}");
+                    if core.obj_state(&key, None).await?.as_deref() == Some("1") {
+                        core.obj_state(&key, Some("checking")).await?;
+                    }
+                }
+                (caller, grant_marks(&core, item).await?)
             };
             let mut params = Map::new();
             params.insert("item".into(), json!(item));
             let now = match self.provider.call(&caller, "obj_get", params).await {
                 Ok(now) => now,
-                Err(error) if error.code != ErrorCode::Unavailable => Value::Null,
+                Err(error) if error.code == ErrorCode::RateLimited => {
+                    return Err(RpcError::new(ErrorCode::Unavailable, error.message));
+                }
+                Err(error) if error.code == ErrorCode::Unavailable => return Err(rpc(error)),
+                Err(error) if mapped.is_none() || error.code == ErrorCode::NotFound => {
+                    json!({"agent": null})
+                }
                 Err(error) => return Err(rpc(error)),
             };
             if self.closing() {
                 return Ok(());
             }
             let core = shared.lock().await;
+            if let GrantCheck::Recheck(id) = check
+                && !core.obj_job_live(id).await?
+            {
+                return Ok(());
+            }
             if grant_marks(&core, item).await? != before {
                 continue;
             }
+            if !now.is_object() {
+                return Err(RpcError::new(
+                    ErrorCode::Unavailable,
+                    "obj_get did not return an object",
+                ));
+            }
             let category = now["state_category"].as_str();
-            if now["agent"].as_str() == Some(endpoint)
+            let current = now["agent"].as_str() == Some(endpoint)
                 && category != Some("completed")
                 && category != Some("canceled")
-                && now["archived_at"].is_null()
-            {
-                core.obj_set_objective(endpoint, Some(mapped)).await?;
+                && now["archived_at"].is_null();
+            match (mapped, current) {
+                (Some(mapped), true) if !has_org_spend(&core, endpoint).await? => {
+                    advance_grant_revision(&core, item).await?;
+                    core.obj_set_objective(endpoint, Some(mapped)).await?;
+                }
+                (None, false) => {
+                    core.store
+                        .all(
+                            "UPDATE endpoints SET objective = NULL WHERE id = ? AND obj_spend IS NULL
+                             AND json_extract(CASE WHEN json_valid(objective) THEN objective END, '$.item') = ?",
+                            &[s(endpoint), s(item)],
+                        )
+                        .await?;
+                }
+                _ => {}
             }
             return Ok(());
         }
@@ -553,7 +633,7 @@ impl External {
             ErrorCode::Unavailable,
             format!(
                 "{} kept changing while its mapping was checked",
-                mapped["short_id"].as_str().unwrap_or(item)
+                mapped.and_then(|m| m["short_id"].as_str()).unwrap_or(item)
             ),
         ))
     }
@@ -655,7 +735,7 @@ impl External {
     }
 
     pub(super) async fn event(
-        &self,
+        self: &Arc<Self>,
         core: &mut Core,
         frame: ObjProviderEvent,
     ) -> Result<(), RpcError> {
@@ -664,13 +744,8 @@ impl External {
         let agent = event
             .and_then(|e| e.changes.as_ref())
             .and_then(|c| c.get("agent"));
-        let mut moved = false;
-        if let (Some(item), Some(agent)) = (&item, agent) {
-            if let Some(from) = agent.from.as_str() {
-                core.obj_clear_objective(item, Some(from)).await?;
-            }
-            moved = true;
-        }
+        let from = agent.and_then(|a| a.from.as_str());
+        let mut moved = agent.is_some();
         let category = frame
             .item
             .as_ref()
@@ -681,26 +756,28 @@ impl External {
             .as_ref()
             .and_then(|i| i.get("archived_at"))
             .is_some_and(|a| !a.is_null());
-        if let (Some(item), Some(category)) = (&item, category.filter(|c| !c.is_empty())) {
-            let closed = category == "completed" || category == "canceled" || archived;
-            if closed {
-                core.obj_clear_objective(item, None).await?;
+        let closed = matches!(category, Some("completed" | "canceled")) || archived;
+        if let Some(item) = &item {
+            if closed || category.is_some_and(|c| !c.is_empty()) {
+                let key = format!("closed:{item}");
+                let state = if closed { "1" } else { "" };
+                if core.obj_state(&key, None).await?.unwrap_or_default() != state {
+                    core.obj_state(&key, Some(state)).await?;
+                    moved = true;
+                }
             }
-            let key = format!("closed:{item}");
-            if closed != (core.obj_state(&key, None).await?.as_deref() == Some("1")) {
-                core.obj_state(&key, Some(if closed { "1" } else { "" }))
-                    .await?;
-                moved = true;
+            if moved {
+                advance_grant_revision(core, item).await?;
             }
-        }
-        if let Some(item) = item.as_ref().filter(|_| moved) {
-            let key = format!("rev:{item}");
-            let rev = core
-                .obj_state(&key, None)
-                .await?
-                .and_then(|r| r.parse::<u64>().ok())
-                .unwrap_or(0);
-            core.obj_state(&key, Some(&(rev + 1).to_string())).await?;
+            if (closed || from.is_some())
+                && core
+                    .obj_recheck_grants(item, if closed { None } else { from })
+                    .await?
+                && let Some(shared) = core.obj.core()
+            {
+                let this = self.clone();
+                tokio::spawn(async move { this.jobs(&shared).await });
+            }
         }
         for (conn, watch) in core.obj_watchers() {
             if let Watch::Spaces(set) = &watch
@@ -728,11 +805,13 @@ impl External {
 
 impl Core {
     pub(crate) async fn obj_host_bound(&self, tool: &str, hook: &str) -> Result<bool, RpcError> {
-        if self.obj.external.as_ref().is_some_and(|external| {
-            locked(&external.attempts)
-                .iter()
-                .any(|job| job.binds(tool, hook))
-        }) {
+        if self.obj.ask_attempts.binds(tool, hook)
+            || self
+                .obj
+                .external
+                .as_ref()
+                .is_some_and(|external| external.attempts.binds(tool, hook))
+        {
             return Ok(true);
         }
         let now = now_ms();
@@ -775,7 +854,7 @@ impl Core {
                 .store
                 .all(
                     "SELECT 1 FROM obj_bridge_grants WHERE worker IN (?, ?)
-                     OR (json_valid(spend) AND json_extract(spend, '$.granter') IN (?, ?)) LIMIT 1",
+                     OR json_extract(CASE WHEN json_valid(spend) THEN spend END, '$.granter') IN (?, ?) LIMIT 1",
                     &[s(tool), s(hook), s(tool), s(hook)],
                 )
                 .await?
@@ -820,8 +899,8 @@ impl Core {
             && !self
                 .store
                 .all(
-                    "SELECT 1 FROM obj_host_sends WHERE caller IN (?, ?) AND json_valid(value)
-                     AND json_extract(value, '$.expires') > ? LIMIT 1",
+                    "SELECT 1 FROM obj_host_sends WHERE caller IN (?, ?)
+                     AND json_extract(CASE WHEN json_valid(value) THEN value END, '$.expires') > ? LIMIT 1",
                     &[s(tool), s(hook), SqlValue::Int(now)],
                 )
                 .await?
@@ -829,34 +908,48 @@ impl Core {
         {
             return Ok(true);
         }
-        if self.obj.external.is_none() {
-            return Ok(false);
-        }
-        if has("obj_host_state")
-            && has("judge_holds")
-            && !self
-                .store
-                .all(
-                    "SELECT 1 FROM obj_host_state s JOIN judge_holds h ON h.id = substr(s.key, 6)
-                     WHERE s.key GLOB 'hold:*' AND h.state IN ('held', 'releasing')
-                       AND json_valid(s.value) AND json_extract(s.value, '$.to') IN (?, ?) LIMIT 1",
-                    &[s(tool), s(hook)],
+        if has("judge_holds") {
+            let (side, join) = if has("obj_host_state") {
+                (
+                    "CASE WHEN json_valid(s.value) THEN s.value END",
+                    "LEFT JOIN obj_host_state s ON s.key = 'hold:' || h.id",
                 )
-                .await?
-                .is_empty()
-        {
-            return Ok(true);
+            } else {
+                ("NULL", "")
+            };
+            let local = if self.obj.external.is_none() {
+                "AND EXISTS (SELECT 1 FROM obj_comments WHERE id = asks.comment AND kind = 'ask')"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "WITH holds(origin, side) AS (
+                   SELECT CASE WHEN json_valid(h.origin) THEN h.origin END, {side}
+                   FROM judge_holds h {join} WHERE h.state IN ('held', 'releasing')
+                 ), asks(comment, target) AS (
+                   SELECT json_extract(origin, '$.obj.comment'), json_extract(origin, '$.obj.to')
+                   FROM holds WHERE json_type(origin, '$.obj.comment') = 'text'
+                   UNION ALL
+                   SELECT json_extract(side, '$.comment'), json_extract(side, '$.to')
+                   FROM holds WHERE json_type(side, '$.comment') = 'text'
+                 )
+                 SELECT 1 FROM asks WHERE comment <> '' AND target IN (?, ?) {local} LIMIT 1"
+            );
+            if !self.store.all(&sql, &[s(tool), s(hook)]).await?.is_empty() {
+                return Ok(true);
+            }
         }
-        if !has("obj_host_jobs") {
+        if self.obj.external.is_none() || !has("obj_host_jobs") {
             return Ok(false);
         }
         Ok(!self
             .store
             .all(
-                "WITH pair(tool, hook) AS (VALUES (?, ?))
-                 SELECT 1 FROM pair, obj_host_jobs WHERE json_valid(payload) AND (
+                "WITH pair(tool, hook) AS (VALUES (?, ?)),
+                 jobs AS (SELECT kind, CASE WHEN json_valid(payload) THEN payload END AS payload FROM obj_host_jobs)
+                 SELECT 1 FROM pair, jobs WHERE (
                    (kind IN ('obj_idem_store', 'provider_idem_store') AND json_extract(payload, '$.caller') IN (tool, hook))
-                   OR (kind IN ('obj_grant_map', 'provider_grant_map') AND json_extract(payload, '$.endpoint') IN (tool, hook))
+                   OR (kind IN ('obj_grant_map', 'provider_grant_map', 'grant_recheck') AND json_extract(payload, '$.endpoint') IN (tool, hook))
                    OR (kind = 'obj_grant_map' AND json_extract(payload, '$.granter') IN (tool, hook))
                    OR (kind = 'provider_grant_map' AND json_extract(payload, '$.mapping') IS NULL
                      AND json_extract(payload, '$.spend.granter') IN (tool, hook))
@@ -913,7 +1006,9 @@ impl Core {
         self.obj_host_table().await?;
         self.store
             .all(
-                "DELETE FROM obj_host_jobs WHERE kind = ? AND json_extract(payload, '$.caller') = ? AND json_extract(payload, '$.key') = ?",
+                "DELETE FROM obj_host_jobs WHERE kind = ?
+                 AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.caller') = ?
+                 AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.key') = ?",
                 &[s(kind), s(caller), s(key)],
             )
             .await?;
@@ -926,7 +1021,8 @@ impl Core {
         Ok(!self
             .store
             .all(
-                "SELECT 1 AS y FROM obj_host_jobs WHERE kind = 'obj_ask_sent' AND json_extract(payload, '$.message') = ?",
+                "SELECT 1 AS y FROM obj_host_jobs WHERE kind = 'obj_ask_sent'
+                 AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.message') = ?",
                 &[s(message)],
             )
             .await?
@@ -1151,17 +1247,19 @@ impl Core {
         Ok(false)
     }
 
-    /// drops endpoints' objective once the provider reports the item closed (any endpoint) or handed away from `endpoint`
-    async fn obj_clear_objective(
+    /// Queue the reads before advancing the frame cursor. The provider runs outside the core lock.
+    async fn obj_recheck_grants(
         &self,
         item: &str,
         endpoint: Option<&str>,
-    ) -> Result<(), RpcError> {
+    ) -> Result<bool, RpcError> {
+        let mut queued = false;
         for row in self
             .store
             .all(
-                "SELECT id, objective FROM endpoints WHERE objective IS NOT NULL",
-                &[],
+                "SELECT id FROM endpoints WHERE objective IS NOT NULL AND obj_spend IS NULL
+                 AND json_extract(CASE WHEN json_valid(objective) THEN objective END, '$.item') = ?",
+                &[s(item)],
             )
             .await?
         {
@@ -1169,19 +1267,19 @@ impl Core {
             if endpoint.is_some_and(|e| e != id) {
                 continue;
             }
-            let mapped = text(&row, "objective")
-                .and_then(|o| serde_json::from_str::<Value>(o).ok())
-                .and_then(|o| o["item"].as_str().map(str::to_owned));
-            if mapped.as_deref() == Some(item) {
-                self.store
-                    .all(
-                        "UPDATE endpoints SET objective = NULL WHERE id = ?",
-                        &[s(id)],
-                    )
-                    .await?;
-            }
+            self.store
+                .all(
+                    "DELETE FROM obj_host_jobs WHERE kind = 'grant_recheck'
+                     AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.item') = ?
+                     AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.endpoint') = ?",
+                    &[s(item), s(id)],
+                )
+                .await?;
+            self.obj_job_add("grant_recheck", &json!({"item": item, "endpoint": id}), 0)
+                .await?;
+            queued = true;
         }
-        Ok(())
+        Ok(queued)
     }
 
     /// an endpoint's objective as the provider mapped it
@@ -1192,7 +1290,7 @@ impl Core {
     ) -> Result<(), RpcError> {
         self.store
             .all(
-                "UPDATE endpoints SET objective = ? WHERE id = ?",
+                "UPDATE endpoints SET objective = ? WHERE id = ? AND obj_spend IS NULL",
                 &[
                     objective.map_or(SqlValue::Null, |o| s(o.to_string())),
                     s(endpoint),
@@ -1300,9 +1398,26 @@ impl Core {
     }
 }
 
-/// how many frames have moved an item's agent or opened or closed it: a grant mapping is written only while it is unchanged
+async fn has_org_spend(core: &Core, endpoint: &str) -> Result<bool, RpcError> {
+    Ok(core
+        .endpoint(endpoint)
+        .await?
+        .is_some_and(|row| text(&row, "obj_spend").is_some()))
+}
+
+/// A grant read must retry if a frame moved the item or a new mapping landed during the read.
 async fn grant_marks(core: &Core, item: &str) -> Result<Option<String>, RpcError> {
     core.obj_state(&format!("rev:{item}"), None).await
+}
+
+async fn advance_grant_revision(core: &Core, item: &str) -> Result<(), RpcError> {
+    let rev = grant_marks(core, item)
+        .await?
+        .and_then(|r| r.parse::<u64>().ok())
+        .unwrap_or(0);
+    core.obj_state(&format!("rev:{item}"), Some(&(rev + 1).to_string()))
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]

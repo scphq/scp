@@ -39,10 +39,26 @@ test("join and shell commands use the codex shim binding when the sandbox hides 
     expect([joined.code, joined.stderr]).toEqual([0, ""])
     expect(JSON.parse(joined.stdout)).toMatchObject({ address: "local/sandbox-worker", parent: "local/sandbox-parent" })
     expect((await run("whoami")).stdout.split("\n")[0]).toBe("local/sandbox-worker (agent, codex)")
+    env.KIMI_CODE_SESSION_ID = "k"
+    writeFileSync(join(bin, "ps"), "#!/bin/sh\nexit 1\n")
+    for (const verb of ["whoami", "join"]) {
+      const unread = await run(verb)
+      expect(unread.code).toBe(125)
+      expect(unread.stderr).toContain("could not read the process table")
+    }
+    writeFileSync(join(bin, "ps"), "#!/bin/sh\nexit 0\n")
+    delete env.KIMI_CODE_SESSION_ID
     clear()
     const missing = await run("join", "--under", "sandbox-parent")
     expect(missing.code).toBe(125)
     expect(missing.stderr).toContain('the codex sandbox hides the harness; use relay_join {under: "sandbox-parent"} (MCP) instead')
+    delete env.SCP_HARNESS
+    delete env.SCP_SHIM_BINDING
+    env.KIMI_CODE_SESSION_ID = "k"
+    env.CODEX_THREAD_ID = "t"
+    const hidden = await run("join")
+    expect(hidden.code).toBe(125)
+    expect(hidden.stderr).toContain("the codex sandbox hides the harness")
   } finally {
     clear()
     shim.close()
@@ -108,7 +124,7 @@ test("join --under in a codex shell with no broker running names relay_join and 
 })
 
 const entry = join(import.meta.dir, "cli.ts")
-const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_THREAD_ID|SCP_)/
+const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_THREAD_ID|SCP_)/
 /** the router's variables, kept under SCP_CLI_NATIVE=1 so the CLI these tests start hands its verbs to the native swarm */
 const ROUTER = new Set(["SCP_NATIVE", "SCP_SWARM_BIN", "SCP_ROUTE_LOG"])
 

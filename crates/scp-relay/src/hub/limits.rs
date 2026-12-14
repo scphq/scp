@@ -148,6 +148,15 @@ impl AccountHub {
         self.refuse_denied(id, &c).await?;
         self.dispatch_inner(id, &c, method, p).await
     }
+    pub(super) fn denied(&self, at: i64) -> bool {
+        let age = self
+            .limits
+            .duration("deniedS", 3600)
+            .saturating_mul(1000)
+            .min(i64::MAX as u64) as i64;
+        at > crate::now_ms().saturating_sub(age)
+    }
+
     pub(super) async fn refuse_denied(&mut self, id: &str, c: &Connection) -> Result<()> {
         if let Some(g) = &c.grant {
             let key = format!("denied:{}", g.token_id);
@@ -157,12 +166,7 @@ impl AccountHub {
                 .await?
                 .and_then(|v| serde_json::from_str::<i64>(&v).ok())
             {
-                let age = self
-                    .limits
-                    .duration("deniedS", 3600)
-                    .saturating_mul(1000)
-                    .min(i64::MAX as u64) as i64;
-                if at > crate::now_ms().saturating_sub(age) {
+                if self.denied(at) {
                     self.kick(id, "the token was revoked", 1008).await;
                     return Err(Error::new("unauthorized", "the token was revoked"));
                 }

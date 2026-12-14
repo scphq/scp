@@ -81,6 +81,8 @@ const TOPIC_VIA = /^[^#]*#[a-z0-9][a-z0-9._-]{0,62}$/
 
 /** the role a member whose membership ended keeps in the hub's member names */
 export const MEMBER_ENDED = "ended"
+export const DIRECTORY_MAX = 10_000
+type MemberRow = { id: string; name: string; role: string | null; since: number | null }
 
 /** a status message the hub's objectives sent: its item event in `obj`, from an objectives topic; its recipients are gated by space membership, not scope */
 function objStatus(message: Envelope): boolean {
@@ -92,6 +94,8 @@ export interface AccountMember {
   id: string
   name: string
   role: "owner" | "admin" | "member"
+  /** Membership creation time in Unix milliseconds. Change it on rejoin. */
+  since?: number
 }
 
 export interface FederatedOptions extends CoreOptions {
@@ -114,13 +118,19 @@ export interface FederatedOptions extends CoreOptions {
   topics?: { admits: (machine: string | null) => boolean; bridged: (machine: string) => boolean }
   /** a hub's objectives: org spaces at `<account>/<space>`, with the account's members as principals `mb_<id>` (SPEC 21.1) */
   objectivesHub?: boolean
+  /** The directory is authoritative even for agents on live connections. */
+  authoritativeDirectory?: boolean
+  reviews?: boolean
   /** on an objectives hub: the member who bound a machine (`actor` null for a personal account's owner), undefined for no binding */
   objBinder?: (machine: string) => { actor: string | null } | undefined
+  objChatLinked?: (machine: string, binding: string, link: string) => boolean
   /** on an objectives hub: its objectives limits over the defaults */
   objLimits?: Partial<ObjLimits>
 }
 
 interface FederatedRow extends EndpointRow {
+  /** The direct claimant, the binder attesting a mirrored root, or the last controller at retirement. */
+  obj_controller?: string | null
   remote: string | null
   auth: RelayAuth | null
   incarnation: string | null
@@ -209,6 +219,38 @@ interface ParsedScope {
   incarnation?: string | null
 }
 
+type MirrorOptions = {
+  full?: boolean
+  auth?: RelayAuth
+  seen?: Set<string>
+  views?: number
+  syncEndpoints?: number
+  chatSources?: { binding: string; link: string }
+}
+
+type ChatReport = Exclude<ObjEndpointState["chatSource"], { unknown: true } | undefined>
+
+function chatReport(value: unknown, kind: EndpointKind, incarnation?: string | null): ChatReport | undefined {
+  if (value === undefined) return
+  if (kind !== "agent") throw new RelayError("invalid_params", "only an agent reports a chat source")
+  if (value === null) return null
+  const { rev, harness, modes } = value as Record<string, unknown>
+  if (
+    incarnation === null ||
+    (incarnation !== undefined && incarnation.indexOf(".") < 1) ||
+    typeof value !== "object" ||
+    Object.keys(value).length !== 3 ||
+    typeof rev !== "string" ||
+    !/^[0-9a-f]{32}$/.test(rev) ||
+    typeof harness !== "string" ||
+    !validHarness(harness) ||
+    !Array.isArray(modes) ||
+    !((modes.length === 1 && (modes[0] === "fork" || modes[0] === "seeded")) || (modes.length === 2 && modes[0] === "fork" && modes[1] === "seeded"))
+  )
+    throw new RelayError("invalid_params", "invalid chat source or missing holder")
+  return { rev, harness, modes }
+}
+
 type ParsedView = {
   handle: string
   kind: EndpointKind
@@ -222,6 +264,7 @@ type ParsedView = {
   activeAt: number | null
   scope: ParsedScope
   was: string | null
+  chatSource?: ChatReport | undefined
 }
 
 const UNKNOWN: Placement = { tree: null, parent_ep: null, depth: null }
@@ -351,7 +394,11 @@ export class FederatedCore extends RelayCore {
     this.xinbox = options.xinbox === true
     this.topicMachines = options.topics ?? null
     this.objHub = options.objectivesHub === true
+    this.authoritativeDirectory = !!options.authoritativeDirectory
+    this.reviewGuards = options.reviews !== false
+    this.reviewReady = !!options.transaction && !!options.objBinder && this.reviewGuards
     this.objBinder = options.objBinder ?? (() => undefined)
+    this.objChatLinked = options.objChatLinked
     this.objLimitsSet = options.objLimits ?? {}
   }
 
@@ -362,7 +409,11 @@ export class FederatedCore extends RelayCore {
   }
 
   private readonly objHub: boolean
+  private readonly reviewGuards: boolean
+  private readonly reviewReady: boolean
+  private readonly authoritativeDirectory: boolean
   private readonly objBinder: (machine: string) => { actor: string | null } | undefined
+  private readonly objChatLinked: FederatedOptions["objChatLinked"]
 
   protected override objHome(): string {
     return this.objHub ? this.user : super.objHome()
@@ -372,101 +423,305 @@ export class FederatedCore extends RelayCore {
     return this.objHub ? segment === this.user || segment === "local" || segment === "me" : super.objIsHome(segment)
   }
 
-  /** the members the hub has seen, as objectives principals: their names and roles come with their calls */
-  noteMember(member: { id: string; name: string; role: string | null }): void {
-    this.sql.all(`CREATE TABLE IF NOT EXISTS obj_member_names (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT, at INTEGER NOT NULL)`)
+  protected override objReviews(): boolean {
+    return this.objHub ? this.reviewReady : super.objReviews()
+  }
+
+  protected override sqliteReviewGuards(): boolean {
+    return this.reviewGuards
+  }
+
+  protected override objHumanCount(): number {
+    if (!this.objHub) return super.objHumanCount()
+    return one<{ n: number }>(this.sql, "SELECT COUNT(*) AS n FROM obj_member_names WHERE role IS NOT ?", MEMBER_ENDED)!.n
+  }
+
+  /** The outer hub write shares the core's revision and outbox rollback boundary. */
+  identityTransaction<T>(write: () => T): T {
+    return this.tx(write)
+  }
+
+  private binder(machine: string): string | null {
+    const bound = this.objBinder(machine)
+    if (!bound) return null
+    if (bound.actor !== null) return bound.actor === "0" ? null : `mb_${bound.actor}`
+    return this.memberRole("mb_0") === "owner" ? "mb_0" : null
+  }
+
+  protected override objController(id: string): string | null {
+    if (!this.objHub) return super.objController(id)
+    if (id.startsWith("mb_")) return this.memberRow(id) ? id : null
+    const row = this.byId(id) as FederatedRow | undefined
+    if (!row || row.kind === "system") return null
+    if (!row.remote) return row.handle.startsWith(GONE_PREFIX) ? (row.obj_controller ?? null) : null
+    if (isForeign(row.remote)) return null
+    const binder = this.binder(machinePart(row.remote))
+    if (row.auth === "account+bridge" && row.token_hash === null) return binder
+    return row.token_hash && row.auth === "account" && row.obj_controller === binder ? binder : null
+  }
+
+  private replacing: Set<string> | null = null
+
+  private invalidateRoots(ids: string[]): void {
+    this.replacing = new Set(ids)
+    try {
+      this.objIdentityChanged(ids)
+    } finally {
+      this.replacing = null
+    }
+  }
+
+  protected override objVerifiedRoot(id: string): boolean {
+    if (this.replacing?.has(id)) return false
+    if (!this.objHub) return super.objVerifiedRoot(id)
+    const row = this.byId(id) as FederatedRow | undefined
+    return !!row?.obj_controller && (!row.token_hash || !row.parent) && row.obj_controller === this.objController(id) && super.objVerifiedRoot(id)
+  }
+
+  private reviewParents: Map<string, FederatedRow> | null = null
+
+  protected override objReviewPass(ids: string[], check: () => void): void {
+    if (!this.objHub) {
+      super.objReviewPass(ids, check)
+      return
+    }
+    super.objReviewPass(ids, () => {
+      const rows = this.sql.all<FederatedRow>(
+        `WITH RECURSIVE path(id) AS (
+          SELECT value FROM json_each(?)
+          UNION SELECT e.parent_ep FROM path p JOIN endpoints e ON e.id = p.id WHERE e.parent_ep IS NOT NULL
+          UNION SELECT a.id FROM path p JOIN endpoints e ON e.id = p.id JOIN endpoints a ON a.remote = e.parent_addr
+        ) SELECT * FROM endpoints WHERE id IN path`,
+        JSON.stringify(ids),
+      )
+      this.known(rows)
+      this.reviewParents = new Map(rows.flatMap((row) => (row.remote ? [[row.remote, row]] : [])))
+      try {
+        check()
+      } finally {
+        this.reviewParents = null
+      }
+    })
+  }
+
+  protected override objDescendants(ids: string[]): string[] {
+    if (!this.objHub) return super.objDescendants(ids)
+    return this.sql
+      .all<{ id: string }>(
+        `WITH RECURSIVE below(id) AS (
+        SELECT value FROM json_each(?)
+        UNION SELECT e.id FROM endpoints e JOIN below b ON e.parent_ep = b.id
+        UNION SELECT e.id FROM below b JOIN endpoints p ON p.id = b.id JOIN endpoints e ON e.parent_addr = p.remote
+      ) SELECT id FROM below`,
+        JSON.stringify(ids),
+      )
+      .map((r) => r.id)
+  }
+
+  private holders(ids: string[]): string[] {
+    if (!ids.length) return []
+    return this.sql
+      .all<{ id: string }>(
+        `WITH changed AS (SELECT value AS id FROM json_each(?))
+       SELECT agent AS id FROM obj_items WHERE agent IN changed UNION SELECT owner FROM obj_items WHERE owner IN changed`,
+        JSON.stringify(ids),
+      )
+      .map((r) => r.id)
+  }
+
+  private changing(ids: string[]): string[] {
+    if (!ids.length || !this.objHub) return []
+    const before = this.objDescendants(ids)
+    for (const id of this.holders(ids)) this.objControllerChanged(id)
+    return before
+  }
+
+  private changed(ids: string[], before: string[]): void {
+    if (!this.objHub || !ids.length) return
+    for (const id of this.holders(ids)) this.objControllerChanged(id)
+    this.objIdentityChanged([...new Set([...before, ...ids])])
+  }
+
+  /** Capture the old binding before a revoke or a takeover, including holders without a round. */
+  changeBindings(machines: string[], write: () => void): void {
+    if (!this.objHub || !machines.length) {
+      write()
+      return
+    }
+    const rows = machines.flatMap((machine) =>
+      this.sql.all<FederatedRow>("SELECT * FROM endpoints WHERE remote >= ? AND remote < ?", ...prefixRange(`${machine}/`)),
+    )
+    const ids = rows.map((r) => r.id)
+    const before = this.changing(ids)
+    for (const row of rows) {
+      const prior = this.objController(row.id)
+      if (prior && row.auth === "account+bridge") this.sql.all("UPDATE endpoints SET obj_controller = ? WHERE id = ?", prior, row.id)
+    }
+    write()
+    // A replacement bridge must attest placement afresh.
+    for (const machine of machines)
+      if (this.objBinder(machine))
+        this.sql.all("UPDATE endpoints SET obj_controller = NULL WHERE auth = 'account+bridge' AND remote >= ? AND remote < ?", ...prefixRange(`${machine}/`))
+    this.dropObjectiveMail(ids)
+    this.changed(ids, before)
+  }
+
+  private dropObjectiveMail(ids: string[]): void {
+    if (!ids.length) return
     this.sql.all(
-      `INSERT INTO obj_member_names (id, name, role, at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name, role = excluded.role, at = excluded.at`,
-      member.id,
-      member.name.slice(0, 128),
-      member.role,
-      this.now(),
+      `DELETE FROM deliveries WHERE endpoint IN (SELECT value FROM json_each(?))
+      AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL)`,
+      JSON.stringify(ids),
     )
   }
 
-  /** the account's members as the running call sees them, by principal; null before the host first lists them */
-  private objDirectory: { byId: Map<string, AccountMember>; byName: Map<string, string> } | null = null
-
-  /** the account's members as the host lists them now, which objectives resolves `member:<name>` and `mb_<id>` against */
-  setObjDirectory(members: readonly AccountMember[]): void {
-    const byId = new Map<string, AccountMember>()
-    const byName = new Map<string, string>()
-    for (const m of members) {
-      const id = `mb_${m.id}`
-      byId.set(id, m)
-      if (!byName.has(m.name)) byName.set(m.name, id)
+  private changeMembers(updates: MemberRow[]): void {
+    if (!updates.length) return
+    const prior = new Map(
+      this.sql
+        .all<MemberRow>("SELECT * FROM obj_member_names WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(updates.map((m) => m.id)))
+        .map((m) => [m.id, m]),
+    )
+    const affected = new Set<string>()
+    const ended = new Set<string>()
+    for (const m of updates) {
+      const old = prior.get(m.id)
+      const rejoined = old?.since != null && old.since !== m.since
+      if (old?.role !== m.role || rejoined) affected.add(m.id)
+      if (old && old.role !== MEMBER_ENDED && (m.role === MEMBER_ENDED || rejoined)) ended.add(m.id)
     }
-    this.objDirectory = { byId, byName }
+    const ids = [...affected]
+    const lost: string[] = []
+    if (affected.size) {
+      for (const { id } of this.sql.all<{ id: string }>("SELECT id FROM endpoints WHERE kind = 'agent' AND remote IS NOT NULL")) {
+        const owner = this.objController(id)
+        if (owner && affected.has(owner)) ids.push(id)
+        if (owner && ended.has(owner)) lost.push(id)
+      }
+    }
+    const before = this.changing(ids)
+    if (ended.size) {
+      // Expose the gap even if the same member has already rejoined.
+      this.sql.all("UPDATE obj_member_names SET role = ? WHERE id IN (SELECT value FROM json_each(?))", MEMBER_ENDED, JSON.stringify([...ended]))
+      this.dropObjectiveMail(lost)
+      this.objIdentityChanged(ids)
+    }
+    for (let i = 0; i < updates.length; i += 512)
+      this.sql.all(
+        `INSERT INTO obj_member_names (id, name, role, since, at)
+      SELECT json_extract(value, '$.id'), json_extract(value, '$.name'), json_extract(value, '$.role'), json_extract(value, '$.since'), ?
+      FROM json_each(?) WHERE true ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name, role = excluded.role, since = excluded.since, at = excluded.at`,
+        this.now(),
+        JSON.stringify(updates.slice(i, i + 512)),
+      )
+    this.changed(ids, before)
   }
 
-  /** a member as the account lists it now, with its current name and role; before the host lists them, or for `mb_0`, as last seen */
-  private listedMember(id: string): { id: string; name: string; role: string | null } | undefined {
-    if (!this.objDirectory || id === "mb_0") return this.memberRow(id)
-    const m = this.objDirectory.byId.get(id)
-    return m && { id, name: m.name, role: m.role }
+  noteMember(member: Omit<MemberRow, "since">): void {
+    this.tx(() => {
+      const old = this.memberRow(member.id)
+      if (old && old.name === member.name && old.role === member.role) return
+      this.changeMembers([{ ...member, name: member.name.slice(0, 128), since: old?.since ?? null }])
+    })
   }
 
-  /** a member whose membership ended: no steward, and a wait it runs ends; its next call as a member notes its role again */
+  /** A complete snapshot, committed separately so even a refused RPC cannot undo a dismissal. */
+  setObjDirectory(members: readonly AccountMember[]): void {
+    if (members.length >= DIRECTORY_MAX) throw new RelayError("unavailable", "incomplete objectives directory")
+    this.tx(() => {
+      const previous = new Map(this.sql.all<MemberRow>("SELECT * FROM obj_member_names WHERE role IS NOT ?", MEMBER_ENDED).map((m) => [m.id, m]))
+      const updates: MemberRow[] = []
+      for (const m of members) {
+        if (!m.id || m.id === "0") throw new RelayError("unavailable", "invalid directory member")
+        const id = `mb_${m.id}`
+        const name = m.name.slice(0, 128)
+        const since = m.since ?? null
+        const old = previous.get(id)
+        previous.delete(id)
+        if (!old || old.role !== m.role || old.name !== name || old.since !== since) updates.push({ id, name, role: m.role, since })
+      }
+      for (const m of previous.values()) updates.push({ ...m, role: MEMBER_ENDED })
+      this.changeMembers(updates)
+    })
+  }
+
   endMember(id: string): void {
     const row = this.memberRow(id)
     if (row) this.noteMember({ id, name: row.name, role: MEMBER_ENDED })
   }
 
-  /** a member's role as last seen, null when it had none, undefined when the hub never saw it */
   memberRole(id: string): string | null | undefined {
-    const row = this.memberRow(id)
-    return row ? row.role : undefined
+    return this.memberRow(id)?.role
   }
 
-  private memberRow(id: string): { id: string; name: string; role: string | null } | undefined {
-    try {
-      return one<{ id: string; name: string; role: string | null }>(this.sql, `SELECT id, name, role FROM obj_member_names WHERE id = ?`, id)
-    } catch {
-      return undefined
-    }
+  private memberRow(id: string): MemberRow | undefined {
+    if (!this.objHub) return undefined
+    return one<MemberRow>(this.sql, "SELECT id, name, role, since FROM obj_member_names WHERE id = ?", id)
   }
 
   override objPrincipal(id: string): ObjPrincipalView | null {
+    if (!this.objHub) return super.objPrincipal(id)
     if (id.startsWith("mb_")) {
-      const row = this.listedMember(id)
-      return row ? { id, kind: "member", address: null, name: row.name } : null
+      const row = this.memberRow(id)
+      return row && row.role !== MEMBER_ENDED ? { id, kind: "member", address: null, name: row.name } : null
+    }
+    const row = this.byId(id) as FederatedRow | undefined
+    if (!row || row.kind === "human" || (row.remote && isForeign(row.remote))) return null
+    if (row.kind === "agent" && row.remote) {
+      const member = this.binder(machinePart(row.remote))
+      if (!member) return null
+      const role = this.memberRole(member)
+      if (role === MEMBER_ENDED || (this.authoritativeDirectory && role === undefined)) return null
     }
     return super.objPrincipal(id)
   }
 
-  protected override objResolve(input: string): string | null {
-    if (input.startsWith("member:")) {
-      if (this.objDirectory) return this.objDirectory.byName.get(input.slice("member:".length)) ?? null
-      try {
-        return one<{ id: string }>(this.sql, `SELECT id FROM obj_member_names WHERE name = ?`, input.slice("member:".length))?.id ?? null
-      } catch {
-        return null
-      }
-    }
-    if (input.startsWith("mb_")) return this.listedMember(input)?.id ?? null
-    const id = this.byId(input)?.id ?? super.objResolve(input)
-    return (id !== null && this.objHub && this.objMachineMember(id)) || id
+  protected override objResolve(input: string, caller?: ObjCaller): string | null {
+    if (!this.objHub) return super.objResolve(input, caller)
+    if (input.startsWith("member:"))
+      return (
+        one<{ id: string }>(this.sql, "SELECT id FROM obj_member_names WHERE name = ? AND role IS NOT ? ORDER BY rowid LIMIT 1", input.slice(7), MEMBER_ENDED)
+          ?.id ?? null
+      )
+    if (input.startsWith("mb_")) return this.objPrincipal(input)?.id ?? null
+    if (caller && (input === `${this.user}/` || input === this.humanId())) return this.objController(caller.principal)
+    const id = super.objResolve(input)
+    if (!id) return null
+    if (this.byId(id)?.kind === "human") return this.objController(id)
+    return this.objPrincipal(id)?.id ?? null
   }
 
-  /** a machine's human as the member who bound the machine (SPEC 21.1), or null for any other endpoint */
-  private objMachineMember(id: string): string | null {
-    if (this.byId(id)?.kind !== "human") return null
-    const machine = this.machineOf(id)
-    const bound = machine === null ? undefined : this.objBinder(machine)
-    if (!bound) return null
-    const principal = `mb_${bound.actor ?? "0"}`
-    if (!this.memberRow(principal)) this.noteMember({ id: principal, name: bound.actor ?? principal, role: bound.actor === null ? "owner" : null })
-    return principal
-  }
-
-  /** on a hub: an agent whose session is not mirrored has it on its machine, when that machine serves objectives and its launcher can read it */
+  /** Only a legacy machine implies a session. A reporting link must still own the mirrored incarnation. */
   protected override objEndpoint(id: string): ObjEndpointState | null {
     const state = super.objEndpoint(id)
-    if (!this.objHub || !state || state.session || state.transcript) return state
+    if (!this.objHub || !state) return state
     const machine = this.machineOf(id)
-    const row =
-      machine === null ? undefined : one<{ kind: string; objectives: number | null }>(this.sql, `SELECT kind, objectives FROM machines WHERE name = ?`, machine)
+    if (machine === null) return state
+    const row = one<{ kind: string; objectives: number | null; grant_binding: string; chat_sources: string | null; report: string | null }>(
+      this.sql,
+      `SELECT m.kind, m.objectives, m.grant_binding, m.chat_sources, s.report FROM machines m
+       JOIN endpoints e ON e.id = ?
+       LEFT JOIN hub_chat_sources s ON s.endpoint = e.id AND s.remote = e.remote AND s.incarnation IS e.incarnation
+         AND s.machine = m.name AND s.binding = m.grant_binding AND s.link = m.chat_sources
+       WHERE m.name = ?`,
+      id,
+      machine,
+    )
+    if (row?.chat_sources) {
+      if (!row.report || !this.objChatLinked?.(machine, row.grant_binding, row.chat_sources)) return { ...state, chatSource: { unknown: true } }
+      return { ...state, chatSource: JSON.parse(row.report) as ChatReport, chatSourceLink: row.chat_sources }
+    }
+    if (state.session || state.transcript) return state
     return row && (row.kind === "client" || row.objectives === 1) ? { ...state, session: "on its machine" } : state
+  }
+
+  currentChatSource(id: string, link: string, rev: string, harness: string | null, mode: string): boolean {
+    const state = this.objEndpoint(id)
+    const report = state?.chatSource
+    return (
+      !!report && "rev" in report && state.chatSourceLink === link && report.rev === rev && report.harness === harness && report.modes.some((m) => m === mode)
+    )
   }
 
   /** on a hub: a member's agents are those on the machines it bound, an agent's its spawn subtree */
@@ -490,7 +745,7 @@ export class FederatedCore extends RelayCore {
 
   protected override objSteward(principal: string): boolean {
     if (principal.startsWith("mb_")) {
-      const role = this.listedMember(principal)?.role
+      const role = this.memberRole(principal)
       return role === "owner" || role === "admin"
     }
     return this.objHub ? false : super.objSteward(principal)
@@ -676,6 +931,13 @@ export class FederatedCore extends RelayCore {
     const columns = this.sql.all<{ name: string }>(`PRAGMA table_info(endpoints)`).map((c) => c.name)
     if (!columns.includes("remote")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN remote TEXT`)
     this.hasRemote = true
+    if (this.objHub) {
+      if (!columns.includes("obj_controller")) this.sql.all("ALTER TABLE endpoints ADD COLUMN obj_controller TEXT")
+      this.sql.all("CREATE INDEX IF NOT EXISTS endpoints_parent_addr ON endpoints(parent_addr) WHERE parent_addr IS NOT NULL")
+      this.sql.all("CREATE TABLE IF NOT EXISTS obj_member_names (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT, at INTEGER NOT NULL, since INTEGER)")
+      if (!this.sql.all<{ name: string }>("PRAGMA table_info(obj_member_names)").some((c) => c.name === "since"))
+        this.sql.all("ALTER TABLE obj_member_names ADD COLUMN since INTEGER")
+    }
     if (!columns.includes("auth")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN auth TEXT`)
     if (!columns.includes("incarnation")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN incarnation TEXT`)
     if (!columns.includes("scope_epoch")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN scope_epoch INTEGER`)
@@ -877,6 +1139,14 @@ export class FederatedCore extends RelayCore {
     return row.id
   }
 
+  objectiveSender(machine: string, handle: unknown): string {
+    const id = this.remoteEndpoint(machine, handle)
+    const row = this.byId(id) as FederatedRow
+    if (row.token_hash !== null || row.auth !== "account+bridge" || row.kind !== (handle === "" ? "human" : "agent"))
+      throw new RelayError("unauthorized", "the endpoint is not a bridge mirror")
+    return id
+  }
+
   /** A bridge can attest only a mirror of the holder it spent the grant for. */
   grantMirror(machine: string, handle: string, holder: string | undefined): string {
     const row = this.byRemote(`${machine}/${handle}`)
@@ -984,7 +1254,7 @@ export class FederatedCore extends RelayCore {
     if (!REMOTE.test(key)) return undefined
     const handle = handlePart(key)
     if (machinePart(key) === this.machine) return validHandle(handle) ? this.byHandle(handle) : undefined
-    return this.byRemote(key)
+    return this.reviewParents ? this.reviewParents.get(key) : this.byRemote(key)
   }
 
   /** whether walking up from `start` (local and mirrored parents, then a link across machines) reaches a row whose key or id is in `targets` */
@@ -1004,10 +1274,12 @@ export class FederatedCore extends RelayCore {
   protected override objAncestors(start: EndpointRow): string[] {
     if (!this.objHub) return super.objAncestors(start)
     const out: string[] = []
+    const seen = new Set([start.id])
     let row: EndpointRow | undefined = start
-    while (row && out.length <= LIMITS.depthMax * 4) {
+    while (row) {
       row = row.parent_ep ? this.byId(row.parent_ep) : row.parent_addr ? this.byKey(row.parent_addr) : undefined
-      if (!row || row.id === start.id || out.includes(row.id)) break
+      if (row?.kind !== "agent" || !this.keyOf(row) || seen.has(row.id)) break
+      seen.add(row.id)
       out.push(row.id)
     }
     return out
@@ -1232,21 +1504,13 @@ export class FederatedCore extends RelayCore {
    * frames: each frame adds its own, and the closing `full` one counts every remote in it as listed.
    */
   /** {@link applyMirror}, then on a hub with topics the subscriptions a change of placement, rules or caps ended are dropped */
-  mirror(
-    machine: string,
-    views: unknown,
-    options: { full?: boolean; auth?: RelayAuth; seen?: Set<string>; views?: number; syncEndpoints?: number } = {},
-  ): MirrorChange[] {
+  mirror(machine: string, views: unknown, options: MirrorOptions = {}): MirrorChange[] {
     const changes = this.applyMirror(machine, views, options)
     if (this.topicMachines && changes.length) this.pruneTopics()
     return changes
   }
 
-  private applyMirror(
-    machine: string,
-    views: unknown,
-    options: { full?: boolean; auth?: RelayAuth; seen?: Set<string>; views?: number; syncEndpoints?: number } = {},
-  ): MirrorChange[] {
+  private applyMirror(machine: string, views: unknown, options: MirrorOptions = {}): MirrorChange[] {
     this.checkMachine(machine)
     if (!Array.isArray(views)) throw new RelayError("invalid_params", "endpoints must be a list")
     if (this.endpointCap !== null && views.length > this.endpointCap)
@@ -1256,7 +1520,8 @@ export class FederatedCore extends RelayCore {
       )
     const most = options.views ?? (this.endpointCap === null ? PART_VIEWS : Infinity)
     if (views.length > most) throw new RelayError("too_large", `at most ${most} endpoints`)
-    const parsed = [...new Map(views.map((view) => this.parseView(view)).map((view) => [view.handle, view])).values()]
+    const all = views.map((view) => this.parseView(view, !!options.chatSources))
+    const parsed = [...new Map(all.map((view) => [view.handle, view])).values()]
     if (options.syncEndpoints !== undefined) {
       const seen = options.seen ?? new Set<string>()
       const listed = seen.size + parsed.filter((view) => !seen.has(`${machine}/${view.handle}`)).length
@@ -1269,13 +1534,39 @@ export class FederatedCore extends RelayCore {
       const seen = options.seen ?? new Set<string>()
       const batch: { view: ParsedView; id: string; before: FederatedRow | undefined }[] = []
       const renamed = new Map<string, string>()
+      const affected = new Set<string>()
+      const replaced: string[] = []
+      let previous: string[] = []
       this.applying = this.applyingRows(machine, parsed)
       try {
         const added = parsed.filter(
           (view) => !this.byRemote(`${machine}/${view.handle}`) && (view.was === null || this.byRemote(`${machine}/${view.was}`)?.token_hash !== null),
         ).length
         if (added) this.checkCap(added)
-        const moves = [...this.renames(machine, parsed)].map(([handle, row]) => ({ row, to: `${machine}/${handle}`, children: this.childrenOf(row.remote!) }))
+        const renames = this.renames(machine, parsed)
+        if (options.chatSources) {
+          const leaving = new Set([...renames.values()].map((row) => row.remote))
+          for (const view of all) {
+            if (!view.chatSource || view.scope.incarnation !== undefined) continue
+            const remote = `${machine}/${view.handle}`
+            const before = renames.get(view.handle) ?? (leaving.has(remote) ? undefined : this.byRemote(remote))
+            if (!before?.incarnation || before.incarnation.indexOf(".") < 1) throw new RelayError("invalid_params", "missing chat source holder")
+          }
+        }
+        const moves = [...renames].map(([handle, row]) => ({ row, to: `${machine}/${handle}`, children: this.childrenOf(row.remote!) }))
+        for (const { row, children } of moves) {
+          affected.add(row.id)
+          for (const child of children) affected.add(child)
+        }
+        if (this.objHub) {
+          const ids = parsed.flatMap((view) => {
+            const row = this.byRemote(`${machine}/${view.handle}`)
+            return row && auth && row.auth !== auth && row.token_hash === null && row.kind === "agent" ? [row.id] : []
+          })
+          previous = this.changing(ids)
+          this.dropObjectiveMail(ids)
+          if (affected.size) previous.push(...this.objDescendants([...affected]))
+        }
         for (const { row } of moves) this.sql.all(`UPDATE endpoints SET remote = NULL WHERE id = ?`, row.id)
         for (const { row, to, children } of moves) {
           this.sql.all(`UPDATE endpoints SET remote = ? WHERE id = ?`, to, row.id)
@@ -1298,7 +1589,7 @@ export class FederatedCore extends RelayCore {
         const place = this.placer(machine, batch)
         for (const { view, id, before } of batch) {
           const row = before ?? (this.byId(id) as FederatedRow)
-          if (before && view.kind === "agent") this.dropEarlierHolder(before, view.scope.incarnation)
+          if (before && view.kind === "agent" && this.dropEarlierHolder(before, view.scope.incarnation)) replaced.push(id)
           const live = view.presence !== "offline" && view.presence !== "hibernated"
           const next: Partial<FederatedRow> = {
             kind: view.kind,
@@ -1318,6 +1609,31 @@ export class FederatedCore extends RelayCore {
             ...(view.kind === "agent" ? this.scopeColumns(machine, this.followLink(view.scope, followed), row, place(view.handle)) : {}),
           }
           const columns = Object.entries(next).filter(([column, value]) => row[column as keyof FederatedRow] !== value)
+          if (
+            this.objHub &&
+            view.kind === "agent" &&
+            (!before || columns.some(([k]) => ["auth", "incarnation", "parent_ep", "parent_addr", "depth", "tree", "obj_controller", "labels"].includes(k)))
+          )
+            affected.add(id)
+          if (options.chatSources) {
+            if (view.chatSource === undefined) this.sql.all(`DELETE FROM hub_chat_sources WHERE endpoint = ?`, id)
+            else
+              this.sql.all(
+                `INSERT INTO hub_chat_sources (endpoint, machine, binding, link, remote, incarnation, report)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(endpoint) DO UPDATE SET binding = excluded.binding, link = excluded.link, remote = excluded.remote,
+                 incarnation = excluded.incarnation, report = excluded.report
+               WHERE binding != excluded.binding OR link != excluded.link OR remote != excluded.remote
+                 OR incarnation IS NOT excluded.incarnation OR report != excluded.report`,
+                id,
+                machine,
+                options.chatSources.binding,
+                options.chatSources.link,
+                `${machine}/${view.handle}`,
+                next.incarnation ?? null,
+                JSON.stringify(view.chatSource),
+              )
+          }
           const was = renamed.get(id)
           if (!columns.length && was === undefined) continue
           if (columns.length) {
@@ -1333,26 +1649,76 @@ export class FederatedCore extends RelayCore {
           else if (change) changes.push(change)
         }
         if (options.full) {
+          if (options.chatSources) {
+            const reports = this.sql.all<{ endpoint: string; remote: string }>(`SELECT endpoint, remote FROM hub_chat_sources WHERE machine = ?`, machine)
+            for (const report of reports) if (!seen.has(report.remote)) this.sql.all(`DELETE FROM hub_chat_sources WHERE endpoint = ?`, report.endpoint)
+          }
           const missing = this.sql
             .all<FederatedRow>(
-              `SELECT * FROM endpoints INDEXED BY endpoints_remote WHERE remote >= ? AND remote < ? AND token_hash IS NULL AND (connections > 0 OR mirrored_presence = 'hibernated')`,
+              `SELECT * FROM endpoints INDEXED BY endpoints_remote WHERE remote >= ? AND remote < ? AND token_hash IS NULL
+               AND (connections > 0 OR mirrored_presence = 'hibernated' OR wake IS NOT NULL)`,
               ...prefixRange(`${machine}/`),
             )
             .filter((row) => !seen.has(row.remote!))
           for (const row of missing) this.applied(this.applying?.byId.get(row.id) ?? row)
           for (const row of missing) {
             const hibernated = row.mirrored_presence === "hibernated"
-            if (hibernated) this.sql.all(`UPDATE endpoints SET connections = 0, mirrored_presence = 'offline', waking_until = NULL WHERE id = ?`, row.id)
-            else this.sql.all(`UPDATE endpoints SET connections = 0, last_seen = ? WHERE id = ?`, now, row.id)
-            const after = { ...row, connections: 0, ...(hibernated ? { mirrored_presence: "offline" as const, waking_until: null } : { last_seen: now }) }
+            const presence = hibernated || row.connections > 0
+            const wake = row.wake && HOOK_WAKE.test(row.wake) ? row.wake : null
+            if (!presence && wake === row.wake) continue
+            const after = {
+              ...row,
+              connections: 0,
+              wake,
+              last_seen: !hibernated && row.connections > 0 ? now : row.last_seen,
+              ...(hibernated ? { mirrored_presence: "offline" as const, waking_until: null } : {}),
+            }
+            this.sql.all(
+              `UPDATE endpoints SET connections = 0, wake = ?, last_seen = ?, mirrored_presence = ?, waking_until = ? WHERE id = ?`,
+              wake,
+              after.last_seen,
+              after.mirrored_presence,
+              after.waking_until,
+              row.id,
+            )
             this.applied(after)
-            changes.push({ view: this.remoteView(after), added: false, presence: true, status: false })
+            changes.push({ view: this.remoteView(after), added: false, presence, status: false })
           }
         }
       } finally {
         this.applying = null
       }
+      if (this.objHub && affected.size) {
+        if (replaced.length) this.invalidateRoots(replaced)
+        this.changed([...affected], previous)
+      }
       return changes
+    })
+  }
+
+  /** whether this broker keeps inactive agents past the wakeable day */
+  get extendedHistory(): boolean {
+    return this.historicAfterS > LIMITS.listOfflineWithinS
+  }
+
+  /** local rows in the mirror window, live rows and those the link may still need to retire */
+  mirrorCandidates(known?: ReadonlySet<string>, dayOnly = false): EndpointView[] {
+    const now = this.now()
+    this.endExited(now)
+    const seconds = dayOnly ? LIMITS.listOfflineWithinS : Math.max(LIMITS.listOfflineWithinS, this.historicAfterS)
+    const active = Number.isFinite(seconds) ? this.activeSql(now - seconds * 1000) : undefined
+    return this.pass(() => {
+      const rows = this.sql.all<EndpointRow>(
+        `SELECT * FROM endpoints WHERE remote IS NULL AND kind != 'system' AND substr(handle, 1, ${GONE_PREFIX.length}) != '${GONE_PREFIX}'
+         AND (kind = 'human' OR connections > 0 OR wakers > 0 OR waker_left >= ? OR substr(session, 1, 4) = 'sub:'
+              OR ${active?.sql ?? "1"} OR handle IN (SELECT value FROM json_each(?)))
+         ORDER BY kind DESC, handle`,
+        now - LIMITS.restartGraceS * 1000,
+        ...(active?.params ?? []),
+        JSON.stringify(active && known ? [...known] : []),
+      )
+      this.known(rows)
+      return rows.map((row) => this.view(row))
     })
   }
 
@@ -1463,6 +1829,20 @@ export class FederatedCore extends RelayCore {
         if (Object.keys(own).length) this.sql.all(`UPDATE endpoints SET rules = ? WHERE id = ?`, JSON.stringify(own), row.id)
         for (const dir of ["in", "out"] as const) this.needGroups(this.byId(row.id)!, rules[dir])
       }
+      const prior = this.changing([row.id])
+      if (this.objHub) {
+        const owner = this.binder(machine)
+        if (!created && !joined) {
+          this.invalidateRoots([row.id])
+          this.dropObjectiveMail([row.id])
+        }
+        this.sql.all(
+          "UPDATE endpoints SET obj_controller = ?, depth = CASE WHEN ? THEN 0 ELSE depth END WHERE id = ?",
+          owner,
+          created && !fields.parent ? 1 : 0,
+          row.id,
+        )
+      }
       const token = joined ? undefined : `kre_${randomHex(32)}`
       this.sql.all(
         `UPDATE endpoints SET harness = ?, model = ?, cwd = ?, parent = ?, labels = ?, token_hash = ${token ? "?" : "token_hash"}, auth = ?, connections = connections + 1, last_seen = ? WHERE id = ?`,
@@ -1476,6 +1856,7 @@ export class FederatedCore extends RelayCore {
         now,
         row.id,
       )
+      this.changed([row.id], prior)
       this.audit("claim", row.id, null, { handle: row.remote, harness, ...(joined ? { joined: true } : {}) })
       return { endpoint: this.view(this.byId(row.id)!), ...(token ? { token } : {}) }
     })
@@ -1485,13 +1866,17 @@ export class FederatedCore extends RelayCore {
     const row = this.mustEndpoint(endpoint) as FederatedRow
     if (!row.remote || !row.token_hash) throw new RelayError("invalid_params", "only a direct client endpoint can leave")
     if (row.parent_ep !== null && row.linked === null) throw new RelayError("scope_refused", "a spawned worker stays joined while it runs")
-    this.sql.all(
-      `UPDATE endpoints SET session = NULL, token_hash = NULL, depth = CASE WHEN parent_ep IS NULL THEN COALESCE(depth, 0) ELSE depth END, hook_seen = NULL, hook_ended = ?, wake = NULL, hold_ref = NULL WHERE id = ?`,
-      this.now(),
-      endpoint,
-    )
-    this.record("leave", endpoint, null, { handle: row.handle })
-    return this.whoami(endpoint)
+    return this.tx(() => {
+      const prior = this.changing([endpoint])
+      this.sql.all(
+        `UPDATE endpoints SET session = NULL, token_hash = NULL, depth = CASE WHEN parent_ep IS NULL THEN COALESCE(depth, 0) ELSE depth END, hook_seen = NULL, hook_ended = ?, wake = NULL, hold_ref = NULL WHERE id = ?`,
+        this.now(),
+        endpoint,
+      )
+      this.record("leave", endpoint, null, { handle: row.handle })
+      this.changed([endpoint], prior)
+      return this.whoami(endpoint)
+    })
   }
 
   /**
@@ -1501,11 +1886,16 @@ export class FederatedCore extends RelayCore {
   resumeOn(machine: string, token: string, relabel?: (labels: Record<string, string>) => unknown): EndpointView {
     const row = typeof token === "string" ? one<FederatedRow>(this.sql, `SELECT * FROM endpoints WHERE token_hash = ?`, this.hash(token)) : undefined
     if (!row?.remote || machinePart(row.remote) !== machine) throw new RelayError("unauthorized", "unknown resume token")
-    if (!relabel) return this.resume(token)
-    const merged = JSON.stringify(cleanLabels(relabel(JSON.parse(row.labels) as Record<string, string>)))
+    if (this.objHub && row.obj_controller && row.obj_controller !== this.binder(machine)) throw new RelayError("unauthorized", "the claiming member changed")
+    if (!relabel && (!this.objHub || row.obj_controller)) return this.resume(token)
+    const merged = relabel ? JSON.stringify(cleanLabels(relabel(JSON.parse(row.labels) as Record<string, string>))) : row.labels
     return this.tx(() => {
+      const prior = this.changing([row.id])
+      if (this.objHub && !row.obj_controller) this.sql.all("UPDATE endpoints SET obj_controller = ? WHERE id = ?", this.binder(machine), row.id)
       if (merged !== row.labels) this.sql.all(`UPDATE endpoints SET labels = ? WHERE id = ?`, merged, row.id)
-      return this.resume(token)
+      const endpoint = this.resume(token)
+      this.changed([row.id], prior)
+      return endpoint
     })
   }
 
@@ -1611,11 +2001,17 @@ export class FederatedCore extends RelayCore {
    * replies, which askers still look up
    */
   dropMachine(machine: string, options: { queue?: boolean } = {}): number {
+    const ids = this.objHub
+      ? this.sql.all<{ id: string }>("SELECT id FROM endpoints WHERE remote >= ? AND remote < ?", ...prefixRange(`${machine}/`)).map((r) => r.id)
+      : []
+    const before = this.changing(ids)
+    for (const id of ids) this.rememberController(id)
     const rows = this.sql.all<{ id: string; kind: string }>(
       `UPDATE endpoints SET handle = ? || id, remote = NULL, token_hash = NULL, connections = 0 WHERE remote >= ? AND remote < ? RETURNING id, kind`,
       GONE_PREFIX,
       ...prefixRange(`${machine}/`),
     )
+    this.changed(ids, before)
     for (const row of rows) if (row.kind === "agent") this.objReleaseLane(row.id)
     if (options.queue && this.xinbox) {
       this.xfloor()
@@ -1649,11 +2045,22 @@ export class FederatedCore extends RelayCore {
   adoptClaimed(machine: string, endpoint?: string): { seq: number; endpoint: string }[] {
     return this.tx(() => {
       const now = this.now()
+      const ids = this.objHub
+        ? this.sql
+            .all<{ id: string }>(
+              `SELECT id FROM endpoints WHERE remote >= ? AND remote < ? AND token_hash IS NOT NULL AND connections = 0 ${endpoint ? "AND id = ?" : ""}`,
+              ...[...prefixRange(`${machine}/`), ...(endpoint ? [endpoint] : [])],
+            )
+            .map((r) => r.id)
+        : []
+      const prior = this.changing(ids)
       const rows = this.sql.all<{ id: string }>(
         `UPDATE endpoints SET token_hash = NULL, depth = CASE WHEN parent_ep IS NULL THEN COALESCE(depth, 0) ELSE depth END
          WHERE remote >= ? AND remote < ? AND token_hash IS NOT NULL AND connections = 0 ${endpoint ? "AND id = ?" : ""} RETURNING id`,
         ...[...prefixRange(`${machine}/`), ...(endpoint ? [endpoint] : [])],
       )
+      this.changed(ids, prior)
+      this.dropObjectiveMail(ids)
       const adopted: { seq: number; endpoint: string }[] = []
       for (const { id } of rows) {
         const unread = this.sql.all<{ seq: number; message_id: string; expires_at: number }>(
@@ -1899,6 +2306,26 @@ export class FederatedCore extends RelayCore {
     if (!seen || seen.created_at < this.now() - LIMITS.idempotencyS * 1000) return null
     if (seen.payload_hash !== this.forwardHash(params)) throw new RelayError("invalid_params", `client_id ${clientId} was already used for a different message`)
     return { ...(JSON.parse(seen.result) as SendResult), duplicate: true }
+  }
+
+  private objectiveSpace(message: Pick<Envelope, "thread" | "obj">): string | undefined {
+    const item = message.obj?.item ?? (message.thread.startsWith("obj:") ? message.thread.slice(4) : null)
+    return item ? one<{ space: string }>(this.sql, "SELECT space FROM obj_items WHERE id = ?", item)?.space : undefined
+  }
+
+  isObjectiveMessage(message: Pick<Envelope, "thread" | "obj">): boolean {
+    return this.objHub && (!!message.obj || !!this.objectiveSpace(message))
+  }
+
+  canReceiveObjective(id: string, message: Pick<Envelope, "thread" | "obj">): boolean {
+    if (!this.objHub || message.obj?.chat) return true
+    const space = this.objectiveSpace(message)
+    if (!space) return !message.obj
+    if (this.byId(id)?.kind === "human") {
+      const member = this.objController(id)
+      return !!member && !!this.objPrincipal(member) && this.objectives.sees({ principal: member, kind: "member", steward: this.objSteward(member) }, space)
+    }
+    return !!this.objPrincipal(id) && this.objectives.sees({ principal: id, kind: "agent", steward: false }, space)
   }
 
   /** one delivery as the hub pushes it, or null when it is gone, acked or expired */
@@ -2257,11 +2684,11 @@ export class FederatedCore extends RelayCore {
   }
 
   /** when the holder part of a mirrored agent's incarnation moved, drops its xinbox rows and deliveries: they were the earlier holder's */
-  private dropEarlierHolder(row: FederatedRow, incarnation: string | null | undefined): void {
+  private dropEarlierHolder(row: FederatedRow, incarnation: string | null | undefined): boolean {
     const holder = (value: string | null | undefined) => (value?.includes(".") ? value.slice(0, value.indexOf(".")) : null)
     const was = holder(row.incarnation)
     const next = holder(incarnation)
-    if (was === null || next === null || was === next) return
+    if (was === null || next === null || was === next) return false
     let xinbox = 0
     if (this.xinbox) {
       this.xfloor()
@@ -2269,6 +2696,7 @@ export class FederatedCore extends RelayCore {
     }
     const deliveries = this.sql.all(`DELETE FROM deliveries WHERE endpoint = ? RETURNING seq`, row.id).length
     this.audit("mirror_reset", row.id, null, { target: row.remote, xinbox, deliveries })
+    return true
   }
 
   /** keeps the highest xinbox seq as the floor of the next one, before rows are deleted */
@@ -2419,9 +2847,9 @@ export class FederatedCore extends RelayCore {
     return { createdAt, expiresAt }
   }
 
-  private parseView(value: unknown): ParsedView {
+  private parseView(value: unknown, sources: boolean): ParsedView {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new RelayError("invalid_params", "an endpoint is an object")
-    const view = value as Partial<MirrorView>
+    const view = value as Partial<MirrorView> & { chat_source?: unknown }
     if (typeof view.address !== "string") throw new RelayError("invalid_params", "an endpoint needs an address")
     const handle = view.address.slice(view.address.lastIndexOf("/") + 1)
     const kind = view.kind
@@ -2455,7 +2883,7 @@ export class FederatedCore extends RelayCore {
     }
     const leaked = [handle, out.model, out.cwd, out.labels, status?.note, out.scope.title].map((v) => (v ? findSecret(v) : null)).find(Boolean)
     if (leaked) throw new RelayError("secret_refused", `an endpoint looks like it carries a credential (${leaked})`)
-    return out
+    return sources ? { ...out, chatSource: chatReport(view.chat_source, kind, out.scope.incarnation) } : out
   }
 
   private diff(before: FederatedRow | undefined, after: EndpointRow): MirrorChange | null {
@@ -2500,7 +2928,7 @@ export class FederatedCore extends RelayCore {
     const agents = new Map(batch.filter((entry) => entry.view.kind === "agent").map((entry) => [entry.view.handle, entry]))
     const memo = new Map<string, Placement | undefined>()
     const place = (handle: string, trail: string[]): Placement | undefined => {
-      if (trail.includes(handle)) return UNKNOWN
+      if (trail.includes(handle) || trail.length > LIMITS.depthMax) return UNKNOWN
       if (memo.has(handle)) return memo.get(handle)
       const { parent, depth } = agents.get(handle)!.view.scope
       let result: Placement | undefined
@@ -2535,7 +2963,16 @@ export class FederatedCore extends RelayCore {
     }
     const rules = scope.rules !== undefined ? scope.rules : fresh ? null : undefined
     const linked = scope.parentAddr !== undefined ? scope.parentAddr : fresh ? null : row.parent_addr
+    // A discarded loop is still evidence against a root. Only a fresh placement can restore it.
+    const root = scope.parent === null && scope.depth === 0 && scope.parentAddr === null
+    const keep =
+      !fresh &&
+      row.auth === "account+bridge" &&
+      place.depth === 0 &&
+      linked === null &&
+      (scope.incarnation === undefined || scope.incarnation === row.incarnation)
     return {
+      ...(this.objHub ? { obj_controller: root ? this.binder(machine) : keep ? (row.obj_controller ?? null) : null } : {}),
       ...place,
       parent_addr: linked !== null && (place.parent_ep !== null || this.loops(row, linked)) ? null : linked,
       rules: rules === undefined ? row.rules : rules && (rules.in || rules.out) ? JSON.stringify(rules) : null,
@@ -2592,9 +3029,17 @@ export class FederatedCore extends RelayCore {
     return id
   }
 
+  private rememberController(id: string): void {
+    const controller = this.objController(id)
+    if (controller) this.sql.all("UPDATE endpoints SET obj_controller = ? WHERE id = ?", controller, id)
+  }
+
   private retire(id: string): void {
+    const before = this.changing([id])
+    if (this.objHub) this.rememberController(id)
     this.sql.all(`UPDATE endpoints SET handle = ? || id, remote = NULL, token_hash = NULL, connections = 0 WHERE id = ?`, GONE_PREFIX, id)
     this.dropPeek(id)
+    this.changed([id], before)
     if (this.byId(id)?.kind === "agent") this.objReleaseLane(id)
   }
 

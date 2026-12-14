@@ -11,7 +11,7 @@ import { RelayUsage } from "./common"
 setDefaultTimeout(30_000)
 
 const entry = join(import.meta.dir, "cli.ts")
-const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_THREAD_ID|SCP_)/
+const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_THREAD_ID|SCP_)/
 const root = mkdtempSync(join(process.env.HOME!, "autoattr-"))
 const dir = join(root, "relay")
 const project = join(root, "app")

@@ -2,6 +2,7 @@
 
 use scp_cli::fleet::json::Json;
 use scp_cli::spawn::codex_queue::codex_lock_path;
+use scp_cli::spawn::hold::{resume_base, resume_session};
 use scp_cli::spawn::wake::parse_hold_ref;
 use scp_mcp::identity::codex_thread;
 use scp_mcp::ps::Env;
@@ -39,6 +40,31 @@ fn hold_refs_parse_as_spawn_wrote_them_and_rewrite_as_json_stringify_does() {
             }
         }
     }
+}
+
+#[test]
+fn a_kimi_worktree_cannot_be_held_even_if_a_hook_reports_a_session() {
+    for args in [
+        &["kimi", "-w", "wt1", "-p", "hi"][..],
+        &["kimi", "-w=wt1", "-p", "hi"],
+        &["kimi", "--worktree", "wt1", "-p", "hi"],
+        &["kimi", "--worktree=wt1", "-p", "hi"],
+    ] {
+        let command = args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(resume_base(&command, "session_1"), None);
+        assert_eq!(resume_session(&command, Some("session_1")), None);
+    }
+    let conflict = ["kimi", "-w", "wt1", "-S", "s9", "-p", "hi"].map(String::from);
+    assert_eq!(resume_base(&conflict, "session_1"), None);
+}
+
+#[test]
+fn a_kimi_prompt_or_agent_named_like_a_worktree_flag_still_resumes() {
+    let command = ["kimi", "--agent", "-w", "-p", "--worktree=wt1"].map(String::from);
+    assert_eq!(
+        resume_base(&command, "session_1").unwrap(),
+        ["kimi", "-S", "session_1", "-p"]
+    );
 }
 
 #[test]

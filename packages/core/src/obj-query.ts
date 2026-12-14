@@ -14,6 +14,8 @@ export const OBJ_FIELDS = new Set([
   "created_at",
   "updated_at",
   "completed_at",
+  "review",
+  "reviewer",
   "owner",
   "agent",
   "creator",
@@ -70,6 +72,21 @@ export function checkFilter(filter: unknown, maxNodes: number): ObjFilter {
     if ((op === "in" || op === "nin" || op === "has_any" || op === "has_all") && !Array.isArray(o.value))
       throw new RelayError("invalid_params", `${op} takes a list`)
     if (Array.isArray(o.value) && o.value.length > 500) throw new RelayError("too_large", "a filter list has at most 500 values")
+    if (field === "review" || field === "reviewer") {
+      const nullable = field === "reviewer" && (op === "null" || op === "not_null")
+      if (!nullable && !["eq", "neq", "in", "nin"].includes(op)) throw new RelayError("invalid_params", `${field} takes no ${op}`)
+      if (!nullable) {
+        const values = op === "in" || op === "nin" ? (o.value as unknown[]) : [o.value]
+        for (const v of values) {
+          if (
+            field === "review"
+              ? typeof v !== "string" || !["none", "requested", "approved", "changes_requested", "dismissed"].includes(v)
+              : v !== null && (typeof v !== "string" || !v.trim())
+          )
+            throw new RelayError("invalid_params", `invalid ${field} filter value`)
+        }
+      }
+    }
     const cond: ObjCond = { field, op: op as ObjOp }
     if (o.value !== undefined) cond.value = o.value
     return cond

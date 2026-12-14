@@ -238,7 +238,7 @@ describe("the objectives assets binding", () => {
   });
 });
 
-test("the hosted hub restores chat sync only from a negotiated bridge attachment", async () => {
+test("the hosted hub restores chat extensions from the attachment and private chat sources from SQL", async () => {
   mock.module("cloudflare:workers", () => ({
     DurableObject: class {
       constructor(
@@ -285,10 +285,18 @@ test("the hosted hub restores chat sync only from a negotiated bridge attachment
     await hub.webSocketMessage(ws, JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
     return JSON.parse(reply);
   };
-  const hello = await call("hello", { protocol: "scp/1", machine: "desk", bridge: true, objectives: true, chat_sync: true });
+  const hello = await call("hello", { protocol: "scp/1", machine: "desk", bridge: true, objectives: true, chat_sync: true, chat_sources: true });
   const params = { chats: [{ chat: "chat_abcdef", endpoint: "chat-abcdef" }] };
   expect(hello.result.chat_sync).toBe(true);
+  expect(hello.result.chat_sources).toBe(true);
+  const chat_source = { rev: "ad".repeat(16), harness: "claude", modes: ["fork"] };
+  const agent = { address: "local/agent", kind: "agent", incarnation: "holder.0", chat_source };
+  expect(await call("mirror", { endpoints: [agent] })).toMatchObject({ result: { changed: 1 } });
+  expect(attachment.chatSources).toBe(true);
+  expect(JSON.stringify(attachment)).not.toContain(chat_source.rev);
   expect(await call("obj_chat_sync", params)).toMatchObject({ result: { states: ["unknown"] } });
+  expect(db.query("SELECT link, report FROM hub_chat_sources").all()).toEqual([{ link: attachment.id, report: JSON.stringify(chat_source) }]);
+  expect(await call("mirror", { endpoints: [{ ...agent, chat_source: false }] })).toMatchObject({ error: { data: { code: "invalid_params" } } });
   const negotiated = attachment;
   attachment = { ...negotiated };
   delete attachment.grantBinding;

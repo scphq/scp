@@ -7,7 +7,7 @@ use crate::fleet::result_of;
 use crate::{Call, Done, Fail, route, term, usage};
 use scp_core::protocol::{CLI_NAME, PROTOCOL, broker_stopping};
 use scp_mcp::LocalFuture;
-use scp_mcp::client::{CallError, Client, Start, connect_or_start, relay_dir};
+use scp_mcp::client::{CONNECT_BUDGET_MS, CallError, Client, Start, connect_or_start, relay_dir};
 use scp_mcp::identity::{
     codex_shell, codex_thread, detect_harness, harness_variant, labels_for, safe_cwd, session_key,
     short_hostname,
@@ -81,6 +81,7 @@ impl Mode {
 pub struct Plan {
     pub hello: Map<String, Value>,
     pub mode: Mode,
+    pub codex: bool,
     pub harness_pid: Option<i64>,
     pub unread: bool,
     pub shell: i64,
@@ -352,9 +353,8 @@ fn plan_from(
         (None, None) => None,
     };
     let harness_pid = here.own.last().and_then(|key| key_pid(key));
-    let thread = codex_shell(env)
-        .then(|| nonempty(env, "CODEX_THREAD_ID"))
-        .flatten();
+    let codex = codex_shell(env, here.harness.as_deref());
+    let thread = codex.then(|| nonempty(env, "CODEX_THREAD_ID")).flatten();
     let mut lineage = Map::new();
     if !here.keys.is_empty() {
         lineage.insert("lineage".into(), Value::from(here.keys.clone()));
@@ -421,6 +421,7 @@ fn plan_from(
     Ok(Plan {
         hello,
         mode,
+        codex,
         harness_pid,
         unread: here.unread,
         shell,
@@ -489,6 +490,7 @@ fn hub_plan(
     Ok(Plan {
         hello,
         mode,
+        codex: false,
         harness_pid: None,
         unread: false,
         shell,
@@ -507,6 +509,7 @@ pub fn hub_human(parsed: &Parsed, env: &Env) -> Result<Plan, Fail> {
     Ok(Plan {
         hello,
         mode: Mode::Human,
+        codex: false,
         harness_pid: None,
         unread: false,
         shell: 0,
@@ -625,8 +628,7 @@ const LOG_MAX_BYTES: u64 = 1024 * 1024;
 const BUSY: &str = "the relay broker is running but did not accept a connection";
 
 /// the broker for `dir`, started when none runs, except from a codex shell, whose sandbox would hold the daemon too
-pub async fn connect_shell(dir: &str, env: &Env, tool: &str) -> Result<Client, Fail> {
-    let codex = codex_shell(env);
+pub async fn connect_shell(dir: &str, env: &Env, tool: &str, codex: bool) -> Result<Client, Fail> {
     let start: Option<Start> = if codex {
         None
     } else {
@@ -650,11 +652,11 @@ pub async fn open(verb: &str, plan: Plan, env: &Env) -> Result<Opened, Fail> {
     }
     let dir = relay_dir(env).to_string_lossy().into_owned();
     let tool = "the scp MCP tools (relay_*)";
-    let mut client = connect_shell(&dir, env, tool).await?;
+    let mut client = connect_shell(&dir, env, tool, plan.codex).await?;
     let mut answered = client.hello_line(plan.hello.clone()).await;
     if answered.as_ref().is_err_and(CallError::is_broker_stopping) {
         client.close();
-        client = connect_shell(&dir, env, tool).await?;
+        client = connect_shell(&dir, env, tool, plan.codex).await?;
         answered = client.hello_line(plan.hello.clone()).await;
     }
     let hello = match answered {
@@ -712,6 +714,35 @@ pub async fn open(verb: &str, plan: Plan, env: &Env) -> Result<Opened, Fail> {
             found.then_some("lineage")
         }
     };
+    let env = env.clone();
+    let hello_fields = plan.hello;
+    let id = get(&me, "id").cloned();
+    let grant = plan.mode == Mode::Grant;
+    client.reconnect_with(Rc::new(move || {
+        let (dir, env, fields, id) = (dir.clone(), env.clone(), hello_fields.clone(), id.clone());
+        Box::pin(async move {
+            let budget = std::time::Duration::from_millis(CONNECT_BUDGET_MS);
+            tokio::time::timeout(budget, async {
+                let next = connect_shell(&dir, &env, tool, plan.codex)
+                    .await
+                    .map_err(|fail| match fail {
+                        Fail::Call(error) => error,
+                        Fail::Usage(message) => CallError::Io(message),
+                    })?;
+                let reply = next.hello(fields).await?;
+                if get(&reply["endpoint"], "id") != id.as_ref()
+                    || (grant && !truthy(get(&reply, "grant_bound")))
+                {
+                    return Err(CallError::Io(
+                        "the relay broker did not bind the same endpoint on reconnect".into(),
+                    ));
+                }
+                Ok(next)
+            })
+            .await
+            .map_err(|_| CallError::Io("the relay broker did not answer in time".into()))?
+        })
+    }));
     Ok(Opened {
         client,
         broker: get(&hello, "broker").cloned().unwrap_or(Value::Null),
@@ -842,13 +873,13 @@ pub fn probe(args: &[String]) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use scp_core::protocol::BROKER_STOPPING;
     use serde_json::json;
 
     /// a broker's answer to a connection's first request: the refusal, or a bound endpoint
-    fn answer(refusal: Option<&str>) -> Value {
+    pub(crate) fn answer(refusal: Option<&str>) -> Value {
         match refusal {
             Some(refusal) => {
                 let error = json!({ "message": refusal, "data": { "code": "unauthorized" } });
@@ -860,9 +891,24 @@ mod tests {
 
     type Refusals = &'static [&'static str];
 
-    /// `open` as an observing verb of a shell whose process table read failed, against a broker that refuses the hello of its first
-    /// connections `unauthorized` with `refusals`, one each, and binds the next: what `open` gave, and how many connections it made
-    fn opened(name: &str, refusals: Refusals) -> (Result<Value, Fail>, usize) {
+    fn observer() -> Plan {
+        Plan {
+            hello: Map::new(),
+            mode: Mode::Observe,
+            codex: true,
+            harness_pid: None,
+            unread: true,
+            shell: 0,
+            hub: None,
+        }
+    }
+
+    /// Connections start at one. None drops the reply and closes the socket.
+    pub(crate) fn scripted<F: Future>(
+        name: &str,
+        answer: impl Fn(usize, &Value) -> Option<Value> + 'static,
+        run: impl FnOnce(Env) -> F,
+    ) -> (F::Output, Vec<(usize, Value)>) {
         use std::os::unix::fs::DirBuilderExt;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let dir = std::env::temp_dir().join(format!("cli-open-{name}-{}", std::process::id()));
@@ -873,38 +919,241 @@ mod tests {
             ("SCP_DIR".to_owned(), dir.display().to_string()),
             ("SCP_HARNESS".to_owned(), "codex".to_owned()),
         ]);
-        let plan = Plan {
-            hello: Map::new(),
-            mode: Mode::Observe,
-            harness_pid: None,
-            unread: true,
-            shell: 0,
-            hub: None,
-        };
-        let connections = Rc::new(std::cell::Cell::new(0));
-        let counted = connections.clone();
+        let requests = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = requests.clone();
         let socket = scp_mcp::client::socket_path(&dir);
         let gave = block_on(async move {
             let listener = tokio::net::UnixListener::bind(socket).unwrap();
             let broker = tokio::task::spawn_local(async move {
-                let mut kept = Vec::new();
+                let mut at = 0;
+                let answer = Rc::new(answer);
                 while let Ok((stream, _)) = listener.accept().await {
-                    let (read, mut write) = stream.into_split();
-                    let mut hello = String::new();
-                    let _ = BufReader::new(read).read_line(&mut hello).await;
-                    let reply = answer(refusals.get(counted.get()).copied());
-                    counted.set(counted.get() + 1);
-                    let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
-                    kept.push(write);
+                    at += 1;
+                    let (answer, seen) = (answer.clone(), seen.clone());
+                    tokio::task::spawn_local(async move {
+                        let (read, mut write) = stream.into_split();
+                        let mut lines = BufReader::new(read).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let request: Value = serde_json::from_str(&line).unwrap();
+                            seen.borrow_mut().push((at, request.clone()));
+                            let Some(mut reply) = answer(at, &request) else {
+                                break;
+                            };
+                            reply["id"] = request["id"].clone();
+                            let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+                        }
+                    });
                 }
             });
-            let gave = open("whoami", plan, &env).await.map(|bound| bound.me);
+            let gave = run(env).await;
             broker.abort();
             gave
         })
         .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        (gave, connections.get())
+        (gave, requests.take())
+    }
+
+    fn opened(name: &str, refusals: Refusals) -> (Result<Value, Fail>, usize) {
+        let (gave, seen) = scripted(
+            name,
+            move |at, _| Some(answer(refusals.get(at - 1).copied())),
+            |env| async move { open("whoami", observer(), &env).await.map(|bound| bound.me) },
+        );
+        (gave, seen.len())
+    }
+
+    #[test]
+    fn a_lost_read_and_keyed_write_retry_only_that_request_with_the_same_parameters() {
+        let (gave, seen) = scripted(
+            "keyed",
+            |at, request| match (at, request["method"].as_str().unwrap_or_default()) {
+                (_, "hello") => Some(answer(None)),
+                (1, "list") | (2, "obj_create") => None,
+                _ => Some(json!({ "result": { "ok": true } })),
+            },
+            |env| async move {
+                let client = open("list", observer(), &env).await.unwrap().client;
+                client.request("status", json!({})).await?;
+                client.request_line("list", json!({})).await?;
+                let keyed = json!({ "title": "title", "client_id": "one" });
+                client.request("obj_create", keyed).await
+            },
+        );
+        assert_eq!(gave, Ok(json!({ "ok": true })));
+        let methods: Vec<_> = seen
+            .iter()
+            .map(|(at, request)| (*at, request["method"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                (1, "hello"),
+                (1, "status"),
+                (1, "list"),
+                (2, "hello"),
+                (2, "list"),
+                (2, "obj_create"),
+                (3, "hello"),
+                (3, "obj_create"),
+            ]
+        );
+        for (first, next) in [(0, 3), (0, 6), (2, 4), (5, 7)] {
+            assert_eq!(seen[first].1["params"], seen[next].1["params"]);
+        }
+    }
+
+    #[test]
+    fn send_ask_and_reply_each_keep_a_fresh_key_across_a_lost_answer() {
+        let mut keys = HashSet::new();
+        for verb in ["send", "ask", "reply", "send"] {
+            let (gave, seen) = scripted(
+                "message-key",
+                |at, request| match request["method"].as_str() {
+                    Some("hello") => Some(answer(None)),
+                    Some("message") => Some(json!({ "result": { "message": {
+                        "id": "msg_1", "thread": "t", "from": { "address": "local/y" }
+                    } } })),
+                    _ if at == 1 => None,
+                    _ => Some(answer(Some("denied"))),
+                },
+                |env| async move {
+                    let opened = open(verb, observer(), &env).await.unwrap();
+                    let host = crate::Host {
+                        daemon: |_| unreachable!(),
+                        beside: |_| unreachable!(),
+                        hook: |_, _| unreachable!(),
+                        meta: |_| unreachable!(),
+                    };
+                    let target = if verb == "reply" { "msg_1" } else { "y" };
+                    let call = Call {
+                        verb,
+                        parsed: parse_verb(verb, &[target.into(), "hi".into()]).unwrap(),
+                        env: &env,
+                        host: &host,
+                    };
+                    let command = crate::messages::VERBS
+                        .iter()
+                        .find(|v| v.name == verb)
+                        .unwrap();
+                    let crate::Run::Opened(run) = &command.run else {
+                        unreachable!()
+                    };
+                    run(&call, &opened).await
+                },
+            );
+            let denied = CallError::relay("unauthorized", "denied");
+            assert_eq!(gave, Err(Fail::Call(denied)));
+            let writes: Vec<_> = seen
+                .iter()
+                .filter(|(_, req)| matches!(req["method"].as_str(), Some("send" | "ask")))
+                .collect();
+            assert_eq!(writes.len(), 2);
+            assert_eq!(writes[0].1["params"], writes[1].1["params"]);
+            let key = writes[0].1["params"]["client_id"].as_str().unwrap();
+            assert!(!key.is_empty() && keys.insert(key.to_owned()));
+        }
+    }
+
+    #[test]
+    fn shutdown_can_interrupt_an_ask_after_the_send() {
+        for keyed in [false, true] {
+            let (gave, seen) = scripted(
+                "ask",
+                |at, request| {
+                    if at == 1 && request["method"] == "ask" {
+                        return Some(answer(Some(BROKER_STOPPING)));
+                    }
+                    Some(answer(None))
+                },
+                |env| async move {
+                    let client = open("ask", observer(), &env).await.unwrap().client;
+                    let mut params = json!({ "wait_s": 30 });
+                    if keyed {
+                        params["client_id"] = json!("one");
+                    }
+                    client.request("ask", params).await
+                },
+            );
+            if keyed {
+                assert!(gave.is_ok());
+                assert_eq!(seen.len(), 4);
+                assert_eq!(seen[1].1["params"], seen[3].1["params"]);
+            } else {
+                let error = gave.unwrap_err();
+                assert!(error.message().contains("message may have been sent"));
+                assert!(error.message().contains("wait was interrupted"));
+                assert_eq!(seen.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_lost_ack_answer_makes_the_total_unknown() {
+        for lost in [false, true] {
+            let (unknown, seen) = scripted(
+                "ack",
+                move |at, request| match request["method"].as_str() {
+                    Some("hello") => Some(answer(None)),
+                    Some("ack") if at == 1 && lost => None,
+                    Some("ack") if at == 1 => Some(answer(Some(BROKER_STOPPING))),
+                    _ => Some(json!({ "result": { "acked": 0 } })),
+                },
+                |env| async move {
+                    let client = open("ack", observer(), &env).await.unwrap().client;
+                    for seq in [1, 2] {
+                        client
+                            .request_line("ack", json!({ "seqs": [seq] }))
+                            .await
+                            .unwrap();
+                    }
+                    client.lost_ack()
+                },
+            );
+            assert_eq!(unknown, lost);
+            assert_eq!(seen.len(), 5);
+            assert_eq!(seen[1].1["params"], seen[3].1["params"]);
+        }
+    }
+
+    #[test]
+    fn an_unkeyed_write_only_repeats_once_after_a_stopping_refusal() {
+        let cases: [Refusals; 5] = [
+            &["EOF"],
+            &[BROKER_STOPPING, "EOF"],
+            &[BROKER_STOPPING, BROKER_STOPPING],
+            &[BROKER_STOPPING],
+            &["denied"],
+        ];
+        for failures in cases {
+            let (gave, seen) = scripted(
+                "write",
+                move |at, request| {
+                    if request["method"] == "hello" {
+                        return Some(answer(None));
+                    }
+                    match failures.get(at - 1).copied() {
+                        Some("EOF") => None,
+                        message => Some(answer(message)),
+                    }
+                },
+                |env| async move {
+                    let client = open("list", observer(), &env).await.unwrap().client;
+                    client
+                        .request_line("link_accept", json!({ "id": "r" }))
+                        .await
+                },
+            );
+            let attempts = if failures[0] == BROKER_STOPPING { 2 } else { 1 };
+            assert_eq!(seen.len(), attempts * 2);
+            if failures.len() < attempts {
+                assert!(gave.is_ok());
+            } else if failures[attempts - 1] == "EOF" {
+                assert!(gave.unwrap_err().message().contains("outcome is unknown"));
+            } else {
+                assert_eq!(gave.unwrap_err().message(), failures[attempts - 1]);
+            }
+        }
     }
 
     #[test]

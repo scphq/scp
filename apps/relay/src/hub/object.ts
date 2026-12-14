@@ -1,9 +1,11 @@
 import { LIMITS, parseFrame, RelayError, sha256Hex, type Sql, type SqlValue, stripControl } from "@scp-dev/core";
 import {
   type AccountMember,
+  DIRECTORY_MAX,
   emptyHubStats,
   GRAPH_MINUTES,
   type HubConn,
+  type HubDeps,
   type HubLimits,
   type HubSocket,
   parseHubLimits,
@@ -21,6 +23,7 @@ export const HUB_TAG = "hub";
 export const DASH_TAG = "dash";
 const ORG_KEY = "hub:org";
 const JUDGE_KEY = "hub:judge";
+const REVIEW_PROBE_RETRY_MS = 10 * 60_000;
 const HANDLE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 /** the demo relay lifts capacity caps */
@@ -64,7 +67,12 @@ function dashBinding(request: Request): Pick<DashAttachment, "session" | "token"
 function liveDash(sockets: WebSocket[], now: number): { ws: WebSocket; att: DashAttachment | null }[] {
   const out: { ws: WebSocket; att: DashAttachment | null }[] = [];
   for (const ws of sockets) {
-    const att = ws.deserializeAttachment() as DashAttachment | null;
+    let att: DashAttachment | null;
+    try {
+      att = ws.deserializeAttachment() as DashAttachment | null;
+    } catch {
+      continue;
+    }
     if (att?.expires !== undefined && att.expires <= now) {
       try {
         ws.close(4001, "session ended");
@@ -98,17 +106,46 @@ function objCaller(
 }
 
 /** the most members an org's objectives directory lists */
-export const DIRECTORY_MAX = 10_000;
+export { DIRECTORY_MAX };
 
 /** an org's members as objectives names them (`mb_<user id>`, by email, with the org role), read from D1 for each objectives call */
 export async function orgMembers(db: D1Database, handle: string): Promise<AccountMember[]> {
-  const { results } = await db
+  const { results, success } = await db
     .prepare(
-      "SELECT m.user_id AS id, u.email AS name, m.role AS role FROM memberships m JOIN orgs o ON o.id = m.org_id JOIN users u ON u.id = m.user_id WHERE o.handle = ? ORDER BY m.created_at, m.user_id LIMIT ?",
+      "SELECT m.user_id AS id, u.email AS name, m.role AS role, m.created_at AS since FROM memberships m JOIN orgs o ON o.id = m.org_id JOIN users u ON u.id = m.user_id WHERE o.handle = ? ORDER BY m.created_at, m.user_id LIMIT ?",
     )
     .bind(handle, DIRECTORY_MAX)
     .all<AccountMember>();
+  if (!success || results.length >= DIRECTORY_MAX) throw new RelayError("unavailable", "Incomplete objectives directory");
   return results;
+}
+
+/** Prove JSON predicates, trigger abort and rollback before advertising review on this runtime. */
+function supportsReviewGuards(storage: DurableObjectStorage): boolean {
+  const { sql } = storage;
+  let inserting = false;
+  try {
+    sql.exec("DROP TABLE IF EXISTS obj_review_probe");
+    storage.transactionSync(() => {
+      sql.exec("CREATE TABLE obj_review_probe (settings TEXT)");
+      sql.exec(`CREATE TRIGGER obj_review_probe_write BEFORE INSERT ON obj_review_probe
+        WHEN json_valid('{bad') = 0 AND json_valid(NEW.settings)
+          AND json_type(NEW.settings, '$.review') = 'object'
+          AND json_extract(NEW.settings, '$.review.mode') = 'required'
+        BEGIN SELECT RAISE(ABORT, 'review probe refused'); END`);
+      inserting = true;
+      sql.exec("INSERT INTO obj_review_probe VALUES (?)", '{"review":{"mode":"required"}}');
+      throw new Error("review probe passed an unsafe write");
+    });
+  } catch (e) {
+    if (!inserting || !String(e).includes("review probe refused")) return false;
+    try {
+      return !sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'obj_review_probe'").toArray().length;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 /** each socket's hub view, rebuilt from its attachment once per instance */
@@ -153,8 +190,10 @@ const text = (v: unknown, max: number): string | null => (typeof v === "string" 
  * hibernating. Only the Worker reaches it, with the grant and org handle in internal headers.
  */
 export class OrgHub extends DurableObject<Env> {
+  private readonly deps: HubDeps;
   private readonly hub: RelayHub;
   private org: string | null = null;
+  private nextReviewProbe = -Infinity;
   /** the org's judge flag as stored, loaded once */
   private judgeOn: boolean | null = null;
   /** the flag the hub's judge is configured for */
@@ -166,7 +205,7 @@ export class OrgHub extends DurableObject<Env> {
     const sql: Sql = {
       all: <T>(query: string, ...params: SqlValue[]) => storage.exec(query, ...params).toArray() as T[],
     };
-    this.hub = new RelayHub({
+    this.deps = {
       sql,
       hash: sha256Hex,
       transaction: (fn) => ctx.storage.transactionSync(fn),
@@ -195,9 +234,10 @@ export class OrgHub extends DurableObject<Env> {
       objDashboard: (frame, sees, render) => {
         const text = JSON.stringify(frame);
         let sent = false;
+        let failed = false;
         for (const { ws, att } of liveDash(ctx.getWebSockets(DASH_TAG), Date.now())) {
-          if (!att?.obj || !sees({ member: att.obj.member, role: att.obj.role })) continue;
           try {
+            if (!att?.obj || !sees({ member: att.obj.member, role: att.obj.role })) continue;
             if (frame.type === "obj_inbox") {
               if (frame.unread !== att.obj.unread) {
                 ws.serializeAttachment({ ...att, obj: { ...att.obj, unread: frame.unread } });
@@ -215,18 +255,39 @@ export class OrgHub extends DurableObject<Env> {
                 ws.send(JSON.stringify({ type: "obj_inbox", at: new Date().toISOString(), unread }));
               }
             }
-          } catch {}
+          } catch (error) {
+            failed = true;
+            console.log(
+              JSON.stringify({ event: "relay_obj_dashboard_failed", org: this.org, type: frame.type, error: error instanceof Error ? error.name : "error" }),
+            );
+          }
         }
+        if (failed && !sent && frame.type !== "obj_inbox") throw new Error("dashboard delivery failed");
         return sent;
       },
-    });
+    };
+    this.hub = new RelayHub(this.deps);
+  }
+
+  protected reviewProbeNow(): number {
+    return Date.now();
+  }
+
+  private init(user: string): void {
+    const now = this.reviewProbeNow();
+    if (this.deps.reviews !== true && now >= this.nextReviewProbe) {
+      this.nextReviewProbe = now + REVIEW_PROBE_RETRY_MS;
+      if (supportsReviewGuards(this.ctx.storage)) this.hub.enableReviews();
+      else this.deps.reviews = false;
+    }
+    this.hub.init({ user });
   }
 
   /** inits the hub with the stored org handle; false when the object never served a request */
   private async ready(): Promise<boolean> {
     this.org ??= (await this.ctx.storage.get<string>(ORG_KEY)) ?? null;
     if (!this.org) return false;
-    this.hub.init({ user: this.org });
+    this.init(this.org);
     await this.judge();
     return true;
   }
@@ -323,7 +384,14 @@ export class OrgHub extends DurableObject<Env> {
         this.org = org;
       }
       if (!(await this.ready())) return error(404, "not_found", "This org has no hub yet.");
-      if (url.pathname === "/obj/bootstrap" && request.method === "GET") return Response.json(await this.hub.objBootstrap(caller));
+      if (url.pathname === "/obj/bootstrap" && request.method === "GET") {
+        try {
+          return Response.json(await this.hub.objBootstrap(caller));
+        } catch (e) {
+          if (e instanceof RelayError && e.code === "unavailable") return error(503, e.code, e.message);
+          return relayError(e);
+        }
+      }
       if (url.pathname === "/obj/rpc" && request.method === "POST") {
         const parsed = parseFrame(await request.text());
         if ("refusal" in parsed) return Response.json(parsed.refusal);
@@ -356,7 +424,7 @@ export class OrgHub extends DurableObject<Env> {
       await this.ctx.storage.put(ORG_KEY, org);
       this.org = org;
     }
-    this.hub.init({ user: org });
+    this.init(org);
     const judged = request.headers.get(JUDGE_HEADER);
     await this.judge(judged === "1" ? true : judged === "0" ? false : undefined);
     if (route === "ws") {

@@ -6,7 +6,7 @@ import { AGY_UNVERIFIED, agyHookSet, BLOCK_STOP, musePlugin, PUSH_WAIT, mergeHoo
 import { installHooks, mcpInstall } from "./install"
 
 const entry = join(import.meta.dir, "cli.ts")
-const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_THREAD_ID)/
+const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_THREAD_ID)/
 function cleanEnv(extra: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(process.env)) if (value !== undefined && !MARKERS.test(key)) env[key] = value
@@ -20,7 +20,7 @@ describe("swarm hooks install", () => {
     mkdirSync(join(project, ".git"), { recursive: true })
     const env = { HOME: root, CLAUDE_CONFIG_DIR: join(root, ".claude"), CODEX_HOME: join(root, ".codex"), XDG_CONFIG_HOME: join(root, ".config") }
     const lines: string[] = []
-    const install = (options: { harness: string; scope?: string; write?: boolean; blockStop?: boolean }) =>
+    const install = (options: { harness: string; scope?: string; write?: boolean; blockStop?: boolean; pushWait?: number }) =>
       installHooks({ ...options, env, cwd: join(project), out: (line) => lines.push(line) })
     return { root, project, env, lines, install }
   }
@@ -42,6 +42,18 @@ describe("swarm hooks install", () => {
     install({ harness: "opencode", scope: "user" })
     expect(lines.join("\n")).toContain(join(root, ".config", "opencode", "plugin", "scp.ts"))
     expect(existsSync(join(root, ".config"))).toBe(false)
+  })
+
+  test("Kimi installs no worker wait and explains when a held stop works", () => {
+    for (const pushWait of [3600, 15, 0]) {
+      const { lines, install } = setup()
+      install({ harness: "kimi", pushWait, blockStop: true })
+      const text = lines.join("\n")
+      expect(text).toContain(`swarm hook kimi ${BLOCK_STOP}${pushWait ? "" : " --push-wait 0"}"`)
+      expect(text).toContain("Only interactive Kimi sessions continue a held stop, once per turn.")
+      expect(text).toContain("In print mode (kimi -p), Kimi drops a denied stop. Messages arrive with the next prompt.")
+      expect(text).toContain("Kimi stops never wait for running workers. The hook cannot tell the modes apart and a wait would hang kimi -p.")
+    }
   })
 
   test("the per-person Claude install warns when the shared project file already runs the hooks", () => {

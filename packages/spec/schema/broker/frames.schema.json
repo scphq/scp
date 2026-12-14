@@ -636,10 +636,42 @@
             },
             "reason": {
               "type": "string"
+            },
+            "version": {
+              "type": "integer"
+            },
+            "op": {
+              "type": "integer",
+              "minimum": 0
             }
           },
           "required": [
             "code"
+          ],
+          "anyOf": [
+            {
+              "properties": {
+                "code": {
+                  "const": "scope_refused"
+                },
+                "reason": {
+                  "enum": [
+                    "review_ineligible",
+                    "review_stale",
+                    "review_required",
+                    "close_first",
+                    "reopen_first"
+                  ]
+                }
+              }
+            },
+            {
+              "properties": {
+                "code": {
+                  "pattern": "^(?!scope_refused$)"
+                }
+              }
+            }
           ]
         }
       },

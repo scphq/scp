@@ -19,7 +19,10 @@ const SHORT: Record<string, string> = { "claude-code": "claude" }
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "fish"])
 const LABEL_KEY = /^[a-z0-9][a-z0-9._-]{0,31}$/
 
-/** the harness this process runs under, from the markers each harness puts in its children's environment (agy before Claude Code) */
+/**
+ * the harness this process runs under, from the markers each harness puts in its children's environment
+ * (agy before Claude Code, Kimi's last since a harness started from a Kimi shell inherits it)
+ */
 export function detectHarness(env: Env): string | undefined {
   if (env.GROK_SESSION_ID || env.GROK_HOOK_EVENT) return "grok"
   if (env.MUSE_SESSION_ID) return "muse"
@@ -29,6 +32,7 @@ export function detectHarness(env: Env): string | undefined {
   if (env.CODEX_THREAD_ID) return "codex"
   if (inferring(env) && (env.CODEX_SANDBOX || env.CODEX_SANDBOX_NETWORK_DISABLED)) return "codex"
   if (coworkLive(env)) return "claude-code"
+  if (env.KIMI_CODE_SESSION_ID) return "kimi"
   return undefined
 }
 
@@ -38,8 +42,12 @@ const BOUND_HARNESSES: ReadonlySet<string> = new Set(["codex", "codex-desktop", 
 const BINDING_KEY = /^[0-9a-f]{1,128}$/
 const BINDING_PROCESS = /^pid:([1-9][0-9]*):[A-Za-z0-9:-]{1,64}$/
 
-/** whether this shell may recover its hidden codex harness from a shim binding */
-export function codexShell(env: Env): boolean {
+/**
+ * Whether to use Codex shell rules for shim recovery, broker startup and thread forwarding.
+ * `walked` is the nearest harness found by the process walk or a shim binding. T3 Code's label alone leaves the provider unknown.
+ */
+export function codexShell(env: Env, walked?: string): boolean {
+  if (env.KIMI_CODE_SESSION_ID && walked && walked !== T3CODE) return walked === "codex" || walked === "codex-desktop"
   return env.SCP_HARNESS === "codex" || env.SCP_HARNESS === "codex-desktop" || (inferring(env) && detectHarness(env) === "codex")
 }
 
@@ -114,6 +122,8 @@ export function readMuseLaunch(key: string, env: Env, dir?: string): MuseLaunch 
 
 /** a shim binding by launch key, else the first ancestor pid missing from the sandbox's process table */
 export function readShimBinding(env: Env, pid: number, table: PsCommTable | undefined): ShimBinding | undefined {
+  // A Kimi shell can inherit both the Codex launch key and SCP_HARNESS from its parent.
+  if (!table && env.KIMI_CODE_SESSION_ID) return undefined
   const read = (name: string, expectedPid?: number): ShimBinding | undefined => {
     try {
       const binding = JSON.parse(readOwnedFile(join(relayDir(env), "bindings", `${name}.json`))) as ShimBinding
@@ -345,6 +355,8 @@ const HARNESSES = new Set([
   "gemini",
   "gemini-cli",
   "pi-coding-agent",
+  "kimi",
+  "kimi-code",
 ])
 /** where installed tools live: a script from one of these is a program in its own right, possibly a harness, never a helper */
 const INSTALLED =
@@ -375,6 +387,8 @@ const HARNESS_IDS = new Map([
   ["gemini-cli", "gemini"],
   ["pi", "pi"],
   ["pi-coding-agent", "pi"],
+  ["kimi", "kimi"],
+  ["kimi-code", "kimi"],
 ])
 const harnessId = (name: string): string | undefined => HARNESS_IDS.get(name.toLowerCase().replace(/\..*$/, ""))
 
@@ -561,7 +575,7 @@ export function hookHarnessPid(env: Env, harness: string, ppid = process.ppid, p
   return harnessPid(ppid, parentOf)
 }
 
-/** $SCP_HARNESS_PID when it is the parent of the harness process: `swarm agy` and `swarm grok` hold the endpoint across their per-turn harness processes */
+/** $SCP_HARNESS_PID when it is the parent of the harness process: `swarm agy`, `swarm grok` and `swarm kimi` hold the endpoint across their per-turn harness processes */
 export function launcherPid(env: Env, harness: () => number = harnessPid, parentOf = psParent): number | undefined {
   const pid = Number(env.SCP_HARNESS_PID)
   if (!Number.isInteger(pid) || pid <= 1) return undefined
@@ -674,6 +688,7 @@ export function harnessVariant(
 
 export interface IdentityInput {
   stateDir?: string
+  readProcessKey?: (pid: number) => string | undefined
 
   as?: string
   harness?: string
@@ -830,6 +845,8 @@ export function relayIdentity(input: IdentityInput): Claim & { handle: string; h
   const harnessProcess = launched?.launcher ?? own
   const claimed = launched?.launcher ? Number(BINDING_PROCESS.exec(launched.launcher)![1]) : pid
   const env = launched?.session ? { ...input.env, SCP_SESSION: launched.session } : input.env
+  const hint =
+    harness === "claude-code" && input.env.SCP_TRANSPORT !== "cloud" && BINDING_PROCESS.test(harnessProcess) ? input.readProcessKey?.(claimed) : undefined
   const keys = input.lineageOf ? input.lineageOf(claimed) : lineage(claimed, ps() ?? new Map())
   const harnessSession =
     provider === "claude-code"
@@ -856,6 +873,7 @@ export function relayIdentity(input: IdentityInput): Claim & { handle: string; h
     cwd,
     session: threaded ? `${CODEX_THREAD_KEY}${harnessSession}` : sessionKey(env, harnessProcess),
     process: harnessProcess,
+    ...(hint ? { process_key: hint } : {}),
     labels: labelsFor(input.env),
     ...(input.env.SCP_PARENT ? { parent: input.env.SCP_PARENT } : {}),
     ...(under ? { under } : {}),

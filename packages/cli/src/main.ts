@@ -48,11 +48,13 @@ import { type Broker, type BrokerInfo, BrokerRunning, connectBroker, type RelayC
 import {
   type Bound,
   brokerLine,
+  CommandClient,
   localClient,
   startDaemon,
   grantParams,
   type Identity,
   open,
+  openCommand,
   type Opened,
   type Option,
   OPTIONS,
@@ -248,7 +250,8 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
                                                  or --allow its scope is parent.
                                                  The grant is bound to this process, so the harness's MCP server claims it
                                                  without the environment; when the harness exits, the worker goes done and offline.
-                                                 While it runs, your stop hook waits for its next message (hooks install --push-wait);
+                                                 On harnesses that wait for workers, hooks install --push-wait sets the wait for
+                                                 the next worker message. Kimi stops only offer results already available.
                                                  --no-push starts a background worker it never waits on: its messages and handback
                                                  still reach you after your tool calls, with another worker's push, or in your inbox.
                                                  codex gets -c overrides that hand the grant to its scp MCP server
@@ -275,9 +278,10 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
                                                  A codex exec worker runs no stop hook, so a message you send after its last step
                                                  would be lost: spawn resumes its session with it (codex exec resume, by the session
                                                  id its hooks report), at most twice, before the handback.
-                                                 A codex exec, agy -p, grok -p or muse exec worker stays resumable after it exits (wake
+                                                 A codex exec, agy -p, grok -p, kimi -p or muse exec worker stays resumable after it exits (wake
                                                  spawn-resume): spawn holds its endpoint, and each message to it resumes the same
-                                                 session, every run handing back again as a reply. --idle S (default
+                                                 session, every run handing back again as a reply. A kimi worker that opens a worktree
+                                                 (-w/--worktree) runs once because its hooks run in the worktree. --idle S (default
                                                  $SCP_SPAWN_IDLE_AFTER_S or spawn.idle_after_s, else $SCP_IDLE_AFTER_S or
                                                  lifecycle.idle_after_s, else 600 s, when detached, none in the
                                                  foreground; Infinity: until ended; 0: never held) lets it go after S quiet seconds;
@@ -317,6 +321,9 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
                                                  refuses interactive flags and starts only with the scp hooks installed
   ${CLI_NAME} grok [--name N] [--] [grok args...]
                                                  runs grok headless: each new message resumes its session as a turn
+  ${CLI_NAME} kimi [--name N] [--] [kimi args...]
+                                                 runs kimi headless: each new message resumes its session as a turn;
+                                                 starts only with the scp hooks installed
   ${CLI_NAME} t3code [--name N] --thread THREAD [--base-dir DIR]
                                                  wakes a T3 Code thread: each new message starts or steers its turn
   Run from an agent's shell, these launchers and ${CLI_NAME} claude link what they start under that agent by themselves, with the
@@ -336,18 +343,23 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
 
 agent sessions:
   ${CLI_NAME} mcp [--as NAME] [--harness H] [--channels] [--cowork-only]   the MCP shim a harness mounts: relay tools for one agent, never local/
-  ${CLI_NAME} mcp install --harness claude|codex|opencode|grok|muse|agy [--as NAME]   prints the command that mounts it
-  ${CLI_NAME} hooks install --harness claude|codex|opencode|agy|muse [--scope project|user|local] [--write]
+  ${CLI_NAME} mcp install --harness claude|codex|opencode|grok|muse|agy|kimi [--as NAME]   prints the command that mounts it
+  ${CLI_NAME} hooks install --harness claude|codex|opencode|agy|muse|kimi [--scope project|user|local] [--write]
         [--block-stop-on-unread] [--push-wait S] prints the hooks and their file; --write merges them in (with a backup); claude
-                                                 defaults to local (.claude/settings.local.json), muse to user, the others to project.
-                                                 They report activity and hand the model new messages after tools and with prompts;
+                                                 defaults to local (.claude/settings.local.json), muse and kimi to user, the others to project.
+                                                 They report activity and hand the model new messages after tools and with prompts
+                                                 (with prompts only for kimi);
                                                  a stop names each unanswered request once and is held while a require_reply request
                                                  waits; --block-stop-on-unread also holds it while messages are unread (3 times a session).
                                                  While workers you started with ${CLI_NAME} spawn (not --no-push) run, a stop of claude,
                                                  codex, grok or muse waits up to --push-wait S (default 600) for their next message
                                                  or handback and continues with it, at most 20 times a prompt; a prompt you type ends
                                                  the wait. On by default, since spawning is explicit; 0 turns it off, and
-                                                 $SCP_PUSH_WAIT=S lowers it for one session (0 opts out)
+                                                 $SCP_PUSH_WAIT=S lowers it for one session (0 opts out).
+                                                 Only interactive Kimi sessions continue a held stop, once per turn.
+                                                 In print mode (kimi -p), Kimi drops a denied stop. Messages arrive with the next prompt.
+                                                 Kimi stops never wait for running workers. The hook cannot tell the modes apart
+                                                 and a wait would hang kimi -p.
   ${CLI_NAME} setup [--cowork] [--write] [--no-hooks] [--block-stop-on-unread] [--undo] [--bin PATH] [--engine auto|ts|native]
                                                  mounts the shim and installs the hooks (--no-hooks: the shim only) in every installed
                                                  harness at user scope; prints the plan, --write applies it, --undo removes what it added
@@ -361,6 +373,7 @@ agent sessions:
   A Claude Code subagent's hooks give it a child endpoint, <session handle>-<short type>-<first 4 of its id>, whose messages
   reach it after its tools; its shell is the session's, so it acts as that child with --as.
   Grok runs the Claude Code hooks, labelled grok; Muse takes them as a plugin; Codex runs new hooks after /hooks review.
+  Kimi takes hooks only in the user config.toml. Messages arrive with prompts and, in interactive sessions, at stops.
   ${CLI_NAME} claude [--name N | --as N] [--] [claude args...]   start Claude Code with the scp channel loaded, so peer messages wake
                                                  it while idle (claude --dangerously-load-development-channels server:scp; SCP_NAME=N)
   --channels pushes messages into a Claude Code that ${CLI_NAME} claude started; setup mounts claude's shim with it.
@@ -826,7 +839,7 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
   if (verb === "muse") return (await import("./muse")).museCommand(rest)
   if (verb === "t3code") return (await import("./t3code")).t3codeCommand(rest, process.env, cwd)
   if (verb === "opencode") return (await import("./opencode")).opencodeCommand(rest, process.env, undefined, cwd)
-  if (verb === "agy" || verb === "grok") return (await import("./resume")).resumeCommand(verb, rest, process.env, cwd)
+  if (verb === "agy" || verb === "grok" || verb === "kimi") return (await import("./resume")).resumeCommand(verb, rest, process.env, cwd)
   if (verb === "spawn") {
     const { splitSpawn, spawnCommand } = await import("./spawn")
     const { flags } = splitSpawn(rest)
@@ -883,7 +896,8 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
       positionals,
     )
   if (verb === "hooks") {
-    if (positionals[0] !== "install" || positionals.length > 1) throw new RelayUsage(`${CLI_NAME} hooks takes install --harness claude|codex|opencode|agy|muse`)
+    if (positionals[0] !== "install" || positionals.length > 1)
+      throw new RelayUsage(`${CLI_NAME} hooks takes install --harness claude|codex|opencode|agy|muse|kimi`)
     if (values.write && values.print) throw new RelayUsage("--print and --write: pick one")
     return (await import("./install")).installHooks({
       harness: values.harness as string | undefined,
@@ -947,21 +961,14 @@ async function openAdoptHuman(cwd: string, values: Identity): Promise<Opened> {
   }
   if (values.machine !== undefined) throw new RelayUsage("--machine names the machine of the cloud transport: add --cloud")
   const dir = relayDir()
-  const client = await connectBroker(dir, () => startDaemon(dir))
-  try {
-    const hello = await client.hello({ human: true, tty: true, cwd, brief: true })
-    return { client, me: hello.endpoint, broker: hello.broker, where: brokerLine(hello.broker), bound: "human" }
-  } catch (error) {
-    client.close()
-    throw error
-  }
+  const { client, hello } = await openCommand(() => connectBroker(dir, () => startDaemon(dir)), { human: true, tty: true, cwd, brief: true })
+  return { client, me: hello.endpoint, broker: hello.broker, where: brokerLine(hello.broker), bound: "human" }
 }
 
 async function cloudStatus() {
   const dir = relayDir()
-  const client = await connectBroker(dir, () => startDaemon(dir))
+  const { client } = await openCommand(() => connectBroker(dir, () => startDaemon(dir)), { observe: true })
   try {
-    await client.hello({ observe: true })
     return await client.request<{ enabled: boolean }>("cloud_status")
   } finally {
     client.close()
@@ -971,11 +978,10 @@ async function cloudStatus() {
 /** asks the broker to link again with the cloud config and credential on disk, starting one when none runs; a broker that cannot take the config restarts */
 async function relinkBroker() {
   const dir = relayDir()
-  const client = await connectBroker(dir, () => startDaemon(dir))
+  const opened = await openCommand(() => connectBroker(dir, () => startDaemon(dir)), { observe: true })
+  const { client } = opened
   let result: { enabled: boolean; restarting?: boolean }
-  let pid: number
   try {
-    pid = (await client.hello({ observe: true })).broker.pid
     result = await client.request<{ enabled: boolean; restarting?: boolean }>("bridge_relink")
   } catch (error) {
     if (error instanceof RelayError && error.code === "method_not_found") return cloudStatus()
@@ -984,7 +990,7 @@ async function relinkBroker() {
     client.close()
   }
   if (!result.restarting) return result
-  await (await import("./daemon")).exited(pid)
+  await (await import("./daemon")).exited(opened.hello.broker.pid)
   return cloudStatus()
 }
 
@@ -1032,7 +1038,7 @@ export function rootReach(error: unknown, me: EndpointView | null | undefined, b
   return new RelayError(error.code, `${error.message}\n${hint}`, error.retryAfterS, error.detail)
 }
 
-async function runVerb(
+export async function runVerb(
   { client, me, broker, where, bound, harnessPid, capabilities, objPageMax: pageMax }: Opened,
   verb: string,
   values: Partial<Record<Option, string | boolean | string[]>>,
@@ -1234,6 +1240,7 @@ async function runVerb(
       const replyTo = values["reply-to"] ? ((await lookup(client, values["reply-to"] as string, true))?.id ?? values["reply-to"]) : undefined
       const params = {
         to,
+        client_id: randomUUID(),
         body: await readBody(text),
         ...(replyTo ? { reply_to: replyTo, kind: "reply" } : {}),
         ...(values.thread ? { thread: values.thread } : {}),
@@ -1273,6 +1280,7 @@ async function runVerb(
       if (!message) throw new RelayUsage(`no message ${id} was delivered to you or sits in a thread you are in; ${CLI_NAME} send writes to an agent`)
       const result = await client.request<SendResult>("send", {
         to: message.from.address,
+        client_id: randomUUID(),
         body: await readBody(text),
         kind: "reply",
         reply_to: message.id,
@@ -1322,11 +1330,11 @@ async function runVerb(
       const usage = `${CLI_NAME} ack takes message ids or seq numbers, or --all`
       if (values.all ? positionals.length : !positionals.length) throw new RelayUsage(usage)
       if (positionals.some((word) => !/^\d+$/.test(word) && !/^msg_\S+$/.test(word) && !MESSAGE_REF.test(word))) throw new RelayUsage(usage)
-      const result = { acked: 0 }
+      let total = 0
       const resolved: { id: string; short: string; from: string }[] = []
       const ack = async (seqs: number[]) => {
         for (let i = 0; i < seqs.length; i += LIMITS.inboxPage)
-          result.acked += (await client.request<{ acked: number }>("ack", { seqs: seqs.slice(i, i + LIMITS.inboxPage) })).acked
+          total += (await client.request<{ acked: number }>("ack", { seqs: seqs.slice(i, i + LIMITS.inboxPage) })).acked
       }
       if (values.all) {
         for (let page = 0; page < ACK_ALL_PAGES; page++) {
@@ -1345,8 +1353,12 @@ async function runVerb(
         }
         await ack(seqs)
       }
-      if (asJson) json({ ...result, ...(resolved.length ? { messages: resolved } : {}) })
-      else out([`${result.acked} acked`, ...resolved.map((m) => `  ${m.short} from ${m.from} (${m.id})`)].join("\n"))
+      const acked = client instanceof CommandClient && client.lostAck ? null : total
+      if (asJson) json({ acked, ...(resolved.length ? { messages: resolved } : {}) })
+      else {
+        const count = acked === null ? "acked (count unknown after retry)" : `${acked} acked`
+        out([count, ...resolved.map((m) => `  ${m.short} from ${m.from} (${m.id})`)].join("\n"))
+      }
       return 0
     }
     case "status": {

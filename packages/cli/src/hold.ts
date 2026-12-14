@@ -3,8 +3,9 @@ import { randomBytes, randomUUID } from "node:crypto"
 import { closeSync, openSync, statSync, writeSync } from "node:fs"
 import { basename, isAbsolute } from "node:path"
 import { Writable } from "node:stream"
-import { connectBroker, type RelayClient, relayDir } from "@scp-dev/broker"
+import { BrokerUnavailable, connectBroker, type RelayClient, relayDir } from "@scp-dev/broker"
 import {
+  brokerStopping,
   type Claim,
   CLI_NAME,
   type EndpointView,
@@ -17,7 +18,7 @@ import {
   validHandle,
   wrapMessage,
 } from "@scp-dev/core"
-import { RelayUsage } from "./common"
+import { connectWithin, RelayUsage } from "./common"
 import { labelsFor, processKey } from "./identity"
 import { linkedHandbackBody } from "./remote-spawn"
 import { resumeLaunch } from "./resume"
@@ -30,7 +31,7 @@ type Env = Record<string, string | undefined>
 export const SPAWN_IDLE_S = 600
 
 /** the harnesses whose headless session spawn resumes */
-export type Resumable = "codex" | "agy" | "grok" | "muse"
+export type Resumable = "codex" | "agy" | "grok" | "muse" | "kimi"
 
 /**
  * a durable spawn's hibernation ref: the harness, its session, the directory it runs in, the resumed run's words before its prompt (which
@@ -62,18 +63,31 @@ export function idleSeconds(value: string): number {
 export function resumable(command: string[]): Resumable | undefined {
   const program = command[programAt(command)]
   const name = program === undefined ? "" : basename(program)
-  return name === "codex" || name === "agy" || name === "grok" || name === "muse" ? name : undefined
+  return name === "codex" || name === "agy" || name === "grok" || name === "muse" || name === "kimi" ? name : undefined
 }
 
-/** a headless agy or grok command (a prompt flag, no `--`) as its launch reads it, with the words before its arguments */
-function headless(harness: "agy" | "grok", command: string[], uuid?: () => string) {
+function parsedLaunch(harness: "agy" | "grok" | "kimi", command: string[], uuid?: () => string) {
   const at = programAt(command)
   try {
     const launch = resumeLaunch(harness, ["--", ...command.slice(at + 1)], {}, uuid)
-    return launch.first && !launch.base.includes("--") ? { prefix: command.slice(0, at + 1), launch } : undefined
+    const worktree = harness === "kimi" && launch.opening.some((flag, i) => i % 2 === 0 && (flag === "-w" || flag === "--worktree"))
+    return { prefix: command.slice(0, at + 1), launch, worktree }
   } catch {
     return undefined
   }
+}
+
+export function kimiWorktree(command: string[]): boolean {
+  return resumable(command) === "kimi" && parsedLaunch("kimi", command)?.worktree === true
+}
+
+/**
+ * a headless agy, grok or kimi command (a prompt flag, no `--` and not a kimi worktree) as its launch reads it,
+ * with the words before its arguments
+ */
+function headless(harness: "agy" | "grok" | "kimi", command: string[], uuid?: () => string) {
+  const found = parsedLaunch(harness, command, uuid)
+  return found?.launch.first && !found.launch.base.includes("--") && !found.worktree ? found : undefined
 }
 
 /**
@@ -88,16 +102,24 @@ export function firstRun(command: string[], uuid: () => string = randomUUID): { 
   return { command: [...found.prefix, ...found.launch.first!], session: found.launch.id }
 }
 
-/** the session a resumed run of `command` names: codex's from its hooks or its output, agy's from the conversation file, grok's and muse's the one it was given */
+/**
+ * the session a resumed run of `command` names: codex's from its hooks or its output, agy's and kimi's from the file their hooks report it in,
+ * grok's and muse's the one it was given
+ */
 export function resumeSession(command: string[], session: string | null | undefined): string | undefined {
-  if (resumable(command) === "agy") session ??= headless("agy", command)?.launch.id
+  const harness = resumable(command)
+  if (harness === "kimi") {
+    const found = headless(harness, command)
+    if (!found) return undefined
+    session ??= found.launch.id
+  } else if (harness === "agy") session ??= headless(harness, command)?.launch.id
   return session && SESSION.test(session) ? session : undefined
 }
 
 /**
  * a resumed run's words before its prompt, which goes last: `codex exec [opts] resume [opts] <session>`, `agy [args] --conversation <id> -p`,
  * `grok [args] --resume <id> -p` (its messaging allow rules added at launch, as for any headless grok, so they stay out of a durable ref),
- * `muse [opts] exec [opts] --session-id <id>`; undefined for any other command, an ephemeral codex, a muse without a session log, or one that
+ * `kimi [args] -S <id> -p`, `muse [opts] exec [opts] --session-id <id>`; undefined for any other command, an ephemeral codex, a muse without a session log, or one that
  * is not headless
  */
 export function resumeBase(command: string[], session: string): string[] | undefined {
@@ -105,10 +127,10 @@ export function resumeBase(command: string[], session: string): string[] | undef
   const harness = resumable(command)
   if (harness === "codex") return resumeArgv(command, session, "")?.slice(0, -1)
   if (harness === "muse") return museResumeBase(command, session)
-  if (harness !== "agy" && harness !== "grok") return undefined
+  if (harness !== "agy" && harness !== "grok" && harness !== "kimi") return undefined
   const found = headless(harness, command)
   if (!found) return undefined
-  const conversation = harness === "agy" ? ["--conversation", session] : ["--resume", session]
+  const conversation = [harness === "agy" ? "--conversation" : harness === "kimi" ? "-S" : "--resume", session]
   return [...found.prefix, ...found.launch.base, ...conversation, "-p"]
 }
 
@@ -136,7 +158,7 @@ export function parseHoldRef(text: string | undefined): HoldRef | undefined {
   const ref = value as Partial<HoldRef> | null
   if (!ref || typeof ref !== "object") return undefined
   const { harness, session, cwd, argv, idle_s, parent } = ref
-  if (harness !== "codex" && harness !== "agy" && harness !== "grok" && harness !== "muse") return undefined
+  if (harness !== "codex" && harness !== "agy" && harness !== "grok" && harness !== "muse" && harness !== "kimi") return undefined
   if (typeof session !== "string" || !SESSION.test(session) || typeof cwd !== "string" || !isAbsolute(cwd)) return undefined
   if (!Array.isArray(argv) || !argv.length || !argv.every((word) => typeof word === "string") || resumable(argv) !== harness) return undefined
   if (idle_s !== null && (typeof idle_s !== "number" || !(idle_s > 0))) return undefined
@@ -153,34 +175,44 @@ export interface Held {
   token?: string
 }
 
-/**
- * claims the worker's endpoint and holds it with wake `spawn-resume`, durably with `durable` when the broker can (else held plainly, said in a
- * note); undefined, with a note, when the claim or the wake fails
- */
+const RECLAIM_MS = 10_000
+const RECLAIM_PAUSE_MS = 250
+
+/** Reclaim with the same grant or ticket. A resumed connection alone cannot install a durable wake. */
 export async function holdEndpoint(
   claim: Claim & { handle: string },
   durable: ((endpoint: EndpointView) => string | undefined) | undefined,
   log: (line: string) => void,
 ): Promise<Held | undefined> {
-  let client: RelayClient | undefined
-  try {
-    client = await connectBroker(relayDir())
-    const { endpoint: claimed, token } = await client.hello({ claim })
-    const endpoint = claimed!
+  const dir = relayDir()
+  const deadline = Date.now() + RECLAIM_MS
+  const install = async (client: RelayClient) => {
+    const { endpoint, token } = await client.hello({ claim })
+    if (!endpoint) throw new RelayError("unauthorized", "the claim returned no endpoint")
     let kept = durable?.(endpoint)
     try {
       await client.request("wake", { via: "spawn-resume", ...(kept ? { ref: kept } : {}) })
     } catch (error) {
       if (!kept || !(error instanceof RelayError) || error.code === "unauthorized") throw error
-      log(`${CLI_NAME} spawn: ${claim.handle} is held, not durably: ${error.message}`)
-      kept = undefined
       await client.request("wake", { via: "spawn-resume" })
+      kept = undefined
+      log(`${CLI_NAME} spawn: ${claim.handle} is held, not durably: ${error.message}`)
     }
     return { client, endpoint, ...(kept ? { durable: kept } : {}), ...(token ? { token } : {}) }
-  } catch (error) {
-    client?.close()
-    log(`${CLI_NAME} spawn: ${claim.handle} cannot be held for a resume: ${error instanceof Error ? error.message : String(error)}`)
-    return undefined
+  }
+  for (;;) {
+    const left = deadline - Date.now()
+    try {
+      return await connectWithin(left, () => connectBroker(dir, undefined, left), install)
+    } catch (error) {
+      const waiting = claim.ticket && error instanceof RelayError && error.code === "unavailable"
+      const lost = error instanceof RelayError ? brokerStopping(error) : !(error instanceof BrokerUnavailable && error.sandboxed)
+      if ((!waiting && !lost) || Date.now() + RECLAIM_PAUSE_MS >= deadline) {
+        log(`${CLI_NAME} spawn: ${claim.handle} cannot be held for a resume: ${error instanceof Error ? error.message : String(error)}`)
+        return undefined
+      }
+      await new Promise((resolve) => setTimeout(resolve, RECLAIM_PAUSE_MS))
+    }
   }
 }
 
@@ -270,8 +302,6 @@ function sink(): Writable {
 
 /** the decline the built-in waker prints for a ref it cannot resume */
 const UNRESUMABLE = JSON.stringify({ declined: "unresumable" })
-/** how long the runner tries to take the endpoint back, while the spawn that hibernated it lets go */
-const RECLAIM_MS = 10_000
 
 /**
  * `swarm spawn-wake`, the broker's built-in `spawn` waker: reads the wake request (SPEC section 19.2) on stdin and starts a detached runner that
@@ -347,7 +377,6 @@ async function wakeRunner(env: Env): Promise<number> {
     return 1
   }
   const session = randomBytes(16).toString("hex")
-  let held: Held | undefined
   let failure = `${address} could not be taken back`
   const claim = {
     handle,
@@ -358,14 +387,11 @@ async function wakeRunner(env: Env): Promise<number> {
     exact: true,
     ticket,
   }
-  for (const deadline = Date.now() + RECLAIM_MS; !held && Date.now() < deadline; ) {
-    held = await holdEndpoint(
-      claim,
-      () => JSON.stringify(ref),
-      (line) => (failure = line),
-    )
-    if (!held) await new Promise((resolve) => setTimeout(resolve, 250))
-  }
+  const held = await holdEndpoint(
+    claim,
+    () => JSON.stringify(ref),
+    (line) => (failure = line),
+  )
   if (!held) {
     reply({ error: failure })
     return 1
@@ -407,21 +433,15 @@ async function wakeRunner(env: Env): Promise<number> {
         })
         const code = Math.min(run.code, 255)
         const woke = wokeBy(messages)
-        const handBack = async (client: RelayClient) => {
-          if (parent)
-            await client.request("send", {
+        const message = parent
+          ? {
               to: parent,
-              kind: "message",
               body: linkedHandbackBody(held.endpoint.address, code, harnessOutput(run), stderrOutput(run)),
               ...(woke ? { reply_to: woke } : {}),
-            })
-          await client.request("status", { state: "done", note: `exited ${code}` })
-        }
+            }
+          : undefined
         try {
-          await handBack(held.client).catch(async (error: unknown) => {
-            if (!spare || !held.client.closed) throw error
-            await handBack(spare)
-          })
+          await handBack(held.client, spare, code, message)
         } catch (error) {
           note(`${CLI_NAME} spawn-wake: could not hand ${handle}'s result back: ${error instanceof Error ? error.message : String(error)}`)
         }
@@ -432,6 +452,20 @@ async function wakeRunner(env: Env): Promise<number> {
     spare?.close()
   }
   return 0
+}
+
+export async function handBack(held: RelayClient, spare: RelayClient | undefined, code: number, message?: { to: string; body: string; reply_to?: string }) {
+  const send = message && { ...message, kind: "message", client_id: randomUUID() }
+  const finish = async (client: RelayClient) => {
+    if (send) await client.request("send", send)
+    await client.request("status", { state: "done", note: `exited ${code}` })
+  }
+  try {
+    await finish(held)
+  } catch (error) {
+    if (!spare || !held.closed) throw error
+    await finish(spare)
+  }
 }
 
 /**

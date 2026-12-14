@@ -1302,6 +1302,37 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_written_before_the_broker_closed_is_still_read() {
+        let (stream, mut broker) = UnixStream::pair().unwrap();
+        let mut rpc = Rpc {
+            reader: BufReader::new(stream),
+            deadline: Deadline::new(now() + 5000, false),
+        };
+        let reply = r#"{"jsonrpc":"2.0","id":2,"result":{"stdout":"started"}}"#;
+        writeln!(broker, "{reply}").unwrap();
+        drop(broker);
+
+        assert_eq!(rpc.response(2, false).unwrap()["stdout"], "started");
+    }
+
+    #[test]
+    fn process_frame_stays_legacy_only() {
+        let proc = super::process::Proc {
+            pid: 42,
+            ppid: 2,
+            start: Some("Mon-Jan-1-00:00:00-2024".into()),
+            args: "agent".into(),
+            comm: "agent".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(proc).unwrap(),
+            serde_json::json!({
+                "pid":42, "ppid":2, "start":"Mon-Jan-1-00:00:00-2024", "args":"agent", "comm":"agent"
+            })
+        );
+    }
+
+    #[test]
     fn a_started_broker_keeps_the_native_mode_and_store() {
         for key in ["SCP_NATIVE", "SCP_SWARM_BIN", "SCP_STORE"] {
             assert!(DAEMON_ENV.contains(&key), "{key}");

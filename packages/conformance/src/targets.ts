@@ -3,9 +3,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Subprocess } from "bun";
 import type { XAllow, XLimits } from "@scp-dev/core";
-import type { HubWakeOptions } from "@scp-dev/hub";
+import type { HubRole, HubWakeOptions } from "@scp-dev/hub";
 import { DockerTarget } from "./docker-target";
 import { containerImage, hostedConformance, postgresServer, relayBinary, selectedTargets } from "./environment";
+import type { ReviewFixture } from "./objectives/review-fixtures";
 export { DockerTarget } from "./docker-target";
 
 export type ContactOp = "invite" | "accept" | "decline" | "revoke" | "block" | "update";
@@ -248,6 +249,12 @@ export class ProcessTarget implements Target {
       ]),
     );
     return { token: output.token as string, credentialId: output.credential_id as string };
+  }
+  async membership(account: string, member: string, role: HubRole | null) {
+    await this.tsAdmin({ action: "membership", account, member, role });
+  }
+  async seedReview(account: string, fixture: ReviewFixture) {
+    await this.tsAdmin({ action: "seed-review", account, fixture });
   }
   async revoke(credentialId: string) {
     if (this.docker) return this.docker.revoke(credentialId);
