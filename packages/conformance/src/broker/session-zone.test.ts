@@ -705,26 +705,94 @@ brokerSuite("broker session zone", (start) => {
     });
   }
 
-  test("a literal hook can change its session on a lone endpoint with or without a tool connection", async () => {
-    const { b } = observation();
-    for (const connected of [false, true]) {
+  for (const secondHook of [false, true]) {
+    test(`a literal startup cannot give a shifted MCP the old hook's name ${secondHook ? "after another hook" : "immediately"}`, async () => {
+      const { a, b, second } = observation();
       const broker = await start();
-      if (connected) await broker.agent("coordinator", "claude-code", { instance }, claim(b, "other"));
-      const owner = await broker.hook({ handle: "coordinator", ...claim(b, null) });
-      const id = owner.hello.endpoint!.id;
-      for (const session_id of ["other", harness]) {
-        await owner.request("event", { kind: "stop", session_id, transcript_path: `/work/${session_id}.jsonl` });
+      const old = await broker.hook({ handle: "coordinator", ...claim(b, "other") });
+      const id = old.hello.endpoint!.id;
+      await old.request("event", { kind: "stop", session_id: "other", transcript_path: "/work/other.jsonl" });
+      await broker.closeWires();
+      await broker.target.stop();
+      database(broker, (db) => {
+        db.query("UPDATE endpoints SET created_at = ?, process_key = NULL WHERE id = ?").run(second * 1000 - 1, id);
+      });
+      await broker.target.start();
+      const owner = await broker.hook({ handle: "coordinator", ...claim(b, harness) });
+      expect(owner.hello.endpoint!.id).toBe(id);
+      await owner.request("event", { kind: "session_start", summary: "startup", session_id: harness, transcript_path: `/work/${harness}.jsonl` });
+      await owner.close();
+      if (secondHook) {
+        const next = await broker.hook({ handle: "coordinator", ...claim(b, harness) });
+        expect(next.hello.endpoint!.id).toBe(id);
+        await next.request("event", { kind: "tool", session_id: harness });
+        await next.close();
       }
+      const agent = await broker.agent("tool", "claude-code", { instance }, claim(a, harness));
+      expect(agent.id).not.toBe(id);
       await broker.target.stop();
       database(broker, (db) => {
         history(db);
-        expect(stored(db, id)).toMatchObject({
-          connections: connected ? 1 : 0,
-          harness_session: harness,
-          harness_transcript: `/work/${harness}.jsonl`,
-        });
+        expect(stored(db, id)).toMatchObject({ ...literal(b), harness_session: "other", harness_transcript: "/work/other.jsonl", token_hash: null });
+        expect(stored(db, agent.id)).toMatchObject({ ...literal(a), surface: harness, token_hash: expect.any(String) });
       });
-    }
+    });
+  }
+
+  test("a missed clear keeps a live MCP's session and token until a sourced start", async () => {
+    const { b } = observation();
+    const broker = await start();
+    const agent = await broker.agent("coordinator", "claude-code", { instance }, claim(b, "other"));
+    const old = await broker.hook({ handle: "coordinator", ...claim(b, "other") });
+    await old.request("event", { kind: "stop", session_id: "other", transcript_path: "/work/other.jsonl" });
+    const owner = await broker.hook({ handle: "coordinator", ...claim(b, harness) });
+    expect(owner.hello.endpoint!.id).toBe(agent.id);
+    await owner.request("event", { kind: "tool", summary: "clear", session_id: harness, transcript_path: `/work/${harness}.jsonl` });
+    await owner.request("event", { kind: "stop", session_id: harness });
+    await broker.target.stop();
+    database(broker, (db) => {
+      history(db);
+      expect(stored(db, agent.id)).toMatchObject({ connections: 1, harness_session: "other", harness_transcript: "/work/other.jsonl" });
+    });
+    await broker.closeWires();
+    await broker.target.start();
+    expect((await resume(broker, agent.hello.token!, { instance, harness_session: "other" })).endpoint.id).toBe(agent.id);
+    const next = await broker.hook({ handle: "coordinator", ...claim(b, harness) });
+    await next.request("event", { kind: "session_start", summary: "clear", session_id: harness, transcript_path: `/work/${harness}.jsonl` });
+    await broker.target.stop();
+    database(broker, (db) => {
+      history(db);
+      expect(stored(db, agent.id)).toMatchObject({ connections: 1, harness_session: harness, harness_transcript: `/work/${harness}.jsonl` });
+    });
+  });
+
+  for (const summary of ["clear", "resume", "compact"]) {
+    test(`a literal ${summary} updates the split hook for discovery and resume by id`, async () => {
+      const { broker, human, wire, id, survivor, b } = await held(start, { hookId: "other" });
+      const owner = await broker.hook({ handle: "coordinator", ...claim(b, harness) });
+      expect(owner.hello.endpoint!.id).toBe(survivor);
+      await owner.request("event", { kind: "session_start", summary, session_id: harness, transcript_path: `/work/${harness}.jsonl` });
+      expect(await wire.request("whoami")).toMatchObject({ id, address: tool, wake });
+      for (const rows of await discovery(human)) expect(rows.find((e) => e.address === hook)).toMatchObject({ wake_note: "split", wake_on: tool });
+      await owner.request("event", { kind: "session_end" });
+      await owner.close();
+      const next = await broker.hook({ handle: "fresh", ...claim(`pid:${process.ppid}:next`, harness) });
+      expect(next.hello.endpoint).toMatchObject({ id: survivor, address: hook });
+      await broker.target.stop();
+      database(broker, (db) => {
+        history(db);
+        expect(stored(db, survivor)).toMatchObject({ harness_session: harness, harness_transcript: `/work/${harness}.jsonl`, token_hash: null });
+      });
+    });
+  }
+
+  test("an OpenCode plugin can switch sessions on ordinary events", async () => {
+    const broker = await start();
+    const owner = await broker.hook({ handle: "coordinator", harness: "opencode", ...claim(observation().b, null) });
+    await owner.request("event", { kind: "session_start", summary: "startup", session_id: "first" });
+    await owner.request("event", { kind: "stop", session_id: "second" });
+    await broker.target.stop();
+    expect(database(broker, (db) => stored(db, owner.hello.endpoint!.id))).toMatchObject({ harness_session: "second" });
   });
 
   test("joining a resumed split by a third spelling requires the session id", async () => {

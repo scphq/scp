@@ -1438,31 +1438,6 @@ impl Core {
         Ok(rows)
     }
 
-    // A literal hook must not create the matching session ids needed by a later repair.
-    pub(crate) async fn preserve_hook_session(
-        &self,
-        row: &Row,
-        reported: &str,
-    ) -> Result<bool, RpcError> {
-        if text(row, "harness_session").is_none_or(|id| id.is_empty() || id == reported)
-            || tool_holder(row)
-            || !session_candidate(row)
-        {
-            return Ok(false);
-        }
-        let key = text(row, "process").unwrap_or_default();
-        let Some(pid) = start_key::full_pid(key).filter(|_| plausible_start(key, None)) else {
-            return Ok(false);
-        };
-        let rows = self.session_cohort(key, Some(pid)).await?;
-        Ok(rows.iter().any(|other| {
-            session_candidate(other)
-                && text(other, "process").is_some_and(|p| {
-                    p != key && plausible_start(p, crate::procs::sample(pid).as_ref())
-                })
-        }))
-    }
-
     async fn session_holders(&self, key: &str) -> Result<Vec<String>, RpcError> {
         Ok(self.store.all(
             "SELECT id FROM endpoints WHERE session = ? AND substr(handle,1,6) != '_gone_' AND substr(handle,1,5) != 'gone:'",

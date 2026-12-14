@@ -1681,11 +1681,11 @@ function zone() {
       () => live,
       (probe) => core.claim({ ...shifted(process, id), join_only: true }, { transient: true, probe }),
     )
-  const stop = (id: string, process: string, session_id: string) =>
+  const report = (id: string, process: string, session_id: string, kind = "stop", summary?: string) =>
     core.sessionOperation(
       () => live,
       (probe) => {
-        core.event(id, { kind: "stop", session_id, transcript_path: `/work/${session_id}.jsonl` }, { transient: true, process, probe })
+        core.event(id, { kind, summary, session_id, transcript_path: `/work/${session_id}.jsonl` }, { transient: true, process, probe })
         return { endpoint: core.whoami(id) }
       },
     )
@@ -1709,7 +1709,7 @@ function zone() {
     aliases: state.aliases(),
     audit: sql.all("SELECT * FROM audit ORDER BY id"),
   })
-  return { ...state, live, host, open, pair, contact, joinOnly, stop, history }
+  return { ...state, live, host, open, pair, contact, joinOnly, report, history }
 }
 
 function resumedPair(spelling = west) {
@@ -2103,17 +2103,17 @@ test("zone resumed pair refuses a stale key even with a matching caller session"
 })
 
 test("zone resumed pair waits for a matching event when the hook omits its harness session", () => {
-  const { a, b, contact, stop, aliases } = resumedPair()
+  const { a, b, contact, report, aliases } = resumedPair()
   const hello = contact()
   expect(hello.endpoint.id).toBe(b)
   expect(hello.merge).toBeUndefined()
   expect(aliases()).toEqual([])
-  expect(stop(b, west, "one").merge).toMatchObject({ retired: a, survivor: b })
+  expect(report(b, west, "one").merge).toMatchObject({ retired: a, survivor: b })
 })
 
 for (const age of ["before", "at"]) {
   test(`zone a literal hook cannot replace a conflicting session for a later repair when created ${age} process start`, () => {
-    const { core, open, sql, stop, contact, history } = zone()
+    const { core, open, sql, report, contact, history } = zone()
     const created = age === "before" ? startMs - 1 : startMs
     const { a } = open("harness")
     const b = core.joinSession({ handle: "coordinator", ...shifted(west) }, "coordinator").id
@@ -2121,7 +2121,7 @@ for (const age of ["before", "at"]) {
     sql.all("UPDATE endpoints SET created_at = ?, harness_session = 'other', harness_transcript = '/work/other.jsonl' WHERE id = ?", created, b)
     const before = history()
     expect(contact(west, "harness").endpoint.id).toBe(b)
-    expect(stop(b, west, "harness").merge).toBeUndefined()
+    report(b, west, "harness")
     const afterEvent = history()
     const next = contact(west, "harness")
     expect(next.endpoint.id).toBe(b)
@@ -2139,11 +2139,49 @@ test("zone a conflicting session end still releases the hook without replacing i
   expect(row(b)).toMatchObject({ session: null, hook_ended: clock.now, hook_seen: null, harness_session: "one", harness_transcript: "/work/one.jsonl" })
 })
 
-test("zone a literal hook can change its session without another plausible spelling", () => {
+for (const secondHook of [false, true]) {
+  test(`zone a literal startup cannot give a shifted MCP the old hook's name ${secondHook ? "after another hook" : "immediately"}`, () => {
+    const { contact, report, open, row, sql, aliases } = zone()
+    const b = contact(west, "other").endpoint.id
+    report(b, west, "other")
+    sql.all("UPDATE endpoints SET created_at = ?, process_key = NULL WHERE id = ?", startMs - 1, b)
+    expect(contact(west, "harness").endpoint.id).toBe(b)
+    report(b, west, "harness", "session_start", "startup")
+    if (secondHook) {
+      expect(contact(west, "harness").endpoint.id).toBe(b)
+      report(b, west, "harness", "tool")
+    }
+    const { a } = open("harness")
+    expect(a).not.toBe(b)
+    expect(row(a)).toMatchObject({ process: east, surface: "harness", token_hash: expect.any(String) })
+    expect(row(b)).toMatchObject({ process: west, harness_session: "other", harness_transcript: "/work/other.jsonl", token_hash: null })
+    expect(aliases()).toEqual([])
+    expect(sql.all("SELECT id FROM audit WHERE event = 'merge'")).toEqual([])
+  })
+}
+
+test("zone a missed clear leaves the old session on a live MCP until a sourced start", () => {
+  const { open, report, row, contact, history, core } = zone()
+  const { a } = open("other")
+  report(a, east, "other")
+  const before = history()
+  for (const kind of ["tool", "stop"]) {
+    expect(contact(east, "harness").endpoint.id).toBe(a)
+    report(a, east, "harness", kind, kind === "tool" ? "clear" : undefined)
+  }
+  expect(history()).toEqual(before)
+  expect(core.objLocalSource(a)).toMatchObject({ session: "other", transcript: "/work/other.jsonl" })
+  const token = row(a).token_hash
+  report(a, east, "other", "session_end")
+  report(a, east, "harness", "session_start", "resume")
+  expect(row(a)).toMatchObject({ harness_session: "harness", harness_transcript: "/work/harness.jsonl", token_hash: token })
+})
+
+test("zone only a sourced start replaces a lone hook's id even with an implausible spelling nearby", () => {
   for (const other of [undefined, "pid:42:Mon-Jan-1-02:00:07-2024"]) {
-    const { contact, stop, row, sql } = zone()
+    const { contact, report, row, sql } = zone()
     const b = contact().endpoint.id
-    stop(b, west, "other")
+    report(b, west, "other")
     if (other)
       sql.all(
         `INSERT INTO endpoints (id,handle,kind,harness,process,session_key,created_at)
@@ -2152,22 +2190,57 @@ test("zone a literal hook can change its session without another plausible spell
         other,
         startMs,
       )
-    expect(stop(b, west, "harness").merge).toBeUndefined()
+    for (const summary of [undefined, "startup", "unknown"]) {
+      report(b, west, "harness", "session_start", summary)
+      expect(row(b)).toMatchObject({ harness_session: "other", harness_transcript: "/work/other.jsonl" })
+    }
+    report(b, west, "harness", "session_start", "clear")
     expect(row(b)).toMatchObject({ harness_session: "harness", harness_transcript: "/work/harness.jsonl" })
   }
 })
 
-test("zone a literal hook on a tool holder can change its session even with another spelling", () => {
+for (const source of ["clear", "resume", "compact"]) {
+  test(`zone a literal ${source} updates the split hook for discovery and resume by id`, () => {
+    const { core, live, pair, sql, contact, report, row, aliases } = zone()
+    const { a, b } = pair()
+    sql.all("UPDATE endpoints SET harness_session = 'other', harness_transcript = '/work/other.jsonl' WHERE id = ?", b)
+    const token = row(a).token_hash
+    expect(contact(west, "one").endpoint.id).toBe(b)
+    expect(report(b, west, "one", "session_start", source).merge).toBeUndefined()
+    expect(core.objLocalSource(b)).toMatchObject({ session: "one", transcript: "/work/one.jsonl" })
+    for (const views of [core.list({}, live), core.peers(core.humanId(), {}, live)])
+      expect(views.find((view) => view.address === "local/coordinator")).toMatchObject({ wake_note: "split", wake_on: "local/tool" })
+    report(b, west, "one", "session_end")
+    const next = core.claim({ handle: "fresh", ...shifted("pid:43:next", "one") }, { transient: true })
+    expect(next.endpoint).toMatchObject({ id: b, address: "local/coordinator" })
+    expect(row(a).token_hash).toBe(token)
+    expect(aliases()).toEqual([])
+  })
+}
+
+test("zone a literal hook needs a sourced start even with a token or a counted connection alone", () => {
   for (const connected of [true, false]) {
-    const { core, live, pair, stop, row, sql } = zone()
+    const { core, live, pair, report, row, sql } = zone()
     const { a } = pair()
     if (connected) sql.all("UPDATE endpoints SET token_hash = NULL WHERE id = ?", a)
     else {
       core.disconnect(a)
       live.clear()
     }
-    expect(stop(a, east, "other").merge).toBeUndefined()
+    report(a, east, "other")
+    expect(row(a).harness_session).toBe("one")
+    report(a, east, "other", "session_start", "clear")
     expect(row(a)).toMatchObject({ harness_session: "other", harness_transcript: "/work/other.jsonl" })
+  }
+})
+
+test("an OpenCode plugin can switch sessions on startup and ordinary events", () => {
+  const { core, row } = setup()
+  const { id } = core.claim({ ...hook, harness: "opencode" }, { transient: true }).endpoint
+  for (const session_id of ["first", "second", "third"]) {
+    const event = session_id === "third" ? { kind: "stop" } : { kind: "session_start", summary: "startup" }
+    core.event(id, { ...event, session_id }, { transient: true, process: processKey })
+    expect(row(id).harness_session).toBe(session_id)
   }
 })
 

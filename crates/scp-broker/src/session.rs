@@ -1443,7 +1443,7 @@ impl Core {
                 &[SqlValue::Int(activity - self.cap("activityKeep", 5000))],
             )
             .await?;
-        let mut me = self.must_endpoint(id).await?;
+        let me = self.must_endpoint(id).await?;
         let mut own = self.holds(&me, &hook).await?;
         let reported = params
             .get("session_id")
@@ -1492,15 +1492,6 @@ impl Core {
             self.settle(id).await?;
             self.turn_runs(id).await?;
         }
-        // holds can move the binding from a dead process.
-        if own
-            && hook.transient
-            && reported.is_some()
-            && text(&me, "process").is_some()
-            && !self.hook_owns(&me, hook.process.as_deref())
-        {
-            me = self.must_endpoint(id).await?;
-        }
         if own
             && agent.is_none()
             && let Some(session) = reported
@@ -1510,7 +1501,12 @@ impl Core {
             } else if kind == "session_end" {
                 self.finish_stop(&me, StopSignal::End(session)).await?;
             }
-            if !self.preserve_hook_session(&me, session).await? {
+            let session_change = kind == "session_start"
+                && matches!(summary.as_deref(), Some("clear" | "resume" | "compact"));
+            if text(&me, "harness") != Some("claude-code")
+                || text(&me, "harness_session").is_none_or(|id| id.is_empty() || id == session)
+                || session_change
+            {
                 let transcript = params
                     .get("transcript_path")
                     .and_then(Value::as_str)

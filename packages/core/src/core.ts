@@ -2855,16 +2855,6 @@ export class RelayCore {
     return rows.filter(candidate)
   }
 
-  // A literal hook must not create the matching session ids needed by a later repair.
-  private preserveHookSession(row: EndpointRow, reported: string, probe?: SessionProbe): boolean {
-    if (!row.harness_session || row.harness_session === reported || toolHolder(row) || !candidate(row)) return false
-    const pid = processPid(row.process)
-    if (!pid) return false
-    const observed = this.observeProcess?.(pid, "match") ?? undefined
-    const rows = probe?.attempt?.evidence?.rows ?? this.processRows(pid).filter(candidate)
-    return rows.some((other) => other.process !== row.process && plausible(other.process, observed))
-  }
-
   private cohort(process: string, live: Map<string, SessionPresence>): EndpointRow[] {
     const rows = this.sql.all<EndpointRow>(`SELECT * FROM endpoints WHERE process = ? AND harness = 'claude-code' AND kind = 'agent'`, process)
     for (const row of rows) {
@@ -6419,7 +6409,8 @@ export class RelayCore {
     if (own && !agent && eventSession) {
       if (params.kind === "session_end" || (params.kind === "stop" && params.stop_hook_active === true))
         this.finishStop(current, { kind: params.kind, session: eventSession })
-      if (!this.preserveHookSession(current, eventSession, options.probe)) {
+      const sessionChange = params.kind === "session_start" && (summary === "clear" || summary === "resume" || summary === "compact")
+      if (current.harness !== "claude-code" || !current.harness_session || current.harness_session === eventSession || sessionChange) {
         this.sql.all(
           `UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?`,
           eventSession,
