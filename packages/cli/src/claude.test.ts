@@ -223,6 +223,14 @@ describe("swarm claude", () => {
     // a full id with no recorded mount at all is a fresh session
     await claudeCommand(["--bg", "--resume", "0d0d0d0d-1111-4000-8000-000000000000"], caller, () => {}, f.home, { out: () => {} })
     expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead" })
+    // a record that exists but cannot be read, as while a rename rewrites it, is no absent record: the resume stops
+    for (const [short, text] of [
+      ["0c0c0c0c", ""],
+      ["0b0b0b0b", '{"mcpServers": {"scp": {"env"'],
+    ] as const) {
+      writeFileSync(join(bgDir(caller), `${short}.json`), text)
+      for (const target of [`${short}-1111-4000-8000-000000000000`, short]) await stops(target)
+    }
     // a listing that fails stops the resume rather than giving it the caller's mount: no JSON list, or a list with an unsuccessful exit
     writeFileSync(join(f.home, "agents.status"), "1")
     // a full id with no recorded mount stops too: the listing, not the records, says which session it is

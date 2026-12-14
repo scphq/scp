@@ -227,16 +227,32 @@ function priorMount(args: string[], env: Env, bin: string): Mount | undefined {
   return undefined
 }
 
-/** the scp mount variables recorded for the background session `short` */
+/**
+ * the scp mount variables recorded for the background session `short`: none when no record exists; throws when one exists but cannot be read, as while
+ * a rename rewrites it
+ */
 function recordedMount(env: Env, short: string): Mount | undefined {
+  const unreadable = () =>
+    new Error(
+      `${CLI_NAME} claude: cannot tell which background session --resume names (the background session record ${short}.json cannot be read), so it is not resumed under this shell's name and grant`,
+    )
+  let text: string
   try {
-    const vars = JSON.parse(readFileSync(join(bgDir(env), `${short}.json`), "utf8"))?.mcpServers?.scp?.env
-    if (!vars || typeof vars !== "object") return undefined
-    const of = (key: string) => (typeof vars[key] === "string" ? (vars[key] as string) : "")
-    return { SCP_NAME: of("SCP_NAME"), SCP_GRANT: of("SCP_GRANT"), SCP_UNDER: of("SCP_UNDER"), SCP_ROOT: of("SCP_ROOT") }
-  } catch {
-    return undefined
+    text = readFileSync(join(bgDir(env), `${short}.json`), "utf8")
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+    throw unreadable()
   }
+  let vars: unknown
+  try {
+    vars = JSON.parse(text)?.mcpServers?.scp?.env
+  } catch {
+    vars = undefined
+  }
+  if (!vars || typeof vars !== "object") throw unreadable()
+  const record = vars as Record<string, unknown>
+  const of = (key: string) => (typeof record[key] === "string" ? (record[key] as string) : "")
+  return { SCP_NAME: of("SCP_NAME"), SCP_GRANT: of("SCP_GRANT"), SCP_UNDER: of("SCP_UNDER"), SCP_ROOT: of("SCP_ROOT") }
 }
 
 /** whether claude's options resume or continue a stored session */

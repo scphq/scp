@@ -481,43 +481,49 @@ fn prior_mount(
     let Some(target) = resume_target(args) else {
         return Ok(None);
     };
-    let short = match resumed_session(args) {
-        _ if short_id(&target) => Some(target),
-        Some(session) => match short_of(&session)?.filter(|short| short_id(short)) {
-            None if recorded_mount(env, &session[..8].to_ascii_lowercase()).is_some() => {
-                return Err(format!(
-                    "claude agents --json --all does not list {session}, and a background session recorded here as {} may be it",
-                    session[..8].to_ascii_lowercase()
-                ));
-            }
-            short => short,
-        },
-        None => None,
+    if short_id(&target) {
+        return recorded_mount(env, &target);
+    }
+    let Some(session) = resumed_session(args) else {
+        return Ok(None);
     };
-    Ok(short.and_then(|short| recorded_mount(env, &short)))
+    if let Some(short) = short_of(&session)?.filter(|short| short_id(short)) {
+        return recorded_mount(env, &short);
+    }
+    let prefix = session[..8].to_ascii_lowercase();
+    match recorded_mount(env, &prefix)? {
+        Some(_) => Err(format!(
+            "claude agents --json --all does not list {session}, and a background session recorded here as {prefix} may be it"
+        )),
+        None => Ok(None),
+    }
 }
 
-/// the scp mount variables recorded for the background session `short`
-fn recorded_mount(env: &Env, short: &str) -> Option<[(&'static str, String); 4]> {
-    let bytes = std::fs::read(bg_dir(env).join(format!("{short}.json"))).ok()?;
-    let config = Json::parse(String::from_utf8_lossy(&bytes).as_bytes())?;
-    let vars = config
-        .get("mcpServers")?
-        .get("scp")?
-        .get("env")
-        .filter(|vars| matches!(vars, Json::Obj(_) | Json::Arr(_)))?;
+/// the scp mount variables recorded for the background session `short`: none when no record exists, Err when one exists but cannot
+/// be read, as while a rename rewrites it
+fn recorded_mount(env: &Env, short: &str) -> Result<Option<[(&'static str, String); 4]>, String> {
+    let unreadable = || format!("the background session record {short}.json cannot be read");
+    let bytes = match std::fs::read(bg_dir(env).join(format!("{short}.json"))) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(unreadable()),
+    };
+    let vars = Json::parse(String::from_utf8_lossy(&bytes).as_bytes())
+        .and_then(|config| config.get("mcpServers")?.get("scp")?.get("env").cloned())
+        .filter(|vars| matches!(vars, Json::Obj(_) | Json::Arr(_)))
+        .ok_or_else(unreadable)?;
     let of = |key: &str| {
         vars.get(key)
             .and_then(Json::as_str)
             .unwrap_or("")
             .to_owned()
     };
-    Some([
+    Ok(Some([
         ("SCP_NAME", of("SCP_NAME")),
         ("SCP_GRANT", of("SCP_GRANT")),
         ("SCP_UNDER", of("SCP_UNDER")),
         ("SCP_ROOT", of("SCP_ROOT")),
-    ])
+    ]))
 }
 
 /// whether claude's options resume or continue a stored session
@@ -1261,6 +1267,22 @@ mod tests {
             Ok(None),
             "a full id with no recorded mount at all is a fresh session"
         );
+        // a record that exists but cannot be read, as while a rename rewrites it, is no absent record: the resume stops
+        for (short, text) in [
+            ("0c0c0c0c", ""),
+            ("0b0b0b0b", r#"{"mcpServers": {"scp": {"env""#),
+        ] {
+            std::fs::write(bg_dir(&env).join(format!("{short}.json")), text).unwrap();
+            for target in [
+                format!("{short}-1111-4000-8000-000000000000"),
+                short.to_owned(),
+            ] {
+                assert!(
+                    prior_mount(&w(&["--resume", &target]), &marked, listed).is_err(),
+                    "{target} with {text:?} recorded"
+                );
+            }
+        }
         assert!(
             prior_mount(&w(&["--resume", "0f0f0f0f"]), &marked, |_| Err(
                 "unused".into()
