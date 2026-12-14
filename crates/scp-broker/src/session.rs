@@ -1511,6 +1511,11 @@ impl Core {
                     &[sv(session), opt(transcript.map(str::to_owned)), sv(id)],
                 )
                 .await?;
+            if text(&me, "harness_session") != Some(session)
+                || text(&me, "harness_transcript") != transcript
+            {
+                self.bridge_source_changed(id);
+            }
         }
         if kind == "session_end" {
             if own {

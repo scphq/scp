@@ -13,75 +13,20 @@
  * target name; without one the TypeScript broker.
  */
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { ObjectivesClient, type ObjItemView } from "@scp-dev/core";
-import { ensureBuilt } from "../../../cli/src/testing/fixtures";
-import { BrokerTarget } from "../broker/target";
-import { BrokerWire } from "../broker/wire";
-import { objProviderSecret, objProviderUrl, objTargets, objToken, objUrl } from "../environment";
+import { newId, type ObjectivesClient, type ObjItemView, type ObjRecord } from "@scp-dev/core";
 import { externalCases } from "./external-cases";
 import { removedCases } from "./removed-cases";
-import { startReferenceProvider } from "./reference-provider";
+import { type Connection, connectTarget, HUMAN, targets } from "./targets";
 
 setDefaultTimeout(30_000);
-const targets = (objTargets ?? "broker,broker-provider,provider").split(",").filter(Boolean);
-const cleanups: (() => Promise<void> | void)[] = [];
+let connection: Connection | undefined;
 afterEach(async () => {
-  for (const fn of cleanups.splice(0).reverse()) await fn();
+  await connection?.close();
 });
 
-const HUMAN = { principal: "ep_conformance_human", kind: "human", name: "human", steward: true, read_only: false };
-
-/** the optional parts the last connected implementation serves (SPEC 21.11) */
-let parts: string[] = [];
-
-/** a client of a fresh implementation; every space it creates is new to it */
-async function connect(target: string): Promise<ObjectivesClient> {
-  const [kind, engine = "ts"] = target.split(":") as [string, string?];
-  if (kind === "broker" || kind === "broker-provider") {
-    ensureBuilt();
-    const broker = new BrokerTarget(engine);
-    if (kind === "broker-provider") {
-      const provider = startReferenceProvider({ secret: `ref-${crypto.randomUUID()}` });
-      cleanups.push(() => provider.stop());
-      broker.env.SCP_OBJECTIVES_URL = provider.url;
-      broker.env.SCP_OBJECTIVES_REF_SECRET = provider.secret;
-      broker.env.SCP_OBJECTIVES_SECRET_ENV = "SCP_OBJECTIVES_REF_SECRET";
-    }
-    await broker.start();
-    cleanups.push(() => broker.stop());
-    const wire = await BrokerWire.connect(broker.socket);
-    cleanups.push(() => wire.close());
-    const hello = (await wire.hello({ human: true, tty: true })) as { capabilities: string[] };
-    parts = hello.capabilities.filter((c) => c.startsWith("objectives."));
-    return new ObjectivesClient((method, params) => wire.request(method, params, { unchecked: true }));
-  }
-  if (target === "provider" || target === "provider-url") {
-    const own = target === "provider" ? startReferenceProvider({ secret: `ref-${crypto.randomUUID()}` }) : null;
-    if (own) cleanups.push(() => own.stop());
-    const url = own?.url ?? objProviderUrl!;
-    const secret = own?.secret ?? objProviderSecret!;
-    const caps = (await (await fetch(`${url}/capabilities`, { headers: { authorization: `Bearer ${secret}` } })).json()) as { capabilities?: string[] };
-    parts = caps.capabilities ?? [];
-    let id = 0;
-    return new ObjectivesClient(async (method, params) => {
-      const res = await fetch(`${url}/rpc`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${secret}`, "content-type": "application/json", "x-scp-obj-caller": JSON.stringify(HUMAN) },
-        body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
-      });
-      const body = (await res.json()) as { result?: unknown; error?: { message: string; data?: { code?: string } } };
-      if (body.error) throw Object.assign(new Error(body.error.message), { code: body.error.data?.code });
-      return body.result;
-    });
-  }
-  if (target === "url") {
-    const boot = (await (await fetch(`${objUrl}/v1/obj/bootstrap`, { headers: { authorization: `Bearer ${objToken}` } })).json()) as {
-      capabilities?: string[];
-    };
-    parts = boot.capabilities ?? [];
-    return ObjectivesClient.http({ base: objUrl!, token: objToken! });
-  }
-  throw new Error(`unknown objectives target ${target}`);
+async function connect(target: string) {
+  connection = await connectTarget(target);
+  return connection.client;
 }
 
 const code = async (p: Promise<unknown>): Promise<string> => {
@@ -103,6 +48,58 @@ async function space(client: ObjectivesClient) {
 
 for (const target of targets) {
   describe(`portable objectives [${target}]`, () => {
+    if (target === "provider" || target === "provider-url")
+      test("replaying obj_ask_sent keeps the mapping and deadline and never reopens an answered ask", async () => {
+        let now = Date.now();
+        connection = await connectTarget(target, false, () => now);
+        if (!connection.parts.includes("objectives.ask")) return;
+        const { client: c, db } = connection;
+        const provider = connection.host!();
+        const system = { ...HUMAN, principal: "system", name: "host" };
+        const agent = newId("ep");
+        await provider.syncPrincipals([
+          { id: HUMAN.principal, kind: HUMAN.kind, name: HUMAN.name, address: "local/", steward: true },
+          { id: agent, kind: "agent", name: "worker", address: "local/worker", steward: false },
+        ]);
+        const s = await space(c);
+        await c.spaceMember({ space: s.address, principal: agent, role: "member" });
+        const { id: item } = await c.create({ space: s.address, kind: "issue", title: "work", agent });
+        const { ask } = await c.ask(item, "ready?");
+        const message = newId("msg");
+        const report = { comment: ask.id, message, to: agent };
+        const sent = () => provider.call(system, "obj_ask_sent", report);
+        const answer = (from: string, body: string) => provider.call(system, "obj_answered", { message, from, body });
+        const answers = async () => {
+          const replies: ObjRecord[] = [];
+          let cursor: string | null = null;
+          do {
+            const page = await c.records("comment", { item }, { cursor });
+            replies.push(...page.records.filter((r) => r.kind === "answer"));
+            cursor = page.cursor;
+          } while (cursor);
+          return replies;
+        };
+
+        // The binding exposes answers but no registration deadline.
+        const registrations = () => db?.query("SELECT message, comment, target, expires_at FROM obj_asks").all();
+        await sent();
+        const original = registrations();
+        if (target === "provider") expect(original).toEqual([{ message, comment: ask.id, target: agent, expires_at: now + 7 * 86_400_000 }]);
+        now += 86_400_000;
+        await sent();
+        if (target === "provider") expect(registrations()).toEqual(original);
+        await answer(HUMAN.principal, "wrong target");
+        expect(await answers()).toEqual([]);
+        await answer(agent, "yes");
+        const first = await answers();
+        expect(first).toHaveLength(1);
+        expect(first[0]).toMatchObject({ reply_to: ask.id, author: agent, body: "yes" });
+        await sent();
+        if (target === "provider") expect(registrations()).toEqual([]);
+        await answer(agent, "second");
+        expect(await answers()).toEqual(first);
+      });
+
     test("a space gets its key and default states, and items get short ids, addresses and a project path", async () => {
       const c = await connect(target);
       const s = await space(c);
@@ -252,7 +249,7 @@ for (const target of targets) {
 
     test("saved views, the my view and the decision queue", async () => {
       const c = await connect(target);
-      if (!parts.includes("objectives.views")) return;
+      if (!connection!.parts.includes("objectives.views")) return;
       const s = await space(c);
       const a = await c.create({ space: s.address, kind: "issue", title: "mine", state: "in_review" });
       await c.create({ space: s.address, kind: "issue", title: "other", state: "done" });

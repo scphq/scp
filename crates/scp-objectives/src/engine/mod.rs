@@ -7,6 +7,7 @@ pub mod host;
 mod items;
 pub mod query;
 mod records;
+mod review;
 pub mod rows;
 pub mod schema;
 mod spaces;
@@ -27,12 +28,20 @@ use indexmap::IndexSet;
 use rand::RngCore;
 use scp_core::protocol::{ErrorCode, RelayError};
 pub(crate) use serde_json::{Map, Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex, Once,
+    atomic::{AtomicBool, Ordering},
+};
+
+use review::facts::{Scope, lookup_error};
 
 pub type Params = Map<String, Value>;
 pub type Res<T> = Result<T, RelayError>;
 
 pub const OBJ_METHODS: &[&str] = &[
+    "obj_reviews",
+    "obj_review_request",
+    "obj_review_decide",
     "obj_spaces",
     "obj_space_create",
     "obj_space_update",
@@ -71,6 +80,8 @@ pub const OBJ_METHODS: &[&str] = &[
 ];
 
 pub const OBJ_MUTATING: &[&str] = &[
+    "obj_review_request",
+    "obj_review_decide",
     "obj_ask",
     "obj_wake",
     "obj_chat_start",
@@ -101,6 +112,7 @@ pub const OBJ_MUTATING: &[&str] = &[
 
 /// Snapshot passes may only query, compute and record due upkeep.
 pub const OBJ_CONCURRENT_READS: &[&str] = &[
+    "obj_reviews",
     "obj_spaces",
     "obj_get",
     "obj_items",
@@ -189,6 +201,10 @@ pub struct Ctx {
     pub upkeep: IndexSet<String>,
     /// where the current mutation's messages start in `deliveries`: a wake it triggers withholds only those
     pub delivery_mark: usize,
+    batch_op: Option<usize>,
+    replayed: bool,
+    review_wakes: Vec<decisions::ReviewWake>,
+    delivery_ends: Vec<usize>,
 }
 
 /// What a committed change publishes: its events for live watchers, and the side chats it starts, ends or streams to.
@@ -292,6 +308,10 @@ impl Ctx {
             snapshot: false,
             upkeep: IndexSet::new(),
             delivery_mark: 0,
+            batch_op: None,
+            replayed: false,
+            review_wakes: Vec::new(),
+            delivery_ends: Vec::new(),
         }
     }
 
@@ -330,6 +350,10 @@ pub struct Objectives {
     committing: Mutex<Option<ObjOutbox>>,
     /// how many drains in a row the host refused the queue's head
     refusals: Mutex<u32>,
+    review_init: Once,
+    review_ready: AtomicBool,
+    review_required: AtomicBool,
+    reconciled_revision: Mutex<Option<u64>>,
 }
 
 type Exclusive<'a> = (
@@ -342,6 +366,14 @@ const REFUSALS_MAX: u32 = 5;
 
 pub fn err(code: ErrorCode, message: impl Into<String>) -> RelayError {
     RelayError::new(code, message)
+}
+
+fn enlist_error(e: RelayError) -> RelayError {
+    err(
+        ErrorCode::Unavailable,
+        format!("the host could not enlist a message: {}", e.message),
+    )
+    .with_retry(1)
 }
 
 pub fn invalid(message: impl Into<String>) -> RelayError {
@@ -651,7 +683,7 @@ fn is_id(s: &str, prefix: &str) -> bool {
 }
 
 /// Fields that hold what a person wrote, never a reference the engine resolves.
-const FREE_TEXT: [&str; 19] = [
+const FREE_TEXT: [&str; 20] = [
     "answer",
     "body",
     "children",
@@ -667,6 +699,7 @@ const FREE_TEXT: [&str; 19] = [
     "q",
     "question",
     "reason",
+    "request_note",
     "summary",
     "text",
     "title",
@@ -687,7 +720,11 @@ fn named_ids(v: &Value, prefix: &str, out: &mut IndexSet<String>) {
                 if is_id(k, prefix) {
                     out.insert(k.clone());
                 }
-                if !FREE_TEXT.contains(&k.as_str()) {
+                let verdict = k == "comment"
+                    && x.is_string()
+                    && (o.contains_key("request_seq")
+                        || (o.contains_key("decision") && o.contains_key("review")));
+                if !verdict && !FREE_TEXT.contains(&k.as_str()) {
                     named_ids(x, prefix, out);
                 }
             }
@@ -737,6 +774,10 @@ impl Objectives {
             draining: tokio::sync::Mutex::new(()),
             committing: Mutex::new(None),
             refusals: Mutex::new(0),
+            review_init: Once::new(),
+            review_ready: AtomicBool::new(false),
+            review_required: AtomicBool::new(false),
+            reconciled_revision: Mutex::new(None),
         }
     }
 
@@ -758,7 +799,166 @@ impl Objectives {
 
     /// Creates the tables, adds columns an older store lacks, then the indexes.
     pub async fn migrate(&self) -> Res<()> {
-        schema::migrate(self.sql.as_ref()).await
+        let guards = self.host.sqlite_review_guards();
+        schema::migrate_with_guards(self.sql(), guards).await?;
+        self.review_init.call_once(|| {
+            let ready = self.host.serve_reviews()
+                && self.host.review_host().is_some()
+                && self.sql.snapshots()
+                && self.sql.in_write_transaction().is_some()
+                && self.sql.in_transaction().is_some()
+                && match self.sql.dialect() {
+                    Dialect::Sqlite => guards,
+                    Dialect::Postgres => self.host.test_only_unguarded_postgres_reviews(),
+                };
+            self.review_ready.store(ready, Ordering::Release);
+        });
+        Ok(())
+    }
+
+    pub fn reviews_enabled(&self) -> bool {
+        self.review_ready.load(Ordering::Acquire)
+    }
+
+    async fn check_writer(&self, ctx: &Ctx, own: bool) -> Res<()> {
+        if self.reviews_enabled() {
+            self.review_write(ctx)?;
+            return Ok(());
+        }
+        if !self.review_required.load(Ordering::Acquire) {
+            if sql::one(
+                self.sql(),
+                "SELECT 1 FROM obj_review_policy WHERE space = ''",
+                &[],
+            )
+            .await?
+            .is_none()
+            {
+                return Ok(());
+            }
+            // A marker seen inside an enclosing transaction could still roll back.
+            if own {
+                self.review_required.store(true, Ordering::Release);
+            }
+        }
+        Err(err(
+            ErrorCode::Unavailable,
+            "this home requires review support",
+        ))
+    }
+
+    pub(in crate::engine) async fn pin_reviews(
+        &self,
+    ) -> Res<(Option<Box<dyn ReviewPin>>, Option<u64>)> {
+        match self.host.review_host() {
+            Some(host) => {
+                let pin = host.pin().await.map_err(lookup_error)?;
+                let revision = host.identity_revision().map_err(lookup_error)?;
+                Ok((Some(pin), Some(revision)))
+            }
+            None if self.reviews_enabled() => {
+                Err(err(ErrorCode::Unavailable, "review identities unavailable"))
+            }
+            None => Ok((None, None)),
+        }
+    }
+
+    fn check_revision(&self, expected: Option<u64>) -> Res<()> {
+        if let Some(expected) = expected
+            && self
+                .review_facts()?
+                .identity_revision()
+                .map_err(lookup_error)?
+                != expected
+        {
+            return Err(err(
+                ErrorCode::Unavailable,
+                "review identities changed during the transaction",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn reconcile_host(&self, revision: u64) -> Res<()> {
+        let cached = || {
+            self.reconciled_revision
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        if *cached() == Some(revision) {
+            return Ok(());
+        }
+        let _gate = self.gate.lock().await;
+        if *cached() == Some(revision) {
+            return Ok(());
+        }
+        if self.sql.in_transaction() != Some(false) {
+            return Err(sql::storage("identity reconciliation needs its own writer"));
+        }
+        let mut ctx = Ctx::system();
+        ctx.in_tx = true;
+        let local = &mut ctx;
+        self.transact(Box::pin(async move {
+            self.check_revision(Some(revision))?;
+            let write = self.review_write(local)?;
+            self.reconcile_rounds(&write, local, Scope::All).await?;
+            self.deliver(local).await?;
+            self.check_revision(Some(revision))?;
+            self.stage(local);
+            Ok(Value::Null)
+        }))
+        .await?;
+        self.enqueue(ctx.outbox());
+        *cached() = Some(revision);
+        Ok(())
+    }
+
+    /// The host holds the exclusive directory barrier and publishes the outbox only on commit.
+    pub async fn identity_changed_in_tx(&self, ids: &[String]) -> Res<ObjOutbox> {
+        self.identity_delta(ids, None).await
+    }
+
+    /// Invoke on both sides of a binding change, in the same writer.
+    pub async fn controller_changed_in_tx(&self, principal: &str) -> Res<ObjOutbox> {
+        self.identity_delta(&[principal.to_owned()], Some(principal))
+            .await
+    }
+
+    async fn identity_delta(&self, ids: &[String], binding: Option<&str>) -> Res<ObjOutbox> {
+        if ids.is_empty() || (!self.reviews_enabled() && self.host.review_host().is_none()) {
+            return Ok(ObjOutbox::default());
+        }
+        let mut ctx = Ctx::system();
+        ctx.in_tx = true;
+        let write = self.review_write(&ctx)?;
+        let host = self.review_facts()?;
+        let revision = host.identity_revision().map_err(lookup_error)?;
+        if let Some(id) = binding {
+            self.rebind_holders(&write, id).await?;
+        }
+        if self.reviews_enabled() {
+            let mut seen: IndexSet<String> = ids.iter().cloned().collect();
+            let mut changed: Vec<_> = seen.iter().cloned().collect();
+            let mut start = 0;
+            let scope = loop {
+                let Some(below) = host
+                    .descendants(&changed[start..])
+                    .await
+                    .map_err(lookup_error)?
+                else {
+                    break Scope::All;
+                };
+                start = changed.len();
+                changed.extend(below.into_iter().filter(|id| seen.insert(id.clone())));
+                if start == changed.len() {
+                    break Scope::Identities(&changed);
+                }
+            };
+            self.reconcile_rounds(&write, &mut ctx, scope).await?;
+            self.deliver(&mut ctx).await?;
+        }
+        self.check_revision(Some(revision))?;
+        Ok(ctx.outbox())
     }
 
     /// Runs `work` alone, excluding even concurrent reads, in a transaction when `write`, else in one read.
@@ -811,18 +1011,22 @@ impl Objectives {
     ) -> (Res<Value>, tokio::sync::MutexGuard<'s, ()>) {
         let gate = self.gate.lock().await;
         let out = if write {
-            let mut guard = Committing {
-                engine: self,
-                armed: true,
-            };
-            let out = self.sql.transaction(work).await;
-            guard.armed = false;
-            self.lock_committing().take();
-            out
+            self.transact(work).await
         } else {
             self.sql.read(work).await
         };
         (out, gate)
+    }
+
+    async fn transact<'a>(&'a self, work: sql::TxWork<'a>) -> Res<Value> {
+        let mut guard = Committing {
+            engine: self,
+            armed: true,
+        };
+        let out = self.sql.transaction(work).await;
+        guard.armed = false;
+        self.lock_committing().take();
+        out
     }
 
     fn lock_committing(&self) -> std::sync::MutexGuard<'_, Option<ObjOutbox>> {
@@ -948,7 +1152,9 @@ impl Objectives {
 
     /// Runs one `obj_*` method for `caller`.
     pub async fn call(&self, caller: &ObjCaller, method: &str, params: Value) -> Res<Value> {
-        if !OBJ_METHODS.contains(&method) {
+        if !OBJ_METHODS.contains(&method)
+            || (method.starts_with("obj_review") && !self.reviews_enabled())
+        {
             return Err(err(
                 ErrorCode::MethodNotFound,
                 format!("unknown method {method}"),
@@ -968,26 +1174,59 @@ impl Objectives {
                 "this session only reads objectives",
             ));
         }
+        let (pin, revision) = self.pin_reviews().await?;
+        let out = Box::pin(self.call_pinned(caller, method, params, mutating, revision)).await;
+        drop(pin);
+        self.drain().await;
+        out
+    }
+
+    async fn call_pinned(
+        &self,
+        caller: &ObjCaller,
+        method: &str,
+        params: Params,
+        mutating: bool,
+        revision: Option<u64>,
+    ) -> Res<Value> {
+        if self.reviews_enabled() {
+            let expected = revision.ok_or_else(|| sql::storage("missing review revision"))?;
+            Box::pin(self.reconcile_host(expected)).await?;
+        }
         let mut ctx = Ctx::new(caller.clone());
         ctx.in_tx = mutating;
         ctx.snapshot = !mutating && self.sql.snapshots();
-        let mut out = self.unit(&mut ctx, method, params.clone(), mutating).await;
+        let mut out = self
+            .unit(&mut ctx, method, params.clone(), mutating, revision)
+            .await;
         let failed = out.as_ref().err().cloned();
         let mut passes = 0;
         while !ctx.upkeep.is_empty() {
             for space in std::mem::take(&mut ctx.upkeep) {
-                if let Err(e) = self.upkeep(&ctx.caller, &space).await {
-                    self.drain().await;
+                if let Err(e) = self.upkeep(&ctx.caller, &space, revision).await {
                     return Err(failed.unwrap_or(e));
                 }
             }
             passes += 1;
             if failed.is_some() || passes > 3 {
+                if out.is_ok()
+                    && self.reviews_enabled()
+                    && matches!(
+                        method,
+                        "obj_reviews" | "obj_get" | "obj_items" | "obj_spaces" | "obj_context"
+                    )
+                {
+                    return Err(err(
+                        ErrorCode::Unavailable,
+                        "review read needs fresh upkeep",
+                    ));
+                }
                 break;
             }
-            out = self.unit(&mut ctx, method, params.clone(), false).await;
+            out = self
+                .unit(&mut ctx, method, params.clone(), false, revision)
+                .await;
         }
-        self.drain().await;
         match failed {
             Some(e) => Err(e),
             None => out,
@@ -1001,33 +1240,44 @@ impl Objectives {
         method: &str,
         params: Params,
         mutating: bool,
+        revision: Option<u64>,
     ) -> Res<Value> {
         if !mutating {
             if ctx.snapshot
                 && OBJ_CONCURRENT_READS.contains(&method)
                 && let Some((reader, _shared)) = self.snapshot_reader().await
             {
-                let out = reader.read_only(self.dispatch(ctx, method, params)).await;
-                if !ctx.outbox().is_empty() || !ctx.deliveries.is_empty() {
+                let out = reader
+                    .read_only(self.read_pass(ctx, method, params, revision))
+                    .await;
+                if !ctx.outbox().is_empty()
+                    || !ctx.deliveries.is_empty()
+                    || !ctx.review_wakes.is_empty()
+                {
+                    ctx.review_wakes.clear();
                     ctx.deliveries.clear();
                     return Err(sql::storage("snapshot read produced side effects"));
                 }
                 return out;
             }
             let (out, gate) = self
-                .exclusive_held(false, self.dispatch(ctx, method, params))
+                .exclusive_held(false, self.read_pass(ctx, method, params, revision))
                 .await;
             self.enqueue(ctx.outbox());
             drop(gate);
             return out;
         }
+        let own = self.sql.in_transaction() == Some(false);
         let ctx_ref = &mut *ctx;
         let (out, gate) = self
             .gated(
                 true,
                 Box::pin(async move {
-                    let out = self.idempotent(ctx_ref, method, params).await?;
-                    self.deliver(ctx_ref).await?;
+                    self.check_writer(ctx_ref, own).await?;
+                    self.check_revision(revision)?;
+                    let mut out = self.idempotent(ctx_ref, method, params).await?;
+                    self.deliver_result(ctx_ref, &mut out).await?;
+                    self.check_revision(revision)?;
                     self.stage(ctx_ref);
                     Ok(out)
                 }),
@@ -1042,8 +1292,23 @@ impl Objectives {
         out
     }
 
+    fn read_pass<'a>(
+        &'a self,
+        ctx: &'a mut Ctx,
+        method: &'a str,
+        params: Params,
+        revision: Option<u64>,
+    ) -> sql::TxWork<'a> {
+        Box::pin(async move {
+            self.check_revision(revision)?;
+            let out = self.dispatch(ctx, method, params).await;
+            self.check_revision(revision)?;
+            out
+        })
+    }
+
     /// A space's daily upkeep that a read found due, in a transaction of its own before the read runs again.
-    async fn upkeep(&self, caller: &ObjCaller, space: &str) -> Res<()> {
+    async fn upkeep(&self, caller: &ObjCaller, space: &str, revision: Option<u64>) -> Res<()> {
         let mut local = Ctx::new(caller.clone());
         local.in_tx = true;
         let local_ref = &mut local;
@@ -1051,9 +1316,11 @@ impl Objectives {
             .gated(
                 true,
                 Box::pin(async move {
+                    self.check_revision(revision)?;
                     let fresh = self.space_fresh(space).await?;
                     self.maintain(local_ref, &fresh).await?;
                     self.deliver(local_ref).await?;
+                    self.check_revision(revision)?;
                     self.stage(local_ref);
                     Ok(Value::Null)
                 }),
@@ -1077,6 +1344,12 @@ impl Objectives {
     }
 
     async fn idempotent_now(&self, ctx: &mut Ctx, method: &str, mut params: Params) -> Res<Value> {
+        if method.starts_with("obj_review") && !self.reviews_enabled() {
+            return Err(err(
+                ErrorCode::MethodNotFound,
+                format!("unknown method {method}"),
+            ));
+        }
         let Some(client_id) = params.get("client_id").cloned() else {
             return self.dispatch(ctx, method, params).await;
         };
@@ -1137,6 +1410,7 @@ impl Objectives {
                     self.chat_row(ctx, &Value::from(chat), true).await?;
                 }
             }
+            ctx.replayed = true;
             return Ok(match (method, cached) {
                 ("obj_ask" | "obj_chat_send", Value::Object(mut m)) => {
                     m.insert("duplicate".into(), true.into());
@@ -1146,6 +1420,7 @@ impl Objectives {
             });
         }
         let events_mark = ctx.events.len();
+        let wake_mark = ctx.review_wakes.len();
         let outer = ctx.touched.replace(IndexSet::new());
         let result = self.dispatch(ctx, method, params.clone()).await;
         let inner = std::mem::replace(&mut ctx.touched, outer).unwrap_or_default();
@@ -1186,6 +1461,9 @@ impl Objectives {
                 ],
             )
             .await?;
+        for wake in &mut ctx.review_wakes[wake_mark..] {
+            wake.keys.insert(client_id.clone(), method == "obj_batch");
+        }
         Ok(result)
     }
 
@@ -1385,16 +1663,44 @@ impl Objectives {
 
     /// The messages of a change, written in its transaction.
     async fn deliver(&self, ctx: &mut Ctx) -> Res<()> {
-        for d in std::mem::take(&mut ctx.deliveries) {
-            self.host.deliver(d).await.map_err(|e| {
-                err(
-                    ErrorCode::Unavailable,
-                    format!("the host could not enlist a message: {}", e.message),
-                )
-                .with_retry(1)
-            })?;
+        let mut out = Value::Null;
+        Box::pin(self.deliver_result(ctx, &mut out)).await
+    }
+
+    async fn deliver_result(&self, ctx: &mut Ctx, out: &mut Value) -> Res<()> {
+        let mut deliveries = std::mem::take(&mut ctx.deliveries)
+            .into_iter()
+            .enumerate()
+            .peekable();
+        for wake in std::mem::take(&mut ctx.review_wakes) {
+            while let Some((index, d)) = deliveries.next_if(|(i, _)| *i < wake.delivery) {
+                self.deliver_event(ctx, index, d).await?;
+            }
+            if let Err(e) = Box::pin(self.finish_review_wake(ctx, &wake, out)).await {
+                return Err(match wake.op {
+                    Some(op) => decisions::op_error(e, op),
+                    None => e,
+                });
+            }
+        }
+        for (index, d) in deliveries {
+            self.deliver_event(ctx, index, d).await?;
         }
         Ok(())
+    }
+
+    async fn deliver_event(&self, ctx: &Ctx, index: usize, d: ObjDelivery) -> Res<()> {
+        let result = if self.reviews_enabled() {
+            Box::pin(self.deliver_checked(ctx, d)).await
+        } else {
+            self.host.deliver(d).await.map_err(enlist_error)
+        };
+        result.map_err(
+            |e| match ctx.delivery_ends.iter().position(|end| index < *end) {
+                Some(op) => decisions::op_error(e, op),
+                None => e,
+            },
+        )
     }
 
     /// A committed change's events, for live watchers, and the side chats it starts or ends.
@@ -1428,7 +1734,29 @@ impl Objectives {
         p: Params,
     ) -> BoxFuture<'a, Res<Value>> {
         Box::pin(async move {
+            let enabled = self.reviews_enabled();
+            if method.starts_with("obj_review") && !enabled {
+                return Err(err(
+                    ErrorCode::MethodNotFound,
+                    format!("unknown method {method}"),
+                ));
+            }
+            if let Some(value) = p.get("reviews")
+                && (!enabled
+                    || !matches!(
+                        method,
+                        "obj_get" | "obj_items" | "obj_spaces" | "obj_context"
+                    )
+                    || !value.is_boolean())
+            {
+                return Err(invalid("reviews is an optional boolean on supported reads"));
+            }
             match method {
+                "obj_reviews" => Box::pin(self.review_list(ctx, &p)).await,
+                "obj_review_request" | "obj_review_decide" => {
+                    let write = self.review_write(ctx)?;
+                    Box::pin(self.review_mutation(&write, ctx, method, &p)).await
+                }
                 "obj_spaces" => self.spaces(ctx, &p).await,
                 "obj_space_create" => self.space_create(ctx, &p).await,
                 "obj_space_update" => self.space_update(ctx, &p).await,
@@ -1566,7 +1894,7 @@ impl Objectives {
             .map_or_else(|| "worker".to_owned(), js_string);
         let mut map = Ctx::new(caller);
         map.in_tx = true;
-        map.touched = ctx.touched.take();
+        map.touched = ctx.touched.as_ref().map(|_| IndexSet::new());
         let out = self
             .map_objective_run(
                 &mut map,
@@ -1575,13 +1903,18 @@ impl Objectives {
                 &title,
                 p.get("granter_item").and_then(Value::as_str),
             )
-            .await;
-        ctx.touched = map.touched.take();
+            .await?;
+        if out.is_null() {
+            return Ok(out);
+        }
+        if let (Some(outer), Some(inner)) = (&mut ctx.touched, map.touched.take()) {
+            outer.extend(inner);
+        }
         ctx.events.append(&mut map.events);
         ctx.deliveries.append(&mut map.deliveries);
         ctx.chats.append(&mut map.chats);
         ctx.chats_ended.append(&mut map.chats_ended);
         ctx.chat_messages.append(&mut map.chat_messages);
-        out
+        Ok(out)
     }
 }

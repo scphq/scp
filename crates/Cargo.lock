@@ -2480,6 +2480,7 @@ dependencies = [
  "scp-dev-core",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tokio",
  "tracing",

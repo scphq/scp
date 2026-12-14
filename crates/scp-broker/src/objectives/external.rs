@@ -91,7 +91,7 @@ pub(crate) struct External {
     again: AtomicBool,
     pub retry_ms: u64,
     /// First attempts have no host job until they need a retry.
-    attempts: Shared<Vec<Arc<HostJob>>>,
+    pub(super) attempts: Attempts,
     cursor: Shared<Option<String>>,
     subscription: std::sync::Mutex<Option<Subscription>>,
     pub closing: AtomicBool,
@@ -112,10 +112,29 @@ impl HostJob {
             "obj_grant_map" => either(&job["endpoint"]) || either(&job["granter"]),
             "grant_recheck" => either(&job["endpoint"]),
             "obj_idem_store" => either(&job["caller"]),
+            "obj_ask" => either(&job["to"]),
             "obj_ask_sent" => job["to"] == tool,
             "obj_answered" => job["from"] == tool,
             _ => false,
         }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Attempts(Shared<Vec<Arc<HostJob>>>);
+
+impl Attempts {
+    pub(super) fn begin(&self, method: &'static str, payload: Value) -> Attempt {
+        let job = Arc::new(HostJob { method, payload });
+        locked(&self.0).push(job.clone());
+        Attempt {
+            active: self.0.clone(),
+            job,
+        }
+    }
+
+    fn binds(&self, tool: &str, hook: &str) -> bool {
+        locked(&self.0).iter().any(|job| job.binds(tool, hook))
     }
 }
 
@@ -172,7 +191,7 @@ impl External {
             running: AtomicBool::new(false),
             again: AtomicBool::new(false),
             retry_ms: retry_ms.unwrap_or(RETRY_MS),
-            attempts: Arc::default(),
+            attempts: Attempts::default(),
             cursor: Arc::default(),
             subscription: std::sync::Mutex::default(),
             closing: AtomicBool::new(false),
@@ -344,15 +363,6 @@ impl External {
         Ok(())
     }
 
-    pub(super) fn attempt(&self, method: &'static str, payload: Value) -> Attempt {
-        let job = Arc::new(HostJob { method, payload });
-        locked(&self.attempts).push(job.clone());
-        Attempt {
-            active: self.attempts.clone(),
-            job,
-        }
-    }
-
     /// Register before spawning, while the originating change still holds the core.
     pub fn job(
         self: &Arc<Self>,
@@ -360,7 +370,7 @@ impl External {
         method: &'static str,
         payload: Value,
     ) -> impl Future<Output = ()> + use<> {
-        let attempt = self.attempt(method, payload);
+        let attempt = self.attempts.begin(method, payload);
         let (external, shared) = (self.clone(), shared.clone());
         async move {
             if external.try_job(&attempt.job).await {
@@ -372,7 +382,7 @@ impl External {
 
     /// [`External::job`] for a caller that holds the core: it registers before another request takes the core
     pub async fn job_held(&self, core: &Core, method: &'static str, payload: Value) {
-        let attempt = self.attempt(method, payload);
+        let attempt = self.attempts.begin(method, payload);
         if self.try_job(&attempt.job).await {
             self.retry_job(core, &attempt.job).await;
         }
@@ -492,7 +502,7 @@ impl External {
         let Some(shared) = shared else {
             return;
         };
-        let attempt = self.attempt("obj_grant_map", job);
+        let attempt = self.attempts.begin("obj_grant_map", job);
         tokio::spawn(async move {
             let job = &attempt.job.payload;
             let outcome: Result<(), RpcError> = async {
@@ -795,11 +805,13 @@ impl External {
 
 impl Core {
     pub(crate) async fn obj_host_bound(&self, tool: &str, hook: &str) -> Result<bool, RpcError> {
-        if self.obj.external.as_ref().is_some_and(|external| {
-            locked(&external.attempts)
-                .iter()
-                .any(|job| job.binds(tool, hook))
-        }) {
+        if self.obj.ask_attempts.binds(tool, hook)
+            || self
+                .obj
+                .external
+                .as_ref()
+                .is_some_and(|external| external.attempts.binds(tool, hook))
+        {
             return Ok(true);
         }
         let now = now_ms();
@@ -896,25 +908,38 @@ impl Core {
         {
             return Ok(true);
         }
-        if self.obj.external.is_none() {
-            return Ok(false);
-        }
-        if has("obj_host_state")
-            && has("judge_holds")
-            && !self
-                .store
-                .all(
-                    "SELECT 1 FROM obj_host_state s JOIN judge_holds h ON h.id = substr(s.key, 6)
-                     WHERE s.key GLOB 'hold:*' AND h.state IN ('held', 'releasing')
-                       AND json_extract(CASE WHEN json_valid(s.value) THEN s.value END, '$.to') IN (?, ?) LIMIT 1",
-                    &[s(tool), s(hook)],
+        if has("judge_holds") {
+            let (side, join) = if has("obj_host_state") {
+                (
+                    "CASE WHEN json_valid(s.value) THEN s.value END",
+                    "LEFT JOIN obj_host_state s ON s.key = 'hold:' || h.id",
                 )
-                .await?
-                .is_empty()
-        {
-            return Ok(true);
+            } else {
+                ("NULL", "")
+            };
+            let local = if self.obj.external.is_none() {
+                "AND EXISTS (SELECT 1 FROM obj_comments WHERE id = asks.comment AND kind = 'ask')"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "WITH holds(origin, side) AS (
+                   SELECT CASE WHEN json_valid(h.origin) THEN h.origin END, {side}
+                   FROM judge_holds h {join} WHERE h.state IN ('held', 'releasing')
+                 ), asks(comment, target) AS (
+                   SELECT json_extract(origin, '$.obj.comment'), json_extract(origin, '$.obj.to')
+                   FROM holds WHERE json_type(origin, '$.obj.comment') = 'text'
+                   UNION ALL
+                   SELECT json_extract(side, '$.comment'), json_extract(side, '$.to')
+                   FROM holds WHERE json_type(side, '$.comment') = 'text'
+                 )
+                 SELECT 1 FROM asks WHERE comment <> '' AND target IN (?, ?) {local} LIMIT 1"
+            );
+            if !self.store.all(&sql, &[s(tool), s(hook)]).await?.is_empty() {
+                return Ok(true);
+            }
         }
-        if !has("obj_host_jobs") {
+        if self.obj.external.is_none() || !has("obj_host_jobs") {
             return Ok(false);
         }
         Ok(!self

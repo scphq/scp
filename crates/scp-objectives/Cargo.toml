@@ -19,7 +19,7 @@ default = ["http", "engine"]
 # the HTTP client transport and the HTTP provider (reqwest)
 http = ["dep:reqwest", "dep:tracing"]
 # the default engine and its SQLite and PostgreSQL stores
-engine = ["dep:futures-util", "dep:indexmap", "dep:rand", "dep:sqlx", "dep:jiff", "dep:regex", "dep:unicode-normalization", "dep:tracing", "serde_json/float_roundtrip", "serde_json/preserve_order"]
+engine = ["dep:futures-util", "dep:indexmap", "dep:rand", "dep:sqlx", "dep:sha2", "dep:jiff", "dep:regex", "dep:unicode-normalization", "dep:tracing", "serde_json/float_roundtrip", "serde_json/preserve_order", "serde_json/raw_value"]
 
 [dependencies]
 scp-core = { package = "scp-dev-core", path = "../scp-core", version = "=2.1.0" }
@@ -29,6 +29,7 @@ indexmap = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 tokio.workspace = true
 tracing = { workspace = true, optional = true }
@@ -39,6 +40,14 @@ unicode-normalization = { version = "=0.1.26", optional = true }
 
 [dev-dependencies]
 axum.workspace = true
+
+[[test]]
+name = "mirror"
+required-features = ["engine"]
+
+[[test]]
+name = "pg_analyze"
+required-features = ["engine"]
 
 [[example]]
 name = "obj_scale"

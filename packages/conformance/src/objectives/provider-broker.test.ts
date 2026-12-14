@@ -658,6 +658,242 @@ async function answerAsk(s: Awaited<ReturnType<typeof setup>>, lead: { client: R
   throw new Error("no ask arrived");
 }
 
+async function providerAsk(held = false, providerOps = false) {
+  const s = await setup({
+    providerOps,
+    objectivesRetryMs: 30_000,
+    env: { JUDGE_TEST_KEY: "k-test" },
+    judgeClient: () => new FakeJudgeClient([JSON.stringify({ verdict: "hold", categories: ["private"], reason: "test", redactions: [] })]),
+  });
+  s.provider.holdFrames = true;
+  const { lead, item } = await lane(s);
+  if (held) {
+    const judge = { mode: "enforce", model: { id: "openai/test-judge", key_env: "JUDGE_TEST_KEY" }, boundaries: [{}] };
+    writeFileSync(s.broker.policyFile, JSON.stringify({ rules: [], judge }));
+  }
+  const db = new Database(join(s.root, "state", "relay.db"));
+  cleanups.push(() => db.close());
+  const ask = (client_id?: string) =>
+    s.call<{ ask: { id: string }; message: string | null; held?: boolean }>(s.human, "obj_ask", { item: item.id, text: "A or B?", client_id });
+  const release = () => s.call<{ id: string }>(s.human, "hold_release", { id: s.broker.judge.holds()[0]!.id });
+  const jobs = () => db.query("SELECT kind FROM obj_host_jobs WHERE kind IN ('obj_ask_sent', 'obj_answered') ORDER BY id").all();
+  const linked = async (comment: string) => {
+    await waitFor(() => !jobs().length, "the registration and answer to drain");
+    const store = s.provider.db;
+    expect(store.query("SELECT body, reply_to FROM obj_comments WHERE kind='answer'").all()).toEqual([{ body: "B", reply_to: comment }]);
+    expect(store.query("SELECT id FROM obj_events WHERE type='answered'").all()).toHaveLength(1);
+    expect(store.query("SELECT message FROM obj_asks").all()).toEqual([]);
+  };
+  return { ...s, core: s.broker.core, lead, db, ask, release, jobs, linked };
+}
+
+for (const path of ["direct", "released", "legacy hold"]) {
+  test(`a provider ask commits exactly one due registration with its request (${path})`, async () => {
+    const { ask, release, db, core, lead } = await providerAsk(path !== "direct");
+    const send = core.send.bind(core);
+    let queued: unknown;
+    core.send = (from, params, origin) => {
+      const sent = send(from, params, origin);
+      if (params.kind === "request")
+        queued = core
+          .objJobsDue()
+          .filter((job) => job.kind === "obj_ask_sent")
+          .map((job) => job.payload);
+      return sent;
+    };
+    const result = await ask();
+    if (path !== "direct") {
+      expect(result.held).toBe(true);
+      if (path === "legacy hold") db.exec("UPDATE judge_holds SET origin = json_remove(origin, '$.obj')");
+      else db.exec("DELETE FROM obj_host_state WHERE key LIKE 'hold:%'");
+    }
+    const message = result.message ?? (await release()).id;
+    expect(queued).toStrictEqual([{ comment: result.ask.id, message, to: lead.id }]);
+  });
+}
+
+test("a provider ask registers before a reply sent as soon as the request commits", async () => {
+  const { broker, provider, ask, core, lead, linked } = await providerAsk();
+  const calls: string[] = [];
+  provider.barriers.before = ({ method }) => {
+    if (method === "obj_ask_sent" || method === "obj_answered") calls.push(method);
+  };
+  const send = core.send.bind(core);
+  core.send = (from, params, origin) => {
+    const sent = send(from, params, origin);
+    if (params.kind === "request") send(lead.id, { to: core.addressOf(from), kind: "reply", reply_to: sent.id, body: "B" });
+    return sent;
+  };
+  const judge = broker.judge.send.bind(broker.judge);
+  broker.judge.send = async (...args) => {
+    const sent = await judge(...args);
+    await waitFor(() => calls.length, "the worker's first host call");
+    return sent;
+  };
+  const result = await ask();
+  await waitFor(() => calls.length === 2, "both host calls");
+  expect(calls).toEqual(["obj_ask_sent", "obj_answered"]);
+  await linked(result.ask.id);
+});
+
+for (const lost of ["call", "acknowledgement"]) {
+  test(`a provider ask survives shutdown with a lost registration ${lost} and a queued reply`, async () => {
+    const s = await providerAsk();
+    const calls: string[] = [];
+    const paused = Promise.withResolvers<string>();
+    const resume = Promise.withResolvers<void>();
+    cleanups.push(resume.resolve);
+    s.provider.barriers.before = async ({ method, params }) => {
+      if (method === "obj_ask_sent" || method === "obj_answered") calls.push(method);
+      if (method === "obj_ask_sent" && calls.length === 1 && lost === "call") {
+        paused.resolve(String(params.message));
+        await resume.promise;
+        throw new RelayError("unavailable", "registration unavailable");
+      }
+    };
+    s.provider.barriers.after = async ({ method, params }) => {
+      if (method === "obj_ask_sent" && calls.length === 1 && lost === "acknowledgement") {
+        paused.resolve(String(params.message));
+        await resume.promise;
+        return "drop";
+      }
+    };
+    const asking = s.ask();
+    const message = await paused.promise;
+    await s.call(s.lead, "send", { to: "local/", kind: "reply", reply_to: message, body: "B" });
+    const queued = s.jobs();
+    const stopping = s.broker.stop();
+    resume.resolve();
+    const asked = await asking;
+    await stopping;
+    expect(calls).toEqual(["obj_ask_sent"]);
+    const next = await startBroker({
+      dir: join(s.root, "state"),
+      policyPath: s.broker.policyFile,
+      idleMs: 0,
+      objectivesProvider: new HttpObjectivesProvider({ url: s.provider.url, secret: () => s.provider.secret }),
+    });
+    cleanups.push(() => next.stop());
+    await waitFor(() => !s.jobs().length, "the restarted broker to drain both jobs");
+    expect(calls).toEqual(["obj_ask_sent", "obj_ask_sent", "obj_answered"]);
+    expect(queued).toEqual([{ kind: "obj_ask_sent" }, { kind: "obj_answered" }]);
+    expect(asked.message).toBe(message);
+    await s.linked(asked.ask.id);
+  });
+}
+
+for (const held of [false, true]) {
+  test(`a provider ask rolls back the ${held ? "release" : "send"} when its registration cannot be queued`, async () => {
+    const { broker, ask, release, core, lead, db } = await providerAsk(held);
+    if (held) expect((await ask()).held).toBe(true);
+    const wake = core.wakesRoot.bind(core);
+    let wakes = 0;
+    core.wakesRoot = (endpoint) => {
+      if (endpoint === lead.id) wakes++;
+      return wake(endpoint);
+    };
+    const deliveries = () => db.query("SELECT message_id FROM deliveries WHERE endpoint = ?").all(lead.id);
+    const before = deliveries();
+    db.exec(`CREATE TRIGGER no_registration BEFORE INSERT ON obj_host_jobs
+      WHEN NEW.kind = 'obj_ask_sent' AND json_extract(NEW.payload, '$.message') IS NOT NULL BEGIN SELECT RAISE(FAIL, 'unavailable'); END`);
+    const failure = held ? await code(release()) : await ask();
+    expect(db.query("SELECT id FROM messages WHERE kind='request'").all()).toEqual([]);
+    expect(deliveries()).toEqual(before);
+    expect(wakes).toBe(0);
+    if (held) {
+      expect(failure).toBe("unavailable");
+      expect(broker.judge.holds()[0]!.state).toBe("held");
+    } else expect(failure).toMatchObject({ message: null, pending: false, error: "unavailable" });
+    db.exec("DROP TRIGGER no_registration");
+    const message = held ? (await release()).id : (await ask()).message;
+    expect(deliveries()).toContainEqual({ message_id: message });
+    expect(wakes).toBe(1);
+  });
+}
+
+test("a provider ask returns with its registration queued while a grant blocks the worker", async () => {
+  const { ask, core, provider } = await providerAsk();
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  cleanups.push(resume.resolve);
+  const calls: string[] = [];
+  provider.barriers.before = async ({ method }) => {
+    if (method !== "obj_grant_map" && method !== "obj_ask_sent") return;
+    calls.push(method);
+    paused.resolve();
+    await resume.promise;
+    if (method === "obj_grant_map") throw new RelayError("invalid_params", "unmapped");
+  };
+  core.objJobAdd("obj_grant_map", {}, 0);
+  core.objExternal!.drain!();
+  await paused.promise;
+  const message = await Promise.race([ask().then((result) => result.message), Bun.sleep(1500).then(() => null)]);
+  expect(message).toBeString();
+  expect(core.objAskRegistering(message!)).toBe(true);
+  expect(calls).toEqual(["obj_grant_map"]);
+  resume.resolve();
+  await waitFor(() => !core.objAskRegistering(message!), "registration after the grant");
+  expect(calls).toEqual(["obj_grant_map", "obj_ask_sent"]);
+});
+
+test("a provider ask release prevents a late held failure from queuing a stale report", async () => {
+  const { ask, release, provider, jobs } = await providerAsk(true);
+  const paused = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  cleanups.push(resume.resolve);
+  provider.barriers.before = async ({ method, params }) => {
+    if (method !== "obj_ask_sent" || params.error !== "held") return;
+    paused.resolve();
+    await resume.promise;
+    throw new RelayError("unavailable", "held report unavailable");
+  };
+  const asking = ask();
+  await paused.promise;
+  const sent = await release();
+  resume.resolve();
+  expect((await asking).held).toBe(true);
+  expect(provider.db.query("SELECT message FROM obj_asks").all()).toEqual([{ message: sent.id }]);
+  expect(jobs()).toEqual([]);
+});
+
+test("a provider ask release drops the pending held report for just that comment", async () => {
+  const { ask, release, provider, db, core } = await providerAsk(true);
+  provider.failHostCalls = true;
+  const held = await ask();
+  provider.failHostCalls = false;
+  const reports = () =>
+    db
+      .query(`SELECT json_extract(payload, '$.comment') AS comment FROM obj_host_jobs
+    WHERE kind='obj_ask_sent' AND json_extract(payload, '$.error')='held' ORDER BY id`)
+      .all();
+  expect(reports()).toEqual([{ comment: held.ask.id }]);
+  core.objJobAdd("obj_ask_sent", { comment: "other", error: "held" });
+  const send = core.send.bind(core);
+  let pending: unknown;
+  core.send = (...args) => {
+    const sent = send(...args);
+    if (args[1].kind === "request") pending = reports();
+    return sent;
+  };
+  await release();
+  expect(pending).toEqual([{ comment: "other" }]);
+});
+
+for (const providerOps of [false, true]) {
+  test(`a provider ask keeps and caches its committed id after judge bookkeeping fails (v1: ${providerOps})`, async () => {
+    const { ask, broker, db } = await providerAsk(false, providerOps);
+    const judge = broker.judge.send.bind(broker.judge);
+    broker.judge.send = async (...args) => {
+      await judge(...args);
+      throw new Error("unavailable");
+    };
+    const sent = await ask("key");
+    expect(sent.message).toBeString();
+    expect(await ask("key")).toEqual(sent);
+    expect(db.query("SELECT id FROM messages WHERE kind='request'").all()).toEqual([{ id: sent.message }]);
+  });
+}
+
 test("a retried ask answers the sent message's id from the host's copy while the provider cannot take it", async () => {
   const s = await setup();
   const { item } = await lane(s);
@@ -912,15 +1148,14 @@ test("a retry the provider refuses keeps the generation of the stored result sti
   const { item } = await lane(s);
   s.provider.failHostCalls = true;
   await s.call<{ message: string }>(s.human, "obj_ask", { item: item.id, text: "G or H?", client_id: "kept-gen" });
-  const queued = () =>
-    s.broker.core.objJobsDue(100).find((j) => j.kind === "obj_idem_store" && (j.payload as { key?: string }).key === "kept-gen")?.payload as
-      | { caller: string; key: string; gen: string }
-      | undefined;
-  await waitFor(async () => queued() !== undefined, "the queued store");
+  const job = await waitFor(
+    () => s.broker.core.objJobsDue(100).find((j) => j.kind === "obj_idem_store" && (j.payload as { key?: string }).key === "kept-gen"),
+    "the queued store",
+  );
+  const { caller, key, gen } = job.payload as { caller: string; key: string; gen: string };
   expect(await code(s.call(s.human, "obj_ask", { item: item.id, text: "a different ask", client_id: "kept-gen" }))).toBe("invalid_params");
-  const job = queued();
-  expect(job).toBeDefined();
-  expect(s.broker.core.objIdemGen(job!.caller, job!.key)).toBe(job!.gen);
+  expect(s.broker.core.objJobLive(job.id)).toBe(true);
+  expect(s.broker.core.objIdemGen(caller, key)).toBe(gen);
 });
 
 async function turns() {

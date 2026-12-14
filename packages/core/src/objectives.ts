@@ -93,7 +93,9 @@ type StatusResult = boolean | void
 export interface ObjHost {
   /** `local` on a broker, the org handle on a hub */
   home(): string
-  /** The broker's own SQLite store. A provider can also serve the local home. */
+  /** Install persistent review guards in the home SQLite store. */
+  sqliteReviewGuards?: boolean
+  /** Compatibility alias for sqliteReviewGuards. */
   localSqlite?: boolean
   /** whether an address's first segment names this home */
   isHome(segment: string): boolean
@@ -102,12 +104,13 @@ export interface ObjHost {
   /** a principal by id, null when unknown */
   principal(id: string): ObjPrincipalView | null
   /** a principal from an id, an address or `member:<name>`; `me` is resolved before */
-  resolve(input: string): string | null
+  resolve(input: string, caller?: ObjCaller): string | null
   /** Absent on hosts that do not serve independent review. */
   controller?(principal: string): string | null
   verifiedRoot?(endpoint: string): boolean
   /** Changes with placement, retirement, authority or controller bindings. */
   identityRevision?(): number
+  humanCount?(): number
   reviews?: boolean
   /** spawn ancestors of an agent endpoint, nearest first */
   ancestors(endpoint: string): string[]
@@ -154,6 +157,8 @@ export interface ObjHost {
   startChat(chat: {
     chat: string
     source: string
+    source_rev?: string
+    source_link?: string
     endpoint: string
     mode: string
     seed: string
@@ -293,38 +298,51 @@ const OBJ_COLUMNS: [string, string, string][] = [
   ["obj_idem", "send_state", "TEXT"],
 ]
 
-function fenceWriters(sql: Sql, localSqlite = false): void {
+function fenceWriters(sql: Sql, sqliteReviewGuards = false): void {
   // The empty space id marks a home that must retain contributor history even with all gates off.
   sql.all("INSERT OR IGNORE INTO obj_review_policy (space, generation) VALUES ('', 1)")
-  if (!localSqlite) return
+  if (!sqliteReviewGuards) return
 
   const required = `EXISTS (SELECT 1 FROM obj_spaces WHERE id = NEW.space
     AND CASE WHEN json_valid(settings) THEN json_extract(settings, '$.review.mode') END = 'required')`
   const refuse = "BEGIN SELECT RAISE(ABORT, 'review required: this store needs an engine with review support'); END"
-  sql.all(`CREATE TRIGGER IF NOT EXISTS obj_review_guard_v1_settings BEFORE UPDATE OF settings ON obj_spaces
+  const guard = (name: string, body: string) => {
+    const statement = `CREATE TRIGGER ${name} ${body} ${refuse}`
+    const old = one<{ sql: string }>(sql, "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", name)
+    if (old?.sql === statement) return
+    if (old) sql.all(`DROP TRIGGER ${name}`)
+    sql.all(statement)
+  }
+  guard(
+    "obj_review_guard_v1_settings",
+    `BEFORE UPDATE OF settings ON obj_spaces
     WHEN CASE WHEN json_valid(OLD.settings) THEN json_extract(OLD.settings, '$.review.mode') END = 'required'
-      AND CASE WHEN json_valid(NEW.settings) THEN json_type(NEW.settings, '$.review') END IS NOT 'object'
-    ${refuse}`)
-  sql.all(`CREATE TRIGGER IF NOT EXISTS obj_review_guard_v1_done BEFORE UPDATE OF state_cat ON obj_items
+      AND CASE WHEN json_valid(NEW.settings) THEN json_type(NEW.settings, '$.review') END IS NOT 'object'`,
+  )
+  guard(
+    "obj_review_guard_v1_done",
+    `BEFORE UPDATE OF state_cat ON obj_items
     WHEN NEW.state_cat = 'completed' AND OLD.state_cat <> 'completed' AND ${required}
       AND (OLD.state_cat = 'canceled' OR NEW.archived_at IS NOT NULL
         OR NOT EXISTS (SELECT 1 FROM obj_reviews WHERE item = NEW.id AND state = 'approved'
-          AND (used_version IS NULL OR used_version = NEW.version)))
-    ${refuse}`)
-  sql.all(`CREATE TRIGGER IF NOT EXISTS obj_review_guard_v1_insert BEFORE INSERT ON obj_items
-    WHEN NEW.state_cat = 'completed' AND ${required}
-    ${refuse}`)
+          AND (used_version IS NULL OR used_version = NEW.version)))`,
+  )
+  guard(
+    "obj_review_guard_v1_insert",
+    `BEFORE INSERT ON obj_items
+    WHEN NEW.state_cat = 'completed' AND ${required}`,
+  )
 }
 
 /** creates the objectives tables, adds columns an older store lacks, then the indexes */
-export function migrateObjectives(sql: Sql, localSqlite = false): void {
+export function migrateObjectives(sql: Sql, sqliteReviewGuards = false): void {
   for (const statement of OBJ_SCHEMA) if (statement.startsWith("CREATE TABLE")) sql.all(statement)
   for (const [table, column, type] of OBJ_COLUMNS) {
     const columns = sql.all<{ name: string }>(`PRAGMA table_info(${table})`).map((c) => c.name)
     if (!columns.includes(column)) sql.all(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`)
   }
   for (const statement of OBJ_SCHEMA) if (!statement.startsWith("CREATE TABLE")) sql.all(statement)
-  if (one(sql, "SELECT 1 FROM obj_review_policy WHERE space = '' OR generation > 0 LIMIT 1")) fenceWriters(sql, localSqlite)
+  if (one(sql, "SELECT 1 FROM obj_review_policy WHERE space = '' OR generation > 0 LIMIT 1")) fenceWriters(sql, sqliteReviewGuards)
 }
 
 export const OBJ_METHODS = new Set([
@@ -695,6 +713,9 @@ export interface ObjEndpointState {
   session: string | null
   transcript: string | null
   cwd: string | null
+  /** Private bridge state. Absence keeps legacy session inference. */
+  chatSource?: { unknown: true } | null | { rev: string; harness: string; modes: readonly ("fork" | "seeded")[] }
+  chatSourceLink?: string
 }
 
 interface ChatRow {
@@ -875,7 +896,7 @@ export class Objectives {
   }
 
   migrate(): void {
-    this.tx(() => migrateObjectives(this.sql, this.host.localSqlite))
+    this.tx(() => migrateObjectives(this.sql, this.host.sqliteReviewGuards ?? this.host.localSqlite))
   }
 
   /** runs one `obj_*` method for `caller` */
@@ -1588,7 +1609,7 @@ export class Objectives {
     const initial = settings.review?.mode === "required" ? this.resolvePolicy(ctx, space, settings.review) : null
     if (initial) this.sql.all("UPDATE obj_spaces SET settings = ? WHERE id = ?", JSON.stringify({ ...settings, review: initial }), id)
     this.sql.all("INSERT INTO obj_review_policy (space, generation) VALUES (?, ?)", id, initial ? 1 : 0)
-    if (initial) fenceWriters(this.sql, this.host.localSqlite)
+    if (initial) fenceWriters(this.sql, this.host.sqliteReviewGuards ?? this.host.localSqlite)
     this.event(
       ctx,
       space,
@@ -1628,7 +1649,7 @@ export class Objectives {
       if (JSON.stringify(before) === JSON.stringify(review)) return this.spaceView(space, role, true)
       this.sql.all("UPDATE obj_spaces SET settings = ? WHERE id = ?", JSON.stringify({ ...space.set, review }), space.id)
       if (before.mode !== review.mode || (before.mode === "required" && review.mode === "required" && before.reviewer !== review.reviewer)) {
-        if (before.mode === "none") fenceWriters(this.sql, this.host.localSqlite)
+        if (before.mode === "none") fenceWriters(this.sql, this.host.sqliteReviewGuards ?? this.host.localSqlite)
         this.sql.all("INSERT INTO obj_review_policy (space, generation) VALUES (?, 1) ON CONFLICT(space) DO UPDATE SET generation = generation + 1", space.id)
         this.reconcileRounds(ctx, { space: space.id })
       }
@@ -1720,7 +1741,7 @@ export class Objectives {
   private principalInput(ctx: Ctx, v: unknown, field: string): string {
     if (typeof v !== "string" || !v.trim()) throw new RelayError("invalid_params", `${field} is a principal: an id, an address, me or member:<name>`)
     const t = v.trim()
-    const id = t === "me" ? ctx.caller.principal : (this.host.resolve(t) ?? (this.host.principal(t) ? t : null))
+    const id = t === "me" ? ctx.caller.principal : (this.host.resolve(t, ctx.caller) ?? (this.host.principal(t) ? t : null))
     const view = id ? this.host.principal(id) : null
     if (!id || !view) throw new RelayError("not_found", `no principal ${t}`)
     return ctx.caller.kind === "member" && view.kind === "human" ? ctx.caller.principal : id
@@ -1845,7 +1866,8 @@ export class Objectives {
   }
 
   get reviewsEnabled(): boolean {
-    return !!this.host.controller && this.host.reviews !== false
+    const h = this.host
+    return h.reviews !== false && !!h.controller && !!h.verifiedRoot && !!h.identityRevision && !!h.descendants && !!h.reviewPass && !!h.humanCount
   }
 
   private checkWriter(): void {
@@ -1864,7 +1886,7 @@ export class Objectives {
   }
 
   private policySummary(summary: string, enabled: boolean): string {
-    return enabled && this.host.home() === "local" ? `${summary}. Independent review needs a second human account.` : summary
+    return enabled && this.host.humanCount?.() === 1 ? `${summary}. Independent review needs a second human account.` : summary
   }
 
   private policyEvent(ctx: Ctx, space: Space, before: ObjReviewPolicy, review: ObjReviewPolicy, reason: string): void {
@@ -1895,7 +1917,7 @@ export class Objectives {
   private reviewerInput(ctx: Ctx, input: string): string {
     const t = input.trim()
     if (!homeReviewer(this.host, t)) throw new RelayError("not_found", "no such principal")
-    const id = t === "me" ? ctx.caller.principal : (this.host.resolve(t) ?? t)
+    const id = t === "me" ? ctx.caller.principal : (this.host.resolve(t, ctx.caller) ?? t)
     const p = this.host.principal(id)
     if (!p || (p.address && !homeReviewer(this.host, p.address))) throw new RelayError("not_found", "no such principal")
     return id
@@ -6198,11 +6220,16 @@ export class Objectives {
     const target = this.wakeTarget(item)
     const source = target ? this.host.endpoint(target) : null
     if (!target || !source || source.retired) throw new RelayError("invalid_params", `${this.shortId(space, item)} has no agent whose session could be forked`)
-    if (!source.session && !source.transcript) throw new RelayError("invalid_params", "the agent's harness session is not known")
-    const native = FORK_HARNESSES.some((h) => source.harness === h || source.harness?.startsWith(`${h}-`))
-    const mode = p.mode === undefined ? (native ? "fork" : "seeded") : p.mode
+    const report = source.chatSource
+    if (report && "unknown" in report) throw new RelayError("unavailable", "the agent's chat source is unknown")
+    if (report === null || (!report && !source.session && !source.transcript))
+      throw new RelayError("invalid_params", "the agent's harness session is not known")
+    const harness = report?.harness ?? source.harness
+    const native = FORK_HARNESSES.some((h) => harness === h || harness?.startsWith(`${h}-`))
+    const mode = p.mode === undefined ? (report ? report.modes[0] : native ? "fork" : "seeded") : p.mode
     if (mode !== "fork" && mode !== "seeded") throw new RelayError("invalid_params", "mode is fork or seeded")
-    if (mode === "fork" && !native) throw new RelayError("invalid_params", `${source.harness ?? "this harness"} has no session fork: use mode seeded`)
+    if (report && !report.modes.includes(mode)) throw new RelayError("invalid_params", "the agent's chat source does not support this mode")
+    if (!report && mode === "fork" && !native) throw new RelayError("invalid_params", `${harness ?? "this harness"} has no session fork: use mode seeded`)
     const atSeq =
       p.at === undefined ? (one<{ s: number | null }>(this.sql, `SELECT MAX(seq) AS s FROM obj_events WHERE item = ?`, item.id)!.s ?? 0) : Number(p.at)
     const atEvent = one<{ at: number }>(this.sql, `SELECT at FROM obj_events WHERE space = ? AND seq = ? AND item = ?`, space.id, atSeq, item.id)
@@ -6228,7 +6255,7 @@ export class Objectives {
       space.id,
       item.id,
       ctx.caller.principal,
-      source.harness,
+      harness,
       mode,
       source.machine,
       target,
@@ -6246,13 +6273,15 @@ export class Objectives {
       {
         chat: id,
         source: target,
+        ...(report ? { source_rev: report.rev } : {}),
+        ...(source.chatSourceLink ? { source_link: source.chatSourceLink } : {}),
         endpoint,
         mode,
         seed,
         item: item.id,
         at_seq: atSeq,
         token,
-        harness: source.harness,
+        harness,
         session: source.session,
         transcript: source.transcript,
         cwd: source.cwd,

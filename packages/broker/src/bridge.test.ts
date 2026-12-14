@@ -1,11 +1,14 @@
+import { Database } from "bun:sqlite"
 import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
+import { createConnection } from "node:net"
 import { join } from "node:path"
-import { type EndpointView, type Envelope, LIMITS, PROTOCOL, RelayError, type SendResult, wrapMessage } from "@scp-dev/core"
+import { type EndpointView, type Envelope, LIMITS, type ObjectivesProvider, PROTOCOL, RelayError, type SendResult, wrapMessage } from "@scp-dev/core"
 import { type DashboardEvent, HUB_LIMITS, type HubLimits } from "@scp-dev/hub"
-import { reachable, relaySocketUrl, WAKEABLE_MIRROR_MS, type WebSocketWithHeaders } from "./bridge"
-import { RelayClient } from "./client"
+import { type BridgeConfig, reachable, relaySocketUrl, WAKEABLE_MIRROR_MS, type WebSocketWithHeaders } from "./bridge"
+import { ChatLaunches } from "./chat-launches"
+import { type Hello, RelayClient } from "./client"
 import { type Broker, startBroker } from "./server"
 import { type FakeHubServer, startFakeHubServer } from "./testing"
 
@@ -138,6 +141,990 @@ async function hubLog(fake: FakeHubServer, token: string, event: string): Promis
   expect((await raw("hello", { protocol: PROTOCOL, machine: "audit", claim: { handle: "audit" } })).error).toBeUndefined()
   return ((await raw("log", { limit: 1000 })).result?.rows ?? []).filter((r: { event: string }) => r.event === event)
 }
+
+const orgReviews = "objectives.reviews.org"
+const reviewParts = ["objectives", "objectives.wake", "objectives.reviews"]
+const reviewSpace = { slug: "work", key: "W", access: "org_write", settings: { review: { mode: "required", reviewer: "human" } } }
+const issue = { kind: "issue", title: "Work" }
+const done = { state: "done" }
+type Item = { id: string; address: string; short_id: string; version: number; state: string }
+type History = { material: string; version: number; latest_id: string | null; reviews: { id: string; used_version: number | null }[] }
+type LinkCall = {
+  id: number
+  method: string
+  params: Record<string, unknown> & { method?: string; params?: Record<string, unknown>; from?: string; sync?: { part: number; parts: number }; full?: boolean }
+}
+type LinkReply = { id: number; result?: Record<string, unknown>; error?: { message: string; data: object } }
+
+async function reviewClient(broker: Broker, hello?: Hello) {
+  const client = await RelayClient.connect(broker.socket)
+  cleanups.push(() => client.close())
+  if (hello) await client.hello(hello)
+  return client
+}
+
+async function freshParts(broker: Broker, hello: Hello = { observe: true }) {
+  const client = await reviewClient(broker)
+  const { capabilities } = await client.hello(hello)
+  client.close()
+  return capabilities.filter((part) => part.startsWith("objectives"))
+}
+
+async function reviewLink(
+  options: {
+    hold?: string[]
+    hello?: Record<string, unknown>
+    provider?: ObjectivesProvider | undefined
+    user?: string | undefined
+    timeout?: number
+    standalone?: boolean
+  } = {},
+) {
+  const fake = startFakeHubServer({ tokens: { t: { user: "team", tokenId: "source" }, u: { user: "other", tokenId: "target" } } })
+  cleanups.push(() => fake.stop())
+  const dir = mkdtempSync(join(tmpdir(), "scp-review-"))
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+  const requests: (LinkCall & { socket: number })[] = []
+  const replies: LinkReply[] = []
+  const held: { call: LinkCall; release: (error?: object) => void }[] = []
+  const hold = new Set(options.hold)
+  const control = { token: "t", hello: options.hello ?? {}, error: undefined as object | undefined }
+  const sockets: Link[] = []
+  class Link extends EventTarget {
+    readonly ws: WebSocket
+    private readonly calls = new Map<number, { call: LinkCall; pause: boolean }>()
+    readonly index = sockets.length
+    constructor(url: string, init: { headers: Record<string, string> }) {
+      super()
+      sockets.push(this)
+      this.ws = new WebSocket(url, init)
+      for (const type of ["open", "error"]) this.ws.addEventListener(type, () => this.dispatchEvent(new Event(type)))
+      this.ws.addEventListener("close", ({ code, reason }) => this.dispatchEvent(Object.assign(new Event("close"), { code, reason })))
+      this.ws.addEventListener("message", (e) => {
+        const reply: LinkReply = JSON.parse(String(e.data))
+        const pending = this.calls.get(reply.id)
+        this.calls.delete(reply.id)
+        if (pending?.call.method === "hello" && reply.result) Object.assign(reply.result, control.hello)
+        replies.push(reply)
+        const release = (data?: object) => this.receive(data ? { id: reply.id, error: { message: "refused", data } } : reply)
+        if (pending?.pause) held.push({ call: pending.call, release })
+        else release()
+      })
+    }
+    get readyState() {
+      return this.ws.readyState
+    }
+    receive(frame: object) {
+      this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ jsonrpc: "2.0", ...frame }) }))
+    }
+    send(text: string) {
+      const call: LinkCall = JSON.parse(text)
+      requests.push({ ...call, socket: this.index })
+      if (call.method === "obj_forward" && control.error) {
+        const data = control.error
+        queueMicrotask(() => this.receive({ id: call.id, error: { message: "refused", data } }))
+        return
+      }
+      this.calls.set(call.id, { call, pause: hold.has(call.method) })
+      this.ws.send(text)
+    }
+    close(code?: number, reason?: string) {
+      this.ws.close(code, reason)
+    }
+  }
+  const start = () =>
+    startBroker({
+      dir,
+      policyPath: join(dir, "policy"),
+      idleMs: 0,
+      log: () => {},
+      user: options.user ?? "here",
+      objectivesProvider: options.provider,
+      bridge: options.standalone
+        ? undefined
+        : {
+            url: fake.url,
+            token: control.token,
+            credentials: async () => control.token,
+            machine: "desk",
+            webSocket: Link as unknown as BridgeConfig["webSocket"],
+            backoff: { minMs: 100, maxMs: 100 },
+            replyTimeoutMs: options.timeout,
+            fetch: async () => new Response(null, { status: 404 }),
+          },
+    })
+  const broker = await start()
+  cleanups.push(() => broker.stop())
+  const bridge = broker.bridge!
+  const forwards: { from: string; method: string }[] = []
+  if (bridge) {
+    const forward = bridge.objForward!
+    bridge.objForward = (from, method, params, origin) => {
+      forwards.push({ from, method })
+      return forward(from, method, params, origin)
+    }
+  }
+  const linked = () => waitFor(() => bridge.objectiveRoute!(), "a published objectives route")
+  if (!options.hold && !options.standalone) await linked()
+  const sent = () => requests.filter((c) => c.method === "obj_forward")
+  const take = async (method: string) => {
+    const next = await waitFor(() => held.find((h) => h.call.method === method), method)
+    held.splice(held.indexOf(next), 1)
+    return next.release
+  }
+  const socket = () => sockets.at(-1)!
+  const relink = async () => {
+    const prior = bridge.objectiveRoute!()
+    fake.drop(prior!.account, "desk")
+    return waitFor(() => bridge.objectiveRoute!() !== prior && bridge.objectiveRoute!(), "a replacement route")
+  }
+  const human = () => reviewClient(broker, { human: true, tty: true })
+  const peer = async <T>(method: string, params: object = {}) => {
+    const member = { member: "mb_n", name: "N", role: "member" as const, scoped: false }
+    const answer = (await fake.hub("team").objRpc(member, { jsonrpc: "2.0", id: 1, method, params })) as { result: T; error?: { message: string } }
+    if (answer.error) throw new Error(answer.error.message)
+    return answer.result
+  }
+  return { dir, fake, broker, bridge, start, human, peer, requests, replies, forwards, held, hold, control, linked, sent, take, socket, relink }
+}
+
+function pins(h: History) {
+  return { if_version: h.version, if_material: h.material, if_review: h.latest_id }
+}
+
+async function bothHomes(user?: string) {
+  const f = await reviewLink({ user })
+  const client = await f.human()
+  const create = async (home: string) => {
+    await client.request("obj_space_create", { ...reviewSpace, home })
+    return client.request<Item>("obj_create", { ...issue, space: "work", title: home, home })
+  }
+  const local = await create("local")
+  const org = await create("org")
+  expect(org.short_id).toBe(local.short_id)
+  await f.peer("obj_spaces")
+  const history = (item: string, home?: string) => client.request<History>("obj_reviews", { item, home })
+  return { ...f, client, local, org, history }
+}
+
+type BrokerReply = { id: number; result?: Item; error?: { code: number; data: Record<string, unknown> } }
+
+async function legacyHuman(broker: Broker) {
+  const socket = createConnection({ path: broker.socket })
+  cleanups.push(() => {
+    socket.destroy()
+  })
+  await new Promise<void>((resolve, reject) => {
+    socket.once("error", reject)
+    socket.once("connect", resolve)
+  })
+  let buffer = ""
+  let next = 0
+  const replies = new Map<number, (reply: BrokerReply) => void>()
+  socket.on("data", (chunk: Buffer) => {
+    buffer += chunk.toString()
+    for (let end = buffer.indexOf("\n"); end !== -1; end = buffer.indexOf("\n")) {
+      const frame: BrokerReply = JSON.parse(buffer.slice(0, end))
+      buffer = buffer.slice(end + 1)
+      replies.get(frame.id)?.(frame)
+      replies.delete(frame.id)
+    }
+  })
+  const raw = (method: string, params: object) =>
+    new Promise<BrokerReply>((resolve) => {
+      const id = ++next
+      replies.set(id, resolve)
+      socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)
+    })
+  expect((await raw("hello", { protocol: PROTOCOL, human: true, tty: true })).error).toBeUndefined()
+  return raw
+}
+
+describe("review bridge", () => {
+  for (const grants of [true, false]) {
+    test(`org review waits for full sync, reconciliation and subscribe, grant binding ${grants}`, async () => {
+      const resume = Promise.withResolvers<void>()
+      const connected = ChatLaunches.prototype.connected
+      const reconcile = spyOn(ChatLaunches.prototype, "connected").mockImplementation(async function (this: ChatLaunches, link) {
+        await connected.call(this, link)
+        await resume.promise
+      })
+      cleanups.push(() => {
+        resume.resolve()
+        reconcile.mockRestore()
+      })
+      const f = await reviewLink({ hold: ["hello", "mirror", "watch", "subscribe"], hello: grants ? {} : { grant_maps: undefined } })
+      const check = async (ready: boolean) => {
+        expect(f.bridge.objectives!()).toBe(ready)
+        expect(!!f.bridge.objectiveRoute!()).toBe(ready)
+        for (const hello of [{ observe: true }, { human: true, tty: true }, { claim: { handle: "worker", harness: "test" } }]) {
+          const parts = await freshParts(f.broker, hello)
+          expect(parts.filter((p) => p === orgReviews)).toEqual(ready ? [orgReviews] : [])
+        }
+      }
+      const hello = await f.take("hello")
+      expect(f.requests[0]!.params).toEqual({
+        protocol: PROTOCOL,
+        machine: "desk",
+        bridge: true,
+        parts: true,
+        topics: true,
+        objectives: true,
+        chat_sync: true,
+        chat_sources: true,
+      })
+      const reply = f.replies.find((r) => r.id === f.requests[0]!.id)!.result!
+      if (grants) expect(structuredClone(reply.grant_maps)).toMatchObject({ version: 1, binding: expect.stringMatching(/^b_[a-f0-9]{32}$/) })
+      else expect(reply.grant_maps).toBeUndefined()
+      await check(false)
+      for (let i = 0; i < 240; i++) f.broker.core.claim({ handle: `w${i}`, harness: "test", cwd: `/${"d".repeat(1000)}` })
+      hello()
+      await waitFor(() => f.held.some(({ call }) => call.params.sync?.part === 1), "multipart mirror")
+      const count = f.held.find(({ call }) => call.params.sync)!.call.params.sync!.parts
+      expect(count).toBeGreaterThan(1)
+      await waitFor(() => f.held.filter(({ call }) => call.params.sync).length === count, "all full parts")
+      f.hold.delete("mirror")
+      await check(false)
+      for (const entry of f.held.splice(0).sort((a, b) => a.call.id - b.call.id)) {
+        if (entry.call.params.sync?.part === count) await check(false)
+        entry.release()
+      }
+      await waitFor(() => reconcile.mock.calls.length, "chat reconciliation")
+      await check(false)
+      resume.resolve()
+      for (const step of ["watch", "subscribe"]) {
+        const release = await f.take(step)
+        await check(false)
+        release()
+      }
+      await f.linked()
+      await check(true)
+    })
+  }
+
+  test("failed setup and late replies cannot publish a dead link", async () => {
+    for (const step of ["hello", "mirror", "watch", "subscribe"]) {
+      const f = await reviewLink({ hold: [step] })
+      const release = await f.take(step)
+      release({ code: "unauthorized" })
+      await waitFor(() => f.bridge.status().last_error, "failed setup")
+      expect(f.bridge.objectiveRoute!()).toBeNull()
+      expect(f.bridge.objectives!()).toBe(false)
+      expect(await freshParts(f.broker)).not.toContain(orgReviews)
+    }
+    const f = await reviewLink({ hold: ["watch"] })
+    const late = await f.take("watch")
+    f.hold.clear()
+    f.fake.drop("team", "desk")
+    await f.linked()
+    late()
+    expect(f.requests.filter((r) => r.method === "subscribe").map((r) => r.socket)).toEqual([1])
+    expect(await freshParts(f.broker)).toContain(orgReviews)
+  })
+
+  test("a revoked notice withdraws reviews before the close code decides whether to reconnect or park", async () => {
+    const f = await reviewLink()
+    const reason = "the token could not be revalidated, try again"
+    const from = f.broker.core.humanId()
+    for (const code of [1013, 1008]) {
+      f.broker.core.mirror("other", [{ address: "local/worker", kind: "agent", presence: "online", parent_ep: null, depth: 0 }])
+      const socket = f.socket()
+      const before = f.bridge.status()
+      const count = f.requests.length
+      socket.receive({ method: "revoked", params: { reason } })
+      expect(f.bridge.status()).toEqual(before)
+      expect(f.bridge.objectiveRoute!()).toBeNull()
+      await expect(f.bridge.objForward!(from, "obj_reviews", { item: "W-1" })).rejects.toMatchObject({ code: "unavailable" })
+      await expect(f.bridge.forward(from, { to: "other/worker", body: "hello" })).rejects.toMatchObject({ code: "unavailable" })
+      await expect(f.bridge.topicForward!(from, "topics", {})).rejects.toMatchObject({ code: "unavailable" })
+      expect(f.requests).toHaveLength(count)
+
+      const closed = new Promise<void>((resolve) => socket.addEventListener("close", () => resolve(), { once: true }))
+      f.fake.sockets("team")[0]!.close(code, "ended")
+      await closed
+      if (code === 1013) {
+        expect(f.bridge.status()).toMatchObject({ connected: false, state: "connecting", last_error: expect.stringContaining("1013") })
+        await f.linked()
+        expect(f.socket()).not.toBe(socket)
+      } else {
+        expect(f.bridge.status()).toMatchObject({ connected: false, state: "parked", last_error: `revoked or unauthorized: ${reason}` })
+      }
+    }
+  })
+
+  test("revocation, replacement, rollout and restart discard the previous capabilities", async () => {
+    const f = await reviewLink()
+    for (const code of [1008, 4000, 4001, 4012]) {
+      const route = f.bridge.objectiveRoute!()!
+      f.hold.add("hello")
+      if (code === 1008) f.socket().receive({ method: "revoked", params: {} })
+      f.fake.sockets("team")[0]?.close(code, "ended")
+      await waitFor(() => !f.bridge.status().connected, "link lost")
+      expect(route.has("objectives")).toBe(false)
+      expect(f.bridge.objectiveRoute!()).toBeNull()
+      expect(await freshParts(f.broker)).not.toContain(orgReviews)
+      f.bridge.relink()
+      const release = await f.take("hello")
+      f.hold.clear()
+      release()
+      await f.linked()
+      expect(await freshParts(f.broker)).toContain(orgReviews)
+    }
+    await f.bridge.stop()
+    expect(await freshParts(f.broker)).not.toContain(orgReviews)
+    await f.broker.stop()
+    f.control.hello = { capabilities: ["objectives"] }
+    const restarted = await f.start()
+    cleanups.push(() => restarted.stop())
+    await waitFor(() => restarted.bridge!.status().connected, "same directory restart")
+    expect(await freshParts(restarted)).not.toContain(orgReviews)
+  })
+
+  test("the org review suffix requires objectives but is independent of local review support", async () => {
+    for (const parts of [undefined, [], ["objectives.wake", orgReviews], null]) {
+      const provider: ObjectivesProvider | undefined =
+        parts === undefined
+          ? undefined
+          : {
+              name: "test",
+              capabilities: () => parts ?? [],
+              limits: () => ({}),
+              call: async () => ({}),
+              async start() {
+                if (!parts) throw new Error("offline")
+              },
+            }
+      const f = await reviewLink({ provider })
+      const local = parts === null ? [] : ["objectives", ...(parts ?? f.broker.core.objParts()).filter((p) => p !== orgReviews)]
+      expect(await freshParts(f.broker)).toEqual(parts === null ? [] : [...local, orgReviews])
+      const client = await f.human()
+      for (const hello of [
+        { capabilities: [] },
+        { capabilities: ["objectives"] },
+        { capabilities: ["objectives", "objectives.reviews"] },
+        { grant_maps: { version: 1, binding: "bad" } },
+      ]) {
+        f.control.hello = hello
+        await f.relink()
+        expect(await freshParts(f.broker)).toEqual(local)
+        await expect(client.request("obj_reviews", { home: "org" })).rejects.toMatchObject({
+          code: hello.capabilities?.length === 0 ? "unavailable" : "method_not_found",
+        })
+      }
+      expect(f.sent()).toEqual([])
+      await f.bridge.stop()
+      expect(await freshParts(f.broker)).toEqual(local)
+      await expect(client.request("obj_reviews", { home: "org" })).rejects.toMatchObject({ code: "unavailable", retryAfterS: 5 })
+    }
+  })
+
+  test("a provider cannot supply the org suffix or substitute for a missing forwarder", async () => {
+    const f = await reviewLink({
+      provider: { name: "test", capabilities: () => [orgReviews, orgReviews], limits: () => ({}), call: async () => ({}) },
+    })
+    expect(await freshParts(f.broker)).toEqual(["objectives", orgReviews])
+    const forward = f.bridge.objForward!
+    delete f.bridge.objForward
+    expect(await freshParts(f.broker)).toEqual(["objectives"])
+    f.bridge.objForward = forward
+    delete f.bridge.objectiveRoute
+    expect(await freshParts(f.broker)).toEqual(["objectives"])
+    const human = await f.human()
+    expect(await human.request("obj_spaces", { home: "org" })).toMatchObject({ spaces: [] })
+    await expect(human.request("obj_reviews", { home: "org" })).rejects.toMatchObject({ code: "method_not_found" })
+    expect(f.sent()).toHaveLength(1)
+  })
+
+  test("a standalone broker resolves its own short ids and has no org route", async () => {
+    const f = await reviewLink({ standalone: true })
+    const human = await f.human()
+    expect(await freshParts(f.broker)).not.toContain(orgReviews)
+    await human.request("obj_space_create", reviewSpace)
+    const item = await human.request<Item>("obj_create", { ...issue, space: "work" })
+    expect(await human.request("obj_reviews", { item: item.short_id })).toMatchObject({ reviews: [] })
+    await expect(human.request("obj_reviews", { item: item.short_id, home: "org" })).rejects.toMatchObject({ code: "not_found" })
+  })
+
+  test("a live hub without reviews permits bare local review ids until a relink enables reviews", async () => {
+    const f = await reviewLink({ hello: { capabilities: ["objectives", "objectives.wake"] } })
+    const human = await f.human()
+    await human.request("obj_space_create", reviewSpace)
+    const item = await human.request<Item>("obj_create", { ...issue, space: "work" })
+    const history = () => human.request("obj_reviews", { item: item.short_id })
+    const local = await human.request("obj_reviews", { item: item.id })
+    expect(await history()).toEqual(local)
+    f.control.hello = { capabilities: [] }
+    await f.relink()
+    expect(await history()).toEqual(local)
+    f.control.hello = { capabilities: reviewParts }
+    await f.relink()
+    await expect(history()).rejects.toMatchObject({ code: "invalid_params", message: expect.stringContaining("qualify the item or pass home") })
+    expect(f.sent()).toEqual([])
+  })
+
+  test("a legacy route refuses a nested batch at its outer op index before forwarding", async () => {
+    const f = await reviewLink({ hello: { capabilities: ["objectives"] } })
+    const human = await f.human()
+    const create = { method: "obj_space_create", params: { slug: "work", key: "W" } }
+    const review = { method: "obj_review_request", params: { item: "W-1" } }
+    const ops = [create, { method: "obj_batch", params: { ops: [review] } }]
+    await expect(human.request("obj_batch", { home: "org", ops })).rejects.toMatchObject({ code: "invalid_params", detail: { op: 1 } })
+    expect(f.forwards).toEqual([])
+    expect(f.sent()).toEqual([])
+  })
+
+  test("a legacy hub receives no review methods, policy, options or filters", async () => {
+    const f = await reviewLink({ hello: { capabilities: ["objectives"] } })
+    const human = await f.human()
+    const create = { method: "obj_create", params: { ...issue, space: "work" } }
+    for (const [method, params] of [
+      ["obj_reviews", {}],
+      ["obj_review_request", { item: "W-1" }],
+      ["obj_review_decide", { item: "team/work/W-1" }],
+      ["obj_spaces", { reviews: true }],
+      ["obj_get", { reviews: false }],
+      ["obj_context", { reviews: null }],
+      ["obj_space_create", { settings: { review: null } }],
+      ["obj_space_update", { set: { settings: { review: {} } } }],
+      ["obj_items", { filter: "-review:approved" }],
+      ["obj_items", { filter: { not: { or: [{ and: [{ field: "reviewer", op: "null" }] }] } } }],
+      ["obj_put", { type: "view", filter: "reviewer:null" }],
+    ] as const) {
+      const code = method.startsWith("obj_review") ? "method_not_found" : "invalid_params"
+      await expect(human.request(method, { home: "org", ...params })).rejects.toMatchObject({ code })
+      const ops = [create, { method, params }, { method: "obj_reviews", params: { item: "$0" } }]
+      await expect(human.request("obj_batch", { home: "org", ops })).rejects.toMatchObject({ code, detail: { op: 1 } })
+    }
+    expect(f.forwards).toEqual([])
+    expect(f.sent()).toEqual([])
+    await human.request("obj_space_create", { org: true, slug: "work", key: "W" })
+    const { id: item, short_id } = await human.request<Item>("obj_create", { ...issue, space: "team/work" })
+    expect(short_id).toBe("W-1")
+    for (const [method, params] of [
+      ["obj_items", { space: "team/work", filter: '"review:approved"', view: "decisions" }],
+      ["obj_update", { item, set: { state: "in_review" } }],
+      ["obj_put", { type: "link", kind: "pr", item, url: "https://example.invalid/work", meta: { review: true } }],
+      ["obj_put", { type: "link", kind: "pr", item, url: "https://example.invalid/work", signal: "review" }],
+    ] as const) {
+      const count = f.sent().length
+      await human.request(method, params)
+      expect(f.sent()).toHaveLength(count + 1)
+      expect(f.sent().at(-1)!.params).toMatchObject({ method, params })
+    }
+    f.control.error = { code: "unavailable" }
+    await expect(human.request("obj_update", { item, set: done })).rejects.toMatchObject({ code: "unavailable" })
+    expect(f.sent().at(-1)!.params).toMatchObject({ method: "obj_update", params: { item, set: done } })
+  })
+
+  test("review methods without an item reach the local provider even when it lacks review support", async () => {
+    const link = await reviewLink({
+      provider: {
+        name: "test",
+        capabilities: () => [],
+        limits: () => ({}),
+        async call(_actor, method) {
+          throw new RelayError("method_not_found", `unknown method ${method}`)
+        },
+      },
+    })
+    const client = await link.human()
+    for (const method of ["obj_reviews", "obj_review_request", "obj_review_decide"]) {
+      await expect(client.request(method, {})).rejects.toMatchObject({ code: "method_not_found", message: `unknown method ${method}` })
+    }
+  })
+
+  test("obj_reviews without an item gets the built-in engine's validation error", async () => {
+    const link = await reviewLink()
+    const client = await link.human()
+    await expect(client.request("obj_reviews", {})).rejects.toMatchObject({
+      code: "invalid_params",
+      message: expect.stringContaining("item is an id"),
+    })
+  })
+
+  test("ambiguous review methods require a qualified item or home", async () => {
+    const { client, history, local, org, sent, peer } = await bothHomes()
+    const item = local.short_id
+    const before = sent().length
+    for (const method of ["obj_reviews", "obj_review_request", "obj_review_decide"]) {
+      await expect(client.request(method, { item })).rejects.toMatchObject({
+        code: "invalid_params",
+        message: expect.stringMatching(/local.*team.*qualify the item or pass home/),
+      })
+    }
+    expect(sent()).toHaveLength(before)
+    for (const prefix of ["local", "me", "here"]) expect(await history(`${prefix}/work/${item}`)).toEqual(await history(item, "local"))
+    const remote = await history(org.address, "local")
+    expect(remote).toEqual(await history(item, "org"))
+    expect(remote.material).not.toBe((await history(local.id)).material)
+    expect(await history(org.id)).toEqual(remote)
+    const request = { item, reviewer: "mb_n", ...pins(remote) }
+    const { review } = await client.request<{ review: { id: string } }>("obj_review_request", { ...request, home: "org" })
+    expect((await history(org.address)).latest_id).toBe(review.id)
+    expect((await history(local.id)).reviews).toEqual([])
+    const other = await peer<Item>("obj_create", { ...issue, space: "work" })
+    const pin = await history(other.short_id)
+    const round = await peer<{ review: { id: string } }>("obj_review_request", { item: other.id, reviewer: "mb_0", ...pins(pin) })
+    expect(await client.request("obj_review_decide", { item: other.address, review: round.review.id, decision: "approved" })).toMatchObject({
+      review: { item: other.id, state: "approved" },
+    })
+    await expect(history(other.short_id, "local")).rejects.toMatchObject({ code: "not_found" })
+  })
+
+  test("a bare close stays subject to local review and cannot spend an org approval", async () => {
+    const { client, history, local, org, sent, peer, fake, bridge, linked } = await bothHomes()
+    const item = local.short_id
+    const request = { item: org.address, reviewer: "mb_n", ...pins(await history(org.address)) }
+    const { review } = await client.request<{ review: { id: string } }>("obj_review_request", request)
+    await peer("obj_review_decide", { item: org.id, review: review.id, decision: "approved" })
+    const approved = await history(org.address)
+    expect(approved.reviews).toMatchObject([{ id: review.id, state: "approved", used_version: null }])
+    const checkLocal = async () => {
+      const count = sent().length
+      expect(await client.request("obj_get", { item, reviews: true })).toMatchObject({ id: local.id })
+      const close = { method: "obj_update", params: { item, set: done } }
+      await expect(client.request(close.method, close.params)).rejects.toMatchObject({ code: "scope_refused", detail: { reason: "review_required" } })
+      await expect(client.request("obj_batch", { ops: [close] })).rejects.toMatchObject({ code: "scope_refused", detail: { reason: "review_required", op: 0 } })
+      expect((await history(item, "local")).reviews).toEqual([])
+      expect(sent()).toHaveLength(count)
+    }
+    await checkLocal()
+    fake.sockets("team")[0]!.close(1008, "offline")
+    await waitFor(() => !bridge.status().connected, "disconnect")
+    await checkLocal()
+    await expect(history(item)).rejects.toMatchObject({ code: "invalid_params" })
+    bridge.relink()
+    await linked()
+    expect(await history(org.address)).toEqual(approved)
+    expect(await client.request("obj_get", { item: org.address })).toMatchObject({ state: org.state, version: org.version })
+    expect(await client.request("obj_update", { item: org.address, set: done })).toMatchObject({ id: org.id, state: "done" })
+  })
+
+  test("only the item and home select a review, including a project slug path", async () => {
+    const { client, history, local, org, sent } = await bothHomes()
+    const project = await client.request<Item>("obj_create", { kind: "project", space: "team/work", title: "Plan", slug: "plan" })
+    expect(await history("team/work/plan")).toEqual(await history(project.id))
+    const localPin = pins(await history(local.id))
+    const remotePin = pins(await history(org.id))
+    const count = sent().length
+    await expect(history(local.address, "org")).rejects.toMatchObject({ code: "invalid_params" })
+    await expect(history("elsewhere/work/W-1")).rejects.toMatchObject({ code: "not_found" })
+    await expect(client.request("obj_reviews", { space: "team/work" })).rejects.toMatchObject({ code: "invalid_params" })
+    await expect(client.request("obj_review_request", { item: local.id, reviewer: "team/desk/worker", ...localPin })).rejects.toMatchObject({
+      code: "not_found",
+    })
+    await expect(client.request("obj_review_decide", { item: local.id, review: "team/round", decision: "approved" })).rejects.toMatchObject({
+      code: "not_found",
+    })
+    for (const key of ["space", "parent", "project", "id", "chat", "spaces", "org"]) {
+      const extra = { [key]: key === "spaces" ? ["team/work"] : "team/work" }
+      await expect(client.request("obj_reviews", { item: local.id, ...extra })).rejects.toMatchObject({ code: "invalid_params" })
+    }
+    expect(sent()).toHaveLength(count)
+    const request = { item: org.address, reviewer: "local/worker", ...remotePin, if_review: "local/round" }
+    await expect(client.request("obj_review_request", request)).rejects.toMatchObject({ detail: { reason: "review_stale" } })
+    expect(sent().at(-1)!.params.params).toEqual(request)
+    await expect(client.request("obj_reviews", { item: org.id, space: "local/work" })).rejects.toMatchObject({ code: "invalid_params" })
+    expect(sent().at(-1)!.params.params).toEqual({ item: org.id, space: "local/work" })
+    expect(sent()).toHaveLength(count + 2)
+  })
+
+  test("a shared local alias and account prefix needs a home", async () => {
+    const { history, local, org, sent } = await bothHomes("team")
+    await expect(history(org.address)).rejects.toMatchObject({ code: "invalid_params" })
+    const count = sent().length
+    expect(await history(org.address, "local")).toEqual(await history(local.address))
+    expect(sent()).toHaveLength(count)
+    expect(await history(org.address, "org")).toEqual(await history(org.id))
+    expect(sent()).toHaveLength(count + 2)
+  })
+
+  test("batch references and explicit op homes select one transaction and keep the original guards", async () => {
+    const { client, history, org, local, sent } = await bothHomes()
+    const item = org.short_id
+    const request = { item, reviewer: "mb_n", ...pins(await history(org.id)) }
+    const update = { method: "obj_update", params: { item: org.address, set: { priority: 2 } } }
+    const review = (params: object) => ({ method: "obj_review_request", params })
+    const batch = (ops: object[], home?: unknown) => client.request("obj_batch", { ops, home })
+    const count = sent().length
+    await expect(batch([update, review({ ...request, item: local.address })], "org")).rejects.toMatchObject({ code: "invalid_params" })
+    await expect(batch([update, review({ ...request, home: "local" })])).rejects.toMatchObject({ code: "invalid_params" })
+    await expect(batch([update, review({ ...request, home: false })])).rejects.toMatchObject({ code: "invalid_params", detail: { op: 1 } })
+    await expect(batch([update], "bad")).rejects.toMatchObject({ code: "invalid_params" })
+    for (const key of ["reviewer", "if_review", "if_material", "request_note"]) {
+      await expect(batch([update, review({ ...request, [key]: "$0" })])).rejects.toMatchObject({ code: "invalid_params", detail: { op: 1 } })
+    }
+    await expect(batch([update, { method: "obj_review_decide", params: { item, review: "$0.id", decision: "approved" } }])).rejects.toMatchObject({
+      code: "invalid_params",
+      detail: { op: 1 },
+    })
+    await expect(batch([review({ ...request, item: local.address, reviewer: "me", ...pins(await history(local.id)) })], "org")).rejects.toMatchObject({
+      code: "scope_refused",
+      detail: { op: 0, reason: "review_ineligible" },
+    })
+    expect(sent()).toHaveLength(count)
+    for (const ref of ["$0", "$0.id"]) {
+      const op = review({ ...request, item: ref })
+      await expect(batch([update, op], "local")).rejects.toMatchObject({ code: "conflict", detail: { op: 1, version: org.version + 1 } })
+      expect(sent().at(-1)!.params.params).toEqual({ ops: [update, op] })
+    }
+    for (const ref of ["$0.missing", "$1", "$2.id"]) {
+      await expect(batch([update, review({ ...request, item: ref })], "org")).rejects.toMatchObject({ code: "invalid_params", detail: { op: 1 } })
+    }
+    const close = { method: "obj_update", params: { item, set: done } }
+    await expect(batch([review({ ...request, home: "org" }), close], "org")).rejects.toMatchObject({
+      code: "scope_refused",
+      detail: { reason: "review_required", op: 1 },
+    })
+    expect(sent().at(-1)!.params.params).toEqual({ ops: [review(request), close] })
+    expect(await history(org.id)).toMatchObject({ version: org.version, reviews: [] })
+    expect(await batch([review({ ...request, home: "org" })])).toMatchObject({ results: [{ review: { item: org.id, state: "requested" } }] })
+    expect((await history(local.id)).reviews).toEqual([])
+  })
+
+  test("a strict review op receives no routing fields at either home", async () => {
+    const { client, history, local, org, sent } = await bothHomes()
+    for (const [home, item] of [
+      ["local", local],
+      ["org", org],
+    ] as const) {
+      const params = { item: item.short_id, reviewer: home === "local" ? "me" : "mb_n", ...pins(await history(item.id)), client_id: "request" }
+      const op = { method: "obj_review_request", params: { ...params, home } }
+      const before = sent().length
+      const result = client.request("obj_batch", { home: home === "org" ? "local" : "org", ops: [op] })
+      if (home === "local") {
+        await expect(result).rejects.toMatchObject({ code: "scope_refused", detail: { reason: "review_ineligible", op: 0 } })
+        expect(sent()).toHaveLength(before)
+      } else {
+        expect(await result).toMatchObject({ results: [{ review: { item: org.id } }] })
+        expect(sent().at(-1)!.params.params).toEqual({ ops: [{ method: op.method, params }] })
+      }
+    }
+  })
+
+  test("a waiting review and a plain update never cross a replaced connection", async () => {
+    const f = await reviewLink()
+    const human = await f.human()
+    for (const change of ["same", "binding", "parts", "rejection", "chunk", "account"]) {
+      const route = f.bridge.objectiveRoute!()!
+      f.hold.add("mirror")
+      const ids = change === "chunk" ? Array.from({ length: 33 }, (_, i) => f.broker.core.claim({ handle: `w${i}`, harness: "test" }).endpoint.id) : []
+      const mirror = ids.length ? f.bridge.mirrorNow!(ids) : f.bridge.changed(f.broker.core.humanId())
+      const release = await f.take("mirror")
+      const before = f.sent().length
+      const methods = ["obj_review_request", "obj_review_decide", "obj_reviews", "obj_update"]
+      f.forwards.length = 0
+      const waiting = Promise.all(methods.map((method) => code(human.request(method, { item: "team/work/W-1", set: done }))))
+      await waitFor(() => f.forwards.length === methods.length, "all calls waiting")
+      expect(f.sent()).toHaveLength(before)
+      if (change === "chunk") {
+        release()
+        await f.take("mirror")
+        expect(f.sent()).toHaveLength(before)
+      }
+      f.hold.clear()
+      if (change === "binding") f.control.hello = { grant_maps: { version: 1, binding: `b_${"1".repeat(32)}` } }
+      if (change === "parts") f.control.hello = { capabilities: ["objectives"] }
+      if (change === "account") f.control.token = "u"
+      if (change === "rejection") release({ code: "unavailable" })
+      else f.fake.drop("team", "desk")
+      expect(await waiting).toEqual(methods.map(() => "unavailable"))
+      await waitFor(() => f.bridge.objectiveRoute!() && f.bridge.objectiveRoute!() !== route, "replacement")
+      if (change === "chunk") expect(await mirror).toBe(false)
+      else if (change !== "rejection") release()
+      expect(f.sent()).toHaveLength(before)
+      if (change === "parts") {
+        await expect(human.request("obj_reviews", { item: "team/work/W-1" })).rejects.toMatchObject({ code: "method_not_found" })
+        f.control.hello = {}
+        await f.relink()
+      }
+      if (change === "account") {
+        expect(f.bridge.objectiveRoute!()!.account).toBe("other")
+        await expect(human.request("obj_reviews", { item: "team/work/W-1" })).rejects.toMatchObject({ code: "not_found" })
+        expect(f.sent()).toHaveLength(before)
+      }
+      await human.request("obj_spaces", { home: "org", reviews: true })
+      expect(f.sent().at(-1)!.socket).toBe(f.socket().index)
+    }
+  })
+
+  test("a new local hit during a mirror wait does not redirect an org review or close", async () => {
+    const f = await reviewLink()
+    const client = await f.human()
+    await client.request("obj_space_create", reviewSpace)
+    f.hold.add("mirror")
+    f.bridge.changed(f.broker.core.humanId())
+    const release = await f.take("mirror")
+    const waiting = Promise.all([code(client.request("obj_reviews", { item: "W-1" })), code(client.request("obj_update", { item: "W-1", set: done }))])
+    await waitFor(() => f.forwards.length === 2, "pending calls")
+    const created = await client.request<Item>("obj_create", { ...issue, space: "work" })
+    release()
+    expect(await waiting).toEqual(["unavailable", "unavailable"])
+    expect(f.sent()).toEqual([])
+    expect(await client.request("obj_get", { item: "W-1" })).toMatchObject({ id: created.id, state: created.state })
+  })
+
+  test("only the original route view can authorize a waiting call", async () => {
+    const f = await reviewLink()
+    const client = await f.human()
+    const view = spyOn(f.bridge, "objectiveRoute")
+    cleanups.push(() => {
+      view.mockRestore()
+    })
+    f.hold.add("mirror")
+    f.bridge.changed(f.broker.core.humanId())
+    const release = await f.take("mirror")
+    const waiting = code(client.request("obj_reviews", { item: "team/work/W-1" }))
+    await waitFor(() => f.forwards.length, "pending read")
+    view.mockReturnValue({ ...f.bridge.objectiveRoute!()! })
+    release()
+    expect(await waiting).toBe("unavailable")
+    expect(f.sent()).toEqual([])
+  })
+
+  test("a renamed sender waits for its last mirror and a spent ticket loses its authority", async () => {
+    const f = await reviewLink()
+    const client = await reviewClient(f.broker)
+    const { endpoint } = await client.hello({ claim: { handle: "first", harness: "test" } })
+    const id = endpoint!.id
+    const ticket = spyOn(f.broker.core, "wakeTicketHolder").mockReturnValue(id)
+    cleanups.push(() => {
+      ticket.mockRestore()
+    })
+    const own = await reviewClient(f.broker, { observe: true, ticket: "run" })
+    f.hold.add("mirror")
+    f.bridge.changed(id)
+    const release = await f.take("mirror")
+    const params = { item: "team/work/W-1" }
+    const pending = code(client.request("obj_reviews", params))
+    const spent = code(own.request("obj_review_decide", params))
+    await waitFor(() => f.forwards.length === 2, "two calls on one endpoint")
+    expect(f.forwards.map((call) => call.from)).toEqual([id, id])
+    ticket.mockReturnValue(null)
+    await client.request("rename", { handle: "next" })
+    const renamed = await f.take("mirror")
+    await agent(f.broker, "first", "test")
+    const reused = await f.take("mirror")
+    f.hold.clear()
+    reused()
+    release()
+    expect(f.sent()).toEqual([])
+    renamed()
+    expect(await pending).toBe("not_found")
+    expect(await spent).toBe("unauthorized")
+    expect(f.sent().map((c) => c.params)).toEqual([{ from: "next", method: "obj_reviews", params }])
+  })
+
+  test("a superseded session cannot write through its successor", async () => {
+    const f = await reviewLink()
+    const key = `pid:${process.pid}:start`
+    const claim = { handle: "worker", harness: "test", process: key, session: key, harness_session: "session", derived: true }
+    const client = await reviewClient(f.broker)
+    const { endpoint } = await client.hello({ instance: "first", claim })
+    f.hold.add("mirror")
+    f.bridge.changed(endpoint!.id)
+    const release = await f.take("mirror")
+    const pending = client.request("obj_review_decide", { item: "team/work/W-1" }).catch((error: unknown) => error)
+    await waitFor(() => f.forwards.length, "pending vote")
+    f.hold.clear()
+    const next = await reviewClient(f.broker, { instance: "second", claim })
+    await waitFor(() => client.closed, "first session closed")
+    release()
+    await next.request("obj_spaces", { home: "org" })
+    expect(await pending).toBeInstanceOf(Error)
+    expect(f.sent().map((c) => c.params.method)).toEqual(["obj_spaces"])
+  })
+
+  test("a waiting self session loses authority when its endpoint is retired", async () => {
+    const f = await reviewLink()
+    const human = await f.human()
+    const key = "pid:200:Thu-Oct-15-10:00:00-2026"
+    const client = await reviewClient(f.broker)
+    const { endpoint } = await client.hello({ claim: { handle: "worker", harness: "test", session: key, process: key, lineage: [key] } })
+    const self = await reviewClient(f.broker, { observe: true, self: [key] })
+    await agent(f.broker, "other", "test")
+    f.hold.add("mirror")
+    f.bridge.changed(endpoint!.id)
+    const release = await f.take("mirror")
+    const pending = code(self.request("obj_reviews", { item: "team/work/W-1" }))
+    await waitFor(() => f.forwards.length, "pending self read")
+    f.hold.clear()
+    await human.request("leave", { endpoint: "worker" })
+    await waitFor(() => f.broker.core.whoami(endpoint!.id).presence === "offline", "released worker")
+    await human.request("rename", { endpoint: "other", handle: "worker", take_over: true })
+    expect(f.broker.core.objEndpointLive(endpoint!.id)).toBe(false)
+    release()
+    expect(await pending).toBe("unauthorized")
+    expect(f.sent()).toEqual([])
+  })
+
+  test("read-only origins never send a write and lineage reads stay narrow", async () => {
+    const f = await reviewLink()
+    const key = "pid:200:Thu-Oct-15-10:00:00-2026"
+    const claim = { handle: "worker", harness: "test", session: key, process: key, lineage: [key] }
+    await reviewClient(f.broker, { claim })
+    const observer = await reviewClient(f.broker, { observe: true })
+    const lineage = await reviewClient(f.broker, { human: true, tty: true, lineage: [key] })
+    const watching = await reviewClient(f.broker, { observe: true, lineage: [key] })
+    const hook = await reviewClient(f.broker, { transient: true, claim })
+    const item = "team/work/W-1"
+    for (const client of [await reviewClient(f.broker), hook, observer, lineage, watching]) {
+      for (const method of ["obj_review_request", "obj_review_decide", "obj_update", "obj_batch"]) {
+        const params = method === "obj_batch" ? { ops: [{ method: "obj_review_request", params: { item } }] } : { item, set: done }
+        await expect(client.request(method, params)).rejects.toMatchObject({ code: "unauthorized" })
+      }
+    }
+    await expect(observer.request("obj_forward", {})).rejects.toMatchObject({ code: "unauthorized" })
+    await expect(observer.request("obj_chat_sync", {})).rejects.toMatchObject({ code: "method_not_found" })
+    expect(f.sent()).toEqual([])
+    for (const client of [observer, lineage, watching]) expect(await code(client.request("obj_reviews", { item }))).toBe("not_found")
+    expect(f.sent().map((c) => c.params)).toEqual(["", "worker", "worker"].map((from) => ({ from, method: "obj_reviews", params: { item }, narrow: true })))
+    const self = await reviewClient(f.broker, { observe: true, self: [key] })
+    const params = { item, from: "other", tty: true, narrow: false, principal: "mb_0" }
+    await expect(self.request("obj_review_request", params)).rejects.toMatchObject({ code: "invalid_params" })
+    expect(f.sent().at(-1)!.params).toEqual({ from: "worker", method: "obj_review_request", params })
+  })
+
+  test("a local provider cannot add private fields or a spurious reason to an objectives error", async () => {
+    const f = await reviewLink({
+      standalone: true,
+      provider: {
+        name: "test",
+        capabilities: () => reviewParts.slice(1),
+        limits: () => ({}),
+        async call() {
+          throw new RelayError("conflict", "changed", 1, { op: 0, version: 3, reason: "review_stale", controller: "private", note: "hidden" })
+        },
+      },
+    })
+    const raw = await legacyHuman(f.broker)
+    const reply = await raw("obj_reviews", { item: "W-1" })
+    expect(reply.error!.data).toEqual({ code: "conflict", retry_after: 1, op: 0, version: 3 })
+  })
+
+  test("the raw socket and client preserve public refusal details and retry zero", async () => {
+    const f = await reviewLink()
+    const raw = await legacyHuman(f.broker)
+    const human = await f.human()
+    const params = { home: "org", ops: [{ method: "obj_update", params: { item: "W-1", set: done } }] }
+    for (const reason of ["review_required", "review_ineligible", "review_stale", "close_first", "reopen_first"]) {
+      const detail = { reason, op: 0, version: 5 }
+      const data = { code: "scope_refused", retry_after: 0, ...detail }
+      f.control.error = { ...data, note: "hidden", controller: "hidden", binding: "hidden" }
+      const reply = await raw("obj_batch", params)
+      expect(reply.error!.code).toBe(-32000)
+      expect(reply.error!.data).toEqual(data)
+      await expect(human.request("obj_batch", params)).rejects.toMatchObject({ code: data.code, retryAfterS: 0, detail })
+    }
+    for (const [code, reason] of [
+      ["scope_refused", "other"],
+      ["not_found", "review_required"],
+      ["scope_refused", null],
+    ]) {
+      f.control.error = { code, reason, version: "5", op: -1, tree: {}, retry_after: -1 }
+      expect((await raw("obj_batch", params)).error!.data).toEqual({ code })
+      await expect(human.request("obj_batch", params)).rejects.toMatchObject({ code, detail: undefined, retryAfterS: undefined })
+    }
+    f.control.error = { code: "conflict", version: 3, op: 1, reason: "review_stale" }
+    expect((await raw("obj_batch", params)).error!.data).toEqual({ code: "conflict", version: 3, op: 1 })
+    expect((await raw("obj_reviews", { home: "bad" })).error!.code).toBe(-32602)
+    expect((await raw("obj_chat_sync", {})).error!.code).toBe(-32601)
+  })
+
+  test("a legacy human consumes the hub approval once, including across replay and reopen", async () => {
+    const { broker, client, history, org, local, peer, sent } = await bothHomes()
+    const raw = await legacyHuman(broker)
+    const item = org.address
+    const custom = await client.request<{ id: string }>("obj_put", { type: "state", space: "team/work", name: "Shipped", category: "completed" })
+    const count = sent().length
+    const read = await raw("obj_get", { item })
+    expect(read.result?.id).toBe(org.id)
+    expect(read.result).not.toHaveProperty("review")
+    for (const state of ["done", custom.id]) {
+      expect((await raw("obj_update", { item, set: { state } })).error!.data).toEqual({ code: "scope_refused", reason: "review_required" })
+    }
+    const { review } = await client.request<{ review: { id: string } }>("obj_review_request", { item, reviewer: "mb_n", ...pins(await history(item)) })
+    const vote = { item, review: review.id, decision: "approved" }
+    expect((await raw("obj_review_decide", vote)).error!.data).toEqual({ code: "scope_refused" })
+    await peer("obj_review_decide", vote)
+    const close = () => raw("obj_update", { item, set: done, client_id: "finish" })
+    const closed = (await close()).result!
+    expect(closed.state).toBe("done")
+    expect((await close()).result).toEqual(closed)
+    expect((await history(item)).reviews).toMatchObject([{ id: review.id, used_version: closed.version }])
+    expect((await raw("obj_update", { item, set: { state: "in_progress" } })).error).toBeUndefined()
+    expect((await raw("obj_update", { item, set: done })).error!.data.reason).toBe("review_required")
+    expect(
+      sent()
+        .slice(count)
+        .every((c) => c.params.from === "" && c.params.tty === true),
+    ).toBe(true)
+    expect(await client.request("obj_get", { item: local.id })).toMatchObject({ version: local.version, state: local.state })
+  })
+
+  test("org failures never fall back to a provider, a local write or the outbox", async () => {
+    const calls: string[] = []
+    const f = await reviewLink({
+      timeout: 500,
+      provider: {
+        name: "test",
+        capabilities: () => reviewParts.slice(1),
+        limits: () => ({}),
+        async call(_actor, method, params) {
+          calls.push(method)
+          return params
+        },
+      },
+    })
+    const client = await f.human()
+    for (const item of ["W-1", "obj_missing"]) expect(await client.request("obj_reviews", { item })).toEqual({ item })
+    expect(calls.splice(0)).toEqual(["obj_reviews", "obj_reviews"])
+    await client.request("obj_space_create", { ...reviewSpace, org: true })
+    const org = await client.request<Item>("obj_create", { ...issue, space: "team/work" })
+    const params = { item: org.short_id, home: "org" }
+    expect(await client.request("obj_reviews", params)).toMatchObject({ reviews: [] })
+    f.hold.add("obj_forward")
+    const changed = code(client.request("obj_update", { item: org.address, set: { title: "Committed" } }))
+    const late = await f.take("obj_forward")
+    const before = f.sent().length
+    await f.relink()
+    expect(await changed).toBe("unavailable")
+    late()
+    expect(f.sent()).toHaveLength(before)
+    expect(await f.peer("obj_get", { item: org.id })).toMatchObject({ title: "Committed", version: org.version + 1 })
+    const timeout = code(client.request("obj_reviews", params))
+    const release = await f.take("obj_forward")
+    f.hold.add("hello")
+    expect(await timeout).toBe("unavailable")
+    expect(await freshParts(f.broker)).not.toContain(orgReviews)
+    release()
+    const resume = await f.take("hello")
+    f.hold.clear()
+    resume()
+    await f.linked()
+    f.hold.add("mirror")
+    f.bridge.changed(f.broker.core.humanId())
+    const reject = await f.take("mirror")
+    f.forwards.length = 0
+    const waiting = code(client.request("obj_reviews", params))
+    await waitFor(() => f.forwards.length, "pending review")
+    f.control.hello = { capabilities: ["objectives"] }
+    f.hold.clear()
+    reject({ code: "unavailable" })
+    expect(await waiting).toBe("unavailable")
+    await f.linked()
+    await expect(client.request("obj_reviews", params)).rejects.toMatchObject({ code: "method_not_found" })
+    expect(calls).toEqual([])
+    const db = new Database(join(f.dir, "relay.db"), { readonly: true })
+    try {
+      for (const table of ["obj_spaces", "obj_events", "outbox"]) expect(db.query(`SELECT 1 FROM ${table}`).all()).toEqual([])
+    } finally {
+      db.close()
+    }
+    expect(f.broker.core.objJobsDue()).toEqual([])
+    expect(f.sent()).toHaveLength(before + 1)
+  })
+})
 
 describe("bridge", () => {
   test("the default grant drain polls every five seconds", async () => {
@@ -594,7 +1581,8 @@ describe("bridge", () => {
 
   test("an expired grant closes the bridge with 4001 and it reconnects with its token read again", async () => {
     let now = Date.now()
-    const fake = hubServer(() => now)
+    const fake = startFakeHubServer({ tokens: { [TOKEN]: { tokenId: "tok_1", user: "ada" } }, now: () => now, grantLifetimeMs: 3_600_000 })
+    cleanups.push(() => fake.stop())
     let reads = 0
     const a = await machine(fake, "a", {
       credentials: async () => {
@@ -711,7 +1699,8 @@ describe("bridge", () => {
       send(data: string) {
         const { id, method, params } = JSON.parse(data)
         if (method === "mirror") this.mirrors.push(params)
-        const result = method === "hello" ? { account: "ada", endpoints: [] } : {}
+        const result =
+          method === "hello" ? { account: "ada", endpoints: [], capabilities: ["objectives", "objectives.chat"], chat_sources: this === sockets[1] } : {}
         this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id, result }) }))
         if (method === "mirror" && !params.full) afterReply?.()
       }
@@ -732,7 +1721,7 @@ describe("bridge", () => {
     const pushed = await a.bridge!.mirrorNow!([...Array<string>(32).fill(a.core.humanId()), id])
     await waitFor(() => a.bridge!.status().connected, "the replacement bridge")
     expect(sockets[1]!.mirrors.map((frame) => frame.full)).toEqual([true])
-    expect(sockets[1]!.mirrors[0]!.endpoints.find((v) => v.address === "local/tail")?.presence).toBe("offline")
+    expect(sockets[1]!.mirrors[0]!.endpoints.find((v) => v.address === "local/tail")).toMatchObject({ presence: "offline", chat_source: null })
     expect(pushed).toBe(false)
   })
 

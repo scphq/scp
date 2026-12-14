@@ -21,21 +21,7 @@ const FEDERATED: [(&str, &str); 8] = [
     ("mirrored_active", "INTEGER"),
 ];
 
-const TS_ONLY_OBJECTS: &[(&str, &str)] = &[
-    // Until the native objectives engine runs independent review.
-    ("table", "obj_review_policy"),
-    ("index", "sqlite_autoindex_obj_review_policy_1"),
-    ("table", "obj_review_items"),
-    ("index", "sqlite_autoindex_obj_review_items_1"),
-    ("table", "obj_reviews"),
-    ("index", "sqlite_autoindex_obj_reviews_1"),
-    ("index", "sqlite_autoindex_obj_reviews_2"),
-    ("index", "obj_reviews_item"),
-    ("index", "obj_reviews_open"),
-    ("index", "obj_reviews_reviewer"),
-    ("index", "obj_reviews_space"),
-    ("index", "obj_items_last_agent"),
-];
+const TS_ONLY_OBJECTS: &[(&str, &str)] = &[];
 
 const TS_ONLY_COLUMNS: &[(&str, &str)] = &[
     // Until the native broker sends with provider operation IDs.
@@ -43,15 +29,6 @@ const TS_ONLY_COLUMNS: &[(&str, &str)] = &[
     ("grants", "obj_provider TEXT"),
     ("obj_idem", "op_id TEXT"),
     ("obj_idem", "send_state TEXT"),
-    // Until the native objectives engine runs independent review.
-    (
-        "obj_items",
-        "review_contributors TEXT NOT NULL DEFAULT '[]'",
-    ),
-    (
-        "obj_items",
-        "child_epoch INTEGER NOT NULL DEFAULT 0 CHECK(child_epoch >= 0)",
-    ),
 ];
 
 fn reference_schema() -> Vec<Value> {

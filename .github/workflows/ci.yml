@@ -343,6 +343,21 @@ jobs:
       - name: Build packages
         run: bun run build:packages
 
+      - name: Multi-principal review against the embedded and process hubs
+        env:
+          SCP_OBJ_REVIEW_REQUIRE: "1"
+          SCP_OBJ_REVIEW_TARGETS: in-process,hub
+          SCP_CONFORMANCE_TARGETS: ts
+        run: bun test packages/conformance/src/objectives/review-multi.test.ts
+
+      - name: Multi-principal review through linked TypeScript brokers against the process relay
+        env:
+          SCP_OBJ_REVIEW_REQUIRE: "1"
+          SCP_OBJ_REVIEW_TARGETS: bridge
+          SCP_CONFORMANCE_TARGETS: ts
+          SCP_BROKER_TARGETS: ts
+        run: bun test packages/conformance/src/objectives/review-multi.test.ts
+
       - name: Build the relay and the native broker
         working-directory: crates
         run: cargo build --locked --bin scp-relay --bin scp-broker --bin swarm

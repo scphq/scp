@@ -14,7 +14,7 @@ use scp_core::protocol::CLI_NAME;
 use scp_mcp::identity::safe_cwd;
 
 /// how each harness starts so peer messages wake it, not only reach it at its next turn boundary
-fn wake_launch() -> [(&'static str, String); 7] {
+fn wake_launch() -> [(&'static str, String); 8] {
     [
         (
             "claude",
@@ -39,6 +39,10 @@ fn wake_launch() -> [(&'static str, String); 7] {
         (
             "grok",
             format!("{CLI_NAME} grok --name <name>       headless: each message resumes its session"),
+        ),
+        (
+            "kimi",
+            format!("{CLI_NAME} kimi --name <name>       headless: each message resumes its session"),
         ),
         (
             "t3code",

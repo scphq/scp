@@ -161,7 +161,10 @@ function legacyChatHub() {
   const receive = hub.message.bind(hub)
   hub.message = (socket, text) => {
     const frame = JSON.parse(String(text))
-    if (frame.method === "hello") delete frame.params.chat_sync
+    if (frame.method === "hello") {
+      delete frame.params.chat_sync
+      delete frame.params.chat_sources
+    }
     return receive(socket, JSON.stringify(frame))
   }
   return fake

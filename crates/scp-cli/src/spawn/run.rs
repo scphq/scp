@@ -7,9 +7,9 @@ use super::argv::{
 use super::grant::{request_params, spawn_environment, spawn_params};
 use super::harness::{self, Input, RunOptions, STDIN_WAIT_MS, harness_stdin, run_harness, tty};
 use super::hold::{
-    Held, HoldClaim, agy_conversation_dir, durable_ref, first_run, framed, hold_claim,
-    hold_endpoint, hold_loop, idle_seconds, read_conversation, ref_problem, resumable, resume_base,
-    resume_session, watch_signals, woke_by,
+    Held, HoldClaim, conversation_dir, durable_ref, first_run, framed, hold_claim, hold_endpoint,
+    hold_loop, idle_seconds, kimi_worktree, read_conversation, ref_problem, reported, resumable,
+    resume_base, resume_session, watch_signals, woke_by,
 };
 use super::muse::contributor_refusal;
 use super::output::{
@@ -43,6 +43,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// how many times spawn resumes a codex exec worker that exited 0 for its parent's messages that came after its last step
 const STEER_RESUMES: usize = 2;
+
+const KIMI_WORKTREE: &str = "not resumable: with -w/--worktree, Kimi runs its hooks in a different directory from the spawn runner";
 
 /// Validate spawn flags and the harness command before starting a runner.
 pub fn parse_spawn(args: &[String]) -> Result<(Parsed, Vec<String>), Fail> {
@@ -113,8 +115,11 @@ pub fn durable_check(
     let harness = resumable(command);
     let base = harness.and_then(|_| resume_base(command, &session));
     let (Some(harness), Some(base)) = (harness, base) else {
+        if kimi_worktree(command) {
+            return Err(usage(format!("--durable: {KIMI_WORKTREE}")));
+        }
         return Err(usage(
-            "--durable resumes a headless session: codex exec (not --ephemeral), agy -p or grok -p with its prompt in the command, or muse exec with a session log",
+            "--durable resumes a headless session: codex exec (not --ephemeral), agy -p, grok -p or kimi -p with its prompt in the command, or muse exec with a session log",
         ));
     };
     let parent = format!("local/{}", "x".repeat(63));
@@ -426,16 +431,14 @@ impl Spawn<'_> {
         let idle_s = spawn_idle(&worker.values, self.detached, self.idle_after)?;
         let harness = (idle_s > 0.0).then(|| resumable(self.command)).flatten();
         let mut signals = harness.map(|_| watch_signals());
-        let agy_dir = if harness == Some("agy") {
-            let dir = agy_conversation_dir(&run_env)
-                .map_err(|error| Fail::Call(CallError::Io(error.to_string())))?;
-            run_env.insert(
-                "SCP_AGY_CONVERSATION_FILE".into(),
-                join(&[&dir, "conversation"]),
-            );
-            Some(dir)
-        } else {
-            None
+        let agy_dir = match harness.and_then(|harness| Some((harness, reported(harness)?))) {
+            Some((harness, variable)) => {
+                let dir = conversation_dir(&run_env, harness)
+                    .map_err(|error| Fail::Call(CallError::Io(error.to_string())))?;
+                run_env.insert(variable.into(), join(&[&dir, "conversation"]));
+                Some(dir)
+            }
+            None => None,
         };
         let done = worker
             .supervise(harness, idle_s, run_env, steer, &mut signals, channel)
@@ -742,10 +745,14 @@ impl Worker<'_> {
         let caught = signals.as_ref().is_some_and(|signals| signals.caught());
         let joined = worker.as_ref().is_some_and(|worker| worker.joined);
         let resumed_session = match harness.filter(|_| joined && !caught) {
-            Some("agy") => resume_session(
+            Some(harness @ ("agy" | "kimi")) => resume_session(
                 command,
-                read_conversation(env.get("SCP_AGY_CONVERSATION_FILE").map(String::as_str))
-                    .as_deref(),
+                read_conversation(
+                    reported(harness)
+                        .and_then(|variable| env.get(variable))
+                        .map(String::as_str),
+                )
+                .as_deref(),
             ),
             Some("grok" | "muse") => resume_session(command, session.as_deref()),
             Some(_) => {
@@ -766,10 +773,11 @@ impl Worker<'_> {
         } else {
             replies
         };
+        let (output, stderr) = opening_output(command, output, stderr_output(&run, None));
         self.exit(Exit {
             code: run.code,
             output,
-            stderr: stderr_output(&run, None),
+            stderr,
             unapplied,
             exits,
             ..Exit::default()
@@ -833,9 +841,51 @@ impl Worker<'_> {
     }
 }
 
+fn opening_output(command: &[String], mut output: String, mut stderr: String) -> (String, String) {
+    if kimi_worktree(command) {
+        // A nonempty output would hide stderr on a successful run with no reply.
+        let text = if output.is_empty() && !stderr.is_empty() {
+            &mut stderr
+        } else {
+            &mut output
+        };
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(KIMI_WORKTREE);
+    }
+    (output, stderr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_kimi_worktree_adds_a_reason_to_the_handback() {
+        let output = |args: &[&str], text: &str, err: &str| {
+            let command = args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+            opening_output(&command, text.to_owned(), err.to_owned())
+        };
+        let reason = concat!(
+            "not resumable: with -w/--worktree, Kimi runs its hooks ",
+            "in a different directory from the spawn runner"
+        );
+        let command = ["kimi", "-w", "wt1", "-p", "hi"];
+        assert_eq!(
+            output(&command, "done", ""),
+            (format!("done\n\n{reason}"), String::new())
+        );
+        assert_eq!(
+            output(&command, "", "warning"),
+            (String::new(), format!("warning\n\n{reason}"))
+        );
+        let wrapped = ["env", "A=1", "/bin/kimi", "--worktree=wt1", "-p", "hi"];
+        assert_eq!(output(&wrapped, "", "").0, reason);
+        let prompt = ["kimi", "-p", "--worktree=wt1"];
+        assert_eq!(output(&prompt, "done", "").0, "done");
+        assert_eq!(output(&["sh", "-w", "wt1"], "done", "").0, "done");
+    }
 
     #[test]
     fn an_agent_shell_is_a_harness_or_a_relay_identity() {

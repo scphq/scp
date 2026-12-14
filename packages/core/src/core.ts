@@ -754,6 +754,7 @@ export interface SessionProbe {
   attempt?: SessionAttempt
   admitted?: { id: string; process: string }
   aligned?: { id: string; from: string; to: string }
+  releasedHook?: string
 }
 
 type BeforeMerge = (visibleTo: (viewer: string) => boolean) => void
@@ -1005,7 +1006,7 @@ export class RelayCore {
     if (!messageColumns.includes("via")) this.sql.all(`ALTER TABLE messages ADD COLUMN via TEXT`)
     if (!messageColumns.includes("topic_seq")) this.sql.all(`ALTER TABLE messages ADD COLUMN topic_seq INTEGER`)
     if (!messageColumns.includes("obj")) this.sql.all(`ALTER TABLE messages ADD COLUMN obj TEXT`)
-    migrateObjectives(this.sql, this.objHome() === "local")
+    migrateObjectives(this.sql, this.sqliteReviewGuards())
     const endpointColumns = this.sql.all<{ name: string }>(`PRAGMA table_info(endpoints)`).map((c) => c.name)
     if (!endpointColumns.includes("session")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN session TEXT`)
     if (!endpointColumns.includes("hook_seen")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN hook_seen INTEGER`)
@@ -1431,7 +1432,12 @@ export class RelayCore {
     }
     try {
       this.tx(() => {
-        this.sql.all(`UPDATE endpoints SET harness_session = ? WHERE id = ?`, fields.harness_session, row.id)
+        this.sql.all(
+          `UPDATE endpoints SET harness_session = ?, harness_transcript = CASE WHEN harness_session = ? THEN harness_transcript END WHERE id = ?`,
+          fields.harness_session,
+          fields.harness_session,
+          row.id,
+        )
         this.retake(this.byId(row.id)!, held, false)
       })
     } catch (error) {
@@ -1732,7 +1738,7 @@ export class RelayCore {
     let returning: string | undefined
     let back: EndpointRow | undefined
     const hooksLeft = ticketed ? this.ticketHooks(ticketed, harness, fields) : undefined
-    if (hooksLeft) ({ moved, stopBlocks } = this.leaveHooks(hooksLeft, ticketed!.id))
+    if (hooksLeft) ({ moved, stopBlocks } = this.leaveHooks(hooksLeft, ticketed!.id, scope.probe))
     const pair = attempt && !transient && attempt.before.length >= 2 ? this.sessionPairBefore(attempt) : undefined
     const direct = pair && pair.hook.id === row?.id && pair.key === fields.session ? pair : undefined
     const open = !row || presenceOf(row, now) === "offline"
@@ -1756,7 +1762,7 @@ export class RelayCore {
       back = scope.exact ? undefined : this.resumedFor(wanted, harness, scope, original, now, hooks)
       let settled = back !== undefined || row.handle.startsWith(`${wanted.slice(0, 58)}-`)
       if (back) {
-        ;({ moved, stopBlocks } = this.leaveHooks(hooks, back.id))
+        ;({ moved, stopBlocks } = this.leaveHooks(hooks, back.id, scope.probe))
         row = undefined
       }
       for (let n = 1; n < (scope.exact ? 2 : 1000) && !settled; n++) {
@@ -1778,7 +1784,7 @@ export class RelayCore {
             this.proven(held, n, scope, { harness, ...original }, hooks) &&
             this.returns(held, this.placement(scope, now, undefined, hooks).parent, scope, { harness, ...original }, hooks)
           ) {
-            ;({ moved, stopBlocks } = this.leaveHooks(hooks, held.id))
+            ;({ moved, stopBlocks } = this.leaveHooks(hooks, held.id, scope.probe))
             returning = held.id
             row = undefined
             settled = true
@@ -1899,7 +1905,7 @@ export class RelayCore {
       if (scope.exact) throw new RelayError("unauthorized", `${wanted} is reserved`)
       throw new RelayError("invalid_params", `no free handle for ${wanted}`)
     }
-    if (exactFrom && exactFrom.id !== row.id) ({ moved, stopBlocks } = this.leaveHooks(exactFrom, row.id))
+    if (exactFrom && exactFrom.id !== row.id) ({ moved, stopBlocks } = this.leaveHooks(exactFrom, row.id, scope.probe))
     const fresh = created || joined || resumed ? null : revivable(row) ? "grant" : this.incarnates(row, scope, fields.process, now)
     if (attempt && !created) {
       // The selected endpoint may be joining the process cohort for the first time.
@@ -2185,14 +2191,15 @@ export class RelayCore {
    * a session's hook endpoint left for `to`: its unread mail moves there and it lets go of the session, the harness session it reported and
    * the harness process, so nothing takes it for that session's endpoint again and no lineage lands on it; the moved seqs and its stop budget
    */
-  private leaveHooks(hooks: EndpointRow, to: string): { moved: number[]; stopBlocks: number } {
+  private leaveHooks(hooks: EndpointRow, to: string, probe?: SessionProbe): { moved: number[]; stopBlocks: number } {
     const moved = this.sql
       .all<{ seq: number }>(`UPDATE deliveries SET endpoint = ? WHERE endpoint = ? AND acked_at IS NULL RETURNING seq`, to, hooks.id)
       .map((d) => d.seq)
     this.sql.all(
-      `UPDATE endpoints SET process_key = NULL, session = NULL, session_key = NULL, hook_seen = NULL, harness_session = NULL, harness_origin = NULL, process = NULL WHERE id = ?`,
+      `UPDATE endpoints SET process_key = NULL, session = NULL, session_key = NULL, hook_seen = NULL, harness_session = NULL, harness_transcript = NULL, harness_origin = NULL, process = NULL WHERE id = ?`,
       hooks.id,
     )
+    if (probe) probe.releasedHook = hooks.id
     return { moved, stopBlocks: hooks.stop_blocks ?? 0 }
   }
 
@@ -2247,7 +2254,7 @@ export class RelayCore {
       )
     else
       this.sql.all(
-        `UPDATE endpoints SET process_key = NULL, session_key = NULL, rules = NULL, caps = ?, status_state = NULL, status_note = NULL, title = NULL, reset_at = ?, spawned_at = ?, peek = NULL, harness_session = NULL, wake = NULL, hold_ref = NULL WHERE id = ?`,
+        `UPDATE endpoints SET process_key = NULL, session_key = NULL, rules = NULL, caps = ?, status_state = NULL, status_note = NULL, title = NULL, reset_at = ?, spawned_at = ?, peek = NULL, harness_session = NULL, harness_transcript = NULL, wake = NULL, hold_ref = NULL WHERE id = ?`,
         stored,
         now,
         now,
@@ -3059,7 +3066,7 @@ export class RelayCore {
       if (typeof binding?.op_id === "string" && binding.op_id && !binding.holder) return true
     }
     const ids = [tool.id, hook.id]
-    if (this.objExternal?.busy?.(tool.id, hook.id)) return true
+    if (this.objAskPending?.(tool.id, hook.id) || this.objExternal?.busy?.(tool.id, hook.id)) return true
     const now = this.now()
     if (one(this.sql, `SELECT 1 FROM obj_asks WHERE target = ? AND expires_at >= ? LIMIT 1`, tool.id, now)) return true
     if (
@@ -3101,19 +3108,28 @@ export class RelayCore {
       )
     )
       return true
-    if (!this.objExternal) return false
-    if (
-      tables.has("obj_host_state") &&
-      tables.has("judge_holds") &&
-      one(
-        this.sql,
-        `SELECT 1 FROM obj_host_state s JOIN judge_holds h ON h.id = substr(s.key, 6)
-         WHERE s.key GLOB 'hold:*' AND h.state IN ('held', 'releasing')
-           AND json_extract(CASE WHEN json_valid(s.value) THEN s.value END, '$.to') IN (?, ?) LIMIT 1`,
-        ...ids,
+    if (tables.has("judge_holds")) {
+      const side = tables.has("obj_host_state")
+      if (
+        one(
+          this.sql,
+          `WITH holds(origin, side) AS (
+             SELECT CASE WHEN json_valid(h.origin) THEN h.origin END, ${side ? "CASE WHEN json_valid(s.value) THEN s.value END" : "NULL"}
+             FROM judge_holds h ${side ? "LEFT JOIN obj_host_state s ON s.key = 'hold:' || h.id" : ""}
+             WHERE h.state IN ('held', 'releasing')
+           ), asks(comment, target) AS (
+             SELECT json_extract(origin, '$.obj.comment'), json_extract(origin, '$.obj.to') FROM holds WHERE json_type(origin, '$.obj.comment') = 'text'
+             UNION ALL
+             SELECT json_extract(side, '$.comment'), json_extract(side, '$.to') FROM holds WHERE json_type(side, '$.comment') = 'text'
+           )
+           SELECT 1 FROM asks WHERE comment <> '' AND target IN (?, ?)
+           ${this.objExternal ? "" : "AND EXISTS (SELECT 1 FROM obj_comments WHERE id = asks.comment AND kind = 'ask')"} LIMIT 1`,
+          ...ids,
+        )
       )
-    )
-      return true
+        return true
+    }
+    if (!this.objExternal) return false
     // A finish can outlive its local copy, and a spend can outlive the worker's binding.
     return (
       tables.has("obj_host_jobs") &&
@@ -5005,7 +5021,11 @@ export class RelayCore {
         origin.obj?.via ?? null,
         origin.obj?.obj ? JSON.stringify(origin.obj.obj) : null,
       )
-      if (origin.obj?.comment) this.objectives.askSent(origin.obj.comment, { message: id, to: origin.obj.to })
+      if (origin.obj?.comment) {
+        const { comment, to } = origin.obj
+        if (this.objExternal) this.objQueueAsk(comment, id, to)
+        else this.objectives.askSent(comment, { message: id, to })
+      }
       if (parent) this.sql.all(`UPDATE deliveries SET acked_at = ? WHERE message_id = ? AND endpoint = ? AND acked_at IS NULL`, now, parent.id, from)
       if (parent && kind === "reply" && parent.thread.startsWith("obj:")) {
         if (this.objExternal) this.objExternal.answered(parent.id, from, params.body)
@@ -7167,7 +7187,7 @@ export class RelayCore {
    * and its hook presence ends, as at a session_end; a grant no one spent is revoked. Either way the actor gets the handback, the worker's
    * `output` (its last terminal output) framed with the exit as one unread message ({@link handback}), naming as not applied the `unapplied`
    * steers spawn took ({@link spawnSteers}) but could not hand the worker, and the tail of its `stderr` when it never joined, exited
-   * non-zero or left no output. A harness that never `started` (its spawn reported why) hands nothing back. The grant's issuer or an ancestor of that endpoint only
+   * non-zero or left no output. A harness that never `started` (its spawn reported why) hands nothing back. The grant's issuer or an ancestor of that endpoint only, and only for a spawn grant
    */
   spawnExit(
     actor: ScopeActor,
@@ -7203,6 +7223,7 @@ export class RelayCore {
     const me = this.actorRow(actor)
     return this.tx(() => {
       const { grant, spender } = this.spawnGrant(me, p.grant)
+      if (grant.spawn !== 1) throw new RelayError("not_found", "no such spawn grant")
       const now = this.now()
       const spawner = this.byId(grant.issuer) ?? me
       if (!spender && run > 1) return { joined: false, name: grant.name, endpoint: null, handback: null, spawner: spawner.id }
@@ -9734,14 +9755,20 @@ export class RelayCore {
   static readonly OBJ_RETRY_MS = 1000
   private readonly objFailures = new WeakMap<object, { attempts: number; countedAt: number }>()
 
-  private objIdentityChanged(endpoints: string[]): void {
-    if (!endpoints.length || this.objHome() !== "local") return
+  protected objIdentityChanged(endpoints: string[]): void {
+    if (!endpoints.length || !this.objReviews()) return
     this.objIdentityRevision++
     const events = this.objectives.identityChanged(endpoints)
     for (const event of events) this.objOut.events.push(event)
   }
 
-  private objDescendants(endpoints: string[]): string[] {
+  protected objControllerChanged(id: string): void {
+    if (!this.objReviews()) return
+    this.objIdentityRevision++
+    for (const event of this.objectives.controllerChanged(id)) this.objOut.events.push(event)
+  }
+
+  protected objDescendants(endpoints: string[]): string[] {
     return this.sql
       .all<{ id: string }>(
         `WITH RECURSIVE below(id) AS (
@@ -9753,7 +9780,7 @@ export class RelayCore {
       .map((r) => r.id)
   }
 
-  private objReviewPass(ids: string[], check: () => void): void {
+  protected objReviewPass(ids: string[], check: () => void): void {
     this.pass(() => {
       const principals = JSON.stringify(ids)
       this.known(
@@ -9780,7 +9807,7 @@ export class RelayCore {
 
   /** policy groups can select runtime groups and whole fleets. Only grants bound to the current group count. */
   private groupAuthorityChange(endpoint?: string, rename = false): (() => void) | undefined {
-    if (this.objHome() !== "local") return
+    if (!this.objReviews()) return
     const grants = this.sql.all<{ subject: string; scope: string; scope_id: string }>(
       "SELECT subject, scope, scope_id FROM admins WHERE scope_kind = 'group' AND revoked_at IS NULL AND scope_id IS NOT NULL ORDER BY subject",
     )
@@ -9849,7 +9876,7 @@ export class RelayCore {
     }
   }
 
-  protected objResolve(input: string): string | null {
+  protected objResolve(input: string, _caller?: ObjCaller): string | null {
     return this.byId(input)?.id ?? this.lookup(input)?.id ?? null
   }
 
@@ -9867,39 +9894,51 @@ export class RelayCore {
     return "all"
   }
 
+  protected objReviews(): boolean {
+    return this.objHome() === "local"
+  }
+
+  protected sqliteReviewGuards(): boolean {
+    return true
+  }
+
+  protected objHumanCount(): number {
+    return 1
+  }
+
+  protected objController(id: string): string | null {
+    if (!this.objReviews()) return null
+    const row = this.byId(id)
+    return row?.kind === "human" ? id : row?.kind === "agent" ? this.humanId() : null
+  }
+
+  protected objVerifiedRoot(id: string): boolean {
+    const row = this.byId(id)
+    return (
+      this.objReviews() && row?.kind === "agent" && !row.handle.startsWith(GONE_PREFIX) && row.depth === 0 && row.parent_ep === null && row.parent_addr === null
+    )
+  }
+
   objParts(): readonly string[] {
-    return objParts(this.objHome() === "local")
+    return objParts(this.objectives.reviewsEnabled)
   }
 
   protected objHost(): ObjHost {
     return {
       home: () => this.objHome(),
-      localSqlite: this.objHome() === "local",
+      sqliteReviewGuards: this.sqliteReviewGuards(),
       isHome: (segment) => this.objIsHome(segment),
       now: () => this.now(),
       hash: (value) => this.hash(value),
       principal: (id) => this.objPrincipal(id),
-      reviews: this.objHome() === "local",
+      reviews: this.objReviews(),
+      humanCount: () => this.objHumanCount(),
       identityRevision: () => this.objIdentityRevision,
       descendants: (ids) => this.objDescendants(ids),
       reviewPass: (ids, check) => this.objReviewPass(ids, check),
-      controller: (id) => {
-        if (this.objHome() !== "local") return null
-        const row = this.byId(id)
-        return row?.kind === "human" ? id : row?.kind === "agent" ? this.humanId() : null
-      },
-      verifiedRoot: (id) => {
-        const row = this.byId(id)
-        return (
-          this.objHome() === "local" &&
-          row?.kind === "agent" &&
-          !row.handle.startsWith(GONE_PREFIX) &&
-          row.depth === 0 &&
-          row.parent_ep === null &&
-          row.parent_addr === null
-        )
-      },
-      resolve: (input) => this.objResolve(input),
+      controller: (id) => this.objController(id),
+      verifiedRoot: (id) => this.objVerifiedRoot(id),
+      resolve: (input, caller) => this.objResolve(input, caller),
       ancestors: (ep) => {
         const row = this.byId(ep)
         return row ? this.objAncestors(row) : []
@@ -10148,12 +10187,17 @@ export class RelayCore {
     }
   }
 
-  /** a local agent a hub's side chat starts from, by handle, with its harness session */
-  objLocalSource(ref: string): ({ id: string } & ObjEndpointState) | null {
-    const row = this.byId(ref) ?? this.byHandle(ref.slice(ref.lastIndexOf("/") + 1))
+  /** Negotiated starts use the local id and only history belonging to the selected session. */
+  objLocalSource(ref: string, mirrored = false): ({ id: string; revived?: boolean } & ObjEndpointState) | null {
+    const row = this.byId(ref) ?? (mirrored ? undefined : this.byHandle(ref.slice(ref.lastIndexOf("/") + 1)))
     if (row?.kind !== "agent" || !this.localRow(row)) return null
     const state = this.objEndpoint(row.id)
-    return state ? { id: row.id, ...state } : null
+    if (!state) return null
+    if (!mirrored) return { id: row.id, ...state }
+    if (state.retired || !state.harness || !validHarness(state.harness) || (state.session !== null && !HARNESS_SESSION.test(state.session))) return null
+    const revived = !row.harness_session && state.session !== null
+    const transcript = revived ? null : state.session ? transcriptPath(state.transcript, state.session) : state.transcript
+    return { id: row.id, ...state, revived, transcript }
   }
 
   /** deletes a purged side chat's thread: its ordinary messages and their deliveries */
@@ -10208,6 +10252,8 @@ export class RelayCore {
     return { id }
   }
 
+  objAskPending?: (tool: string, hook: string) => boolean
+
   /**
    * set by a host whose objectives an external provider serves: grant mapping and lane release go to it, after the change that caused them,
    * instead of to the local engine
@@ -10229,7 +10275,7 @@ export class RelayCore {
     this.sql.all(`CREATE TABLE IF NOT EXISTS obj_host_seen (id TEXT PRIMARY KEY, at INTEGER NOT NULL)`)
   }
 
-  /** a host job for an external provider (a release, a grant mapping, an answer) that failed, retried until it reaches it */
+  /** a durable host call to the external provider */
   objJobAdd(kind: string, payload: unknown, delayMs: number | undefined = 30_000): number {
     this.objHostTable()
     return one<{ id: number }>(
@@ -10322,7 +10368,24 @@ export class RelayCore {
     )
   }
 
-  /** whether an ask's `obj_ask_sent` waits for a retry: its answer goes to the provider only after it */
+  private objQueueAsk(comment: string, message: string, to: string | undefined): void {
+    if (!to) throw new RelayError("unavailable", "the provider omitted the ask target")
+    this.objJobAdd("obj_ask_sent", { comment, message, to }, 0)
+    this.objDropAskErrors(comment)
+  }
+
+  /** A delivered request supersedes earlier error reports for its ask. */
+  objDropAskErrors(comment: string): void {
+    this.objHostTable()
+    this.sql.all(
+      `DELETE FROM obj_host_jobs WHERE kind = 'obj_ask_sent'
+       AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.comment') = ?
+       AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.error') IS NOT NULL`,
+      comment,
+    )
+  }
+
+  /** An answer waits for its registration even during backoff. */
   objAskRegistering(message: string): boolean {
     this.objHostTable()
     return !!one(

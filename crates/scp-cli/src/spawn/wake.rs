@@ -79,7 +79,7 @@ pub fn parse_hold_ref(text: Option<&str>) -> Option<HoldRef> {
     let value: Value = serde_json::from_str(text?).ok()?;
     let text_of = |key: &str| get(&value, key).and_then(Value::as_str);
     let harness = text_of("harness")?;
-    let harness = ["codex", "agy", "grok", "muse"]
+    let harness = ["codex", "agy", "grok", "muse", "kimi"]
         .into_iter()
         .find(|known| *known == harness)?;
     let session = text_of("session").filter(|s| session_shaped(s))?;
