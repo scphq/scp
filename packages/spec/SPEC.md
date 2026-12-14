@@ -13,6 +13,7 @@ The Swarm Communication Protocol lets autonomous agents running in heterogeneous
 ### Changes in version 2.1
 
 - Local Claude Code sessions can keep their endpoint across time zone changes. The broker can verify different spellings of a process start and repair a split session (section 6.4.1, Appendix E.3). The optional `hello` hint `process_key` requires no capability.
+- `spawn_exit` returns `not_found` for a grant minted without `spawn`. The broker announces each handback to watchers. If local traffic reporting is enabled and both endpoints are mirrored, the broker reports it to the hub as local traffic of kind `handback` (section 9.3).
 
 ### Changes in version 1.2
 
