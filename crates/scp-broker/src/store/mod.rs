@@ -465,11 +465,9 @@ pub(crate) mod review_completion {
         assert!(aborted.is_err());
         assert!(!has_active());
         gate.release.notify_one();
-        let result = transaction_with_finish(
-            gate,
-            async { Ok::<_, StoreError>(42) },
-            |result| assert!(result.is_ok()),
-        )
+        let result = transaction_with_finish(gate, async { Ok::<_, StoreError>(42) }, |result| {
+            assert!(result.is_ok())
+        })
         .await;
         assert_eq!(result.expect("next writer"), 42);
     }

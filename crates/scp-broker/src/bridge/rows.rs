@@ -1819,11 +1819,17 @@ mod review_mirror {
     async fn renamed_parent_follows_the_mirror_and_a_reversal_does_not_restore_review() {
         let mut core = home().await;
         let original = json!([{"address":"local/first","kind":"agent","depth":0,"parent_ep":null}]);
-        Box::pin(core.mirror("laptop", &original, false)).await.unwrap();
+        Box::pin(core.mirror("laptop", &original, false))
+            .await
+            .unwrap();
         let id = core.remote_endpoint("laptop", "first").await.unwrap();
         let address = core.state.addresses[&id].clone();
         rounds(&mut core, "ep_review").await;
-        execute(&core, "UPDATE endpoints SET parent_addr = 'laptop/first' WHERE id = 'ep_child'").await;
+        execute(
+            &core,
+            "UPDATE endpoints SET parent_addr = 'laptop/first' WHERE id = 'ep_child'",
+        )
+        .await;
         execute(&core, "UPDATE obj_items SET last_agent = 'ep_child'").await;
         let initial = revision(&core).await;
         let before = history(&core).await;
@@ -1832,28 +1838,55 @@ mod review_mirror {
             {"address":"local/second","was":"first","kind":"agent","parent_addr":"desk/review"},
             {"address":"local/fresh","kind":"agent"}
         ]);
-        execute(&core, "CREATE TRIGGER reject_review BEFORE UPDATE ON obj_reviews
-            BEGIN SELECT RAISE(ABORT, 'failed'); END").await;
-        assert!(Box::pin(core.mirror("laptop", &rename, false)).await.is_err());
+        execute(
+            &core,
+            "CREATE TRIGGER reject_review BEFORE UPDATE ON obj_reviews
+            BEGIN SELECT RAISE(ABORT, 'failed'); END",
+        )
+        .await;
+        assert!(
+            Box::pin(core.mirror("laptop", &rename, false))
+                .await
+                .is_err()
+        );
         assert_eq!(core.state.presence, presence);
         assert_eq!(core.state.addresses[&id], address);
         assert_eq!(core.remote_endpoint("laptop", "first").await.unwrap(), id);
-        assert_eq!(text(&core.must_endpoint("ep_child").await.unwrap(), "parent_addr"), Some("laptop/first"));
+        assert_eq!(
+            text(
+                &core.must_endpoint("ep_child").await.unwrap(),
+                "parent_addr"
+            ),
+            Some("laptop/first")
+        );
         assert_eq!(history(&core).await, before);
         assert_eq!(revision(&core).await, initial);
         execute(&core, "DROP TRIGGER reject_review").await;
-        Box::pin(core.mirror("laptop", &rename, false)).await.unwrap();
+        Box::pin(core.mirror("laptop", &rename, false))
+            .await
+            .unwrap();
         assert_eq!(core.remote_endpoint("laptop", "second").await.unwrap(), id);
         assert!(core.state.addresses[&id].ends_with("/laptop/second"));
-        assert_eq!(text(&core.must_endpoint("ep_child").await.unwrap(), "parent_addr"), Some("laptop/second"));
+        assert_eq!(
+            text(
+                &core.must_endpoint("ep_child").await.unwrap(),
+                "parent_addr"
+            ),
+            Some("laptop/second")
+        );
         dismissed(&core, "ep_review").await;
         let moved = revision(&core).await;
         assert!(moved > initial);
         let presence = json!([{"address":"local/second","kind":"agent","presence":"online"}]);
-        Box::pin(core.mirror("laptop", &presence, false)).await.unwrap();
+        Box::pin(core.mirror("laptop", &presence, false))
+            .await
+            .unwrap();
         assert_eq!(revision(&core).await, moved);
-        let reverse = json!([{"address":"local/first","was":"second","kind":"agent","parent_addr":null}]);
-        Box::pin(core.mirror("laptop", &reverse, false)).await.unwrap();
+        let reverse =
+            json!([{"address":"local/first","was":"second","kind":"agent","parent_addr":null}]);
+        Box::pin(core.mirror("laptop", &reverse, false))
+            .await
+            .unwrap();
         assert_eq!(core.state.addresses[&id], address);
         assert!(revision(&core).await > moved);
         dismissed(&core, "ep_review").await;

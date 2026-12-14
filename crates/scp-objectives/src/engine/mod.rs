@@ -2463,7 +2463,10 @@ mod tests {
         for (method, p) in [
             ("obj_get", json!({"reviews":false})),
             ("obj_space_create", json!({"settings":{"review":null}})),
-            ("obj_space_update", json!({"set":{"settings":{"review":{}}}})),
+            (
+                "obj_space_update",
+                json!({"set":{"settings":{"review":{}}}}),
+            ),
             ("obj_items", json!({"filter":tree})),
             ("obj_items", json!({"filter":"-review:approved,dismissed"})),
             ("obj_put", json!({"type":"view","filter":"has:reviewer"})),
@@ -2473,10 +2476,19 @@ mod tests {
         }
         for (method, p) in [
             ("obj_put", json!({"type":"view","filter":"$0.filter"})),
-            ("obj_put", json!({"type":"view","filter":{"not":"$0.filter"}})),
-            ("obj_put", json!({"type":"view","filter":{"field":"$0.name"}})),
+            (
+                "obj_put",
+                json!({"type":"view","filter":{"not":"$0.filter"}}),
+            ),
+            (
+                "obj_put",
+                json!({"type":"view","filter":{"field":"$0.name"}}),
+            ),
             ("obj_space_update", json!({"set":"$0"})),
-            ("obj_space_update", json!({"set":{"settings":"$0.settings"}})),
+            (
+                "obj_space_update",
+                json!({"set":{"settings":"$0.settings"}}),
+            ),
             ("obj_space_create", json!({"settings":"$0.settings"})),
             ("obj_create", json!({"reviews":"$0.archived"})),
         ] {

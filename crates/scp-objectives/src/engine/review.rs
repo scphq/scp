@@ -489,7 +489,13 @@ mod tests {
             }))
             .await;
         assert_eq!(failed.unwrap_err().code, ErrorCode::InvalidParams);
-        assert!(obj.latest_review(&item).await.unwrap().unwrap().outstanding());
+        assert!(
+            obj.latest_review(&item)
+                .await
+                .unwrap()
+                .unwrap()
+                .outstanding()
+        );
         let mut pending = None;
         obj.sql()
             .transaction(Box::pin(async {

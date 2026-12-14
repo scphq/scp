@@ -608,7 +608,11 @@ impl Obj {
         });
         let driver = sql.driver();
         let directory: Arc<Directory> = Arc::default();
-        let host = Arc::new(host::BrokerHost::new(outbox.clone(), directory.clone(), driver));
+        let host = Arc::new(host::BrokerHost::new(
+            outbox.clone(),
+            directory.clone(),
+            driver,
+        ));
         let engine = Objectives::new(sql.clone(), host, None);
         let engine = if snapshot {
             engine
@@ -1875,7 +1879,11 @@ mod review_directory {
         let pinned = core.store.pinned().await.expect("pin").expect("reader");
         core.obj.source_ready = true;
         let replica = core.obj.replica(pinned);
-        assert!(replica.capabilities().contains(&"objectives.reviews".into()));
+        assert!(
+            replica
+                .capabilities()
+                .contains(&"objectives.reviews".into())
+        );
         assert!(!replica.local_review_writer());
         assert!(!replica.engine.reviews_enabled());
         assert!(!replica.engine.sql().supports_sqlite_review_guards());
@@ -1942,7 +1950,11 @@ mod review_directory {
             assert!(core.lend(dir.pin()).await.is_err());
             assert!(core.enlisted_outbox().is_err());
             assert!(tx.run(async { Ok(()) }).await.is_err());
-            assert!(publish_internal(&core.obj.engine, ObjOutbox::default()).await.is_err());
+            assert!(
+                publish_internal(&core.obj.engine, ObjOutbox::default())
+                    .await
+                    .is_err()
+            );
             Ok::<_, RpcError>(())
         })
         .await
@@ -1964,7 +1976,11 @@ mod review_directory {
             assert!(other.obj_directory().run(async { Ok(()) }).await.is_err());
             assert!(other.obj.directory.revision().is_err());
             assert!(other.enlisted_outbox().is_err());
-            assert!(publish_internal(&other.obj.engine, ObjOutbox::default()).await.is_err());
+            assert!(
+                publish_internal(&other.obj.engine, ObjOutbox::default())
+                    .await
+                    .is_err()
+            );
             Ok(())
         })
         .await

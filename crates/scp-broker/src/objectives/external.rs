@@ -1478,11 +1478,16 @@ pub(super) async fn review_provider(calls: Shared<Vec<String>>) -> Arc<External>
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            reader.get_mut().write_all(response.as_bytes()).await.unwrap();
+            reader
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
         }
     });
-    let provider = HttpObjectivesProvider::with_client(options, reqwest::Client::builder().no_proxy())
-        .unwrap();
+    let provider =
+        HttpObjectivesProvider::with_client(options, reqwest::Client::builder().no_proxy())
+            .unwrap();
     let external = Arc::new(External::new(Arc::new(provider), None));
     assert!(external.start().await);
     external

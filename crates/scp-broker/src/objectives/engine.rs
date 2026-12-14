@@ -217,23 +217,43 @@ mod internal_writes {
 
     async fn seed() -> (Core, ObjCaller, Value) {
         let core = home().await;
-        let caller = core.obj_caller(Some(&Actor::Human { tty: true })).await.unwrap();
+        let caller = core
+            .obj_caller(Some(&Actor::Human { tty: true }))
+            .await
+            .unwrap();
         core.store.all(
             "UPDATE endpoints SET parent_ep = 'ep_root', depth = 1, tree = 'ep_root' WHERE id = 'ep_worker'",
             &[],
         ).await.unwrap();
-        core.lend(core.obj.engine.call(&caller, "obj_space_create", json!({
-            "slug":"work", "key":"WK", "access":"org_write", "settings":{"fleet":true}
-        }))).await.unwrap();
-        let item = core.lend(core.obj.engine.call(&caller, "obj_create", json!({
-            "space":"work", "kind":"issue", "title":"Task"
-        }))).await.unwrap();
+        core.lend(core.obj.engine.call(
+            &caller,
+            "obj_space_create",
+            json!({
+                "slug":"work", "key":"WK", "access":"org_write", "settings":{"fleet":true}
+            }),
+        ))
+        .await
+        .unwrap();
+        let item = core
+            .lend(core.obj.engine.call(
+                &caller,
+                "obj_create",
+                json!({
+                    "space":"work", "kind":"issue", "title":"Task"
+                }),
+            ))
+            .await
+            .unwrap();
         *locked(&core.obj.outbox) = Default::default();
         (core, caller, json!({"item":item["id"]}))
     }
 
     async fn holder(core: &Core, expected: Option<&str>) {
-        let items = core.store.all("SELECT agent FROM obj_items", &[]).await.unwrap();
+        let items = core
+            .store
+            .all("SELECT agent FROM obj_items", &[])
+            .await
+            .unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(text(&items[0], "agent"), expected);
     }
@@ -252,19 +272,21 @@ mod internal_writes {
         core.obj.watch.insert(conn, Watch::All);
         let tx = core.obj_directory();
         for commit in [false, true] {
-            let result = tx.run(async {
-                core.obj_map_in_tx(&grant, "ep_worker").await?;
-                holder(&core, Some("ep_worker")).await;
-                assert_eq!(locked(&core.obj.outbox).marks(), [0; 3]);
-                core.obj_retire_in_tx("ep_worker").await?;
-                holder(&core, Some("ep_root")).await;
-                assert_eq!(locked(&core.obj.outbox).marks(), [0; 3]);
-                assert!(receive.try_recv().is_err());
-                if !commit {
-                    return Err(RpcError::internal());
-                }
-                Ok(())
-            }).await;
+            let result = tx
+                .run(async {
+                    core.obj_map_in_tx(&grant, "ep_worker").await?;
+                    holder(&core, Some("ep_worker")).await;
+                    assert_eq!(locked(&core.obj.outbox).marks(), [0; 3]);
+                    core.obj_retire_in_tx("ep_worker").await?;
+                    holder(&core, Some("ep_root")).await;
+                    assert_eq!(locked(&core.obj.outbox).marks(), [0; 3]);
+                    assert!(receive.try_recv().is_err());
+                    if !commit {
+                        return Err(RpcError::internal());
+                    }
+                    Ok(())
+                })
+                .await;
             assert_eq!(result.is_ok(), commit);
             assert!(locked(&core.obj.outbox).events.is_empty());
             assert!(receive.try_recv().is_err());
@@ -274,13 +296,24 @@ mod internal_writes {
                 let worker = core.must_endpoint("ep_worker").await.unwrap();
                 assert!(text(&worker, "objective").is_none());
                 assert!(receive.try_recv().is_err());
-                assert!(core.store.all("SELECT id FROM messages", &[]).await.unwrap().is_empty());
+                assert!(
+                    core.store
+                        .all("SELECT id FROM messages", &[])
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
                 continue;
             }
             holder(&core, Some("ep_root")).await;
-            let events = core.store.all(
-                "SELECT seq FROM obj_events WHERE type = 'assigned' ORDER BY seq", &[],
-            ).await.unwrap();
+            let events = core
+                .store
+                .all(
+                    "SELECT seq FROM obj_events WHERE type = 'assigned' ORDER BY seq",
+                    &[],
+                )
+                .await
+                .unwrap();
             assert_eq!(events.len(), 2);
             for row in events {
                 let frame = receive.try_recv().expect("committed assignment");
@@ -297,21 +330,31 @@ mod internal_writes {
         let engine = &core.obj.engine;
         let spec = spec.as_object().unwrap();
         let map = async || {
-            core.lend(engine.for_host().map_objective(&caller, "ep_worker", spec, "Task", None))
-                .await
-                .map_err(rpc)
+            core.lend(
+                engine
+                    .for_host()
+                    .map_objective(&caller, "ep_worker", spec, "Task", None),
+            )
+            .await
+            .map_err(rpc)
         };
         let untracked = crate::store::transaction(core.store.clone(), async {
             map().await?;
             Ok::<_, RpcError>(())
-        }).await;
+        })
+        .await;
         assert!(untracked.is_err());
         holder(&core, None).await;
         assert_eq!(locked(&core.obj.outbox).marks(), [0; 3]);
         assert!(map().await.unwrap().is_object());
         holder(&core, Some("ep_worker")).await;
         assert_eq!(locked(&core.obj.outbox).events.len(), 1);
-        assert_eq!(core.lend(engine.for_host().release("ep_worker")).await.unwrap(), 1);
+        assert_eq!(
+            core.lend(engine.for_host().release("ep_worker"))
+                .await
+                .unwrap(),
+            1
+        );
         holder(&core, Some("ep_root")).await;
         core.lend(engine.flush()).await;
         assert_eq!(locked(&core.obj.outbox).events.len(), 2);
@@ -336,7 +379,10 @@ mod internal_writes {
         core.lend(core.obj.engine.flush()).await;
         holder(&core, None).await;
         assert_eq!(locked(&core.obj.outbox).marks(), [0; 3]);
-        core.store.all("DROP TRIGGER reject_mapping", &[]).await.unwrap();
+        core.store
+            .all("DROP TRIGGER reject_mapping", &[])
+            .await
+            .unwrap();
         core.obj_map_grant(&grant, "ep_worker").await.unwrap();
         holder(&core, Some("ep_worker")).await;
         let worker = core.must_endpoint("ep_worker").await.unwrap();

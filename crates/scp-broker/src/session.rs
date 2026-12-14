@@ -1609,35 +1609,68 @@ mod review_session {
         let mut core = home().await;
         rounds(&mut core, "ep_review").await;
         rounds(&mut core, "ep_other").await;
-        execute(&core, "UPDATE endpoints SET harness = 'claude-code', process = 'pid:12:session',
-            token_hash = 'tool' WHERE id = 'ep_review'").await;
-        execute(&core, "UPDATE endpoints SET harness = 'claude-code', process = 'pid:12:session',
-            session = 'env:team', session_key = 'env:team' WHERE id = 'ep_other'").await;
-        execute(&core, "UPDATE endpoints SET parent_ep = 'ep_review', tree = 'ep_review', depth = 1
-            WHERE id = 'ep_child'").await;
-        execute(&core, "UPDATE obj_items SET last_agent = 'ep_child' WHERE id IN
-            (SELECT item FROM obj_reviews WHERE reviewer = 'ep_other')").await;
+        execute(
+            &core,
+            "UPDATE endpoints SET harness = 'claude-code', process = 'pid:12:session',
+            token_hash = 'tool' WHERE id = 'ep_review'",
+        )
+        .await;
+        execute(
+            &core,
+            "UPDATE endpoints SET harness = 'claude-code', process = 'pid:12:session',
+            session = 'env:team', session_key = 'env:team' WHERE id = 'ep_other'",
+        )
+        .await;
+        execute(
+            &core,
+            "UPDATE endpoints SET parent_ep = 'ep_review', tree = 'ep_review', depth = 1
+            WHERE id = 'ep_child'",
+        )
+        .await;
+        execute(
+            &core,
+            "UPDATE obj_items SET last_agent = 'ep_child' WHERE id IN
+            (SELECT item FROM obj_reviews WHERE reviewer = 'ep_other')",
+        )
+        .await;
         let conn = core.state.connect();
-        core.state.bind(conn, Some("ep_other".into()), Mode::Transient);
+        core.state
+            .bind(conn, Some("ep_other".into()), Mode::Transient);
         let hook = core.state.connections.get_mut(&conn).unwrap();
         hook.process = Some("pid:12:session".into());
         hook.session_hook = true;
         let event = json!({"kind":"note"});
         let before = history(&core).await;
         let initial = revision(&core).await;
-        execute(&core, "CREATE TRIGGER reject_merge BEFORE INSERT ON audit
-            WHEN NEW.event = 'merge' BEGIN SELECT RAISE(ABORT, 'merge failed'); END").await;
-        assert!(Box::pin(core.event(conn, event.as_object().unwrap())).await.is_err());
+        execute(
+            &core,
+            "CREATE TRIGGER reject_merge BEFORE INSERT ON audit
+            WHEN NEW.event = 'merge' BEGIN SELECT RAISE(ABORT, 'merge failed'); END",
+        )
+        .await;
+        assert!(
+            Box::pin(core.event(conn, event.as_object().unwrap()))
+                .await
+                .is_err()
+        );
         assert_eq!(history(&core).await, before);
         assert_eq!(revision(&core).await, initial);
         assert_eq!(core.state.addresses["ep_review"], "local/review");
         assert_eq!(core.alias_target("review").await.unwrap(), None);
         execute(&core, "DROP TRIGGER reject_merge").await;
-        Box::pin(core.event(conn, event.as_object().unwrap())).await.unwrap();
+        Box::pin(core.event(conn, event.as_object().unwrap()))
+            .await
+            .unwrap();
         assert_eq!(revision(&core).await, initial + 1);
-        assert_eq!(core.alias_target("review").await.unwrap().as_deref(), Some("ep_other"));
+        assert_eq!(
+            core.alias_target("review").await.unwrap().as_deref(),
+            Some("ep_other")
+        );
         assert!(!core.state.addresses.contains_key("ep_review"));
-        assert_eq!(text(&core.must_endpoint("ep_child").await.unwrap(), "parent_ep"), Some("ep_other"));
+        assert_eq!(
+            text(&core.must_endpoint("ep_child").await.unwrap(), "parent_ep"),
+            Some("ep_other")
+        );
         dismissed(&core, "ep_review").await;
         dismissed(&core, "ep_other").await;
         let _ = std::fs::remove_dir_all(&core.paths.dir);

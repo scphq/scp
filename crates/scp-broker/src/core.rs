@@ -1022,8 +1022,7 @@ mod review_startup {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     fn home() -> Paths {
-        let dir =
-            std::env::temp_dir().join(format!("scp-startup-{:032x}", rand::random::<u128>()));
+        let dir = std::env::temp_dir().join(format!("scp-startup-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&dir).unwrap();
         Paths::new(dir)
     }

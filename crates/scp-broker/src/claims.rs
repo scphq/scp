@@ -1615,7 +1615,10 @@ impl Core {
             self.store
                 .all(
                     "UPDATE endpoints SET handle = ? WHERE id = ?",
-                    &[opt(Some(&format!("{}{id}", crate::world::GONE))), opt(Some(id))],
+                    &[
+                        opt(Some(&format!("{}{id}", crate::world::GONE))),
+                        opt(Some(id)),
+                    ],
                 )
                 .await?;
             Box::pin(self.obj_changed(&[], Impact::All)).await?;
@@ -1942,19 +1945,20 @@ impl Core {
             return Ok(None);
         }
         let tx = self.obj_directory();
-        let result = tx.run(async {
-            self.store
-                .all(
-                    "UPDATE endpoints SET harness_session = ?,
-                     harness_transcript = CASE WHEN harness_session = ? THEN harness_transcript END
-                     WHERE id = ?",
-                    &[opt(Some(session)), opt(Some(session)), opt(Some(id))],
-                )
-                .await?;
-            self.retake_in_tx(&self.must_endpoint(id).await?, &held, false)
-                .await
-        })
-        .await;
+        let result = tx
+            .run(async {
+                self.store
+                    .all(
+                        "UPDATE endpoints SET harness_session = ?,
+                         harness_transcript = CASE WHEN harness_session = ? THEN harness_transcript END
+                         WHERE id = ?",
+                        &[opt(Some(session)), opt(Some(session)), opt(Some(id))],
+                    )
+                    .await?;
+                self.retake_in_tx(&self.must_endpoint(id).await?, &held, false)
+                    .await
+            })
+            .await;
         let retired = match result {
             Ok(retired) => retired,
             Err(error) => {
@@ -3333,20 +3337,37 @@ mod review_claims {
             let mut core = home().await;
             rounds(&mut core, "ep_review").await;
             if !reuse {
-                execute(&core, "UPDATE endpoints SET harness = 'runner', last_seen = 1 WHERE id = 'ep_review'").await;
+                execute(
+                    &core,
+                    "UPDATE endpoints SET harness = 'runner', last_seen = 1 WHERE id = 'ep_review'",
+                )
+                .await;
             }
             let initial = revision(&core).await;
             let before = history(&core).await;
             let conn = core.state.connect();
             let input = json!({"claim":{"handle":"review","harness":"cli","exact":true}});
-            execute(&core, "CREATE TRIGGER reject_claim BEFORE INSERT ON audit
-                WHEN NEW.event = 'claim' BEGIN SELECT RAISE(ABORT, 'claim failed'); END").await;
-            assert!(Box::pin(hello_claim(&mut core, conn, input.as_object().unwrap())).await.is_err());
+            execute(
+                &core,
+                "CREATE TRIGGER reject_claim BEFORE INSERT ON audit
+                WHEN NEW.event = 'claim' BEGIN SELECT RAISE(ABORT, 'claim failed'); END",
+            )
+            .await;
+            assert!(
+                Box::pin(hello_claim(&mut core, conn, input.as_object().unwrap()))
+                    .await
+                    .is_err()
+            );
             assert_eq!(history(&core).await, before);
             assert_eq!(revision(&core).await, initial);
-            assert_eq!(text(&core.must_endpoint("ep_review").await.unwrap(), "handle"), Some("review"));
+            assert_eq!(
+                text(&core.must_endpoint("ep_review").await.unwrap(), "handle"),
+                Some("review")
+            );
             execute(&core, "DROP TRIGGER reject_claim").await;
-            let claimed = Box::pin(hello_claim(&mut core, conn, input.as_object().unwrap())).await.unwrap();
+            let claimed = Box::pin(hello_claim(&mut core, conn, input.as_object().unwrap()))
+                .await
+                .unwrap();
             assert_eq!(claimed["endpoint"]["id"] == "ep_review", reuse);
             assert_eq!(core.state.addresses.contains_key("ep_review"), reuse);
             assert_eq!(revision(&core).await, initial + 2);
@@ -3354,7 +3375,9 @@ mod review_claims {
             let resume = json!({"resume":claimed["token"]});
             let joined = core.state.connect();
             let after = revision(&core).await;
-            Box::pin(hello_claim(&mut core, joined, resume.as_object().unwrap())).await.unwrap();
+            Box::pin(hello_claim(&mut core, joined, resume.as_object().unwrap()))
+                .await
+                .unwrap();
             assert_eq!(revision(&core).await, after);
             dismissed(&core, "ep_review").await;
             let _ = std::fs::remove_dir_all(&core.paths.dir);
@@ -3366,10 +3389,18 @@ mod review_claims {
         let mut core = home().await;
         rounds(&mut core, "ep_review").await;
         core.policy = Some(json!({"groups":[{"name":"ops","members":["label:team=ops"]}]}));
-        execute(&core, "INSERT INTO admins (subject, scope_kind, scope, scope_id, granted_at)
-            VALUES ('ep_review','group','ops','policy',1)").await;
-        execute(&core, "UPDATE endpoints SET session = 'env:current', hook_seen = 9000000000000
-            WHERE id = 'ep_other'").await;
+        execute(
+            &core,
+            "INSERT INTO admins (subject, scope_kind, scope, scope_id, granted_at)
+            VALUES ('ep_review','group','ops','policy',1)",
+        )
+        .await;
+        execute(
+            &core,
+            "UPDATE endpoints SET session = 'env:current', hook_seen = 9000000000000
+            WHERE id = 'ep_other'",
+        )
+        .await;
         execute(&core, "UPDATE obj_items SET last_agent = 'ep_other'").await;
         let start = revision(&core).await;
         for (team, change) in [("ops", 1), ("ops", 1), ("tools", 2)] {
@@ -3381,7 +3412,13 @@ mod review_claims {
                 .unwrap();
             assert_eq!(result["endpoint"]["id"], "ep_other");
             assert_eq!(revision(&core).await, start + change);
-            assert_eq!(core.world().await.unwrap().authority("ep_review", "ep_other"), team == "ops");
+            assert_eq!(
+                core.world()
+                    .await
+                    .unwrap()
+                    .authority("ep_review", "ep_other"),
+                team == "ops"
+            );
             dismissed(&core, "ep_review").await;
         }
         let _ = std::fs::remove_dir_all(&core.paths.dir);
@@ -3396,16 +3433,28 @@ mod review_claims {
             code: "not_found".into(),
             message: "missing".into(),
         };
-        core.store.all("UPDATE endpoints SET link_under = ? WHERE id = 'ep_review'",
-            &[opt(Some(&pending.text()))]).await.unwrap();
+        core.store
+            .all(
+                "UPDATE endpoints SET link_under = ? WHERE id = 'ep_review'",
+                &[opt(Some(&pending.text()))],
+            )
+            .await
+            .unwrap();
         let initial = revision(&core).await;
         let before = history(&core).await;
-        execute(&core, "CREATE TRIGGER reject_review BEFORE UPDATE ON obj_reviews
-            BEGIN SELECT RAISE(ABORT, 'failed'); END").await;
+        execute(
+            &core,
+            "CREATE TRIGGER reject_review BEFORE UPDATE ON obj_reviews
+            BEGIN SELECT RAISE(ABORT, 'failed'); END",
+        )
+        .await;
         assert!(Box::pin(retry_link_under(&mut core)).await.is_err());
         assert_eq!(history(&core).await, before);
         assert_eq!(revision(&core).await, initial);
-        assert_eq!(text(&core.must_endpoint("ep_review").await.unwrap(), "parent_ep"), None);
+        assert_eq!(
+            text(&core.must_endpoint("ep_review").await.unwrap(), "parent_ep"),
+            None
+        );
         execute(&core, "DROP TRIGGER reject_review").await;
         let retry = Box::pin(retry_link_under(&mut core)).await.unwrap();
         assert_eq!(retry.linked.len(), 1);

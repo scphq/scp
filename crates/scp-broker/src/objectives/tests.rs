@@ -1772,8 +1772,8 @@ async fn native_review_write_rates() {
             )
             .await;
             assert_eq!(item["version"], 1);
-            let edits = ["first", "second"]
-                .map(|title| json!({"item":item["id"],"set":{"title":title}}));
+            let edits =
+                ["first", "second"].map(|title| json!({"item":item["id"],"set":{"title":title}}));
             ("obj_update", edits)
         } else {
             store
@@ -1785,12 +1785,12 @@ async fn native_review_write_rates() {
                 .await
                 .unwrap();
             call("group", json!({"action":"create","name":"bench"})).await;
-            let moves = ["add", "remove"].map(|action| {
-                json!({"action":action,"name":"bench","endpoint":"local/worker"})
-            });
+            let moves = ["add", "remove"]
+                .map(|action| json!({"action":action,"name":"bench","endpoint":"local/worker"}));
             ("group", moves)
         };
-        let membership = "SELECT 1 FROM group_members WHERE name = 'bench' AND endpoint = 'ep_worker'";
+        let membership =
+            "SELECT 1 FROM group_members WHERE name = 'bench' AND endpoint = 'ep_worker'";
         for i in 0..WARM {
             call(method, changes[i % 2].clone()).await;
             if workload == "group" && i < 2 {
@@ -1875,14 +1875,18 @@ impl ReviewClient {
     async fn fenced(&self, method: &str, args: Value) {
         let error = self.call(method, args).await.expect_err(method);
         assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable, "{method}");
-        assert_eq!(error.message, "this home requires review support", "{method}");
+        assert_eq!(
+            error.message, "this home requires review support",
+            "{method}"
+        );
     }
 
     async fn check_readers(&self, item: &Value, worker: &str) -> crate::state::ConnectionId {
         let (observer, lineage) = {
             let mut core = self.shared.lock().await;
             let observer = core.state.connect();
-            core.state.bind(observer, None, crate::state::Mode::Observer);
+            core.state
+                .bind(observer, None, crate::state::Mode::Observer);
             let lineage = core.state.connect();
             core.state.bind(lineage, None, crate::state::Mode::Observer);
             core.state.connections.get_mut(&lineage).unwrap().lineage = Some(worker.into());
@@ -1924,11 +1928,14 @@ impl ReviewClient {
         }
         for method in ["subscribe", "unsubscribe", "mute"] {
             for topic in ["local/#obj.alpha.1", "local/#obj.missing.9"] {
-                self.fenced(method, json!({"topic": topic, "muted": true})).await;
+                self.fenced(method, json!({"topic": topic, "muted": true}))
+                    .await;
             }
         }
         self.call("obj_spaces", json!({})).await.unwrap();
-        self.call("obj_items", json!({"space":"alpha"})).await.unwrap();
+        self.call("obj_items", json!({"space":"alpha"}))
+            .await
+            .unwrap();
         let target = json!({"item":item["id"]});
         self.call("obj_context", target.clone()).await.unwrap();
         let after = self.call_as(observer, "obj_get", target).await.unwrap();
@@ -1963,7 +1970,10 @@ async fn review_fence_retries_both_probes_and_propagates_storage_errors() {
     no_review_offer(&core);
     let client = ReviewClient::new(core).await;
     let topic = json!({"topic":"local/#obj.missing.1"});
-    store.all("DROP TABLE obj_review_policy", &[]).await.unwrap();
+    store
+        .all("DROP TABLE obj_review_policy", &[])
+        .await
+        .unwrap();
     for _ in 0..2 {
         store.arm(Some("SELECT 1 AS y FROM sqlite_master"));
         let err = client.call("subscribe", topic.clone()).await.unwrap_err();
@@ -1987,9 +1997,15 @@ async fn review_fence_retries_both_probes_and_propagates_storage_errors() {
         assert_eq!(super::code_of(&err), ErrorCode::NotFound);
         assert!(client.shared.lock().await.obj.review == super::ReviewPolicy::TablePresent);
     }
-    store.all("INSERT INTO obj_review_policy (space) VALUES ('')", &[]).await.unwrap();
+    store
+        .all("INSERT INTO obj_review_policy (space) VALUES ('')", &[])
+        .await
+        .unwrap();
     client.fenced("subscribe", topic.clone()).await;
-    store.all("DELETE FROM obj_review_policy WHERE space = ''", &[]).await.unwrap();
+    store
+        .all("DELETE FROM obj_review_policy WHERE space = ''", &[])
+        .await
+        .unwrap();
     client.fenced("subscribe", topic).await;
 }
 
@@ -2122,7 +2138,10 @@ mod review_native {
         assert_eq!(wake["outcome"], "live");
 
         let item = client
-            .ok("obj_create", json!({"space":"alpha","kind":"issue","title":"Work"}))
+            .ok(
+                "obj_create",
+                json!({"space":"alpha","kind":"issue","title":"Work"}),
+            )
             .await;
         client.check_readers(&item, worker).await;
         let target = json!({"item":item["id"]});
@@ -2138,7 +2157,9 @@ mod review_native {
                 .await;
         }
         let close = json!({"item":item["id"],"set":{"state":"done"},"client_id":"close"});
-        client.refused("obj_update", close.clone(), "review_required").await;
+        client
+            .refused("obj_update", close.clone(), "review_required")
+            .await;
         assert_eq!(client.snapshot().await, before);
 
         store
@@ -2180,7 +2201,10 @@ mod review_native {
         assert_eq!(client.ok("obj_update", close).await, done);
         assert_eq!(client.snapshot().await, used);
         client
-            .ok("obj_update", json!({"item":item["id"],"set":{"state":"in_progress"}}))
+            .ok(
+                "obj_update",
+                json!({"item":item["id"],"set":{"state":"in_progress"}}),
+            )
             .await;
         client
             .refused(
@@ -2195,7 +2219,10 @@ mod review_native {
         assert_eq!(rounds[0]["id"], round["review"]["id"]);
         assert_eq!(rounds[0]["used_version"], done["version"]);
         let uses = store
-            .all("SELECT 1 FROM obj_events WHERE summary = 'Independent review approval used'", &[])
+            .all(
+                "SELECT 1 FROM obj_events WHERE summary = 'Independent review approval used'",
+                &[],
+            )
             .await
             .unwrap();
         assert_eq!(uses.len(), 1);
@@ -2215,9 +2242,15 @@ mod review_native {
         writer.ok("obj_space_update", enable()).await;
         let guards = other.all(REVIEW_GUARDS, &[]).await.unwrap();
         assert_eq!(guards.len(), 3);
-        assert_eq!(client.ok("obj_space_create", replay.clone()).await, original);
+        assert_eq!(
+            client.ok("obj_space_create", replay.clone()).await,
+            original
+        );
         let item = client
-            .ok("obj_create", json!({"space":"alpha","kind":"issue","title":"Late"}))
+            .ok(
+                "obj_create",
+                json!({"space":"alpha","kind":"issue","title":"Late"}),
+            )
             .await;
         client
             .refused(
@@ -2228,7 +2261,10 @@ mod review_native {
             .await;
         for row in &guards {
             let name = text(row, "name").unwrap();
-            other.all(&format!("DROP TRIGGER {name}"), &[]).await.unwrap();
+            other
+                .all(&format!("DROP TRIGGER {name}"), &[])
+                .await
+                .unwrap();
             for replaced in [false, true] {
                 if replaced {
                     let ddl = format!(
@@ -2237,14 +2273,23 @@ mod review_native {
                     other.all(&ddl, &[]).await.unwrap();
                 }
                 let damaged = other.all(REVIEW_GUARDS, &[]).await.unwrap();
-                let err = client.call("obj_space_create", replay.clone()).await.unwrap_err();
+                let err = client
+                    .call("obj_space_create", replay.clone())
+                    .await
+                    .unwrap_err();
                 assert_eq!(err.data.unwrap().code, ErrorCode::Unavailable);
                 assert_eq!(err.message, "the objectives store failed");
                 assert_eq!(other.all(REVIEW_GUARDS, &[]).await.unwrap(), damaged);
             }
-            other.all(&format!("DROP TRIGGER {name}"), &[]).await.unwrap();
+            other
+                .all(&format!("DROP TRIGGER {name}"), &[])
+                .await
+                .unwrap();
             other.all(text(row, "sql").unwrap(), &[]).await.unwrap();
-            assert_eq!(client.ok("obj_space_create", replay.clone()).await, original);
+            assert_eq!(
+                client.ok("obj_space_create", replay.clone()).await,
+                original
+            );
         }
     }
 
@@ -2254,7 +2299,9 @@ mod review_native {
         let path = core.paths.database.clone();
         let store = core.store.clone();
         let client = ReviewClient::ready(core).await;
-        client.ok("obj_space_create", json!({"slug":"alpha","key":"ALP"})).await;
+        client
+            .ok("obj_space_create", json!({"slug":"alpha","key":"ALP"}))
+            .await;
         client.ok("obj_space_update", enable()).await;
         let marker = store.all(REVIEW_MARKER, &[]).await.unwrap();
         let guards = store.all(REVIEW_GUARDS, &[]).await.unwrap();
@@ -2263,7 +2310,10 @@ mod review_native {
         let mut disable = json!({
             "space":"alpha","set":{"settings":{"review":{"mode":"none"}}},"client_id":"disable"
         });
-        let err = client.call("obj_space_update", disable.clone()).await.unwrap_err();
+        let err = client
+            .call("obj_space_update", disable.clone())
+            .await
+            .unwrap_err();
         assert_eq!(err.data.unwrap().code, ErrorCode::InvalidParams);
         disable["reason"] = json!("Finish with one human");
         let changed = client.ok("obj_space_update", disable.clone()).await;
@@ -2287,7 +2337,10 @@ mod review_native {
         assert_eq!(changes[0]["review"]["from"]["mode"], "required");
         assert_eq!(changes[0]["reason"]["to"], "Finish with one human");
         let item = client
-            .ok("obj_create", json!({"space":"alpha","kind":"issue","title":"Ordinary"}))
+            .ok(
+                "obj_create",
+                json!({"space":"alpha","kind":"issue","title":"Ordinary"}),
+            )
             .await;
         let close = json!({"item":item["id"],"set":{"state":"done"},"client_id":"close"});
         let done = client.ok("obj_update", close.clone()).await;
@@ -2323,18 +2376,26 @@ mod review_native {
         const REPLAY: &str = "INSERT OR REPLACE INTO obj_idem";
         for (prefix, host) in [
             ("UPDATE obj_spaces SET settings", false),
-            ("INSERT INTO obj_review_policy (space, generation) VALUES ('', 1)", false),
+            (
+                "INSERT INTO obj_review_policy (space, generation) VALUES ('', 1)",
+                false,
+            ),
             ("CREATE TRIGGER obj_review_guard_v1_settings", false),
             ("CREATE TRIGGER obj_review_guard_v1_done", false),
             ("CREATE TRIGGER obj_review_guard_v1_insert", false),
-            ("INSERT INTO obj_review_policy (space, generation) VALUES (?, ?)", false),
+            (
+                "INSERT INTO obj_review_policy (space, generation) VALUES (?, ?)",
+                false,
+            ),
             ("INSERT INTO obj_events", false),
             (REPLAY, false),
             (REPLAY, true),
         ] {
             let dir = temp_dir();
             let store = Arc::new(Failing {
-                inner: Engine::Sqlite.open(&Paths::new(dir.clone()).database).unwrap(),
+                inner: Engine::Sqlite
+                    .open(&Paths::new(dir.clone()).database)
+                    .unwrap(),
                 fault: Default::default(),
                 once: Default::default(),
                 builtin: true,
@@ -2343,7 +2404,9 @@ mod review_native {
             let core = review_open(&dir, store.clone()).await;
             let queue = core.obj.outbox.clone();
             let client = ReviewClient::ready(core).await;
-            client.ok("obj_space_create", json!({"slug":"alpha","key":"ALP"})).await;
+            client
+                .ok("obj_space_create", json!({"slug":"alpha","key":"ALP"}))
+                .await;
             client.ok("obj_watch", json!({})).await;
             let (send, mut frames) = tokio::sync::mpsc::unbounded_channel();
             {
@@ -2359,7 +2422,11 @@ mod review_native {
             });
             let err = client.call("obj_space_update", enable()).await.unwrap_err();
             store.arm(None);
-            assert_eq!(store.hits.load(std::sync::atomic::Ordering::SeqCst), 1, "{prefix}");
+            assert_eq!(
+                store.hits.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{prefix}"
+            );
             assert_eq!(err.data.unwrap().code, ErrorCode::Unavailable, "{prefix}");
             assert_eq!(client.snapshot().await, before, "{prefix}");
             assert!(store.all(REVIEW_MARKER, &[]).await.unwrap().is_empty());
@@ -2373,14 +2440,20 @@ mod review_native {
             assert_eq!(store.all(REVIEW_MARKER, &[]).await.unwrap().len(), 1);
             assert_eq!(store.all(REVIEW_GUARDS, &[]).await.unwrap().len(), 3);
             let generations = store
-                .all("SELECT generation FROM obj_review_policy WHERE space != ''", &[])
+                .all(
+                    "SELECT generation FROM obj_review_policy WHERE space != ''",
+                    &[],
+                )
                 .await
                 .unwrap();
             assert_eq!(generations.len(), 1);
             assert_eq!(integer(&generations[0], "generation"), Some(1));
             let frame = frames.try_recv().unwrap();
             assert_eq!(frame["method"], "obj");
-            assert_eq!(frame["params"]["event"]["changes"]["review"]["to"]["mode"], "required");
+            assert_eq!(
+                frame["params"]["event"]["changes"]["review"]["to"]["mode"],
+                "required"
+            );
             let committed = client.snapshot().await;
             assert_eq!(client.ok("obj_space_update", enable()).await, changed);
             assert_eq!(client.snapshot().await, committed);
@@ -2444,24 +2517,39 @@ async fn review_fence(engine: Engine, custom: bool) {
         "space":"alpha","kind":"issue","title":"work","agent":"local/worker","client_id":"first"
     });
     let item = client.call("obj_create", replay.clone()).await.unwrap();
-    assert_eq!(client.call("obj_create", replay.clone()).await.unwrap(), item);
+    assert_eq!(
+        client.call("obj_create", replay.clone()).await.unwrap(),
+        item
+    );
     for method in ["obj_reviews", "obj_review_request", "obj_review_decide"] {
-        let err = client.call(method, json!({"item":item["id"]})).await.unwrap_err();
+        let err = client
+            .call(method, json!({"item":item["id"]}))
+            .await
+            .unwrap_err();
         assert_eq!(super::code_of(&err), ErrorCode::MethodNotFound);
     }
     for (method, args) in [
         ("obj_get", json!({"item":item["id"],"reviews":false})),
-        ("obj_items", json!({"space":"alpha","filter":"review:approved"})),
-        ("obj_space_update", json!({
-            "space":"alpha","reason":"Enable",
-            "set":{"settings":{"review":{"mode":"required","reviewer":"human"}}}
-        })),
+        (
+            "obj_items",
+            json!({"space":"alpha","filter":"review:approved"}),
+        ),
+        (
+            "obj_space_update",
+            json!({
+                "space":"alpha","reason":"Enable",
+                "set":{"settings":{"review":{"mode":"required","reviewer":"human"}}}
+            }),
+        ),
     ] {
         let err = client.call(method, args).await.unwrap_err();
         assert_eq!(super::code_of(&err), ErrorCode::InvalidParams);
     }
     assert!(store.all(REVIEW_MARKER, &[]).await.unwrap().is_empty());
-    let rows = other.all("SELECT settings FROM obj_spaces", &[]).await.unwrap();
+    let rows = other
+        .all("SELECT settings FROM obj_spaces", &[])
+        .await
+        .unwrap();
     let mut settings: Value = serde_json::from_str(text(&rows[0], "settings").unwrap()).unwrap();
     for (generation, policy) in [
         (2, json!({"mode":"required","reviewer":"human"})),
@@ -2483,7 +2571,10 @@ async fn review_fence(engine: Engine, custom: bool) {
             other
                 .all(
                     "UPDATE obj_spaces SET settings = ? WHERE id = ?",
-                    &[SqlValue::Text(settings.to_string()), SqlValue::Text(id.into())],
+                    &[
+                        SqlValue::Text(settings.to_string()),
+                        SqlValue::Text(id.into()),
+                    ],
                 )
                 .await?;
             Ok::<_, crate::store::StoreError>(())
@@ -2503,7 +2594,14 @@ async fn review_fence(engine: Engine, custom: bool) {
     client.check_fence(&item, &replay).await;
     assert_eq!(store.all(REVIEW_MARKER, &[]).await.unwrap().len(), 1);
     let guards = store.all(REVIEW_GUARDS, &[]).await.unwrap();
-    assert_eq!(guards.len(), if !custom && engine == Engine::Sqlite { 3 } else { 0 });
+    assert_eq!(
+        guards.len(),
+        if !custom && engine == Engine::Sqlite {
+            3
+        } else {
+            0
+        }
+    );
     {
         let mut core = client.shared.lock().await;
         core.obj_directory()
@@ -2511,12 +2609,21 @@ async fn review_fence(engine: Engine, custom: bool) {
             .await
             .unwrap();
         core.obj_flush().await;
-        let rows = store.all("SELECT agent, last_agent FROM obj_items", &[]).await.unwrap();
+        let rows = store
+            .all("SELECT agent, last_agent FROM obj_items", &[])
+            .await
+            .unwrap();
         assert_eq!(rows[0]["agent"], SqlValue::Null);
         assert_eq!(text(&rows[0], "last_agent"), Some("ep_worker"));
         let grant = crate::store::Row::from([
-            ("issuer".into(), SqlValue::Text(core.human_id().await.unwrap().unwrap())),
-            ("objective".into(), SqlValue::Text(json!({"item":item["id"]}).to_string())),
+            (
+                "issuer".into(),
+                SqlValue::Text(core.human_id().await.unwrap().unwrap()),
+            ),
+            (
+                "objective".into(),
+                SqlValue::Text(json!({"item":item["id"]}).to_string()),
+            ),
         ]);
         core.obj_directory()
             .run(core.obj_map_in_tx(&grant, "ep_worker"))
@@ -2529,11 +2636,17 @@ async fn review_fence(engine: Engine, custom: bool) {
         assert_eq!(text(&rows[0], "agent"), Some("ep_worker"));
     }
     assert_eq!(store.all(REVIEW_MARKER, &[]).await.unwrap().len(), 1);
-    let org = client.call("obj_space_create", json!({"home":"org"})).await.unwrap_err();
+    let org = client
+        .call("obj_space_create", json!({"home":"org"}))
+        .await
+        .unwrap_err();
     assert_eq!(super::code_of(&org), ErrorCode::NotFound);
     let external = super::external::External::new(fake(), None);
     client.shared.lock().await.obj.external = Some(Arc::new(external));
-    client.call("obj_space_create", json!({"slug":"beta","key":"BET"})).await.unwrap();
+    client
+        .call("obj_space_create", json!({"slug":"beta","key":"BET"}))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -2626,12 +2739,21 @@ async fn review_requires_controller_hooks_even_with_sqlite_and_host_opt_in() {
     let store = core.store.clone();
     let client = ReviewClient::new(core).await;
     let space = json!({"slug":"alpha","key":"ALP","client_id":"first"});
-    client.call("obj_space_create", space.clone()).await.unwrap();
+    client
+        .call("obj_space_create", space.clone())
+        .await
+        .unwrap();
     let err = client.call("obj_reviews", json!({})).await.unwrap_err();
     assert_eq!(super::code_of(&err), ErrorCode::MethodNotFound);
-    let err = client.call("obj_spaces", json!({"reviews":true})).await.unwrap_err();
+    let err = client
+        .call("obj_spaces", json!({"reviews":true}))
+        .await
+        .unwrap_err();
     assert_eq!(super::code_of(&err), ErrorCode::InvalidParams);
-    store.all("INSERT INTO obj_review_policy VALUES ('', 1)", &[]).await.unwrap();
+    store
+        .all("INSERT INTO obj_review_policy VALUES ('', 1)", &[])
+        .await
+        .unwrap();
     client.fenced("obj_space_create", space).await;
 }
 
@@ -2641,7 +2763,9 @@ async fn review_failed_probe_preserves_base_service_and_rollback_preserves_old_g
 
     let dir = temp_dir();
     let store = Arc::new(Failing {
-        inner: Engine::Sqlite.open(&Paths::new(dir.clone()).database).unwrap(),
+        inner: Engine::Sqlite
+            .open(&Paths::new(dir.clone()).database)
+            .unwrap(),
         fault: Default::default(),
         once: Default::default(),
         builtin: true,
@@ -2693,7 +2817,9 @@ async fn review_failed_probe_preserves_base_service_and_rollback_preserves_old_g
     assert_eq!(store.all(REVIEW_GUARDS, &[]).await.unwrap(), old);
     assert_eq!(store.all(REVIEW_MARKER, &[]).await.unwrap().len(), 1);
     let client = ReviewClient::new(core).await;
-    client.fenced("obj_inbox_mark", json!({"all":true,"read":true})).await;
+    client
+        .fenced("obj_inbox_mark", json!({"all":true,"read":true}))
+        .await;
     drop(client);
     store.arm(None);
     let restored = review_open(&dir, store.clone()).await;
@@ -2706,7 +2832,9 @@ async fn review_failed_probe_preserves_base_service_and_rollback_preserves_old_g
                 json!({"space":"alpha","kind":"issue","title":"Recovered"}),
             )
             .await;
-        let view = client.ok("obj_get", json!({"item":result["id"],"reviews":true})).await;
+        let view = client
+            .ok("obj_get", json!({"item":result["id"],"reviews":true}))
+            .await;
         assert_eq!(view["review"]["mode"], "none");
     }
     #[cfg(feature = "turso")]
@@ -2757,7 +2885,10 @@ async fn review_native_reopen_recovers_marker_and_repairs_only_damaged_guards() 
         done.replace("BEFORE UPDATE", "AFTER UPDATE"),
         done.replace("UPDATE OF state_cat", "UPDATE OF title"),
     ] {
-        store.all("DROP TRIGGER IF EXISTS obj_review_guard_v1_done", &[]).await.unwrap();
+        store
+            .all("DROP TRIGGER IF EXISTS obj_review_guard_v1_done", &[])
+            .await
+            .unwrap();
         store.all(&damaged, &[]).await.unwrap();
         reopen().await;
         assert_eq!(store.all(REVIEW_MARKER, &[]).await.unwrap().len(), 1);
@@ -2785,27 +2916,43 @@ async fn review_native_guards_check_legacy_statements_and_batch_rollback() {
     let insert = "INSERT INTO obj_items
         (id,space,number,kind,title,body,state_cat,priority,prio_rank,creator,path,depth,rank,created_at,updated_at,version)
         VALUES";
-    run(&format!("{insert}
+    run(&format!(
+        "{insert}
         ('x','p',1,'issue','x','','unstarted',0,1,'creator','/x/',0,'a',1,1,1),
         ('y','p',2,'issue','y','','unstarted',0,1,'creator','/y/',0,'b',1,1,1),
-        ('z','q',1,'issue','z','','completed',0,1,'creator','/z/',0,'a',1,1,1)")).await;
+        ('z','q',1,'issue','z','','completed',0,1,'creator','/z/',0,'a',1,1,1)"
+    ))
+    .await;
     let refused = async |sql: &str| {
         let err = store.all(sql, &[]).await.unwrap_err();
         assert!(
-            err.to_string().ends_with("review required: this store needs an engine with review support"),
+            err.to_string()
+                .ends_with("review required: this store needs an engine with review support"),
             "{err}"
         );
     };
-    for bad in ["{", "{}", r#"{"review":null}"#, r#"{"review":[]}"#, r#"{"review":1}"#] {
-        refused(&format!("UPDATE obj_spaces SET settings = '{bad}' WHERE id = 'p'")).await;
+    for bad in [
+        "{",
+        "{}",
+        r#"{"review":null}"#,
+        r#"{"review":[]}"#,
+        r#"{"review":1}"#,
+    ] {
+        refused(&format!(
+            "UPDATE obj_spaces SET settings = '{bad}' WHERE id = 'p'"
+        ))
+        .await;
     }
     run("UPDATE obj_spaces SET settings = json_set(settings, '$.other', 1) WHERE id = 'p'").await;
     run("UPDATE obj_spaces SET settings = '{' WHERE id = 'q'").await;
     run("UPDATE obj_items SET state_cat = 'unstarted' WHERE id = 'z'").await;
     run("UPDATE obj_items SET state_cat = 'completed' WHERE id = 'z'").await;
     run("UPDATE obj_spaces SET settings = '{}' WHERE id = 'q'").await;
-    refused(&format!("{insert}
-        ('n','p',3,'issue','n','','completed',0,1,'creator','/n/',0,'a',1,1,1)")).await;
+    refused(&format!(
+        "{insert}
+        ('n','p',3,'issue','n','','completed',0,1,'creator','/n/',0,'a',1,1,1)"
+    ))
+    .await;
     let close = "UPDATE obj_items SET state_cat = 'completed', version = 2 WHERE id = 'x'";
     let seq = "SELECT seq FROM obj_spaces WHERE id = 'p'";
     let batch: crate::store::StoreResult<()> = crate::store::transaction(store.clone(), async {
@@ -2816,7 +2963,10 @@ async fn review_native_guards_check_legacy_statements_and_batch_rollback() {
     })
     .await;
     assert!(batch.is_err());
-    assert_eq!(integer(&store.all(seq, &[]).await.unwrap()[0], "seq"), Some(0));
+    assert_eq!(
+        integer(&store.all(seq, &[]).await.unwrap()[0], "seq"),
+        Some(0)
+    );
     for sql in [
         "INSERT INTO obj_reviews
          (id,space,item,requested_by,reviewer,reviewer_controller,version,material,generation,request_seq,requested_at,state)
@@ -2848,7 +2998,10 @@ async fn review_native_guards_check_legacy_statements_and_batch_rollback() {
     .await
     .unwrap();
     let rows = store
-        .all("SELECT version FROM obj_items WHERE state_cat = 'completed' ORDER BY id", &[])
+        .all(
+            "SELECT version FROM obj_items WHERE state_cat = 'completed' ORDER BY id",
+            &[],
+        )
         .await
         .unwrap();
     assert_eq!(rows.len(), 3);
@@ -2890,7 +3043,10 @@ async fn review_hub(core: &mut Core, calls: Shared<Vec<String>>) -> Arc<crate::b
             ws.send(Message::text(reply.to_string())).await.unwrap();
         }
     });
-    Bridge::attach(BridgeConfig::new(&url, "desk", Some("fixture".into())), core)
+    Bridge::attach(
+        BridgeConfig::new(&url, "desk", Some("fixture".into())),
+        core,
+    )
 }
 
 async fn check_review_route(client: &ReviewClient, home: &str, traffic: &Shared<Vec<String>>) {
@@ -2919,18 +3075,27 @@ async fn check_review_route(client: &ReviewClient, home: &str, traffic: &Shared<
     for (method, args) in [
         ("obj_get", json!({"reviews":false})),
         ("obj_space_create", json!({"settings":{"review":null}})),
-        ("obj_space_update", json!({"set":{"settings":{"review":{}}}})),
+        (
+            "obj_space_update",
+            json!({"set":{"settings":{"review":{}}}}),
+        ),
         ("obj_items", json!({"filter":"-review:approved,dismissed"})),
         ("obj_items", json!({"filter":tree})),
         ("obj_put", json!({"type":"view","filter":"has:reviewer"})),
         ("obj_put", json!({"type":"view","filter":tree})),
-        ("obj_batch", json!({"ops":[
-            {"method":"obj_space_create","params":{"slug":"alpha","key":"ALP"}},
-            {"method":"obj_space_update","params":{"space":"$0","set":{"settings":"$0.settings"}}}
-        ]})),
-        ("obj_batch", json!({"ops":[{"method":"obj_batch","params":{"ops":[
-            {"method":"obj_get","params":{"reviews":true}}
-        ]}}]})),
+        (
+            "obj_batch",
+            json!({"ops":[
+                {"method":"obj_space_create","params":{"slug":"alpha","key":"ALP"}},
+                {"method":"obj_space_update","params":{"space":"$0","set":{"settings":"$0.settings"}}}
+            ]}),
+        ),
+        (
+            "obj_batch",
+            json!({"ops":[{"method":"obj_batch","params":{"ops":[
+                {"method":"obj_get","params":{"reviews":true}}
+            ]}}]}),
+        ),
     ] {
         let err = call(method, args).await.unwrap_err();
         assert_eq!(super::code_of(&err), ErrorCode::InvalidParams, "{method}");
@@ -2938,12 +3103,21 @@ async fn check_review_route(client: &ReviewClient, home: &str, traffic: &Shared<
     assert!(super::locked(traffic).is_empty());
 
     for (method, args) in [
-        ("obj_batch", json!({"ops":[
-            {"method":"obj_create","params":{"space":space,"title":"review:approved","kind":"issue","body":"reviews"}},
-            {"method":"obj_update","params":{"item":"$0","set":{"state":"done"}}}
-        ]})),
-        ("obj_put", json!({"space":space,"type":"view","name":"reviews","filter":"\"review:approved\""})),
-        ("obj_items", json!({"space":space,"q":"review:approved","view":"viw_saved"})),
+        (
+            "obj_batch",
+            json!({"ops":[
+                {"method":"obj_create","params":{"space":space,"title":"review:approved","kind":"issue","body":"reviews"}},
+                {"method":"obj_update","params":{"item":"$0","set":{"state":"done"}}}
+            ]}),
+        ),
+        (
+            "obj_put",
+            json!({"space":space,"type":"view","name":"reviews","filter":"\"review:approved\""}),
+        ),
+        (
+            "obj_items",
+            json!({"space":space,"q":"review:approved","view":"viw_saved"}),
+        ),
     ] {
         assert_eq!(call(method, args).await.unwrap()["served"], home);
     }
@@ -2968,21 +3142,33 @@ async fn review_inputs_never_reach_a_capable_hub_or_http_provider() {
     .expect("hub handshake");
     assert!(bridge.objectives());
     let hello = client.shared.lock().await.hello_result(Value::Null, None);
-    assert!(!hello["capabilities"].as_array().unwrap().iter().any(|c| c == "objectives.reviews.org"));
+    assert!(
+        !hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "objectives.reviews.org")
+    );
     let provider = Shared::default();
     let external = super::external::review_provider(provider.clone()).await;
     {
         let mut core = client.shared.lock().await;
         core.obj.external = Some(external);
         no_review_offer(&core);
-        assert!(core.obj.capabilities().iter().any(|c| c == "objectives.wake"));
+        assert!(
+            core.obj
+                .capabilities()
+                .iter()
+                .any(|c| c == "objectives.wake")
+        );
     }
     let err = client.call("obj_forward", json!({})).await.unwrap_err();
     assert_eq!(super::code_of(&err), ErrorCode::Unauthorized);
     let observer = {
         let mut core = client.shared.lock().await;
         let observer = core.state.connect();
-        core.state.bind(observer, None, crate::state::Mode::Observer);
+        core.state
+            .bind(observer, None, crate::state::Mode::Observer);
         observer
     };
     let err = client
@@ -2997,7 +3183,13 @@ async fn review_inputs_never_reach_a_capable_hub_or_http_provider() {
     assert_eq!(watch["watching"], json!(["local/alpha"]));
     assert_eq!(
         *super::locked(&provider),
-        ["/principals", "obj_batch", "obj_put", "obj_items", "obj_spaces"]
+        [
+            "/principals",
+            "obj_batch",
+            "obj_put",
+            "obj_items",
+            "obj_spaces"
+        ]
     );
     assert_eq!(*super::locked(&hub), ["obj_batch", "obj_put", "obj_items"]);
     bridge.stop();

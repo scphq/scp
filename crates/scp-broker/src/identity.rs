@@ -271,8 +271,7 @@ impl Core {
                     &[opt(Some(&key)), SqlValue::Int(now_ms()), opt(Some(id))],
                 )
                 .await?;
-            Box::pin(self.obj_changed(&[], Impact::Ids(&[id.into(), parent_id.into()])))
-                .await?;
+            Box::pin(self.obj_changed(&[], Impact::Ids(&[id.into(), parent_id.into()]))).await?;
             let request = by.get("request").and_then(Value::as_str).map(str::to_owned);
             let mut detail = by;
             detail["target"] = json!(address(row));
@@ -320,8 +319,7 @@ impl Core {
             }
         }
         self.store.all("UPDATE endpoints SET parent_ep = ?,parent_addr = NULL,tree = ?,depth = ?,linked = ?,caps = ?,link_under = NULL WHERE id = ?",&[opt(Some(parent_id)),opt(Some(tree)),SqlValue::Int(depth),SqlValue::Int(now_ms()),caps_json(&mut caps),opt(Some(id))]).await?;
-        Box::pin(self.obj_changed(&[], Impact::Ids(&[id.into(), parent_id.into()])))
-            .await?;
+        Box::pin(self.obj_changed(&[], Impact::Ids(&[id.into(), parent_id.into()]))).await?;
         let request = by.get("request").and_then(Value::as_str).map(str::to_owned);
         let mut detail = by;
         detail["target"] = json!(address(row));
@@ -602,7 +600,8 @@ impl Core {
         let id = text(&target, "id").ok_or_else(RpcError::internal)?;
         let tx = self.obj_directory();
         tx.run(async {
-            let aliases = self.store
+            let aliases = self
+                .store
                 .all(
                     "DELETE FROM aliases WHERE endpoint = ? RETURNING handle",
                     &[opt(Some(id))],
@@ -2448,7 +2447,8 @@ mod directory_writes {
     use std::sync::atomic::Ordering;
 
     pub(super) async fn open() -> Core {
-        let dir = std::env::temp_dir().join(format!("scp-identity-{:032x}", rand::random::<u128>()));
+        let dir =
+            std::env::temp_dir().join(format!("scp-identity-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&dir).unwrap();
         let paths = Paths::new(dir.clone());
         let store = Engine::Sqlite.open(&paths.database).unwrap();
@@ -2458,23 +2458,31 @@ mod directory_writes {
     }
 
     #[tokio::test]
-    async fn unmarked_claim_link_and_rename_only_publish_committed_changes() -> Result<(), RpcError> {
+    async fn unmarked_claim_link_and_rename_only_publish_committed_changes() -> Result<(), RpcError>
+    {
         let mut core = open().await;
         let conn = core.state.connect();
         let claim = json!({"claim":{"handle":"root","exact":true}});
         let epoch = core.obj_cache_epoch();
         let start = epoch.load(Ordering::Acquire);
-        let result = Box::pin(crate::claims::hello_claim(&mut core, conn, claim.as_object().unwrap())).await?;
+        let result = Box::pin(crate::claims::hello_claim(
+            &mut core,
+            conn,
+            claim.as_object().unwrap(),
+        ))
+        .await?;
         let id = result["endpoint"]["id"].as_str().unwrap();
         assert_eq!(epoch.load(Ordering::Acquire), start + 1);
         let row = core.must_endpoint(id).await?;
         let tx = core.obj_directory();
-        let aborted = tx.run(async {
-            Box::pin(core.move_handle(&row, "next")).await?;
-            assert_eq!(text(&core.must_endpoint(id).await?, "handle"), Some("next"));
-            assert_eq!(core.state.addresses[id], "local/root");
-            Err::<(), _>(RpcError::internal())
-        }).await;
+        let aborted = tx
+            .run(async {
+                Box::pin(core.move_handle(&row, "next")).await?;
+                assert_eq!(text(&core.must_endpoint(id).await?, "handle"), Some("next"));
+                assert_eq!(core.state.addresses[id], "local/root");
+                Err::<(), _>(RpcError::internal())
+            })
+            .await;
         assert!(aborted.is_err());
         assert_eq!(text(&core.must_endpoint(id).await?, "handle"), Some("root"));
         assert_eq!(core.state.addresses[id], "local/root");
@@ -2494,7 +2502,12 @@ mod directory_writes {
         Box::pin(core.unlink(tty, target.as_object().unwrap())).await?;
         assert_eq!(text(&core.must_endpoint(id).await?, "parent_addr"), None);
         assert_eq!(epoch.load(Ordering::Acquire), before + 2);
-        assert!(core.store.all("SELECT 1 FROM obj_review_policy WHERE space = ''", &[]).await?.is_empty());
+        assert!(
+            core.store
+                .all("SELECT 1 FROM obj_review_policy WHERE space = ''", &[])
+                .await?
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&core.paths.dir);
         Ok(())
     }
@@ -2528,8 +2541,13 @@ pub(crate) mod review_identity {
              ('ep_child','child','agent','cli',1,0)",
         )
         .await;
-        core.state.addresses.insert("ep_review".into(), "local/review".into());
-        let owner = core.obj_caller(Some(&Actor::Human { tty: true })).await.unwrap();
+        core.state
+            .addresses
+            .insert("ep_review".into(), "local/review".into());
+        let owner = core
+            .obj_caller(Some(&Actor::Human { tty: true }))
+            .await
+            .unwrap();
         call(
             &core,
             &owner,
@@ -2606,21 +2624,40 @@ pub(crate) mod review_identity {
     pub(crate) async fn history(core: &Core) -> Vec<Vec<Row>> {
         let mut all = Vec::new();
         for table in [
-            "obj_spaces", "obj_items", "obj_reviews", "obj_review_items", "obj_review_policy",
-            "obj_events", "obj_notifs", "obj_terms", "obj_idem", "obj_wakes", "messages", "deliveries",
+            "obj_spaces",
+            "obj_items",
+            "obj_reviews",
+            "obj_review_items",
+            "obj_review_policy",
+            "obj_events",
+            "obj_notifs",
+            "obj_terms",
+            "obj_idem",
+            "obj_wakes",
+            "messages",
+            "deliveries",
         ] {
-            all.push(core.store.all(&format!("SELECT * FROM {table} ORDER BY rowid"), &[]).await.unwrap());
+            all.push(
+                core.store
+                    .all(&format!("SELECT * FROM {table} ORDER BY rowid"), &[])
+                    .await
+                    .unwrap(),
+            );
         }
         all
     }
 
     pub(crate) async fn dismissed(core: &Core, reviewer: &str) {
-        let rows = core.store.all(
-            "SELECT r.*, (SELECT count(*) FROM obj_events e WHERE e.item = r.item
+        let rows = core
+            .store
+            .all(
+                "SELECT r.*, (SELECT count(*) FROM obj_events e WHERE e.item = r.item
              AND e.summary = 'Independent review dismissed') AS events
              FROM obj_reviews r WHERE reviewer = ? ORDER BY request_seq",
-            &[opt(Some(reviewer))],
-        ).await.unwrap();
+                &[opt(Some(reviewer))],
+            )
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 2);
         let controller = core.human_id().await.unwrap().unwrap();
         for row in &rows {
@@ -2646,32 +2683,42 @@ pub(crate) mod review_identity {
         let mut core = home().await;
         rounds(&mut core, "ep_review").await;
         rounds(&mut core, "ep_other").await;
-        execute(&core, "UPDATE endpoints SET parent_ep = 'ep_other', tree = 'ep_other', depth = 1
-                        WHERE id = 'ep_child'").await;
-        execute(&core, "UPDATE obj_items SET last_agent = 'ep_child' WHERE id IN
-                        (SELECT item FROM obj_reviews WHERE reviewer = 'ep_review')").await;
+        execute(
+            &core,
+            "UPDATE endpoints SET parent_ep = 'ep_other', tree = 'ep_other', depth = 1
+                        WHERE id = 'ep_child'",
+        )
+        .await;
+        execute(
+            &core,
+            "UPDATE obj_items SET last_agent = 'ep_child' WHERE id IN
+                        (SELECT item FROM obj_reviews WHERE reviewer = 'ep_review')",
+        )
+        .await;
         let conn = terminal(&mut core).await;
         let before = history(&core).await;
         let initial = revision(&core).await;
         let tx = core.obj_directory();
         for commit in [false, true] {
-            let outcome = tx.run(async {
-                let adopt = json!({"endpoint":"other","parent":"review"});
-                let unlink = json!({"endpoint":"other"});
-                Box::pin(core.adopt(conn, adopt.as_object().unwrap())).await?;
-                assert_eq!(revision(&core).await, initial + 1);
-                dismissed(&core, "ep_review").await;
-                dismissed(&core, "ep_other").await;
-                Box::pin(core.adopt(conn, adopt.as_object().unwrap())).await?;
-                assert_eq!(revision(&core).await, initial + 1);
-                Box::pin(core.unlink(conn, unlink.as_object().unwrap())).await?;
-                assert_eq!(revision(&core).await, initial + 2);
-                dismissed(&core, "ep_review").await;
-                if !commit {
-                    return Err(RpcError::internal());
-                }
-                Ok(())
-            }).await;
+            let outcome = tx
+                .run(async {
+                    let adopt = json!({"endpoint":"other","parent":"review"});
+                    let unlink = json!({"endpoint":"other"});
+                    Box::pin(core.adopt(conn, adopt.as_object().unwrap())).await?;
+                    assert_eq!(revision(&core).await, initial + 1);
+                    dismissed(&core, "ep_review").await;
+                    dismissed(&core, "ep_other").await;
+                    Box::pin(core.adopt(conn, adopt.as_object().unwrap())).await?;
+                    assert_eq!(revision(&core).await, initial + 1);
+                    Box::pin(core.unlink(conn, unlink.as_object().unwrap())).await?;
+                    assert_eq!(revision(&core).await, initial + 2);
+                    dismissed(&core, "ep_review").await;
+                    if !commit {
+                        return Err(RpcError::internal());
+                    }
+                    Ok(())
+                })
+                .await;
             assert_eq!(outcome.is_ok(), commit);
             if !commit {
                 assert_eq!(history(&core).await, before);
@@ -2688,30 +2735,47 @@ pub(crate) mod review_identity {
     async fn rename_rewrites_links_without_leaking_a_rolled_back_address() {
         let mut core = home().await;
         rounds(&mut core, "ep_review").await;
-        execute(&core, "UPDATE endpoints SET parent_addr = 'desk/review' WHERE id = 'ep_child'").await;
-        execute(&core, "UPDATE endpoints SET parent_addr = 'desk/next' WHERE id = 'ep_other'").await;
+        execute(
+            &core,
+            "UPDATE endpoints SET parent_addr = 'desk/review' WHERE id = 'ep_child'",
+        )
+        .await;
+        execute(
+            &core,
+            "UPDATE endpoints SET parent_addr = 'desk/next' WHERE id = 'ep_other'",
+        )
+        .await;
         execute(&core, "UPDATE obj_items SET last_agent = 'ep_other'").await;
         let before = history(&core).await;
         let initial = revision(&core).await;
         let conn = terminal(&mut core).await;
         let change = json!({"endpoint":"review","handle":"next"});
         let tx = core.obj_directory();
-        let result = tx.run(async {
-            Box::pin(core.rename(conn, change.as_object().unwrap())).await?;
-            assert_eq!(core.state.addresses["ep_review"], "local/review");
-            assert_eq!(text(&core.must_endpoint("ep_child").await?, "parent_addr"), Some("desk/next"));
-            dismissed(&core, "ep_review").await;
-            Err::<(), _>(RpcError::internal())
-        }).await;
+        let result = tx
+            .run(async {
+                Box::pin(core.rename(conn, change.as_object().unwrap())).await?;
+                assert_eq!(core.state.addresses["ep_review"], "local/review");
+                assert_eq!(
+                    text(&core.must_endpoint("ep_child").await?, "parent_addr"),
+                    Some("desk/next")
+                );
+                dismissed(&core, "ep_review").await;
+                Err::<(), _>(RpcError::internal())
+            })
+            .await;
         assert!(result.is_err());
         assert_eq!(history(&core).await, before);
         assert_eq!(revision(&core).await, initial);
         assert_eq!(core.state.addresses["ep_review"], "local/review");
-        Box::pin(core.rename(conn, change.as_object().unwrap())).await.unwrap();
+        Box::pin(core.rename(conn, change.as_object().unwrap()))
+            .await
+            .unwrap();
         assert_eq!(core.state.addresses["ep_review"], "local/next");
         assert_eq!(revision(&core).await, initial + 1);
         let undo = json!({"endpoint":"next","handle":"review"});
-        Box::pin(core.rename(conn, undo.as_object().unwrap())).await.unwrap();
+        Box::pin(core.rename(conn, undo.as_object().unwrap()))
+            .await
+            .unwrap();
         assert_eq!(revision(&core).await, initial + 2);
         dismissed(&core, "ep_review").await;
         let _ = std::fs::remove_dir_all(&core.paths.dir);
@@ -2725,32 +2789,60 @@ pub(crate) mod review_identity {
         let work = issue(&core).await;
         let item = opt(work["id"].as_str());
         core.store
-            .all("UPDATE obj_items SET agent = 'ep_review' WHERE id = ?", std::slice::from_ref(&item))
+            .all(
+                "UPDATE obj_items SET agent = 'ep_review' WHERE id = ?",
+                std::slice::from_ref(&item),
+            )
             .await
             .unwrap();
-        execute(&core, "UPDATE endpoints SET parent_ep = 'ep_review', tree = 'ep_review', depth = 1
-                        WHERE id = 'ep_child'").await;
-        execute(&core, "UPDATE obj_items SET last_agent = 'ep_child' WHERE id IN
-                        (SELECT item FROM obj_reviews WHERE reviewer = 'ep_other')").await;
+        execute(
+            &core,
+            "UPDATE endpoints SET parent_ep = 'ep_review', tree = 'ep_review', depth = 1
+                        WHERE id = 'ep_child'",
+        )
+        .await;
+        execute(
+            &core,
+            "UPDATE obj_items SET last_agent = 'ep_child' WHERE id IN
+                        (SELECT item FROM obj_reviews WHERE reviewer = 'ep_other')",
+        )
+        .await;
         let initial = revision(&core).await;
         let held = core.must_endpoint("ep_review").await.unwrap();
         let next = core.must_endpoint("ep_other").await.unwrap();
         let before = history(&core).await;
-        execute(&core, "CREATE TRIGGER reject_transfer BEFORE INSERT ON audit
-            WHEN NEW.event = 'take_over' BEGIN SELECT RAISE(ABORT, 'transfer failed'); END").await;
-        assert!(Box::pin(core.take_over(&next, &held, "human")).await.is_err());
+        execute(
+            &core,
+            "CREATE TRIGGER reject_transfer BEFORE INSERT ON audit
+            WHEN NEW.event = 'take_over' BEGIN SELECT RAISE(ABORT, 'transfer failed'); END",
+        )
+        .await;
+        assert!(
+            Box::pin(core.take_over(&next, &held, "human"))
+                .await
+                .is_err()
+        );
         assert_eq!(history(&core).await, before);
         assert_eq!(revision(&core).await, initial);
         execute(&core, "DROP TRIGGER reject_transfer").await;
-        Box::pin(core.take_over(&next, &held, "human")).await.unwrap();
-        let released = core.store
-            .all("SELECT agent, last_agent FROM obj_items WHERE id = ?", &[item])
+        Box::pin(core.take_over(&next, &held, "human"))
+            .await
+            .unwrap();
+        let released = core
+            .store
+            .all(
+                "SELECT agent, last_agent FROM obj_items WHERE id = ?",
+                &[item],
+            )
             .await
             .unwrap();
         assert_eq!(text(&released[0], "agent"), None);
         assert_eq!(text(&released[0], "last_agent"), Some("ep_review"));
         assert_eq!(revision(&core).await, initial + 1);
-        assert_eq!(text(&core.must_endpoint("ep_child").await.unwrap(), "parent_ep"), Some("ep_other"));
+        assert_eq!(
+            text(&core.must_endpoint("ep_child").await.unwrap(), "parent_ep"),
+            Some("ep_other")
+        );
         dismissed(&core, "ep_review").await;
         dismissed(&core, "ep_other").await;
         let _ = std::fs::remove_dir_all(&core.paths.dir);

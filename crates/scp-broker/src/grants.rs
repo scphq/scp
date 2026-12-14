@@ -508,7 +508,11 @@ impl Core {
             .all(
                 "UPDATE grants SET used_by = ?, spent_cwd = ?, prompt = NULL
                  WHERE token_hash = ? AND used_by IS NULL RETURNING used_by",
-                &[opt(Some(endpoint)), opt(cwd), opt(text(grant, "token_hash"))],
+                &[
+                    opt(Some(endpoint)),
+                    opt(cwd),
+                    opt(text(grant, "token_hash")),
+                ],
             )
             .await?;
         if spent.is_empty() {
@@ -766,8 +770,12 @@ mod tests {
         let space = json!({
             "slug":"work","key":"WK","access":"org_write","settings":{"fleet":true}
         });
-        core.obj_call(&human, "obj_space_create", space.as_object().unwrap().clone())
-            .await?;
+        core.obj_call(
+            &human,
+            "obj_space_create",
+            space.as_object().unwrap().clone(),
+        )
+        .await?;
         let params = json!({"space":"work","kind":"project","title":"Parent"});
         let parent = core
             .obj_call(&human, "obj_create", params.as_object().unwrap().clone())
@@ -803,7 +811,10 @@ mod tests {
             assert!(failed.is_err());
             assert!(core.spent_grant(&scope).await?.is_none());
             assert!(!core.world().await?.is_member("ops", "worker"));
-            assert_eq!(text(&core.must_endpoint("worker").await?, "parent_ep"), None);
+            assert_eq!(
+                text(&core.must_endpoint("worker").await?, "parent_ep"),
+                None
+            );
             assert_eq!(store.all("SELECT id FROM obj_items", &[]).await?.len(), 1);
             store.all("DROP TRIGGER reject_mapping", &[]).await?;
 

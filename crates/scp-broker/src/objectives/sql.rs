@@ -256,8 +256,8 @@ impl BrokerSql {
     }
 
     async fn write<'a>(&'a self, work: TxWork<'a>) -> Result<Value, Failed> {
-        let key = store::active_key(self.store.as_ref())
-            .ok_or_else(|| Failed::Work(unavailable()))?;
+        let key =
+            store::active_key(self.store.as_ref()).ok_or_else(|| Failed::Work(unavailable()))?;
         let out = ENGINE_WRITER
             .scope((key, self.outbox.clone()), work)
             .await
@@ -293,11 +293,7 @@ impl ObjSql for BrokerSql {
     }
 
     fn in_write_transaction(&self) -> Option<bool> {
-        Some(
-            self.in_transaction() == Some(true)
-                && !self.snapshot
-                && !reading(self.store.as_ref()),
-        )
+        Some(self.in_transaction() == Some(true) && !self.snapshot && !reading(self.store.as_ref()))
     }
 
     async fn read<'a>(&'a self, work: TxWork<'a>) -> Result<Value, RelayError> {
@@ -385,7 +381,10 @@ mod review_sql {
         assert!(sql.supports_sqlite_review_guards());
         assert_eq!(sql.driver().local(), !cfg!(feature = "turso"));
         assert!(sql.snapshots());
-        for origin in [StorageOrigin::Unknown, StorageOrigin::Builtin(Engine::Turso)] {
+        for origin in [
+            StorageOrigin::Unknown,
+            StorageOrigin::Builtin(Engine::Turso),
+        ] {
             let driver = ReviewDriver {
                 origin,
                 snapshot: false,
@@ -513,7 +512,12 @@ mod review_sql {
                 }
             }
             assert!(store::poisoned());
-            assert!(sql.store.all("INSERT INTO t VALUES (3)", &[]).await.is_err());
+            assert!(
+                sql.store
+                    .all("INSERT INTO t VALUES (3)", &[])
+                    .await
+                    .is_err()
+            );
             assert_eq!(locked(&sql.outbox).failed.as_deref(), Some("parent"));
             let rows = sql.all("SELECT v FROM t", &[]).await.expect("settle");
             assert!(rows.is_empty());

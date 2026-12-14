@@ -16,7 +16,8 @@ use scp_objectives::types::{
 use serde_json::{Map, Value, json};
 
 use super::{
-    ChatOut, Delivery, Directory, HUMAN_NAME, Outbox, ReviewDriver, Shared, lent, locked, unavailable,
+    ChatOut, Delivery, Directory, HUMAN_NAME, Outbox, ReviewDriver, Shared, lent, locked,
+    unavailable,
 };
 use crate::core::{Core, integer, now_ms, text, timestamp};
 use crate::proto::RpcError;
@@ -338,11 +339,7 @@ impl Core {
         self.obj_status(d, outbox).await.map(|_| ())
     }
 
-    async fn obj_status(
-        &self,
-        d: &ObjDelivery,
-        outbox: &Shared<Outbox>,
-    ) -> Result<bool, RpcError> {
+    async fn obj_status(&self, d: &ObjDelivery, outbox: &Shared<Outbox>) -> Result<bool, RpcError> {
         let sender = match self.by_id(&d.actor).await? {
             Some(row) => row,
             None => self.obj_human_row().await?,
@@ -886,7 +883,9 @@ impl ReviewHost for BrokerHost {
         let core = self.core()?;
         if matches!(input, "" | "me" | "system")
             || input.starts_with("contact:")
-            || input.split_once('/').is_some_and(|(home, _)| !core.is_local_user(home))
+            || input
+                .split_once('/')
+                .is_some_and(|(home, _)| !core.is_local_user(home))
         {
             return Ok(None);
         }
@@ -909,11 +908,23 @@ impl ReviewHost for BrokerHost {
         };
         if kind == ObjPrincipalKind::Agent {
             for key in [
-                "harness", "status_state", "status_note", "session", "parent_ep", "wake", "hibernate",
+                "harness",
+                "status_state",
+                "status_note",
+                "session",
+                "parent_ep",
+                "wake",
+                "hibernate",
             ] {
                 optional(&row, key)?;
             }
-            for key in ["connections", "last_seen", "hook_seen", "wakers", "waker_left"] {
+            for key in [
+                "connections",
+                "last_seen",
+                "hook_seen",
+                "wakers",
+                "waker_left",
+            ] {
                 if !matches!(row.get(key), Some(SqlValue::Int(_) | SqlValue::Null)) {
                     return Err(unavailable());
                 }
@@ -949,7 +960,11 @@ impl ReviewHost for BrokerHost {
         if core.authority(actor, target).await.map_err(relay)? {
             return Ok(true);
         }
-        Ok(review_path(core, b).await?.ancestors.iter().any(|id| id == a))
+        Ok(review_path(core, b)
+            .await?
+            .ancestors
+            .iter()
+            .any(|id| id == a))
     }
 
     async fn descendants(&self, changed: &[String]) -> Res<Option<Vec<String>>> {
@@ -1209,7 +1224,11 @@ pub(in crate::objectives) mod review_host {
                  ('ep_root', 'root', 'agent', ?, 0, 'ep_root'),
                  ('ep_worker', 'worker', 'agent', ?, 0, 'ep_worker'),
                  ('ep_last', 'last', 'agent', ?, 0, 'ep_last')",
-                &[SqlValue::Int(now_ms()), SqlValue::Int(now_ms()), SqlValue::Int(now_ms())],
+                &[
+                    SqlValue::Int(now_ms()),
+                    SqlValue::Int(now_ms()),
+                    SqlValue::Int(now_ms()),
+                ],
             )
             .await
             .unwrap();
@@ -1225,7 +1244,9 @@ pub(in crate::objectives) mod review_host {
     }
 
     async fn human(core: &Core) -> ObjCaller {
-        core.obj_caller(Some(&Actor::Human { tty: true })).await.unwrap()
+        core.obj_caller(Some(&Actor::Human { tty: true }))
+            .await
+            .unwrap()
     }
 
     async fn execute(core: &Core, statement: &str) {
@@ -1246,7 +1267,11 @@ pub(in crate::objectives) mod review_host {
         assert!(h.principal_facts("ep_root").await.is_err());
         assert!(h.resolve_home(&human(&core).await, "worker").await.is_err());
         assert!(h.placement("ep_root").await.is_err());
-        assert!(ReviewHost::authority(&h, "ep_root", "ep_worker").await.is_err());
+        assert!(
+            ReviewHost::authority(&h, "ep_root", "ep_worker")
+                .await
+                .is_err()
+        );
         assert!(h.descendants(&[]).await.is_err());
         assert!(h.human_count().await.is_err());
         assert!(other.lend(h.pin()).await.is_err());
@@ -1268,13 +1293,17 @@ pub(in crate::objectives) mod review_host {
         let core = home().await;
         let caller = human(&core).await;
         let h = host(&core);
-        execute(&core, "INSERT INTO endpoints (id, handle, kind, created_at, remote) VALUES
+        execute(
+            &core,
+            "INSERT INTO endpoints (id, handle, kind, created_at, remote) VALUES
             ('ep_shadow', 'ep_root', 'agent', 1, NULL),
             ('ep_old', '_gone_old', 'agent', 1, NULL),
             ('ep_past', 'gone:past', 'human', 1, NULL),
             ('ep_proxy', 'proxy', 'agent', 1, '@other/desk/proxy'),
             ('ep_far', 'far', 'human', 1, 'laptop/'),
-            ('contact:peer', 'peer', 'contact', 1, NULL)").await;
+            ('contact:peer', 'peer', 'contact', 1, NULL)",
+        )
+        .await;
         core.lend(async {
             let _pin = h.pin().await.unwrap();
             for (input, expected) in [
@@ -1283,9 +1312,21 @@ pub(in crate::objectives) mod review_host {
                 ("local/ep_root", "ep_shadow"),
                 ("local/", caller.principal.as_str()),
             ] {
-                assert_eq!(h.resolve_home(&caller, input).await.unwrap().as_deref(), Some(expected));
+                assert_eq!(
+                    h.resolve_home(&caller, input).await.unwrap().as_deref(),
+                    Some(expected)
+                );
             }
-            for input in ["me", "system", "_relay", "contact:peer", "ep_proxy", "ep_far", "other/worker", "unknown"] {
+            for input in [
+                "me",
+                "system",
+                "_relay",
+                "contact:peer",
+                "ep_proxy",
+                "ep_far",
+                "other/worker",
+                "unknown",
+            ] {
                 assert_eq!(h.resolve_home(&caller, input).await.unwrap(), None);
                 assert_eq!(h.controller(input).await.unwrap(), None);
                 assert!(h.principal_facts(input).await.unwrap().is_none());
@@ -1294,9 +1335,15 @@ pub(in crate::objectives) mod review_host {
             assert!(human.steward && !human.retired);
             assert_eq!(h.human_count().await.unwrap(), 1);
             for id in ["ep_old", "ep_worker", caller.principal.as_str()] {
-                assert_eq!(h.controller(id).await.unwrap().as_ref(), Some(&caller.principal));
+                assert_eq!(
+                    h.controller(id).await.unwrap().as_ref(),
+                    Some(&caller.principal)
+                );
             }
-            assert_eq!(h.controller("ep_past").await.unwrap().as_deref(), Some("ep_past"));
+            assert_eq!(
+                h.controller("ep_past").await.unwrap().as_deref(),
+                Some("ep_past")
+            );
             let old = h.principal_facts("ep_old").await.unwrap().unwrap();
             assert!(old.retired && !old.steward && old.view.address.is_none());
             assert!(!h.placement("ep_old").await.unwrap().complete);
@@ -1399,34 +1446,82 @@ pub(in crate::objectives) mod review_host {
         let caller = human(&core).await;
         let tx = core.obj_directory();
         tx.run(core.lend(async {
-            execute(&core, "UPDATE endpoints SET depth = 'bad' WHERE id = 'ep_worker'").await;
+            execute(
+                &core,
+                "UPDATE endpoints SET depth = 'bad' WHERE id = 'ep_worker'",
+            )
+            .await;
             assert!(h.placement("ep_worker").await.is_err());
-            execute(&core, "UPDATE endpoints SET depth = 0 WHERE id = 'ep_worker'").await;
-            execute(&core, "UPDATE endpoints SET parent_addr = 'bad' WHERE id = 'ep_last'").await;
+            execute(
+                &core,
+                "UPDATE endpoints SET depth = 0 WHERE id = 'ep_worker'",
+            )
+            .await;
+            execute(
+                &core,
+                "UPDATE endpoints SET parent_addr = 'bad' WHERE id = 'ep_last'",
+            )
+            .await;
             assert!(h.placement("ep_last").await.is_err());
             assert!(h.descendants(&["ep_last".into()]).await.is_err());
-            execute(&core, "UPDATE endpoints SET parent_addr = NULL WHERE id = 'ep_last'").await;
-            execute(&core, "UPDATE endpoints SET kind = 'bad' WHERE handle = '_human'").await;
+            execute(
+                &core,
+                "UPDATE endpoints SET parent_addr = NULL WHERE id = 'ep_last'",
+            )
+            .await;
+            execute(
+                &core,
+                "UPDATE endpoints SET kind = 'bad' WHERE handle = '_human'",
+            )
+            .await;
             assert!(h.controller("ep_worker").await.is_err());
             assert!(h.human_count().await.is_err());
-            execute(&core, "UPDATE endpoints SET kind = 'human' WHERE handle = '_human'").await;
-            execute(&core, "UPDATE endpoints SET kind = 'bad' WHERE id = 'ep_root'").await;
+            execute(
+                &core,
+                "UPDATE endpoints SET kind = 'human' WHERE handle = '_human'",
+            )
+            .await;
+            execute(
+                &core,
+                "UPDATE endpoints SET kind = 'bad' WHERE id = 'ep_root'",
+            )
+            .await;
             assert!(h.resolve_home(&caller, "root").await.is_err());
             assert!(h.principal_facts("ep_root").await.is_err());
             assert!(h.descendants(&["ep_root".into()]).await.is_err());
-            execute(&core, "UPDATE endpoints SET kind = 'agent' WHERE id = 'ep_root'").await;
-            execute(&core, "INSERT INTO admins (subject, scope_kind, scope, granted_at)
-                VALUES ('ep_worker', 'unknown', 'ep_last', 1)").await;
-            assert!(ReviewHost::authority(&h, "ep_worker", "ep_last").await.is_err());
+            execute(
+                &core,
+                "UPDATE endpoints SET kind = 'agent' WHERE id = 'ep_root'",
+            )
+            .await;
+            execute(
+                &core,
+                "INSERT INTO admins (subject, scope_kind, scope, granted_at)
+                VALUES ('ep_worker', 'unknown', 'ep_last', 1)",
+            )
+            .await;
+            assert!(
+                ReviewHost::authority(&h, "ep_worker", "ep_last")
+                    .await
+                    .is_err()
+            );
             execute(&core, "DELETE FROM admins").await;
-            assert!(!ReviewHost::authority(&h, "ep_last", "ep_worker").await.unwrap());
+            assert!(
+                !ReviewHost::authority(&h, "ep_last", "ep_worker")
+                    .await
+                    .unwrap()
+            );
             assert!(h.controller("ep_last").await.unwrap().is_some());
             assert!(h.placement("ep_last").await.unwrap().complete);
             execute(&core, "DROP TABLE temp.endpoints_touched").await;
             assert!(h.controller("ep_last").await.is_err());
             assert!(h.resolve_home(&caller, "ep_last").await.is_err());
             assert!(h.placement("ep_last").await.is_err());
-            assert!(ReviewHost::authority(&h, "ep_last", "ep_worker").await.is_err());
+            assert!(
+                ReviewHost::authority(&h, "ep_last", "ep_worker")
+                    .await
+                    .is_err()
+            );
             Ok(())
         }))
         .await
@@ -1467,7 +1562,10 @@ pub(in crate::objectives) mod review_host {
         core.store
             .all(
                 "INSERT INTO blocks (pair, until) VALUES (?, ?)",
-                &[s(crate::limits::pair_key(actor, "ep_worker")), SqlValue::Int(now_ms() + 60_000)],
+                &[
+                    s(crate::limits::pair_key(actor, "ep_worker")),
+                    SqlValue::Int(now_ms() + 60_000),
+                ],
             )
             .await
             .unwrap();
@@ -1514,10 +1612,15 @@ pub(in crate::objectives) mod review_host {
             .unwrap();
         })
         .await;
-        let rows = core.store.all(
-            "SELECT kind FROM messages JOIN deliveries ON messages.id = deliveries.message_id
-             WHERE endpoint = 'ep_worker' ORDER BY deliveries.seq", &[],
-        ).await.unwrap();
+        let rows = core
+            .store
+            .all(
+                "SELECT kind FROM messages JOIN deliveries ON messages.id = deliveries.message_id
+             WHERE endpoint = 'ep_worker' ORDER BY deliveries.seq",
+                &[],
+            )
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(text(&rows[0], "kind"), Some("status"));
         assert_eq!(text(&rows[1], "kind"), Some("request"));
@@ -1531,28 +1634,40 @@ pub(in crate::objectives) mod review_host {
         let id = human(&core).await.principal;
         let tx = core.obj_directory();
         for commit in [false, true] {
-            let result = tx.run(core.lend(async {
-                h.deliver(status(&id, "ep_worker")).await.map_err(rpc)?;
-                assert!(h.request_wake(wake(&id, "ep_worker")).await.map_err(rpc)?);
-                let queue = core.enlisted_outbox().map_err(rpc)?;
-                assert_eq!(locked(&queue).marks(), [2, 0, 0]);
-                assert_eq!(locked(&core.obj.outbox).marks(), [0; 3]);
-                let nested = core.obj_savepoint(async {
-                    assert!(h.deliver_status(status(&id, "ep_last")).await.map_err(rpc)?);
-                    Err::<(), _>(RpcError::internal())
-                }).await;
-                assert!(nested.is_err());
-                assert_eq!(locked(&queue).marks(), [2, 0, 0]);
-                if !commit {
-                    return Err(RpcError::internal());
-                }
-                Ok(())
-            })).await;
+            let result = tx
+                .run(core.lend(async {
+                    h.deliver(status(&id, "ep_worker")).await.map_err(rpc)?;
+                    assert!(h.request_wake(wake(&id, "ep_worker")).await.map_err(rpc)?);
+                    let queue = core.enlisted_outbox().map_err(rpc)?;
+                    assert_eq!(locked(&queue).marks(), [2, 0, 0]);
+                    assert_eq!(locked(&core.obj.outbox).marks(), [0; 3]);
+                    let nested = core
+                        .obj_savepoint(async {
+                            assert!(
+                                h.deliver_status(status(&id, "ep_last"))
+                                    .await
+                                    .map_err(rpc)?
+                            );
+                            Err::<(), _>(RpcError::internal())
+                        })
+                        .await;
+                    assert!(nested.is_err());
+                    assert_eq!(locked(&queue).marks(), [2, 0, 0]);
+                    if !commit {
+                        return Err(RpcError::internal());
+                    }
+                    Ok(())
+                }))
+                .await;
             assert_eq!(result.is_ok(), commit);
             let expected = if commit { 2 } else { 0 };
             assert_eq!(locked(&core.obj.outbox).marks(), [expected, 0, 0]);
             for table in ["messages", "deliveries"] {
-                let rows = core.store.all(&format!("SELECT * FROM {table}"), &[]).await.unwrap();
+                let rows = core
+                    .store
+                    .all(&format!("SELECT * FROM {table}"), &[])
+                    .await
+                    .unwrap();
                 assert_eq!(rows.len(), expected);
             }
         }
@@ -1564,48 +1679,91 @@ pub(in crate::objectives) mod review_host {
         use scp_objectives::types::ObjCallerKind;
 
         async fn call(core: &Core, actor: &ObjCaller, method: &str, input: Value) -> Value {
-            core.lend(core.obj.engine.call(actor, method, input)).await.expect(method)
+            core.lend(core.obj.engine.call(actor, method, input))
+                .await
+                .expect(method)
         }
 
         async fn setup() -> (Core, ObjCaller, ObjCaller) {
             let core = home().await;
             assert!(core.obj.engine.reviews_enabled());
             let owner = human(&core).await;
-            execute(&core, "INSERT INTO endpoints (id, handle, kind, created_at)
-                VALUES ('ep_peer', 'peer', 'human', 1)").await;
+            execute(
+                &core,
+                "INSERT INTO endpoints (id, handle, kind, created_at)
+                VALUES ('ep_peer', 'peer', 'human', 1)",
+            )
+            .await;
             core.lend(async {
                 let facts = core.obj.engine.host().review_host().unwrap();
                 let _pin = facts.pin().await.unwrap();
                 assert_eq!(facts.human_count().await.unwrap(), 2);
-            }).await;
-            let peer = ObjCaller { principal: "ep_peer".into(), ..owner.clone() };
-            call(&core, &owner, "obj_space_create", json!({
-                "slug":"work", "key":"WK", "access":"org_write",
-                "settings":{"review":{"mode":"required","reviewer":"either"}}
-            })).await;
+            })
+            .await;
+            let peer = ObjCaller {
+                principal: "ep_peer".into(),
+                ..owner.clone()
+            };
+            call(
+                &core,
+                &owner,
+                "obj_space_create",
+                json!({
+                    "slug":"work", "key":"WK", "access":"org_write",
+                    "settings":{"review":{"mode":"required","reviewer":"either"}}
+                }),
+            )
+            .await;
             (core, owner, peer)
         }
 
-        async fn request(core: &Core, owner: &ObjCaller, reviewer: &str, agent: Option<&str>) -> Value {
-            let mut input = json!({"space":"work","title":"Test","kind":"issue","state":"in_progress"});
+        async fn request(
+            core: &Core,
+            owner: &ObjCaller,
+            reviewer: &str,
+            agent: Option<&str>,
+        ) -> Value {
+            let mut input =
+                json!({"space":"work","title":"Test","kind":"issue","state":"in_progress"});
             if let Some(id) = agent {
                 input["agent"] = json!(id);
             }
             let item = call(core, owner, "obj_create", input).await;
             let history = call(core, owner, "obj_reviews", json!({"item":item["id"]})).await;
-            call(core, owner, "obj_review_request", json!({
-                "item":item["id"], "reviewer":reviewer, "if_version":history["version"],
-                "if_material":history["material"], "if_review":history["latest_id"]
-            })).await["review"].clone()
+            call(
+                core,
+                owner,
+                "obj_review_request",
+                json!({
+                    "item":item["id"], "reviewer":reviewer, "if_version":history["version"],
+                    "if_material":history["material"], "if_review":history["latest_id"]
+                }),
+            )
+            .await["review"]
+                .clone()
         }
 
         async fn effects(core: &Core) -> Vec<Vec<Row>> {
             let mut rows = Vec::new();
             for table in [
-                "obj_items", "obj_reviews", "obj_review_items", "obj_events", "obj_wakes",
-                "obj_notifs", "obj_idem", "messages", "deliveries", "pair_events", "tree_events",
+                "obj_items",
+                "obj_reviews",
+                "obj_review_items",
+                "obj_events",
+                "obj_wakes",
+                "obj_notifs",
+                "obj_idem",
+                "messages",
+                "deliveries",
+                "pair_events",
+                "tree_events",
             ] {
-                rows.push(core.store.all(&format!("SELECT * FROM {table} ORDER BY rowid"), &[]).await.unwrap());
+                rows.push(
+                    core.store
+                        .all(&format!("SELECT * FROM {table} ORDER BY rowid"), &[])
+                        .await
+                        .unwrap(),
+                );
             }
             rows
         }
@@ -1613,17 +1771,31 @@ pub(in crate::objectives) mod review_host {
         #[tokio::test]
         async fn send_back_enlists_once_or_keeps_the_verdict_with_a_skipped_wake() {
             for (live, refused, outcome) in [
-                (true, false, "live"), (false, false, "queued"),
-                (true, true, "skipped"), (false, true, "skipped"),
+                (true, false, "live"),
+                (false, false, "queued"),
+                (true, true, "skipped"),
+                (false, true, "skipped"),
             ] {
                 let (core, owner, peer) = setup().await;
                 let round = request(&core, &owner, &peer.principal, Some("ep_worker")).await;
                 if live {
-                    execute(&core, "UPDATE endpoints SET connections = 1, last_seen = 9000000000000
-                        WHERE id = 'ep_worker'").await;
+                    execute(
+                        &core,
+                        "UPDATE endpoints SET connections = 1, last_seen = 9000000000000
+                        WHERE id = 'ep_worker'",
+                    )
+                    .await;
                 }
                 if refused {
-                    pause(&core, if live { &peer.principal } else { &owner.principal }).await;
+                    pause(
+                        &core,
+                        if live {
+                            &peer.principal
+                        } else {
+                            &owner.principal
+                        },
+                    )
+                    .await;
                 }
                 let params = json!({
                     "item":round["item"], "review":round["id"], "decision":"changes_requested",
@@ -1632,10 +1804,20 @@ pub(in crate::objectives) mod review_host {
                 let before = effects(&core).await;
                 let marks = locked(&core.obj.outbox).marks();
                 if !refused {
-                    execute(&core, "CREATE TRIGGER reject_delivery AFTER INSERT ON deliveries
-                        BEGIN SELECT RAISE(ABORT, 'delivery failed'); END").await;
-                    let failure = core.lend(core.obj.engine.call(&peer, "obj_review_decide", params.clone()))
-                        .await.unwrap_err();
+                    execute(
+                        &core,
+                        "CREATE TRIGGER reject_delivery AFTER INSERT ON deliveries
+                        BEGIN SELECT RAISE(ABORT, 'delivery failed'); END",
+                    )
+                    .await;
+                    let failure = core
+                        .lend(
+                            core.obj
+                                .engine
+                                .call(&peer, "obj_review_decide", params.clone()),
+                        )
+                        .await
+                        .unwrap_err();
                     assert_eq!(failure.code, ErrorCode::Unavailable);
                     assert!(failure.message.contains("could not enlist"));
                     assert_eq!(effects(&core).await, before);
@@ -1646,17 +1828,40 @@ pub(in crate::objectives) mod review_host {
                 assert_eq!(result["review"]["state"], "changes_requested");
                 assert_eq!(result["wake"]["outcome"], outcome);
                 assert_eq!(result["wake"]["target"], "ep_worker");
-                let wakes = core.store.all("SELECT outcome FROM obj_wakes WHERE reason = 'sent_back'", &[]).await.unwrap();
+                let wakes = core
+                    .store
+                    .all(
+                        "SELECT outcome FROM obj_wakes WHERE reason = 'sent_back'",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(wakes.len(), 1);
                 assert_eq!(text(&wakes[0], "outcome"), Some(outcome));
-                let messages = core.store.all("SELECT kind FROM messages WHERE json_extract(obj, '$.type') = 'woke'", &[]).await.unwrap();
+                let messages = core
+                    .store
+                    .all(
+                        "SELECT kind FROM messages WHERE json_extract(obj, '$.type') = 'woke'",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(messages.len(), usize::from(!refused));
                 if !refused {
-                    assert_eq!(text(&messages[0], "kind"), Some(if live { "status" } else { "request" }));
+                    assert_eq!(
+                        text(&messages[0], "kind"),
+                        Some(if live { "status" } else { "request" })
+                    );
                 }
-                assert_eq!(locked(&core.obj.outbox).deliveries.len(), marks[0] + usize::from(!refused));
+                assert_eq!(
+                    locked(&core.obj.outbox).deliveries.len(),
+                    marks[0] + usize::from(!refused)
+                );
                 let after = effects(&core).await;
-                assert_eq!(call(&core, &peer, "obj_review_decide", params).await, result);
+                assert_eq!(
+                    call(&core, &peer, "obj_review_decide", params).await,
+                    result
+                );
                 assert_eq!(effects(&core).await, after);
             }
         }
@@ -1674,48 +1879,83 @@ pub(in crate::objectives) mod review_host {
             };
             let round = request(&core, &peer, "ep_root", None).await;
             // Keep the independent controller set while exercising worker relationships.
-            execute(&core, "UPDATE obj_items SET agent = 'ep_worker', last_agent = 'ep_last'").await;
+            execute(
+                &core,
+                "UPDATE obj_items SET agent = 'ep_worker', last_agent = 'ep_last'",
+            )
+            .await;
             let vote = json!({"item":round["item"], "review":round["id"], "decision":"approved"});
             let tx = core.obj_directory();
             let impact = ["ep_worker".to_owned(), "ep_last".to_owned()];
             let before = effects(&core).await;
             let marks = locked(&core.obj.outbox).marks();
             for (damage, repair) in [
-                ("UPDATE endpoints SET depth = 'bad' WHERE id = 'ep_last'",
-                 "UPDATE endpoints SET depth = 0 WHERE id = 'ep_last'"),
-                ("UPDATE endpoints SET parent_addr = 'bad' WHERE id = 'ep_worker'",
-                 "UPDATE endpoints SET parent_addr = NULL WHERE id = 'ep_worker'"),
-                ("UPDATE endpoints SET kind = 'bad' WHERE handle = '_human'",
-                 "UPDATE endpoints SET kind = 'human' WHERE handle = '_human'"),
-                ("INSERT INTO admins (subject, scope_kind, scope, granted_at) VALUES ('ep_root', 'bad', 'ep_worker', 1)",
-                 "DELETE FROM admins"),
-                ("UPDATE endpoints SET kind = 'bad' WHERE id = 'ep_root'",
-                 "UPDATE endpoints SET kind = 'agent' WHERE id = 'ep_root'"),
+                (
+                    "UPDATE endpoints SET depth = 'bad' WHERE id = 'ep_last'",
+                    "UPDATE endpoints SET depth = 0 WHERE id = 'ep_last'",
+                ),
+                (
+                    "UPDATE endpoints SET parent_addr = 'bad' WHERE id = 'ep_worker'",
+                    "UPDATE endpoints SET parent_addr = NULL WHERE id = 'ep_worker'",
+                ),
+                (
+                    "UPDATE endpoints SET kind = 'bad' WHERE handle = '_human'",
+                    "UPDATE endpoints SET kind = 'human' WHERE handle = '_human'",
+                ),
+                (
+                    "INSERT INTO admins (subject, scope_kind, scope, granted_at) VALUES ('ep_root', 'bad', 'ep_worker', 1)",
+                    "DELETE FROM admins",
+                ),
+                (
+                    "UPDATE endpoints SET kind = 'bad' WHERE id = 'ep_root'",
+                    "UPDATE endpoints SET kind = 'agent' WHERE id = 'ep_root'",
+                ),
             ] {
                 execute(&core, damage).await;
-                let failure = core.lend(core.obj.engine.call(&root, "obj_review_decide", vote.clone()))
-                    .await.unwrap_err();
+                let failure = core
+                    .lend(
+                        core.obj
+                            .engine
+                            .call(&root, "obj_review_decide", vote.clone()),
+                    )
+                    .await
+                    .unwrap_err();
                 assert_eq!(failure.code, ErrorCode::Unavailable, "{damage}");
                 assert_eq!(failure.message, "review identities unavailable");
-                let failure = tx.run(core.obj_changed(&[], Impact::Ids(&impact))).await.unwrap_err();
+                let failure = tx
+                    .run(core.obj_changed(&[], Impact::Ids(&impact)))
+                    .await
+                    .unwrap_err();
                 assert_eq!(failure.message, "review identities unavailable");
                 assert_eq!(effects(&core).await, before);
                 assert_eq!(locked(&core.obj.outbox).marks(), marks);
                 execute(&core, repair).await;
             }
             for (actor, target) in [
-                ("ep_worker", "ep_root"), ("ep_root", "ep_worker"),
-                ("ep_last", "ep_root"), ("ep_root", "ep_last"),
+                ("ep_worker", "ep_root"),
+                ("ep_root", "ep_worker"),
+                ("ep_last", "ep_root"),
+                ("ep_root", "ep_last"),
             ] {
-                let abort = tx.run(async {
-                    core.store.all("INSERT INTO admins (subject, scope_kind, scope, granted_at)
-                        VALUES (?, 'tree', ?, 1)", &[s(actor), s(target)]).await?;
-                    core.obj_changed(&[], Impact::Ids(&impact)).await?;
-                    let row = core.store.all("SELECT state, dismissal FROM obj_reviews", &[]).await?;
-                    assert_eq!(text(&row[0], "state"), Some("dismissed"));
-                    assert_eq!(text(&row[0], "dismissal"), Some("ineligible"));
-                    Err::<(), _>(RpcError::internal())
-                }).await;
+                let abort = tx
+                    .run(async {
+                        core.store
+                            .all(
+                                "INSERT INTO admins (subject, scope_kind, scope, granted_at)
+                        VALUES (?, 'tree', ?, 1)",
+                                &[s(actor), s(target)],
+                            )
+                            .await?;
+                        core.obj_changed(&[], Impact::Ids(&impact)).await?;
+                        let row = core
+                            .store
+                            .all("SELECT state, dismissal FROM obj_reviews", &[])
+                            .await?;
+                        assert_eq!(text(&row[0], "state"), Some("dismissed"));
+                        assert_eq!(text(&row[0], "dismissal"), Some("ineligible"));
+                        Err::<(), _>(RpcError::internal())
+                    })
+                    .await;
                 assert_eq!(abort.unwrap_err().message, "internal error");
                 assert_eq!(effects(&core).await, before);
                 assert_eq!(locked(&core.obj.outbox).marks(), marks);

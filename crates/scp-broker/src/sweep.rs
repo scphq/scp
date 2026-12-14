@@ -463,19 +463,36 @@ mod review_sweep {
             rounds(&mut core, "ep_review").await;
             let item = issue(&core).await;
             let id = item["id"].as_str().unwrap();
-            core.store.all("UPDATE obj_items SET owner = 'ep_review' WHERE id = ?", &[s(id)])
-                .await.unwrap();
+            core.store
+                .all(
+                    "UPDATE obj_items SET owner = 'ep_review' WHERE id = ?",
+                    &[s(id)],
+                )
+                .await
+                .unwrap();
             execute(&core, "DELETE FROM deliveries").await;
             execute(&core, "DELETE FROM messages").await;
-            execute(&core, "UPDATE endpoints SET last_seen = 9000000000000 WHERE id != 'ep_review'").await;
+            execute(
+                &core,
+                "UPDATE endpoints SET last_seen = 9000000000000 WHERE id != 'ep_review'",
+            )
+            .await;
             if !handle_bound {
-                execute(&core, "UPDATE endpoints SET handle = '_gone_ep_review' WHERE id = 'ep_review'").await;
+                execute(
+                    &core,
+                    "UPDATE endpoints SET handle = '_gone_ep_review' WHERE id = 'ep_review'",
+                )
+                .await;
             }
             let initial = revision(&core).await;
             let before = history(&core).await;
             let now = now_ms();
-            execute(&core, "CREATE TRIGGER reject_delete BEFORE DELETE ON endpoints
-                BEGIN SELECT RAISE(ABORT, 'delete failed'); END").await;
+            execute(
+                &core,
+                "CREATE TRIGGER reject_delete BEFORE DELETE ON endpoints
+                BEGIN SELECT RAISE(ABORT, 'delete failed'); END",
+            )
+            .await;
             if handle_bound {
                 assert!(Box::pin(core.prune_handle_bound(now)).await.is_err());
             } else {
@@ -494,13 +511,17 @@ mod review_sweep {
             assert!(core.by_id("ep_review").await.unwrap().is_none());
             assert!(!core.state.addresses.contains_key("ep_review"));
             dismissed(&core, "ep_review").await;
-            let rows = core.store.all(
-                "SELECT owner, review_contributors FROM obj_items WHERE id = ?", &[s(id)],
-            ).await.unwrap();
+            let rows = core
+                .store
+                .all(
+                    "SELECT owner, review_contributors FROM obj_items WHERE id = ?",
+                    &[s(id)],
+                )
+                .await
+                .unwrap();
             assert_eq!(text(&rows[0], "owner"), Some("ep_review"));
-            let contributors: Vec<String> = serde_json::from_str(
-                text(&rows[0], "review_contributors").unwrap(),
-            ).unwrap();
+            let contributors: Vec<String> =
+                serde_json::from_str(text(&rows[0], "review_contributors").unwrap()).unwrap();
             assert!(contributors.contains(&core.human_id().await.unwrap().unwrap()));
             assert!(contributors.iter().any(|id| id == "ep_peer"));
             let _ = std::fs::remove_dir_all(&core.paths.dir);

@@ -416,9 +416,7 @@ impl Endpoints {
                 }
             }
             let Cache {
-                rows,
-                hooked: held,
-                ..
+                rows, hooked: held, ..
             } = &mut *cache;
             let rows = Arc::make_mut(rows);
             for id in ids {
@@ -530,7 +528,8 @@ pub(crate) mod tests {
 
     pub(crate) fn terminal(core: &mut Core) -> crate::state::ConnectionId {
         let conn = core.state.connect();
-        core.state.bind(conn, None, crate::state::Mode::Human { tty: true });
+        core.state
+            .bind(conn, None, crate::state::Mode::Human { tty: true });
         conn
     }
 
@@ -573,7 +572,10 @@ pub(crate) mod tests {
         let tx = core.obj_directory();
         tx.run(async {
             store
-                .all("UPDATE endpoints SET title = 'outer' WHERE id = 'worker'", &[])
+                .all(
+                    "UPDATE endpoints SET title = 'outer' WHERE id = 'worker'",
+                    &[],
+                )
                 .await?;
             let worker = core.must_endpoint("worker").await?;
             let parent = core.must_endpoint("parent").await?;
@@ -629,7 +631,10 @@ pub(crate) mod tests {
         transaction(store.clone(), async {
             store.all("SAVEPOINT title", &[]).await?;
             store
-                .all("UPDATE endpoints SET title = 'draft' WHERE id = 'worker'", &[])
+                .all(
+                    "UPDATE endpoints SET title = 'draft' WHERE id = 'worker'",
+                    &[],
+                )
                 .await?;
             let staged = core.world().await?;
             let worker = staged.row("worker").expect("staged worker");

@@ -1377,7 +1377,9 @@ mod tests {
     #[cfg(not(feature = "turso"))]
     #[tokio::test]
     async fn authority_reversals_never_revive_rounds() -> Result<(), RpcError> {
-        use crate::identity::review_identity::{dismissed, execute, history, home, revision, rounds};
+        use crate::identity::review_identity::{
+            dismissed, execute, history, home, revision, rounds,
+        };
 
         for change in ["tree", "group", "membership", "placement"] {
             let mut core = home().await;
