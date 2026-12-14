@@ -320,7 +320,7 @@ async fn background_return(ticketed: bool, origin: bool) {
         let grant = call(&mut core, lead, "grant", json!({"name":"w1"})).await;
         let (old, worker) = hello(
             &mut core,
-            json!({"claim":{"handle":"w1","harness":"claude-code","grant":grant["token"],
+            json!({"claim":{"handle":"w1","harness":"claude-code","grant":grant["token"],"cwd":"/work",
                 "process":"pid:4194304:old","session":"before","harness_session":"before"}}),
         )
         .await;
@@ -351,7 +351,7 @@ async fn background_return(ticketed: bool, origin: bool) {
         let (first, fresh) = hello(&mut core, hook.clone()).await;
         let temp = fresh["endpoint"]["id"].as_str().unwrap();
         assert_ne!(temp, id);
-        let mut shim = json!({"claim":{"handle":"w1","harness":"claude-code","grant":grant["token"],
+        let mut shim = json!({"claim":{"handle":"w1","harness":"claude-code","grant":grant["token"],"cwd":"/work",
             "process":process(),"session":process()}});
         if origin {
             shim["claim"]["harness_origin"] = json!("before");
