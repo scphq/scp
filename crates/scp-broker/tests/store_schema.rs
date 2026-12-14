@@ -444,8 +444,10 @@ async fn older_schema_columns_data_and_trigger_upgrade() {
         .all("PRAGMA table_info(endpoints)", &[])
         .await
         .expect("endpoint columns");
-    let added = columns.last().expect("appended column");
-    assert_eq!(added["name"], SqlValue::Text("pending_stop".into()));
+    let name = SqlValue::Text("pending_stop".into());
+    let mut pending_stop = columns.iter().filter(|row| row["name"] == name);
+    let added = pending_stop.next().expect("pending_stop column");
+    assert!(pending_stop.next().is_none());
     assert_eq!(added["type"], SqlValue::Text("TEXT".into()));
     let legacy = temp
         .store
