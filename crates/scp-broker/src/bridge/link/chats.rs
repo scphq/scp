@@ -228,10 +228,10 @@ impl Bridge {
         let key = HubChat::current(core, chat);
         let generation = {
             let link = self.link();
-            if !link.ready || link.writer.is_none() {
+            let Some(generation) = link.hello_generation() else {
                 return;
-            }
-            link.chat_sync.then_some(link.generation)
+            };
+            link.chat_sync.then_some(generation)
         };
         if core.state.closing
             || chat.is_empty()

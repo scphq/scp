@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { type EndpointView, type Envelope, LIMITS, PROTOCOL, RelayError, type SendResult, wrapMessage } from "@scp-dev/core"
 import { type DashboardEvent, HUB_LIMITS, type HubLimits } from "@scp-dev/hub"
-import { reachable, relaySocketUrl, WAKEABLE_MIRROR_MS } from "./bridge"
+import { reachable, relaySocketUrl, WAKEABLE_MIRROR_MS, type WebSocketWithHeaders } from "./bridge"
 import { RelayClient } from "./client"
 import { type Broker, startBroker } from "./server"
 import { type FakeHubServer, startFakeHubServer } from "./testing"
@@ -51,6 +51,8 @@ async function machine(
     root?: string
     historicAfterS?: number
     parkedMs?: number
+    webSocket?: WebSocketWithHeaders
+    logs?: string[]
   } = {},
 ): Promise<Broker> {
   const root = options.root ?? mkdtempSync(join(tmpdir(), `relay-bridge-${name}-`))
@@ -60,7 +62,7 @@ async function machine(
     dir: join(root, "state"),
     policyPath,
     idleMs: 0,
-    log: () => {},
+    log: (line) => options.logs?.push(line),
     now: options.now,
     presenceEveryMs: options.presenceEveryMs,
     historicAfterS: options.historicAfterS,
@@ -68,6 +70,7 @@ async function machine(
       url: fake.url,
       token: options.token ?? TOKEN,
       machine: name,
+      webSocket: options.webSocket,
       backoff: { minMs: 20, maxMs: 100 },
       injectBackoffMs: 20,
       redact: options.redact,
@@ -695,6 +698,110 @@ describe("bridge", () => {
     expect(a.bridge!.status().connected).toBe(true)
   })
 
+  test("mirrorNow drops the rest of a batch when the first reply coincides with a relink", async () => {
+    const sockets: Socket[] = []
+    let afterReply: (() => void) | undefined
+    class Socket extends EventTarget {
+      readyState = 1
+      mirrors: { full: boolean; endpoints: EndpointView[] }[] = []
+      constructor() {
+        super()
+        if (sockets.push(this) === 1) queueMicrotask(() => this.dispatchEvent(new Event("open")))
+      }
+      send(data: string) {
+        const { id, method, params } = JSON.parse(data)
+        if (method === "mirror") this.mirrors.push(params)
+        const result = method === "hello" ? { account: "ada", endpoints: [] } : {}
+        this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id, result }) }))
+        if (method === "mirror" && !params.full) afterReply?.()
+      }
+      close() {
+        this.readyState = 3
+        this.dispatchEvent(new CloseEvent("close", { code: 1000 }))
+      }
+    }
+    const a = await machine(hubServer(), "a", { webSocket: Socket as unknown as WebSocketWithHeaders })
+    const id = a.core.claim({ handle: "tail", harness: "codex" }).endpoint.id
+    afterReply = () => {
+      afterReply = undefined
+      a.core.disconnect(id)
+      sockets[0]!.close()
+      a.bridge!.relink()
+      sockets[1]!.dispatchEvent(new Event("open"))
+    }
+    const pushed = await a.bridge!.mirrorNow!([...Array<string>(32).fill(a.core.humanId()), id])
+    await waitFor(() => a.bridge!.status().connected, "the replacement bridge")
+    expect(sockets[1]!.mirrors.map((frame) => frame.full)).toEqual([true])
+    expect(sockets[1]!.mirrors[0]!.endpoints.find((v) => v.address === "local/tail")?.presence).toBe("offline")
+    expect(pushed).toBe(false)
+  })
+
+  test("a hub endpoint cap limits extended history across relinks until the cap rises", async () => {
+    const clock = { now: Date.now() }
+    const now = () => clock.now
+    const fake = hubServer(now, { endpoints: 4 })
+    const logs: string[] = []
+    const a = await machine(fake, "a", { now, historicAfterS: Infinity, logs })
+    for (const handle of ["old1", "old2"]) a.core.disconnect(a.core.claim({ handle, harness: "codex" }).endpoint.id)
+    clock.now += 36 * 3_600_000
+    a.core.claim({ handle: "fresh", harness: "codex" })
+    const hub = fake.hub("ada") as unknown as {
+      limits: { endpoints: number }
+      relay: { endpointCap: number }
+      bridgeMethod: (socket: unknown, method: string, params: { endpoints: EndpointView[] }) => Promise<unknown>
+    }
+    const bridgeMethod = hub.bridgeMethod.bind(hub)
+    const frames: string[][] = []
+    hub.bridgeMethod = async (socket, method, params) => {
+      if (method === "mirror") frames.push(params.endpoints.map((v) => v.address))
+      return bridgeMethod(socket, method, params)
+    }
+    const relink = async () => {
+      frames.length = 0
+      const before = a.bridge!.status().since
+      fake.drop("ada", "a")
+      await waitFor(() => {
+        const status = a.bridge!.status()
+        return (status.since !== before && status.connected) || status.last_error?.includes("endpoints")
+      }, "the hub to answer the new mirror")
+      expect(a.bridge!.status().last_error).toBeNull()
+    }
+    await relink()
+    a.bridge!.resync()
+    a.bridge!.expire!()
+    expect(await a.bridge!.mirrorNow!([a.core.humanId()])).toBe(true)
+    expect(frames[0]).toContain("local/old1")
+    expect(frames.slice(1)).toEqual([["local/", "local/fresh"], ["local/", "local/fresh"], ["local/"]])
+    await relink()
+    expect(frames).toEqual([["local/", "local/fresh"]])
+    hub.limits.endpoints = 5
+    hub.relay.endpointCap = 5
+    await relink()
+    expect(frames).toEqual([["local/", "local/fresh", "local/old1", "local/old2"]])
+    expect(logs.filter((line) => line.includes("one day"))).toHaveLength(1)
+  })
+
+  test("a multipart mirror reserves room for recent agents before old history fills the hub", async () => {
+    const clock = { now: Date.now() }
+    const now = () => clock.now
+    const fake = hubServer(now, { endpoints: 260 })
+    const a = await machine(fake, "a", { now, historicAfterS: Infinity })
+    const cwd = `/${"d".repeat(1000)}`
+    for (let i = 0; i < 200; i++) a.core.disconnect(a.core.claim({ handle: `old${i}`, harness: "codex", cwd }).endpoint.id)
+    clock.now += 36 * 3_600_000
+    for (let i = 0; i < 150; i++) a.core.claim({ handle: `recent${i}`, harness: "codex", cwd })
+    const before = a.bridge!.status().since
+    fake.drop("ada", "a")
+    await waitFor(() => {
+      const status = a.bridge!.status()
+      return (status.since !== before && status.connected) || status.last_error?.includes("endpoints")
+    }, "the hub to answer the multipart mirror")
+    expect(a.bridge!.status().last_error).toBeNull()
+    const rows = fake.hub("ada").overview().endpoints
+    expect(rows.filter((row) => row.address.startsWith("ada/a/recent"))).toHaveLength(150)
+    expect(rows.some((row) => row.address.startsWith("ada/a/old"))).toBe(false)
+  })
+
   test("a full mirror leaves out offline historic agents, so 600 of them and 50 live ones link under a 512 endpoint cap", async () => {
     const fake = hubServer(undefined, { endpoints: 512 })
     const a = await machine(fake, "a", { historicAfterS: 3 })
@@ -710,6 +817,98 @@ describe("bridge", () => {
     expect(b.core.remoteViews().filter((v) => v.machine === "a" && v.address.includes("/old"))).toEqual([])
     expect(a.bridge!.status().last_error).toBeNull()
   })
+
+  for (const historicAfterS of [48 * 3600, Number.POSITIVE_INFINITY]) {
+    test(`relink and expiry include offline agents active 36 hours ago with historicAfterS ${historicAfterS}`, async () => {
+      const clock = { now: Date.now() }
+      const now = () => clock.now
+      const fake = hubServer(now, { historicAfterS })
+      const a = await machine(fake, "a", { now, historicAfterS })
+      const offline = (handle: string) => a.core.disconnect(a.core.claim({ handle, harness: "claude-code" }).endpoint.id)
+      const agents = (peer: Broker) =>
+        peer.core
+          .remoteViews({ machine: "a" })
+          .filter((v) => v.kind === "agent")
+          .map((v) => v.address)
+      offline("quiet")
+      clock.now += 36 * 3_600_000
+      const before = a.bridge!.status().since
+      fake.drop("ada", "a")
+      await waitFor(() => a.bridge!.status().since !== before && a.bridge!.status().connected, "a to relink")
+      expect(agents(await machine(fake, "b", { now }))).toEqual(["ada/a/quiet"])
+
+      offline("later")
+      clock.now += 36 * 3_600_000
+      a.bridge!.expire!()
+      const human = a.core.list().find((v) => v.kind === "human")!
+      expect(await a.bridge!.mirrorNow!([human.id])).toBe(true)
+      expect(agents(await machine(fake, "c", { now }))).toEqual(Number.isFinite(historicAfterS) ? ["ada/a/later"] : ["ada/a/later", "ada/a/quiet"])
+    })
+  }
+
+  test("a relink after a day withdraws a broker wake omitted from the new mirror", async () => {
+    const clock = { now: Date.now() }
+    const now = () => clock.now
+    const fake = hubServer(now)
+    const a = await machine(fake, "a", { now, presenceEveryMs: 60_000 })
+    const id = a.core.claim({ handle: "quiet", harness: "codex" }).endpoint.id
+    a.core.setWake(id, "codex-queue")
+    a.core.disconnect(id)
+    clock.now += 23 * 3_600_000
+    expect(await a.bridge!.mirrorNow!([id])).toBe(true)
+    const on = (peer: Broker) => peer.core.remoteViews({ machine: "a" }).find((v) => v.address.endsWith("/quiet"))
+    const b = await machine(fake, "b", { now })
+    expect(on(b)).toMatchObject({ presence: "offline", wake: "codex-queue" })
+
+    const before = a.bridge!.status().since
+    fake.drop("ada", "a")
+    clock.now += 2 * WAKEABLE_MIRROR_MS
+    await waitFor(() => a.bridge!.status().since !== before && a.bridge!.status().connected, "a to relink")
+    expect(on(await machine(fake, "c", { now }))).toBeUndefined()
+    await waitFor(() => on(b)?.wake === null, "the withdrawal on b")
+    expect(a.core.whoami(id).wake).toBe("codex-queue")
+  })
+
+  test("a new peer misses a retired broker wake while the local agent keeps it", async () => {
+    const clock = { now: Date.now() }
+    const now = () => clock.now
+    const fake = hubServer(now)
+    const a = await machine(fake, "a", { now })
+    const id = a.core.claim({ handle: "quiet", harness: "codex" }).endpoint.id
+    a.core.setWake(id, "codex-queue")
+    a.core.disconnect(id)
+    clock.now += WAKEABLE_MIRROR_MS
+    expect(await a.bridge!.mirrorNow!([id])).toBe(true)
+    const on = (peer: Broker) => peer.core.remoteViews({ machine: "a" }).find((v) => v.address.endsWith("/quiet"))
+    const b = await machine(fake, "b", { now })
+    expect(on(b)).toMatchObject({ presence: "offline", wake: "codex-queue" })
+    clock.now++
+    expect(await a.bridge!.mirrorNow!([id])).toBe(true)
+    expect(a.core.whoami(id).wake).toBe("codex-queue")
+    expect(on(await machine(fake, "c", { now }))).toBeUndefined()
+    expect(on(b)?.wake).toBeNull()
+  })
+
+  for (const method of ["expire", "resync"] as const) {
+    test(`a longer broker window keeps a wake discoverable until ${method} retires it`, async () => {
+      const clock = { now: Date.now() }
+      const now = () => clock.now
+      const fake = hubServer(now)
+      const a = await machine(fake, "a", { now, historicAfterS: 48 * 3600 })
+      const id = a.core.claim({ handle: "quiet", harness: "codex" }).endpoint.id
+      a.core.setWake(id, "codex-queue")
+      a.core.disconnect(id)
+      expect(await a.bridge!.mirrorNow!([id])).toBe(true)
+      clock.now += 36 * 3_600_000
+      const on = (peer: Broker) => peer.core.remoteViews({ machine: "a" }).find((v) => v.address.endsWith("/quiet"))
+      expect(on(await machine(fake, "b", { now }))?.wake).toBe("codex-queue")
+      clock.now += 13 * 3_600_000
+      a.bridge![method]!()
+      expect(await a.bridge!.mirrorNow!([a.core.humanId()])).toBe(true)
+      expect(on(await machine(fake, "c", { now }))).toBeUndefined()
+      expect(a.core.whoami(id).wake).toBe("codex-queue")
+    })
+  }
 
   test("a full mirror keeps a hibernated agent active within a day and leaves out one asleep for longer", async () => {
     const clock = { now: Date.now() }

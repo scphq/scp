@@ -18,6 +18,7 @@ export {
   type LocalAgent,
   type MessageRow,
   type ObjOutbox,
+  type ObjTag,
   type TopicRow,
   type LinkPending,
   type Relinked,
@@ -27,6 +28,7 @@ export {
   type WakeJob,
 } from "./core"
 export * from "./protocol"
+export { checkBrokerReplay, isBrokerRead } from "./broker-replay"
 export * from "./rollout"
 export {
   clock,
@@ -219,3 +221,4 @@ export {
   type ObjRecord,
   type ObjTransport,
 } from "./obj-client"
+export * from "./process-key"

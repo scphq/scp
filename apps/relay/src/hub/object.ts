@@ -64,7 +64,12 @@ function dashBinding(request: Request): Pick<DashAttachment, "session" | "token"
 function liveDash(sockets: WebSocket[], now: number): { ws: WebSocket; att: DashAttachment | null }[] {
   const out: { ws: WebSocket; att: DashAttachment | null }[] = [];
   for (const ws of sockets) {
-    const att = ws.deserializeAttachment() as DashAttachment | null;
+    let att: DashAttachment | null;
+    try {
+      att = ws.deserializeAttachment() as DashAttachment | null;
+    } catch {
+      continue;
+    }
     if (att?.expires !== undefined && att.expires <= now) {
       try {
         ws.close(4001, "session ended");
@@ -195,9 +200,10 @@ export class OrgHub extends DurableObject<Env> {
       objDashboard: (frame, sees, render) => {
         const text = JSON.stringify(frame);
         let sent = false;
+        let failed = false;
         for (const { ws, att } of liveDash(ctx.getWebSockets(DASH_TAG), Date.now())) {
-          if (!att?.obj || !sees({ member: att.obj.member, role: att.obj.role })) continue;
           try {
+            if (!att?.obj || !sees({ member: att.obj.member, role: att.obj.role })) continue;
             if (frame.type === "obj_inbox") {
               if (frame.unread !== att.obj.unread) {
                 ws.serializeAttachment({ ...att, obj: { ...att.obj, unread: frame.unread } });
@@ -215,8 +221,14 @@ export class OrgHub extends DurableObject<Env> {
                 ws.send(JSON.stringify({ type: "obj_inbox", at: new Date().toISOString(), unread }));
               }
             }
-          } catch {}
+          } catch (error) {
+            failed = true;
+            console.log(
+              JSON.stringify({ event: "relay_obj_dashboard_failed", org: this.org, type: frame.type, error: error instanceof Error ? error.name : "error" }),
+            );
+          }
         }
+        if (failed && !sent && frame.type !== "obj_inbox") throw new Error("dashboard delivery failed");
         return sent;
       },
     });

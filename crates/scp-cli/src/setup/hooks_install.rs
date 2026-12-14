@@ -1,12 +1,15 @@
 //! `swarm hooks install`: where each harness keeps its hooks, the content written there, the atomic write with its backup, and the hook
 //! files setup brings up to date.
 
+use super::files::{read_bytes, read_text};
 use super::hook_cmd::{
     AGY_HOOK_SET, AGY_UNVERIFIED, BLOCK_STOP, HookLaunch, HookOptions, PUSH_WAIT,
-    PUSH_WAIT_DEFAULT_S, agy_hook_set, has_our_hooks, hook_entries, merge_hooks, muse_plugin,
-    opencode_plugin, shell_quote,
+    PUSH_WAIT_DEFAULT_S, agy_hook_set, has_our_hooks, hook_entries, kimi_hook_rules, merge_hooks,
+    muse_plugin, opencode_plugin, shell_quote,
 };
+use super::kimi::kimi_hooks_toml;
 use crate::fleet::json::Json;
+use crate::fleet::mounts::kimi_home;
 use crate::open::node_fs_error;
 use crate::term::out;
 use crate::{Call, Done, Fail, usage};
@@ -18,7 +21,7 @@ use scp_mcp::render::js_space;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-pub const HOOK_HARNESSES: [&str; 5] = ["claude", "codex", "opencode", "agy", "muse"];
+pub const HOOK_HARNESSES: [&str; 6] = ["claude", "codex", "opencode", "agy", "muse", "kimi"];
 
 fn var<'a>(env: &'a Env, key: &str) -> Option<&'a str> {
     env.get(key).map(String::as_str).filter(|v| !v.is_empty())
@@ -53,6 +56,7 @@ pub fn hooks_target(harness: &str, scope: &str, env: &Env, cwd: &str) -> String 
         "opencode" => join(&[&project, ".opencode", "plugin", "scp.ts"]),
         "agy" if user => join(&[&home(env), ".gemini", "config", "hooks.json"]),
         "agy" => join(&[&project, ".agents", "hooks.json"]),
+        "kimi" => join(&[&kimi_home(env), "config.toml"]),
         _ => join(&[
             &config_home(env),
             "scp",
@@ -390,6 +394,12 @@ pub fn hook_content(
     match kind {
         "opencode" => return Ok(opencode_plugin(block_stop, launch)),
         "muse" => return Ok(json_text(&muse_plugin(&options))),
+        "kimi" => {
+            let rules = kimi_hook_rules(&options);
+            return kimi_hooks_toml(existing, &rules, &launcher_prefixes(launch))
+                .map(|(text, _)| text)
+                .map_err(HookError::Thrown);
+        }
         _ => {}
     }
     let settings = match existing {
@@ -422,7 +432,11 @@ pub fn desired_hooks(
 ) -> Result<Option<String>, HookError> {
     let file = resolved(target)?;
     let existing = if exists(&file) {
-        let bytes = std::fs::read(&file).map_err(io("open", &file))?;
+        let bytes = if kind == "kimi" {
+            read_bytes(&file)?
+        } else {
+            std::fs::read(&file).map_err(io("open", &file))?
+        };
         Some(utf8_text(bytes)?)
     } else {
         None
@@ -462,14 +476,19 @@ pub fn install_hooks(
     }
     if options.harness.is_none() || !HOOK_HARNESSES.contains(&harness) {
         return Err(usage(
-            "hooks install takes --harness claude, codex, opencode, agy or muse",
+            "hooks install takes --harness claude, codex, opencode, agy, muse or kimi",
         ));
     }
     let scope = options.scope.as_deref().unwrap_or(match harness {
         "claude" => "local",
-        "muse" => "user",
+        "muse" | "kimi" => "user",
         _ => "project",
     });
+    if harness == "kimi" && scope != "user" {
+        return Err(usage(
+            "Kimi reads hooks only from its user config.toml: --scope user",
+        ));
+    }
     if scope != "project" && scope != "user" && !(scope == "local" && harness == "claude") {
         return Err(usage(
             "--scope is project or user (and local for claude, its default: .claude/settings.local.json, the per-person file)",
@@ -489,16 +508,25 @@ pub fn install_hooks(
     let content = match harness {
         "opencode" => opencode_plugin(options.block_stop, &HookLaunch::default()),
         "muse" => json_text(&muse_plugin(&hook_options)),
+        "kimi" => {
+            let existing = (options.write && exists(&target))
+                .then(|| read_text(&target))
+                .transpose();
+            existing
+                .and_then(|text| {
+                    kimi_hooks_toml(text.as_deref(), &kimi_hook_rules(&hook_options), &[])
+                })
+                .map(|(text, _)| text)
+                .map_err(|error| {
+                    usage(format!(
+                        "{target}: {error}; fix it or add the hooks by hand"
+                    ))
+                })?
+        }
         _ => {
             let mut settings = Json::Obj(Vec::new());
             if options.write && exists(&target) {
-                let read = std::fs::read(&target)
-                    .map_err(|error| match error.raw_os_error() {
-                        Some(libc::EISDIR) => {
-                            "EISDIR: illegal operation on a directory, read".to_owned()
-                        }
-                        _ => node_fs_error(&error, "open", &target),
-                    })
+                let read = read_bytes(&target)
                     .map_err(HookError::Thrown)
                     .and_then(|bytes| {
                         let settings = read_settings(&utf8_text(bytes)?)?;
@@ -634,6 +662,12 @@ fn injection_notes(
                 "OpenCode has no stop hook: when the session goes idle, the plugin starts a new turn instead of holding a stop; {held}"
             ),
         ],
+        "kimi" => vec![
+            "Only interactive Kimi sessions continue a held stop, once per turn.".into(),
+            held,
+            "In print mode (kimi -p), Kimi drops a denied stop. Messages arrive with the next prompt.".into(),
+            "Kimi stops never wait for running workers. The hook cannot tell the modes apart and a wait would hang kimi -p.".into(),
+        ],
         _ => vec![
             format!(
                 "Muse loads hooks only from plugins: muse plugins install {} --scope {scope}, then muse plugins approve scp (a headless muse exec runs no hook Muse holds for review)",
@@ -659,7 +693,7 @@ pub fn hooks(call: &Call) -> Done {
         || parsed.positionals.len() > 1
     {
         return Err(usage(format!(
-            "{CLI_NAME} hooks takes install --harness claude|codex|opencode|agy|muse"
+            "{CLI_NAME} hooks takes install --harness claude|codex|opencode|agy|muse|kimi"
         )));
     }
     if parsed.on("write") && parsed.on("print") {

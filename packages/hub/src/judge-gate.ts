@@ -14,6 +14,7 @@ import {
   mergeVerdicts,
   newId,
   newJudgeStats,
+  type ObjTag,
   one,
   RelayError,
   runJudge,
@@ -29,9 +30,27 @@ import type { FederatedCore } from "./federation"
 export type JudgeClientFactory = (model: JudgeModelConfig, key: () => Promise<string>) => JudgeClient
 /** `machine`: the hub machine a direct client's unqualified addresses resolve on */
 /** where a send came from; `obj` is the objectives envelope an ask's message is stored with, before it is routed */
-export type Origin = { tty?: boolean; unverified?: boolean; machine?: string | null; obj?: { via: string | null; obj: unknown }; objectives?: boolean }
+export type Origin = {
+  tty?: boolean
+  unverified?: boolean
+  machine?: string | null
+  obj?: ObjTag
+  objectives?: boolean
+  /** Set by the broker when delivery committed the ask link with this message. */
+  recordedAsk?: string
+}
 /** sends as `from` through the same path an unjudged send takes, waking recipients */
 export type Deliver = (from: string, params: SendParams, origin: Origin) => Promise<SendResult>
+
+/** A committed ask can already have an answer. Reporting a refusal now would invite a second send. */
+export function notifyAfterSend(committedAsk: boolean, log: (line: string) => void, notify: () => void): void {
+  try {
+    notify()
+  } catch (error) {
+    if (!committedAsk) throw error
+    log(`Objectives ask notification failed (${error instanceof Error ? error.name : "error"})`)
+  }
+}
 
 export interface JudgeGateOptions {
   sql: Sql
@@ -53,6 +72,8 @@ export interface JudgeGateOptions {
   limits?: Partial<JudgeLimits> | undefined
   /** a hold expired unreviewed */
   expired?: ((id: string) => void) | undefined
+  /** Stores an ask's compatibility record in the same transaction as the hold. */
+  holdAsk?: (id: string, tag: ObjTag, insert: () => void) => void
 }
 
 /** judged sends per sender and lineage tree, and a sender's waiting holds */
@@ -170,6 +191,10 @@ export class JudgeGate {
     await Promise.all([...this.shadows])
   }
 
+  notifyAfterSend(committedAsk: boolean, notify: () => void): void {
+    notifyAfterSend(committedAsk, this.o.log, notify)
+  }
+
   /** a send or ask through the judge; an unjudged one goes straight to `deliver` */
   async send(from: string, params: SendParams, origin: Origin, deliver: Deliver): Promise<SendResult> {
     const policy = this.policy
@@ -240,12 +265,15 @@ export class JudgeGate {
         const applied = applyRedactions(body, verdict.redactions)
         const result = await deliver(from, { ...params, body: applied.text }, origin)
         const redacted = { n: applied.n, kinds: applied.kinds }
-        this.o.core.auditJudge(verdict.source === "error" ? "judge_skipped" : "judge_redact", from, result.id, { ...detail, redacted })
+        notifyAfterSend(!!origin.obj?.comment, this.o.log, () =>
+          this.o.core.auditJudge(verdict.source === "error" ? "judge_skipped" : "judge_redact", from, result.id, { ...detail, redacted }),
+        )
         return this.remember(from, params, { ...result, redacted })
       }
       case "pass": {
         const result = await deliver(from, params, origin)
-        if (verdict.source === "error") this.o.core.auditJudge("judge_skipped", from, result.id, detail)
+        if (verdict.source === "error")
+          notifyAfterSend(!!origin.obj?.comment, this.o.log, () => this.o.core.auditJudge("judge_skipped", from, result.id, detail))
         return this.remember(from, params, result)
       }
     }
@@ -373,24 +401,28 @@ export class JudgeGate {
       redacted = { n: applied.n, kinds: applied.kinds }
     }
     let result: SendResult
+    let origin: Origin
     try {
-      result = await deliver(row.from_ep, sent, JSON.parse(row.origin) as Origin)
+      origin = JSON.parse(row.origin) as Origin
+      result = await deliver(row.from_ep, sent, origin)
     } catch (error) {
       this.o.sql.all(`UPDATE judge_holds SET state = 'held' WHERE id = ?`, id)
       throw error
     }
-    this.remember(row.from_ep, params, { ...result, ...(redacted ? { redacted } : {}) })
+    this.notifyAfterSend(!!origin.recordedAsk, () => this.remember(row.from_ep, params, { ...result, ...(redacted ? { redacted } : {}) }))
     this.resolve(row, "released", options.by)
-    this.o.core.auditJudge("judge_override", row.from_ep, id, {
-      ...this.storedDetail(row, verdict),
-      by: options.by,
-      action: redacted ? "release_redacted" : "release",
-      ...(redacted ? { redacted } : {}),
+    notifyAfterSend(!!origin.obj?.comment, this.o.log, () => {
+      this.o.core.auditJudge("judge_override", row.from_ep, id, {
+        ...this.storedDetail(row, verdict),
+        by: options.by,
+        action: redacted ? "release_redacted" : "release",
+        ...(redacted ? { redacted } : {}),
+      })
+      this.tell(
+        row.from_ep,
+        `relay: your message held for review as ${id} was released by your human${redacted ? " with redactions" : ""} and delivered as ${result.id}`,
+      )
     })
-    this.tell(
-      row.from_ep,
-      `relay: your message held for review as ${id} was released by your human${redacted ? " with redactions" : ""} and delivered as ${result.id}`,
-    )
     return { ...result, ...(redacted ? { redacted } : {}) }
   }
 
@@ -483,16 +515,19 @@ export class JudgeGate {
     const stored: SendParams = { ...params, client_id: params.client_id ?? id }
     const to = [...groups.values()].flat()
     const record: StoredVerdict = { ...verdict, boundary: [...groups.keys()].join(" | "), to }
-    this.o.sql.all(
-      `INSERT INTO judge_holds (id, from_ep, params, origin, verdict, created_at, expires_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, 'held')`,
-      id,
-      from,
-      JSON.stringify(stored),
-      JSON.stringify(origin),
-      JSON.stringify(record),
-      now,
-      now + (params.ttl_s ?? LIMITS.ttlDefaultS) * 1000,
-    )
+    const insert = () =>
+      this.o.sql.all(
+        `INSERT INTO judge_holds (id, from_ep, params, origin, verdict, created_at, expires_at, state) VALUES (?, ?, ?, ?, ?, ?, ?, 'held')`,
+        id,
+        from,
+        JSON.stringify(stored),
+        JSON.stringify(origin),
+        JSON.stringify(record),
+        now,
+        now + (params.ttl_s ?? LIMITS.ttlDefaultS) * 1000,
+      )
+    if (origin.obj?.comment && this.o.holdAsk) this.o.holdAsk(id, origin.obj, insert)
+    else insert()
     this.o.core.auditJudge("judge_hold", from, id, detail)
     return heldResult(id, params)
   }

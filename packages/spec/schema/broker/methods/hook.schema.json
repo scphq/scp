@@ -75,6 +75,9 @@
             "HOME": {
               "type": "string"
             },
+            "KIMI_CODE_SESSION_ID": {
+              "type": "string"
+            },
             "MUSE_SESSION_ID": {
               "type": "string"
             },

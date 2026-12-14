@@ -8,7 +8,7 @@ import { alive, waitFor } from "./testing/fixtures"
 
 setDefaultTimeout(60_000)
 
-const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|CLAUDE_BG_|OPENCODE|GROK_|MUSE_|ANTIGRAVITY_|CODEX_)/
+const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|CLAUDE_BG_|OPENCODE|GROK_|MUSE_|KIMI_|ANTIGRAVITY_|CODEX_)/
 const SELF = [process.execPath, "--no-env-file", join(import.meta.dir, "cli.ts")]
 const quoted = (words: string[]) => words.map((word) => `'${word}'`).join(" ")
 

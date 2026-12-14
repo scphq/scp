@@ -21,6 +21,12 @@
         "wait_s": {
           "type": "number",
           "minimum": 0
+        },
+        "push_now": {
+          "type": "boolean"
+        },
+        "prompt_only": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false

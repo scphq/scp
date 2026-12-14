@@ -133,6 +133,69 @@ test("due provider jobs put answers after the rest, so registrations queued afte
   ])
 })
 
+test("objJobDrop removes the matching copy and leaves a malformed job untouched", () => {
+  const core = setup()
+  core.objJobAdd("obj_idem_store", { caller: "ep_h", key: "k", result: null }, 0)
+  db.run(`INSERT INTO obj_host_jobs (kind, payload, attempts, next_at) VALUES ('obj_idem_store', '{not json', 0, 0)`)
+  core.objJobDrop("obj_idem_store", "ep_h", "k")
+  expect(db.query(`SELECT payload FROM obj_host_jobs`).all()).toEqual([{ payload: "{not json" }])
+})
+
+test("objAskRegistering ignores a malformed registration", () => {
+  const core = setup()
+  core.objJobAdd("obj_ask_sent", { comment: "cmt_1", message: "msg_1" }, 0)
+  db.run(`INSERT INTO obj_host_jobs (kind, payload, attempts, next_at) VALUES ('obj_ask_sent', '{not json', 0, 0)`)
+  expect(core.objAskRegistering("msg_1")).toBe(true)
+  expect(core.objAskRegistering("msg_2")).toBe(false)
+})
+
+test("objJobsDue discards malformed jobs only when due and keeps valid jobs moving", () => {
+  let now = 100
+  const core = setup(undefined, undefined, () => now)
+  core.objJobAdd("obj_ask_sent", { message: "msg_1" }, 0)
+  db.run(`INSERT INTO obj_host_jobs (kind, payload, attempts, next_at) VALUES ('obj_ask_sent', '{not json', 0, 0), ('provider_grant_map', '{not json', 0, 200)`)
+  const grant = core.objJobAdd("provider_grant_map", { endpoint: "ep_a", target: "t" }, 0)
+  expect(core.objJobsDue().map((job) => job.kind)).toEqual(["obj_ask_sent", "provider_grant_map"])
+  expect(db.query(`SELECT next_at FROM obj_host_jobs WHERE payload = '{not json'`).all()).toEqual([{ next_at: 200 }])
+  now = 200
+  expect(core.objJobsDue().map((job) => job.id)).toContain(grant)
+  expect(db.query(`SELECT * FROM obj_host_jobs WHERE payload = '{not json'`).all()).toEqual([])
+})
+
+test("a malformed grant job does not roll back a new provider grant", () => {
+  const core = setup()
+  core.objExternal = {
+    binding: () => ({ home: "h", target: "t" }),
+    mapGrant() {},
+    answered() {},
+    release() {},
+  }
+  const lead = core.claim({ handle: "lead", harness: "codex" }).endpoint.id
+  const { token } = core.grant({ kind: "endpoint", id: lead, auth: "session" }, { name: "w", objective: { item: "obj_1" } })
+  core.objJobsDue()
+  db.run(`INSERT INTO obj_host_jobs (kind, payload, attempts, next_at) VALUES ('provider_grant_map', '{not json', 0, 0)`)
+  const worker = core.claim({ handle: "w", harness: "codex", grant: token } as never).endpoint
+  expect(core.objJobsDue()).toMatchObject([{ kind: "provider_grant_map", payload: { endpoint: worker.id } }])
+})
+
+test("planning a provider send ignores malformed sends during expiry", () => {
+  const core = setup()
+  core.objProviderSend("ep_h", "k")
+  db.run(`INSERT INTO obj_host_sends VALUES ('ep_h', 'other', '{not json')`)
+  const send = { home: "h", target: "t", state: "planned", expires: Date.now() } as const
+  expect(core.objProviderSend("ep_h", "k", send)).toEqual(send)
+  expect(db.query(`SELECT value FROM obj_host_sends WHERE key = 'other'`).get()).toEqual({ value: "{not json" })
+})
+
+test("objFinishDone does not expire a malformed provider job", () => {
+  const core = setup()
+  const job = core.objJobAdd("provider_idem_store", { expected_op: "op", result: null }, 0)
+  core.objProviderSend("ep_h", "k", { home: "h", target: "t", state: "forget", op_id: "op", expires: 0, job })
+  db.run(`UPDATE obj_host_jobs SET payload = '{not json' WHERE id = ?`, [job])
+  expect(core.objFinishDone(job, "ep_h", "k", "op", "expired", "binding_changed")).toBe(false)
+  expect(core.objJobLive(job)).toBe(true)
+})
+
 test("provider jobs wait for their time, back off on a retry and go once done; the provider cursor persists", () => {
   const core = setup()
   core.objJobAdd("obj_release", { agent: "ep_x", to: "none" }, 0)

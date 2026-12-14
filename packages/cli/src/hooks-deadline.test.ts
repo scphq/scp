@@ -15,7 +15,7 @@ for (const mode of hookModes)
     setDefaultTimeout(20_000)
 
     const entry = join(import.meta.dir, "cli.ts")
-    const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_THREAD_ID)/
+    const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_THREAD_ID)/
     const EPERM = "EPERM: process.cwd failed with error operation not permitted, uv_cwd"
 
     function cleanEnv(extra: Record<string, string>): Record<string, string> {

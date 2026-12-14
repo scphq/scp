@@ -5,8 +5,8 @@ use super::desktop::{claude_desktop_setup, parse_claude_desktop_args};
 use super::files::{exists, fs_error, make_temp_dir, read_json, read_text, rewritable_text};
 use super::harness::{
     SETUP_HARNESSES, agy_rules, agy_settings_file, detect_harnesses, detect_t3, manifest_file,
-    read_manifest, run_command, setup_mount, shell_words, stray_agy_rules, stray_text, tilde,
-    write_manifest,
+    read_manifest, run_command, setup_mount, setup_skip, shell_words, stray_agy_rules, stray_text,
+    tilde, write_manifest,
 };
 use super::hook_cmd::BLOCK_STOP;
 use super::hooks_install::{desired_hooks, resolved};
@@ -260,7 +260,7 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
         .filter(|harness| options.harness.as_deref().is_none_or(|h| h == **harness))
         .copied()
         .collect();
-    let selected: Vec<&'static str> = wanted
+    let mut selected: Vec<&'static str> = wanted
         .iter()
         .filter(|harness| found.contains_key(*harness))
         .copied()
@@ -451,6 +451,15 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
     }
 
     let mut plan = Plan::default();
+    if !options.undo {
+        selected.retain(|&harness| {
+            if let Some(reason) = setup_skip(harness, &env) {
+                plan.note(harness, reason);
+                return false;
+            }
+            true
+        });
+    }
     let ctx = Ctx {
         env: env.clone(),
         cwd: cwd.to_owned(),
@@ -529,7 +538,9 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
     unresolved += plan.problems;
     out("");
     let count = plan.steps.len();
-    if count == 0 {
+    if selected.is_empty() && !shown_found.is_empty() {
+        out("no changes planned");
+    } else if count == 0 {
         out(if options.undo {
             "nothing to remove"
         } else if plan.warnings > 0 {

@@ -477,6 +477,10 @@ impl AccountHub {
                 changes,
             )
             .await?;
+        #[cfg(test)]
+        if kind == "request" && c.obj_tag.is_some() {
+            self.pause_ask(obj_tests::AskPoint::Routed).await;
+        }
         self.obj_answers(Some(answers)).await;
         self.observe(from, now);
         for e in &recipients {

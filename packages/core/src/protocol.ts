@@ -169,6 +169,17 @@ export function brokerStopping(error: unknown): boolean {
   return error instanceof RelayError && error.code === "unauthorized" && error.message === BROKER_STOPPING
 }
 
+const CONTROL =
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb\u{e0001}\u{e0020}-\u{e007f}]/gu
+
+/**
+ * free text with terminal control characters, C1 codes and invisible format characters (bidi controls, zero-width space, word joiners, BOM, tag
+ * characters) removed; newlines, tabs and the joiners scripts and emoji need (ZWJ, ZWNJ) stay
+ */
+export function stripControl(text: string): string {
+  return text.replace(CONTROL, "")
+}
+
 /** how deep a request's JSON may nest, each array or object one level (SPEC 5.2) */
 export const JSON_DEPTH_MAX = 127
 
@@ -486,6 +497,7 @@ export interface Claim {
   session?: string
   /** the harness process the claim comes from, `pid:<pid>:<start time>`: a shim restarted in that process may rejoin its endpoint */
   process?: string
+  process_key?: string
   /** the harness's own stable session id (Claude Code's): a resumed session in a new harness process takes back the offline endpoint of that id */
   harness_session?: string
   /** the harness session this one continues, as a fork of it: a claim that resumes no endpoint by `harness_session` takes back this one's */
@@ -771,6 +783,53 @@ export interface StopWaitResult {
   wakeable?: true
   /** a hook already showed this session the full preamble: the brief marker stands for it */
   brief?: true
+}
+
+export interface PromptedParams {
+  tldr_every?: number
+  steer?: boolean
+  session_id?: string
+}
+
+export interface InjectParams {
+  stop?: boolean
+  count?: boolean
+  hold_unread?: boolean
+  directives?: boolean
+  wait_s?: number
+  push_now?: boolean
+  prompt_only?: boolean
+}
+
+export interface InjectionReceipt {
+  seqs: number[]
+  hold: string | null
+  read?: number[]
+  push?: boolean
+  nudged?: number[]
+  restated?: number[]
+  preamble?: boolean
+}
+
+export interface PendingStop extends InjectionReceipt {
+  session_id: string
+}
+
+export interface InjectedParams extends InjectionReceipt {
+  deferred?: boolean
+  stop?: boolean
+  intro?: boolean
+  pending_stop?: PendingStop
+}
+
+export interface EventParams {
+  kind: ActivityKind
+  tool?: string | null
+  summary?: string | null
+  agent?: string | null
+  session_id?: string
+  transcript_path?: string | null
+  stop_hook_active?: boolean
 }
 
 export interface SendParams {

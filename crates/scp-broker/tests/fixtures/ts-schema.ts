@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { RelayCore } from "../../../../packages/core/src/core";
 
 const db = new Database(":memory:");
@@ -7,9 +7,7 @@ const sql = { all: <T>(query: string, ...params: (string | number | null)[]): T[
 const core = new RelayCore(sql, { now: () => 1_700_000_000_000, hash: (text) => text, transaction: (fn) => db.transaction(fn).immediate() });
 core.migrate();
 const schema = sql.all("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name");
-writeFileSync(new URL("./ts-schema.json", import.meta.url), `${JSON.stringify(schema, null, 2)}\n`);
 const data = Object.fromEntries(["endpoints", "relay_migrations"].map((table) => [table, sql.all(`SELECT * FROM ${table} ORDER BY rowid`)]));
-writeFileSync(new URL("./ts-relay.json", import.meta.url), `${JSON.stringify(data, null, 2)}\n`);
 const seed = [
   { query: "DELETE FROM relay_migrations", params: [] },
   {
@@ -51,5 +49,22 @@ const after = {
   grants: sql.all("SELECT token_hash, caps FROM grants ORDER BY rowid"),
   audit: sql.all("SELECT at, event, endpoint, ref, detail FROM audit ORDER BY id"),
 };
-writeFileSync(new URL("./ts-tree.json", import.meta.url), `${JSON.stringify({ seed, after }, null, 2)}\n`);
 db.close();
+
+function comparable(name: string, text: string): string {
+  if (name !== "ts-relay.json") return text;
+  // The clock is fixed, but RelayCore draws eight random bytes for each built-in endpoint.
+  return text.replace(/(?<="id": "ep_[0-9a-z]{9})[0-9a-f]{16}(?=",\s+"handle": "_(?:relay|human)")/g, "0".repeat(16));
+}
+
+const check = process.argv.includes("--check");
+const fixtures = { "ts-schema.json": schema, "ts-relay.json": data, "ts-tree.json": { seed, after } };
+for (const [name, fixture] of Object.entries(fixtures)) {
+  const file = new URL(name, import.meta.url);
+  const text = `${JSON.stringify(fixture, null, 2)}\n`;
+  if (!check) writeFileSync(file, text);
+  else if (!existsSync(file) || comparable(name, readFileSync(file, "utf8")) !== comparable(name, text)) {
+    console.error(`${name} drifted from the TypeScript broker: run bun crates/scp-broker/tests/fixtures/ts-schema.ts`);
+    process.exitCode = 1;
+  }
+}
