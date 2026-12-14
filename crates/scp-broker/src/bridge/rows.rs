@@ -12,6 +12,7 @@ use super::{handle_part, is_foreign, machine_part, valid_account, valid_machine,
 use crate::claims::{clean_labels, hash, valid_handle, valid_harness};
 use crate::core::{Core, integer, now_ms, text};
 use crate::messages::unreachable;
+use crate::objectives::Impact;
 use crate::proto::RpcError;
 use crate::scrub::find_secret;
 use crate::session::clean_text;
@@ -28,6 +29,12 @@ pub const SYNC_PARTS: u64 = 4096;
 const REFS: [&str; 4] = ["human", "policy", "inherited", "gone"];
 const SCOPE_BYTES: usize = 16 * 1024;
 const DEPTH_MAX: i64 = 16;
+
+struct MirrorChanges {
+    seen: HashSet<String>,
+    addresses: Vec<(String, String)>,
+    inserted: Vec<String>,
+}
 
 fn sv(value: impl Into<String>) -> SqlValue {
     SqlValue::Text(value.into())
@@ -714,7 +721,7 @@ impl Core {
     }
 
     async fn insert_remote(
-        &mut self,
+        &self,
         remote: &str,
         kind: &str,
         harness: Option<&str>,
@@ -728,10 +735,6 @@ impl Core {
                 &[sv(&id), sv(format!("_r_{id}")), sv(kind), opt(harness), SqlValue::Int(now), sv(remote), opt(auth)],
             )
             .await?;
-        self.state.presence.insert(id.clone(), 0);
-        self.state
-            .addresses
-            .insert(id.clone(), super::remote_address(remote));
         Ok(id)
     }
 
@@ -994,22 +997,30 @@ impl Core {
                 }
             }
         }
-        let store = self.store.clone();
-        crate::store::transaction(
-            store,
-            self.apply_mirror(machine, parsed, full, now, seen.unwrap_or_default()),
-        )
-        .await
+        let tx = self.obj_directory();
+        let changes = tx
+            .run(self.apply_mirror(machine, parsed, full, now, seen.unwrap_or_default()))
+            .await?;
+        if !crate::store::has_active() {
+            for id in changes.inserted {
+                self.state.presence.insert(id, 0);
+            }
+            for (id, address) in changes.addresses {
+                self.state.addresses.insert(id, address);
+            }
+            Box::pin(self.obj_flush()).await;
+        }
+        Ok(changes.seen)
     }
 
     async fn apply_mirror(
-        &mut self,
+        &self,
         machine: &str,
         parsed: Vec<ParsedView>,
         full: bool,
         now: i64,
         mut seen: HashSet<String>,
-    ) -> Result<HashSet<String>, RpcError> {
+    ) -> Result<MirrorChanges, RpcError> {
         let mut added = 0;
         for view in &parsed {
             let fresh = self
@@ -1030,6 +1041,8 @@ impl Core {
         if added > 0 {
             self.check_cap(added).await?;
         }
+        let mut addresses = Vec::new();
+        let mut inserted = Vec::new();
         let mut moved = Vec::new();
         for (handle, row) in self.renames(machine, &parsed).await? {
             let id = text(&row, "id").unwrap_or_default().to_owned();
@@ -1067,9 +1080,10 @@ impl Core {
                     )
                     .await?;
             }
-            self.state
-                .addresses
-                .insert(id.clone(), super::remote_address(to));
+            addresses.push((id.clone(), super::remote_address(to)));
+        }
+        if !moved.is_empty() {
+            Box::pin(self.obj_changed(&[], Impact::All)).await?;
         }
         let targets: HashSet<&str> = moved.iter().map(|(_, _, to, _)| to.as_str()).collect();
         let followed: HashMap<&str, &str> = moved
@@ -1096,11 +1110,18 @@ impl Core {
             let id = match &before {
                 Some(row) => text(row, "id").unwrap_or_default().to_owned(),
                 None => {
-                    self.insert_remote(&remote, &view.kind, view.harness.as_deref(), None, now)
-                        .await?
+                    let id = self
+                        .insert_remote(&remote, &view.kind, view.harness.as_deref(), None, now)
+                        .await?;
+                    inserted.push(id.clone());
+                    addresses.push((id.clone(), super::remote_address(&remote)));
+                    id
                 }
             };
             batch.push((view, id, before));
+        }
+        if !inserted.is_empty() {
+            Box::pin(self.obj_changed(&[], Impact::Ids(&inserted))).await?;
         }
         let places = self.placements(machine, &batch).await?;
         for (view, id, before) in &batch {
@@ -1175,6 +1196,12 @@ impl Core {
             if changed.is_empty() {
                 continue;
             }
+            let directory = changed.iter().any(|(column, _)| {
+                matches!(
+                    *column,
+                    "kind" | "tree" | "parent_ep" | "parent_addr" | "depth" | "incarnation"
+                )
+            });
             let sql = format!(
                 "UPDATE endpoints SET {} WHERE id = ?",
                 changed
@@ -1186,6 +1213,9 @@ impl Core {
             let mut params: Vec<SqlValue> = changed.into_iter().map(|(_, v)| v).collect();
             params.push(sv(id));
             self.store.all(&sql, &params).await?;
+            if directory {
+                Box::pin(self.obj_changed(&[], Impact::All)).await?;
+            }
         }
         if full {
             let prefix = format!("{machine}/");
@@ -1213,7 +1243,11 @@ impl Core {
                 }
             }
         }
-        Ok(seen)
+        Ok(MirrorChanges {
+            seen,
+            addresses,
+            inserted,
+        })
     }
 
     /// the mirrored rows a delta's `was` moves, with the handle each moves to, all read before any moves (SPEC 14.2): a handle the
@@ -1361,17 +1395,27 @@ impl Core {
     /// a released machine: its rows are retired like a gone handle and can't be resolved again
     pub async fn drop_machine(&mut self, machine: &str) -> Result<usize, RpcError> {
         let prefix = format!("{machine}/");
-        let rows = self
-            .store
-            .all(
-                "UPDATE endpoints SET handle = ? || id, remote = NULL, token_hash = NULL, connections = 0 WHERE substr(remote, 1, ?) = ? RETURNING id",
-                &[sv(GONE_PREFIX), SqlValue::Int(prefix.len() as i64), sv(prefix)],
-            )
-            .await?;
-        for row in &rows {
-            if let Some(id) = text(row, "id") {
-                self.state.addresses.remove(id);
+        let tx = self.obj_directory();
+        let rows = tx.run(async {
+            let rows = self.store
+                .all(
+                    "UPDATE endpoints SET handle = ? || id, remote = NULL, token_hash = NULL, connections = 0 WHERE substr(remote, 1, ?) = ? RETURNING id",
+                    &[sv(GONE_PREFIX), SqlValue::Int(prefix.len() as i64), sv(prefix)],
+                )
+                .await?;
+            if !rows.is_empty() {
+                Box::pin(self.obj_changed(&[], Impact::All)).await?;
             }
+            Ok(rows)
+        })
+        .await?;
+        if !crate::store::has_active() {
+            for row in &rows {
+                if let Some(id) = text(row, "id") {
+                    self.state.addresses.remove(id);
+                }
+            }
+            Box::pin(self.obj_flush()).await;
         }
         Ok(rows.len())
     }
@@ -1763,5 +1807,60 @@ mod tests {
         assert_eq!(remote_presence(&row, "offline"), "offline");
         row.insert("mirrored_presence".into(), sv("hibernated"));
         assert_eq!(remote_presence(&row, "offline"), "hibernated");
+    }
+}
+
+#[cfg(all(test, not(feature = "turso")))]
+mod review_mirror {
+    use super::*;
+    use crate::identity::review_identity::{dismissed, execute, history, home, revision, rounds};
+
+    #[tokio::test]
+    async fn renamed_parent_follows_the_mirror_and_a_reversal_does_not_restore_review() {
+        let mut core = home().await;
+        let original = json!([{"address":"local/first","kind":"agent","depth":0,"parent_ep":null}]);
+        Box::pin(core.mirror("laptop", &original, false)).await.unwrap();
+        let id = core.remote_endpoint("laptop", "first").await.unwrap();
+        let address = core.state.addresses[&id].clone();
+        rounds(&mut core, "ep_review").await;
+        execute(&core, "UPDATE endpoints SET parent_addr = 'laptop/first' WHERE id = 'ep_child'").await;
+        execute(&core, "UPDATE obj_items SET last_agent = 'ep_child'").await;
+        let initial = revision(&core).await;
+        let before = history(&core).await;
+        let presence = core.state.presence.clone();
+        let rename = json!([
+            {"address":"local/second","was":"first","kind":"agent","parent_addr":"desk/review"},
+            {"address":"local/fresh","kind":"agent"}
+        ]);
+        execute(&core, "CREATE TRIGGER reject_review BEFORE UPDATE ON obj_reviews
+            BEGIN SELECT RAISE(ABORT, 'failed'); END").await;
+        assert!(Box::pin(core.mirror("laptop", &rename, false)).await.is_err());
+        assert_eq!(core.state.presence, presence);
+        assert_eq!(core.state.addresses[&id], address);
+        assert_eq!(core.remote_endpoint("laptop", "first").await.unwrap(), id);
+        assert_eq!(text(&core.must_endpoint("ep_child").await.unwrap(), "parent_addr"), Some("laptop/first"));
+        assert_eq!(history(&core).await, before);
+        assert_eq!(revision(&core).await, initial);
+        execute(&core, "DROP TRIGGER reject_review").await;
+        Box::pin(core.mirror("laptop", &rename, false)).await.unwrap();
+        assert_eq!(core.remote_endpoint("laptop", "second").await.unwrap(), id);
+        assert!(core.state.addresses[&id].ends_with("/laptop/second"));
+        assert_eq!(text(&core.must_endpoint("ep_child").await.unwrap(), "parent_addr"), Some("laptop/second"));
+        dismissed(&core, "ep_review").await;
+        let moved = revision(&core).await;
+        assert!(moved > initial);
+        let presence = json!([{"address":"local/second","kind":"agent","presence":"online"}]);
+        Box::pin(core.mirror("laptop", &presence, false)).await.unwrap();
+        assert_eq!(revision(&core).await, moved);
+        let reverse = json!([{"address":"local/first","was":"second","kind":"agent","parent_addr":null}]);
+        Box::pin(core.mirror("laptop", &reverse, false)).await.unwrap();
+        assert_eq!(core.state.addresses[&id], address);
+        assert!(revision(&core).await > moved);
+        dismissed(&core, "ep_review").await;
+        let prior = revision(&core).await;
+        assert_eq!(Box::pin(core.drop_machine("laptop")).await.unwrap(), 2);
+        assert_eq!(revision(&core).await, prior + 1);
+        assert!(!core.state.addresses.contains_key(&id));
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
     }
 }

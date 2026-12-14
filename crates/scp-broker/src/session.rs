@@ -1382,7 +1382,7 @@ impl Core {
         let mut retry = false;
         let (result, merged) = loop {
             if let Some(result) = crate::procs::checked_transaction(
-                self.store.clone(),
+                self.obj_directory(),
                 retry,
                 Box::pin(self.event_transaction(conn, params, session_hook)),
             )
@@ -1392,8 +1392,11 @@ impl Core {
             }
             retry = true;
         };
+        if let Some(merged) = &merged {
+            self.apply_merge(merged);
+        }
+        Box::pin(self.obj_flush()).await;
         if let Some(merged) = merged {
-            self.apply_merge(&merged);
             self.report_merge(text(&merged.row, "id").ok_or_else(RpcError::internal)?)
                 .await?;
         }
@@ -1593,5 +1596,50 @@ mod tests {
         assert!(seq_list(Some(&json!([1.5])), 100).is_err());
         assert!(seq_list(None, 100).is_err());
         assert!(seq_list(Some(&json!([1, 2, 3])), 2).is_err());
+    }
+}
+
+#[cfg(all(test, not(feature = "turso")))]
+mod review_session {
+    use super::*;
+    use crate::identity::review_identity::{dismissed, execute, history, home, revision, rounds};
+
+    #[tokio::test]
+    async fn hook_merge_commits_the_rebind_and_keeps_review_history_on_the_tool() {
+        let mut core = home().await;
+        rounds(&mut core, "ep_review").await;
+        rounds(&mut core, "ep_other").await;
+        execute(&core, "UPDATE endpoints SET harness = 'claude-code', process = 'pid:12:session',
+            token_hash = 'tool' WHERE id = 'ep_review'").await;
+        execute(&core, "UPDATE endpoints SET harness = 'claude-code', process = 'pid:12:session',
+            session = 'env:team', session_key = 'env:team' WHERE id = 'ep_other'").await;
+        execute(&core, "UPDATE endpoints SET parent_ep = 'ep_review', tree = 'ep_review', depth = 1
+            WHERE id = 'ep_child'").await;
+        execute(&core, "UPDATE obj_items SET last_agent = 'ep_child' WHERE id IN
+            (SELECT item FROM obj_reviews WHERE reviewer = 'ep_other')").await;
+        let conn = core.state.connect();
+        core.state.bind(conn, Some("ep_other".into()), Mode::Transient);
+        let hook = core.state.connections.get_mut(&conn).unwrap();
+        hook.process = Some("pid:12:session".into());
+        hook.session_hook = true;
+        let event = json!({"kind":"note"});
+        let before = history(&core).await;
+        let initial = revision(&core).await;
+        execute(&core, "CREATE TRIGGER reject_merge BEFORE INSERT ON audit
+            WHEN NEW.event = 'merge' BEGIN SELECT RAISE(ABORT, 'merge failed'); END").await;
+        assert!(Box::pin(core.event(conn, event.as_object().unwrap())).await.is_err());
+        assert_eq!(history(&core).await, before);
+        assert_eq!(revision(&core).await, initial);
+        assert_eq!(core.state.addresses["ep_review"], "local/review");
+        assert_eq!(core.alias_target("review").await.unwrap(), None);
+        execute(&core, "DROP TRIGGER reject_merge").await;
+        Box::pin(core.event(conn, event.as_object().unwrap())).await.unwrap();
+        assert_eq!(revision(&core).await, initial + 1);
+        assert_eq!(core.alias_target("review").await.unwrap().as_deref(), Some("ep_other"));
+        assert!(!core.state.addresses.contains_key("ep_review"));
+        assert_eq!(text(&core.must_endpoint("ep_child").await.unwrap(), "parent_ep"), Some("ep_other"));
+        dismissed(&core, "ep_review").await;
+        dismissed(&core, "ep_other").await;
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
     }
 }
