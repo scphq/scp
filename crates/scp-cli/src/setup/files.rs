@@ -378,6 +378,7 @@ enum JsonChange {
     Remove,
 }
 
+/// the JSON write or removal after `edit`, or None for no change
 fn edited_json(
     file: &str,
     edit: &Edit,
@@ -408,7 +409,7 @@ pub struct JsonEdit {
     pub apply: Apply,
 }
 
-/// Recheck the edit and the exact empty shape at apply time, so later writes are kept.
+/// recheck the edit and the exact empty shape at apply time, so later writes are kept
 pub fn json_edit(
     file: &str,
     edit: Edit,

@@ -353,6 +353,15 @@ fn fixture_bytes(value: &Value, home: &str) -> Option<Vec<u8>> {
     }
 }
 
+fn setup_env(home: &str) -> Env {
+    Env::from([
+        ("HOME".to_owned(), home.to_owned()),
+        ("PATH".to_owned(), home.to_owned()),
+        ("SCP_NATIVE".to_owned(), "0".to_owned()),
+        ("SCP_ENGINE".to_owned(), "ts".to_owned()),
+    ])
+}
+
 fn executable(home: &str, name: &str, script: &str) {
     let path = Path::new(home).join(name);
     std::fs::write(&path, script).unwrap();
@@ -456,12 +465,7 @@ fn agy_setup_plans_settings_and_manifests_match() {
     for spec in g["agySetup"].as_array().unwrap() {
         let root = scratch();
         let home = root.to_str().unwrap();
-        let env = Env::from([
-            ("HOME".to_owned(), home.to_owned()),
-            ("PATH".to_owned(), home.to_owned()),
-            ("SCP_NATIVE".to_owned(), "0".to_owned()),
-            ("SCP_ENGINE".to_owned(), "ts".to_owned()),
-        ]);
+        let env = setup_env(home);
         let paths = [
             ("settings", agy_settings_file(&env)),
             ("manifest", manifest_file(&env)),
@@ -518,12 +522,7 @@ fn codex_setup_plans_hooks_and_manifests_match() {
     for case in g["codexSetup"].as_array().unwrap() {
         let root = scratch();
         let home = root.to_str().unwrap();
-        let env = Env::from([
-            ("HOME".to_owned(), home.to_owned()),
-            ("PATH".to_owned(), home.to_owned()),
-            ("SCP_NATIVE".to_owned(), "0".to_owned()),
-            ("SCP_ENGINE".to_owned(), "ts".to_owned()),
-        ]);
+        let env = setup_env(home);
         executable(home, "swarm", "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
         executable(
             home,
@@ -757,6 +756,54 @@ fn kimi_setup_matches_with_and_without_its_home() {
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(skip.as_deref(), case["skip"].as_str(), "{case}");
         assert_eq!(targets, case["targets"], "{case}");
+    }
+}
+
+#[test]
+fn kimi_setup_write_and_undo_match() {
+    let g = goldens();
+    let now_s = g["now"].as_i64().unwrap() / 1000;
+    for spec in g["kimiUndo"].as_array().unwrap() {
+        let name = spec["name"].as_str().unwrap();
+        let root = scratch();
+        let home = root.to_str().unwrap();
+        let env = setup_env(home);
+        let dir = root.join(".kimi-code");
+        let manifest = manifest_file(&env);
+        std::fs::create_dir(&dir).unwrap();
+        executable(home, "swarm", "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
+        executable(home, "kimi", "#!/bin/sh\n");
+        for (file, text) in spec["before"].as_object().unwrap() {
+            std::fs::write(dir.join(file), text.as_str().unwrap()).unwrap();
+        }
+        for case in spec["runs"].as_array().unwrap() {
+            let mode = &case["mode"];
+            if mode == "undo"
+                && let Some(prefix) = spec["prepend"].as_str()
+            {
+                let file = dir.join("config.toml");
+                let text = std::fs::read_to_string(&file).unwrap();
+                std::fs::write(file, format!("{prefix}{text}")).unwrap();
+            }
+            let options = SetupOptions {
+                harness: case["harness"].as_str().map(str::to_owned),
+                write: mode != "plan",
+                undo: mode == "undo",
+                from_up: mode == "up",
+                ..SetupOptions::default()
+            };
+            setup_command(&env, home, now_s, name, case, options);
+            let mut files = snapshot(&dir).files;
+            for text in files.values_mut() {
+                *text = text.replace(home, "<root>");
+            }
+            assert_eq!(serde_json::json!(files), case["files"], "{name} {mode}");
+            let got = Path::new(&manifest)
+                .exists()
+                .then(|| std::fs::read(&manifest).unwrap());
+            assert_eq!(got, fixture_bytes(&case["manifest"], home), "{name} {mode}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

@@ -125,7 +125,7 @@ fn no_action() -> Apply {
     Box::new(|| Ok(None))
 }
 
-/// Only claim a new Kimi file if it was still missing when the step ran.
+/// only claim a new Kimi file if it was still missing when the step ran
 fn file_install(item: Option<Json>, apply: Apply) -> (Apply, Option<Change>) {
     let Some(item) = item else {
         return (apply, None);
@@ -2035,6 +2035,46 @@ mod kimi_tests {
             }
             fs::remove_dir_all(ctx.cwd).unwrap();
         }
+    }
+
+    #[test]
+    fn kimi_undo_removes_files_setup_recreated_after_deletion() {
+        let (mut ctx, mcp, hooks) = scratch();
+        fs::write(&mcp, EMPTY).unwrap();
+        fs::write(&hooks, "").unwrap();
+        install(&mut ctx);
+        fs::remove_file(&mcp).unwrap();
+        fs::remove_file(&hooks).unwrap();
+        install(&mut ctx);
+        assert_eq!(ctx.added.len(), 2);
+        for item in &ctx.added {
+            assert_eq!(item.get("created").and_then(Json::as_str), Some("file"));
+        }
+        let plan = undo(&ctx);
+        apply(&mut ctx, plan);
+        assert!(!exists(&mcp));
+        assert!(!exists(&hooks));
+        fs::remove_dir_all(ctx.cwd).unwrap();
+    }
+
+    #[test]
+    fn kimi_undo_keeps_files_the_user_replaced_before_setup_ran_again() {
+        let (mut ctx, mcp, hooks) = scratch();
+        install(&mut ctx);
+        fs::remove_file(&mcp).unwrap();
+        fs::remove_file(&hooks).unwrap();
+        fs::write(&mcp, EMPTY).unwrap();
+        fs::write(&hooks, "").unwrap();
+        install(&mut ctx);
+        assert_eq!(ctx.added.len(), 2);
+        for item in &ctx.added {
+            assert!(item.get("created").is_none());
+        }
+        let plan = undo(&ctx);
+        apply(&mut ctx, plan);
+        assert_eq!(read_json(&mcp).unwrap().unwrap().compact(), EMPTY);
+        assert_eq!(read_text(&hooks).unwrap(), "");
+        fs::remove_dir_all(ctx.cwd).unwrap();
     }
 
     #[test]

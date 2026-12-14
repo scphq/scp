@@ -596,6 +596,10 @@ pub fn remember(item: Json) -> Change {
             }
         } else if item.get("created").and_then(Json::as_str) == Some("file") {
             existing.set("created", Json::str("file"));
+        } else if item_harness(&item) == "kimi"
+            && let Json::Obj(fields) = existing
+        {
+            fields.retain(|(name, _)| name != "created");
         }
         added
     })

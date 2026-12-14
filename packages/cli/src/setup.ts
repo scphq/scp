@@ -643,6 +643,7 @@ const remember = (item: Added) => (added: Added[]) => {
     if (item.retained) existing.retained = item.retained
     else delete existing.retained
   } else if (item.created === "file") existing.created = "file"
+  else if (item.harness === "kimi") delete existing.created
   return added
 }
 
@@ -712,7 +713,7 @@ function addStep(plan: Plan, step: Step) {
   plan.lines.push({ harness: step.harness, step })
 }
 
-/** Only claim a new Kimi file if it was still missing when the step ran. */
+/** only claim a new Kimi file if it was still missing when the step ran */
 function fileInstall(item: Added | undefined, apply: Step["apply"]): Pick<Step, "apply" | "manifest"> {
   if (item?.harness !== "kimi") return { apply, manifest: item && remember(item) }
   return {
@@ -726,7 +727,7 @@ function fileInstall(item: Added | undefined, apply: Step["apply"]): Pick<Step, 
   }
 }
 
-/** The new text after `edit`, null to remove the file, undefined for no change. */
+/** the new text after `edit`, null to remove the file, undefined for no change */
 function editedJson(file: string, edit: (config: Json) => Json | undefined, removeIf?: (next: Json) => boolean): string | null | undefined {
   const target = resolved(file)
   const original = existsSync(target) ? readFileSync(target, "utf8") : undefined
