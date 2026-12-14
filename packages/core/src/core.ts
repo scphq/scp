@@ -11324,7 +11324,7 @@ function skewPair(
   owner?: string,
   attempt?: SessionAttempt,
 ): SessionPair | undefined {
-  if (!observed || rows.length !== 2) return
+  if (!observed || !Number.isSafeInteger(1000 * observed.seconds) || rows.length !== 2) return
   const tool = rows.find(toolHolder)
   const hook = rows.find((row) => !toolHolder(row))
   if (!tool || !hook || tool.process === hook.process || hook.wakers || wakeOf(hook)) return
@@ -11337,12 +11337,14 @@ function skewPair(
   if ((attempt?.harnessSession && attempt.harnessSession !== session) || (evidence?.eventSession && evidence.eventSession !== session)) return
   if (holders.some((id) => id !== tool.id && id !== hook.id)) return
   if (evidence && evidence.rows.length !== 2) return
+  const allowEarlier = !attempt || attempt.mode === "resume" || attempt.harnessSession === session || evidence?.eventSession === session
   for (const row of rows) {
     const prior = evidence ? evidence.rows.find((old) => old.id === row.id) : row
     if (!prior || prior.process !== row.process || toolHolder(prior) !== toolHolder(row) || live.get(row.id)?.draining) return
     if (row.id === hook.id && (prior.wakers || wakeOf(prior) || (prior.session ?? prior.session_key) !== key)) return
+    if (!allowEarlier && !oldEnough(prior, observed)) return
     for (const side of [prior, row]) {
-      if (!candidate(side) || !side.process || !derivedKeys(side) || !oldEnough(side, observed)) return
+      if (!candidate(side) || !side.process || !derivedKeys(side)) return
       if (side.harness_session !== session || [...rowSessions(side, live)].some((value) => value !== session)) return
       if (!canonical(side.process, side.process_key, observed, true)) return
     }

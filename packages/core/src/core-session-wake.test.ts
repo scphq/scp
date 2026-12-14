@@ -26,7 +26,7 @@ afterEach(async () => {
   for (const db of opened.splice(0)) db.close()
 })
 
-function setup(options: Pick<CoreOptions, "observeProcess" | "processPlatform" | "startOf"> = {}) {
+function setup(options: Pick<CoreOptions, "observeProcess" | "processPlatform" | "startOf" | "alive"> = {}) {
   const db = new Database(":memory:")
   opened.push(db)
   const sql: Sql = { all: <T>(query: string, ...args: SqlValue[]) => db.query(query).all(...args) as T[] }
@@ -106,8 +106,9 @@ test("only the holder changes session memory", () => {
   const b = core.joinSession(hook).id
   expect(row(b).session_key).toBe(session)
   sql.all("UPDATE endpoints SET session_key = NULL WHERE id = ?", b)
+  clock.now += 1000
   core.claim({ ...hook, process: "pid:125:foreign" }, { transient: true })
-  expect(row(b)).toMatchObject({ process: processKey, session_key: null })
+  expect(row(b)).toMatchObject({ process: processKey, session_key: null, hook_seen: clock.now, last_seen: clock.now })
   core.claim(hook, { transient: true })
   expect(row(b).session_key).toBe(session)
   const other = core.claim({ handle: "other", harness, session: "other", process: "pid:444:other" }).endpoint.id
@@ -1641,6 +1642,7 @@ test("aliases forward only messages", () => {
 })
 
 const instant = { pid: 42, seconds: 1704067200, key: "pid:42:u1704067200" }
+const startMs = instant.seconds * 1000
 const east = "pid:42:Mon-Jan-1-02:00:00-2024"
 const west = "pid:42:Mon-Jan-1-01:00:00-2024"
 const drift = "pid:42:Mon-Jan-1-01:00:01-2024"
@@ -1651,9 +1653,11 @@ function zone() {
   const host = { readable: true, start: west.slice(7), confirm: true }
   const state = setup({
     processPlatform: "darwin",
-    observeProcess: (pid, purpose) => (pid === 42 && host.readable && (purpose !== "confirm" || host.confirm) ? instant : undefined),
+    alive: (pid) => pid === instant.pid,
+    observeProcess: (pid, purpose) => (pid === instant.pid && host.readable && (purpose !== "confirm" || host.confirm) ? instant : undefined),
     startOf: () => host.start,
   })
+  state.clock.now = startMs + 60_000
   const { core, sql, row } = state
   const live = new Map<string, SessionPresence>()
   const open = (id?: string, key?: string) => {
@@ -1672,6 +1676,11 @@ function zone() {
       () => live,
       (probe) => core.claim({ handle: "coordinator", ...shifted(process, id), ...(key ? { process_key: key } : {}) }, { transient: true, probe }),
     )
+  const joinOnly = (process: string, id?: string) =>
+    core.sessionOperation(
+      () => live,
+      (probe) => core.claim({ ...shifted(process, id), join_only: true }, { transient: true, probe }),
+    )
   const pair = (spelling = west) => {
     const { a, token } = open("one")
     const b = core.joinSession({ handle: "coordinator", ...shifted(spelling) }, "coordinator").id
@@ -1684,7 +1693,26 @@ function zone() {
     }
     return { a, b, repair, note, token, control }
   }
-  return { ...state, live, host, open, pair, contact }
+  return { ...state, live, host, open, pair, contact, joinOnly }
+}
+
+function resumedPair(spelling = west) {
+  const state = zone()
+  const pair = state.pair(spelling)
+  state.sql.all(
+    "UPDATE endpoints SET created_at = ?, hook_seen = ?, last_seen = ?, surface = 'one' WHERE id IN (?, ?)",
+    startMs - 86_400_000,
+    startMs - 1,
+    startMs - 1,
+    pair.a,
+    pair.b,
+  )
+  const resume = (token = pair.token, hints: Parameters<RelayCore["resume"]>[1] = {}) =>
+    state.core.sessionOperation(
+      () => state.live,
+      (probe) => ({ endpoint: state.core.resume(token, hints, probe) }),
+    )
+  return { ...state, ...pair, resume }
 }
 
 test("zone singleton keeps one literal binding and wake with or without a harness session", () => {
@@ -1700,21 +1728,26 @@ test("zone singleton keeps one literal binding and wake with or without a harnes
 })
 
 test("zone singleton needs confirmation if the row lost its key after planning", () => {
-  const { open, core, host, live, sql } = zone()
+  const { open, core, host, joinOnly, sql } = zone()
   const { a } = open()
   expect(core.processPlan(west)?.checkAge).toBe(false)
   host.confirm = false
   sql.all("UPDATE endpoints SET process_key = NULL WHERE id = ?", a)
-  const join = () =>
-    core.sessionOperation(
-      () => live,
-      (probe) => core.claim({ ...shifted(west), join_only: true }, { transient: true, probe }),
-    )
-  expect(refusal(join)).toBe("not_found")
+  expect(refusal(() => joinOnly(west))).toBe("not_found")
   expect(core.processPlan(west)?.checkAge).toBe(true)
   host.confirm = true
-  expect(join().endpoint.id).toBe(a)
+  expect(joinOnly(west).endpoint.id).toBe(a)
   expect(core.processPlan(west)?.checkAge).toBe(false)
+})
+
+test("zone singleton still refuses a shifted join with recent hook and activity times", () => {
+  for (const id of ["one", undefined]) {
+    const { open, joinOnly, sql, row } = zone()
+    const { a } = open(id)
+    sql.all("UPDATE endpoints SET created_at = ?, hook_seen = ?, last_seen = ?, process_key = NULL WHERE id = ?", startMs - 1, startMs, startMs, a)
+    expect(refusal(() => joinOnly(west, id))).toBe("not_found")
+    expect(row(a)).toMatchObject({ process: east, process_key: null })
+  }
 })
 
 test("zone singleton requires corroboration for one-second drift", () => {
@@ -1813,6 +1846,213 @@ test("zone pair discovery and repair retain the named hook, waker, token, childr
   expect(core.inbox(b)).toHaveLength(1)
 })
 
+test("zone discovery and hook planning recognize a resumed pair but repair still needs confirmation", () => {
+  const { core, live, note, host, repair } = resumedPair()
+  expect(note()).toMatchObject({ wake_note: "split", wake_on: "local/tool" })
+  expect(core.peers(core.humanId(), {}, live).find((view) => view.address === "local/coordinator")).toMatchObject({ wake_note: "split", wake_on: "local/tool" })
+  expect(core.hookMayRepair(instant, west, live)).toBe(true)
+  host.confirm = false
+  expect(repair().merge).toBeUndefined()
+})
+
+for (const trigger of ["hook", "token resume"]) {
+  test(`zone resumed pair merges once on the first ${trigger}`, () => {
+    const { a, b, core, live, row, repair, resume, token, aliases, sql } = resumedPair()
+    const hash = row(a).token_hash
+    if (trigger === "token resume") {
+      core.resetConnections()
+      live.clear()
+    }
+    const result = trigger === "hook" ? repair() : resume()
+    expect(result.merge).toMatchObject({ retired: a, survivor: b })
+    expect(result.endpoint.id).toBe(b)
+    expect(row(a)).toMatchObject({ token_hash: null, process: null, wake: null, wakers: 0 })
+    const wakers = trigger === "hook" ? 1 : 0
+    expect(row(b)).toMatchObject({ token_hash: hash, process: west, session: west, session_key: west, process_key: instant.key, wake: "claude-inbox", wakers })
+    expect(aliases()).toEqual([{ handle: "tool", endpoint: b }])
+    live.delete(a)
+    live.set(b, { connections: 1, wakers, sessions: ["one"] })
+    expect(repair().merge).toBeUndefined()
+    expect(sql.all("SELECT endpoint FROM audit WHERE event = 'merge'")).toEqual([{ endpoint: b }])
+    expect(core.resume(token).id).toBe(b)
+  })
+}
+
+test("zone resumed pair leaves a dead run of the same session on its own handle", () => {
+  const { core, b, sql, row, aliases, control } = resumedPair()
+  const dead = "pid:41:Sun-Dec-31-01:00:00-2023"
+  sql.all(
+    `INSERT INTO endpoints (id,handle,kind,harness,process,session,session_key,harness_session,created_at,hook_seen)
+     VALUES ('former','former','agent','claude-code',?,?,?,'one',?,?)`,
+    dead,
+    dead,
+    dead,
+    startMs - 172_800_000,
+    startMs - 86_400_000,
+  )
+  core.endExited()
+  expect(row("former").hook_seen).toBeNull()
+  control()
+  expect(row("former")).toMatchObject({ handle: "former", process: dead, session: null, session_key: dead, harness_session: "one" })
+  expect(aliases()).toEqual([{ handle: "tool", endpoint: b }])
+})
+
+test("zone a keyed tool claim on the hook repairs a resumed pair with a matching session", () => {
+  const { a, b, core, live } = resumedPair()
+  const result = core.sessionOperation(
+    () => live,
+    (probe) => core.claim({ handle: "coordinator", ...shifted(west, "one") }, { instance: "next", probe }),
+  )
+  expect(result.merge).toMatchObject({ retired: a, survivor: b })
+  expect(core.resume(result.token!).id).toBe(b)
+})
+
+test("zone restart leaves a resumed pair split until the first eligible call", () => {
+  const { a, b, core, row, aliases, live, host, resume, note, control } = resumedPair()
+  core.resetConnections()
+  live.clear()
+  expect(row(a)).toMatchObject({ handle: "tool", connections: 0, wakers: 0, token_hash: expect.any(String) })
+  expect(row(b)).toMatchObject({ handle: "coordinator", token_hash: null })
+  expect(aliases()).toEqual([])
+  // Discovery needs a live waker. Reconnect while process confirmation is unavailable.
+  host.confirm = false
+  const connected = resume()
+  expect(connected.endpoint.id).toBe(a)
+  expect(connected.merge).toBeUndefined()
+  core.waker(a, true)
+  live.set(a, { connections: 1, wakers: 1, sessions: [] })
+  host.confirm = true
+  expect(note()).toMatchObject({ wake_note: "split", wake_on: "local/tool" })
+  expect(aliases()).toEqual([])
+  control()
+})
+
+for (const earlier of ["tool", "hook"]) {
+  test(`zone pair needs a caller session when only the ${earlier} predates process start by one millisecond`, () => {
+    const { a, b, sql, contact, aliases } = resumedPair()
+    sql.all("UPDATE endpoints SET created_at = ? WHERE id = ?", startMs - 1, earlier === "tool" ? a : b)
+    sql.all("UPDATE endpoints SET created_at = ? WHERE id = ?", startMs, earlier === "tool" ? b : a)
+    expect(contact().merge).toBeUndefined()
+    expect(aliases()).toEqual([])
+  })
+
+  test(`zone pair accepts a matching caller when only the ${earlier} predates process start`, () => {
+    const { a, b, sql, control } = resumedPair()
+    sql.all("UPDATE endpoints SET created_at = ?, hook_seen = ?, last_seen = NULL WHERE id = ?", startMs - 1, startMs, earlier === "tool" ? a : b)
+    sql.all("UPDATE endpoints SET created_at = ? WHERE id = ?", startMs, earlier === "tool" ? b : a)
+    control()
+  })
+}
+
+test("zone pair created at process start still merges when the caller omits its harness session", () => {
+  const { pair, contact, sql } = zone()
+  const { a, b } = pair()
+  sql.all("UPDATE endpoints SET created_at = ? WHERE id IN (?, ?)", startMs, a, b)
+  expect(contact().merge).toMatchObject({ retired: a, survivor: b })
+})
+
+test("zone pair cannot use a newly written creation time to replace an invalid one", () => {
+  const { core, live, sql, pair } = zone()
+  const { a } = pair()
+  sql.all("UPDATE endpoints SET created_at = ? WHERE id = ?", startMs + 0.5, a)
+  const result = core.sessionOperation(
+    () => live,
+    (probe) => {
+      const hook = core.claim({ handle: "coordinator", ...shifted(west) }, { transient: true, probe })
+      sql.all("UPDATE endpoints SET created_at = ? WHERE id = ?", startMs, a)
+      return hook
+    },
+  )
+  expect(result.merge).toBeUndefined()
+})
+
+test("zone verified keys cannot replace a caller session on an older pair", () => {
+  const { a, b, sql, contact, aliases } = resumedPair()
+  sql.all("UPDATE endpoints SET process_key = ? WHERE id IN (?, ?)", instant.key, a, b)
+  expect(contact().merge).toBeUndefined()
+  expect(aliases()).toEqual([])
+})
+
+test("zone resumed pair refuses a stale key even with a matching caller session", () => {
+  const { sql, a, note, repair } = resumedPair()
+  sql.all("UPDATE endpoints SET process_key = 'pid:42:u1704067201' WHERE id = ?", a)
+  expect(note()).not.toHaveProperty("wake_on")
+  expect(repair().merge).toBeUndefined()
+})
+
+test("zone resumed pair waits for a matching event when the hook omits its harness session", () => {
+  const { a, b, core, contact, live, aliases } = resumedPair()
+  const hello = contact()
+  expect(hello.endpoint.id).toBe(b)
+  expect(hello.merge).toBeUndefined()
+  expect(aliases()).toEqual([])
+  const result = core.sessionOperation(
+    () => live,
+    (probe) => {
+      core.event(b, { kind: "stop", session_id: "one" }, { transient: true, process: west, probe })
+      return { endpoint: core.whoami(b) }
+    },
+  )
+  expect(result.merge).toMatchObject({ retired: a, survivor: b })
+})
+
+test("zone resumed pair selects the hook on a third spelling only with a matching session", () => {
+  const { a, b, joinOnly, row, host } = resumedPair(drift)
+  host.start = drift.slice(7)
+  expect(refusal(() => joinOnly(third))).toBe("not_found")
+  expect(refusal(() => joinOnly(third, "other"))).toBe("not_found")
+  const joined = joinOnly(third, "one")
+  expect(joined.endpoint.id).toBe(b)
+  expect(joined.merge).toMatchObject({ retired: a, survivor: b })
+  expect(row(b)).toMatchObject({ process: drift, session: drift, session_key: drift })
+})
+
+test("zone refreshed clocks cannot replace a caller session on an older pair", () => {
+  const { a, b, contact, sql, row, clock, aliases } = resumedPair()
+  sql.all("UPDATE endpoints SET hook_seen = ?, last_seen = ? WHERE id = ?", startMs, startMs, a)
+  expect(contact().merge).toBeUndefined()
+  expect(row(b)).toMatchObject({ hook_seen: clock.now, last_seen: clock.now, process_key: null })
+  expect(contact().merge).toBeUndefined()
+  expect(contact(west, "other").merge).toBeUndefined()
+  expect(aliases()).toEqual([])
+})
+
+test("zone resumed pair requires a valid token and rejects conflicting resume evidence", () => {
+  const { a, b, token, resume, row, aliases } = resumedPair()
+  expect(refusal(() => resume("unknown"))).toBe("unauthorized")
+  for (const hints of [{ harness_session: "other" }, { process: east, process_key: "pid:42:u1704067201" }]) {
+    const result = resume(token, hints)
+    expect(result.endpoint.id).toBe(a)
+    expect(result.merge).toBeUndefined()
+  }
+  expect(row(b).token_hash).toBeNull()
+  expect(aliases()).toEqual([])
+})
+
+for (const [label, spelling, created] of [
+  ["exact offset", west, startMs - 1],
+  ["one second ahead", drift, startMs - 1],
+  ["one second behind", "pid:42:Mon-Jan-1-00:59:59-2024", startMs - 1],
+  ["backward clock step", west, startMs + 1],
+] as const) {
+  test(`zone pair refuses different sessions on a reused pid with ${label}`, () => {
+    const { a, b, contact, note, sql, aliases } = resumedPair(spelling)
+    sql.all("UPDATE endpoints SET created_at = ? WHERE id IN (?, ?)", created, a, b)
+    sql.all("UPDATE endpoints SET harness_session = 'two', surface = 'two' WHERE id = ?", b)
+    expect(note()).not.toHaveProperty("wake_on")
+    expect(contact(spelling, "two").merge).toBeUndefined()
+    expect(aliases()).toEqual([])
+  })
+}
+
+test("zone resumed pair refuses two missing stored sessions", () => {
+  const { a, b, sql, live, note, repair } = resumedPair()
+  sql.all("UPDATE endpoints SET harness_session = NULL, surface = NULL WHERE id IN (?, ?)", a, b)
+  live.get(a)!.sessions = []
+  expect(note()).not.toHaveProperty("wake_on")
+  expect(repair().merge).toBeUndefined()
+})
+
 test("zone pair diagnosis survives a compatibility veto without moving bindings", () => {
   const { core, pair, row, sql } = zone()
   const { a, b, repair, note, control } = pair()
@@ -1831,7 +2071,6 @@ for (const [label, statement] of [
   ["missing hook harness session", "UPDATE endpoints SET harness_session = NULL WHERE handle = 'coordinator'"],
   ["missing tool harness session", "UPDATE endpoints SET harness_session = NULL WHERE handle = 'tool'"],
   ["surface contradiction", "UPDATE endpoints SET surface = 'two' WHERE handle = 'tool'"],
-  ["age guard", "UPDATE endpoints SET created_at = 1704067199999 WHERE handle = 'tool'"],
   [
     "third candidate",
     `INSERT INTO endpoints (id,handle,kind,harness,process,session,created_at) VALUES ('third','third','agent','claude-code','${third}','${third}',1704067200000)`,
