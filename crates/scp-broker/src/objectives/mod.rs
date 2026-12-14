@@ -605,10 +605,8 @@ impl Obj {
             abandoned: Arc::default(),
         });
         let driver = sql.driver();
-        let directory = Arc::default();
-        let host = Arc::new(host::BrokerHost {
-            outbox: outbox.clone(),
-        });
+        let directory: Arc<Directory> = Arc::default();
+        let host = Arc::new(host::BrokerHost::new(outbox.clone(), directory.clone(), driver));
         let engine = Objectives::new(sql.clone(), host, None);
         let engine = if snapshot {
             engine
