@@ -2210,10 +2210,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         })
       if (!remote && comment) at.recordedAsk = result.id
       if (objProvider && comment) {
-        // A held report still in flight must not put its retry back after release.
-        for (const attempt of objAttempts) {
-          if (attempt.method === "obj_ask_sent" && attempt.payload.comment === comment && attempt.payload.error) objAttempts.delete(attempt)
-        }
+        cancelAskErrorRetries(comment)
         if (!existing) dispatchAsk(result.id)
         else if (!core.objAskRegistering(result.id)) await registerAsk(result.id, () => objSink().askSent(comment, { message: result.id, to }))
       }
@@ -2324,7 +2321,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         idemStore: (caller, clientId, result) => core.objectives.idemStore(caller, clientId, result),
       }
     return {
-      askSent: (comment, r) => providerJob("obj_ask_sent", { comment, ...r }),
+      askSent: (comment, r) => {
+        if ("message" in r) {
+          core.objDropAskErrors(comment)
+          cancelAskErrorRetries(comment)
+        }
+        return providerJob("obj_ask_sent", { comment, ...r })
+      },
       chatUnsend: (chat, seq) => providerJob("obj_chat_unsend", { chat, seq }),
       chatSent: (chat, seq) => providerJob("obj_chat_sent", { chat, seq }),
       idemStore: (caller, clientId, result) => {
@@ -2338,6 +2341,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         core.objJobDrop("obj_idem_store", caller, clientId)
         void providerJob("obj_idem_store", { caller, key: clientId, result, gen: idemGen(caller, clientId, true) })
       },
+    }
+  }
+
+  // A held report still in flight must not put its retry back after release.
+  function cancelAskErrorRetries(comment: string): void {
+    for (const attempt of objAttempts) {
+      if (attempt.method === "obj_ask_sent" && attempt.payload.comment === comment && attempt.payload.error) objAttempts.delete(attempt)
     }
   }
 
