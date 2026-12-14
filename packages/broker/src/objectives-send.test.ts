@@ -4,10 +4,10 @@ import { ChildProcess } from "node:child_process"
 import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { FakeJudgeClient, type ObjectivesProvider, type ObjProviderFrame, RelayError } from "@scp-dev/core"
+import { FakeJudgeClient, type ObjectivesProvider, type ObjProviderFrame, RelayError, type SendParams, type SendResult } from "@scp-dev/core"
 import { startBridge } from "./bridge"
 import { RelayClient } from "./client"
-import { type Broker, type BrokerOptions, startBroker } from "./server"
+import { type Broker, type BrokerOptions, type LinkContext, startBroker } from "./server"
 import { startFakeHubServer } from "./testing"
 
 const cleanups: (() => Promise<void> | void)[] = []
@@ -323,6 +323,229 @@ test("a provider needs consent, the same principal and a unique past event, and 
   }
 })
 
+async function localAsk(held = false) {
+  let linkSend!: LinkContext["send"]
+  const { broker, source, db, logs } = await chatBroker({
+    env: { JUDGE_TEST_KEY: "k-test" },
+    judgeClient: () => new FakeJudgeClient([JSON.stringify({ verdict: "hold", categories: ["private"], reason: "test", redactions: [] })]),
+    link: ({ core, hooks, send }) => {
+      linkSend = send
+      return startBridge({ core, onRemote: hooks, url: "https://hub.invalid", token: null, machine: "desk" })
+    },
+  })
+  const { human, item } = await localIssue(broker)
+  if (held) writeFileSync(broker.policyFile, JSON.stringify({ rules: [], judge: { mode: "enforce", model: MODEL, boundaries: [{}] } }))
+  const ask = () =>
+    human.request<{ ask: { id: string }; message: string | null; held?: boolean }>("obj_ask", { item: item.id, text: "A or B?", client_id: "ask-1" })
+  const release = () => human.request<SendResult>("hold_release", { id: broker.judge.holds()[0]!.id })
+  const requests = () => db.query("SELECT id FROM messages WHERE kind = 'request'").all()
+  const open = () => db.query("SELECT message, comment, target FROM obj_asks").all()
+  return { broker, core: broker.core, source, db, logs, item, ask, release, requests, open, linkSend }
+}
+
+for (const path of ["direct", "released", "tag-only hold", "legacy hold"]) {
+  test(`an immediate reply answers the local ask exactly once (${path})`, async () => {
+    const held = path !== "direct"
+    const { core, source, db, item, ask, release, open } = await localAsk(held)
+    const send = core.send.bind(core)
+    let tag: unknown
+    core.send = (from, params, origin) => {
+      const sent = send(from, params, origin)
+      if (params.kind === "request") {
+        tag = db.query("SELECT via, json_extract(obj, '$.item') AS item FROM messages WHERE id = ?").get(sent.id)
+        send(source, { to: core.addressOf(from), kind: "reply", reply_to: sent.id, body: "B" })
+      }
+      return sent
+    }
+    const result = await ask()
+    if (held) {
+      expect(result.held).toBe(true)
+      db.exec("UPDATE obj_items SET agent = NULL, last_agent = NULL")
+      if (path === "legacy hold") db.exec("UPDATE judge_holds SET origin = json_remove(origin, '$.obj')")
+      else if (path === "tag-only hold") db.exec("UPDATE judge_holds SET origin = json_remove(origin, '$.obj.comment', '$.obj.to')")
+      else db.exec("DELETE FROM obj_host_state WHERE key LIKE 'hold:%'")
+      await release()
+    }
+    expect(db.query("SELECT body, reply_to FROM obj_comments WHERE kind = 'answer'").all()).toEqual([{ body: "B", reply_to: result.ask.id }])
+    expect(db.query("SELECT id FROM obj_events WHERE type = 'answered'").all()).toHaveLength(1)
+    expect(open()).toEqual([])
+    expect(tag).toEqual({ via: "local/#obj.scp.1", item: item.id })
+  })
+}
+
+for (const held of [false, true]) {
+  test(`a failed local ask insert rolls back the ${held ? "release" : "send"} and allows a retry`, async () => {
+    const { broker, core, source, db, ask, release, requests, open } = await localAsk(held)
+    if (held) expect((await ask()).held).toBe(true)
+    const wakesRoot = core.wakesRoot.bind(core)
+    let wakes = 0
+    core.wakesRoot = (endpoint) => {
+      if (endpoint === source) wakes++
+      return wakesRoot(endpoint)
+    }
+    const deliveries = () => db.query("SELECT message_id FROM deliveries WHERE endpoint = ?").all(source)
+    const before = deliveries()
+    db.exec("CREATE TRIGGER no_ask BEFORE INSERT ON obj_asks BEGIN SELECT RAISE(FAIL, 'ask unavailable'); END")
+    const failure = held ? await release().catch((error: unknown) => error) : await ask()
+    expect(requests()).toEqual([])
+    expect(deliveries()).toEqual(before)
+    expect(wakes).toBe(0)
+    expect(open()).toEqual([])
+    expect(failure).toMatchObject(held ? { code: "unavailable" } : { message: null, pending: false, error: "unavailable" })
+    if (held) expect(broker.judge.holds()[0]!.state).toBe("held")
+    db.exec("DROP TRIGGER no_ask")
+    const message = held ? (await release()).id : (await ask()).message
+    expect(message).toBeString()
+    expect(requests()).toEqual([{ id: message }])
+    expect(open()).toEqual([{ message, target: source, comment: expect.any(String) }])
+    expect(deliveries()).toContainEqual({ message_id: message })
+    expect(wakes).toBe(1)
+  })
+}
+
+test("a local ask hold and its compatibility record commit together", async () => {
+  const { broker, core, source, db, ask, item } = await localAsk(true)
+  db.exec("CREATE TRIGGER no_side BEFORE INSERT ON obj_host_state WHEN NEW.key LIKE 'hold:%' BEGIN SELECT RAISE(FAIL, 'hold unavailable'); END")
+  expect(await ask()).toMatchObject({ message: null, error: "unavailable" })
+  expect(broker.judge.holds()).toEqual([])
+  db.exec("DROP TRIGGER no_side")
+  const result = await ask()
+  expect(result.held).toBe(true)
+  const id = broker.judge.holds()[0]!.id
+  const saved = JSON.parse(core.objState(`hold:${id}`)!)
+  expect(saved).toEqual({
+    comment: result.ask.id,
+    to: source,
+    via: "local/#obj.scp.1",
+    obj: { space: "local/scp", item: item.id, seq: expect.any(Number), type: "asked" },
+  })
+  const row = db.query("SELECT origin FROM judge_holds WHERE id = ?").get(id) as { origin: string }
+  expect(JSON.parse(row.origin).obj).toEqual(saved)
+})
+
+for (const step of ["bridge notification", "wake", "judge bookkeeping", "outbox flush"]) {
+  test(`a local ask keeps the committed id and replays it after a failed ${step}`, async () => {
+    const { broker, core, ask, requests, open, logs } = await localAsk()
+    const fail = (): never => {
+      throw new Error("unavailable")
+    }
+    if (step === "bridge notification") broker.bridge!.local = fail
+    if (step === "wake") core.wakesRoot = fail
+    if (step === "judge bookkeeping") {
+      const judge = broker.judge.send.bind(broker.judge)
+      broker.judge.send = async (...args) => {
+        await judge(...args)
+        return fail()
+      }
+    }
+    if (step === "outbox flush") {
+      const take = core.takeObjOutbox.bind(core)
+      core.takeObjOutbox = () => {
+        core.takeObjOutbox = take
+        return fail()
+      }
+    }
+    const sent = await ask()
+    expect(sent.message).toBeString()
+    expect(await ask()).toEqual(sent)
+    expect(requests()).toEqual([{ id: sent.message }])
+    expect(open()).toMatchObject([{ message: sent.message, comment: sent.ask.id }])
+    expect(logs).toContainEqual(expect.stringContaining("Objectives ask"))
+  })
+}
+
+test("a failed judge receipt leaves a local ask released with the original held result", async () => {
+  const { broker, db, ask, release, requests, open } = await localAsk(true)
+  const held = await ask()
+  db.exec("CREATE TRIGGER no_receipt BEFORE INSERT ON judge_sent BEGIN SELECT RAISE(FAIL, 'receipt unavailable'); END")
+  const sent = await release()
+  expect(broker.judge.holds()[0]!.state).toBe("released")
+  expect(await ask()).toEqual(held)
+  expect(requests()).toEqual([{ id: sent.id }])
+  expect(open()).toMatchObject([{ message: sent.id, comment: held.ask.id }])
+})
+
+test("a duplicate legacy release registers the saved ask even if the override audit fails", async () => {
+  const { core, source, db, ask, release, requests, open } = await localAsk(true)
+  const held = await ask()
+  db.exec("UPDATE judge_holds SET origin = json_remove(origin, '$.obj')")
+  const row = db.query("SELECT id, from_ep, params FROM judge_holds").get() as { id: string; from_ep: string; params: string }
+  const sent = core.send(row.from_ep, JSON.parse(row.params) as SendParams, { objectives: true })
+  expect(open()).toEqual([])
+  db.exec("CREATE TRIGGER no_audit BEFORE INSERT ON audit WHEN NEW.event = 'judge_override' BEGIN SELECT RAISE(FAIL, 'audit unavailable'); END")
+  expect(await release()).toMatchObject({ id: sent.id, duplicate: true })
+  expect(requests()).toEqual([{ id: sent.id }])
+  expect(db.query("SELECT via, json_extract(obj, '$.type') AS type FROM messages WHERE id = ?").get(sent.id)).toEqual({
+    via: "local/#obj.scp.1",
+    type: "asked",
+  })
+  expect(open()).toEqual([{ message: sent.id, comment: held.ask.id, target: source }])
+  expect(core.objState(`hold:${row.id}`)).toBe("")
+})
+
+test("a forwarded local ask keeps the trusted tag through judging and registers it only after forwarding", async () => {
+  const { broker, core, source, item, ask, open, requests, db } = await localAsk()
+  core.isRemote = () => true
+  const judge = broker.judge.send.bind(broker.judge)
+  let trusted: unknown
+  broker.judge.send = (from, params, origin, deliver) => {
+    trusted = origin.obj
+    return judge(from, params, origin, deliver)
+  }
+  const calls: unknown[] = []
+  broker.bridge!.forward = async (from, params, origin) => {
+    calls.push({ params, origin, open: open() })
+    const sent = { id: "msg_remote", thread: params.thread!, hop: 0, deliveries: [] }
+    core.recordForward(from, params, sent, origin)
+    return sent
+  }
+  const result = await ask()
+  expect(result.message).toBe("msg_remote")
+  expect(calls).toHaveLength(1)
+  expect(calls[0]).toMatchObject({ params: { kind: "request" }, open: [] })
+  expect(calls[0]).not.toHaveProperty("params.obj")
+  expect(calls[0]).not.toHaveProperty("origin.obj")
+  expect(calls[0]).not.toHaveProperty("origin.objectives")
+  expect(requests()).toEqual([{ id: result.message }])
+  const row = db.query("SELECT via, obj FROM messages WHERE id = ?").get(result.message) as { via: string; obj: string }
+  expect(row.via).toBe("local/#obj.scp.1")
+  expect(JSON.parse(row.obj)).toMatchObject({ item: item.id, type: "asked" })
+  expect(open()).toEqual([{ message: result.message, comment: result.ask.id, target: source }])
+  expect(trusted).toMatchObject({ comment: result.ask.id, to: source, via: "local/#obj.scp.1", obj: { item: item.id } })
+})
+
+test("a forwarded ask keeps its message id when local registration fails", async () => {
+  const { broker, core, db, ask, logs } = await localAsk()
+  core.isRemote = () => true
+  let forwards = 0
+  broker.bridge!.forward = async (from, params, origin) => {
+    const sent = { id: `msg_remote_${++forwards}`, thread: params.thread!, hop: 0, deliveries: [] }
+    core.recordForward(from, params, sent, origin)
+    return sent
+  }
+  db.exec("CREATE TRIGGER no_ask BEFORE INSERT ON obj_asks BEGIN SELECT RAISE(FAIL, 'ask unavailable'); END")
+  const sent = await ask()
+  expect(sent.message).toBe("msg_remote_1")
+  expect(logs).toContainEqual(expect.stringContaining("Objectives ask bookkeeping failed"))
+  db.exec("DROP TRIGGER no_ask")
+  expect(await ask()).toEqual(sent)
+  expect(forwards).toBe(1)
+})
+
+test("a link send cannot supply Objectives metadata to the judge or tag a message", async () => {
+  const { broker, core, db, linkSend } = await localAsk()
+  const judge = broker.judge.send.bind(broker.judge)
+  let seen: unknown
+  broker.judge.send = (from, params, origin, deliver) => {
+    seen = origin
+    return judge(from, params, origin, deliver)
+  }
+  const origin = { tty: true, objectives: true, obj: { via: "local/#obj.scp.1", obj: {}, comment: "fake" } }
+  const sent = await linkSend(core.humanId(), { to: "local/lead", body: "hello" }, origin)
+  expect(seen).toEqual({ tty: true })
+  expect(db.query("SELECT via, obj FROM messages WHERE id = ?").get(sent.id)).toEqual({ via: null, obj: null })
+})
+
 test("a retry of an ask whose send is still being judged is refused until that send ends, never answered with the unsent result", async () => {
   const root = mkdtempSync(join(tmpdir(), "relay-obj-send-"))
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
@@ -405,6 +628,8 @@ for (const held of [false, true]) {
     db.exec(`
       CREATE TRIGGER require_tag BEFORE INSERT ON messages WHEN NEW.kind = 'request' AND (NEW.obj IS NULL OR NEW.via IS NULL)
       BEGIN SELECT RAISE(ABORT, 'missing tag'); END;
+      CREATE TRIGGER no_retag BEFORE UPDATE OF obj, via ON messages WHEN OLD.kind = 'request'
+      BEGIN SELECT RAISE(ABORT, 'second tag'); END;
     `)
     const ask = await send()
     let id = ask.message
@@ -451,6 +676,7 @@ for (const legacy of [false, true]) {
     await human.request("obj_ask", { item: item.id, text: "A or B?" })
     const id = broker.judge.holds()[0]!.id
     if (legacy) db.query("UPDATE judge_holds SET origin = json_remove(origin, '$.obj') WHERE id = ?").run(id)
+    else db.query("UPDATE judge_holds SET origin = json_remove(origin, '$.obj.comment', '$.obj.to') WHERE id = ?").run(id)
     db.query("DELETE FROM obj_host_state WHERE key = ?").run(`hold:${id}`)
     await expect(human.request("hold_release", { id })).rejects.toThrow("this hold can only be refused because its Objectives record is missing")
     expect(db.query("SELECT id FROM messages WHERE kind = 'request'").all()).toEqual([])
