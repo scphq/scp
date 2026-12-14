@@ -540,7 +540,7 @@ test("a forwarded ask keeps its hold when the side record fails", async () => {
 })
 
 test("a local ask keeps its hold when reporting the hold fails", async () => {
-  const { broker, core, ask } = await localAsk(true)
+  const { broker, core, db, ask, logs } = await localAsk(true)
   spyOn(core.objectives, "askSent").mockImplementationOnce(() => {
     throw new Error("storage failure")
   })
@@ -548,7 +548,10 @@ test("a local ask keeps its hold when reporting the hold fails", async () => {
   expect(sent).toMatchObject({ held: true, message: null, pending: false })
   expect(await ask()).toEqual(sent)
   expect(broker.judge.holds()).toHaveLength(1)
-  expect(JSON.parse(core.objState(`hold:${broker.judge.holds()[0]!.id}`)!)).toMatchObject({ comment: sent.ask.id })
+  const id = broker.judge.holds()[0]!.id
+  expect(JSON.parse(core.objState(`hold:${id}`)!)).toMatchObject({ comment: sent.ask.id })
+  expect(db.query("SELECT error FROM obj_comments WHERE id = ?").get(sent.ask.id)).toEqual({ error: null })
+  expect(logs).toContainEqual(expect.stringContaining(`Objectives hold marker failed for comment ${sent.ask.id} hold:${id}`))
 })
 
 test("a forwarded ask keeps its message id when local registration fails", async () => {

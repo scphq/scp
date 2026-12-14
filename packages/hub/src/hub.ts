@@ -2879,9 +2879,7 @@ export class RelayHub {
       } catch (error) {
         this.deps.log?.("relay_obj_bookkeeping_failed", {
           account: this.account,
-          method,
           step,
-          id: sent.id,
           hold: hold.hold_id,
           comment: spec.comment,
           error: error instanceof Error ? error.name : "error",

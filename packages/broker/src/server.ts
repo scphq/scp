@@ -2414,13 +2414,6 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           failed("hold record", `hold:${hold}`, error)
         }
       }
-      const report = async (step: string, sent: SendResult, write: () => Promise<unknown> | undefined) => {
-        try {
-          await write()
-        } catch (error) {
-          failed(step, sent.held ? `hold:${sent.held.hold_id}` : `message ${sent.id}`, error)
-        }
-      }
       try {
         if (objProvider && !spec.to) throw new RelayError("unavailable", "the provider omitted the ask target")
         if (!spec.address) throw new RelayError("not_found", "the item's agent is gone")
@@ -2432,14 +2425,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           sent = await send({ to: spec.address, body: spec.text, thread: spec.thread, kind: "request" })
           if (sent.held) {
             if (sent.held.side !== "local") saveHold(sent.held.hold_id, tag)
-          } else if (!origin.recordedAsk) {
-            await report("ask registration", sent, () => registerAsk(sent.id, () => sink.askSent(tag.comment, { message: sent.id, to: tag.to })))
-          }
+          } else if (!origin.recordedAsk) await registerAsk(sent.id, () => sink.askSent(spec.comment!, { message: sent.id, to: spec.to }))
         } finally {
           if (attempt) objAttempts.delete(attempt)
         }
         if (sent.held) {
-          await report("hold marker", sent, () => sink.askSent(tag.comment, { error: "held" }))
+          try {
+            await sink.askSent(tag.comment, { error: "held" })
+          } catch (error) {
+            failed("hold marker", `hold:${sent.held.hold_id}`, error)
+          }
           final = { ...out, message: null, pending: false, held: true }
         } else final = { ...out, message: sent.id }
       } catch (error) {

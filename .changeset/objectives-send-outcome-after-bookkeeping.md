@@ -3,4 +3,4 @@
 "@scp-dev/hub": patch
 ---
 
-The broker and hub preserve the result of a held or delivered Objectives ask if bookkeeping fails after the send. Retrying with the same `client_id` returns that result without sending again.
+On both the broker and hub, a held Objectives ask keeps its held result if bookkeeping fails after the hold. Retrying with the same `client_id` returns that result without placing a second hold.
