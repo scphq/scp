@@ -515,7 +515,7 @@ describe("relay setup", () => {
     expect(existsSync(kimiConfig)).toBe(false)
   })
 
-  function rewriteKimi(f: Fixture, afterPlan: () => void) {
+  function rewriteKimi(f: Fixture, afterPlan?: () => void) {
     const bin = join(f.home, "new", "swarm")
     put(bin, "#!/bin/sh\n", 0o755)
     const code = relaySetup(
@@ -525,7 +525,7 @@ describe("relay setup", () => {
         cwd: join(f.home, "work"),
         run: fakeRun(f),
         out: (line) => {
-          if (line === "kimi:") afterPlan()
+          if (line === "kimi:") afterPlan?.()
         },
       },
     )
@@ -548,6 +548,26 @@ describe("relay setup", () => {
       expect(setup(f, { ...options, undo: true }).code).toBe(0)
       expect([existsSync(kimi), existsSync(kimiConfig)]).toEqual([false, false])
     }
+  })
+
+  test("Kimi undo keeps files setup created when the user edited them and setup ran again", () => {
+    const f = fixture()
+    const { kimi, kimiConfig } = f.files
+    const options = { harness: "kimi", write: true }
+    rmSync(kimiConfig)
+    expect(setup(f, options).code).toBe(0)
+    const other = { command: "mine" }
+    const user = 'default_model = "k"\n'
+    writeFileSync(kimi, JSON.stringify({ mcpServers: { ...readJson(kimi).mcpServers, other } }))
+    writeFileSync(kimiConfig, user + readFileSync(kimiConfig, "utf8"))
+    rewriteKimi(f)
+    expect(readJson(manifestFile(f.env)).added).toEqual([
+      { harness: "kimi", kind: "mcp", file: kimi, created: "file" },
+      { harness: "kimi", kind: "hooks", file: kimiConfig, created: "file" },
+    ])
+    expect(setup(f, { ...options, undo: true }).code).toBe(0)
+    expect(readJson(kimi)).toEqual({ mcpServers: { other } })
+    expect(readFileSync(kimiConfig, "utf8")).toBe(user)
   })
 
   test("Kimi undo keeps files the user replaced after setup planned a rewrite", () => {

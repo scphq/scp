@@ -2104,6 +2104,39 @@ mod kimi_tests {
     }
 
     #[test]
+    fn kimi_undo_keeps_files_setup_created_when_the_user_edited_them_and_setup_ran_again() {
+        let (mut ctx, mcp, hooks) = scratch();
+        install(&mut ctx);
+        let mut config = read_json(&mcp).unwrap().unwrap();
+        let mut servers = config.get("mcpServers").unwrap().clone();
+        servers.set("other", Json::object(vec![("command", Json::str("mine"))]));
+        config.set("mcpServers", servers);
+        fs::write(&mcp, config.compact()).unwrap();
+        let user = "default_model = \"k\"\n";
+        fs::write(&hooks, format!("{user}{}", read_text(&hooks).unwrap())).unwrap();
+
+        ctx.block_stop = true;
+        let rewrite = install_plan(&ctx, "/new/swarm");
+        apply(&mut ctx, rewrite);
+        assert!(read_text(&mcp).unwrap().contains("/new/swarm"));
+        assert!(read_text(&hooks).unwrap().contains(BLOCK_STOP));
+        assert_eq!(ctx.added.len(), 2);
+        for file in [mcp.as_str(), hooks.as_str()] {
+            let item = ctx.added.iter().find(|i| item_file(i) == file).unwrap();
+            assert_eq!(item.get("created").and_then(Json::as_str), Some("file"));
+        }
+
+        let plan = undo(&ctx);
+        apply(&mut ctx, plan);
+        assert_eq!(
+            read_json(&mcp).unwrap().unwrap().compact(),
+            r#"{"mcpServers":{"other":{"command":"mine"}}}"#
+        );
+        assert_eq!(read_text(&hooks).unwrap(), user);
+        fs::remove_dir_all(ctx.cwd).unwrap();
+    }
+
+    #[test]
     fn kimi_undo_keeps_files_the_user_replaced_after_setup_planned_a_rewrite() {
         let (mut ctx, mcp, hooks) = scratch();
         install(&mut ctx);
