@@ -421,15 +421,15 @@ pub fn json_edit(
     let file = file.to_owned();
     Ok(Some(JsonEdit {
         remove: matches!(planned, JsonChange::Remove),
-        apply: Box::new(move || {
-            match edited_json(&file, &edit, remove_if.as_ref())? {
+        apply: Box::new(
+            move || match edited_json(&file, &edit, remove_if.as_ref())? {
                 Some(JsonChange::Remove) => remove_with_backup(&resolved(&file)?, now_s),
                 Some(JsonChange::Write(text)) => {
                     write_file(&file, &text, now_s, WriteOptions::default())
                 }
                 None => Ok(None),
-            }
-        }),
+            },
+        ),
     }))
 }
 
