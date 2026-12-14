@@ -14,7 +14,7 @@ use scp_cli::Fail;
 use scp_mcp::client::Client;
 use scp_mcp::ps::Env;
 use scp_meta::app::{Connect, Ended, Operator, Pace, Refused};
-use scp_meta::model::{Approvals, Model, Start};
+use scp_meta::model::{Approvals, Model, SETTLE_MS, Start};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -973,7 +973,7 @@ fn a_request_answered_elsewhere_or_expired_leaves_the_dock() {
 }
 
 #[test]
-fn the_request_typed_for_leaving_holds_the_keys_until_a_move() {
+fn the_request_typed_for_leaving_holds_the_keys_until_one_that_types_nothing() {
     let relay = Relay::start(Limits::default(), None);
     local(async {
         let lead = relay.agent("lead", "claude-code", None).await;
@@ -1066,11 +1066,17 @@ async fn permission(socket: PathBuf, home: PathBuf, input: Value) -> String {
     ran["stdout"].as_str().unwrap_or_default().to_owned()
 }
 
+/// a wait past the answer keys' delay
+fn settled() -> Duration {
+    Duration::from_millis(SETTLE_MS + 150)
+}
+
 const ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
 const DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this in swarm meta."}}}"#;
 
 #[test]
-fn a_permission_prompt_shows_whole_and_only_then_the_allow_key_answers_it_once() {
+fn a_permission_prompt_opened_for_review_shows_whole_and_only_then_and_after_a_delay_the_allow_key_answers_it_once()
+ {
     let relay = Relay::start(Limits::default(), None);
     local(async {
         let env = Env::from([
@@ -1097,6 +1103,10 @@ fn a_permission_prompt_shows_whole_and_only_then_the_allow_key_answers_it_once()
         meta.type_line("ad");
         meta.shows(&["│> ad"]).await;
         meta.press(KeyCode::Tab);
+        meta.shows(&["Enter opens it for review"]).await;
+        meta.press(KeyCode::Char('a'));
+        meta.press(KeyCode::Enter);
+        meta.press(KeyCode::Char('a'));
         let screen = meta
             .shows(&[
                 "local/lead (",
@@ -1105,16 +1115,15 @@ fn a_permission_prompt_shows_whole_and_only_then_the_allow_key_answers_it_once()
                 "clean \\u{202E}up",
                 "(end of the operation)",
                 "a allows it once, d denies it",
+                "a came too soon after the prompt changed on screen",
             ])
             .await;
         assert!(!screen.contains('\u{202e}'), "{screen}");
-        meta.press(KeyCode::Char('a'));
-        meta.shows(&["did not pick"]).await;
         assert!(
             !asked.is_finished(),
-            "a prompt that took the selection by itself"
+            "a typed before the review, and one queued behind the Enter that opened it"
         );
-        meta.press(KeyCode::Down);
+        tokio::time::sleep(settled()).await;
         meta.press(KeyCode::Char('a'));
         assert_eq!(asked.await.unwrap(), ALLOW);
         meta.shows(&[
@@ -1131,16 +1140,17 @@ fn a_permission_prompt_shows_whole_and_only_then_the_allow_key_answers_it_once()
         ));
         meta.shows(&["1 lead asks to run Bash"]).await;
         meta.press(KeyCode::Tab);
-        meta.shows(&["an arrow key picks it", "\"step 0\""]).await;
+        meta.press(KeyCode::Enter);
+        meta.shows(&["PgDn to its end", "\"step 0\""]).await;
+        tokio::time::sleep(settled()).await;
         meta.press(KeyCode::Char('a'));
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!asked.is_finished(), "a part of it is still below");
-        meta.shows(&["1 lead asks to run Bash", "lows it once"])
-            .await;
         for _ in 0..12 {
             meta.press(KeyCode::PageDown);
         }
         meta.shows(&["\"step 39\"", "(end of the operation)"]).await;
+        tokio::time::sleep(settled()).await;
         meta.press(KeyCode::Char('a'));
         assert_eq!(asked.await.unwrap(), ALLOW);
         meta.shows(&["needs you (0)"]).await;
@@ -1152,8 +1162,9 @@ fn a_permission_prompt_shows_whole_and_only_then_the_allow_key_answers_it_once()
         ));
         meta.shows(&["1 lead asks to run Bash"]).await;
         meta.press(KeyCode::Tab);
+        meta.press(KeyCode::Enter);
         meta.shows(&["git push --force"]).await;
-        meta.press(KeyCode::Down);
+        tokio::time::sleep(settled()).await;
         meta.press(KeyCode::Char('d'));
         assert_eq!(asked.await.unwrap(), DENY);
         meta.shows(&["the broker accepted your deny of Bash for local/lead"])

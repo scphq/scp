@@ -15,8 +15,11 @@ use unicode_width::UnicodeWidthStr;
 
 /// the most requests the dock lists at once
 const DOCK_ROWS: usize = 4;
+/// the fewest columns a reviewed operation's input gets after its gutter: a narrower dock shows none of it and counts none of it read
+pub const READABLE: usize = 24;
 
-pub fn draw(frame: &mut Frame, model: &mut Model) {
+/// the screen at `now` on the app's clock (ms), which the reading of a reviewed prompt is timed by
+pub fn draw(frame: &mut Frame, model: &mut Model, now: u64) {
     let Some(orch) = model.orch_address().map(str::to_owned) else {
         return picker(frame, model);
     };
@@ -29,7 +32,7 @@ pub fn draw(frame: &mut Frame, model: &mut Model) {
     ])
     .areas(left);
     timeline(frame, main, model, &orch);
-    dock(frame, dock_area, model);
+    dock(frame, dock_area, model, now);
     prompt(frame, input, model, &orch);
     fleet(frame, right, model, &orch);
 }
@@ -370,12 +373,13 @@ fn operation(prompt: &Prompt, width: usize) -> Vec<String> {
     lines
 }
 
-/// the dock's rows, and with the dock focused the selected request or prompt whole, within what leaves the timeline three rows
+/// the dock's rows, and with the dock focused the selected request or reviewed prompt whole, within what leaves the timeline three
+/// rows
 fn dock_height(model: &Model, left: Rect) -> u16 {
     let rows = model.dock_ids().len().min(DOCK_ROWS) + 3;
     let room = (left.height as usize).saturating_sub(6).max(rows);
     let width = left.width.saturating_sub(2) as usize;
-    let whole = match (model.selected(), model.prompt_at()) {
+    let whole = match (model.selected(), model.reviewed()) {
         _ if model.focus != Focus::Dock => 0,
         (Some(ask), _) => asked(ask, width, room).len(),
         (_, Some(prompt)) => operation(prompt, width).len(),
@@ -384,8 +388,9 @@ fn dock_height(model: &Model, left: Rect) -> u16 {
     (rows + whole).min(room) as u16
 }
 
-/// the dock: a row per request and a hint; focused, the selected request whole, which takes the room first when rows are few
-fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
+/// the dock: a row per request and a hint; focused, the selected request or the reviewed prompt whole, which takes the room first
+/// when rows are few
+fn dock(frame: &mut Frame, area: Rect, model: &mut Model, now: u64) {
     let (width, height) = inner(area);
     let focused = model.focus == Focus::Dock;
     let ids = model.dock_ids();
@@ -415,7 +420,8 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
     };
     let skip = at.saturating_sub(DOCK_ROWS - 1);
     let mut rows: Vec<Line> = (0..ids.len()).skip(skip).take(DOCK_ROWS).map(row).collect();
-    let prompt = model.prompt_at().filter(|_| focused).cloned();
+    let prompt = model.reviewed().filter(|_| focused).cloned();
+    let readable = width >= READABLE + 2;
     // reading starts over at the top whenever the operation is laid out anew
     if let Some(prompt) = &prompt
         && model
@@ -426,32 +432,32 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
         model.read = Some(Read {
             id: prompt.id.clone(),
             width,
+            since: now,
             upto: 0,
-            whole: false,
+            whole: None,
         });
         model.dock_scroll = 0;
     }
-    let picked = prompt
-        .as_ref()
-        .is_some_and(|p| model.chosen.as_deref() == Some(p.id.as_str()));
-    let seen = model.read.as_ref().is_some_and(|r| r.whole);
+    let seen = model.read.as_ref().is_some_and(|r| r.whole.is_some());
     let mut hint = match (ids.is_empty(), focused) {
         (true, _) => Some("nothing waiting"),
-        (false, true) if prompt.is_some() && !picked => {
-            Some("  (an arrow key picks it; then a allows it once, d denies it)")
+        (false, true) if prompt.is_some() && !readable => {
+            Some("  (widen the terminal to review it; Esc leaves)")
         }
         (false, true) if prompt.is_some() && seen => {
-            Some("  (a allows it once, d denies it, PgUp/PgDn scroll)")
+            Some("  (a allows it once, d denies it, Esc leaves; PgUp/PgDn scroll)")
         }
         (false, true) if prompt.is_some() => {
-            Some("  (PgDn to its end, then a allows it once; d denies it)")
+            Some("  (PgDn to its end, then a allows it once; d denies it; Esc leaves)")
         }
+        (false, true) if model.prompt_at().is_some() => Some("  (Enter opens it for review)"),
         (false, true) => Some("  (type an answer, Enter sends, PgUp/PgDn scroll)"),
         (false, false) => Some("  (Tab to answer)"),
     };
     let mut body: Vec<Line> = Vec::new();
     let mut more = false;
     let whole = match &prompt {
+        Some(_) if !readable => None,
         Some(prompt) => Some(operation(prompt, width)),
         None => model
             .selected()
@@ -478,7 +484,9 @@ fn dock(frame: &mut Frame, area: Rect, model: &mut Model) {
             && model.dock_scroll <= read.upto
         {
             read.upto = read.upto.max(model.dock_scroll + room);
-            read.whole |= read.upto >= whole.len();
+            if read.whole.is_none() && read.upto >= whole.len() {
+                read.whole = Some(now);
+            }
         }
         body = whole
             .into_iter()
@@ -505,11 +513,12 @@ fn prompt(frame: &mut Frame, area: Rect, model: &Model, orch: &str) {
     let (width, _) = inner(area);
     let deciding = model.focus == Focus::Dock && model.prompt_at().is_some();
     let title = match model.selected().filter(|_| model.focus == Focus::Dock) {
-        _ if model.lost => {
-            "the request you were typing for left: Tab or an arrow picks where to type".into()
-        }
+        _ if model.lost => "the request you were typing for left: press Esc to go on".into(),
         _ if model.link.is_some() => "not connected: Enter sends nothing".into(),
-        _ if deciding => "a permission prompt: a allows it once, d denies it".into(),
+        _ if model.review.is_some() => {
+            "reviewing a permission prompt: a allows it once, d denies it, Esc leaves".into()
+        }
+        _ if deciding => "a permission prompt: Enter opens it for review".into(),
         Some(ask) => format!("reply to {}", ask.from),
         None => format!("to {}", name(orch)),
     };
@@ -649,14 +658,19 @@ fn picker(frame: &mut Frame, model: &mut Model) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Key, Start};
+    use crate::model::{Action, Key, SETTLE_MS, Start};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
 
     pub fn screen(model: &mut Model, width: u16, height: u16) -> Vec<String> {
+        screen_at(model, width, height, 0)
+    }
+
+    /// the screen drawn at `now` on the app's clock
+    fn screen_at(model: &mut Model, width: u16, height: u16, now: u64) -> Vec<String> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-        terminal.draw(|frame| draw(frame, model)).unwrap();
+        terminal.draw(|frame| draw(frame, model, now)).unwrap();
         let buffer = terminal.backend().buffer();
         buffer
             .content()
@@ -733,11 +747,11 @@ mod tests {
     fn an_open_thread_lists_its_chips_and_the_dock_takes_the_answer() {
         let mut model = model();
         ask(&mut model, 9, "m9", "local/lead", "squash or keep commits?");
-        model.key(Key::Tab);
-        model.key(Key::Tab);
-        model.key(Key::Up);
+        model.key(Key::Tab, 0);
+        model.key(Key::Tab, 0);
+        model.key(Key::Up, 0);
         screen(&mut model, 60, 20);
-        model.key(Key::Enter);
+        model.key(Key::Enter, 0);
         let lines = screen(&mut model, 60, 20);
         let at = lines
             .iter()
@@ -747,7 +761,7 @@ mod tests {
         for line in &lines[at + 1..at + 6] {
             assert!(line.starts_with("│   ◂ [cc] impl: message "), "{lines:#?}");
         }
-        model.key(Key::BackTab);
+        model.key(Key::BackTab, 0);
         model.drafts.insert("m9".into(), "squash".into());
         let lines = screen(&mut model, 60, 20);
         assert!(
@@ -781,7 +795,7 @@ mod tests {
             lines.iter().any(|l| l.starts_with("│1 rev: first line ")),
             "{lines:#?}"
         );
-        model.key(Key::Tab);
+        model.key(Key::Tab, 0);
         assert_eq!(model.focus, Focus::Dock);
         let lines = screen(&mut model, 60, 24);
         assert!(
@@ -794,15 +808,15 @@ mod tests {
         );
         assert!(!lines.iter().any(|l| l.contains("│line 30 ")), "{lines:#?}");
         for _ in 0..10 {
-            model.key(Key::PageDown);
+            model.key(Key::PageDown, 0);
         }
         let lines = screen(&mut model, 60, 24);
         assert!(lines.iter().any(|l| l.contains("│line 30 ")), "{lines:#?}");
         assert!(!lines.iter().any(|l| l.contains("↓ more")), "{lines:#?}");
 
-        model.key(Key::Esc);
-        model.key(Key::Tab);
-        model.key(Key::Tab);
+        model.key(Key::Esc, 0);
+        model.key(Key::Tab, 0);
+        model.key(Key::Tab, 0);
         assert_eq!(model.focus, Focus::Timeline);
         let lines = screen(&mut model, 60, 24);
         assert!(
@@ -816,7 +830,7 @@ mod tests {
             "{lines:#?}"
         );
         for _ in 0..40 {
-            model.key(Key::Down);
+            model.key(Key::Down, 0);
         }
         let lines = screen(&mut model, 60, 24);
         assert!(
@@ -841,7 +855,7 @@ mod tests {
                 &format!("question {n}\nline two\nline three"),
             );
         }
-        model.key(Key::Tab);
+        model.key(Key::Tab, 0);
         let lines = screen(&mut model, 60, 13);
         assert!(
             lines.iter().any(|l| l.contains("│local/rev asks:")),
@@ -883,7 +897,7 @@ mod tests {
         for (input, columns) in [("日本語", 6), ("❤️⚠️", 4)] {
             model.input = input.into();
             let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
-            terminal.draw(|frame| draw(frame, &mut model)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut model, 0)).unwrap();
             let cursor = terminal.get_cursor_position().unwrap();
             assert_eq!(cursor.x, 3 + columns, "{input}");
         }
@@ -895,10 +909,10 @@ mod tests {
             let mut model = model();
             ask(&mut model, 9, "m9", "local/lead", "a\nb\nc");
             screen(&mut model, width, height);
-            model.key(Key::Tab);
+            model.key(Key::Tab, 0);
             screen(&mut model, width, height);
-            model.key(Key::Tab);
-            model.key(Key::PageUp);
+            model.key(Key::Tab, 0);
+            model.key(Key::PageUp, 0);
             screen(&mut model, width, height);
             model.orch = None;
             screen(&mut model, width, height);
@@ -972,16 +986,25 @@ mod tests {
         );
     }
 
-    /// the model with approvals on and one permission prompt of `input` selected and chosen in the dock
+    /// the model with approvals on and one permission prompt of `input`, under review since 0
     fn prompted(input: serde_json::Value) -> Model {
         let mut model = model();
         model.approvals = Approvals::On;
         model.prompt(&json!({"id": "prm_1", "endpoint": {"id": "ep_lead", "address": "local/lead"}, "tool_name": "Bash", "tool_input": input}));
-        model.key(Key::Tab);
-        model.key(Key::Down);
-        model.key(Key::Up);
-        assert_eq!(model.chosen.as_deref(), Some("prm_1"));
+        model.key(Key::Tab, 0);
+        let lines = screen(&mut model, 100, 30).join("\n");
+        assert!(lines.contains("(Enter opens it for review)"), "{lines}");
+        assert!(
+            !lines.contains("rm -rf"),
+            "the operation shows in a review only: {lines}"
+        );
+        model.key(Key::Enter, 0);
+        assert_eq!(model.review.as_ref().map(|r| r.id.as_str()), Some("prm_1"));
         model
+    }
+
+    fn allowed(action: Option<Action>) -> bool {
+        matches!(action, Some(Action::Permission { allow: true, .. }))
     }
 
     #[test]
@@ -996,15 +1019,15 @@ mod tests {
             })
             .collect();
         let mut model = prompted(json!({"command": "run", "steps": steps}));
-        let whole = |model: &Model| model.read.as_ref().is_some_and(|r| r.whole);
+        let whole = |model: &Model| model.read.as_ref().is_some_and(|r| r.whole.is_some());
         let lines = screen(&mut model, 60, 30).join("\n");
         assert!(lines.contains("\"step 0\""), "{lines}");
-        model.key(Key::PageDown);
+        model.key(Key::PageDown, 0);
         screen(&mut model, 60, 30);
-        model.key(Key::PageDown);
+        model.key(Key::PageDown, 0);
         screen(&mut model, 60, 30);
         assert!(model.dock_scroll > 0 && !whole(&model));
-        let lines = screen(&mut model, 120, 30).join("\n");
+        let lines = screen_at(&mut model, 120, 30, 5_000).join("\n");
         assert_eq!(model.dock_scroll, 0, "a new width starts at the top");
         assert!(lines.contains("\"step 0\"") && !whole(&model), "{lines}");
         let mut middle = false;
@@ -1012,16 +1035,72 @@ mod tests {
             if whole(&model) {
                 break;
             }
-            model.key(Key::PageDown);
-            middle |= screen(&mut model, 120, 30)
+            model.key(Key::PageDown, 5_000);
+            middle |= screen_at(&mut model, 120, 30, 5_000)
                 .join("\n")
                 .contains("MIDDLE-SEGMENT");
         }
         assert!(whole(&model) && middle, "read whole only past its middle");
-        assert!(matches!(
-            model.key(Key::Char('a')),
-            Some(crate::model::Action::Permission { allow: true, .. })
-        ));
+        assert_eq!(
+            model.key(Key::Char('a'), 5_000 + SETTLE_MS - 1),
+            None,
+            "the new width restarted the delay"
+        );
+        assert!(allowed(model.key(Key::Char('a'), 5_000 + SETTLE_MS)));
+    }
+
+    /// the dock alone, `width` columns wide, drawn at `now`
+    fn docked(model: &mut Model, width: u16, now: u64) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal
+            .draw(|frame| dock(frame, frame.area(), model, now))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = buffer.content().chunks(width.max(1) as usize);
+        let rows = rows.map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>());
+        rows.collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn a_dock_too_narrow_to_read_shows_none_of_the_input_and_counts_none_of_it_read() {
+        for inner in [0, 1, 2, 3, READABLE + 1] {
+            let mut model = prompted(json!({"command": "rm -rf build"}));
+            for now in [0, 1_000, 2_000] {
+                let lines = docked(&mut model, inner as u16 + 2, now);
+                assert!(
+                    !lines.contains("-rf") && !lines.contains("| "),
+                    "{inner}: {lines}"
+                );
+            }
+            assert!(
+                model.read.as_ref().is_some_and(|r| r.whole.is_none()),
+                "{inner}"
+            );
+            assert_eq!(model.key(Key::Char('a'), 5_000), None, "{inner}");
+            assert_eq!(
+                model.key(Key::Char('d'), 5_000),
+                Some(Action::Permission {
+                    id: "prm_1".into(),
+                    allow: false
+                }),
+                "a deny needs no reading"
+            );
+        }
+        let lines = docked(&mut prompted(json!({})), READABLE as u16 + 3, 0);
+        assert!(lines.contains("widen the terminal"), "{lines}");
+        let mut model = prompted(json!({"command": "rm -rf build"}));
+        let lines = docked(&mut model, READABLE as u16 + 4, 0);
+        assert!(lines.contains("| {") && lines.contains("rm -rf"), "{lines}");
+        assert_eq!(model.read.as_ref().and_then(|r| r.whole), Some(0));
+        assert!(allowed(model.key(Key::Char('a'), SETTLE_MS)));
+        for width in 0..8 {
+            let mut model = prompted(json!({"command": "rm -rf build"}));
+            screen(&mut model, width, 20);
+            assert!(
+                model.read.as_ref().is_none_or(|r| r.whole.is_none()),
+                "{width}"
+            );
+        }
     }
 
     #[test]

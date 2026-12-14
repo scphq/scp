@@ -382,7 +382,7 @@ impl Link {
         for out in &mut self.outbox {
             out.flying = false;
         }
-        model.link = Some("the relay broker closed the connection: reconnecting".into());
+        model.link_lost("the relay broker closed the connection: reconnecting".into());
         self.later();
     }
 
@@ -535,6 +535,9 @@ pub async fn run<B: Backend>(
     };
     let mut reconcile_at = Instant::now() + link.pace.reconcile;
     let mut quit_at: Option<Instant> = None;
+    // the clock that times a review, monotonic and in ms
+    let started = Instant::now();
+    let clock = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     // a quit draws once more, to say what it waits for, and then no more
     let mut farewell = false;
     loop {
@@ -546,9 +549,10 @@ pub async fn run<B: Backend>(
             link.push(What::Message(text), orch.id, params);
         }
         let draws = quit_at.is_none() || std::mem::take(&mut farewell);
+        let now = clock();
         if draws
             && signalled.load(Ordering::SeqCst) == 0
-            && let Err(error) = terminal.draw(|frame| render::draw(frame, model))
+            && let Err(error) = terminal.draw(|frame| render::draw(frame, model, now))
         {
             return ended(&mut link, model, Some(error.to_string()));
         }
@@ -618,7 +622,12 @@ pub async fn run<B: Backend>(
                         None
                     }
                     Some(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-                        key_of(key).and_then(|key| model.key(key))
+                        key_of(key).and_then(|key| model.key(key, clock()))
+                    }
+                    // a resize reads a reviewed prompt again from its top, which restarts the answer keys' delay
+                    Some(Event::Resize(..)) => {
+                        model.read = None;
+                        None
                     }
                     Some(_) => None,
                 };
