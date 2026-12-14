@@ -236,6 +236,7 @@ const TICKET_HOLD_S = 180
 const OWNERSHIP_MS = 2_000
 /** time for accepted requests to settle before the output drain */
 const PENDING_GRACE_MS = 2_000
+const ASK_REGISTRATION_WAIT_MS = 250
 /** superseded tool surfaces the broker keeps refusing, newest kept */
 const SUPERSEDED_KEPT = 1024
 const INSTANCE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
@@ -432,8 +433,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const objProvider = options.objectivesProvider
   /** Keyed asks and turns in progress, by caller and client_id. */
   const objSending = new Set<string>()
-  /** First attempts have no host job until they need a retry. */
+  /** Calls that can block session repair before a host job exists. */
   const objAttempts = new Set<{ method: string; payload: Record<string, unknown> }>()
+  const registrationWaiters = new Map<string, { promise: Promise<void>; done: () => void }>()
   /** whether the broker serves objectives now: its own engine, or an external provider that answered its capabilities */
   let objServed = !objProvider?.start
   const providerTarget = objProvider
@@ -1895,12 +1897,11 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         try {
           const released = await judge.release(id, { redacted: params.redacted === true, by: core.addressOf(me) }, (from, send, at) => {
             origin = at
-            if (at.objectives && (objProvider || !at.obj?.comment)) {
+            if (at.objectives && (!at.obj?.comment || (objProvider && !at.obj.to))) {
               const saved = objHold(id)
               if (!saved) throw new RelayError("unavailable", "this hold can only be refused because its Objectives record is missing")
               if ("comment" in saved) at.obj = saved
             }
-            if (objProvider && at.obj?.comment) at.obj = { via: at.obj.via, obj: at.obj.obj }
             if (!objProvider && at.obj) attempt = askAttempt(at.obj)
             return deliver(from, send, at)
           })
@@ -2190,10 +2191,12 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
     }
     if (obj && send.kind === "request" && !result.held) {
+      const { comment, to } = obj
+      const existing = remote || result.duplicate
       // The bridge has already sent the request even if local registration fails.
-      if (remote && obj.comment) at.recordedAsk = result.id
+      if (remote && comment) at.recordedAsk = result.id
       // A forward or an older broker can leave an existing request without its tag or ask.
-      if (remote || result.duplicate)
+      if (existing)
         db.transaction(() => {
           db.all(
             `UPDATE messages SET via = ?, obj = ? WHERE id = ? AND obj IS NULL AND via IS NULL`,
@@ -2201,9 +2204,19 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
             obj.obj ? JSON.stringify(obj.obj) : null,
             result.id,
           )
-          if (obj.comment) core.objectives.askSent(obj.comment, { message: result.id, to: obj.to })
+          if (!comment) return
+          if (objProvider) core.objDropAskErrors(comment)
+          else core.objectives.askSent(comment, { message: result.id, to })
         })
-      if (!remote && obj.comment) at.recordedAsk = result.id
+      if (!remote && comment) at.recordedAsk = result.id
+      if (objProvider && comment) {
+        // A held report still in flight must not put its retry back after release.
+        for (const attempt of objAttempts) {
+          if (attempt.method === "obj_ask_sent" && attempt.payload.comment === comment && attempt.payload.error) objAttempts.delete(attempt)
+        }
+        if (!existing) dispatchAsk(result.id)
+        else if (!core.objAskRegistering(result.id)) await registerAsk(result.id, () => objSink().askSent(comment, { message: result.id, to }))
+      }
     }
     if (!result.duplicate && !remote)
       judge.notifyAfterSend(!!at.recordedAsk, () =>
@@ -2392,15 +2405,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
     } else {
       try {
+        if (objProvider && !spec.to) throw new RelayError("unavailable", "the provider omitted the ask target")
         if (!spec.address) throw new RelayError("not_found", "the item's agent is gone")
         const tag = { comment: spec.comment!, to: spec.to!, via: spec.via ?? null, obj: spec.obj ?? null }
-        if (!objProvider) origin.obj = tag
+        origin.obj = tag
         const attempt = askAttempt(tag)
         let sent: SendResult
         try {
           sent = await send({ to: spec.address, body: spec.text, thread: spec.thread, kind: "request" })
           if (sent.held) {
-            if (objProvider || sent.held.side !== "local") core.objState(`hold:${sent.held.hold_id}`, JSON.stringify(tag))
+            if (sent.held.side !== "local") core.objState(`hold:${sent.held.hold_id}`, JSON.stringify(tag))
           } else if (!origin.recordedAsk) await registerAsk(sent.id, () => sink.askSent(spec.comment!, { message: sent.id, to: spec.to }))
         } finally {
           if (attempt) objAttempts.delete(attempt)
@@ -2421,6 +2435,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
     }
     sink.idemStore(caller, params.client_id, !objProvider && method === "obj_ask" && final.error === "unavailable" ? null : final)
+    if (objProvider && origin.recordedAsk) await registrationWaiters.get(origin.recordedAsk)?.promise
     return final
   }
 
@@ -2500,6 +2515,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       core.objState(`hold:${hold}`, "")
       objFlush()
     })
+    if (objProvider && origin?.recordedAsk) await registrationWaiters.get(origin.recordedAsk)?.promise
   }
 
   /** a hold refused or expired unreviewed: a chat turn it carried is taken back, and the hold is forgotten */
@@ -2511,7 +2527,21 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     core.objState(`hold:${hold}`, "")
   }
 
-  /** the asks whose registration with the provider is in flight, by message: a reply to one reports its answer after it */
+  /** Only the caller's wait expires. The queued registration continues to gate answers. */
+  function dispatchAsk(message: string): void {
+    if (closing) return
+    const { promise, resolve } = Promise.withResolvers<void>()
+    const done = () => {
+      clearTimeout(timer)
+      registrationWaiters.delete(message)
+      resolve()
+    }
+    const timer = setTimeout(done, ASK_REGISTRATION_WAIT_MS)
+    registrationWaiters.set(message, { promise, done })
+    void providerJobs()
+  }
+
+  /** Forwarded and duplicate sends have no new local transaction to queue the registration. */
   const asksRegistering = new Map<string, Promise<unknown>>()
 
   /** registers an ask's message; a reply that arrives meanwhile is reported once the registration is done */
@@ -2539,7 +2569,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       const answer = await provider.call(OBJ_SYSTEM, method, payload)
       if (method === "obj_grant_map" && typeof payload.endpoint === "string") await grantMapped(payload.endpoint, answer)
     } catch (error) {
-      if (closing || (error instanceof RelayError && error.code !== "unavailable") || !idemCurrent(method, payload)) return
+      if (closing || !objAttempts.has(attempt) || (error instanceof RelayError && error.code !== "unavailable") || !idemCurrent(method, payload)) return
       core.objJobAdd(method, payload, options.objectivesRetryMs)
     } finally {
       objAttempts.delete(attempt)
@@ -2675,6 +2705,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (closing) return
     for (const job of core.objJobsDue()) {
       if (closing) return
+      const payload = job.payload as Record<string, unknown>
       try {
         const finish = job.kind === "provider_idem_store" ? (job.payload as Finish) : null
         const change = finish && bindingChange(finish.target, finish.home)
@@ -2699,7 +2730,6 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           const message = String((job.payload as { message?: unknown }).message)
           if (asksRegistering.has(message) || core.objAskRegistering(message)) continue
         }
-        const payload = job.payload as Record<string, unknown>
         if (job.kind === "grant_recheck") {
           if (typeof payload.endpoint === "string" && typeof payload.item === "string") await checkGrant(payload.endpoint, { item: payload.item, job: job.id })
         } else if (idemCurrent(job.kind, payload)) {
@@ -2714,6 +2744,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           core.objProviderGrantDone(job.id, job.payload as ProviderGrant)
           providerJobsAgain = true
         } else core.objJobDone(job.id, retry, job.attempts, options.objectivesRetryMs)
+      } finally {
+        if (job.kind === "obj_ask_sent" && typeof payload?.message === "string") registrationWaiters.get(payload.message)?.done()
       }
     }
   }
@@ -2911,7 +2943,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         if ((method === "obj_ask" || method === "obj_chat_send") && out && typeof out === "object")
           out = await objSend(s, method, out, params, pcaller.principal)
       }
-      objFlush()
+      judge.notifyAfterSend(method === "obj_ask" && typeof out.message === "string", objFlush)
       const waitS = Math.min(Number(params.wait_s ?? 0) || 0, LIMITS.waitMaxS)
       if (waitS > 0 && method === "obj_ask" && out.pending && typeof out.message === "string") {
         const ask = out.ask as { id: string; item: string }
@@ -3833,6 +3865,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (stopping) return stopping
     stopping = (async () => {
       closing = true
+      for (const waiter of registrationWaiters.values()) waiter.done()
       launches.close()
       try {
         stopProviderFrames?.()
