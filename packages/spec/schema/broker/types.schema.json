@@ -417,6 +417,9 @@
             }
           ]
         },
+        "hook_note": {
+          "const": "no_hook_reported"
+        },
         "wake_note": {
           "enum": [
             "split",

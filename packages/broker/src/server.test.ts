@@ -89,6 +89,7 @@ describe("broker", () => {
       "judge",
       "holds",
       "topics",
+      "first_tool_call",
       "objectives",
       "objectives.context",
       "objectives.chat",

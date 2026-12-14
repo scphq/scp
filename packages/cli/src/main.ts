@@ -23,6 +23,7 @@ import {
   type MessageReceipts,
   PREAMBLE,
   peerPresenceText,
+  hookNoteText,
   presenceText,
   reachLines,
   receiptLines,
@@ -744,6 +745,11 @@ function addressCell(e: EndpointView, me: EndpointView | null | undefined): stri
   return me && e.id === me.id ? `${e.address} (you)` : e.address
 }
 
+function listedPresence(e: EndpointView): string {
+  const note = hookNoteText(e)
+  return note ? `${presenceText(e)} (${note})` : presenceText(e)
+}
+
 /** the human inbox first, then the agents under a header per machine (this one first; an agent without a machine label is on this one) and per harness */
 export function printEndpoints(endpoints: EndpointView[], me?: EndpointView | null, host = shortHostname()): void {
   const runner = endpoints.some((e) => e.runner)
@@ -751,7 +757,7 @@ export function printEndpoints(endpoints: EndpointView[], me?: EndpointView | nu
   const row = (e: EndpointView, indent: string) => [
     `${indent}${addressCell(e, me)}`,
     e.title ?? "",
-    presenceText(e),
+    listedPresence(e),
     wakeText(e),
     e.status ? statusText(e.status) : e.kind === "human" ? "" : "-",
     Object.entries(e.labels)
@@ -1083,7 +1089,7 @@ export async function runVerb(
       if (asJson) json({ endpoints, ...(hidden + historic ? { hidden: hidden + historic } : {}) })
       else {
         const folded = values.all || values.roots ? new Set<string>() : unspawned(listed, me)
-        const shown = endpoints.filter((e) => !folded.has(e.address))
+        const shown = endpoints.filter((e) => e.hook_note === "no_hook_reported" || !folded.has(e.address))
         if (values.tree) printTree(shown, me)
         else printEndpoints(shown, me)
         hiddenNotes(hidden, historic)
@@ -1859,7 +1865,7 @@ export function printTree(endpoints: EndpointView[], me?: EndpointView | null): 
       `${"  ".repeat(depth)}${addressCell(e, me)}`,
       e.kind === "human" ? "" : (e.scope ?? "open"),
       e.title ?? "",
-      presenceText(e),
+      listedPresence(e),
       wakeText(e),
       e.status ? statusText(e.status) : e.kind === "human" ? "" : "-",
       labels,
@@ -1906,6 +1912,8 @@ export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: b
         .join(", ")}`,
     )
   }
+  for (const e of counted.filter((e) => e.hook_note === "no_hook_reported").sort((a, b) => a.address.localeCompare(b.address)))
+    out(`  ${e.address}  ${hookNoteText(e)}`)
   const stuck = counted.filter((e) => e.status?.state === "waiting" || e.status?.state === "blocked").sort((a, b) => a.address.localeCompare(b.address))
   if (stuck.length) {
     out()

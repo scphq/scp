@@ -5,7 +5,7 @@ export const CLI_NAME = "swarm"
 
 export const CAPABILITIES = ["inbox.wait", "ask", "scopes", "groups"] as const
 /** the local broker serves the peek, judge and hold review methods the hosted hub does not */
-export const BROKER_CAPABILITIES = [...CAPABILITIES, "peek", "judge", "holds", "topics"] as const
+export const BROKER_CAPABILITIES = [...CAPABILITIES, "peek", "judge", "holds", "topics", "first_tool_call"] as const
 
 export const LIMITS = {
   bodyBytes: 64 * 1024,
@@ -620,6 +620,7 @@ export interface RunnerView {
 }
 
 export interface EndpointView {
+  hook_note?: "no_hook_reported"
   wake_note?: "split" | "no_tool_surface"
   wake_on?: string
   runner?: RunnerView

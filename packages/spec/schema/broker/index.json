@@ -9,6 +9,7 @@
     "bridge_relink",
     "cloud_status",
     "event",
+    "first_tool_call",
     "grant",
     "group",
     "hello",

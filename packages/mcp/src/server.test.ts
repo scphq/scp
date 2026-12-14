@@ -157,6 +157,106 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     rmSync(dir, { recursive: true, force: true })
   })
 
+  test("a deferred session reports before its first relay_list and a prompt clears the line", async () => {
+    const claim = { handle: "call-reported", harness: "codex", session: "codex:one", process: `pid:${process.pid}:report`, harness_session: "one" }
+    const s = shim(broker, { handle: claim.handle, claim, extra: { deferClaim: true } })
+    const hook = await RelayClient.connect(broker.socket)
+    const line = async () =>
+      textOf(await s.call("relay_list"))
+        .split("\n")
+        .find((line) => line.startsWith(`local/${claim.handle} `))
+    try {
+      expect(await line()).toContain(`no ${CLI_NAME} hook reported`)
+      await hook.hello({ transient: true, claim })
+      await hook.request("prompted")
+      expect(await line()).not.toContain(`no ${CLI_NAME} hook reported`)
+    } finally {
+      hook.close()
+      s.close()
+      await s.done
+    }
+  })
+
+  test.skipIf(native)("reports once per advertised binding before concurrent calls, never on discovery, bad input or heartbeat", async () => {
+    const calls: string[][] = []
+    const clients: RelayClient[] = []
+    const heartbeat = Promise.withResolvers<void>()
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      const methods: string[] = []
+      const index = calls.push(methods) - 1
+      clients.push(client)
+      const hello = client.hello.bind(client)
+      client.hello = async (params) => {
+        const result = await hello(params)
+        result.capabilities = index === 1 ? [] : ["first_tool_call"]
+        return result
+      }
+      const request = client.request.bind(client)
+      client.request = (async (method: string, params?: object) => {
+        methods.push(method)
+        if (method === "whoami") heartbeat.resolve()
+        if (method === "first_tool_call") {
+          await Bun.sleep(20)
+          methods.push("reported")
+          throw new RelayError("unavailable", "diagnostic failed")
+        }
+        return request(method, params)
+      }) as RelayClient["request"]
+      return client
+    }
+    const s = shim(broker, { handle: "report-once", connect, extra: { heartbeatMs: 40 } })
+    try {
+      await s.request("tools/list")
+      await s.request("tools/call", { name: "unknown" })
+      await s.request("tools/call", { name: "relay_list", arguments: [] })
+      await s.call("relay_send", {})
+      await s.call("relay_list", { historic: "yes" })
+      await s.call("relay_rules", { action: "why" })
+      await heartbeat.promise
+      expect(calls[0]).not.toContain("first_tool_call")
+      const lists = await Promise.all([s.call("relay_list"), s.call("relay_list")])
+      for (const answer of lists) expect(answer.isError).not.toBe(true)
+      clients[0]!.close()
+      await s.call("relay_list")
+      clients[1]!.close()
+      await s.call("relay_list")
+      expect(calls.map((methods) => methods.filter((m) => !["hello", "whoami", "status"].includes(m)))).toEqual([
+        ["first_tool_call", "reported", "list", "list"],
+        ["list"],
+        ["first_tool_call", "reported", "list"],
+      ])
+    } finally {
+      s.close()
+      await s.done
+    }
+  })
+
+  test.skipIf(native)("a disconnect during the report retries on the new binding before dispatching a write once", async () => {
+    const calls: string[] = []
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      const request = client.request.bind(client)
+      client.request = (async (method: string, params?: object) => {
+        if (method === "first_tool_call" || method === "title") calls.push(method)
+        if (method === "first_tool_call" && calls.length === 1) {
+          client.close()
+          throw new Error("report reply lost")
+        }
+        return request(method, params)
+      }) as RelayClient["request"]
+      return client
+    }
+    const s = shim(broker, { handle: "report-disconnect", connect })
+    try {
+      expect((await s.call("relay_set_title", { title: "written once" })).isError).not.toBe(true)
+      expect(calls).toEqual(["first_tool_call", "first_tool_call", "title"])
+    } finally {
+      s.close()
+      await s.done
+    }
+  })
+
   test("relay_link_accept accepts the session's delivered link request", async () => {
     const parent = await RelayClient.connect(broker.socket)
     const child = shim(broker, { handle: "link-child" })
