@@ -800,6 +800,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       },
     }
     void providerJobs()
+  } else {
+    core.objAskPending = (tool, hook) => {
+      for (const { method, payload } of objAttempts) {
+        if (method === "obj_ask" && (payload.to === tool || payload.to === hook)) return true
+      }
+      return false
+    }
   }
   wakers = startWakers({
     core,
@@ -1880,18 +1887,24 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         loadPolicy()
         if (policyError) throw new RelayError("policy_refused", policyError)
         let origin: JudgeOrigin | undefined
-        const released = await judge.release(id, { redacted: params.redacted === true, by: core.addressOf(me) }, (from, send, at) => {
-          origin = at
-          if (at.objectives && (objProvider || !at.obj?.comment)) {
-            const saved = objHold(id)
-            if (!saved) throw new RelayError("unavailable", "this hold can only be refused because its Objectives record is missing")
-            if ("comment" in saved) at.obj = saved
-          }
-          if (objProvider && at.obj?.comment) at.obj = { via: at.obj.via, obj: at.obj.obj }
-          return deliver(from, send, at)
-        })
-        await objHoldReleased(id, released, origin)
-        return released
+        let attempt: ReturnType<typeof askAttempt>
+        try {
+          const released = await judge.release(id, { redacted: params.redacted === true, by: core.addressOf(me) }, (from, send, at) => {
+            origin = at
+            if (at.objectives && (objProvider || !at.obj?.comment)) {
+              const saved = objHold(id)
+              if (!saved) throw new RelayError("unavailable", "this hold can only be refused because its Objectives record is missing")
+              if ("comment" in saved) at.obj = saved
+            }
+            if (objProvider && at.obj?.comment) at.obj = { via: at.obj.via, obj: at.obj.obj }
+            if (!objProvider && at.obj) attempt = askAttempt(at.obj)
+            return deliver(from, send, at)
+          })
+          await objHoldReleased(id, released, origin)
+          return released
+        } finally {
+          if (attempt) objAttempts.delete(attempt)
+        }
       }
       case "hold_refuse": {
         const reason = required(reviewer(s, params), "reason")
@@ -2311,6 +2324,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
   }
 
+  function askAttempt({ comment, to }: Pick<ObjTag, "comment" | "to">) {
+    if (!to || (!objProvider && !comment)) return
+    const attempt = { method: objProvider ? "obj_ask_sent" : "obj_ask", payload: { comment, to } }
+    objAttempts.add(attempt)
+    return attempt
+  }
+
   /**
    * sends what an ask or a chat turn returned through the ordinary send path (the policy, every send check and the judge), as the caller's
    * endpoint or the human, and reports it back; a retried `client_id` answers its stored result without sending again
@@ -2371,22 +2391,20 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         if (!spec.address) throw new RelayError("not_found", "the item's agent is gone")
         const tag = { comment: spec.comment!, to: spec.to!, via: spec.via ?? null, obj: spec.obj ?? null }
         if (!objProvider) origin.obj = tag
-        const attempt = objProvider && spec.to ? { method: "obj_ask_sent", payload: { to: spec.to } } : null
-        if (attempt) objAttempts.add(attempt)
+        const attempt = askAttempt(tag)
         let sent: SendResult
         try {
           sent = await send({ to: spec.address, body: spec.text, thread: spec.thread, kind: "request" })
+          if (sent.held) {
+            if (objProvider || sent.held.side !== "local") core.objState(`hold:${sent.held.hold_id}`, JSON.stringify(tag))
+          } else if (!origin.recordedAsk) await registerAsk(sent.id, () => sink.askSent(spec.comment!, { message: sent.id, to: spec.to }))
         } finally {
           if (attempt) objAttempts.delete(attempt)
         }
         if (sent.held) {
-          if (objProvider || sent.held.side !== "local") core.objState(`hold:${sent.held.hold_id}`, JSON.stringify(tag))
           await sink.askSent(spec.comment!, { error: "held" })
           final = { ...out, message: null, pending: false, held: true }
-        } else {
-          if (!origin.recordedAsk) await registerAsk(sent.id, () => sink.askSent(spec.comment!, { message: sent.id, to: spec.to }))
-          final = { ...out, message: sent.id }
-        }
+        } else final = { ...out, message: sent.id }
       } catch (error) {
         if (origin.recordedAsk) {
           log(`Objectives ask bookkeeping failed (${error instanceof Error ? error.name : "error"})`)
