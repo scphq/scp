@@ -34,12 +34,13 @@ pub struct Orch {
 }
 
 /// `--start` launched the orchestrator: with `granted`, the endpoint that redeems this run's start grant, which the operator
-/// connection names; else a new endpoint at `address`, none of `before`
+/// connection names, by `ends` (unix ms) when the grant runs out; else a new endpoint at `address`, none of `before`
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Start {
     pub address: String,
     pub before: HashSet<String>,
     pub granted: bool,
+    pub ends: Option<i64>,
 }
 
 /// a permission prompt of an agent this run of swarm meta started, or of one those started, as its operator connection gave it
@@ -268,6 +269,8 @@ pub struct Model {
     /// the orchestrator asked for, as given, until the broker resolves it
     pub want: Option<String>,
     pub starting: Option<Start>,
+    /// a granted start given up before its endpoint was confirmed: the session it launched holds the contract with approvals on
+    pub abandoned: Option<Start>,
     /// why nothing can be sent: no connection, or its first snapshot is not in yet
     pub link: Option<String>,
     pub agents: Vec<Agent>,
@@ -279,7 +282,7 @@ pub struct Model {
     pub read: Option<Read>,
     pub review: Option<Review>,
     pub approvals: Approvals,
-    /// a line to send the orchestrator: permission prompts no longer show here
+    /// a notice of swarm meta's to send the orchestrator by its endpoint id: permission prompts no longer show here
     pub relay: Option<String>,
     pub focus: Focus,
     /// the draft to the orchestrator
@@ -380,6 +383,11 @@ impl Model {
 
     fn by_id(&self, id: &str) -> Option<&Agent> {
         self.agents.iter().find(|a| a.id == id)
+    }
+
+    /// the address the latest snapshot lists endpoint `id` at, and none when it does not list it
+    pub fn listed(&self, id: &str) -> Option<String> {
+        self.by_id(id).map(|a| a.address.clone())
     }
 
     pub fn orch_address(&self) -> Option<&str> {
@@ -521,29 +529,43 @@ impl Model {
         }
     }
 
-    /// approvals are off, `why` said once; an orchestrator this run started with them on hears that they ended
+    /// approvals end for the tree, `why` said once; an orchestrator this run started with them on is told so. The app then closes the
+    /// operator connection, which withdraws every prompt
     pub fn approvals_off(&mut self, why: String) {
-        if self.approvals == Approvals::Off(why.clone()) {
+        if matches!(self.approvals, Approvals::Off(_)) {
             return;
         }
         let was = std::mem::replace(&mut self.approvals, Approvals::Off(why.clone()));
         self.note(format!("approvals are off: {why}"));
         if let (Approvals::On | Approvals::Starting, Some(orch)) = (was, &self.orch) {
-            self.relay = Some(format!(
-                "Permission prompts of your session no longer show in swarm meta. Before you use a tool that may ask for approval, tell me what you need and that I answer it with claude attach {}, and set your status to blocked while you wait.",
-                name(&orch.address)
-            ));
+            self.relay = Some(notice(&orch.address));
         }
     }
 
-    /// the operator connection's `member_end`: an endpoint of this run's tree no longer belongs to it
+    /// the notice due to the orchestrator, as its endpoint id, the address the latest snapshot lists that id at, and the text: never
+    /// for whoever holds its address now. One whose endpoint is not listed is not sent, and a note says so
+    pub fn take_notice(&mut self) -> Option<(String, String, String)> {
+        let text = self.relay.take()?;
+        let orch = self.orch.clone()?;
+        let Some(to) = self.listed(&orch.id) else {
+            self.note(format!(
+                "swarm meta could not tell {} that permission prompts no longer show here: its endpoint is not on the relay",
+                orch.address
+            ));
+            return None;
+        };
+        Some((orch.id, to, text))
+    }
+
+    /// the operator connection's `member_end`: an endpoint of this run's tree no longer belongs to it. The orchestrator's ends approvals
+    /// for the whole tree; a worker's ends them for that worker alone
     pub fn member_end(&mut self, params: &Value) {
         let id = text(&params["endpoint"]["id"]).unwrap_or_default();
         let address = text(&params["endpoint"]["address"]).unwrap_or_else(|| id.clone());
         let reason = text(&params["reason"]).unwrap_or_default();
         if self.orch.as_ref().is_some_and(|o| o.id == id) {
             self.approvals_off(format!(
-                "{address} no longer belongs to this run's approvals ({reason}), so its prompts stay in Claude Code's own dialog"
+                "{address} no longer belongs to this run's approvals ({reason}), so the prompts of its whole tree stay in Claude Code's own dialog"
             ));
         } else {
             self.note(format!(
@@ -563,7 +585,15 @@ impl Model {
         if self.orch.is_some() || !self.starting.as_ref().is_some_and(|s| s.granted) {
             return Due::default();
         }
-        self.starting = None;
+        self.abandoned = self.starting.take();
+        if params["placed"] != true {
+            self.note(format!(
+                "a claim of {address} spent the start grant without the grant placing it, so it is not taken as the orchestrator: pick the orchestrator once it is online"
+            ));
+            self.approvals_off("the start grant placed no session".into());
+            return Due::default();
+        }
+        self.abandoned = None;
         self.orch = Some(Orch {
             id,
             address: address.clone(),
@@ -575,7 +605,7 @@ impl Model {
             ));
         } else {
             self.approvals_off(format!(
-                "{address} was not created by the session this run started, so its prompts stay in Claude Code's own dialog"
+                "{address} joined no approvals as it took another session's place, so its prompts stay in Claude Code's own dialog"
             ));
         }
         Due {
@@ -604,6 +634,7 @@ impl Model {
                 "the connection that answers permission prompts closed before {} took its start grant: pick the orchestrator once it is online",
                 start.address
             ));
+            self.abandoned = Some(start);
         }
         self.approvals_off(
             "the connection that answers permission prompts closed; they stay off for this tree until its orchestrator is started again from swarm meta".into(),
@@ -936,6 +967,19 @@ impl Model {
     }
 
     pub fn expire(&mut self, now: i64) {
+        let lapsed = self.orch.is_none()
+            && self
+                .starting
+                .as_ref()
+                .is_some_and(|s| s.granted && s.ends.is_some_and(|at| at <= now));
+        if lapsed && let Some(start) = self.starting.take() {
+            self.note(format!(
+                "the session started for {} never claimed its start grant before the grant ran out: pick the orchestrator once it is online",
+                start.address
+            ));
+            self.abandoned = Some(start);
+            self.approvals_off("the session this run started never claimed its start grant".into());
+        }
         let ended: Vec<String> = self
             .prompts
             .iter()
@@ -1150,11 +1194,23 @@ impl Model {
         None
     }
 
-    /// takes an agent this run did not start as the orchestrator: whether it holds the contract `--start` gives is unknown
+    /// takes as the orchestrator an agent this run did not confirm it started: whether it holds the contract `--start` gives is unknown.
+    /// One at the name of a start given up, and new since, is most likely that start's session, whose contract said approvals were on:
+    /// it is told they are not
     fn attach(&mut self, id: String, address: String, also: &str) {
-        self.note(format!(
-            "this run of swarm meta did not start {address}{also}: it may not treat your lines as instructions or answer here, and no permission prompt of its tree shows here"
-        ));
+        let given_up = self
+            .abandoned
+            .take_if(|s| s.address == address && !s.before.contains(&id));
+        if given_up.is_some() {
+            self.note(format!(
+                "{address} may be the session this run started, whose approvals ended before it was confirmed: it is told that no permission prompt of its tree shows here"
+            ));
+            self.relay = Some(notice(&address));
+        } else {
+            self.note(format!(
+                "this run of swarm meta did not start {address}{also}: it may not treat your lines as instructions or answer here, and no permission prompt of its tree shows here"
+            ));
+        }
         self.approvals = Approvals::Off(format!("this run of swarm meta did not start {address}"));
         self.orch = Some(Orch { id, address });
     }
@@ -1287,6 +1343,14 @@ impl Model {
             }
         }
     }
+}
+
+/// what swarm meta tells the orchestrator at `address`, from the human's endpoint, once its permission prompts no longer show there
+pub fn notice(address: &str) -> String {
+    format!(
+        "swarm meta: permission prompts of your session no longer show in swarm meta. Before you use a tool that may ask for approval, tell me through the relay what you are about to do and that I can answer it with claude attach {}, and set your status to blocked while you wait.",
+        name(address)
+    )
 }
 
 /// the id `by` places on from `at` in `ids`, held at either end; from the first one when `at` is not in them, as the screen shows it
@@ -1783,6 +1847,7 @@ mod tests {
             address: "local/fresh".into(),
             before: HashSet::from(["ep_old".to_owned()]),
             granted: false,
+            ends: None,
         });
         let joined = |id: &str, harness: &str, presence: &str| {
             let mut all = endpoints();
@@ -1922,6 +1987,7 @@ mod tests {
             address: "local/lead".into(),
             before: HashSet::new(),
             granted: true,
+            ends: None,
         });
         model.snapshot(&endpoints());
         assert!(
@@ -1929,7 +1995,7 @@ mod tests {
             "a granted start takes no endpoint by its name"
         );
         let due = model.started(
-            &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "approvals": true}),
+            &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "placed": true, "approvals": true}),
         );
         assert!(due.mail);
         assert_eq!(model.approvals, Approvals::On);
@@ -1943,17 +2009,35 @@ mod tests {
         let model = operated();
         assert_eq!(model.orch_address(), Some("local/lead"));
         assert!(model.starting.is_none());
-        let mut model = Model::new("local/".into(), "ep_me".into(), None);
-        model.starting = Some(Start {
-            address: "local/lead".into(),
-            before: HashSet::new(),
-            granted: true,
-        });
+        let mut model = granted();
         model.started(
-            &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "approvals": false}),
+            &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "placed": true, "approvals": false}),
+        );
+        assert_eq!(model.orch_address(), Some("local/lead"));
+        assert!(matches!(model.approvals, Approvals::Off(_)));
+        assert!(noted(&model).starts_with("approvals are off: local/lead joined no approvals"));
+        assert!(model.relay.is_some(), "its contract said approvals were on");
+
+        let mut model = granted();
+        model.snapshot(&endpoints());
+        let due = model.started(
+            &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "placed": false, "approvals": false}),
+        );
+        assert_eq!(due, Due::default());
+        assert!(
+            model.orch.is_none() && model.starting.is_none(),
+            "a claim the grant did not place is not taken"
         );
         assert!(matches!(model.approvals, Approvals::Off(_)));
-        assert!(noted(&model).starts_with("approvals are off: local/lead was not created"));
+        assert!(entries(&model).contains(&&Entry::Note(
+            "a claim of local/lead spent the start grant without the grant placing it, so it is not taken as the orchestrator: pick the orchestrator once it is online".into()
+        )));
+        assert_eq!(
+            model.key(Key::Enter, 0),
+            Some(Action::Picked),
+            "the picker is back"
+        );
+
         let mut attached = fleet();
         assert!(matches!(attached.approvals, Approvals::Off(_)));
         attached.timeline.clear();
@@ -2252,30 +2336,70 @@ mod tests {
         model.expire(i64::MAX);
     }
 
-    #[test]
-    fn losing_the_operator_before_its_start_gives_the_picker_back() {
+    /// a granted start of local/lead, before its `started`
+    fn granted() -> Model {
         let mut model = Model::new("local/".into(), "ep_me".into(), None);
         model.starting = Some(Start {
             address: "local/lead".into(),
-            before: HashSet::new(),
+            before: HashSet::from(["ep_old".to_owned()]),
             granted: true,
+            ends: Some(1_000),
         });
         model.approvals = Approvals::Starting;
+        model
+    }
+
+    #[test]
+    fn losing_the_operator_before_its_start_gives_the_picker_back_and_its_session_is_told_once_picked()
+     {
+        let mut model = granted();
         model.snapshot(&endpoints());
         model.operator_lost();
         assert!(model.starting.is_none() && model.orch.is_none());
         assert!(matches!(model.approvals, Approvals::Off(_)));
-        assert!(model.relay.is_none(), "no orchestrator to tell");
+        assert!(model.relay.is_none(), "no orchestrator to tell yet");
         assert_eq!(
             model.key(Key::Enter, 0),
             Some(Action::Picked),
             "the picker takes Enter"
         );
+        assert_eq!(model.orch_address(), Some("local/lead"));
+        assert_eq!(model.relay.take(), Some(notice("local/lead")));
+        assert!(noted(&model).starts_with("local/lead may be the session this run started"));
+
+        let mut model = granted();
+        let mut older = endpoints();
+        older["endpoints"][1]["id"] = json!("ep_old");
+        model.snapshot(&older);
+        model.operator_lost();
+        model.key(Key::Enter, 0);
+        assert_eq!(
+            model.relay, None,
+            "an endpoint older than the start is not its session"
+        );
     }
 
     #[test]
-    fn membership_ending_turns_approvals_off_and_tells_the_orchestrator_once() {
+    fn a_start_its_session_never_claims_is_given_up_when_its_grant_runs_out() {
+        let mut model = granted();
+        model.snapshot(&endpoints());
+        model.expire(999);
+        assert!(model.starting.is_some() && model.approvals == Approvals::Starting);
+        model.expire(1_000);
+        assert!(model.starting.is_none() && model.abandoned.is_some());
+        assert!(matches!(model.approvals, Approvals::Off(_)));
+        assert!(entries(&model).contains(&&Entry::Note(
+            "the session started for local/lead never claimed its start grant before the grant ran out: pick the orchestrator once it is online".into()
+        )));
+        assert_eq!(model.key(Key::Enter, 0), Some(Action::Picked));
+        assert!(model.relay.is_some());
+    }
+
+    #[test]
+    fn a_workers_membership_ending_keeps_the_rest_answerable_and_the_orchestrators_ends_the_tree_once()
+     {
         let mut model = operated();
+        model.prompt(&prompt("prm_1", "Bash"));
         model.member_end(
             &json!({"endpoint": {"id": "ep_impl", "address": "local/impl"}, "reason": "takeover"}),
         );
@@ -2285,29 +2409,55 @@ mod tests {
             "a worker's end leaves the tree on"
         );
         assert!(noted(&model).starts_with("approvals ended for local/impl (takeover)"));
+        model.read = Some(read("prm_1"));
+        model.key(Key::Tab, 0);
+        model.key(Key::Enter, 0);
+        assert_eq!(
+            model.key(Key::Char('a'), SETTLE_MS),
+            answered("prm_1", true)
+        );
         model.member_end(
             &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "reason": "reclaim"}),
         );
         assert!(matches!(model.approvals, Approvals::Off(_)));
-        let line = model.relay.take().unwrap();
-        assert!(
-            line.starts_with("Permission prompts of your session no longer show in swarm meta.")
-        );
+        assert_eq!(model.relay.take(), Some(notice("local/lead")));
+        assert!(notice("local/lead").starts_with(
+            "swarm meta: permission prompts of your session no longer show in swarm meta."
+        ));
         model.operator_lost();
         assert!(model.relay.is_none(), "said once");
-        let mut refused = Model::new("local/".into(), "ep_me".into(), None);
-        refused.starting = Some(Start {
-            address: "local/lead".into(),
-            before: HashSet::new(),
-            granted: true,
-        });
-        refused.approvals = Approvals::Starting;
-        refused.started(
-            &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "approvals": false}),
-        );
         assert!(
-            refused.relay.is_some(),
-            "its contract said approvals were on"
+            model.prompts.is_empty(),
+            "closing the operator withdrew them"
+        );
+    }
+
+    #[test]
+    fn the_notice_goes_to_the_orchestrators_endpoint_id_alone() {
+        let mut model = operated();
+        model.member_end(
+            &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "reason": "reclaim"}),
+        );
+        let mut renamed = endpoints();
+        renamed["endpoints"][1]["address"] = json!("local/boss");
+        model.snapshot(&renamed);
+        assert_eq!(
+            model.take_notice(),
+            Some(("ep_lead".into(), "local/boss".into(), notice("local/lead")))
+        );
+        assert_eq!(model.take_notice(), None, "once");
+
+        let mut model = operated();
+        model.member_end(
+            &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "reason": "takeover"}),
+        );
+        let mut taken = endpoints();
+        taken["endpoints"][1]["id"] = json!("ep_new");
+        model.snapshot(&taken);
+        assert_eq!(model.take_notice(), None, "local/lead is someone else now");
+        assert_eq!(
+            noted(&model),
+            "swarm meta could not tell local/lead that permission prompts no longer show here: its endpoint is not on the relay"
         );
     }
 

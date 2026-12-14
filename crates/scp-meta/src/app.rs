@@ -1,7 +1,7 @@
 //! The app loop: the human's connection to the broker, the keys and the screen, over any ratatui backend.
 
 use crate::Human;
-use crate::model::{Action, Ask, Key, Model, Pending};
+use crate::model::{Action, Approvals, Ask, Key, Model, Pending};
 use crate::render;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Terminal;
@@ -72,12 +72,14 @@ enum Done {
 enum What {
     Message(String),
     Answer(Ask, String),
+    /// swarm meta's own notice to the orchestrator, sent to its endpoint id alone and never put in a draft
+    Notice(String),
 }
 
 impl What {
     fn text(&self) -> &str {
         match self {
-            What::Message(text) | What::Answer(_, text) => text,
+            What::Message(text) | What::Answer(_, text) | What::Notice(text) => text,
         }
     }
 }
@@ -131,7 +133,7 @@ struct Link {
     undone: Vec<String>,
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
@@ -284,6 +286,9 @@ impl Link {
         match what {
             What::Message(text) => model.returned(None, text, why),
             What::Answer(ask, text) => model.returned(Some(&ask.id), text, why),
+            What::Notice(_) => model.note(format!(
+                "swarm meta could not tell the orchestrator that permission prompts no longer show here: {why}"
+            )),
         }
     }
 
@@ -310,6 +315,9 @@ impl Link {
                 return match what {
                     What::Message(text) => model.sent(text),
                     What::Answer(ask, text) => model.answered(&ask.id, to, text),
+                    What::Notice(_) => model.note(format!(
+                        "swarm meta told {to} that permission prompts no longer show here"
+                    )),
                 };
             }
             Some(Pending::Held { local: true }) => "held by the judge (swarm holds reviews it)",
@@ -317,7 +325,7 @@ impl Link {
             Some(_) => "queued until the bridge links again",
         };
         match what {
-            What::Message(text) => {
+            What::Message(text) | What::Notice(text) => {
                 if self.quitting {
                     self.undone.push(format!("{why}: {text}"));
                 }
@@ -409,10 +417,14 @@ impl Link {
                         && a.state == Pending::Sending
                         && a.expires.is_none_or(|at| at > now_ms())
                 }),
-                What::Message(_) => true,
+                What::Message(_) | What::Notice(_) => true,
             };
             let fresh = !out.retried && out.first.elapsed() < self.pace.resend_within;
-            match model.address_of(&out.to_id, last).filter(|_| asks && fresh) {
+            let to = match &out.what {
+                What::Notice(_) => model.listed(&out.to_id),
+                _ => model.address_of(&out.to_id, last),
+            };
+            match to.filter(|_| asks && fresh) {
                 Some(to) => {
                     self.outbox[at].retried = true;
                     self.outbox[at].params["to"] = json!(to);
@@ -426,6 +438,14 @@ impl Link {
                 }
             }
         }
+    }
+}
+
+/// sends swarm meta's notice to the orchestrator, when one is due
+fn tell(link: &mut Link, model: &mut Model) {
+    if let Some((id, to, text)) = model.take_notice() {
+        let params = json!({"to": to, "body": text, "kind": "message"});
+        link.push(What::Notice(text), id, params);
     }
 }
 
@@ -529,7 +549,7 @@ pub async fn run<B: Backend>(
     };
     model.link = Some("loading the fleet".into());
     let mut fleet = Some(link.up(bound.0, bound.1, model));
-    let (operator, mut prompts) = match operator {
+    let (mut operator, mut prompts) = match operator {
         Some((client, notes)) => (Some(Rc::new(client)), Some(notes)),
         None => (None, None),
     };
@@ -541,13 +561,15 @@ pub async fn run<B: Backend>(
     // a quit draws once more, to say what it waits for, and then no more
     let mut farewell = false;
     loop {
-        if let (Some(text), Some(orch)) = (model.relay.take(), model.orch.clone()) {
-            let to = model
-                .address_of(&orch.id, &orch.address)
-                .unwrap_or(orch.address);
-            let params = json!({"to": to, "body": text, "kind": "message"});
-            link.push(What::Message(text), orch.id, params);
+        // approvals ended for the whole tree: closing the operator connection withdraws every prompt, and its hooks abstain at once
+        if prompts.is_some() && matches!(model.approvals, Approvals::Off(_)) {
+            if let Some(client) = operator.take() {
+                client.close();
+            }
+            prompts = None;
+            model.operator_lost();
         }
+        tell(&mut link, model);
         let draws = quit_at.is_none() || std::mem::take(&mut farewell);
         let now = clock();
         if draws
@@ -635,6 +657,10 @@ pub async fn run<B: Backend>(
                     Some(Action::Quit) => {
                         quit_at = Some(Instant::now() + link.pace.quit);
                         link.quitting = true;
+                        if prompts.is_some() {
+                            model.approvals_off("swarm meta is quitting".into());
+                            tell(&mut link, model);
+                        }
                         if !link.outbox.is_empty() {
                             model.note(format!("quitting once {} sends are answered", link.outbox.len()));
                             farewell = true;

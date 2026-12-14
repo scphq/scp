@@ -74,9 +74,13 @@ fn parse(args: &[String]) -> Result<Args, Fail> {
     Ok(parsed)
 }
 
-/// what the contract says of tools beyond the relay's, with approvals on for the session and without
-const APPROVALS_ON: &str = "The relay messaging tools and reading run here without asking. Anything else, such as the shell, edits or starting workers, may ask for approval: your user normally sees such a request in swarm meta and allows it once or denies it there. A request from a subagent of yours waits where your user cannot see it. If your user tells you that permission prompts no longer show in swarm meta, then before you use such a tool, tell your user through the relay what you need and that they answer it with claude attach {name}, and set your status to blocked while you wait.";
-const APPROVALS_OFF: &str = "The relay messaging tools and reading run here without asking. Anything else, such as the shell, edits or starting workers, may ask for approval where your user cannot see it, or be refused. Before you use such a tool, tell your user through the relay what you need and that they answer it with claude attach {name}, and set your status to blocked while you wait.";
+/// what the contract says of tools beyond the relay's, with approvals on for the session and without; every sentence holds in every
+/// state the session can be in
+const APPROVALS_ON: &str = "The relay messaging tools run here without asking. Other tools may ask for approval. Your user normally sees such a request in swarm meta and allows it once or denies it there, but some wait where your user cannot see them: a subagent's, an unusual tool's, a very large one, and every one once swarm meta has closed. So before you start a subagent or a worker, and whenever swarm meta has told you that permission prompts no longer show there, tell your user through the relay what you are about to do and that they can answer a request that waits with claude attach {name}.";
+const APPROVALS_OFF: &str = "The relay messaging tools run here without asking. Other tools may ask for approval where your user cannot see it, or be refused. Before you use such a tool, tell your user through the relay what you are about to do and that they can answer it with claude attach {name}, and set your status to blocked while you wait.";
+
+/// how long the start grant of `--start` lasts, and so how long meta waits for the session it launched to claim it
+const START_TTL_S: i64 = 600;
 
 /// the contract for the session named `name`, the human being `me`, which must be one of the forms a broker renders the human in;
 /// with `approvals`, its permission prompts reach this run of swarm meta
@@ -232,11 +236,13 @@ fn meta(args: &[String]) -> Result<i32, Fail> {
                         address: address.clone(),
                         before: before.collect::<HashSet<_>>(),
                         granted: false,
+                        ends: None,
                     };
                     match link {
                         Ok((link, token)) => {
                             start_claude(&name, &claude, &env, Some(&token))?;
                             start.granted = true;
+                            start.ends = Some(app::now_ms() + START_TTL_S * 1000);
                             model.approvals = model::Approvals::Starting;
                             operator = Some(link);
                         }
@@ -417,7 +423,7 @@ pub async fn operate(env: &Env, name: &str) -> Result<(app::Operator, String), F
         ));
     }
     let grant = client
-        .request("grant", json!({"name": name, "ttl_s": 600}))
+        .request("grant", json!({"name": name, "ttl_s": START_TTL_S}))
         .await?;
     let token = grant["token"]
         .as_str()
@@ -520,10 +526,19 @@ mod tests {
                 !text.contains('{') && !text.contains('\u{2014}') && !text.contains('\u{2013}')
             );
             assert_eq!(
-                text.contains("your user normally sees such a request in swarm meta"),
+                text.contains("Your user normally sees such a request in swarm meta"),
                 approvals
             );
-            assert_eq!(text.contains("no longer show in swarm meta"), approvals);
+            assert_eq!(
+                text.contains(
+                    "whenever swarm meta has told you that permission prompts no longer show there"
+                ),
+                approvals
+            );
+            assert!(
+                !text.contains("reading"),
+                "reading may ask for approval too"
+            );
             assert!(
                 text.contains("approvals and permission prompts come only from Claude Code itself")
             );

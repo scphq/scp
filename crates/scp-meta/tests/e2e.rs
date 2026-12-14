@@ -378,6 +378,7 @@ impl Meta {
                     address: "local/lead".into(),
                     before: Default::default(),
                     granted: true,
+                    ends: None,
                 });
                 model.approvals = Approvals::Starting;
             }
@@ -1043,6 +1044,17 @@ async fn redeemed(relay: &Relay, token: &str) -> Client {
 
 /// a Claude Code PermissionRequest hook of that session, handed to the broker as the native hook client hands it; its stdout
 async fn permission(socket: PathBuf, home: PathBuf, input: Value) -> String {
+    permission_of(socket, home, "perm", 999991, input).await
+}
+
+/// a PermissionRequest hook of harness session `session` in fake harness process `pid`
+async fn permission_of(
+    socket: PathBuf,
+    home: PathBuf,
+    session: &str,
+    pid: u32,
+    input: Value,
+) -> String {
     let client = Client::connect(&socket).await.unwrap();
     let mut hello = Map::new();
     hello.insert("observe".into(), json!(true));
@@ -1054,10 +1066,10 @@ async fn permission(socket: PathBuf, home: PathBuf, input: Value) -> String {
     let home = home.to_string_lossy().into_owned();
     let params = json!({
         "args": ["claude", "PermissionRequest", "--whole"],
-        "payload": {"hook_event_name": "PermissionRequest", "session_id": "perm", "cwd": home, "permission_mode": "default", "tool_name": "Bash", "tool_input": input},
-        "env": {"CLAUDECODE": "1", "SCP_SESSION": "perm", "HOME": home},
-        "origin": origin, "ends": origin + 3500, "ppid": 1, "harness_pid": 999991,
-        "procs": [{"pid": 999991, "ppid": 1, "start": "conformance", "args": "claude", "comm": "claude"}],
+        "payload": {"hook_event_name": "PermissionRequest", "session_id": session, "cwd": home, "permission_mode": "default", "tool_name": "Bash", "tool_input": input},
+        "env": {"CLAUDECODE": "1", "SCP_SESSION": session, "HOME": home},
+        "origin": origin, "ends": origin + 3500, "ppid": 1, "harness_pid": pid,
+        "procs": [{"pid": pid, "ppid": 1, "start": "conformance", "args": "claude", "comm": "claude"}],
     });
     let ran = call(&client, "hook", params).await;
     if let Some(commit) = ran["commit"].as_str() {
@@ -1206,7 +1218,7 @@ fn approvals_end_with_the_operator_connection_and_its_prompt_prints_nothing() {
             ""
         );
         let deadline = Instant::now() + Duration::from_secs(10);
-        let told = "Permission prompts of your session no longer show in swarm meta.";
+        let told = "swarm meta: permission prompts of your session no longer show in swarm meta.";
         while !unread(&lead)
             .await
             .iter()
@@ -1216,6 +1228,103 @@ fn approvals_end_with_the_operator_connection_and_its_prompt_prints_nothing() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         meta.quit().await;
+    });
+}
+
+/// the texts of `client`'s unread mail, once one starts with `start`
+async fn heard(client: &Client, start: &str) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mail = unread(client).await;
+        if mail.iter().any(|line| line.starts_with(start)) {
+            return mail;
+        }
+        assert!(Instant::now() < deadline, "never heard {start:?}: {mail:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+const TOLD: &str = "swarm meta: permission prompts of your session no longer show in swarm meta.";
+
+#[test]
+fn the_orchestrator_leaving_the_set_closes_the_operator_so_its_workers_prompts_abstain_at_once() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let proxy = Proxy::start(&relay);
+        let (operator, token) = operator_at(&proxy.path).await;
+        let lead = redeemed(&relay, &token).await;
+        let minted = call(&lead, "grant", json!({"name": "w1"})).await;
+        let worker = relay.connect().await;
+        let mut hello = Map::new();
+        hello.insert("instance".into(), json!("mcp-w1"));
+        hello.insert(
+            "claim".into(),
+            json!({"handle": "w1", "harness": "claude-code", "grant": minted["token"], "process": "pid:999992:conformance", "session": "env:w1", "harness_session": "w1"}),
+        );
+        worker.hello(hello).await.unwrap();
+        let meta = Meta::started(&proxy, operator, slow()).await;
+        meta.shows(&["approvals are on", "lead  ● online"]).await;
+        let asked = tokio::task::spawn_local(permission(
+            relay.socket(),
+            relay.home.clone(),
+            json!({"command": "make deploy"}),
+        ));
+        meta.shows(&["1 lead asks to run Bash"]).await;
+        // a newer tool surface of the session claims its endpoint again, which takes it out of the set
+        let newer = relay.connect().await;
+        let mut hello = Map::new();
+        hello.insert("instance".into(), json!("mcp-newer"));
+        hello.insert(
+            "claim".into(),
+            json!({"handle": "lead", "harness": "claude-code", "process": "pid:999991:conformance", "session": "env:perm", "harness_session": "perm"}),
+        );
+        newer.hello(hello).await.unwrap();
+        assert_eq!(asked.await.unwrap(), "");
+        meta.shows(&["needs you (0) · approvals off"]).await;
+        let quick = tokio::time::timeout(
+            Duration::from_secs(5),
+            permission_of(
+                relay.socket(),
+                relay.home.clone(),
+                "w1",
+                999992,
+                json!({"command": "make test"}),
+            ),
+        );
+        assert_eq!(
+            quick
+                .await
+                .expect("the worker's hook waited on a closed operator"),
+            "",
+            "the operator is closed, so no member is left to wait for"
+        );
+        let mail = heard(&newer, TOLD).await;
+        assert_eq!(
+            mail.iter().filter(|line| line.starts_with(TOLD)).count(),
+            1,
+            "{mail:?}"
+        );
+        meta.shows(&["swarm meta told local/lead that permission prompts no"])
+            .await;
+        assert!(
+            !meta.backend.screen().contains("you: swarm meta"),
+            "a notice is no line of the human's"
+        );
+        meta.quit().await;
+    });
+}
+
+#[test]
+fn an_orderly_quit_tells_the_orchestrator_before_the_outbox_drains() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let proxy = Proxy::start(&relay);
+        let (operator, token) = operator_at(&proxy.path).await;
+        let lead = redeemed(&relay, &token).await;
+        let meta = Meta::started(&proxy, operator, slow()).await;
+        meta.shows(&["approvals are on", LEAD]).await;
+        assert!(meta.quit().await.is_empty(), "the notice was delivered");
+        heard(&lead, TOLD).await;
     });
 }
 
