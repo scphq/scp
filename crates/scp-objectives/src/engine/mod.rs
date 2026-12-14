@@ -29,7 +29,7 @@ use rand::RngCore;
 use scp_core::protocol::{ErrorCode, RelayError};
 pub(crate) use serde_json::{Map, Value, json};
 use std::sync::{
-    Arc, Mutex, Once,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -332,6 +332,11 @@ impl Ctx {
     }
 }
 
+enum ReviewReadiness {
+    Off,
+    Ready,
+}
+
 /// The objectives engine of one home. Units run one at a time by default.
 pub struct Objectives {
     pub(crate) sql: Arc<dyn ObjSql>,
@@ -350,8 +355,8 @@ pub struct Objectives {
     committing: Mutex<Option<ObjOutbox>>,
     /// how many drains in a row the host refused the queue's head
     refusals: Mutex<u32>,
-    review_init: Once,
-    review_ready: AtomicBool,
+    optional_sqlite_guards: bool,
+    review_readiness: OnceLock<ReviewReadiness>,
     review_required: AtomicBool,
     reconciled_revision: Mutex<Option<u64>>,
 }
@@ -378,6 +383,72 @@ fn enlist_error(e: RelayError) -> RelayError {
 
 pub fn invalid(message: impl Into<String>) -> RelayError {
     RelayError::new(ErrorCode::InvalidParams, message)
+}
+
+/// Check only positions that can opt a forwarded call into review.
+pub fn check_unserved_reviews(method: &str, params: &Map<String, Value>) -> Res<()> {
+    fn reference(value: &Value) -> bool {
+        static BATCH_REF: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"^\$[0-9]+(?:\.[a-z_]+)?$").unwrap());
+        value.as_str().is_some_and(|s| BATCH_REF.is_match(s))
+    }
+
+    fn check(method: &str, p: &Params, batch: bool) -> Res<()> {
+        if matches!(
+            method,
+            "obj_reviews" | "obj_review_request" | "obj_review_decide"
+        ) {
+            return Err(err(
+                ErrorCode::MethodNotFound,
+                format!("unknown method {method}"),
+            ));
+        }
+        if p.contains_key("reviews") {
+            return Err(invalid("reviews is an optional boolean on supported reads"));
+        }
+        let set = p.get("set");
+        let policy = |v: &Value| v.get("review").is_some() || (batch && reference(v));
+        if p.get("settings").is_some_and(policy)
+            || set.and_then(|v| v.get("settings")).is_some_and(policy)
+            || (batch && method == "obj_space_update" && set.is_some_and(reference))
+        {
+            return Err(invalid("unknown setting review"));
+        }
+        if matches!(method, "obj_items" | "obj_put")
+            && let Some(filter) = p.get("filter").filter(|v| !v.is_null())
+        {
+            if batch && reference(filter) {
+                return Err(invalid("review filters are not supported here"));
+            }
+            if let Some(text) = filter.as_str() {
+                if let Some(tree) = query::parse_obj_query(text)?.filter {
+                    review::check_review_filter(&tree, false)?;
+                }
+            } else {
+                let tree = query::check_filter(filter, OBJ_LIMITS.obj_filter_nodes as usize)?;
+                review::check_review_filter(&tree, false)?;
+            }
+        }
+        if method == "obj_batch"
+            && let Some(ops) = p.get("ops").and_then(Value::as_array)
+        {
+            let empty = Params::new();
+            for op in ops {
+                let Some(name) = op.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                let params = op.get("params");
+                let fields = params.and_then(Value::as_object).unwrap_or(&empty);
+                check(name, fields, true)?;
+                if params.is_some_and(reference) {
+                    return Err(invalid("batch options must be explicit"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    check(method, params, false)
 }
 
 /// The next per-millisecond counter of the most recent milliseconds ids were made in, newest last.
@@ -774,8 +845,8 @@ impl Objectives {
             draining: tokio::sync::Mutex::new(()),
             committing: Mutex::new(None),
             refusals: Mutex::new(0),
-            review_init: Once::new(),
-            review_ready: AtomicBool::new(false),
+            optional_sqlite_guards: false,
+            review_readiness: OnceLock::new(),
             review_required: AtomicBool::new(false),
             reconciled_revision: Mutex::new(None),
         }
@@ -797,33 +868,78 @@ impl Objectives {
         self.host.as_ref()
     }
 
-    /// Creates the tables, adds columns an older store lacks, then the indexes.
+    /// Keep ordinary service when SQLite guard work fails and rolls back cleanly.
+    pub fn with_optional_sqlite_guards(mut self) -> Self {
+        self.optional_sqlite_guards = true;
+        self
+    }
+
+    fn guard_mode(&self) -> schema::GuardMode {
+        if self.sql.dialect() == Dialect::Sqlite
+            && self.host.sqlite_review_guards()
+            && self.sql.supports_sqlite_review_guards()
+        {
+            schema::GuardMode::Sqlite
+        } else {
+            schema::GuardMode::Off
+        }
+    }
+
+    fn structural_readiness(&self, check: &schema::GuardCheck) -> ReviewReadiness {
+        let guards = match self.sql.dialect() {
+            Dialect::Sqlite => matches!(check, schema::GuardCheck::Verified),
+            Dialect::Postgres => self.host.test_only_unguarded_postgres_reviews(),
+        };
+        if guards
+            && self.host.serve_reviews()
+            && self.host.review_host().is_some()
+            && self.sql.snapshots()
+            && self.sql.in_transaction() == Some(false)
+            && self.sql.in_write_transaction() == Some(false)
+            && crate::OBJ_PARTS.contains(&"objectives.wake")
+        {
+            ReviewReadiness::Ready
+        } else {
+            ReviewReadiness::Off
+        }
+    }
+
+    /// Migrate before exposing the engine. A settled probe failure leaves admission retryable.
     pub async fn migrate(&self) -> Res<()> {
-        let guards = self.host.sqlite_review_guards();
-        schema::migrate_with_guards(self.sql(), guards).await?;
-        self.review_init.call_once(|| {
-            let ready = self.host.serve_reviews()
-                && self.host.review_host().is_some()
-                && self.sql.snapshots()
-                && self.sql.in_write_transaction().is_some()
-                && self.sql.in_transaction().is_some()
-                && match self.sql.dialect() {
-                    Dialect::Sqlite => guards,
-                    Dialect::Postgres => self.host.test_only_unguarded_postgres_reviews(),
-                };
-            self.review_ready.store(ready, Ordering::Release);
-        });
+        let check = match schema::open_writer(self.sql(), self.guard_mode()).await? {
+            schema::GuardCheck::Off if self.host.sqlite_review_guards() => {
+                schema::GuardCheck::Failed(sql::storage("SQLite review guards unavailable"))
+            }
+            check => check,
+        };
+        if let schema::GuardCheck::Failed(e) = check {
+            if self.optional_sqlite_guards && !self.reviews_enabled() {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        let readiness = self.structural_readiness(&check);
+        if matches!(readiness, ReviewReadiness::Ready) {
+            let host = self.review_facts()?;
+            let _pin = host.pin().await.map_err(lookup_error)?;
+            host.identity_revision().map_err(lookup_error)?;
+        }
+        let _ = self.review_readiness.set(readiness);
         Ok(())
     }
 
     pub fn reviews_enabled(&self) -> bool {
-        self.review_ready.load(Ordering::Acquire)
+        matches!(self.review_readiness.get(), Some(ReviewReadiness::Ready))
     }
 
     async fn check_writer(&self, ctx: &Ctx, own: bool) -> Res<()> {
         if self.reviews_enabled() {
             self.review_write(ctx)?;
-            return Ok(());
+            let mode = self.guard_mode();
+            if self.sql.dialect() == Dialect::Sqlite && mode != schema::GuardMode::Sqlite {
+                return Err(sql::storage("SQLite review guards unavailable"));
+            }
+            return schema::verify_marked(self.sql(), mode).await;
         }
         if !self.review_required.load(Ordering::Acquire) {
             if sql::one(
@@ -915,17 +1031,28 @@ impl Objectives {
 
     /// The host holds the exclusive directory barrier and publishes the outbox only on commit.
     pub async fn identity_changed_in_tx(&self, ids: &[String]) -> Res<ObjOutbox> {
-        self.identity_delta(ids, None).await
+        self.identity_delta(Some(ids), None).await
+    }
+
+    /// Reconcile all outstanding rounds when the directory change has no bounded set of ids.
+    pub async fn all_identities_changed_in_tx(&self) -> Res<ObjOutbox> {
+        self.identity_delta(None, None).await
     }
 
     /// Invoke on both sides of a binding change, in the same writer.
     pub async fn controller_changed_in_tx(&self, principal: &str) -> Res<ObjOutbox> {
-        self.identity_delta(&[principal.to_owned()], Some(principal))
+        self.identity_delta(Some(&[principal.to_owned()]), Some(principal))
             .await
     }
 
-    async fn identity_delta(&self, ids: &[String], binding: Option<&str>) -> Res<ObjOutbox> {
-        if ids.is_empty() || (!self.reviews_enabled() && self.host.review_host().is_none()) {
+    async fn identity_delta(
+        &self,
+        ids: Option<&[String]>,
+        binding: Option<&str>,
+    ) -> Res<ObjOutbox> {
+        if ids.is_some_and(|ids| ids.is_empty())
+            || (!self.reviews_enabled() && self.host.review_host().is_none())
+        {
             return Ok(ObjOutbox::default());
         }
         let mut ctx = Ctx::system();
@@ -937,28 +1064,37 @@ impl Objectives {
             self.rebind_holders(&write, id).await?;
         }
         if self.reviews_enabled() {
-            let mut seen: IndexSet<String> = ids.iter().cloned().collect();
-            let mut changed: Vec<_> = seen.iter().cloned().collect();
-            let mut start = 0;
-            let scope = loop {
-                let Some(below) = host
-                    .descendants(&changed[start..])
-                    .await
-                    .map_err(lookup_error)?
-                else {
-                    break Scope::All;
-                };
-                start = changed.len();
-                changed.extend(below.into_iter().filter(|id| seen.insert(id.clone())));
-                if start == changed.len() {
-                    break Scope::Identities(&changed);
-                }
+            let changed = match ids {
+                Some(ids) => Self::affected_identities(host, ids).await?,
+                None => None,
             };
+            let scope = changed.as_deref().map_or(Scope::All, Scope::Identities);
             self.reconcile_rounds(&write, &mut ctx, scope).await?;
             self.deliver(&mut ctx).await?;
         }
         self.check_revision(Some(revision))?;
         Ok(ctx.outbox())
+    }
+
+    async fn affected_identities(
+        host: &dyn ReviewHost,
+        ids: &[String],
+    ) -> Res<Option<Vec<String>>> {
+        let mut seen: IndexSet<String> = ids.iter().cloned().collect();
+        let mut changed: Vec<_> = seen.iter().cloned().collect();
+        let mut start = 0;
+        while start < changed.len() {
+            let Some(below) = host
+                .descendants(&changed[start..])
+                .await
+                .map_err(lookup_error)?
+            else {
+                return Ok(None);
+            };
+            start = changed.len();
+            changed.extend(below.into_iter().filter(|id| seen.insert(id.clone())));
+        }
+        Ok(Some(changed))
     }
 
     /// Runs `work` alone, excluding even concurrent reads, in a transaction when `write`, else in one read.
@@ -1089,6 +1225,11 @@ impl Objectives {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .extend(out.frames());
+    }
+
+    /// The host holds the exclusive directory barrier until all committed effects are queued.
+    pub fn enqueue_committed(&self, out: ObjOutbox) {
+        self.enqueue(out);
     }
 
     /// Publishes the queue in order, each callback leaving it only once it returned: a drainer cancelled during a callback
@@ -1916,5 +2057,450 @@ impl Objectives {
         ctx.chats_ended.append(&mut map.chats_ended);
         ctx.chat_messages.append(&mut map.chat_messages);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod support {
+    use crate as scp_objectives;
+    include!("../../tests/support/mod.rs");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::SqliteObjStore;
+    use support::{Host, State, World, human};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Missing {
+        Nothing,
+        GuardSupport,
+        Snapshots,
+        Transaction,
+        Writer,
+    }
+
+    struct Writer {
+        db: SqliteObjStore,
+        after: Mutex<Option<&'static str>>,
+        missing: Missing,
+    }
+
+    impl Writer {
+        async fn new(missing: Missing) -> Arc<Self> {
+            Self::open(":memory:", missing).await
+        }
+
+        async fn open(path: &str, missing: Missing) -> Arc<Self> {
+            Arc::new(Self {
+                db: SqliteObjStore::open_with_readers(path, 0).await.unwrap(),
+                after: Mutex::default(),
+                missing,
+            })
+        }
+
+        fn fail_after(&self, prefix: &'static str) {
+            assert!(self.after.lock().unwrap().replace(prefix).is_none());
+        }
+
+        fn step(&self, statement: &str) -> Res<()> {
+            let mut after = self.after.lock().unwrap();
+            if after.is_some_and(|s| statement.starts_with(s)) {
+                after.take();
+                return Err(sql::storage(statement));
+            }
+            Ok(())
+        }
+
+        fn engine(self: &Arc<Self>, serve: bool) -> Objectives {
+            let state = State {
+                serve,
+                facts: true,
+                guards: true,
+                ..Default::default()
+            };
+            let host = Host(Arc::new(Mutex::new(state)));
+            Objectives::new(self.clone(), Arc::new(host), None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjSql for Writer {
+        fn dialect(&self) -> Dialect {
+            Dialect::Sqlite
+        }
+
+        async fn all(&self, query: &str, params: &[SqlValue]) -> Res<Vec<Row>> {
+            let rows = self.db.all(query, params).await?;
+            self.step(query)?;
+            if query.starts_with("SELECT sql FROM sqlite_master") && !rows.is_empty() {
+                self.step("guard readback")?;
+            }
+            Ok(rows)
+        }
+
+        async fn transaction<'a>(&'a self, work: sql::TxWork<'a>) -> Res<Value> {
+            self.db
+                .transaction(Box::pin(async move {
+                    let result = work.await?;
+                    self.step("before commit")?;
+                    Ok(result)
+                }))
+                .await
+        }
+
+        async fn read<'a>(&'a self, work: sql::TxWork<'a>) -> Res<Value> {
+            self.db.read(work).await
+        }
+
+        fn snapshots(&self) -> bool {
+            self.missing != Missing::Snapshots
+        }
+
+        fn supports_sqlite_review_guards(&self) -> bool {
+            self.missing != Missing::GuardSupport
+        }
+
+        fn in_transaction(&self) -> Option<bool> {
+            Some(self.missing != Missing::Transaction && self.db.in_transaction() == Some(true))
+        }
+
+        fn in_write_transaction(&self) -> Option<bool> {
+            Some(self.missing != Missing::Writer && self.db.in_write_transaction() == Some(true))
+        }
+    }
+
+    const GUARDS: &str = "SELECT rowid, name, sql FROM sqlite_master WHERE type = 'trigger'
+                          AND name GLOB 'obj_review_guard_v1_*' ORDER BY name";
+    const MARKER: &str = "SELECT generation FROM obj_review_policy WHERE space = ''";
+
+    async fn rows(db: &dyn ObjSql, statement: &str) -> Vec<Row> {
+        db.all(statement, &[]).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn sqlite_probe_needs_live_evidence_and_a_commit() {
+        for missing in [
+            Missing::GuardSupport,
+            Missing::Snapshots,
+            Missing::Transaction,
+            Missing::Writer,
+        ] {
+            let db = Writer::new(missing).await;
+            let obj = db.engine(true).with_optional_sqlite_guards();
+            if missing != Missing::Snapshots {
+                db.fail_after("CREATE TRIGGER");
+            }
+            obj.migrate().await.unwrap();
+            assert!(!obj.reviews_enabled());
+            assert!(rows(obj.sql(), GUARDS).await.is_empty());
+            assert!(rows(obj.sql(), MARKER).await.is_empty());
+            if missing != Missing::Snapshots {
+                assert!(db.after.lock().unwrap().is_some());
+            }
+        }
+
+        for prefix in [
+            "CREATE TABLE",
+            "SAVEPOINT",
+            "ROLLBACK TO",
+            "RELEASE",
+            "before commit",
+        ] {
+            let db = Writer::new(Missing::Nothing).await;
+            let obj = db.engine(true).with_optional_sqlite_guards();
+            db.fail_after(prefix);
+            assert!(obj.migrate().await.is_err(), "{prefix}");
+            assert!(db.after.lock().unwrap().is_none());
+            assert!(!obj.reviews_enabled());
+            obj.migrate().await.unwrap();
+            assert!(obj.reviews_enabled());
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_requires_a_working_directory() {
+        let db = Writer::new(Missing::Nothing).await;
+        let state = Arc::new(Mutex::new(State {
+            serve: true,
+            facts: true,
+            guards: true,
+            revision_fails: true,
+            ..Default::default()
+        }));
+        let obj = Objectives::new(db, Arc::new(Host(state.clone())), None);
+        assert!(obj.migrate().await.is_err());
+        assert!(!obj.reviews_enabled());
+        state.lock().unwrap().revision_fails = false;
+        obj.migrate().await.unwrap();
+        assert!(obj.reviews_enabled());
+        obj.sql()
+            .transaction(Box::pin(async {
+                assert!(obj.migrate().await.is_err());
+                Ok(Value::Null)
+            }))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn clean_probe_is_optional_only_for_native_open_and_can_retry() {
+        for prefix in [
+            "SELECT json_valid",
+            "CREATE TRIGGER obj_review_guard_v1_settings",
+            "CREATE TRIGGER obj_review_guard_v1_done",
+            "CREATE TRIGGER obj_review_guard_v1_insert",
+            "guard readback",
+        ] {
+            let db = Writer::new(Missing::Nothing).await;
+            let obj = db.engine(true);
+            db.fail_after(prefix);
+            assert!(obj.migrate().await.is_err());
+            assert!(!obj.reviews_enabled());
+            let obj = obj.with_optional_sqlite_guards();
+            db.fail_after(prefix);
+            obj.migrate().await.unwrap();
+            assert!(db.after.lock().unwrap().is_none());
+            assert!(!obj.reviews_enabled());
+            assert!(rows(obj.sql(), GUARDS).await.is_empty());
+            assert!(rows(obj.sql(), MARKER).await.is_empty());
+            obj.call(&human(), "obj_spaces", json!({})).await.unwrap();
+            obj.migrate().await.unwrap();
+            assert!(obj.reviews_enabled());
+            assert!(rows(obj.sql(), GUARDS).await.is_empty());
+            assert!(rows(obj.sql(), MARKER).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_repair_keeps_prior_guards_and_recovers_the_marker() {
+        let db = Writer::new(Missing::Nothing).await;
+        let obj = db.engine(true).with_optional_sqlite_guards();
+        let sql = obj.sql();
+        schema::migrate(sql).await.unwrap();
+        rows(sql, "INSERT INTO obj_review_policy VALUES ('old', 2)").await;
+        let noop = "CREATE TRIGGER obj_review_guard_v1_settings AFTER UPDATE ON obj_spaces
+                    BEGIN SELECT 1; END";
+        rows(sql, noop).await;
+        let before = rows(sql, GUARDS).await;
+        db.fail_after("CREATE TRIGGER obj_review_guard_v1_done");
+        obj.migrate().await.unwrap();
+        assert!(db.after.lock().unwrap().is_none());
+        assert!(!obj.reviews_enabled());
+        assert_eq!(rows(sql, GUARDS).await, before);
+        assert_eq!(rows(sql, MARKER).await.len(), 1);
+        let refused = obj
+            .call(&human(), "obj_create", json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.message, "this home requires review support");
+
+        let maintenance = db.engine(false);
+        maintenance.migrate().await.unwrap();
+        assert!(!maintenance.reviews_enabled());
+        assert_eq!(rows(sql, GUARDS).await.len(), 3);
+        obj.migrate().await.unwrap();
+        assert!(obj.reviews_enabled());
+    }
+
+    fn activation(create: bool) -> (&'static str, Value) {
+        let settings = json!({"review":{"mode":"required","reviewer":"human"}});
+        if create {
+            (
+                "obj_space_create",
+                json!({"slug":"scp","key":"SCP","settings":settings,"client_id":"first"}),
+            )
+        } else {
+            (
+                "obj_space_update",
+                json!({
+                    "space":"scp","set":{"settings":settings},
+                    "reason":"Require a peer","client_id":"first"
+                }),
+            )
+        }
+    }
+
+    async fn snapshot(w: &World) -> Vec<Vec<Row>> {
+        let mut data = vec![rows(w.obj.sql(), GUARDS).await];
+        for table in [
+            "obj_spaces",
+            "obj_members",
+            "obj_review_policy",
+            "obj_events",
+            "obj_idem",
+            "test_review_journal",
+        ] {
+            let query = format!("SELECT * FROM {table} ORDER BY rowid");
+            data.push(rows(w.obj.sql(), &query).await);
+        }
+        data
+    }
+
+    #[tokio::test]
+    async fn activation_rolls_back_through_staging_then_retries() {
+        for create in [true, false] {
+            for prefix in [
+                "INSERT INTO obj_review_policy (space, generation) VALUES ('', 1)",
+                "CREATE TRIGGER obj_review_guard_v1_settings",
+                "CREATE TRIGGER obj_review_guard_v1_done",
+                "CREATE TRIGGER obj_review_guard_v1_insert",
+                "guard readback",
+                "UPDATE obj_spaces SET settings",
+                "INSERT INTO obj_review_policy (space, generation) VALUES (?, ?)",
+                "INSERT INTO obj_events",
+                "INSERT OR REPLACE INTO obj_idem",
+                "before commit",
+            ] {
+                if create && prefix.starts_with("UPDATE") {
+                    continue;
+                }
+                let db = Writer::new(Missing::Nothing).await;
+                let w = World::with_reviews(db.clone(), false).await;
+                assert!(w.obj.reviews_enabled());
+                let h = human();
+                w.ok(&h, "obj_spaces", json!({})).await;
+                if !create {
+                    w.ok(&h, "obj_space_create", json!({"slug":"scp","key":"SCP"}))
+                        .await;
+                }
+                let (method, p) = activation(create);
+                let before = snapshot(&w).await;
+                let emitted = w.state.lock().unwrap().emitted.len();
+                db.fail_after(prefix);
+                assert_eq!(
+                    w.code(&h, method, p.clone()).await,
+                    "unavailable",
+                    "{prefix}"
+                );
+                assert!(db.after.lock().unwrap().is_none(), "{prefix}");
+                assert_eq!(snapshot(&w).await, before, "{prefix}");
+                assert_eq!(w.state.lock().unwrap().emitted.len(), emitted);
+                let made = w.ok(&h, method, p.clone()).await;
+                assert_eq!(rows(w.obj.sql(), GUARDS).await.len(), 3);
+                assert_eq!(rows(w.obj.sql(), MARKER).await.len(), 1);
+                assert_eq!(w.ok(&h, method, p).await, made);
+                assert_eq!(w.state.lock().unwrap().emitted.len(), emitted + 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn late_marker_and_guard_damage_are_checked_before_replay() {
+        let dir = std::env::temp_dir().join(new_id("guard", support::START));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("home.sqlite");
+        let path = file.to_str().unwrap();
+        let db = Writer::open(path, Missing::Nothing).await;
+        let w = World::with_reviews(db.clone(), false).await;
+        let peer = World::with_reviews(Writer::open(path, Missing::Nothing).await, false).await;
+        let sql = w.obj.sql();
+        let h = human();
+        let method = "obj_space_create";
+        let p = json!({"slug":"plain","key":"PLN","client_id":"prior"});
+        let made = w.ok(&h, method, p.clone()).await;
+        w.state.lock().unwrap().guards = false;
+        assert_eq!(w.code(&h, method, p.clone()).await, "unavailable");
+        w.state.lock().unwrap().guards = true;
+        let (activate, params) = activation(true);
+        peer.ok(&h, activate, params).await;
+        let expected = rows(sql, GUARDS).await;
+        assert_eq!(expected.len(), 3);
+        db.fail_after("SELECT t.name, t.sql FROM obj_review_policy");
+        assert_eq!(w.code(&h, method, p.clone()).await, "unavailable");
+        assert!(db.after.lock().unwrap().is_none());
+        for replacement in [
+            None,
+            Some("BEFORE UPDATE OF state_cat ON obj_items"),
+            Some("AFTER UPDATE OF state_cat ON obj_items"),
+            Some("BEFORE UPDATE OF state ON obj_items"),
+        ] {
+            rows(sql, "DROP TRIGGER obj_review_guard_v1_done").await;
+            if let Some(event) = replacement {
+                let ddl =
+                    format!("CREATE TRIGGER obj_review_guard_v1_done {event} BEGIN SELECT 1; END");
+                rows(sql, &ddl).await;
+            }
+            let damaged = snapshot(&w).await;
+            assert_eq!(w.code(&h, method, p.clone()).await, "unavailable");
+            assert_eq!(snapshot(&w).await, damaged);
+            assert!(w.obj.reviews_enabled());
+            peer.obj.migrate().await.unwrap();
+            assert_eq!(w.ok(&h, method, p.clone()).await, made);
+            let restored = rows(sql, GUARDS).await;
+            assert_eq!(restored.len(), expected.len());
+            for (a, b) in restored.iter().zip(&expected) {
+                assert_eq!(a.str("sql").unwrap(), b.str("sql").unwrap());
+            }
+        }
+        peer.ok(
+            &h,
+            "obj_space_update",
+            json!({"space":"scp","set":{"settings":{"review":{"mode":"none"}}},"reason":"Paused"}),
+        )
+        .await;
+        rows(sql, "DROP TRIGGER obj_review_guard_v1_insert").await;
+        assert_eq!(w.code(&h, method, p.clone()).await, "unavailable");
+        drop(peer);
+        let reopened = World::with_reviews(Writer::open(path, Missing::Nothing).await, false).await;
+        assert_eq!(rows(sql, MARKER).await.len(), 1);
+        assert_eq!(reopened.ok(&h, method, p).await, made);
+        drop((reopened, w, db));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unserved_routes_check_typed_options_and_batch_references() {
+        let check = |method: &str, p: Value| check_unserved_reviews(method, p.as_object().unwrap());
+        for method in ["obj_reviews", "obj_review_request", "obj_review_decide"] {
+            let code = ErrorCode::MethodNotFound;
+            assert_eq!(check(method, json!({})).unwrap_err().code, code);
+            let batch = json!({"ops":[{"method":method}]});
+            assert_eq!(check("obj_batch", batch).unwrap_err().code, code);
+        }
+        let tree = json!({"and":[{"not":{"or":[{"field":"reviewer","op":"null"}]}}]});
+        for (method, p) in [
+            ("obj_get", json!({"reviews":false})),
+            ("obj_space_create", json!({"settings":{"review":null}})),
+            ("obj_space_update", json!({"set":{"settings":{"review":{}}}})),
+            ("obj_items", json!({"filter":tree})),
+            ("obj_items", json!({"filter":"-review:approved,dismissed"})),
+            ("obj_put", json!({"type":"view","filter":"has:reviewer"})),
+            ("obj_put", json!({"type":"view","filter":tree})),
+        ] {
+            assert_eq!(check(method, p).unwrap_err().code, ErrorCode::InvalidParams);
+        }
+        for (method, p) in [
+            ("obj_put", json!({"type":"view","filter":"$0.filter"})),
+            ("obj_put", json!({"type":"view","filter":{"not":"$0.filter"}})),
+            ("obj_put", json!({"type":"view","filter":{"field":"$0.name"}})),
+            ("obj_space_update", json!({"set":"$0"})),
+            ("obj_space_update", json!({"set":{"settings":"$0.settings"}})),
+            ("obj_space_create", json!({"settings":"$0.settings"})),
+            ("obj_create", json!({"reviews":"$0.archived"})),
+        ] {
+            let op = json!({"method":method,"params":p});
+            let batch = json!({"ops":[{"method":"obj_batch","params":{"ops":[op]}}]});
+            assert_eq!(
+                check("obj_batch", batch).unwrap_err().code,
+                ErrorCode::InvalidParams
+            );
+        }
+        check(
+            "obj_items",
+            json!({"q":"review:approved","view":"viw_saved"}),
+        )
+        .unwrap();
+        check("obj_items", json!({"filter":"\"review:approved\""})).unwrap();
+        check(
+            "obj_batch",
+            json!({"ops":[
+                {"method":"obj_create","params":{"title":"review:approved","body":"reviews"}},
+                {"method":"obj_update","params":{"item":"$0","set":{"state":"done"}}},
+                {"method":"obj_put","params":{"type":"view","filter":{"field":"owner","value":"$0.owner"}}}
+            ]}),
+        )
+        .unwrap();
     }
 }
