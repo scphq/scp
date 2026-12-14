@@ -511,7 +511,8 @@ impl Model {
         let quiet = self
             .heard
             .is_none_or(|at| now >= at.saturating_add(QUIET_MS));
-        self.heard = Some(now);
+        // the latest input counts, should one ever be read with an older stamp
+        self.heard = Some(self.heard.map_or(now, |at| at.max(now)));
         quiet
     }
 
@@ -2558,6 +2559,14 @@ mod tests {
             "one note for the press too soon and one for the repeats: {:?}",
             entries(&model)
         );
+        // a key stamped earlier than the one before it leaves the later one as the input a chord must stand apart from
+        let mut model = operated();
+        model.prompt(&prompt("prm_1", "Bash"));
+        ready(&mut model, 1_000);
+        model.key(Key::Down, 5_000);
+        model.key(Key::Down, 100);
+        model.key(Key::Allow, 5_010);
+        assert_eq!(model.decision, None);
         // a paste that starts with the chord's byte: the rest of it comes at once and calls the chord off
         let mut model = operated();
         model.prompt(&prompt("prm_1", "Bash"));
