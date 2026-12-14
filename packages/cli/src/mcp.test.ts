@@ -11,7 +11,7 @@ import { routedHooks } from "./hook-test"
 setDefaultTimeout(30_000)
 
 const entry = join(import.meta.dir, "cli.ts")
-const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|CODEX_THREAD_ID)/
+const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_THREAD_ID)/
 
 /** this process's environment without any harness's markers, so detection sees only what a test sets */
 function cleanEnv(extra: Record<string, string>): Record<string, string> {

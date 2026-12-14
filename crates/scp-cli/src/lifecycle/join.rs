@@ -100,12 +100,13 @@ pub fn join(call: &Call) -> Done {
     let tool = join_tool(handle.as_deref(), under);
     let table: Table = read_ps_table(SHELL_PS_TIMEOUT_MS).map(Rc::new);
     let here = walk(call.env, route::shell_pid(), table.clone());
+    let codex = codex_shell(call.env, here.harness.as_deref());
     let key = here.own.last().cloned();
     let Some((key, (pid, start))) = key.and_then(|k| process_key(&k).map(|m| (k, m))) else {
         if here.unread {
             return Err(usage(format!("{CLI_NAME} join: {PS_UNREAD}")));
         }
-        if codex_shell(call.env) {
+        if codex {
             return Err(usage(format!(
                 "{CLI_NAME} join: the codex sandbox hides the harness; use {tool} instead"
             )));
@@ -170,7 +171,7 @@ pub fn join(call: &Call) -> Done {
     let runtime = runtime()?;
     let local = tokio::task::LocalSet::new();
     let view = local.block_on(&runtime, async {
-        let client = connect_shell(&dir, call.env, &tool).await?;
+        let client = connect_shell(&dir, call.env, &tool, codex).await?;
         let reply = hello_with_process_key(hello, |fields| client.hello_line(fields)).await;
         client.close();
         let result = result_of(&reply?)?;

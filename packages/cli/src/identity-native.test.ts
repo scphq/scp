@@ -6,7 +6,7 @@ setDefaultTimeout(60_000)
 
 /** the native MCP server, when the run names one: its identity must equal this CLI's for the same process tree and environment */
 const nativeBin = process.env.SCP_NATIVE === "1" ? process.env.SCP_MCP_BIN : undefined
-const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|CLAUDE_BG_|OPENCODE|GROK_|MUSE_|ANTIGRAVITY_|CODEX_|SCP_)/
+const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|CLAUDE_BG_|OPENCODE|GROK_|MUSE_|KIMI_|ANTIGRAVITY_|CODEX_|SCP_)/
 const THREAD = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
 const SESSION = "11111111-2222-4333-8444-555555555555"
 

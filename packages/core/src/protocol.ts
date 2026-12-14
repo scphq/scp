@@ -785,6 +785,53 @@ export interface StopWaitResult {
   brief?: true
 }
 
+export interface PromptedParams {
+  tldr_every?: number
+  steer?: boolean
+  session_id?: string
+}
+
+export interface InjectParams {
+  stop?: boolean
+  count?: boolean
+  hold_unread?: boolean
+  directives?: boolean
+  wait_s?: number
+  push_now?: boolean
+  prompt_only?: boolean
+}
+
+export interface InjectionReceipt {
+  seqs: number[]
+  hold: string | null
+  read?: number[]
+  push?: boolean
+  nudged?: number[]
+  restated?: number[]
+  preamble?: boolean
+}
+
+export interface PendingStop extends InjectionReceipt {
+  session_id: string
+}
+
+export interface InjectedParams extends InjectionReceipt {
+  deferred?: boolean
+  stop?: boolean
+  intro?: boolean
+  pending_stop?: PendingStop
+}
+
+export interface EventParams {
+  kind: ActivityKind
+  tool?: string | null
+  summary?: string | null
+  agent?: string | null
+  session_id?: string
+  transcript_path?: string | null
+  stop_hook_active?: boolean
+}
+
 export interface SendParams {
   to: string | string[]
   body: string

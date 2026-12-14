@@ -69,6 +69,7 @@ const VOLATILE: &[&str] = &[
     "briefed",
     "introduced",
     "directive_holds",
+    "pending_stop",
     "harness_session",
     "harness_transcript",
     "auth",

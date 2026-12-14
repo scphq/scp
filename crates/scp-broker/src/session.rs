@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use scp_core::protocol::ErrorCode;
+use scp_core::protocol::{ErrorCode, PendingStop};
 use serde_json::{Map, Value, json};
 
 use crate::claims::same_harness;
@@ -9,6 +9,13 @@ use crate::proto::RpcError;
 use crate::scrub::{find_secret, redact_secrets, strip_control};
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
+
+enum StopSignal<'a> {
+    Release,
+    Steer(&'a str),
+    Active(&'a str),
+    End(&'a str),
+}
 
 pub fn js_whitespace(c: char) -> bool {
     matches!(c, '\u{0009}'..='\u{000d}' | '\u{0020}' | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
@@ -270,12 +277,16 @@ impl Core {
         params: &Map<String, Value>,
         hook: &HookOf,
     ) -> Result<Value, RpcError> {
-        if !self
-            .holds(&self.must_endpoint(endpoint).await?, hook)
-            .await?
-        {
+        let me = self.must_endpoint(endpoint).await?;
+        if !self.holds(&me, hook).await? {
             return Ok(json!({"prompted":false}));
         }
+        let signal = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|_| flag(params, "steer"))
+            .map_or(StopSignal::Release, StopSignal::Steer);
+        self.finish_stop(&me, signal).await?;
         self.store
             .all(
                 "UPDATE endpoints SET prompts = COALESCE(prompts, 0) + 1, pushes = 0 WHERE id = ?",
@@ -312,6 +323,8 @@ impl Core {
 }
 
 mod push;
+#[cfg(test)]
+pub(crate) use push::tests::worker_pair;
 pub use push::{HANDBACK_CUT, LiveWorkers, handback_output, keep_last, wakes};
 
 const GONE_PREFIX: &str = "_gone_";
@@ -772,7 +785,12 @@ impl Core {
     }
 
     /// the parent's messages to `me` a stop restates: not restated yet and unread or injected at or after its last tool event
-    async fn late_directives(&self, me: &Row, now: i64) -> Result<Vec<Row>, RpcError> {
+    async fn late_directives(
+        &self,
+        me: &Row,
+        now: i64,
+        prompt_only: bool,
+    ) -> Result<Vec<Row>, RpcError> {
         let id = text(me, "id").unwrap_or("");
         let tool = self.count("SELECT COALESCE(MAX(at), 0) AS n FROM activity WHERE endpoint = ? AND kind = 'tool' AND agent IS NULL", &[sv(id)]).await?;
         let mut senders = self.steer_issuers(me).await?;
@@ -797,7 +815,12 @@ impl Core {
             return Ok(Vec::new());
         }
         let marks = vec!["?"; senders.len()].join(", ");
-        let mut params = vec![sv(id), SqlValue::Int(now), SqlValue::Int(tool)];
+        let last = if prompt_only {
+            SqlValue::Null
+        } else {
+            SqlValue::Int(tool)
+        };
+        let mut params = vec![sv(id), SqlValue::Int(now), last];
         params.extend(senders.iter().map(sv));
         params.push(SqlValue::Int(self.cap("inboxPage", 100)));
         let rows = self.store.all(&format!("SELECT m.*, d.seq AS seq FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.endpoint = ? AND d.expires_at > ? AND d.restated_at IS NULL AND (d.acked_at IS NULL OR d.injected_at >= ?) AND m.from_ep IN ({marks}) AND m.via IS NULL ORDER BY d.seq LIMIT ?"), &params).await?;
@@ -818,7 +841,10 @@ impl Core {
         Ok(out)
     }
 
-    /// unread deliveries no hook has shown yet, held from other hooks; a stop or a count only counts, and a stop says whether to block
+    /// Offers unseen unread deliveries oldest first, held from other hooks until confirmed or expired.
+    /// A count reports unread totals. A stop also checks whether to block and, with `push_now`,
+    /// offers ready worker messages if unblocked. A `prompt_only` prompt includes live workers
+    /// and uses the push byte budget.
     pub async fn inject(
         &mut self,
         conn: ConnectionId,
@@ -834,6 +860,7 @@ impl Core {
             );
         }
         let (stop, count) = (flag(params, "stop"), flag(params, "count"));
+        let prompt_only = flag(params, "prompt_only");
         let wake = !stop
             && !count
             && params
@@ -901,7 +928,7 @@ impl Core {
             let late = if flag(params, "directives")
                 && integer(&me, "directive_holds").unwrap_or(0) < self.cap("directiveHolds", 5)
             {
-                self.late_directives(&me, now).await?
+                self.late_directives(&me, now, prompt_only).await?
             } else {
                 Vec::new()
             };
@@ -910,7 +937,19 @@ impl Core {
                 .await?;
             let hold = self.hold_seqs(&offered, now, None).await?;
             self.received(endpoint, &shown, now).await?;
-            let mut out = json!({"messages":[],"offered":offered,"hold":hold,"more":0,"unread":unread,"block":forced || !nudge.is_empty() || !late.is_empty(),"forced":forced});
+            let block = forced || !nudge.is_empty() || !late.is_empty();
+            let mut out = json!({"messages":[],"offered":offered,"hold":hold,"more":0,"unread":unread,"block":block,"forced":forced});
+            if flag(params, "push_now") && !block && from_workers > 0 {
+                let push = self.stop_wait(conn, &Map::new(), false).await?;
+                if push["offered"].as_array().is_some_and(|v| !v.is_empty()) {
+                    for key in ["messages", "offered", "hold"] {
+                        out[key] = push[key].clone();
+                    }
+                    out["more"] = json!(
+                        push["more"].as_i64().unwrap_or(0) + push["others"].as_i64().unwrap_or(0)
+                    );
+                }
+            }
             let object = out.as_object_mut().ok_or_else(RpcError::internal)?;
             if total > nudge.len() as i64 {
                 object.insert("nudge_more".into(), json!(total - nudge.len() as i64));
@@ -959,8 +998,12 @@ impl Core {
             .budget(
                 &rows,
                 endpoint,
-                self.cap("injectBytes", 7168),
-                (!wake).then_some((&me, now)),
+                if prompt_only {
+                    self.cap("pushBytes", 20480)
+                } else {
+                    self.cap("injectBytes", 7168)
+                },
+                (!wake && !prompt_only).then_some((&me, now)),
             )
             .await?;
         let hold = self.hold_seqs(&offered, now, None).await?;
@@ -1058,6 +1101,9 @@ impl Core {
         params: &Map<String, Value>,
     ) -> Result<Value, RpcError> {
         let (endpoint, hook) = self.hook_of(conn)?;
+        if let Some(pending) = params.get("pending_stop") {
+            self.pending_stop(&endpoint, pending, &hook).await?;
+        }
         let injected = self
             .injected(
                 &endpoint,
@@ -1102,6 +1148,105 @@ impl Core {
             );
         }
         Ok(Value::Object(out))
+    }
+
+    async fn pending_stop(
+        &mut self,
+        endpoint: &str,
+        value: &Value,
+        hook: &HookOf,
+    ) -> Result<(), RpcError> {
+        let me = self.must_endpoint(endpoint).await?;
+        if !self.holds(&me, hook).await? {
+            return Ok(());
+        }
+        let invalid = || RpcError::invalid_params("invalid pending stop");
+        let pending: PendingStop = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+        if !crate::claims::harness_session(&pending.session_id) || value.get("hold").is_none() {
+            return Err(invalid());
+        }
+        for key in ["seqs", "read", "nudged", "restated"] {
+            if let Some(seqs) = value.get(key) {
+                seq_list(Some(seqs), self.cap("inboxPage", 100))?;
+            }
+        }
+        self.finish_stop(&me, StopSignal::Release).await?;
+        self.store
+            .all(
+                "UPDATE endpoints SET pending_stop = ? WHERE id = ?",
+                &[sv(json!(pending).to_string()), sv(endpoint)],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn finish_stop(&mut self, me: &Row, signal: StopSignal<'_>) -> Result<(), RpcError> {
+        let Some(raw) = text(me, "pending_stop") else {
+            return Ok(());
+        };
+        let endpoint = text(me, "id").ok_or_else(RpcError::internal)?;
+        let pending: PendingStop = serde_json::from_str(raw).map_err(|_| RpcError::internal())?;
+        let confirm = match signal {
+            StopSignal::Release => false,
+            StopSignal::Steer(session) => session == pending.session_id,
+            StopSignal::Active(session) if session == pending.session_id => true,
+            StopSignal::End(session) if session == pending.session_id => false,
+            _ => return Ok(()),
+        };
+        let mut receipt = pending.receipt;
+        if !confirm {
+            if let Some(hold) = receipt.hold {
+                self.store.all("UPDATE deliveries SET offered_hold = NULL, offered_until = NULL WHERE endpoint = ? AND offered_hold = ?", &[sv(endpoint), sv(hold)]).await?;
+            }
+        } else {
+            let hook = HookOf::default();
+            let current: HashSet<i64> = self
+                .store
+                .all(
+                    "SELECT seq FROM deliveries WHERE endpoint = ? AND offered_hold = ?",
+                    &[
+                        sv(endpoint),
+                        receipt.hold.clone().map_or(SqlValue::Null, sv),
+                    ],
+                )
+                .await?
+                .iter()
+                .filter_map(|row| integer(row, "seq"))
+                .collect();
+            receipt.seqs.retain(|seq| current.contains(seq));
+            receipt.read.retain(|seq| current.contains(seq));
+            receipt.restated.retain(|seq| current.contains(seq));
+            let read = json!(receipt.read);
+            self.injected(
+                endpoint,
+                Some(&json!(receipt.seqs)),
+                Some(&json!(receipt.hold)),
+                Some(&read),
+                false,
+            )
+            .await?;
+            if !receipt.restated.is_empty() {
+                self.restated(endpoint, Some(&json!(receipt.restated)), None, &hook)
+                    .await?;
+            }
+            if !receipt.nudged.is_empty() {
+                self.nudged(endpoint, Some(&json!(receipt.nudged)), &hook)
+                    .await?;
+            }
+            if receipt.push && !receipt.seqs.is_empty() {
+                self.pushed(endpoint, Some(&read), &hook).await?;
+            }
+            if receipt.preamble && !receipt.seqs.is_empty() {
+                self.mark_session(endpoint, "briefed", &hook).await?;
+            }
+        }
+        self.store
+            .all(
+                "UPDATE endpoints SET pending_stop = NULL WHERE id = ?",
+                &[sv(endpoint)],
+            )
+            .await?;
+        Ok(())
     }
 
     /// a hook printed a stop's nudges: those deliveries are never nudged about again
@@ -1351,6 +1496,11 @@ impl Core {
             && agent.is_none()
             && let Some(session) = reported
         {
+            if kind == "stop" && flag(params, "stop_hook_active") {
+                self.finish_stop(&me, StopSignal::Active(session)).await?;
+            } else if kind == "session_end" {
+                self.finish_stop(&me, StopSignal::End(session)).await?;
+            }
             let transcript = params
                 .get("transcript_path")
                 .and_then(Value::as_str)

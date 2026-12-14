@@ -179,6 +179,7 @@ const ENDPOINT_COLUMNS: &[(&str, &str)] = &[
     ("briefed", "INTEGER"),
     ("introduced", "INTEGER"),
     ("directive_holds", "INTEGER"),
+    ("pending_stop", "TEXT"),
     ("harness_session", "TEXT"),
     ("harness_origin", "TEXT"),
     ("harness_transcript", "TEXT"),

@@ -88,7 +88,10 @@ impl CallError {
         if keyed
             || IDEMPOTENT_WRITES.contains(&method)
             || is_broker_read(method, params)
-            || (method == "injected" && params["stop"] != true && params["push"] != true)
+            || (method == "injected"
+                && params["stop"] != true
+                && params["push"] != true
+                && params.get("pending_stop").is_none())
         {
             Ok(())
         } else {
@@ -904,6 +907,24 @@ mod tests {
         }
         for params in [json!({ "push": true }), json!({ "stop": true })] {
             assert!(lost.check_replay("injected", &params, false).is_err());
+        }
+    }
+
+    #[test]
+    fn a_pending_stop_retries_a_stopping_refusal_but_not_a_lost_answer() {
+        let lost = CallError::Io("lost answer".into());
+        let stopped = CallError::relay("unauthorized", BROKER_STOPPING);
+        let receipt = json!({ "seqs": [1], "hold": "h" });
+        assert_eq!(lost.check_replay("injected", &receipt, false), Ok(()));
+        for push in [false, true] {
+            let mut pending = json!({ "session_id": "s", "seqs": [1], "hold": "h" });
+            if push {
+                pending["push"] = json!(true);
+            }
+            let params = json!({ "seqs": [], "hold": null, "pending_stop": pending });
+            assert_eq!(stopped.check_replay("injected", &params, false), Ok(()));
+            let error = lost.check_replay("injected", &params, false).unwrap_err();
+            assert!(error.message().contains("outcome is unknown for injected"));
         }
     }
 

@@ -92,6 +92,49 @@ brokerSuite("broker hook rpc", (start) => {
     expect((await worker.request<Receipts>("receipts", { id: sent.id })).recipients[0]!.read_at).not.toBeNull();
   });
 
+  for (const outcome of ["dropped", "honoured", "steered"]) {
+    test(`Kimi delivers worker mail once when a denied Stop is ${outcome}`, async () => {
+      const broker = await start();
+      const main = await subject(broker, "kimi");
+      const grant = await main.request<{ token: string }>("grant", { name: "w1", spawn: true });
+      const worker = await broker.agent("w1", "codex", {}, { grant: grant.token, process: "pid:999991:conformance", session: "worker-session" });
+      const { id } = await worker.request<{ id: string }>("send", { to: "subject", body: "worker result" });
+      const readAt = async () => (await worker.request<Receipts>("receipts", { id })).recipients[0]!.read_at;
+      const kimi = env(broker, {});
+      const stop = await hookRpc(broker, ["kimi", "--push-wait", "570"], event(broker, "Stop", { stop_hook_active: false }), kimi);
+      expect(JSON.parse(stop.stdout).hookSpecificOutput).toEqual({
+        permissionDecision: "deny",
+        permissionDecisionReason: expect.stringContaining("worker result"),
+      });
+      expect(stop.deadlines).toEqual([]);
+      expect(await readAt()).toBeNull();
+      const active = event(broker, "Stop", { stop_hook_active: true });
+      await hookRpc(broker, ["kimi"], { ...active, session_id: "another" }, kimi);
+      expect(await readAt()).toBeNull();
+      const continued = outcome !== "dropped";
+      if (outcome === "honoured") expect((await hookRpc(broker, ["kimi"], active, kimi)).stdout).toBe("");
+      if (outcome === "steered") {
+        await worker.request("send", { to: "subject", body: "new mail" });
+        const steer = event(broker, "UserPromptSubmit", { prompt: "go on", is_steer: true });
+        const { stdout } = await hookRpc(broker, ["kimi"], steer, kimi);
+        expect(stdout).not.toContain("worker result");
+        expect(JSON.parse(stdout).hookSpecificOutput.additionalContext).toContain("new mail");
+      }
+      const before = await readAt();
+      expect(before !== null).toBe(continued);
+      const prompt = () => hookRpc(broker, ["kimi"], event(broker, "UserPromptSubmit", { prompt: "continue", session_id: "next" }), kimi);
+      const { stdout } = await prompt();
+      if (continued) expect(stdout).not.toContain("worker result");
+      else expect(JSON.parse(stdout).hookSpecificOutput.additionalContext).toContain("worker result");
+      const after = await readAt();
+      expect(after).not.toBeNull();
+      if (continued) expect(after).toBe(before);
+      await hookRpc(broker, ["kimi"], active, kimi);
+      expect((await prompt()).stdout).not.toContain("worker result");
+      expect(await readAt()).toBe(after);
+    });
+  }
+
   test("an opencode wake hook waits for mail and offers it as the next prompt", async () => {
     const broker = await start();
     await subject(broker, "opencode");
