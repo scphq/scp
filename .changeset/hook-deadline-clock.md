@@ -2,4 +2,4 @@
 "@scp-dev/cli": patch
 ---
 
-Keep wake deadlines and native connection retries accurate when the clock ticks during the calculation.
+Native hook connection retries now stop exactly one second before the hook deadline even when the clock ticks during the calculation.

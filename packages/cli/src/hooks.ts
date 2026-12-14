@@ -259,7 +259,7 @@ export interface HookOptions extends Pick<IdentityInput, "readProcessKey" | "sta
   stdin: AsyncIterable<string | Uint8Array>
   /** a broker connection, started when `start` and none runs, retried as `retry` says */
   connect: (start: boolean, retry?: ConnectRetry) => Promise<RelayClient>
-  /** process start in epoch ms, defaulting to runHook entry for pushes and the start of the wait for wakes */
+  /** process start in epoch ms, defaults to runHook entry or, for wakes, to the start of the wait */
   began?: number
   /** clock for the wake deadline, epoch ms */
   now?: () => number
