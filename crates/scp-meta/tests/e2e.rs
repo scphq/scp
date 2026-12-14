@@ -1780,6 +1780,87 @@ fn a_frame_of_another_size_calls_off_a_pending_answer_whatever_drew_it() {
     });
 }
 
+/// the selected prompt was on screen long enough, then a frame of another size is drawn (a broker event, no resize event read): Enter
+/// right after it opens nothing, as the selection must be on screen at the new size for the delay
+#[test]
+fn a_frame_of_another_size_restarts_the_selections_delay() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let (meta, _lead, _proxy) = approving(&relay).await;
+        let mut asked = asking(&relay, &meta, "ls").await;
+        meta.press(KeyCode::Tab);
+        meta.shows(&["Enter opens it for review"]).await;
+        tokio::time::sleep(settled()).await;
+        meta.backend.0.borrow_mut().resize(100, 26);
+        let second = tokio::task::spawn_local(permission(
+            relay.socket(),
+            relay.home.clone(),
+            json!({"command": "pwd"}),
+        ));
+        meta.shows(&["needs you (2)"]).await;
+        meta.press(KeyCode::Enter);
+        meta.shows(&["Enter came before the selected prompt was on screen"])
+            .await;
+        assert!(
+            !meta
+                .backend
+                .screen()
+                .contains("reviewing a permission prompt")
+        );
+        unanswered(&mut asked).await;
+        second.abort();
+        meta.quit().await;
+    });
+}
+
+/// a pending answer, then the terminal is resized with no resize event read and no frame drawn before the answer is due: the size the
+/// terminal has then is not the last frame's, so nothing is sent
+#[test]
+fn a_resize_nothing_drew_before_the_answer_was_due_calls_it_off() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let (meta, _lead, _proxy) = approving(&relay).await;
+        let mut asked = review_of(&meta, &relay, "ls").await;
+        meta.chord('t');
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        meta.backend.0.borrow_mut().resize(100, 26);
+        meta.shows(&["your allow was not sent: the terminal"]).await;
+        unanswered(&mut asked).await;
+        meta.quit().await;
+    });
+}
+
+/// an input read before the answer came due but still waiting for the loop when the deadline passes is handled first, and calls the
+/// answer off: a chord read 400 ms ago and a scroll key read now reach the loop together, so the answer is already due behind it
+#[test]
+fn an_input_waiting_when_the_answer_falls_due_is_handled_first() {
+    let relay = Relay::start(Limits::default(), None);
+    local(async {
+        let (meta, _lead, _proxy) = approving(&relay).await;
+        let mut asked = review_of(&meta, &relay, "ls").await;
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let now = Instant::now();
+            meta.send(
+                KeyCode::Char('t'),
+                KeyModifiers::CONTROL,
+                now - Duration::from_millis(400),
+            );
+            meta.send(KeyCode::Down, KeyModifiers::NONE, now);
+            let waited = tokio::time::timeout(Duration::from_millis(300), &mut asked).await;
+            assert!(waited.is_err(), "the hook printed {waited:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        meta.chord('x');
+        assert_eq!(
+            asked.await.unwrap(),
+            DENY,
+            "the review stayed open for a chord on its own"
+        );
+        meta.quit().await;
+    });
+}
+
 /// a key's release changes nothing: not a pending answer, nor a review, whichever key it is
 #[test]
 fn a_key_release_changes_nothing() {

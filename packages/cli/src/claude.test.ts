@@ -225,10 +225,12 @@ describe("swarm claude", () => {
     expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead" })
     // a listing that fails stops the resume rather than giving it the caller's mount: no JSON list, or a list with an unsuccessful exit
     writeFileSync(join(f.home, "agents.status"), "1")
-    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000"]) await stops(target)
+    // a full id with no recorded mount stops too: the listing, not the records, says which session it is
+    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000", "0d0d0d0d-1111-4000-8000-000000000000"]) await stops(target)
     writeFileSync(join(f.home, "agents.status"), "0")
     writeFileSync(join(f.home, "agents.json"), "not json")
-    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000"]) await stops(target)
+    // a full id with no recorded mount stops too: the listing, not the records, says which session it is
+    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000", "0d0d0d0d-1111-4000-8000-000000000000"]) await stops(target)
   })
 
   test("--resume of a live background session attaches to it instead of starting a second claude", async () => {
