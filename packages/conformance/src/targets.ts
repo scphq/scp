@@ -256,6 +256,16 @@ export class ProcessTarget implements Target {
   async seedReview(account: string, fixture: ReviewFixture) {
     await this.tsAdmin({ action: "seed-review", account, fixture });
   }
+  async unauthenticatedSeedStatus(): Promise<number> {
+    if (this.name !== "hosted" || !this.adminUrl) throw new Error("hosted admin unavailable");
+    const response = await fetch(`${this.adminUrl}/_admin`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "seed-review", account: `rev-${crypto.randomUUID().slice(0, 10)}`, fixture: { kind: "unbound", machine: "x" } }),
+    });
+    await response.body?.cancel();
+    return response.status;
+  }
   async revoke(credentialId: string) {
     if (this.docker) return this.docker.revoke(credentialId);
     if (this.adminRoute) {

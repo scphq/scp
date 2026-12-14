@@ -3,6 +3,8 @@ import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { RelayError } from "@scp-dev/core"
+import type { BridgeConfig } from "./bridge"
 import { GRACE } from "./chat-launches"
 import { RelayClient } from "./client"
 import { ProcessReader } from "./process-key"
@@ -775,7 +777,7 @@ test("a legacy hub chat with a missing source keeps its provider routing hint", 
   expect(f.db.query("SELECT value FROM obj_host_state WHERE key = ?").get(`hubchat:${end.chat}`)).toEqual({ value: "1" })
 })
 
-test("an ordinary obj_forward follows a replacement socket while the outbox flushes", async () => {
+async function delayedOutbox() {
   const f = await fixture()
   const timers = spyOn(globalThis, "setTimeout")
   try {
@@ -789,21 +791,36 @@ test("an ordinary obj_forward follows a replacement socket while the outbox flus
     f.fake.drop("ada", "desk")
     const retry = () => timers.mock.calls.find(([, ms]) => ms === 123_000)?.[0]
     await until(() => !!retry())
-    const calls = Promise.allSettled([
-      f.bridge.objForward!(f.source, "obj_spaces", {}),
-      f.bridge.objForward!(f.source, "obj_chat_state", ready, { launcher: { link: f.bridge.chatSync!()! } }),
-    ])
-    f.fake.drop("ada", "desk")
-    await until(() => f.calls.filter((c) => c.method === "subscribe").length === 3 && f.bridge.status().connected)
-    f.db.exec("DELETE FROM outbox")
-    retry()!()
-    const [ordinary, pinned] = await calls
-    expect(pinned).toMatchObject({ status: "rejected", reason: { code: "unavailable" } })
-    expect(ordinary).toEqual({ status: "fulfilled", value: {} })
-    expect(f.forwarded).toEqual([{}])
+    return { f, retry: retry()! }
   } finally {
     timers.mockRestore()
   }
+}
+
+test("A replacement fences ordinary objectives and launchers while the outbox flushes", async () => {
+  const { f, retry } = await delayedOutbox()
+  const calls = Promise.allSettled([
+    f.bridge.objForward!(f.source, "obj_spaces", {}),
+    f.bridge.objForward!(f.source, "obj_chat_state", ready, { launcher: { link: f.bridge.chatSync!()! } }),
+  ])
+  f.fake.drop("ada", "desk")
+  await until(() => f.calls.filter((c) => c.method === "subscribe").length === 3 && f.bridge.status().connected)
+  f.db.exec("DELETE FROM outbox")
+  retry()
+  const [ordinary, pinned] = await calls
+  expect(pinned).toMatchObject({ status: "rejected", reason: { code: "unavailable" } })
+  expect(ordinary).toMatchObject({ status: "rejected", reason: { code: "unavailable" } })
+  expect(f.forwarded).toEqual([])
+  expect(await f.bridge.objForward!(f.source, "obj_spaces", {})).toEqual({})
+  expect(f.forwarded).toEqual([{}])
+})
+
+test("objective call is cancelled on stop without waiting for the outbox timer", async () => {
+  const { f } = await delayedOutbox()
+  const call = Promise.allSettled([f.bridge.objForward!(f.source, "obj_spaces", {})])
+  await f.bridge.stop()
+  expect(await Promise.race([call, Bun.sleep(200)])).toMatchObject([{ status: "rejected", reason: { code: "unavailable" } }])
+  expect(f.forwarded).toEqual([])
 })
 
 test("chat_sync fences a confirmed exit and a delayed duplicate through marker expiry", async () => {
@@ -858,4 +875,404 @@ test("chat_sync refuses a mismatched endpoint and cannot close a new holder of t
   f.stop()
   await until(() => f.row().state === "stopped")
   expect(await other.request("whoami")).toMatchObject({ address: "local/chat-abcdef" })
+})
+
+const reviewParts = ["objectives", "objectives.wake", "objectives.reviews"]
+
+async function objectiveLink(hello: Record<string, unknown> = {}, hold = "", config: Partial<BridgeConfig> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "scp-link-"))
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+  const account = crypto.randomUUID()
+  const calls: { method: string; params: Record<string, unknown> }[] = []
+  const replies: ((error?: object) => void)[] = []
+  const control = { hold, fail: "", error: undefined as object | undefined }
+  let link!: Link
+  class Link extends EventTarget {
+    readyState = 1
+    constructor() {
+      super()
+      link = this
+      queueMicrotask(() => this.dispatchEvent(new Event("open")))
+    }
+    receive(frame: object) {
+      this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ jsonrpc: "2.0", ...frame }) }))
+    }
+    send(text: string) {
+      const frame = JSON.parse(text) as { id: number; method: string; params: Record<string, unknown> }
+      calls.push(frame)
+      if (frame.method === control.fail) throw new Error("write failed")
+      const result = frame.method === "hello" ? { account, endpoints: [], capabilities: reviewParts, ...hello } : {}
+      const answer = (data?: object) => this.receive({ id: frame.id, ...(data ? { error: { message: "refused", data } } : { result }) })
+      if (frame.method === control.hold) replies.push(answer)
+      else answer(frame.method === "obj_forward" ? control.error : undefined)
+    }
+    close(code = 1000) {
+      this.readyState = 3
+      this.dispatchEvent(Object.assign(new Event("close"), { code }))
+    }
+  }
+  const broker = await startBroker({
+    dir,
+    policyPath: join(dir, "policy"),
+    idleMs: 0,
+    log: () => {},
+    bridge: {
+      url: "http://127.0.0.1",
+      machine: "m",
+      token: "t",
+      webSocket: Link as unknown as BridgeConfig["webSocket"],
+      fetch: async () => new Response(null, { status: 404 }),
+      ...config,
+    },
+  })
+  cleanups.push(() => broker.stop())
+  const { core, bridge } = broker
+  await until(() => bridge!.status().connected || !!replies.length || link.readyState === 3)
+  const human = core.humanId()
+  const forward = (from = human) => bridge!.objForward!(from, "obj_spaces", {})
+  const sent = () => calls.filter((c) => c.method === "obj_forward").map((c) => c.params)
+  const claim = (handle: string) => core.claim({ handle, harness: "test" }).endpoint.id
+  return { broker, core, bridge: bridge!, account, calls, replies, control, link, human, forward, sent, claim }
+}
+
+test("objective route waits for setup deltas and expires with the socket", async () => {
+  const f = await objectiveLink({}, "subscribe")
+  expect(f.bridge.objectives!()).toBe(false)
+  f.control.hold = "mirror"
+  f.bridge.changed(f.human)
+  f.replies.shift()!()
+  await Bun.sleep(0)
+  expect(f.bridge.status().connected).toBe(false)
+  f.replies.shift()!()
+  await until(() => f.bridge.status().connected)
+  const route = f.bridge.objectiveRoute!()!
+  expect(route.account).toBe(f.account)
+  expect(route.has("objectives.reviews")).toBe(true)
+  f.bridge.relink()
+  expect(f.bridge.objectiveRoute!()).toBe(route)
+  f.link.receive({ method: "revoked", params: {} })
+  expect(f.bridge.objectives!()).toBe(false)
+  expect(route.has("objectives")).toBe(false)
+  await expect(f.forward()).rejects.toMatchObject({ code: "unavailable" })
+})
+
+test("objective handshake ignores a late watch reply after revocation", async () => {
+  const f = await objectiveLink({}, "watch")
+  f.link.receive({ method: "revoked", params: {} })
+  f.replies.shift()!()
+  await Bun.sleep(0)
+  expect(f.calls.map((c) => c.method)).toEqual(["hello", "mirror", "watch"])
+  expect(f.bridge.status().connected).toBe(false)
+})
+
+test("objective route rejects an unusable account or the wrong machine", async () => {
+  for (const hello of [{ account: "a/b" }, { machine: "other" }]) {
+    const f = await objectiveLink(hello)
+    expect(f.bridge.status().connected).toBe(false)
+    expect(f.calls.map((c) => c.method)).toEqual(["hello"])
+  }
+})
+
+test("objective route requires fresh base, wake and review parts and discards malformed bindings", async () => {
+  for (const hello of [
+    { capabilities: ["objectives.reviews", "objectives.wake"] },
+    { capabilities: "objectives" },
+    { capabilities: ["objectives", "objectives.reviews", 1] },
+    { grant_maps: { version: 1, binding: "bad" } },
+  ]) {
+    const f = await objectiveLink(hello)
+    const base = !hello.capabilities || (Array.isArray(hello.capabilities) && hello.capabilities.includes("objectives"))
+    await expect(f.bridge.objForward!(f.human, "obj_reviews", {})).rejects.toMatchObject({ code: base ? "method_not_found" : "unavailable" })
+    expect(f.sent()).toEqual([])
+    if (base) expect(await f.forward()).toEqual({})
+  }
+})
+
+test("objective route checks legacy options in batch order without matching search text or metadata", async () => {
+  const f = await objectiveLink({ capabilities: ["objectives"] })
+  const call = (method: string, params: Record<string, unknown>) => f.bridge.objForward!(f.human, method, params)
+  for (const method of ["obj_reviews", "obj_review_request", "obj_review_decide"]) {
+    await expect(call(method, {})).rejects.toMatchObject({ code: "method_not_found" })
+  }
+  for (const op of [
+    { method: "obj_get", params: { reviews: false } },
+    { method: "obj_items", params: { reviews: null } },
+    { method: "obj_space_create", params: { settings: { review: null } } },
+    { method: "obj_space_update", params: { set: { settings: { review: {} } } } },
+    { method: "obj_items", params: { filter: "-review:approved" } },
+    { method: "obj_put", params: { type: "view", filter: { not: { and: [{ or: [{ field: "reviewer", op: "null" }] }] } } } },
+  ]) {
+    await expect(
+      call("obj_batch", { ops: [{ method: "obj_update", params: { status: "in_review" } }, op, { method: "obj_review_request" }] }),
+    ).rejects.toMatchObject({ code: "invalid_params", detail: { op: 1 } })
+  }
+  expect(f.sent()).toEqual([])
+  expect(await call("obj_items", { filter: '"review:approved"', view: "decisions" })).toEqual({})
+  expect(await call("obj_put", { type: "link", meta: { review: true } })).toEqual({})
+})
+
+test("objective sender follows the same holder through a rename and reversed mirror replies", async () => {
+  const f = await objectiveLink()
+  const id = f.claim("first")
+  f.control.hold = "mirror"
+  f.bridge.changed(id)
+  const call = f.forward(id)
+  f.core.rename({ kind: "endpoint", id, auth: "session" }, { handle: "next" })
+  f.bridge.renamed(id, "first")
+  f.bridge.changed(f.claim("first"))
+  f.replies.pop()!()
+  f.replies.pop()!()
+  await Bun.sleep(0)
+  expect(f.sent()).toEqual([])
+  f.replies.pop()!()
+  expect(await call).toEqual({})
+  expect(f.sent()).toEqual([{ from: "next", method: "obj_spaces", params: {} }])
+})
+
+test("objective sender needs its own mirror and current holder even after a successful resync", async () => {
+  const f = await objectiveLink()
+  const id = f.claim("worker")
+  await expect(f.forward(id)).rejects.toMatchObject({ code: "unavailable" })
+  f.control.hold = "mirror"
+  f.bridge.resync()
+  const call = f.forward(id)
+  const scope = f.core.mirrorScope.bind(f.core)
+  const change = spyOn(f.core, "mirrorScope").mockImplementation((id) => ({ ...scope(id), incarnation: "replacement.0" }))
+  try {
+    f.replies.shift()!()
+    await expect(call).rejects.toMatchObject({ code: "unavailable" })
+    await expect(f.forward(id)).rejects.toMatchObject({ code: "unavailable" })
+    expect(f.sent()).toEqual([])
+  } finally {
+    change.mockRestore()
+  }
+})
+
+test("objective origin is verified after every chunk and new delta settles", async () => {
+  const f = await objectiveLink()
+  f.control.hold = "mirror"
+  const mirrored = f.bridge.mirrorNow!(Array.from({ length: 33 }, (_, i) => f.claim(`w${i}`)))
+  let checks = 0
+  const result = Promise.allSettled([
+    f.bridge.objForward!(
+      f.human,
+      "obj_update",
+      {},
+      {
+        verify() {
+          checks++
+          throw new RelayError("unauthorized", "session ended")
+        },
+      },
+    ),
+  ])
+  f.replies.shift()!()
+  await until(() => !!f.replies.length)
+  f.bridge.changed(f.human)
+  f.replies.shift()!()
+  expect(await mirrored).toBe(true)
+  await Bun.sleep(0)
+  expect(checks).toBe(0)
+  f.replies.shift()!()
+  expect(await result).toMatchObject([{ status: "rejected", reason: { code: "unauthorized" } }])
+  expect(checks).toBe(1)
+  expect(f.sent()).toEqual([])
+})
+
+test("objective route is withdrawn on a failed mirror even with another acknowledgement", async () => {
+  const f = await objectiveLink()
+  f.control.hold = "mirror"
+  f.bridge.changed(f.human)
+  f.bridge.resync()
+  const call = f.forward()
+  f.replies.shift()!({ code: "invalid_params" })
+  f.replies.shift()!()
+  await expect(call).rejects.toMatchObject({ code: "unavailable" })
+  expect(f.bridge.objectives!()).toBe(false)
+  expect(f.link.readyState).toBe(3)
+  expect(f.sent()).toEqual([])
+})
+
+test("objective route is withdrawn on a local mirror failure, write failure or timeout", async () => {
+  for (const failure of ["resync", "write", "timeout"]) {
+    const f = await objectiveLink({}, "", { replyTimeoutMs: 100 })
+    if (failure === "resync") {
+      const candidates = spyOn(f.core, "mirrorCandidates").mockImplementationOnce(() => {
+        throw new Error("cannot build")
+      })
+      try {
+        f.bridge.resync()
+      } finally {
+        candidates.mockRestore()
+      }
+    } else {
+      if (failure === "write") f.control.fail = "obj_forward"
+      else f.control.hold = "obj_forward"
+      await expect(f.forward()).rejects.toMatchObject({ code: "unavailable" })
+    }
+    expect(f.bridge.objectives!()).toBe(false)
+  }
+})
+
+test("objective errors keep only public detail through the bridge and client", async () => {
+  const f = await objectiveLink()
+  const client = await RelayClient.connect(f.broker.socket)
+  cleanups.push(() => client.close())
+  await client.hello({ human: true, tty: true })
+  for (const reason of ["review_required", "review_ineligible", "review_stale", "close_first", "reopen_first"]) {
+    const detail = { reason, op: 0, version: 5 }
+    f.control.error = { code: "scope_refused", retry_after: 0, ...detail, private: "hidden" }
+    await expect(f.forward()).rejects.toMatchObject({ code: "scope_refused", retryAfterS: 0, detail })
+    const error = await client.request("obj_spaces", { home: "org" }).catch((e) => e)
+    if (!(error instanceof RelayError)) throw new Error("expected a refusal")
+    expect(error.detail).toEqual(detail)
+  }
+  for (const [code, reason] of [
+    ["scope_refused", "other"],
+    ["not_found", "review_required"],
+  ]) {
+    f.control.error = { code, reason, op: -1, version: "1", retry_after: -2 }
+    const error = await f.forward().catch((e) => e)
+    if (!(error instanceof RelayError)) throw new Error("expected a refusal")
+    expect(error.detail).toBeUndefined()
+    expect(error.retryAfterS).toBeUndefined()
+  }
+})
+
+async function pendingGrant() {
+  const f = await objectiveLink({ grant_maps: { version: 1, binding: `b_${"0".repeat(32)}` } })
+  const worker = f.claim("worker")
+  const binding = f.core.objBridge!
+  const due = spyOn(f.core, "objGrantDue").mockReturnValueOnce([
+    {
+      worker,
+      holder: f.core.mirrorScope(worker).incarnation!.split(".")[0]!,
+      op_id: crypto.randomUUID(),
+      attempts: 0,
+      expires_at: Date.now() + 60_000,
+      target: binding.target!,
+      spend: { granter: f.human, objective: { kind: "issue" }, title: "work" },
+      answer: null,
+    },
+  ])
+  cleanups.push(() => {
+    due.mockRestore()
+  })
+  return { ...f, binding }
+}
+
+test("objective grant mirrors block user calls until acknowledged", async () => {
+  const f = await pendingGrant()
+  f.control.hold = "mirror"
+  f.binding.drain()
+  expect(f.replies).toHaveLength(1)
+  const call = f.forward()
+  expect(f.sent()).toEqual([])
+  f.replies.shift()!()
+  expect(await call).toEqual({})
+  expect(f.calls.some((c) => c.method === "bridge_grant_map")).toBe(true)
+})
+
+test("objective grant mirror construction failure withdraws the route", async () => {
+  const f = await pendingGrant()
+  const scope = spyOn(f.core, "mirrorScope").mockImplementationOnce(() => {
+    throw new Error("cannot build")
+  })
+  try {
+    f.binding.drain()
+    await expect(f.forward()).rejects.toMatchObject({ code: "unavailable" })
+    expect(f.bridge.objectives!()).toBe(false)
+    expect(f.sent()).toEqual([])
+  } finally {
+    scope.mockRestore()
+  }
+})
+
+for (const step of ["call", "handshake"]) {
+  test(`objective ${step} completes during a stream of unrelated deltas`, async () => {
+    const f = await objectiveLink({}, step === "handshake" ? "subscribe" : "")
+    const other = f.claim("other")
+    f.control.hold = "mirror"
+    f.bridge.changed(other)
+    f.bridge.changed(other)
+    const call = step === "call" ? Promise.allSettled([f.forward()]) : undefined
+    if (!call) f.replies.shift()!()
+    await Bun.sleep(0)
+    const complete = () => (call ? f.sent().length === 1 : f.bridge.objectives!())
+    expect(complete()).toBe(false)
+    const advance = async () => {
+      f.bridge.changed(other)
+      f.replies.shift()!()
+      await Bun.sleep(0)
+      expect(f.replies).toHaveLength(2)
+    }
+    await advance()
+    expect(complete()).toBe(false)
+    await advance()
+    expect(complete()).toBe(true)
+    if (call) expect(await call).toEqual([{ status: "fulfilled", value: {} }])
+    for (const reply of f.replies) reply()
+  })
+}
+
+test("objective call waits for a later sender mirror and fails if it is refused", async () => {
+  const f = await objectiveLink()
+  f.control.hold = "mirror"
+  f.bridge.changed(f.claim("other"))
+  const result = Promise.allSettled([f.forward()])
+  f.bridge.changed(f.human)
+  f.replies.shift()!()
+  expect(await Promise.race([result, Bun.sleep(0)])).toBeUndefined()
+  expect(f.sent()).toEqual([])
+  f.replies.shift()!({ code: "invalid_params" })
+  expect(await result).toMatchObject([{ status: "rejected", reason: { code: "unavailable" } }])
+  expect(f.bridge.objectiveRoute!()).toBeNull()
+  expect(f.sent()).toEqual([])
+})
+
+test("objective call waits for every chunk of a pending mirror group for other endpoints", async () => {
+  const f = await objectiveLink()
+  f.control.hold = "mirror"
+  const mirror = f.bridge.mirrorNow!(Array.from({ length: 33 }, (_, i) => f.claim(`w${i}`)))
+  const call = f.forward()
+  f.replies.shift()!()
+  await until(() => !!f.replies.length)
+  expect(f.sent()).toEqual([])
+  f.replies.shift()!()
+  expect(await mirror).toBe(true)
+  expect(await call).toEqual({})
+})
+
+test("objective sender cannot use an excluded or absent full-sync row", async () => {
+  const f = await objectiveLink({}, "", { mirror: ["ep:worker", "kind:human"] })
+  const included = f.claim("worker")
+  const excluded = f.claim("other")
+  expect(await f.bridge.mirrorNow!([excluded])).toBe(false)
+  await expect(f.forward(excluded)).rejects.toMatchObject({ code: "policy_refused" })
+  expect(await f.bridge.mirrorNow!([included])).toBe(true)
+  const candidates = spyOn(f.core, "mirrorCandidates").mockReturnValueOnce([f.core.whoami(f.human)])
+  try {
+    f.bridge.resync()
+    await expect(f.forward(included)).rejects.toMatchObject({ code: "unavailable" })
+    expect(f.sent()).toEqual([])
+  } finally {
+    candidates.mockRestore()
+  }
+  expect(await f.forward()).toEqual({})
+})
+
+test("objective reply stands if received before close and a lost reply is never retried", async () => {
+  for (const answered of [false, true]) {
+    const f = await objectiveLink({}, "", { backoff: { minMs: 10, maxMs: 20 } })
+    f.control.hold = "obj_forward"
+    const call = Promise.allSettled([f.forward()])
+    if (answered) f.replies.shift()!()
+    f.link.close(4001)
+    const [result] = await call
+    if (answered) expect(result).toEqual({ status: "fulfilled", value: {} })
+    else expect(result).toMatchObject({ status: "rejected", reason: { code: "unavailable" } })
+    expect(f.bridge.objectives!()).toBe(false)
+    await until(() => f.bridge.status().connected)
+    expect(f.sent()).toHaveLength(1)
+  }
 })
