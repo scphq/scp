@@ -12,7 +12,7 @@ export const DUMMY_TOKEN = "XXXX.DUMMY.TOKEN.XXXX";
 
 const bundles = new Map<string, string>();
 
-async function script(entry = join(ROOT, "src/index.ts")): Promise<string> {
+export async function script(entry = join(ROOT, "src/index.ts")): Promise<string> {
   const built = bundles.get(entry);
   if (built) return built;
   const out = await Bun.build({
@@ -99,20 +99,7 @@ export async function startRelay(opts: RelayOptions = {}): Promise<Relay> {
       stderr.on("data", (chunk: Buffer) => process.stderr.write(chunk));
     },
   });
-  const db = await mf.getD1Database("DB");
-  for (const file of readdirSync(join(ROOT, "migrations"))
-    .filter((f) => f.endsWith(".sql"))
-    .sort()) {
-    const sql = readFileSync(join(ROOT, "migrations", file), "utf8")
-      .split("\n")
-      .filter((l) => !l.startsWith("--"))
-      .join("\n");
-    for (const stmt of sql
-      .split(";")
-      .map((s) => s.replace(/\s+/g, " ").trim())
-      .filter(Boolean))
-      await db.prepare(stmt).run();
-  }
+  await migrateDirectory(mf);
 
   const origin = "https://relay.test";
   return {
@@ -220,3 +207,20 @@ export function codeOf(mail: Mail): string {
 }
 
 export const bearer = (token: string): RequestInit => ({ headers: { authorization: `Bearer ${token}` } });
+
+export async function migrateDirectory(mf: Miniflare): Promise<void> {
+  const db = await mf.getD1Database("DB");
+  for (const file of readdirSync(join(ROOT, "migrations"))
+    .filter((f) => f.endsWith(".sql"))
+    .sort()) {
+    const sql = readFileSync(join(ROOT, "migrations", file), "utf8")
+      .split("\n")
+      .filter((l) => !l.startsWith("--"))
+      .join("\n");
+    for (const stmt of sql
+      .split(";")
+      .map((s) => s.replace(/\s+/g, " ").trim())
+      .filter(Boolean))
+      await db.prepare(stmt).run();
+  }
+}

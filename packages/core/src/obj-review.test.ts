@@ -30,6 +30,9 @@ function fixture(policy: ObjReviewPolicy | null = required, access = "org_write"
   const w = world()
   let revision = 0
   w.host.identityRevision = () => revision
+  w.host.descendants = () => null
+  w.host.reviewPass = (_, check) => check()
+  w.host.humanCount = () => [...w.principals.values()].filter((p) => p.kind === "human" || p.kind === "member").length
   const admin = w.human
   const bindings = new Map<string, string | null>()
   const unknown = new Set<string>()
@@ -1304,12 +1307,18 @@ test("local broker and engine migrations restore missing review guards once on a
   }
 })
 
-test("provider and hub migrations leave a fenced store without local review guards", () => {
+test("provider migrations leave a fenced store without SQLite review guards", () => {
   const f = fixture(null)
   delete f.host.localSqlite
   f.change(required)
   f.reopen().migrate()
   expect(guards(f.db)).toHaveLength(0)
+})
+
+test("hub migrations install and repair SQLite review guards even without review support", () => {
+  const f = fixture(null)
+  delete f.host.localSqlite
+  f.change(required)
   class Hub extends RelayCore {
     protected override objHome() {
       return "org"
@@ -1317,8 +1326,21 @@ test("provider and hub migrations leave a fenced store without local review guar
   }
   const hub = new Hub(f.sql, { hash: (v) => v, transaction: (fn) => f.db.transaction(fn)() })
   hub.migrate()
+  expect(hub.objParts()).toEqual(OBJ_PARTS)
+  expect(guards(f.db)).toHaveLength(3)
+  for (const { name } of guards(f.db)) f.db.run(`DROP TRIGGER ${name}`)
   hub.objectives.migrate()
-  expect(guards(f.db)).toHaveLength(0)
+  expect(guards(f.db)).toHaveLength(3)
+  expect(legacyWrites(f).close).toThrow(guardError)
+})
+
+test("a partial review host cannot advertise the part with a controller stub", () => {
+  const f = fixture(null)
+  for (const hook of ["verifiedRoot", "identityRevision", "descendants", "reviewPass", "humanCount"] as const) {
+    const host = { ...f.host }
+    delete host[hook]
+    expect(f.reopen(host).reviewsEnabled).toBe(false)
+  }
 })
 
 test("the writer fence survives disablement, migration and restart without scanning spaces", () => {

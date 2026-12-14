@@ -618,7 +618,8 @@ describe("bridge", () => {
 
   test("an expired grant closes the bridge with 4001 and it reconnects with its token read again", async () => {
     let now = Date.now()
-    const fake = hubServer(() => now)
+    const fake = startFakeHubServer({ tokens: { [TOKEN]: { tokenId: "tok_1", user: "ada" } }, now: () => now, grantLifetimeMs: 3_600_000 })
+    cleanups.push(() => fake.stop())
     let reads = 0
     const a = await machine(fake, "a", {
       credentials: async () => {

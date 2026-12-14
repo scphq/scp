@@ -1,5 +1,6 @@
 export {
   FederatedCore,
+  DIRECTORY_MAX,
   MACHINE_NAME,
   type AccountMember,
   type Delivery,
