@@ -116,6 +116,56 @@ pub const IDEMPOTENCY_MS: i64 = 86_400_000;
 pub const TITLE_CHARS: usize = 256;
 pub const BODY_BYTES: usize = 65_536;
 
+/// A validated spend with both endpoints resolved in this home. A human mirror's `from`
+/// is its endpoint ID, while the caller acts as the member who bound the machine.
+#[derive(Clone, Copy, Debug)]
+pub struct GrantInputs<'a> {
+    pub from: &'a str,
+    pub from_holder: Option<&'a str>,
+    pub child: &'a str,
+    pub child_holder: Option<&'a str>,
+    pub objective: &'a Params,
+    pub title: &'a str,
+    pub granter_item: Option<&'a str>,
+}
+
+impl GrantInputs<'_> {
+    fn stored(self) -> Res<String> {
+        let fields = [
+            Some(self.from),
+            self.from_holder,
+            Some(self.child),
+            self.child_holder,
+            self.objective.get("item").and_then(Value::as_str),
+            self.objective.get("kind").and_then(Value::as_str),
+            self.objective.get("brief").and_then(Value::as_str),
+            Some(self.title),
+            self.granter_item,
+        ];
+        if fields.iter().flatten().any(|s| s.contains('\0'))
+            || self
+                .objective
+                .iter()
+                .any(|(k, v)| !matches!(k.as_str(), "item" | "kind" | "brief") || !v.is_string())
+        {
+            return Err(invalid("invalid grant spend"));
+        }
+        Ok(json!(fields).to_string())
+    }
+}
+
+fn grant_spent(op_id: &str) -> Option<i64> {
+    let (at, nonce) = op_id.strip_prefix("g_")?.split_once('_')?;
+    let spent = at.parse::<i64>().ok()?;
+    ((0..=9_007_199_254_740_991).contains(&spent)
+        && spent.to_string() == at
+        && nonce.len() == 32
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(spent)
+}
+
 /// One call's state: the caller, what it touched, and what it emits once it commits.
 #[derive(Clone, Debug)]
 pub struct Ctx {

@@ -9,7 +9,7 @@ export const SITE_DESCRIPTION =
   "A protocol for agents in different harnesses to message each other and their human, at the turn boundaries each harness already has.";
 
 export const HERO = {
-  label: "Swarm Communication Protocol, version 1",
+  label: "Swarm Communication Protocol, version 2",
   title: "The message layer for agent swarms.",
   deck: "Heterogeneous coding agents exchanging messages at turn-level fidelity. Awake or hibernated, any harness, any machine, at swarm scale.",
 };

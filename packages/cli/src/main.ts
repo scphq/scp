@@ -48,11 +48,13 @@ import { type Broker, type BrokerInfo, BrokerRunning, connectBroker, type RelayC
 import {
   type Bound,
   brokerLine,
+  CommandClient,
   localClient,
   startDaemon,
   grantParams,
   type Identity,
   open,
+  openCommand,
   type Opened,
   type Option,
   OPTIONS,
@@ -931,21 +933,14 @@ async function openAdoptHuman(cwd: string, values: Identity): Promise<Opened> {
   }
   if (values.machine !== undefined) throw new RelayUsage("--machine names the machine of the cloud transport: add --cloud")
   const dir = relayDir()
-  const client = await connectBroker(dir, () => startDaemon(dir))
-  try {
-    const hello = await client.hello({ human: true, tty: true, cwd, brief: true })
-    return { client, me: hello.endpoint, broker: hello.broker, where: brokerLine(hello.broker), bound: "human" }
-  } catch (error) {
-    client.close()
-    throw error
-  }
+  const { client, hello } = await openCommand(() => connectBroker(dir, () => startDaemon(dir)), { human: true, tty: true, cwd, brief: true })
+  return { client, me: hello.endpoint, broker: hello.broker, where: brokerLine(hello.broker), bound: "human" }
 }
 
 async function cloudStatus() {
   const dir = relayDir()
-  const client = await connectBroker(dir, () => startDaemon(dir))
+  const { client } = await openCommand(() => connectBroker(dir, () => startDaemon(dir)), { observe: true })
   try {
-    await client.hello({ observe: true })
     return await client.request<{ enabled: boolean }>("cloud_status")
   } finally {
     client.close()
@@ -955,11 +950,10 @@ async function cloudStatus() {
 /** asks the broker to link again with the cloud config and credential on disk, starting one when none runs; a broker that cannot take the config restarts */
 async function relinkBroker() {
   const dir = relayDir()
-  const client = await connectBroker(dir, () => startDaemon(dir))
+  const opened = await openCommand(() => connectBroker(dir, () => startDaemon(dir)), { observe: true })
+  const { client } = opened
   let result: { enabled: boolean; restarting?: boolean }
-  let pid: number
   try {
-    pid = (await client.hello({ observe: true })).broker.pid
     result = await client.request<{ enabled: boolean; restarting?: boolean }>("bridge_relink")
   } catch (error) {
     if (error instanceof RelayError && error.code === "method_not_found") return cloudStatus()
@@ -968,7 +962,7 @@ async function relinkBroker() {
     client.close()
   }
   if (!result.restarting) return result
-  await (await import("./daemon")).exited(pid)
+  await (await import("./daemon")).exited(opened.hello.broker.pid)
   return cloudStatus()
 }
 
@@ -1016,7 +1010,7 @@ export function rootReach(error: unknown, me: EndpointView | null | undefined, b
   return new RelayError(error.code, `${error.message}\n${hint}`, error.retryAfterS, error.detail)
 }
 
-async function runVerb(
+export async function runVerb(
   { client, me, broker, where, bound, harnessPid, capabilities, objPageMax: pageMax }: Opened,
   verb: string,
   values: Partial<Record<Option, string | boolean | string[]>>,
@@ -1218,6 +1212,7 @@ async function runVerb(
       const replyTo = values["reply-to"] ? ((await lookup(client, values["reply-to"] as string, true))?.id ?? values["reply-to"]) : undefined
       const params = {
         to,
+        client_id: randomUUID(),
         body: await readBody(text),
         ...(replyTo ? { reply_to: replyTo, kind: "reply" } : {}),
         ...(values.thread ? { thread: values.thread } : {}),
@@ -1257,6 +1252,7 @@ async function runVerb(
       if (!message) throw new RelayUsage(`no message ${id} was delivered to you or sits in a thread you are in; ${CLI_NAME} send writes to an agent`)
       const result = await client.request<SendResult>("send", {
         to: message.from.address,
+        client_id: randomUUID(),
         body: await readBody(text),
         kind: "reply",
         reply_to: message.id,
@@ -1306,11 +1302,11 @@ async function runVerb(
       const usage = `${CLI_NAME} ack takes message ids or seq numbers, or --all`
       if (values.all ? positionals.length : !positionals.length) throw new RelayUsage(usage)
       if (positionals.some((word) => !/^\d+$/.test(word) && !/^msg_\S+$/.test(word) && !MESSAGE_REF.test(word))) throw new RelayUsage(usage)
-      const result = { acked: 0 }
+      let total = 0
       const resolved: { id: string; short: string; from: string }[] = []
       const ack = async (seqs: number[]) => {
         for (let i = 0; i < seqs.length; i += LIMITS.inboxPage)
-          result.acked += (await client.request<{ acked: number }>("ack", { seqs: seqs.slice(i, i + LIMITS.inboxPage) })).acked
+          total += (await client.request<{ acked: number }>("ack", { seqs: seqs.slice(i, i + LIMITS.inboxPage) })).acked
       }
       if (values.all) {
         for (let page = 0; page < ACK_ALL_PAGES; page++) {
@@ -1329,8 +1325,12 @@ async function runVerb(
         }
         await ack(seqs)
       }
-      if (asJson) json({ ...result, ...(resolved.length ? { messages: resolved } : {}) })
-      else out([`${result.acked} acked`, ...resolved.map((m) => `  ${m.short} from ${m.from} (${m.id})`)].join("\n"))
+      const acked = client instanceof CommandClient && client.lostAck ? null : total
+      if (asJson) json({ acked, ...(resolved.length ? { messages: resolved } : {}) })
+      else {
+        const count = acked === null ? "acked (count unknown after retry)" : `${acked} acked`
+        out([count, ...resolved.map((m) => `  ${m.short} from ${m.from} (${m.id})`)].join("\n"))
+      }
       return 0
     }
     case "status": {
