@@ -60,7 +60,7 @@ import { fleetHandback, type SpawnObjective, spawnObjective } from "./obj-fleet"
 import { CODEX_VALUED, detectHarness, type MuseLaunch, processKey, writeMuseLaunch } from "./identity"
 import { readConversation } from "./resume"
 import { goneCommand, mcpMount, mcpWords, pinMode } from "./native"
-import { agyAllow, agySettingsFile, allowsMessaging, entryArgv, MESSAGING_TOOLS, mcpFile, mountedEntry, spawnRules, unreadableAgy, whichOnPath } from "./setup"
+import { agyAllow, agySettingsFile, allowsAgyTools, entryArgv, MESSAGING_TOOLS, mcpFile, mountedEntry, spawnRules, unreadableAgy, whichOnPath } from "./setup"
 import { SELF, note } from "./term"
 
 export { SPAWN_HELP } from "./help-spawn"
@@ -648,7 +648,7 @@ export function workerName(command: string[], random: () => string = nameSuffix)
   return `${harness || "worker"}-${random()}`
 }
 
-/** warn when headless agy may lack messaging permissions or allow relay_spawn */
+/** warn when headless agy may lack setup permissions or allow relay_spawn */
 export function agyNote(command: string[], env: Env, verb = "spawn"): string | null {
   const at = programAt(command)
   const args = command.slice(at + 1)
@@ -668,7 +668,7 @@ export function agyNote(command: string[], env: Env, verb = "spawn"): string | n
   }
   const spawn = spawnRules(allow)
   const notes = []
-  if (!allowsMessaging(allow))
+  if (!allowsAgyTools(allow))
     notes.push(`headless agy denies the relay tools without the permission rules ${CLI_NAME} setup writes to ${file}; run ${CLI_NAME} setup`)
   if (spawn.length) notes.push(`${spawn.join(" ")} lets agy run any command without a prompt: remove it from ${file} unless you added it`)
   return notes.length ? `${CLI_NAME} ${verb}: ${notes.join("; ")}` : null

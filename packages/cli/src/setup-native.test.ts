@@ -2,6 +2,7 @@ import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import pkg from "../package.json" with { type: "json" }
+import { TOOLS } from "@scp-dev/mcp"
 import { agyRules } from "./setup"
 import { OTHER_RULES, SPAWN_RULES, UNREADABLE } from "./testing/agy"
 import { swarmBinary } from "./test-setup"
@@ -496,6 +497,9 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
     same((dir) => put(join(dir, ".config", "opencode", "opencode.json"), '{"mcp": 3}'), [["setup", "--harness", "opencode"]])
     same((dir) => put(join(dir, ".config", "muse", "settings.json"), '{"mcp_servers": {}}'), [["setup", "--harness", "muse", "--write"]])
     same((dir) => put(join(dir, ".config", "muse", "settings.json"), '{"mcpServers": 1}'), [["setup", "--harness", "muse"]])
+  })
+
+  test("agy setup matches across engines for fresh installs, upgrades and unreadable settings", () => {
     same((dir) => put(join(dir, ".gemini", "antigravity-cli", "settings.json"), '{"permissions": []}'), [["setup", "--harness", "agy"]])
     same((dir) => put(join(dir, ".gemini", "antigravity-cli", "settings.json"), '{"permissions": {"allow": 1}}'), [["setup", "--harness", "agy"]])
     same(
@@ -517,6 +521,16 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
       ["setup", "--harness", "agy", "--write"],
       ["setup", "--harness", "agy", "--undo", "--write"],
     ]
+    const [fresh] = same(nothing, [["setup", "--harness", "agy", "--write"]])
+    expect(fresh!.files[SETTINGS.rules]).toBe(`600 ${JSON.stringify({ permissions: { allow: agyRules() } })}\n`)
+    const previous = TOOLS.map(({ name }) => `mcp(scp/${name})`)
+    const [plan, write] = same(agyHome(previous, previous), agySteps)
+    const kept = previous.filter((rule) => agyRules().includes(rule))
+    expect(write!.files[SETTINGS.rules]).toBe(`644 ${JSON.stringify({ permissions: { allow: kept } })}`)
+    for (const rule of previous.filter((rule) => !kept.includes(rule))) {
+      expect(plan!.stdout).toContain(`! permissions: will remove ${rule} from`)
+      expect(write!.stdout).toContain(`! agy permissions: removed ${rule} from`)
+    }
     const owned = ["mcp(scp/relay_send)", spawn, "mcp(scp/relay_peek)"]
     for (const allow of [
       ["mcp(scp/relay_send)", spawn, "mcp(scp/relay_group)"],

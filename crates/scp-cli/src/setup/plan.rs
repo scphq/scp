@@ -64,6 +64,7 @@ pub struct Plan {
     pub problems: usize,
     /// rules setup names but leaves alone
     pub warnings: usize,
+    pub agy_removals: Vec<String>,
     pub hooks: HashMap<&'static str, HookTarget>,
 }
 
@@ -614,7 +615,7 @@ fn plan_json_mount(plan: &mut Plan, harness: &'static str, mount: &Mount, parts:
 /// how `plan_agy_rules` treats the agy rules
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AgyRules {
-    /// add the messaging rules and drop what setup no longer writes
+    /// add missing rules and drop what setup no longer writes
     Write,
     /// agy not found, yet `$SCP_AGY_BIN` can still run it: only drop what setup no longer writes
     Prune,
@@ -846,6 +847,12 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
         after,
         ..
     } = planned;
+    if mode != AgyRules::Undo && !removed.is_empty() {
+        plan.agy_removals.clone_from(&removed);
+        for rule in &removed {
+            plan.note("agy", format!("! permissions: will remove {rule} from {file}"));
+        }
+    }
     if keep_file {
         plan.note(
             "agy",
@@ -900,8 +907,9 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
     }
     if !removed.is_empty() {
         lines.push(format!(
-            "remove {} permissions.allow rules{}{}",
+            "remove {} permissions.allow rule{}{}{}",
             removed.len(),
+            if removed.len() == 1 { "" } else { "s" },
             if added.is_empty() {
                 format!(" from {file}")
             } else {
@@ -913,7 +921,9 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
                 " that setup added and no longer writes"
             }
         ));
-        lines.push(removed.join(" "));
+        if mode == AgyRules::Undo {
+            lines.push(removed.join(" "));
+        }
     }
     if lines.is_empty() {
         lines.push(format!("remove the empty permissions.allow setup created in {file}"));
@@ -924,6 +934,11 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
         let now_s = ctx.now_s;
         Box::new(move || {
             let applied = agy_edit(&item, &read_manifest(&env)?, mode)?;
+            if mode != AgyRules::Undo && applied.removed != removed {
+                return Err(format!(
+                    "the agy rules to remove changed after planning. Rerun {CLI_NAME} setup"
+                ));
+            }
             *change.borrow_mut() = applied.after;
             let Some(content) = applied.content else {
                 return Ok(None);
@@ -1705,6 +1720,24 @@ mod agy_tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn agy_refuses_a_removal_that_was_not_in_the_plan() {
+        let (mut ctx, file) = scratch();
+        let item = added_item("agy", "rules", &file);
+        let change = owning(&item, &["mcp(scp/relay_spawn)".to_owned()]);
+        write_manifest(&ctx.env, ctx.now_s, &change).unwrap();
+        ctx.added = read_manifest(&ctx.env).unwrap();
+        let mut plan = Plan::default();
+        plan_agy_rules(&mut plan, &ctx, AgyRules::Write);
+        assert!(plan.agy_removals.is_empty());
+        let original = r#"{"permissions":{"allow":["mcp(scp/relay_spawn)"]}}"#;
+        fs::write(&file, original).unwrap();
+        let error = (plan.steps[0].apply)().unwrap_err();
+        assert!(error.contains("the agy rules to remove changed after planning"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        fs::remove_dir_all(ctx.cwd).unwrap();
     }
 
     #[test]

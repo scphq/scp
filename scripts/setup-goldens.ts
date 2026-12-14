@@ -463,7 +463,7 @@ function agySetup(upgrade: boolean) {
   try {
     if (upgrade) {
       const spawn = "mcp(scp/relay_spawn)";
-      const rules = TOOLS.map(({ name }) => `mcp(scp/${name})`).filter((rule) => rule !== spawn);
+      const rules = TOOLS.map(({ name }) => `mcp(scp/${name})`);
       mkdirSync(dirname(file), { recursive: true });
       mkdirSync(dirname(record), { recursive: true });
       writeFileSync(file, json({ permissions: { allow: ["command(git)", spawn, "mcp(*/relay_s*)", ...rules] } }));

@@ -1,6 +1,6 @@
 //! What spawn fills in and notes before a worker starts: its title from the prompt, its name from the program, the headless agy note.
 
-use super::argv::{MESSAGING, has_flag, home, program_at, spawn_prompt};
+use super::argv::{has_flag, home, program_at, spawn_prompt};
 use crate::args::{Parsed, Val};
 use crate::setup::files::unreadable_agy;
 use crate::setup::verify::agy_allow;
@@ -10,6 +10,7 @@ use scp_core::protocol::CLI_NAME;
 use scp_mcp::ps::{Env, basename, join};
 use scp_mcp::render::{PREAMBLE, js_space, strip_control, wrap_message};
 use serde_json::Value;
+use std::sync::LazyLock;
 
 /// the title cap the broker enforces, in UTF-16 units
 const TITLE_UNITS: usize = 64;
@@ -166,9 +167,16 @@ pub fn agy_settings_file(env: &Env) -> String {
     join(&[&home(env), ".gemini", "antigravity-cli", "settings.json"])
 }
 
-/// the rules that let agy call the relay messaging tools, the ones a spawned worker gets
+const AGY_DATA: &str = include_str!("../../../../packages/spec/schema/cli/agy-tools.json");
+static AGY_TOOLS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let mut data: Value = serde_json::from_str(AGY_DATA).expect("agy-tools.json");
+    let active = data["active"].as_str().expect("active agy option").to_owned();
+    serde_json::from_value(data["options"][active].take()).expect("agy tool list")
+});
+
 pub fn agy_rules() -> Vec<String> {
-    messaging_tools()
+    AGY_TOOLS
+        .iter()
         .map(|tool| format!("mcp(scp/{tool})"))
         .collect()
 }
@@ -209,17 +217,10 @@ fn covers(rule: &str, tool: &str) -> bool {
     }
 }
 
-fn messaging_tools() -> impl Iterator<Item = &'static str> {
-    MESSAGING
-        .into_iter()
-        .map(|rule| rule.trim_start_matches("mcp__scp__"))
-}
-
-/// the rules in an agy allow list that allow relay tools beyond the messaging ones, each once
 pub fn stray_agy_rules<'a>(allow: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let extra: Vec<_> = scp_mcp::tools::tool_names(true)
         .iter()
-        .filter(|name| !messaging_tools().any(|tool| tool == name.as_str()))
+        .filter(|name| !AGY_TOOLS.contains(name))
         .collect();
     let mut stray: Vec<String> = Vec::new();
     for rule in allow {
@@ -246,7 +247,7 @@ pub fn spawn_rules<'a>(rules: impl IntoIterator<Item = &'a str>) -> Vec<String> 
 pub fn stray_text(rules: &[String], tail: &str) -> String {
     let spawn = !spawn_rules(rules.iter().map(String::as_str)).is_empty();
     format!(
-        "{} beyond the messaging tools{tail}{}",
+        "{} outside setup's allow list{tail}{}",
         rules.join(" "),
         if spawn {
             " (relay_spawn lets agy run any command without a prompt)"
@@ -275,7 +276,7 @@ pub fn agy_note(command: &[String], env: &Env, verb: &str) -> Option<String> {
         }
     };
     let mut notes = Vec::new();
-    if !messaging_tools().all(|tool| allow.iter().any(|rule| covers(rule, tool))) {
+    if !AGY_TOOLS.iter().all(|tool| allow.iter().any(|rule| covers(rule, tool))) {
         notes.push(format!(
             "headless agy denies the relay tools without the permission rules {CLI_NAME} setup writes to {file}; run {CLI_NAME} setup"
         ));
@@ -293,6 +294,25 @@ pub fn agy_note(command: &[String], env: &Env, verb: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spawn::argv::MESSAGING;
+
+    #[test]
+    fn agy_rules_follow_the_selected_tool_list() {
+        let data: Value = serde_json::from_str(AGY_DATA).unwrap();
+        let options = &data["options"];
+        assert_eq!(options["A"], serde_json::json!(scp_mcp::tools::tool_names(false)));
+        let mut messaging = MESSAGING.map(|rule| rule.trim_start_matches("mcp__scp__")).to_vec();
+        assert_eq!(options["B"], serde_json::json!(messaging));
+        messaging.push("relay_status");
+        assert_eq!(options["B+status"], serde_json::json!(messaging));
+        let tools = options[data["active"].as_str().unwrap()].as_array().unwrap();
+        let expected: Vec<_> = tools
+            .iter()
+            .map(|name| format!("mcp(scp/{})", name.as_str().unwrap()))
+            .collect();
+        assert_eq!(agy_rules(), expected);
+        assert!(stray_agy_rules(expected.iter().map(String::as_str)).is_empty());
+    }
 
     #[test]
     fn agy_server_and_tool_patterns_cover_spawn() {

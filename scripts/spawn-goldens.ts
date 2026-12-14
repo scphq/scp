@@ -159,7 +159,7 @@ const FILES: Record<string, Fixture> = {
   "agy/bytes/.gemini/antigravity-cli/settings.json": UNREADABLE.bytes,
   "agy/truncated/.gemini/antigravity-cli/settings.json": UNREADABLE.truncated,
   "agy/full/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules(), "other"] } }, null, 2)}\n`,
-  "agy/partial/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: agyRules().slice(1) } })}\n`,
+  "agy/partial/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: agyRules().slice(0, -1) } })}\n`,
   "agy/surrogate/.gemini/antigravity-cli/settings.json": `{"note":"\\ud83d","permissions":${JSON.stringify({ allow: agyRules() })}}\n`,
   "agy/scalar/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: "mcp(scp/relay_send)" } })}\n`,
   "agy/stale/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules(), "mcp(scp/relay_spawn)", "mcp(scp/relay_group)", "mcp(*)", "mcp(scp/relay_spawn)"] } })}\n`,

@@ -6,6 +6,8 @@ import { spawnSync } from "node:child_process"
 import { renameSync } from "node:fs"
 import { BLOCK_STOP, claudeVersionFile, hookCommand, hookEntries, hasOurHooks, shellQuote, mergeHooks, musePlugin, opencodePlugin } from "./hooks"
 import { TOOLS } from "@scp-dev/mcp"
+import agyTools from "../../spec/schema/cli/agy-tools.json" with { type: "json" }
+import { UP_SETUP } from "./up"
 import { OTHER_RULES, SPAWN_RULES, UNREADABLE } from "./testing/agy"
 import { goneHookClients } from "./install"
 import {
@@ -718,44 +720,71 @@ describe("relay setup on a lived-in HOME", () => {
     expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)"])
   })
 
-  test("agy is allowed the messaging tools a spawned worker gets, each a relay tool, never relay_spawn or the tools that change who may message whom", () => {
-    const names: string[] = TOOLS.map((each) => each.name)
-    for (const tool of MESSAGING_TOOLS) expect(names).toContain(tool)
-    for (const tool of ["relay_spawn", "relay_rules", "relay_group", "relay_join", "relay_link_accept", "relay_topics", "relay_objectives", "relay_peek"])
-      expect(agyRules()).not.toContain(`mcp(${SERVER}/${tool})`)
+  test("agy follows the selected tool list independently of the worker presets", () => {
+    const { active, options } = agyTools
+    expect(options.A).toEqual(TOOLS.map(({ name }) => name).filter((name) => name !== "relay_spawn"))
+    expect(options.B).toEqual(MESSAGING_TOOLS)
+    expect(options["B+status"]).toEqual([...MESSAGING_TOOLS, "relay_status"])
+    const expected = options[active as keyof typeof options].map((name) => `mcp(${SERVER}/${name})`)
+    expect(agyRules()).toEqual(expected)
     const f = fixture()
-    expect(setup(f, { write: true }).code).toBe(0)
-    expect(readJson(f.files.agySettings).permissions.allow).not.toContain(SPAWN)
+    expect(setup(f, UP_SETUP).code).toBe(0)
+    expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...expected])
+    expect(owned(f)).toEqual(expected)
+    expect(setup(f).text).toContain("everything is in place; nothing to do")
   })
 
-  test("a rerun removes the rules an older setup added that the list no longer has, and keeps and names the user's", () => {
+  test("swarm up previews every obsolete agy rule until setup --write confirms the upgrade, even without agy on PATH", () => {
+    const old = TOOLS.map(({ name }) => `mcp(${SERVER}/${name})`)
+    const removed = old.filter((rule) => !agyRules().includes(rule))
+    const kept = old.filter((rule) => agyRules().includes(rule))
+    const path = "~/.gemini/antigravity-cli/settings.json"
+    for (const installed of [true, false]) {
+      const f = fixture()
+      const file = f.files.agySettings
+      writeFileSync(file, JSON.stringify({ permissions: { allow: ["command(git)", ...old] } }))
+      put(manifestFile(f.env), JSON.stringify({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules: old }] }), 0o600)
+      if (!installed) rmHarness(f, ".local/bin/agy")
+      const before = snapshot(f.home)
+      const dry = setup(f)
+      const up = setup(f, UP_SETUP)
+      expect(dry.code).toBe(0)
+      expect(up.code).toBe(1)
+      expect(up.text).toContain("setup dry run, no setup changes written. Run swarm setup --write")
+      expect(up.text).not.toContain("verify:")
+      expect(mutating(f)).toEqual([])
+      expect(snapshot(f.home)).toEqual(before)
+      const write = setup(f, { write: true })
+      expect(write.code).toBe(0)
+      for (const run of [dry, up, write]) {
+        const notes = run.text.split("\n").filter((line) => line.includes("! permissions: will remove"))
+        expect(notes).toEqual(removed.map((rule) => `  ! permissions: will remove ${rule} from ${path}`))
+      }
+      const done = write.text.split("\n").filter((line) => line.includes("! agy permissions: removed"))
+      expect(done).toEqual(removed.map((rule) => `  ! agy permissions: removed ${rule} from ${path}`))
+      expect(readJson(file).permissions.allow).toEqual(["command(git)", ...kept])
+      expect(owned(f)).toEqual(kept)
+      expect(setup(f, UP_SETUP).code).toBe(0)
+      expect(setup(f, { undo: true, write: true }).code).toBe(0)
+      expect(readJson(file).permissions.allow).toEqual(["command(git)"])
+    }
+  })
+
+  test("swarm up refuses an agy removal that appeared after the plan", () => {
     const f = fixture()
-    const rules = `mcp(${SERVER}/relay_rules)`
-    const group = `mcp(${SERVER}/relay_group)`
-    expect(setup(f, { write: true }).code).toBe(0)
-    const settings = readJson(f.files.agySettings)
-    settings.permissions.allow = ["command(swarm)", ...agyRules().slice(0, 3), SPAWN, ...agyRules().slice(3), rules, group]
-    writeFileSync(f.files.agySettings, JSON.stringify(settings, null, 2))
-    own(f, [...agyRules(), SPAWN, rules])
-    expect(setup(f).text).toContain(
-      "permissions: remove 2 permissions.allow rules from ~/.gemini/antigravity-cli/settings.json that setup added and no longer writes\n",
-    )
-    settings.permissions.allow = settings.permissions.allow.filter((rule: string) => rule !== agyRules().at(-1))
-    writeFileSync(f.files.agySettings, JSON.stringify(settings, null, 2))
-    const { code, text } = setup(f, { write: true })
-    expect(code).toBe(0)
-    expect(text).toContain("permissions: add 1 permissions.allow rules to ~/.gemini/antigravity-cli/settings.json")
-    expect(text).toContain(`\n      remove 2 permissions.allow rules that setup added and no longer writes\n      ${SPAWN} ${rules}\n`)
-    expect(text).toContain(`  ! permissions: ~/.gemini/antigravity-cli/settings.json allows ${group} ${STRAY}\n`)
-    expect(text).toContain(`  ! agy permissions: ~/.gemini/antigravity-cli/settings.json still allows ${group} beyond the messaging tools`)
-    expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...agyRules().slice(0, -1), group, ...agyRules().slice(-1)])
-    expect(owned(f)).toEqual(agyRules())
-    expect(setup(f).text).toContain("nothing to change; the rules marked ! stay until you remove them")
-    const undo = setup(f, { undo: true, write: true })
-    expect(undo.code).toBe(0)
-    expect(undo.text).toContain(`! permissions: ~/.gemini/antigravity-cli/settings.json allows ${group} ${STRAY}`)
-    expect(undo.text).toContain(`  ! agy permissions: ~/.gemini/antigravity-cli/settings.json still allows ${group} beyond the messaging tools`)
-    expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", group])
+    const file = f.files.agySettings
+    put(manifestFile(f.env), JSON.stringify({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules: [SPAWN] }] }), 0o600)
+    const base = fakeRun(f)
+    const run = (argv: string[], cwd?: string) => {
+      const result = base(argv, cwd)
+      if (basename(argv[0]!) === "agy" && argv[2] === "add") writeFileSync(file, JSON.stringify({ permissions: { allow: [SPAWN] } }))
+      return result
+    }
+    const up = setup(f, UP_SETUP, run)
+    expect(up.code).toBe(1)
+    expect(up.text).toContain("the agy rules to remove changed after planning")
+    expect(readJson(file).permissions.allow).toEqual([SPAWN])
+    expect(owned(f)).toEqual([SPAWN])
   })
 
   test("a rule setup added that is gone is forgotten, so one the user adds back later is theirs", () => {
@@ -778,12 +807,18 @@ describe("relay setup on a lived-in HOME", () => {
     const settings = readJson(f.files.agySettings)
     settings.permissions.allow = ["command(swarm)", ...old]
     writeFileSync(f.files.agySettings, JSON.stringify(settings, null, 2))
-    const { code, text } = setup(f, { write: true })
+    const { code, text } = setup(f, UP_SETUP)
     expect(code).toBe(0)
+    expect(text).not.toContain("will remove")
     const stray = old.filter((rule) => !agyRules().includes(rule)).join(" ")
     expect(text).toContain(`  ! permissions: ~/.gemini/antigravity-cli/settings.json allows ${stray} ${STRAY}${SPAWNS}\n`)
     expect(text).toContain(`  agy permissions: ${RULES} of ${RULES} relay tool rules`)
-    expect(text).toContain(`  ! agy permissions: ~/.gemini/antigravity-cli/settings.json still allows ${stray} beyond the messaging tools${SPAWNS}`)
+    expect(text).toContain(`  ! agy permissions: ~/.gemini/antigravity-cli/settings.json still allows ${stray} outside setup's allow list${SPAWNS}`)
+    expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...old])
+    expect(setup(f).text).toContain("nothing to change; the rules marked ! stay until you remove them")
+    const undo = setup(f, { undo: true, write: true })
+    expect(undo.code).toBe(0)
+    expect(undo.text).toContain(`! permissions: ~/.gemini/antigravity-cli/settings.json allows ${stray} ${STRAY}${SPAWNS}`)
     expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...old])
   })
 
@@ -793,7 +828,7 @@ describe("relay setup on a lived-in HOME", () => {
     const { text } = setup(f, { harness: "agy", write: true })
     const rules = SPAWN_RULES.join(" ")
     expect(text).toContain(`  ! permissions: ~/.gemini/antigravity-cli/settings.json allows ${rules} ${STRAY}${SPAWNS}\n`)
-    expect(text).toContain(`  ! agy permissions: ~/.gemini/antigravity-cli/settings.json still allows ${rules} beyond the messaging tools${SPAWNS}`)
+    expect(text).toContain(`  ! agy permissions: ~/.gemini/antigravity-cli/settings.json still allows ${rules} outside setup's allow list${SPAWNS}`)
   })
 
   test("agy undo restores the exact original bytes, including missing keys and whitespace", () => {
@@ -906,9 +941,7 @@ describe("relay setup on a lived-in HOME", () => {
     rmHarness(f, ".local/bin/agy")
     const { code, text } = setup(f, { write: true })
     expect(code).toBe(0)
-    expect(text).toContain(
-      "agy (not installed):\n  permissions: remove 1 permissions.allow rules from ~/.gemini/antigravity-cli/settings.json that setup added and no longer writes\n",
-    )
+    expect(text).toContain(`agy (not installed):\n  ! permissions: will remove ${SPAWN} from ~/.gemini/antigravity-cli/settings.json\n`)
     expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...agyRules()])
     expect(owned(f)).toEqual(agyRules())
     settings.permissions.allow.push("mcp(*)")
@@ -989,6 +1022,7 @@ describe("relay setup on a lived-in HOME", () => {
     const { code, text } = setup(f, { write: true, harness: "agy", hooks: false })
     expect(code).toBe(1)
     expect(text).toContain("agy permissions: FAILED")
+    expect(text).not.toContain("! agy permissions: removed")
     expect(readJson(f.files.agySettings).permissions.allow).toContain(SPAWN)
     expect(owned(f)).toEqual([...agyRules(), SPAWN])
     rmSync(blocker, { recursive: true })
@@ -1050,6 +1084,7 @@ describe("relay setup on a lived-in HOME", () => {
     const { code, text } = setup(f, { write: true, harness: "agy", hooks: false })
     expect(code).toBe(1)
     expect(text).toContain("agy permissions: FAILED")
+    expect(text).not.toContain("! agy permissions: removed")
     expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...agyRules().slice(0, -1), SPAWN])
     expect(owned(f)).toEqual([...agyRules().slice(0, -1), SPAWN])
     rmSync(blocker, { recursive: true })
@@ -1068,16 +1103,14 @@ describe("relay setup on a lived-in HOME", () => {
     own(f, [...agyRules(), SPAWN])
     const { code, text } = setup(f, { write: true })
     expect(code).toBe(0)
-    expect(text).toContain(
-      `remove 1 permissions.allow rules from ~/.gemini/antigravity-cli/settings.json that setup added and no longer writes\n      ${SPAWN}\n`,
-    )
+    expect(text).toContain(`! agy permissions: removed ${SPAWN} from ~/.gemini/antigravity-cli/settings.json`)
     expect(text).toContain(`! permissions: ~/.gemini/antigravity-cli/settings.json allows ${SPAWN} ${STRAY}${SPAWNS}\n`)
     expect(readJson(f.files.agySettings).permissions.allow).toEqual([SPAWN, "command(swarm)", ...agyRules()])
   })
 })
 
 const SPAWN = `mcp(${SERVER}/relay_spawn)`
-const STRAY = "beyond the messaging tools, which setup has no record of adding: remove what you did not add yourself"
+const STRAY = "outside setup's allow list, which setup has no record of adding: remove what you did not add yourself"
 const SPAWNS = " (relay_spawn lets agy run any command without a prompt)"
 
 /** the manifest says setup added `rules` to agy's settings */

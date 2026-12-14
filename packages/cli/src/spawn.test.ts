@@ -1431,7 +1431,7 @@ describe("harness argv and environment", () => {
     const spawn = `mcp(scp/relay_spawn) lets agy run any command without a prompt: remove it from ${file} unless you added it`
     writeFileSync(file, JSON.stringify({ permissions: { allow: [...agyRules(), "mcp(scp/relay_spawn)"] } }))
     expect(agyNote(["agy", "-p", "x"], env)).toBe(`swarm spawn: ${spawn}`)
-    writeFileSync(file, JSON.stringify({ permissions: { allow: [...agyRules().slice(1), "mcp(scp/relay_spawn)"] } }))
+    writeFileSync(file, JSON.stringify({ permissions: { allow: [...agyRules().slice(0, -1), "mcp(scp/relay_spawn)"] } }))
     expect(agyNote(["agy", "-p", "x"], env)).toBe(
       `swarm spawn: headless agy denies the relay tools without the permission rules swarm setup writes to ${file}; run swarm setup; ${spawn}`,
     )

@@ -38,6 +38,7 @@ pub struct SetupOptions {
     pub cowork: bool,
     pub engine: Option<String>,
     pub write: bool,
+    pub from_up: bool,
     pub undo: bool,
     /// --no-hooks: the MCP shim only
     pub no_hooks: bool,
@@ -106,6 +107,7 @@ fn parse_setup_args(args: &[String]) -> Result<Option<SetupOptions>, Fail> {
         cowork: parsed.on("cowork"),
         engine: engine.filter(|e| !e.is_empty()).map(str::to_owned),
         write: parsed.on("write"),
+        from_up: false,
         undo: parsed.on("undo"),
         no_hooks: parsed.on("no-hooks"),
         block_stop: parsed.on("block-stop-on-unread"),
@@ -273,7 +275,9 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
     out(&format!(
         "{CLI_NAME} setup{}: {}",
         if options.undo { " --undo" } else { "" },
-        if options.write {
+        if options.from_up {
+            "checking for changes"
+        } else if options.write {
             "applying"
         } else {
             "dry run, nothing is written (add --write to apply)"
@@ -528,6 +532,12 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
     }
     unresolved += plan.problems;
     out("");
+    if options.from_up && !plan.agy_removals.is_empty() {
+        out(&format!(
+            "{CLI_NAME} up: setup dry run, no setup changes written. Run {CLI_NAME} setup --write to confirm the agy rule removal, then rerun {CLI_NAME} up"
+        ));
+        return Ok(1);
+    }
     let count = plan.steps.len();
     if count == 0 {
         out(if options.undo {
@@ -559,6 +569,11 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
     for (at, step) in plan.steps.iter().enumerate() {
         let done = (step.apply)().and_then(|saved| {
             applied[at] = true;
+            if step.harness == "agy" && step.label == "permissions" {
+                for rule in &plan.agy_removals {
+                    out(&format!("  ! agy permissions: removed {rule} from {}", step.file));
+                }
+            }
             if let Some(change) = &step.manifest {
                 write_manifest(&env, now, change)?;
             }

@@ -44,6 +44,8 @@ swarm claude --name orch         # or swarm codex, swarm pi, swarm opencode, swa
 swarm spawn --name w1 -- codex exec "Fix the tests"
 ```
 
+For an agy orchestrator, [allow `mcp(scp/relay_spawn)` yourself](https://scp.dev/docs/harnesses) after setup. It lets agy run any command without a prompt.
+
 Already running? `swarm join <name>` from the session's shell. CI or cloud box? `swarm up --token "$SCP_TOKEN" --machine runner-1` ([ambient agents](https://scp.dev/docs/ambient)). Addresses: `local/<agent>` on this machine, `<org>/<machine>/<agent>` on any other machine of your org. Every verb: `swarm help --all`, or [CLI verbs](https://scp.dev/docs/implementation#cli-verbs).
 
 ## Architecture

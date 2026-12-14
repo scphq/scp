@@ -24,6 +24,7 @@ import {
 import { homedir, tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
+import agyTools from "../../spec/schema/cli/agy-tools.json" with { type: "json" }
 import { RelayUsage } from "./common"
 import {
   AGY_HOOK_SET,
@@ -103,6 +104,7 @@ export interface SetupOptions {
   cowork?: boolean
   engine?: "auto" | "ts" | "native"
   write?: boolean
+  fromUp?: boolean
   undo?: boolean
   /** false: the MCP shim only (--no-hooks); the hooks are installed, or with `undo` removed, otherwise */
   hooks?: boolean
@@ -313,7 +315,7 @@ export function setupMount(harness: SetupHarness, launch: string[], native: stri
   return mountWith(native, launch, mountWords(harness), env)
 }
 
-/** the relay tools a spawned worker and agy message with: never spawn, peek, groups or rules */
+/** relay messaging tools for spawned Claude and Grok workers */
 export const MESSAGING_TOOLS = [
   "relay_send",
   "relay_ask",
@@ -330,8 +332,10 @@ export const MESSAGING_TOOLS = [
   "relay_set_title",
 ]
 
+const AGY_TOOLS = agyTools.options[agyTools.active as keyof typeof agyTools.options]
+
 export function agyRules(): string[] {
-  return MESSAGING_TOOLS.map((tool) => `mcp(${SERVER}/${tool})`)
+  return AGY_TOOLS.map((tool) => `mcp(${SERVER}/${tool})`)
 }
 
 function agySettings(file: string) {
@@ -399,16 +403,16 @@ function covers(rule: string, tool: string): boolean {
 }
 
 export function strayAgyRules(allow: unknown[]): string[] {
-  const extra = TOOLS.filter(({ name }) => !MESSAGING_TOOLS.includes(name))
+  const extra = TOOLS.filter(({ name }) => !AGY_TOOLS.includes(name))
   return [...new Set(allow.filter((rule): rule is string => typeof rule === "string" && extra.some(({ name }) => covers(rule, name))))]
 }
 
 export const spawnRules = (rules: string[]): string[] => [...new Set(rules.filter((rule) => covers(rule, "relay_spawn")))]
 
-export const allowsMessaging = (rules: string[]) => MESSAGING_TOOLS.every((tool) => rules.some((rule) => covers(rule, tool)))
+export const allowsAgyTools = (rules: string[]) => AGY_TOOLS.every((tool) => rules.some((rule) => covers(rule, tool)))
 
 export const strayText = (rules: string[], tail = ""): string =>
-  `${rules.join(" ")} beyond the messaging tools${tail}${spawnRules(rules).length ? " (relay_spawn lets agy run any command without a prompt)" : ""}`
+  `${rules.join(" ")} outside setup's allow list${tail}${spawnRules(rules).length ? " (relay_spawn lets agy run any command without a prompt)" : ""}`
 
 function shellWord(word: string): string {
   return /^[A-Za-z0-9._/=@:<>-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
@@ -640,6 +644,7 @@ interface Plan {
   problems: number
   /** rules setup names but leaves alone */
   warnings: number
+  agyRemovals?: string[]
   hooks: Map<SetupHarness, HookTarget>
 }
 
@@ -977,7 +982,7 @@ function agyEdit(item: Added, record: Added | undefined, mode: AgyMode) {
   }
 }
 
-/** write: add the messaging rules; prune: agy not found, only drop what setup no longer writes; undo: drop all setup added */
+/** Prune obsolete rules even when agy is absent from PATH. */
 export function planAgyRules(plan: Plan, ctx: Pick<Ctx, "env" | "now" | "added">, mode: AgyMode) {
   const file = agySettingsFile(ctx.env)
   const item: Added = { harness: "agy", kind: "rules", file }
@@ -1000,12 +1005,17 @@ export function planAgyRules(plan: Plan, ctx: Pick<Ctx, "env" | "now" | "added">
     return
   }
   const { content, removed, added, gone, stray, kept } = planned
+  if (mode !== "undo" && removed.length) {
+    plan.agyRemovals = removed
+    for (const rule of removed) note(plan, "agy", `! permissions: will remove ${rule} from ${file}`)
+  }
   if (planned.keepFile) note(plan, "agy", `permissions: keeps ${file} because it changed after setup created it`)
   if (kept) note(plan, "agy", `permissions: keeps ${kept} relay tool rule${kept === 1 ? "" : "s"} in ${file} that setup did not add`)
   if (stray.length)
     warn(plan, "agy", `permissions: ${file} allows ${strayText(stray, ", which setup has no record of adding: remove what you did not add yourself")}`)
   if (content === undefined && mode === "write") note(plan, "agy", `permissions: ${agyRules().length} relay tool rules already in ${file}`)
   if (content === undefined && !gone) return
+  const remove = `remove ${removed.length} permissions.allow rule${removed.length === 1 ? "" : "s"}${added.length ? "" : ` from ${file}`}`
   let manifest = planned.after
   addStep(plan, {
     harness: "agy",
@@ -1017,15 +1027,12 @@ export function planAgyRules(plan: Plan, ctx: Pick<Ctx, "env" | "now" | "added">
         : [
             ...(!added.length && !removed.length ? [`remove the empty permissions.allow setup created in ${file}`] : []),
             ...(added.length ? [`add ${added.length} permissions.allow rules to ${file} (headless agy denies MCP tools without them)`, added.join(" ")] : []),
-            ...(removed.length
-              ? [
-                  `remove ${removed.length} permissions.allow rules${added.length ? "" : ` from ${file}`}${mode === "undo" ? "" : " that setup added and no longer writes"}`,
-                  removed.join(" "),
-                ]
-              : []),
+            ...(removed.length ? (mode === "undo" ? [remove, removed.join(" ")] : [`${remove} that setup added and no longer writes`]) : []),
           ],
     apply: () => {
       const applied = agyEdit(item, recorded(readManifest(ctx.env)), mode)
+      if (mode !== "undo" && (applied.removed.length !== removed.length || applied.removed.some((rule, i) => rule !== removed[i])))
+        throw new Error(`the agy rules to remove changed after planning. Rerun ${CLI_NAME} setup`)
       manifest = applied.after
       if (applied.content === undefined) return undefined
       // Until the rename succeeds, both old and new copies must be recoverable.
@@ -1553,7 +1560,8 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   const wanted = SETUP_HARNESSES.filter((harness) => options.harness === undefined || options.harness === harness)
   const selected = wanted.filter((harness) => found.has(harness))
   const missing = wanted.filter((harness) => !found.has(harness))
-  out(`${CLI_NAME} setup${options.undo ? " --undo" : ""}: ${options.write ? "applying" : "dry run, nothing is written (add --write to apply)"}`)
+  const action = options.fromUp ? "checking for changes" : options.write ? "applying" : "dry run, nothing is written (add --write to apply)"
+  out(`${CLI_NAME} setup${options.undo ? " --undo" : ""}: ${action}`)
   let hooks = options.hooks !== false
   let unresolved = 0
   if (options.join !== undefined) {
@@ -1664,6 +1672,10 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   }
   unresolved += plan.problems
   out("")
+  if (options.fromUp && plan.agyRemovals?.length) {
+    out(`${CLI_NAME} up: setup dry run, no setup changes written. Run ${CLI_NAME} setup --write to confirm the agy rule removal, then rerun ${CLI_NAME} up`)
+    return 1
+  }
   if (!plan.steps.length)
     out(
       options.undo
@@ -1682,6 +1694,8 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
     try {
       const saved = step.apply()
       applied.add(step)
+      if (step.harness === "agy" && step.label === "permissions")
+        for (const rule of plan.agyRemovals ?? []) out(`  ! agy permissions: removed ${rule} from ${step.file}`)
       if (step.manifest) writeManifest(env, now, step.manifest)
       out(`${step.harness} ${step.label}: done${saved ? ` (backup ${saved})` : ""}`)
     } catch (error) {
