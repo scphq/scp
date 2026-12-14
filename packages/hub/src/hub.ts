@@ -2964,8 +2964,8 @@ export class RelayHub {
       ids.add(chat)
     }
     const now = this.now()
-    const { tokenId, actorId, userId, expiresAt } = conn.grant
-    if (expiresAt <= now || !this.deps.sockets().some((s) => s.conn.id === conn.id)) throw new RelayError("unauthorized", "the bridge is no longer current")
+    const { tokenId, actorId, userId } = conn.grant
+    if (!this.deps.sockets().some((s) => s.conn.id === conn.id)) throw new RelayError("unauthorized", "the bridge is no longer current")
     let rows: { state: string }[]
     try {
       rows = this.deps.sql.all(
@@ -3249,10 +3249,9 @@ export class RelayHub {
     await this.objListMembers()
     this.checkBinding(socket)
     this.refuseDenied(socket)
-    const { tokenId, actorId, expiresAt } = conn.grant
+    const { tokenId, actorId } = conn.grant
     if (
       this.gone.has(conn.id) ||
-      expiresAt <= this.now() ||
       conn.grantBinding !== binding ||
       !this.deps.sockets().some((s) => s.conn.id === conn.id) ||
       !one(
@@ -3472,7 +3471,7 @@ export class RelayHub {
           try {
             this.checkBinding(socket)
           } catch (error) {
-            if (error instanceof RelayError && error.code === "unauthorized") continue
+            if (error instanceof RelayError && (error.code === "unauthorized" || error.code === "unavailable")) continue
             throw error
           }
         }

@@ -8,6 +8,7 @@ const START = 1_800_000_000_000
 
 class FakeSocket implements HubSocket {
   frames: any[] = []
+  closeCode: number | undefined
   constructor(
     public conn: HubConn,
     private readonly live: Set<FakeSocket>,
@@ -15,7 +16,8 @@ class FakeSocket implements HubSocket {
   send(text: string): void {
     this.frames.push(JSON.parse(text))
   }
-  close(): void {
+  close(code?: number): void {
+    this.closeCode = code
     this.live.delete(this)
   }
   pushes(method: string): any[] {
@@ -61,7 +63,7 @@ function setup(
   let id = 1
   const connect = (tokenId: string, actorId: string | null, extra: Partial<HubGrant> = {}) => {
     const s = new FakeSocket(
-      RelayHub.connection({ tokenId, userId: "usr_1", actorId, expiresAt: START + 3_600_000, scoped: false, role: null, ...extra }),
+      RelayHub.connection({ tokenId, userId: "usr_1", actorId, expiresAt: clock.now + 3_600_000, scoped: false, role: null, ...extra }),
       live,
     )
     live.add(s)
@@ -1849,6 +1851,31 @@ test("an obj-prefixed thread without an item remains ordinary agent mail", async
   const { id } = await ok(x, "forward", { from: "impl", params: { to: "desk/lead", body: "plain", thread: "obj:planning" } })
   expect((await ok(y, "inbox")).messages).toMatchObject([{ id, thread: "obj:planning" }])
   expect((await ok(y, "message", { id })).message.id).toBe(id)
+})
+
+test("an ask at bridge grant expiry succeeds before the alarm and replays on reconnect", async () => {
+  const { bridge, member, call, clock } = setup()
+  const server = await bridge("server", true, "tok_s", "n")
+  const owner = member("m", "owner")
+  await call(owner, "obj_space_create", { slug: "work", key: "W", access: "org_write" })
+  const { id } = await call(owner, "obj_create", { space: "work", kind: "issue", title: "Work", agent: "ada/server/impl" })
+  clock.now = server.conn.grant.expiresAt
+  const result = await call(owner, "obj_ask", { item: id, text: "A or B?" })
+  expect(result.error).toBeUndefined()
+  expect(result.message).toEqual(expect.any(String))
+  expect(server.closeCode).toBe(4001)
+  expect(server.pushes("deliver").some((d) => d.message.id === result.message)).toBe(false)
+  const fresh = await bridge("server", true, "tok_s", "n")
+  expect(fresh.pushes("deliver").filter((d) => d.message.id === result.message)).toHaveLength(1)
+})
+
+test("a changed machine binding takes precedence over bridge grant expiry", async () => {
+  const { bridge, db, clock, rpc } = setup()
+  const server = await bridge("server", true, "tok_s", "n")
+  db.run("UPDATE machines SET grant_binding = 'replaced' WHERE name = 'server'")
+  clock.now = server.conn.grant.expiresAt
+  expect((await rpc(server, "subscribe")).error.data.code).toBe("unauthorized")
+  expect(server.closeCode).toBeUndefined()
 })
 
 test("a stale bridge cannot interrupt an ask to the current bridge", async () => {
