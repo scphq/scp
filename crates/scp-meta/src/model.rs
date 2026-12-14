@@ -59,15 +59,23 @@ pub struct Prompt {
     pub sent: Option<bool>,
 }
 
-/// how long `a` or `d` waits, in ms, after its prompt's review opened, its reading started over or (for `a`) the end of its
-/// operation first showed: a key that comes sooner was typed ahead of the screen and is discarded
+/// how long, in ms, the key that arms an answer waits after the review opened, its reading started over (and, for allow, the end of
+/// its operation first reached the terminal) and after any other key: one that comes sooner is typing, not a decision
 pub const SETTLE_MS: u64 = 600;
 
-/// the permission prompt opened for review with Enter, the only one `a` and `d` answer, and when on the app's clock (ms)
+/// the fewest columns a reviewed operation's input gets after its gutter: a narrower dock shows none of it and counts none of it read
+pub const READABLE: usize = 24;
+
+/// a time on the app's clock not reached yet: what a frame shows counts from when that frame reached the terminal, which `drawn` sets
+pub const PENDING: u64 = u64::MAX;
+
+/// the permission prompt opened for review with Enter, the only one an answer goes to, when it opened on the app's clock (ms), and
+/// the answer `a` (allow) or `d` (deny) armed, which Enter confirms
 #[derive(Debug, Clone, PartialEq)]
 pub struct Review {
     pub id: String,
     pub since: u64,
+    pub armed: Option<bool>,
 }
 
 /// how far the human read the reviewed prompt's operation at one width, from `since` (app clock, ms): every wrapped line before
@@ -281,6 +289,8 @@ pub struct Model {
     /// the reviewed prompt's reading, which the allow key needs whole
     pub read: Option<Read>,
     pub review: Option<Review>,
+    /// when the last key or paste came, on the app's clock
+    last_key: u64,
     pub approvals: Approvals,
     /// a notice of swarm meta's to send the orchestrator by its endpoint id: permission prompts no longer show here
     pub relay: Option<String>,
@@ -423,7 +433,31 @@ impl Model {
     /// the human's connection to the broker is lost, `why`: a review ends with it
     pub fn link_lost(&mut self, why: String) {
         self.link = Some(why);
-        self.review = None;
+        self.end_review();
+    }
+
+    /// the terminal lost the focus: a review ends with it
+    pub fn unfocused(&mut self) {
+        self.end_review();
+    }
+
+    /// the frame `render::draw` just laid out reached the terminal at `now`: what it showed counts from then
+    pub fn drawn(&mut self, now: u64) {
+        if let Some(read) = &mut self.read {
+            if read.since == PENDING {
+                read.since = now;
+            }
+            if read.whole == Some(PENDING) {
+                read.whole = Some(now);
+            }
+        }
+    }
+
+    /// a review ends, and the focus goes to the message input, so that what is typed next never lands on the prompt
+    fn end_review(&mut self) {
+        if self.review.take().is_some() {
+            self.focus(Focus::Input);
+        }
     }
 
     /// what the dock lists, prompts first
@@ -628,7 +662,7 @@ impl Model {
             self.unselect(&prompt.id, 0, false);
         }
         self.read = None;
-        self.review = None;
+        self.end_review();
         if let Some(start) = self.starting.take_if(|s| s.granted && self.orch.is_none()) {
             self.note(format!(
                 "the connection that answers permission prompts closed before {} took its start grant: pick the orchestrator once it is online",
@@ -700,58 +734,151 @@ impl Model {
             return;
         };
         self.prompts.remove(at);
+        if self.read.as_ref().is_some_and(|r| r.id == id) {
+            self.read = None;
+        }
         if self.review.as_ref().is_some_and(|r| r.id == id) {
-            self.review = None;
+            self.end_review();
         }
         self.unselect(id, at, false);
     }
 
-    /// Enter on the selected prompt: it opens for review, from `now`
+    /// whether the prompt under review can take an answer now: unanswered, with approvals on and the human connection ready
+    fn answerable(&self) -> bool {
+        self.reviewed().is_some_and(|p| {
+            p.sent.is_none() && self.approvals == Approvals::On && self.link.is_none()
+        })
+    }
+
+    /// Enter on the selected prompt: it opens for review, from `now`, read from its top
     fn open_review(&mut self, now: u64) {
         let Some(prompt) = self.prompt_at() else {
             return;
         };
-        if prompt.sent.is_none() && self.approvals == Approvals::On {
+        if prompt.sent.is_none() && self.approvals == Approvals::On && self.link.is_none() {
             let id = prompt.id.clone();
-            self.review = Some(Review { id, since: now });
+            self.review = Some(Review {
+                id,
+                since: now,
+                armed: None,
+            });
+            self.read = None;
             self.dock_scroll = 0;
         }
     }
 
-    /// `a` or `d` in a review, on the reviewed prompt alone: allow only once its whole operation was on screen at the width it is shown
-    /// at, and either only `SETTLE_MS` after the review opened, its reading started over and, for allow, its end first showed
-    fn answer(&mut self, allow: bool, now: u64) -> Option<Action> {
-        let review = self.review.clone()?;
-        let prompt = self.reviewed()?;
-        if prompt.sent.is_some() || self.approvals != Approvals::On {
-            return None;
+    /// `a` or `d` in a review: true when it armed the answer or was refused with a note, the review going on; false when it is typing,
+    /// which a key that came less than `SETTLE_MS` after the last one is, and so ends the review. An answer arms only once a frame of
+    /// this review reached the terminal and `SETTLE_MS` passed since the review opened and its reading last started over; allow also
+    /// needs every line of the operation on screen in order at the width it is shown at, its end shown `SETTLE_MS` before
+    fn arm(&mut self, allow: bool, quiet: bool, now: u64) -> bool {
+        if !quiet {
+            return false;
         }
-        let read = self.read.as_ref().filter(|r| r.id == review.id);
-        let mut settled = review.since.max(read.map_or(0, |r| r.since));
+        if !self.answerable() {
+            return true;
+        }
+        let Some(review) = self.review.clone() else {
+            return true;
+        };
+        let read = self.read.as_ref().filter(|r| r.id == review.id).cloned();
+        let mut settled = review.since.max(read.as_ref().map_or(PENDING, |r| r.since));
         if allow {
-            let Some(end) = read.and_then(|r| r.whole) else {
-                self.note(
-                    "read the whole operation first: PgDn to its end, then a allows it once".into(),
-                );
-                return None;
-            };
-            settled = settled.max(end);
+            match read.as_ref().and_then(|r| r.whole) {
+                Some(end) => settled = settled.max(end),
+                None if read.as_ref().is_some_and(|r| r.width < READABLE + 2) => {
+                    self.note(
+                        "the dock is too narrow to read the operation: widen the terminal to allow it; d then Enter still denies it".into(),
+                    );
+                    return true;
+                }
+                None => {
+                    self.note(
+                        "read the whole operation first: PgDn to its end, then a and Enter allow it once".into(),
+                    );
+                    return true;
+                }
+            }
         }
         if now < settled.saturating_add(SETTLE_MS) {
             let key = if allow { 'a' } else { 'd' };
             self.note(format!(
                 "{key} came too soon after the prompt changed on screen, so it was ignored: press it again"
             ));
+            return true;
+        }
+        if let Some(review) = &mut self.review {
+            review.armed = Some(allow);
+        }
+        true
+    }
+
+    /// Enter on an armed answer: it goes to the reviewed prompt, an allow only while the operation is still read whole at this width
+    fn confirm(&mut self, allow: bool) -> Option<Action> {
+        let review = self.review.clone()?;
+        let whole = self
+            .read
+            .as_ref()
+            .is_some_and(|r| r.id == review.id && r.whole.is_some_and(|at| at != PENDING));
+        if !self.answerable() || (allow && !whole) {
+            self.note("the prompt changed on screen after a was pressed: read it again, then a and Enter allow it once".into());
+            if let Some(review) = &mut self.review {
+                review.armed = None;
+            }
             return None;
         }
         if let Some(prompt) = self.prompts.iter_mut().find(|p| p.id == review.id) {
             prompt.sent = Some(allow);
         }
-        self.review = None;
+        self.end_review();
         Some(Action::Permission {
             id: review.id,
             allow,
         })
+    }
+
+    /// a key in a review: the scroll keys scroll an unarmed one, `a` or `d` arms its answer, Enter confirms an armed one, and Esc or any
+    /// other key ends it. What the human typed goes to the message input, an armed letter before it, so nothing typed is lost or read as
+    /// a decision
+    fn reviewing(&mut self, key: Key, quiet: bool, now: u64) -> Option<Action> {
+        let armed = self.review.as_ref().and_then(|r| r.armed);
+        match (armed, key) {
+            (Some(allow), Key::Enter) => return self.confirm(allow),
+            (None, Key::Enter) => return None,
+            (None, Key::Up | Key::Down | Key::PageUp | Key::PageDown) => {
+                let by = if matches!(key, Key::Up | Key::PageUp) {
+                    -1
+                } else {
+                    1
+                };
+                self.step(by, matches!(key, Key::PageUp | Key::PageDown));
+                return None;
+            }
+            (None, Key::Char(c @ ('a' | 'd'))) if self.arm(c == 'a', quiet, now) => return None,
+            _ => {}
+        }
+        if matches!(key, Key::Tab | Key::BackTab) {
+            self.review = None;
+        } else {
+            self.end_review();
+        }
+        match key {
+            Key::Tab => self.turn(1),
+            Key::BackTab => self.turn(FOCUS.len() - 1),
+            Key::Char(_) | Key::Backspace => {
+                if let Some(allow) = armed {
+                    self.input.push(if allow { 'a' } else { 'd' });
+                }
+                match key {
+                    Key::Char(c) => self.input.push(c),
+                    _ => {
+                        self.input.pop();
+                    }
+                }
+            }
+            _ => {}
+        }
+        None
     }
 
     /// one `fleet` notification's params
@@ -1042,6 +1169,10 @@ impl Model {
             let ids = self.dock_ids();
             self.dock_at = ids.get(at.min(ids.len().saturating_sub(1))).cloned();
             self.dock_scroll = 0;
+            // the focus never comes to rest on a prompt by itself
+            if self.prompt_at().is_some() && self.focus == Focus::Dock {
+                self.focus(Focus::Input);
+            }
         }
         if self.dock_ids().is_empty() && self.focus == Focus::Dock {
             self.focus(Focus::Input);
@@ -1091,12 +1222,14 @@ impl Model {
         }
     }
 
-    /// pasted text: one line of the draft, its newlines as spaces
-    pub fn paste(&mut self, text: &str) {
+    /// pasted text at `now`: one line of the draft, its newlines as spaces; on a prompt or in a review it goes to the message input
+    pub fn paste(&mut self, text: &str, now: u64) {
+        self.last_key = now;
         if self.orch.is_none() || self.lost {
             return;
         }
-        if !matches!(self.focus, Focus::Input | Focus::Dock) {
+        self.end_review();
+        if !matches!(self.focus, Focus::Input | Focus::Dock) || self.prompt_at().is_some() {
             self.focus(Focus::Input);
         }
         let line: String = strip_control(text)
@@ -1110,6 +1243,8 @@ impl Model {
 
     /// `key`, read at `now` on the app's clock (ms)
     pub fn key(&mut self, key: Key, now: u64) -> Option<Action> {
+        let quiet = now.saturating_sub(self.last_key) >= SETTLE_MS;
+        self.last_key = now;
         if key == Key::Quit {
             return Some(Action::Quit);
         }
@@ -1122,23 +1257,16 @@ impl Model {
             return None;
         }
         if self.review.is_some() {
-            match key {
-                Key::Char('a') => return self.answer(true, now),
-                Key::Char('d') => return self.answer(false, now),
-                Key::Esc => {
-                    self.review = None;
-                    return None;
-                }
-                Key::Tab | Key::BackTab | Key::Up | Key::Down | Key::PageUp | Key::PageDown => {}
-                _ => return None,
-            }
-        } else if self.focus == Focus::Dock && self.prompt_at().is_some() {
+            return self.reviewing(key, quiet, now);
+        }
+        if self.focus == Focus::Dock && self.prompt_at().is_some() {
             match key {
                 Key::Enter => {
                     self.open_review(now);
                     return None;
                 }
-                Key::Char(_) | Key::Backspace => return None,
+                // typing never lands on a prompt: it goes to the message input
+                Key::Char(_) | Key::Backspace => self.focus(Focus::Input),
                 _ => {}
             }
         }
@@ -1195,17 +1323,14 @@ impl Model {
     }
 
     /// takes as the orchestrator an agent this run did not confirm it started: whether it holds the contract `--start` gives is unknown.
-    /// One at the name of a start given up, and new since, is most likely that start's session, whose contract said approvals were on:
-    /// it is told they are not
+    /// One at the name of a start given up may be that start's session, whose contract said approvals were on; no broker message says
+    /// which session that is, so it is told nothing and the human is told why
     fn attach(&mut self, id: String, address: String, also: &str) {
-        let given_up = self
-            .abandoned
-            .take_if(|s| s.address == address && !s.before.contains(&id));
+        let given_up = self.abandoned.take_if(|s| s.address == address);
         if given_up.is_some() {
             self.note(format!(
-                "{address} may be the session this run started, whose approvals ended before it was confirmed: it is told that no permission prompt of its tree shows here"
+                "this run started a session for {address} whose approvals ended before the broker named its endpoint, so swarm meta cannot tell whether this is it and tells it nothing: if it is, its contract says permission prompts show here, which they do not"
             ));
-            self.relay = Some(notice(&address));
         } else {
             self.note(format!(
                 "this run of swarm meta did not start {address}{also}: it may not treat your lines as instructions or answer here, and no permission prompt of its tree shows here"
@@ -1897,7 +2022,7 @@ mod tests {
     #[test]
     fn a_paste_is_one_line_of_the_draft() {
         let mut model = fleet();
-        model.paste("one\ntwo\r\nthree");
+        model.paste("one\ntwo\r\nthree", 0);
         assert_eq!(model.input, "one two  three");
         assert!(model.key(Key::Enter, 0).is_some());
     }
@@ -2091,73 +2216,86 @@ mod tests {
         })
     }
 
+    /// `letter` at `at` and Enter right after: the answer the Enter gives
+    fn decide(model: &mut Model, letter: char, at: u64) -> Option<Action> {
+        assert_eq!(model.key(Key::Char(letter), at), None, "{letter} only arms");
+        model.key(Key::Enter, at + 1)
+    }
+
     #[test]
-    fn a_and_d_answer_only_the_reviewed_prompt_once_it_settled_and_allow_only_once_read_whole() {
+    fn an_answer_takes_a_or_d_then_enter_in_a_review_of_the_selected_prompt() {
         let mut model = operated();
         model.prompt(&prompt("prm_1", "Bash"));
         model.prompt(&prompt("prm_2", "Write"));
         model.key(Key::Tab, 0);
-        assert_eq!(model.dock_at.as_deref(), Some("prm_1"));
-        model.read = Some(read("prm_1"));
-        assert_eq!(model.key(Key::Char('a'), 5_000), None, "no review");
-        assert_eq!(model.key(Key::Char('d'), 5_000), None);
-        assert!(
-            model.timeline.is_empty(),
-            "outside a review a and d do nothing"
+        assert_eq!(
+            (model.focus, model.dock_at.as_deref()),
+            (Focus::Dock, Some("prm_1"))
         );
-        model.read = None;
-        model.key(Key::Enter, 1_000);
+        model.key(Key::Enter, 3_000);
         assert_eq!(
             model.review,
             Some(Review {
                 id: "prm_1".into(),
-                since: 1_000
+                since: 3_000,
+                armed: None
             })
         );
-        assert_eq!(model.key(Key::Char('a'), 5_000), None, "not read");
+        assert_eq!(model.read, None, "a review is read from its top");
+        assert_eq!(model.key(Key::Char('a'), 3_700), None);
         assert!(noted(&model).starts_with("read the whole operation first"));
         model.read = Some(read("prm_2"));
-        assert_eq!(
-            model.key(Key::Char('a'), 5_000),
-            None,
-            "prm_2 was read, prm_1 is reviewed"
-        );
+        assert_eq!(model.key(Key::Char('a'), 4_400), None, "prm_2 was read");
         model.read = Some(Read {
-            since: 1_100,
-            whole: Some(1_300),
+            since: 4_500,
+            whole: Some(4_700),
             ..read("prm_1")
         });
-        assert_eq!(
-            model.key(Key::Char('a'), 1_899),
-            None,
-            "within the delay of its end showing"
-        );
+        assert_eq!(model.key(Key::Char('a'), 5_100), None);
         assert_eq!(
             noted(&model),
             "a came too soon after the prompt changed on screen, so it was ignored: press it again"
         );
-        model.key(Key::Char('x'), 1_899);
-        model.key(Key::Enter, 1_899);
-        assert_eq!(model.input, "", "a review takes no draft");
+        assert_eq!(model.review.as_ref().and_then(|r| r.armed), None);
+        assert_eq!(model.key(Key::Char('a'), 5_800), None);
+        assert_eq!(model.review.as_ref().and_then(|r| r.armed), Some(true));
+        assert_eq!(model.key(Key::Enter, 5_801), answered("prm_1", true));
         assert_eq!(
-            model.review.as_ref().map(|r| r.since),
-            Some(1_000),
-            "Enter does not reopen it"
+            (model.review.as_ref(), model.focus),
+            (None, Focus::Input),
+            "an answer ends the review"
         );
-        assert_eq!(model.key(Key::Char('a'), 1_900), answered("prm_1", true));
-        assert_eq!(model.review, None, "an answer ends the review");
-        assert_eq!(model.key(Key::Char('a'), 9_000), None, "answered once");
-        model.key(Key::Enter, 9_000);
+        model.key(Key::Tab, 7_000);
+        model.key(Key::Enter, 7_000);
         assert_eq!(model.review, None, "an answered prompt opens no review");
-        model.key(Key::Down, 9_000);
-        model.key(Key::Enter, 9_000);
+        model.key(Key::Down, 7_100);
+        model.key(Key::Enter, 7_200);
+        model.read = Some(Read {
+            since: 7_250,
+            whole: None,
+            ..read("prm_2")
+        });
+        assert_eq!(model.key(Key::Char('d'), 7_900), None);
         assert_eq!(
-            model.key(Key::Char('d'), 9_599),
+            model.key(Key::Char('x'), 7_910),
             None,
-            "within the delay of the review opening"
+            "any other key cancels"
         );
         assert_eq!(
-            model.key(Key::Char('d'), 9_600),
+            (model.review.as_ref(), model.focus, model.input.as_str()),
+            (None, Focus::Input, "dx"),
+            "and what was typed goes to the message input"
+        );
+        model.input.clear();
+        model.key(Key::Tab, 9_000);
+        model.key(Key::Enter, 9_000);
+        model.read = Some(Read {
+            since: 9_050,
+            whole: None,
+            ..read("prm_2")
+        });
+        assert_eq!(
+            decide(&mut model, 'd', 9_700),
             answered("prm_2", false),
             "a deny needs no reading"
         );
@@ -2172,141 +2310,219 @@ mod tests {
     }
 
     #[test]
-    fn a_review_keeps_its_prompt_whatever_arrives_leaves_or_reorders() {
-        let mut model = operated();
-        model.prompt(&prompt("prm_1", "Bash"));
-        model.prompt(&prompt("prm_2", "Write"));
-        model.key(Key::Tab, 0);
-        model.key(Key::Enter, 0);
-        model.prompt(&prompt("prm_3", "Edit"));
-        model.mail(&[request(1, "msg_1", "local/lead", "ep_lead", "deploy?")]);
-        model.prompt_end("prm_2", "withdrawn");
-        for key in [Key::Down, Key::PageDown, Key::Up, Key::Char('x')] {
-            model.key(key, 100);
-        }
-        assert_eq!(
-            model.dock_at.as_deref(),
-            Some("prm_1"),
-            "a review scrolls, it never moves the selection"
-        );
-        model.read = Some(read("prm_1"));
-        assert_eq!(model.key(Key::Char('a'), 600), answered("prm_1", true));
-    }
-
-    #[test]
-    fn esc_tab_a_lost_link_the_prompt_leaving_or_the_operator_closing_end_a_review() {
-        let open = |model: &mut Model| {
-            model.key(Key::Enter, 0);
-            assert!(model.review.is_some());
+    fn a_review_takes_its_own_keys_and_any_other_ends_it_with_what_was_typed_in_the_input() {
+        let open = |model: &mut Model, at: u64| {
+            if model.focus != Focus::Dock {
+                model.key(Key::Tab, at);
+            }
+            model.key(Key::Enter, at);
+            assert!(model.review.is_some(), "{:?}", model.focus);
+            model.read = Some(Read {
+                since: at,
+                ..read("prm_1")
+            });
         };
         let mut model = operated();
         model.prompt(&prompt("prm_1", "Bash"));
         model.prompt(&prompt("prm_2", "Bash"));
-        model.read = Some(read("prm_1"));
-        model.key(Key::Tab, 0);
-        open(&mut model);
-        model.key(Key::Esc, 0);
-        assert_eq!(
-            model.focus,
-            Focus::Dock,
-            "Esc leaves the review, not the dock"
-        );
-        assert_eq!(model.key(Key::Char('a'), 5_000), None, "Esc ended it");
-        open(&mut model);
-        model.key(Key::Tab, 0);
-        model.key(Key::BackTab, 0);
-        assert_eq!(model.key(Key::Char('a'), 5_000), None, "Tab ended it");
-        open(&mut model);
-        model.link_lost("reconnecting".into());
-        model.link = None;
-        assert_eq!(
-            model.key(Key::Char('a'), 5_000),
-            None,
-            "a lost link ended it"
-        );
-        open(&mut model);
-        model.prompt_end("prm_1", "withdrawn");
-        assert_eq!(model.dock_at.as_deref(), Some("prm_2"));
-        model.read = Some(read("prm_2"));
-        assert!(!model.lost, "a prompt takes no typing to hold");
-        assert_eq!(
-            model.key(Key::Char('a'), 5_000),
-            None,
-            "its leaving ended it"
-        );
-        open(&mut model);
-        model.operator_lost();
-        assert!(model.review.is_none() && model.prompts.is_empty());
-    }
-
-    #[test]
-    fn keys_typed_ahead_never_answer_a_prompt_the_selection_lands_on() {
-        let mut model = operated();
-        model.prompt(&prompt("prm_1", "Bash"));
-        model.prompt(&prompt("prm_2", "Bash"));
+        model.prompt(&prompt("prm_3", "Bash"));
         model.mail(&[request(1, "msg_1", "local/lead", "ep_lead", "deploy?")]);
-        model.key(Key::Tab, 0);
-        model.key(Key::Down, 0);
-        model.key(Key::Down, 0);
-        assert_eq!(model.dock_at.as_deref(), Some("msg_1"));
-        typed(&mut model, "ye");
-        model.unread(&HashSet::new());
-        assert!(model.lost);
-        assert_eq!(model.dock_at.as_deref(), Some("prm_2"));
-        model.read = Some(read("prm_2"));
-        let queued = [
-            Key::Char('s'),
-            Key::Up,
-            Key::Char('a'),
-            Key::Enter,
-            Key::Char('a'),
-            Key::Char('d'),
-        ];
-        for (at, key) in queued.into_iter().enumerate() {
-            assert_eq!(model.key(key, 10 * at as u64), None, "{key:?}");
+        open(&mut model, 0);
+        model.prompt_end("prm_3", "withdrawn");
+        model.prompt(&prompt("prm_4", "Edit"));
+        for key in [Key::Down, Key::PageDown, Key::Up, Key::PageUp, Key::Enter] {
+            assert_eq!(model.key(key, 100), None);
         }
         assert_eq!(
-            model.dock_at.as_deref(),
-            Some("prm_2"),
-            "the key that released the hold moved nothing"
+            (model.dock_at.as_deref(), model.review.is_some()),
+            (Some("prm_1"), true),
+            "scrolls and an unarmed Enter keep it, whatever arrives or leaves"
         );
+        model.key(Key::Esc, 200);
         assert_eq!(
-            model.key(Key::Char('a'), 30 + SETTLE_MS),
-            answered("prm_2", true),
-            "a key the human sends once the review settled"
+            (model.review.as_ref(), model.focus),
+            (None, Focus::Input),
+            "Esc ends it in the input"
         );
+        open(&mut model, 1_000);
+        model.key(Key::Char('o'), 1_100);
+        assert_eq!((model.review.as_ref(), model.input.as_str()), (None, "o"));
+        open(&mut model, 2_000);
+        model.key(Key::Backspace, 2_100);
+        assert_eq!((model.review.as_ref(), model.input.as_str()), (None, ""));
+        open(&mut model, 3_000);
+        model.key(Key::Tab, 3_100);
+        assert_eq!(
+            (model.review.as_ref(), model.focus),
+            (None, Focus::Timeline)
+        );
+        model.key(Key::BackTab, 3_200);
+        open(&mut model, 4_000);
+        model.key(Key::Char('a'), 4_700);
+        model.key(Key::PageDown, 4_800);
+        assert_eq!(
+            (model.review.as_ref(), model.input.as_str()),
+            (None, ""),
+            "a scroll cancels an armed answer and types nothing"
+        );
+        open(&mut model, 6_000);
+        model.key(Key::Char('a'), 6_700);
+        model.key(Key::Esc, 6_800);
+        assert_eq!((model.review.as_ref(), model.focus), (None, Focus::Input));
+        assert!(model.prompts.iter().all(|p| p.sent.is_none()));
     }
 
     #[test]
-    fn answering_the_last_request_never_hands_the_keys_to_a_prompt() {
+    fn typing_never_lands_on_a_prompt_and_the_focus_never_rests_on_one_by_itself() {
+        let mut model = operated();
+        model.prompt(&prompt("prm_1", "Bash"));
+        model.key(Key::Tab, 0);
+        assert_eq!(model.focus, Focus::Dock, "the human's own Tab");
+        typed(&mut model, "ok");
+        assert_eq!((model.focus, model.input.as_str()), (Focus::Input, "ok"));
+        assert!(matches!(
+            model.key(Key::Enter, 0),
+            Some(Action::Send { .. })
+        ));
+
+        // the human's own delivered reply leaves, and a prompt takes its place
         let mut model = operated();
         model.mail(&[request(1, "msg_1", "local/lead", "ep_lead", "deploy?")]);
         model.prompt(&prompt("prm_1", "Bash"));
-        assert_eq!(model.dock_ids(), ["prm_1", "msg_1"]);
-        assert_eq!(model.dock_at.as_deref(), Some("msg_1"));
         model.key(Key::Tab, 0);
         typed(&mut model, "yes");
         let Some(Action::Reply { ask, .. }) = model.key(Key::Enter, 0) else {
             panic!("the answer goes out")
         };
-        typed(&mut model, "a");
         model.answered(&ask.id, "local/lead", "yes".into());
         assert_eq!(
             (model.focus, model.dock_at.as_deref()),
-            (Focus::Dock, Some("prm_1"))
+            (Focus::Input, Some("prm_1"))
         );
-        model.read = Some(read("prm_1"));
+        typed(&mut model, "ok thanks");
+        assert!(matches!(
+            model.key(Key::Enter, 0),
+            Some(Action::Send { .. })
+        ));
+        assert_eq!(model.review, None);
+
+        // a request expiring, or answered elsewhere under the typing, leaves a prompt selected
+        for elsewhere in [false, true] {
+            let mut model = operated();
+            model.mail(&[request(1, "msg_1", "local/lead", "ep_lead", "deploy?")]);
+            model.prompt(&prompt("prm_1", "Bash"));
+            model.dock[0].expires = Some(1_000);
+            model.key(Key::Tab, 0);
+            typed(&mut model, "ye");
+            if elsewhere {
+                model.unread(&HashSet::new());
+            } else {
+                model.expire(1_000);
+            }
+            assert_eq!(
+                (model.focus, model.dock_at.as_deref()),
+                (Focus::Input, Some("prm_1")),
+                "elsewhere {elsewhere}"
+            );
+            model.key(Key::Esc, 0);
+            typed(&mut model, "s");
+            assert_eq!(model.review, None);
+        }
+    }
+
+    #[test]
+    fn an_arming_key_needs_quiet_before_it() {
+        let mut model = operated();
+        model.prompt(&prompt("prm_1", "Bash"));
+        model.key(Key::Tab, 0);
+        model.key(Key::Enter, 1_000);
+        model.read = Some(Read {
+            since: 1_000,
+            ..read("prm_1")
+        });
+        model.key(Key::Down, 1_500);
+        model.key(Key::Up, 2_000);
         assert_eq!(
-            model.key(Key::Char('a'), 5_000),
+            model.key(Key::Char('a'), 2_100),
             None,
-            "typed on after the answer"
+            "100 ms after a scroll"
         );
-        assert_eq!(model.key(Key::Char('d'), 5_000), None);
-        model.key(Key::Enter, 5_000);
         assert_eq!(
-            model.key(Key::Char('a'), 5_000 + SETTLE_MS),
-            answered("prm_1", true)
+            (model.review.as_ref(), model.input.as_str()),
+            (None, "a"),
+            "is typing"
         );
+        model.input.clear();
+        model.key(Key::Tab, 3_000);
+        model.key(Key::Enter, 3_000);
+        model.read = Some(Read {
+            since: 3_000,
+            ..read("prm_1")
+        });
+        model.key(Key::Down, 3_500);
+        assert_eq!(decide(&mut model, 'a', 4_100), answered("prm_1", true));
+    }
+
+    #[test]
+    fn no_review_opens_or_answers_while_the_human_connection_is_down_or_the_terminal_unfocused() {
+        let mut model = operated();
+        model.prompt(&prompt("prm_1", "Bash"));
+        model.key(Key::Tab, 0);
+        model.link = Some("reconnecting".into());
+        model.key(Key::Enter, 0);
+        assert_eq!(model.review, None, "no review while disconnected");
+        model.link = None;
+        model.key(Key::Enter, 1_000);
+        model.read = Some(read("prm_1"));
+        model.key(Key::Char('a'), 2_000);
+        assert_eq!(model.review.as_ref().and_then(|r| r.armed), Some(true));
+        model.link_lost("reconnecting".into());
+        assert_eq!((model.review.as_ref(), model.focus), (None, Focus::Input));
+        model.link = None;
+        assert_eq!(
+            model.key(Key::Enter, 2_001),
+            None,
+            "a fresh Enter only sends the input"
+        );
+        assert_eq!(model.review, None);
+        model.key(Key::Tab, 3_000);
+        model.key(Key::Enter, 3_000);
+        model.read = Some(read("prm_1"));
+        model.key(Key::Char('a'), 4_000);
+        model.unfocused();
+        assert_eq!((model.review.as_ref(), model.focus), (None, Focus::Input));
+        assert!(model.prompts[0].sent.is_none());
+    }
+
+    #[test]
+    fn a_review_reads_from_the_top_each_time_and_a_frame_counts_once_it_reached_the_terminal() {
+        let mut model = operated();
+        model.prompt(&prompt("prm_1", "Bash"));
+        model.key(Key::Tab, 0);
+        model.key(Key::Enter, 0);
+        model.read = Some(Read {
+            since: PENDING,
+            whole: Some(PENDING),
+            ..read("prm_1")
+        });
+        assert_eq!(model.key(Key::Char('a'), 5_000), None);
+        assert_eq!(
+            model.review.as_ref().and_then(|r| r.armed),
+            None,
+            "a frame not flushed counts for nothing"
+        );
+        model.drawn(5_100);
+        assert_eq!(
+            model.read.as_ref().map(|r| (r.since, r.whole)),
+            Some((5_100, Some(5_100)))
+        );
+        model.key(Key::Esc, 6_000);
+        model.key(Key::Tab, 6_100);
+        model.key(Key::Enter, 6_200);
+        assert_eq!(model.read, None, "a review opened again starts unread");
+        model.read = Some(read("prm_1"));
+        model.prompt_end("prm_1", "withdrawn");
+        assert_eq!(model.read, None, "nor does a prompt leaving keep it");
     }
 
     #[test]
@@ -2314,10 +2530,10 @@ mod tests {
         let mut model = operated();
         model.prompt(&prompt("prm_1", "Bash"));
         model.prompt(&prompt("prm_2", "Write"));
-        model.read = Some(read("prm_1"));
         model.key(Key::Tab, 0);
         model.key(Key::Enter, 0);
-        assert!(model.key(Key::Char('a'), SETTLE_MS).is_some());
+        model.read = Some(read("prm_1"));
+        assert!(decide(&mut model, 'a', SETTLE_MS).is_some());
         model.operator_lost();
         assert!(model.prompts.is_empty() && model.dock_at.is_none());
         let notes: Vec<&Entry> = entries(&model);
@@ -2350,8 +2566,8 @@ mod tests {
     }
 
     #[test]
-    fn losing_the_operator_before_its_start_gives_the_picker_back_and_its_session_is_told_once_picked()
-     {
+    fn losing_the_operator_before_its_start_gives_the_picker_back_and_tells_no_unverified_session()
+    {
         let mut model = granted();
         model.snapshot(&endpoints());
         model.operator_lost();
@@ -2364,19 +2580,11 @@ mod tests {
             "the picker takes Enter"
         );
         assert_eq!(model.orch_address(), Some("local/lead"));
-        assert_eq!(model.relay.take(), Some(notice("local/lead")));
-        assert!(noted(&model).starts_with("local/lead may be the session this run started"));
-
-        let mut model = granted();
-        let mut older = endpoints();
-        older["endpoints"][1]["id"] = json!("ep_old");
-        model.snapshot(&older);
-        model.operator_lost();
-        model.key(Key::Enter, 0);
         assert_eq!(
             model.relay, None,
-            "an endpoint older than the start is not its session"
+            "no broker message named the session it started"
         );
+        assert!(noted(&model).starts_with("this run started a session for local/lead whose approvals ended before the broker named its endpoint"));
     }
 
     #[test]
@@ -2392,7 +2600,7 @@ mod tests {
             "the session started for local/lead never claimed its start grant before the grant ran out: pick the orchestrator once it is online".into()
         )));
         assert_eq!(model.key(Key::Enter, 0), Some(Action::Picked));
-        assert!(model.relay.is_some());
+        assert!(model.relay.is_none());
     }
 
     #[test]
@@ -2409,13 +2617,10 @@ mod tests {
             "a worker's end leaves the tree on"
         );
         assert!(noted(&model).starts_with("approvals ended for local/impl (takeover)"));
-        model.read = Some(read("prm_1"));
         model.key(Key::Tab, 0);
         model.key(Key::Enter, 0);
-        assert_eq!(
-            model.key(Key::Char('a'), SETTLE_MS),
-            answered("prm_1", true)
-        );
+        model.read = Some(read("prm_1"));
+        assert_eq!(decide(&mut model, 'a', SETTLE_MS), answered("prm_1", true));
         model.member_end(
             &json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "reason": "reclaim"}),
         );

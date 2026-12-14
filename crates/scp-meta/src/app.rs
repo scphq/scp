@@ -28,6 +28,9 @@ pub struct Refused {
 /// the operator connection and its notifications, taken as it opened so that none is missed
 pub type Operator = (Client, mpsc::UnboundedReceiver<Vec<u8>>);
 
+/// a terminal event and when the terminal reader read it, which every delay of the answer keys is measured by
+pub type Input = (Event, std::time::Instant);
+
 /// a new connection to the broker bound as the human at a terminal
 pub type Connect = Rc<dyn Fn() -> LocalFuture<'static, Result<(Client, Human), Refused>>>;
 
@@ -449,9 +452,16 @@ fn tell(link: &mut Link, model: &mut Model) {
     }
 }
 
-/// a terminal key as the model reads it
+/// a terminal key as the model reads it. A character or Enter with Alt, Meta or Super is none: an Esc that a multiplexer or a slow link
+/// merged with the next key arrives so, and must not reach a review as that key
 fn key_of(key: KeyEvent) -> Option<Key> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let meta = key
+        .modifiers
+        .intersects(KeyModifiers::ALT | KeyModifiers::META | KeyModifiers::SUPER);
+    if meta && matches!(key.code, KeyCode::Char(_) | KeyCode::Enter) {
+        return None;
+    }
     Some(match key.code {
         KeyCode::Char('c' | 'q') if ctrl => Key::Quit,
         KeyCode::Char(c) if !ctrl => Key::Char(c),
@@ -508,7 +518,7 @@ fn ended(link: &mut Link, model: &Model, error: Option<String>) -> Ended {
 #[allow(clippy::too_many_arguments)]
 pub async fn run<B: Backend>(
     terminal: &mut Terminal<B>,
-    events: &mut mpsc::UnboundedReceiver<Event>,
+    events: &mut mpsc::UnboundedReceiver<Input>,
     bound: (Client, Human),
     operator: Option<Operator>,
     connect: Connect,
@@ -555,9 +565,11 @@ pub async fn run<B: Backend>(
     };
     let mut reconcile_at = Instant::now() + link.pace.reconcile;
     let mut quit_at: Option<Instant> = None;
-    // the clock that times a review, monotonic and in ms
-    let started = Instant::now();
-    let clock = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // the clock that times a review, monotonic and in ms: an input counts from when the reader read it, a frame from when it was flushed
+    let started = std::time::Instant::now();
+    let stamp = |at: std::time::Instant| {
+        u64::try_from(at.saturating_duration_since(started).as_millis()).unwrap_or(u64::MAX)
+    };
     // a quit draws once more, to say what it waits for, and then no more
     let mut farewell = false;
     loop {
@@ -571,17 +583,20 @@ pub async fn run<B: Backend>(
         }
         tell(&mut link, model);
         let draws = quit_at.is_none() || std::mem::take(&mut farewell);
-        let now = clock();
-        if draws
-            && signalled.load(Ordering::SeqCst) == 0
-            && let Err(error) = terminal.draw(|frame| render::draw(frame, model, now))
-        {
-            return ended(&mut link, model, Some(error.to_string()));
+        if draws && signalled.load(Ordering::SeqCst) == 0 {
+            match terminal.draw(|frame| render::draw(frame, model)) {
+                Ok(_) => model.drawn(stamp(std::time::Instant::now())),
+                Err(error) => return ended(&mut link, model, Some(error.to_string())),
+            }
         }
         if quit_at.is_some_and(|at| link.outbox.is_empty() || Instant::now() >= at) {
             return ended(&mut link, model, None);
         }
-        let wake = [link.retry_at, quit_at]
+        // a pending start is given up the moment its grant runs out
+        let start_at = model.starting.as_ref().and_then(|s| s.ends).map(|ends| {
+            Instant::now() + Duration::from_millis(u64::try_from(ends - now_ms()).unwrap_or(0))
+        });
+        let wake = [link.retry_at, quit_at, start_at]
             .into_iter()
             .flatten()
             .fold(reconcile_at, Instant::min);
@@ -639,16 +654,20 @@ pub async fn run<B: Backend>(
             event = events.recv(), if quit_at.is_none() => {
                 let action = match event {
                     None => Some(Action::Quit),
-                    Some(Event::Paste(text)) => {
-                        model.paste(&text);
+                    Some((Event::Paste(text), at)) => {
+                        model.paste(&text, stamp(at));
                         None
                     }
-                    Some(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-                        key_of(key).and_then(|key| model.key(key, clock()))
+                    Some((Event::Key(key), at)) if key.kind == KeyEventKind::Press => {
+                        key_of(key).and_then(|key| model.key(key, stamp(at)))
                     }
                     // a resize reads a reviewed prompt again from its top, which restarts the answer keys' delay
-                    Some(Event::Resize(..)) => {
+                    Some((Event::Resize(..), _)) => {
                         model.read = None;
+                        None
+                    }
+                    Some((Event::FocusLost, _)) => {
+                        model.unfocused();
                         None
                     }
                     Some(_) => None,
@@ -791,6 +810,7 @@ pub async fn run<B: Backend>(
                 }
             }
             _ = tokio::time::sleep_until(wake) => {
+                model.expire(now_ms());
                 let now = Instant::now();
                 if now >= reconcile_at {
                     reconcile_at = now + link.pace.reconcile;

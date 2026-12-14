@@ -76,7 +76,7 @@ fn parse(args: &[String]) -> Result<Args, Fail> {
 
 /// what the contract says of tools beyond the relay's, with approvals on for the session and without; every sentence holds in every
 /// state the session can be in
-const APPROVALS_ON: &str = "The relay messaging tools run here without asking. Other tools may ask for approval. Your user normally sees such a request in swarm meta and allows it once or denies it there, but some wait where your user cannot see them: a subagent's, an unusual tool's, a very large one, and every one once swarm meta has closed. So before you start a subagent or a worker, and whenever swarm meta has told you that permission prompts no longer show there, tell your user through the relay what you are about to do and that they can answer a request that waits with claude attach {name}.";
+const APPROVALS_ON: &str = "The relay messaging tools run here without asking. Other tools may ask for approval. Your user normally sees such a request in swarm meta and allows it once or denies it there, but some wait where your user cannot see them: a subagent's, an unusual tool's, a very large one, and every one once swarm meta has closed. A request that waits is answered in the Claude Code session that raised it: for yours and your subagents' that is claude attach {name}, and a worker's waits in that worker's own session. So before you start a subagent or a worker, and whenever swarm meta has told you that permission prompts no longer show there, tell your user through the relay what you are about to do and where a request of it may wait.";
 const APPROVALS_OFF: &str = "The relay messaging tools run here without asking. Other tools may ask for approval where your user cannot see it, or be refused. Before you use such a tool, tell your user through the relay what you are about to do and that they can answer it with claude attach {name}, and set your status to blocked while you wait.";
 
 /// how long the start grant of `--start` lasts, and so how long meta waits for the session it launched to claim it
@@ -239,10 +239,10 @@ fn meta(args: &[String]) -> Result<i32, Fail> {
                         ends: None,
                     };
                     match link {
-                        Ok((link, token)) => {
+                        Ok((link, token, expires)) => {
                             start_claude(&name, &claude, &env, Some(&token))?;
                             start.granted = true;
-                            start.ends = Some(app::now_ms() + START_TTL_S * 1000);
+                            start.ends = expires;
                             model.approvals = model::Approvals::Starting;
                             operator = Some(link);
                         }
@@ -291,8 +291,10 @@ async fn open(env: &Env) -> Result<(Client, Human), Fail> {
     Ok((client, human))
 }
 
-fn quit() -> Event {
-    Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+/// Ctrl-C, as if read now
+fn quit() -> app::Input {
+    let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    (Event::Key(key), std::time::Instant::now())
 }
 
 /// the terminal set up for the app and given back as it was. A SIGTERM or SIGHUP, recorded in `signalled` before the terminal
@@ -322,12 +324,17 @@ async fn screen(
             return failed(error);
         }
     };
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
+    // focus reporting lets a review end when the terminal loses the focus
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::EnableBracketedPaste,
+        crossterm::event::EnableFocusChange
+    );
     let (keys, mut events) = mpsc::unbounded_channel();
     let reader = keys.clone();
     std::thread::spawn(move || {
         while let Ok(event) = crossterm::event::read() {
-            if reader.send(event).is_err() {
+            if reader.send((event, std::time::Instant::now())).is_err() {
                 return;
             }
         }
@@ -345,13 +352,17 @@ async fn screen(
         signalled,
     )
     .await;
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
+    let _ = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::event::DisableFocusChange,
+        crossterm::event::DisableBracketedPaste
+    );
     ratatui::restore();
     ended
 }
 
 /// wakes the app to quit on SIGTERM or SIGHUP; which one came is read from where `catch` records it
-fn hang_up(mut term: Signal, mut hup: Signal, keys: mpsc::UnboundedSender<Event>) {
+fn hang_up(mut term: Signal, mut hup: Signal, keys: mpsc::UnboundedSender<app::Input>) {
     tokio::task::spawn_local(async move {
         tokio::select! {
             _ = term.recv() => {}
@@ -399,8 +410,8 @@ pub async fn bind_human(client: &Client, env: &Env) -> Result<Human, Fail> {
 
 /// the operator connection (SPEC 6.13): the one connection that answers the permission prompts of the agents this run starts, which
 /// ends their approvals when it closes. It is a socket opened close-on-exec, so no process this one starts holds it. Its start grant
-/// for `name` comes back, for the orchestrator alone to redeem
-pub async fn operate(env: &Env, name: &str) -> Result<(app::Operator, String), Fail> {
+/// for `name` comes back, for the orchestrator alone to redeem, with when the broker lets it run out (unix ms)
+pub async fn operate(env: &Env, name: &str) -> Result<(app::Operator, String, Option<i64>), Fail> {
     let dir = relay_dir(env).to_string_lossy().into_owned();
     let client = scp_cli::open::connect_shell(&dir, env, "the scp MCP tools (relay_*)").await?;
     let notes = client.notifications();
@@ -428,7 +439,10 @@ pub async fn operate(env: &Env, name: &str) -> Result<(app::Operator, String), F
     let token = grant["token"]
         .as_str()
         .ok_or_else(|| failed("the relay broker minted no start grant"))?;
-    Ok(((client, notes), token.to_owned()))
+    let expires = grant["expires_at"]
+        .as_str()
+        .and_then(scp_core::protocol::parse_timestamp);
+    Ok(((client, notes), token.to_owned(), expires))
 }
 
 /// the environment of the `swarm claude --bg` a start grant places: this shell's without the spawner identity, with the grant, and
@@ -682,7 +696,7 @@ mod tests {
             assert!(sent.unwrap().success());
             let deadline = std::time::Duration::from_secs(10);
             let woken = tokio::time::timeout(deadline, events.recv()).await.unwrap();
-            assert_eq!(woken, Some(quit()));
+            assert_eq!(woken.map(|(event, _)| event), Some(quit().0));
         });
     }
 
