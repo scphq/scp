@@ -522,23 +522,6 @@ pub fn read_manifest(env: &Env) -> Result<Vec<Json>, String> {
         .collect())
 }
 
-/// the rules setup owns in `item`'s file
-pub fn owned_rules(added: &[Json], item: &Json) -> Vec<String> {
-    added
-        .iter()
-        .find(|other| same_item(other, item))
-        .and_then(|found| found.get("rules"))
-        .map(|rules| {
-            rules
-                .items()
-                .iter()
-                .filter_map(Json::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// the manifest with `rules` as what setup owns in `item`'s file; the item goes when it owns none
 pub fn owning(item: &Json, rules: &[String]) -> Change {
     if rules.is_empty() {
@@ -586,6 +569,13 @@ pub fn remember(item: Json) -> Change {
         };
         if let Some(rules) = item.get("rules") {
             existing.set("rules", rules.clone());
+            for key in ["created", "retained"] {
+                if let Some(value) = item.get(key) {
+                    existing.set(key, value.clone());
+                } else if let Json::Obj(fields) = existing {
+                    fields.retain(|(name, _)| name != key);
+                }
+            }
         }
         added
     })

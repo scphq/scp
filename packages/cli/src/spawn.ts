@@ -1,20 +1,7 @@
 import { privateDir, relayDir } from "@scp-dev/broker"
 import { type ChildProcess, spawn, spawnSync } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
-import {
-  closeSync,
-  existsSync,
-  constants as files,
-  fstatSync,
-  mkdtempSync,
-  openSync,
-  readFileSync,
-  readSync,
-  realpathSync,
-  rmSync,
-  type Stats,
-  writeSync,
-} from "node:fs"
+import { closeSync, existsSync, constants as files, fstatSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, type Stats, writeSync } from "node:fs"
 import { constants, homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path"
 import { parseArgs } from "node:util"
@@ -73,7 +60,7 @@ import { fleetHandback, type SpawnObjective, spawnObjective } from "./obj-fleet"
 import { CODEX_VALUED, detectHarness, type MuseLaunch, processKey, writeMuseLaunch } from "./identity"
 import { readConversation } from "./resume"
 import { goneCommand, mcpMount, mcpWords, pinMode } from "./native"
-import { agyRules, agySettingsFile, entryArgv, MESSAGING_TOOLS, mcpFile, mountedEntry, spawnRules, whichOnPath } from "./setup"
+import { agyAllow, agySettingsFile, allowsMessaging, entryArgv, MESSAGING_TOOLS, mcpFile, mountedEntry, spawnRules, unreadableAgy, whichOnPath } from "./setup"
 import { SELF, note } from "./term"
 
 export { SPAWN_HELP } from "./help-spawn"
@@ -661,7 +648,7 @@ export function workerName(command: string[], random: () => string = nameSuffix)
   return `${harness || "worker"}-${random()}`
 }
 
-/** a note for a headless agy whose settings lack the permission rules `swarm setup` writes: it denies the relay tools without them */
+/** warn when headless agy may lack messaging permissions or allow relay_spawn */
 export function agyNote(command: string[], env: Env, verb = "spawn"): string | null {
   const at = programAt(command)
   const args = command.slice(at + 1)
@@ -672,18 +659,18 @@ export function agyNote(command: string[], env: Env, verb = "spawn"): string | n
     hasFlag(args, ["--dangerously-skip-permissions"])
   )
     return null
-  let allow: unknown
+  const file = agySettingsFile(env)
+  let allow: string[]
   try {
-    allow = (JSON.parse(readFileSync(agySettingsFile(env), "utf8")) as { permissions?: { allow?: unknown } } | null)?.permissions?.allow
-  } catch {}
-  const list = Array.isArray(allow) ? allow : []
-  const spawn = spawnRules(list)
-  const notes = [
-    ...(agyRules().every((rule) => list.includes(rule))
-      ? []
-      : [`headless agy denies the relay tools without the permission rules ${CLI_NAME} setup writes to ${agySettingsFile(env)}; run ${CLI_NAME} setup`]),
-    ...(spawn.length ? [`${spawn.join(" ")} lets agy run any command without a prompt: remove it from ${agySettingsFile(env)} unless you added it`] : []),
-  ]
+    allow = agyAllow(file)
+  } catch (error) {
+    return `${CLI_NAME} ${verb}: ${unreadableAgy(file, error)}`
+  }
+  const spawn = spawnRules(allow)
+  const notes = []
+  if (!allowsMessaging(allow))
+    notes.push(`headless agy denies the relay tools without the permission rules ${CLI_NAME} setup writes to ${file}; run ${CLI_NAME} setup`)
+  if (spawn.length) notes.push(`${spawn.join(" ")} lets agy run any command without a prompt: remove it from ${file} unless you added it`)
   return notes.length ? `${CLI_NAME} ${verb}: ${notes.join("; ")}` : null
 }
 

@@ -6,6 +6,7 @@ import { Database } from "bun:sqlite"
 import { type Broker, RelayClient, startBroker } from "@scp-dev/broker"
 import { lineage, processKey, readPsTable, spawnerKey } from "./identity"
 import { agyRules } from "./setup"
+import { OTHER_RULES, SPAWN_RULES, UNREADABLE } from "./testing/agy"
 import { PassThrough } from "node:stream"
 import { type Envelope, LIMITS, steerNote, wrapMessage } from "@scp-dev/core"
 import {
@@ -1383,6 +1384,34 @@ describe("harness argv and environment", () => {
     expect(spawnTitle(["sh", "-c", "exit 0"])).toBeUndefined()
   })
 
+  test("headless agy names every relay_spawn glob once for both launchers", () => {
+    const home = mkdtempSync(join(process.env.HOME!, "agy-"))
+    const dir = join(home, ".gemini", "antigravity-cli")
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, "settings.json")
+    writeFileSync(file, JSON.stringify({ permissions: { allow: [...agyRules(), ...SPAWN_RULES, ...OTHER_RULES, SPAWN_RULES[0]] } }))
+    for (const verb of ["agy", "spawn"])
+      expect(agyNote(["agy", "-p", "x"], { HOME: home }, verb)).toBe(
+        `swarm ${verb}: ${SPAWN_RULES.join(" ")} lets agy run any command without a prompt: remove it from ${file} unless you added it`,
+      )
+  })
+
+  test("headless agy warns that unreadable settings may still allow relay tools", () => {
+    const home = mkdtempSync(join(process.env.HOME!, "agy-"))
+    const dir = join(home, ".gemini", "antigravity-cli")
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, "settings.json")
+    for (const bytes of Object.values(UNREADABLE)) {
+      writeFileSync(file, bytes)
+      for (const verb of ["agy", "spawn"]) {
+        const note = agyNote(["agy", "-p", "x"], { HOME: home }, verb)
+        expect(note).toContain(`swarm ${verb}: could not read agy settings in ${file}`)
+        expect(note).toContain("may still allow relay tools")
+        expect(note).not.toContain("denies")
+      }
+    }
+  })
+
   test("headless agy without swarm setup's permission rules gets a note naming setup; with them, or interactive, none", () => {
     const home = mkdtempSync(join(process.env.HOME!, "agy-"))
     const env = { HOME: home }
@@ -1393,8 +1422,6 @@ describe("harness argv and environment", () => {
     expect(agyNote(["agy", "-p", "--dangerously-skip-permissions", "x"], env)).toBeNull()
     expect(agyNote(["claude", "-p", "x"], env)).toBeNull()
     mkdirSync(join(home, ".gemini", "antigravity-cli"), { recursive: true })
-    writeFileSync(file, "{ not json")
-    expect(agyNote(["agy", "-p", "x"], env)).toContain("swarm setup")
     writeFileSync(file, JSON.stringify({ permissions: { allow: ["mcp(scp/relay_send)"] } }))
     expect(agyNote(["agy", "-p", "x"], env)).toContain("swarm setup")
     writeFileSync(file, JSON.stringify({ permissions: { allow: agyRules() } }))

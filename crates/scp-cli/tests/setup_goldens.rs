@@ -2,6 +2,7 @@
 
 use scp_cli::Fail;
 use scp_cli::fleet::json::Json;
+use scp_cli::setup::harness::{agy_settings_file, manifest_file, read_manifest, write_manifest};
 use scp_cli::setup::hook_cmd::{
     HookLaunch, HookOptions, agy_hook_set, hook_argv, hook_client, hook_command, hook_entries,
     merge_hooks, muse_plugin, opencode_plugin, shell_quote, shell_words,
@@ -10,6 +11,7 @@ use scp_cli::setup::hooks_install::{
     InstallOptions, hook_content, install_hooks, launcher_prefixes,
 };
 use scp_cli::setup::mcp_install::mcp_install;
+use scp_cli::setup::plan::{AgyRules, Ctx, Line, Plan, plan_agy_rules};
 use scp_cli::spawn::argv::{Mount, mount_vars, mount_with, pin_mode};
 use scp_mcp::client::CallError;
 use scp_mcp::ps::Env;
@@ -337,6 +339,71 @@ fn rand_suffix() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[test]
+fn agy_setup_plans_settings_and_manifests_match() {
+    let g = goldens();
+    let now_s = g["now"].as_i64().unwrap() / 1000;
+    for spec in g["agySetup"].as_array().unwrap() {
+        let root = scratch();
+        let home = root.to_str().unwrap();
+        let env = Env::from([("HOME".to_owned(), home.to_owned())]);
+        let paths = [
+            ("settings", agy_settings_file(&env)),
+            ("manifest", manifest_file(&env)),
+        ];
+        for (key, path) in &paths {
+            if let Some(text) = spec["before"][*key].as_str() {
+                std::fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
+                std::fs::write(path, text.replace("<root>", home)).unwrap();
+            }
+        }
+        let strip = |text: &str| text.replace(home, "<root>");
+        for case in spec["runs"].as_array().unwrap() {
+            let mode = match case["mode"].as_str().unwrap() {
+                "write" => AgyRules::Write,
+                "undo" => AgyRules::Undo,
+                other => panic!("unknown mode {other}"),
+            };
+            let ctx = Ctx {
+                env: env.clone().into(),
+                cwd: home.to_owned(),
+                now_s,
+                found: Default::default(),
+                added: read_manifest(&env).unwrap(),
+                wanted: vec!["agy"],
+                block_stop: false,
+                native: None,
+                hook_launch: None,
+            };
+            let mut plan = Plan::default();
+            plan_agy_rules(&mut plan, &ctx, mode);
+            let mut lines = Vec::new();
+            for (_, line) in &plan.lines {
+                match line {
+                    Line::Text(text) => lines.push(strip(text)),
+                    Line::Step(at) => {
+                        lines.extend(plan.steps[*at].plan.iter().map(|line| strip(line)));
+                    }
+                }
+            }
+            assert_eq!(lines, strs(&case["lines"]), "{}", spec["name"]);
+            for step in plan.steps {
+                (step.apply)().unwrap();
+                if let Some(change) = step.manifest {
+                    write_manifest(&env, now_s, &change).unwrap();
+                }
+            }
+            for (key, path) in &paths {
+                let got = Path::new(path)
+                    .exists()
+                    .then(|| strip(&std::fs::read_to_string(path).unwrap()));
+                assert_eq!(got.as_deref(), case[*key].as_str(), "{} {key}", spec["name"]);
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 #[test]

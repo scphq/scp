@@ -9,6 +9,7 @@ import { firstRun, framed, holdClaim, idleSeconds, parseHoldRef, refProblem, res
 import { steerPrompt } from "../packages/cli/src/hooks";
 import { readConversation } from "../packages/cli/src/resume";
 import { agyRules } from "../packages/cli/src/setup";
+import { OTHER_RULES, SPAWN_RULES, UNREADABLE } from "../packages/cli/src/testing/agy";
 import {
   agyNote,
   closedStdin,
@@ -153,6 +154,10 @@ const FILES: Record<string, Fixture> = {
   "codex/scalar/config.toml": '[mcp_servers]\nscp = "string"\n',
   "codex/other/config.toml": '[mcp_servers.other]\ncommand = "x"\n',
   "codex/empty/config.toml": "",
+  "agy/globs/.gemini/antigravity-cli/settings.json": line({ permissions: { allow: [...agyRules(), ...SPAWN_RULES, ...OTHER_RULES, SPAWN_RULES[0]] } }),
+  "agy/comment/.gemini/antigravity-cli/settings.json": UNREADABLE.comment,
+  "agy/bytes/.gemini/antigravity-cli/settings.json": UNREADABLE.bytes,
+  "agy/truncated/.gemini/antigravity-cli/settings.json": UNREADABLE.truncated,
   "agy/full/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules(), "other"] } }, null, 2)}\n`,
   "agy/partial/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: agyRules().slice(1) } })}\n`,
   "agy/surrogate/.gemini/antigravity-cli/settings.json": `{"note":"\\ud83d","permissions":${JSON.stringify({ allow: agyRules() })}}\n`,
@@ -764,7 +769,24 @@ for (const values of DEFAULTS)
 each("handbackBytes", "value", ["1", "16384", "16385", "0", "", "007", "12a", " 5", "5\n", "-1", "1.5", "1e3", "99999999999999999999999", "٣"]);
 
 const AGY = ["agy", "-p", "x"];
-for (const home of ["full", "partial", "partial-spawn", "surrogate", "scalar", "stale", "group", "invalid", "array", "null", "missing"])
+for (const home of ["globs", "surrogate"]) add("agyNote", { command: AGY, verb: "agy", env: { HOME: `${F}/agy/${home}` } });
+for (const home of [
+  "full",
+  "partial",
+  "partial-spawn",
+  "surrogate",
+  "scalar",
+  "stale",
+  "group",
+  "globs",
+  "comment",
+  "bytes",
+  "truncated",
+  "invalid",
+  "array",
+  "null",
+  "missing",
+])
   add("agyNote", { command: AGY, env: { HOME: `${F}/agy/${home}` } });
 for (const command of [
   ["agy"],

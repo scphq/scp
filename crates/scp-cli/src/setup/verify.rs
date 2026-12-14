@@ -1,6 +1,6 @@
 //! The check after `swarm setup --write`: what each harness's own listing says of the mount, and of the Muse plugin.
 
-use super::files::read_json;
+use super::files::agy_settings;
 use super::harness::{
     RunResult, SERVER, entry_right, is_object, last_line, mounted_entry, strip_ansi,
 };
@@ -305,21 +305,16 @@ pub fn cache_claude_version(cli: &str, env: &Env, run: &dyn Fn(&[String]) -> Run
     }
 }
 
-/// the rules agy's settings `file` allows, empty when it holds no list
-pub fn agy_allow(file: &str) -> Vec<String> {
-    let config = read_json(file).ok().flatten();
-    let allow = config
-        .as_ref()
-        .and_then(|c| c.get("permissions"))
-        .and_then(|p| p.get("allow"));
-    let Some(Json::Arr(allow)) = allow else {
-        return Vec::new();
-    };
-    allow
+pub fn agy_allow(file: &str) -> Result<Vec<String>, String> {
+    let (_, config) = agy_settings(file)?;
+    Ok(config
+        .get("permissions")
+        .and_then(|p| p.get("allow"))
+        .map_or(&[][..], Json::items)
         .iter()
         .filter_map(Json::as_str)
         .map(str::to_owned)
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]

@@ -1,15 +1,16 @@
 //! What `swarm setup` would change: one step per mount, rule list and hooks file, each applied later against the file as it is then.
 
 use super::files::{
-    Apply, Edit, WriteOptions, backup, edited_json, exists, file_mode, fs_error, json_edit,
-    link_problem, read_json, read_text, write_file,
+    Apply, Edit, WriteOptions, agy_settings, backup, edit_field, edit_parts, exists, file_mode,
+    fs_error, json_edit, link_problem, read_json, read_text, remove_with_backup, unreadable_agy,
+    write_file,
 };
 use super::harness::{
     Change, HOOKED, REMOTE_KEYS, RunResult, SERVER, added_item, agy_rules, agy_settings_file,
     entry_enabled, entry_right, entry_vars, env_key, forget, is_object, item_file, item_harness,
-    item_kind, last_line, local_type, mounted_entry, muse_installed_file, native_vars, owned_rules,
-    owning, read_manifest, redacted, remember, run_command, same_item, shell_words, shown,
-    stray_agy_rules, stray_text, without_remote,
+    item_kind, last_line, local_type, mounted_entry, muse_installed_file, native_vars, owning,
+    read_manifest, redacted, remember, run_command, same_item, shell_words, shown, stray_agy_rules,
+    stray_text, without_remote, write_manifest,
 };
 use super::hook_cmd::{AGY_HOOK_SET, BLOCK_STOP, HookLaunch, has_our_hooks, merge_hooks};
 use super::hooks_install::{
@@ -621,121 +622,184 @@ pub enum AgyRules {
     Undo,
 }
 
-/// setup's edit of agy's settings: their new text, if any, and the rules it removes, adds and owns after it
-#[derive(Default)]
 struct AgyEdit {
     content: Option<String>,
+    remove_file: bool,
+    keep_file: bool,
     removed: Vec<String>,
     added: Vec<String>,
-    owned: Vec<String>,
-    /// rules recorded as setup's that the file no longer holds
     gone: usize,
     stray: Vec<String>,
     kept: usize,
+    before: Option<Change>,
+    after: Change,
 }
 
-/// the edit of agy's settings `file` as they are now, `ours` the rules the manifest says setup added there
-fn agy_edit(file: &str, ours: &[String], mode: AgyRules) -> Result<AgyEdit, String> {
-    let result: Rc<RefCell<AgyEdit>> = Rc::default();
-    let edit: Edit = {
-        let (result, ours) = (result.clone(), ours.to_vec());
-        let all = agy_rules();
-        let wanted = if mode == AgyRules::Undo {
-            Vec::new()
-        } else {
-            all.clone()
-        };
-        Rc::new(move |config: &Json| {
-            let mut run = result.borrow_mut();
-            *run = AgyEdit::default();
-            let permissions = match config.get("permissions") {
-                None | Some(Json::Null) => Json::Obj(Vec::new()),
-                Some(found) => found.clone(),
-            };
-            if !is_object(&permissions) {
-                return Err("its permissions key is not an object".into());
-            }
-            let allow = match permissions.get("allow") {
-                None | Some(Json::Null) => Vec::new(),
-                Some(Json::Arr(items)) => items.clone(),
-                Some(_) => return Err("its permissions.allow is not a list".into()),
-            };
-            // setup owns only the copies still there: one per copy it recorded, so an identical entry beyond those is the user's
-            let mut copies: HashMap<&str, usize> = HashMap::new();
-            for rule in allow.iter().filter_map(Json::as_str) {
-                *copies.entry(rule).or_default() += 1;
-            }
-            let held: Vec<String> = ours
-                .iter()
-                .filter(|rule| match copies.get_mut(rule.as_str()) {
-                    Some(left) if *left > 0 => {
-                        *left -= 1;
-                        true
-                    }
-                    _ => false,
-                })
-                .cloned()
-                .collect();
-            run.gone = ours.len() - held.len();
-            // what setup added and no longer writes: all of it on --undo, else what left the list, such as an older setup's relay_spawn
-            let mut drop: HashMap<&str, usize> = HashMap::new();
-            for rule in held.iter().filter(|rule| !wanted.contains(rule)) {
-                *drop.entry(rule.as_str()).or_default() += 1;
-            }
-            let mut next: Vec<Json> = Vec::new();
-            for rule in &allow {
-                match rule.as_str().and_then(|text| drop.get_mut(text)) {
-                    Some(left) if *left > 0 => {
-                        *left -= 1;
-                        run.removed
-                            .push(rule.as_str().unwrap_or_default().to_owned());
-                    }
-                    _ => next.push(rule.clone()),
-                }
-            }
-            if mode == AgyRules::Write {
-                run.added = wanted
-                    .iter()
-                    .filter(|rule| {
-                        !allow
-                            .iter()
-                            .any(|item| item.as_str() == Some(rule.as_str()))
-                    })
-                    .cloned()
-                    .collect();
-                next.extend(run.added.iter().map(|rule| Json::str(rule.as_str())));
-            }
-            let owned: Vec<String> = held
-                .iter()
-                .filter(|rule| wanted.contains(rule))
-                .chain(&run.added)
-                .cloned()
-                .collect();
-            run.owned = owned;
-            if mode == AgyRules::Undo {
-                run.kept = next
-                    .iter()
-                    .filter(|rule| {
-                        rule.as_str()
-                            .is_some_and(|text| all.iter().any(|known| known == text))
-                    })
-                    .count();
-            }
-            run.stray = stray_agy_rules(next.iter().filter_map(Json::as_str));
-            if run.removed.is_empty() && run.added.is_empty() {
-                return Ok(None);
-            }
-            let mut permissions = permissions;
-            permissions.set("allow", Json::Arr(next));
-            let mut config = config.clone();
-            config.set("permissions", permissions);
-            Ok(Some(config))
-        })
+fn agy_edit(item: &Json, records: &[Json], mode: AgyRules) -> Result<AgyEdit, String> {
+    let (text, config) = agy_settings(item_file(item))?;
+    let permissions = config.get("permissions");
+    let list = permissions.and_then(|p| p.get("allow"));
+    let allow = list.map_or(&[][..], Json::items);
+    let record = records.iter().find(|other| same_item(other, item));
+    let ours = record
+        .and_then(|r| r.get("rules"))
+        .map_or(&[][..], Json::items);
+    let all = agy_rules();
+    let wanted = if mode == AgyRules::Undo {
+        &[][..]
+    } else {
+        all.as_slice()
     };
-    let content = edited_json(file, &edit)?;
-    let mut done = std::mem::take(&mut *result.borrow_mut());
-    done.content = content;
-    Ok(done)
+    let mut retained: HashMap<&str, usize> = HashMap::new();
+    if let Some(rules) = record.and_then(|r| r.get("retained")) {
+        for rule in rules.items().iter().filter_map(Json::as_str) {
+            *retained.entry(rule).or_default() += 1;
+        }
+    }
+    let mut copies: HashMap<&str, usize> = HashMap::new();
+    for rule in allow.iter().filter_map(Json::as_str) {
+        *copies.entry(rule).or_default() += 1;
+    }
+    // Only literal relay tools could have been written by setup. Additional copies belong to the user.
+    let mut held = Vec::new();
+    for rule in ours.iter().filter_map(Json::as_str) {
+        if let Some(left) = copies.get_mut(rule)
+            && *left > retained.get(rule).copied().unwrap_or_default()
+            && rule
+                .strip_prefix("mcp(scp/")
+                .and_then(|s| s.strip_suffix(')'))
+                .is_some_and(|tool| scp_mcp::tools::tool_names(true).iter().any(|n| n == tool))
+        {
+            *left -= 1;
+            held.push(rule.to_owned());
+        }
+    }
+    let mut removed = Vec::new();
+    let keep: Vec<bool> = allow
+        .iter()
+        .map(|entry| {
+            let Some(rule) = entry.as_str() else {
+                return true;
+            };
+            if wanted.iter().any(|known| known == rule) {
+                return true;
+            }
+            if let Some(left) = copies.get_mut(rule)
+                && *left > 0
+            {
+                *left -= 1;
+                return true;
+            }
+            removed.push(rule.to_owned());
+            false
+        })
+        .collect();
+    let mut added = Vec::new();
+    if mode == AgyRules::Write {
+        for rule in wanted {
+            if !allow
+                .iter()
+                .any(|entry| entry.as_str() == Some(rule.as_str()))
+            {
+                added.push(rule.clone());
+            }
+        }
+    }
+    let next: Vec<&str> = allow
+        .iter()
+        .zip(&keep)
+        .filter_map(|(entry, keep)| entry.as_str().filter(|_| *keep))
+        .chain(added.iter().map(String::as_str))
+        .collect();
+    let owned: Vec<String> = held
+        .iter()
+        .filter(|rule| wanted.contains(rule))
+        .chain(&added)
+        .cloned()
+        .collect();
+    let kept = if mode == AgyRules::Undo {
+        next.iter()
+            .copied()
+            .filter(|rule| all.iter().any(|known| known == *rule))
+            .count()
+    } else {
+        0
+    };
+    let previous = record
+        .and_then(|r| r.get("created"))
+        .and_then(Json::as_str)
+        .filter(|key| matches!(*key, "file" | "permissions" | "permissions:null" | "allow" | "allow:null"));
+    let created = match (text.as_deref(), permissions, list) {
+        (None, _, _) => Some("file"),
+        (_, None, _) => Some("permissions"),
+        (_, Some(Json::Null), _) => Some("permissions:null"),
+        (_, _, None) => Some("allow"),
+        (_, _, Some(Json::Null)) => Some("allow:null"),
+        _ if !held.is_empty() || allow.is_empty() => previous,
+        _ => None,
+    };
+    let mut tracked = item.clone();
+    if let Some(key) = created {
+        tracked.set("created", Json::str(key));
+    }
+    let cleanup = mode == AgyRules::Undo
+        && created.is_some()
+        && matches!(list, Some(Json::Arr(entries)) if entries.is_empty());
+    let empty = cleanup || (removed.len() == allow.len() && !removed.is_empty() && added.is_empty());
+    let remove_file = empty
+        && created == Some("file")
+        && text.as_ref().is_some_and(|original| {
+            let rules = Json::Arr(allow.to_vec()).compact();
+            original == &format!("{{\"permissions\":{{\"allow\":{rules}}}}}\n")
+        });
+    let keep_file = text.is_some() && previous == Some("file") && !remove_file && owned.is_empty();
+    let duplicates: Vec<Json> = next
+        .iter()
+        .copied()
+        .filter(|rule| removed.iter().any(|old| old == *rule))
+        .map(Json::str)
+        .collect();
+    let content = (!removed.is_empty() || !added.is_empty() || cleanup).then(|| {
+        edit_field(text.as_deref().unwrap_or("{}\n"), "permissions", |object| {
+            if empty
+                && matches!(created, Some("file" | "permissions" | "permissions:null"))
+                && permissions.is_some_and(|p| p.entries().len() == 1)
+            {
+                return (created == Some("permissions:null")).then(|| "null".to_owned());
+            }
+            Some(edit_field(object.unwrap_or("{}"), "allow", |array| {
+                if empty && created.is_some() {
+                    return (created == Some("allow:null")).then(|| "null".to_owned());
+                }
+                Some(edit_parts(array.unwrap_or("[]"), |entries| {
+                    let mut flags = keep.iter();
+                    entries.retain(|_| flags.next().copied().unwrap_or(true));
+                    entries.extend(added.iter().map(|rule| Json::str(rule.as_str()).compact()));
+                }))
+            }))
+        })
+    });
+    let gone = ours.len() - held.len();
+    let after = owning(&tracked, &owned);
+    let before = (!added.is_empty() || !duplicates.is_empty()).then(|| {
+        if !duplicates.is_empty() {
+            tracked.set("retained", Json::Arr(duplicates));
+        }
+        held.extend(added.iter().cloned());
+        owning(&tracked, &held)
+    });
+    Ok(AgyEdit {
+        content,
+        remove_file,
+        keep_file,
+        removed,
+        stray: stray_agy_rules(next),
+        added,
+        gone,
+        kept,
+        before,
+        after,
+    })
 }
 
 pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
@@ -759,10 +823,15 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
         report(plan, format!("permissions: skipped, {blocked}"));
         return;
     }
-    let planned = match agy_edit(&file, &owned_rules(&ctx.added, &item), mode) {
+    let planned = match agy_edit(&item, &ctx.added, mode) {
         Ok(planned) => planned,
         Err(error) => {
-            report(plan, format!("permissions: skipped, {file}: {error}"));
+            let issue = format!("permissions: {}", unreadable_agy(&file, &error));
+            if mode == AgyRules::Prune {
+                plan.note("agy", format!("! {issue}"));
+            } else {
+                plan.problem("agy", issue);
+            }
             return;
         }
     };
@@ -773,8 +842,16 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
         gone,
         stray,
         kept,
+        keep_file,
+        after,
         ..
     } = planned;
+    if keep_file {
+        plan.note(
+            "agy",
+            format!("permissions: keeps {file} because it changed after setup created it"),
+        );
+    }
     if kept > 0 {
         plan.note(
             "agy",
@@ -838,22 +915,30 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
         ));
         lines.push(removed.join(" "));
     }
-    let owned: Rc<RefCell<Vec<String>>> = Rc::default();
-    // from the manifest and the settings as they are now; the settings are written first and the manifest after, so a failed removal
-    // stays recorded for the next run, a removal whose record fails is forgotten as gone then, and a rule is recorded only once written
+    if lines.is_empty() {
+        lines.push(format!("remove the empty permissions.allow setup created in {file}"));
+    }
+    let change = Rc::new(RefCell::new(after));
     let apply: Apply = {
-        let (file, env, item, owned) = (file.clone(), ctx.env.clone(), item.clone(), owned.clone());
+        let (file, env, change) = (file.clone(), ctx.env.clone(), change.clone());
         let now_s = ctx.now_s;
         Box::new(move || {
-            let applied = agy_edit(&file, &owned_rules(&read_manifest(&env)?, &item), mode)?;
-            *owned.borrow_mut() = applied.owned;
-            match applied.content {
-                Some(content) => write_file(&file, &content, now_s, WriteOptions::default()),
-                None => Ok(None),
+            let applied = agy_edit(&item, &read_manifest(&env)?, mode)?;
+            *change.borrow_mut() = applied.after;
+            let Some(content) = applied.content else {
+                return Ok(None);
+            };
+            // Until the rename succeeds, both old and new copies must be recoverable.
+            if let Some(before) = applied.before {
+                write_manifest(&env, now_s, &before)?;
             }
+            if applied.remove_file {
+                return remove_with_backup(&resolved(&file)?, now_s);
+            }
+            write_file(&file, &content, now_s, WriteOptions::default())
         })
     };
-    let manifest: Change = Rc::new(move |added| owning(&item, &owned.borrow())(added));
+    let manifest: Change = Rc::new(move |added| change.borrow()(added));
     plan.add(Step {
         harness: "agy",
         label: "permissions",
@@ -1317,11 +1402,7 @@ fn plan_unhook(
     let is_gone = format!("forget {file}, which is gone");
     let remove_file = |target: &str| -> Apply {
         let target = target.to_owned();
-        Box::new(move || {
-            let saved = backup(&target, now_s)?;
-            std::fs::remove_file(&target).map_err(fs_error("unlink", &target))?;
-            Ok(Some(saved))
-        })
+        Box::new(move || remove_with_backup(&target, now_s))
     };
     if kind == "muse" {
         let cli = ctx.found.get("muse").cloned();
@@ -1585,5 +1666,139 @@ pub fn plan_unmount(plan: &mut Plan, harness: &'static str, ctx: &Ctx) {
         }),
         Ok(None) => {}
         Err(error) => plan.problem(harness, format!("mcp: skipped, {file}: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod agy_tests {
+    use super::*;
+    use crate::setup::files::make_temp_dir;
+    use crate::setup::harness::write_manifest;
+    use std::fs;
+
+    fn scratch() -> (Ctx, String) {
+        let root = make_temp_dir(&join(&[&std::env::temp_dir().to_string_lossy(), "agy-"])).unwrap();
+        let ctx = Ctx {
+            env: Rc::new(Env::from([("HOME".to_owned(), root.clone())])),
+            cwd: root,
+            now_s: 1_800_000_000,
+            found: HashMap::new(),
+            added: Vec::new(),
+            wanted: vec!["agy"],
+            block_stop: false,
+            native: None,
+            hook_launch: None,
+        };
+        let file = agy_settings_file(&ctx.env);
+        fs::create_dir_all(dirname(&file)).unwrap();
+        (ctx, file)
+    }
+
+    fn apply(ctx: &mut Ctx, mode: AgyRules) -> Result<(), String> {
+        ctx.added = read_manifest(&ctx.env)?;
+        let mut plan = Plan::default();
+        plan_agy_rules(&mut plan, ctx, mode);
+        for step in plan.steps {
+            (step.apply)()?;
+            if let Some(change) = step.manifest {
+                write_manifest(&ctx.env, ctx.now_s, &change)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn agy_undo_restores_the_original_bytes() {
+        let (mut ctx, file) = scratch();
+        for original in [
+            "{\"trustedWorkspaces\":[]}",
+            " {\r\n\t\"permissions\": {\"allow\": null}\r\n}\r\n",
+            r#"{"permissions":{"all\u006fw" : [ "x,]}", {"a":[1,2]}, "\ud83d\ude00", "\\ud800" ]},"a":-0}"#,
+        ] {
+            fs::write(&file, original).unwrap();
+            apply(&mut ctx, AgyRules::Write).unwrap();
+            assert!(fs::read_to_string(&file).unwrap().contains(&agy_rules()[0]));
+            apply(&mut ctx, AgyRules::Undo).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        }
+        fs::remove_dir_all(ctx.cwd).unwrap();
+    }
+
+    #[test]
+    fn agy_keeps_unrelated_rules_and_removes_the_last_owned_copy() {
+        let (mut ctx, file) = scratch();
+        let item = added_item("agy", "rules", &file);
+        let spawn = "mcp(scp/relay_spawn)";
+        let rules = [spawn, "command(git)", "mcp(other/x)", "mcp(scp/*)"].map(str::to_owned);
+        write_manifest(&ctx.env, ctx.now_s, &owning(&item, &rules)).unwrap();
+        let user = r#"{"permissions":{"allow":["mcp(scp/relay_spawn)","command(git)","mcp(other/x)","mcp(scp/*)"]}}"#;
+        fs::write(&file, user.replace(']', &format!(",\"{spawn}\"]"))).unwrap();
+        apply(&mut ctx, AgyRules::Write).unwrap();
+        let record = read_manifest(&ctx.env).unwrap();
+        assert_eq!(
+            record[0].get("rules").unwrap().items().len(),
+            agy_rules().len()
+        );
+        apply(&mut ctx, AgyRules::Undo).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), user);
+        fs::remove_dir_all(ctx.cwd).unwrap();
+    }
+
+    #[test]
+    fn agy_retry_does_not_remove_a_user_copy_twice() {
+        let (mut ctx, file) = scratch();
+        let item = added_item("agy", "rules", &file);
+        let spawn = "mcp(scp/relay_spawn)";
+        let rules = owning(&item, &[spawn.to_owned()]);
+        write_manifest(&ctx.env, ctx.now_s, &rules).unwrap();
+        let user = r#"{"permissions":{"allow":["mcp(scp/relay_spawn)"]}}"#;
+        fs::write(&file, user.replace(']', &format!(",\"{spawn}\"]"))).unwrap();
+        ctx.added = read_manifest(&ctx.env).unwrap();
+        let mut plan = Plan::default();
+        plan_agy_rules(&mut plan, &ctx, AgyRules::Prune);
+        (plan.steps[0].apply)().unwrap();
+        apply(&mut ctx, AgyRules::Prune).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), user);
+        assert!(read_manifest(&ctx.env).unwrap().is_empty());
+        fs::remove_dir_all(ctx.cwd).unwrap();
+    }
+
+    #[test]
+    fn agy_records_additions_before_a_failed_write() {
+        let (mut ctx, file) = scratch();
+        let blocker = join(&[
+            &dirname(&file),
+            &format!(".settings.json.tmp-{}", std::process::id()),
+        ]);
+        fs::create_dir(&blocker).unwrap();
+        assert!(apply(&mut ctx, AgyRules::Write).is_err());
+        assert!(!exists(&file));
+        let record = read_manifest(&ctx.env).unwrap();
+        assert_eq!(
+            record[0].get("rules").unwrap().items().len(),
+            agy_rules().len()
+        );
+        fs::remove_dir(blocker).unwrap();
+        apply(&mut ctx, AgyRules::Write).unwrap();
+        assert!(exists(&file));
+        fs::write(&file, "{\"permissions\":{\"allow\":[]}}\n").unwrap();
+        apply(&mut ctx, AgyRules::Undo).unwrap();
+        assert!(!exists(&file));
+        fs::remove_dir_all(ctx.cwd).unwrap();
+    }
+
+    #[test]
+    fn agy_prune_warns_on_unreadable_settings() {
+        let (ctx, file) = scratch();
+        for text in [r#"{"note":"\ud83d"}"#, "// comment\n{}", "\u{feff}{}", "{"] {
+            fs::write(&file, text).unwrap();
+            let mut plan = Plan::default();
+            plan_agy_rules(&mut plan, &ctx, AgyRules::Prune);
+            assert!(plan.steps.is_empty());
+            assert!(plan.lines.iter().any(|(_, line)| {
+                matches!(line, Line::Text(s) if s.starts_with('!') && s.contains("may still allow relay tools"))
+            }));
+        }
+        fs::remove_dir_all(ctx.cwd).unwrap();
     }
 }

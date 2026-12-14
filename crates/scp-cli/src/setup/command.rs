@@ -602,6 +602,11 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
             .find(|(at, step)| step.harness == harness && step.label == label && applied[*at])
             .map(|(_, step)| step)
     };
+    let allow = if wanted.contains(&"agy") {
+        agy_allow(&agy_settings_file(&env)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let verified = (|| -> Result<(), String> {
         for harness in &selected {
             let cli = &found[harness];
@@ -625,7 +630,6 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
             if *harness == "agy" {
                 let rules = agy_rules();
                 let file = agy_settings_file(&env);
-                let allow = agy_allow(&file);
                 let present = rules.iter().filter(|rule| allow.contains(rule)).count();
                 check(
                     present == rules.len(),
@@ -666,7 +670,7 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
     verified.map_err(io)?;
     if wanted.contains(&"agy") {
         let file = agy_settings_file(&env);
-        let stray = stray_agy_rules(agy_allow(&file).iter().map(String::as_str));
+        let stray = stray_agy_rules(allow.iter().map(String::as_str));
         if !stray.is_empty() {
             out(&format!(
                 "  ! agy permissions: {file} still allows {}",

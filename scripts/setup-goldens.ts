@@ -2,6 +2,7 @@
 // install line and file in scratch homes, and the mount builders; --check fails when they drifted.
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -30,7 +31,8 @@ import {
 } from "../packages/cli/src/hooks";
 import { installHooks, mcpInstall } from "../packages/cli/src/install";
 import { mountVars, mountWith, pinMode } from "../packages/cli/src/native";
-import { hookContent, launcherPrefixes } from "../packages/cli/src/setup";
+import { agySettingsFile, hookContent, launcherPrefixes, manifestFile, planAgyRules, readManifest, writeManifest } from "../packages/cli/src/setup";
+import { TOOLS } from "../packages/core/src/mcp-tools";
 
 process.env.TZ = "UTC";
 const FILE = join(import.meta.dir, "../crates/scp-cli/tests/fixtures/setup.json");
@@ -449,6 +451,41 @@ const vars = VARS.flatMap((saved) =>
 );
 const pins = VARS.flatMap((saved) => MOUNT_ENVS.map((env) => ({ vars: JSON.stringify(saved), env, out: JSON.stringify(pinMode(saved, env)) })));
 
+function agySetup(upgrade: boolean) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "agy-goldens-")));
+  const env = { HOME: root };
+  const now = new Date(NOW);
+  const file = agySettingsFile(env);
+  const record = manifestFile(env);
+  const strip = (text: string) => text.replaceAll(root, "<root>");
+  const read = (path: string) => (existsSync(path) ? strip(readFileSync(path, "utf8")) : null);
+  const files = () => ({ settings: read(file), manifest: read(record) });
+  try {
+    if (upgrade) {
+      const spawn = "mcp(scp/relay_spawn)";
+      const rules = TOOLS.map(({ name }) => `mcp(scp/${name})`).filter((rule) => rule !== spawn);
+      mkdirSync(dirname(file), { recursive: true });
+      mkdirSync(dirname(record), { recursive: true });
+      writeFileSync(file, json({ permissions: { allow: ["command(git)", spawn, "mcp(*/relay_s*)", ...rules] } }));
+      writeFileSync(record, json({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules }] }));
+    }
+    const before = files();
+    const runs = (["write", "undo"] as const).map((mode) => {
+      const plan: Parameters<typeof planAgyRules>[0] = { steps: [], lines: [], problems: 0, warnings: 0, hooks: new Map() };
+      planAgyRules(plan, { env, now, added: readManifest(env) }, mode);
+      const lines = plan.lines.flatMap(({ text, step }) => (step ? step.plan : [text!])).map(strip);
+      for (const step of plan.steps) {
+        step.apply();
+        if (step.manifest) writeManifest(env, now, step.manifest);
+      }
+      return { mode, lines, ...files() };
+    });
+    return { name: upgrade ? "upgrade from 2.1.0" : "fresh install", before, runs };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 function goldens(): string {
   return json({
     now: NOW,
@@ -457,6 +494,7 @@ function goldens(): string {
     launches,
     entries,
     agy,
+    agySetup: [agySetup(false), agySetup(true)],
     muse,
     opencode,
     handlers: HANDLERS,

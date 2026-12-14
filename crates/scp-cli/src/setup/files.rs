@@ -69,6 +69,37 @@ pub fn read_rewritable_json(file: &str) -> Result<Option<Json>, String> {
     json_object(&rewritable_text(file)?).map(Some)
 }
 
+/// The same strict read for the edit, verification and the headless launch note.
+pub fn agy_settings(file: &str) -> Result<(Option<String>, Json), String> {
+    if !exists(file) {
+        return Ok((None, Json::Obj(Vec::new())));
+    }
+    let text = read_text(file)?;
+    let config = Json::parse(text.as_bytes()).ok_or("it is not valid JSON")?;
+    if lone_surrogate(&text) {
+        return Err(LONE_SURROGATE.to_owned());
+    }
+    if !matches!(config, Json::Obj(_)) {
+        return Err("not a JSON object".into());
+    }
+    if let Some(permissions) = config.get("permissions") {
+        if !matches!(permissions, Json::Null | Json::Obj(_)) {
+            return Err("its permissions key is not an object".into());
+        }
+        if !matches!(
+            permissions.get("allow"),
+            None | Some(Json::Null | Json::Arr(_))
+        ) {
+            return Err("its permissions.allow is not a list".into());
+        }
+    }
+    Ok((Some(text), config))
+}
+
+pub fn unreadable_agy(file: &str, reason: &str) -> String {
+    format!("could not read agy settings in {file} ({reason}). They may still allow relay tools")
+}
+
 /// whether every integer in `value` is one a JavaScript number holds exactly, as `smol-toml` requires
 fn safe_integers(value: &toml::Value) -> bool {
     match value {
@@ -142,6 +173,12 @@ pub fn backup(file: &str, now_s: i64) -> Result<String, String> {
     std::fs::copy(file, &path).map_err(fs_error("copyfile", file))?;
     set_mode(&path, file_mode(file)?)?;
     Ok(path)
+}
+
+pub fn remove_with_backup(target: &str, now_s: i64) -> Result<Option<String>, String> {
+    let saved = backup(target, now_s)?;
+    std::fs::remove_file(target).map_err(fs_error("unlink", target))?;
+    Ok(Some(saved))
 }
 
 /// how [`write_file`] treats what it replaces
@@ -237,6 +274,74 @@ fn json_text(original: Option<&str>, value: &Json) -> String {
     format!("{}\n", value.indented(&gap))
 }
 
+/// Split a validated object or array at its own commas, keeping the closing whitespace outside the edit.
+pub fn edit_parts(text: &str, edit: impl FnOnce(&mut Vec<String>)) -> String {
+    let start = text.len() - text.trim_start().len() + 1;
+    let body = text[start..text.trim_end().len() - 1].trim_end();
+    let mut entries = Vec::new();
+    let (mut from, mut depth, mut quoted, mut escaped) = (0, 0, false, false);
+    for (i, byte) in body.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if byte == b'"' {
+            quoted = !quoted;
+        } else if quoted {
+            escaped = byte == b'\\';
+        } else {
+            match byte {
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => {
+                    entries.push(body[from..i].to_owned());
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !body.is_empty() {
+        entries.push(body[from..].to_owned());
+    }
+    edit(&mut entries);
+    format!(
+        "{}{}{}",
+        &text[..start],
+        entries.join(","),
+        &text[start + body.len()..]
+    )
+}
+
+/// Edit only the last occurrence, as JSON.parse reads it, including an escaped key.
+pub fn edit_field(
+    text: &str,
+    key: &str,
+    edit: impl FnOnce(Option<&str>) -> Option<String>,
+) -> String {
+    edit_parts(text, |entries| {
+        for i in (0..entries.len()).rev() {
+            let entry = &entries[i];
+            let Some((name, raw)) = entry.split_once(':') else {
+                continue;
+            };
+            if Json::parse(name.as_bytes()).as_ref().and_then(Json::as_str) != Some(key) {
+                continue;
+            }
+            let start = entry.len() - raw.trim_start().len();
+            let end = entry.trim_end().len();
+            let value = &entry[start..end];
+            if let Some(next) = edit((value != "null").then_some(value)) {
+                entries[i].replace_range(start..end, &next);
+            } else {
+                entries.remove(i);
+            }
+            return;
+        }
+        if let Some(next) = edit(None) {
+            entries.push(format!("\"{key}\":{next}"));
+        }
+    })
+}
+
 /// a change to a JSON object: its new value, None when it leaves the file alone
 pub type Edit = Rc<dyn Fn(&Json) -> Result<Option<Json>, String>>;
 
@@ -244,7 +349,7 @@ pub type Edit = Rc<dyn Fn(&Json) -> Result<Option<Json>, String>>;
 pub type Apply = Box<dyn Fn() -> Result<Option<String>, String>>;
 
 /// the new text of a JSON file after `edit`, or None when it would not change
-pub fn edited_json(file: &str, edit: &Edit) -> Result<Option<String>, String> {
+fn edited_json(file: &str, edit: &Edit) -> Result<Option<String>, String> {
     let target = resolved(file)?;
     let original = if exists(&target) {
         Some(rewritable_text(&target)?)

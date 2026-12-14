@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process"
 import { renameSync } from "node:fs"
 import { BLOCK_STOP, claudeVersionFile, hookCommand, hookEntries, hasOurHooks, shellQuote, mergeHooks, musePlugin, opencodePlugin } from "./hooks"
 import { TOOLS } from "@scp-dev/mcp"
+import { OTHER_RULES, SPAWN_RULES, UNREADABLE } from "./testing/agy"
 import { goneHookClients } from "./install"
 import {
   type Added,
@@ -786,16 +787,112 @@ describe("relay setup on a lived-in HOME", () => {
     expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...old])
   })
 
-  test("the wildcards agy documents count as leftovers, and those that cover relay_spawn say so", () => {
+  test("agy names server and tool globs covering relay_spawn in both the plan and verification", () => {
     const f = fixture()
-    expect(setup(f, { write: true }).code).toBe(0)
-    for (const [rule, tail] of [
-      ["mcp(*)", SPAWNS],
-      [`mcp(${SERVER}/*)`, SPAWNS],
-      [`mcp(${SERVER}/relay_*)`, ""],
-    ] as const) {
-      writeFileSync(f.files.agySettings, JSON.stringify({ permissions: { allow: [...agyRules(), rule, "mcp(other/x)"] } }, null, 2))
-      expect(setup(f).text).toContain(`  ! permissions: ~/.gemini/antigravity-cli/settings.json allows ${rule} ${STRAY}${tail}\n`)
+    writeFileSync(f.files.agySettings, JSON.stringify({ permissions: { allow: [...agyRules(), ...SPAWN_RULES, ...OTHER_RULES, SPAWN] } }))
+    const { text } = setup(f, { harness: "agy", write: true })
+    const rules = SPAWN_RULES.join(" ")
+    expect(text).toContain(`  ! permissions: ~/.gemini/antigravity-cli/settings.json allows ${rules} ${STRAY}${SPAWNS}\n`)
+    expect(text).toContain(`  ! agy permissions: ~/.gemini/antigravity-cli/settings.json still allows ${rules} beyond the messaging tools${SPAWNS}`)
+  })
+
+  test("agy undo restores the exact original bytes, including missing keys and whitespace", () => {
+    for (const original of [
+      '{"trustedWorkspaces":[]}',
+      ' { "permissions" : { "deny": ["command(x)"] } }  \r\n',
+      '{"permissions":null}',
+      '{"permissions": {"allow": null}}',
+      '{\r\n\t"permissions": { "allow" : [ \r\n ] }\r\n}\r\n',
+      '{"z":1e+9,"3":9,"permissions":{"all\\u006fw" : [ "x,]}", {"a":[1,2]}, "\\ud83d\\ude00", "\\\\ud800" ]},"a":-0}',
+    ]) {
+      const f = fixture()
+      writeFileSync(f.files.agySettings, original)
+      expect(setup(f, { harness: "agy", write: true }).code).toBe(0)
+      expect(readJson(f.files.agySettings).permissions.allow).toContain(agyRules()[0])
+      expect(setup(f, { harness: "agy", write: true, undo: true }).code).toBe(0)
+      expect(readFileSync(f.files.agySettings, "utf8")).toBe(original)
+    }
+  })
+
+  test("agy undo removes a settings file setup created only if nothing else changed", () => {
+    for (const change of ["", "space", "setting", "rule", "replaced"]) {
+      const f = fixture()
+      const file = f.files.agySettings
+      rmSync(file)
+      expect(setup(f, { harness: "agy", write: true }).code).toBe(0)
+      const current = readJson(file)
+      if (change === "space") writeFileSync(file, `${readFileSync(file, "utf8")} `)
+      if (change === "setting") writeFileSync(file, JSON.stringify({ ...current, keep: 123 }))
+      if (change === "replaced") writeFileSync(file, '{"keep":123}')
+      if (change === "rule") {
+        current.permissions.allow.unshift(SPAWN)
+        writeFileSync(file, JSON.stringify(current))
+      }
+      const undo = setup(f, { harness: "agy", write: true, undo: true })
+      expect(undo.code).toBe(0)
+      if (!change) expect(existsSync(file)).toBe(false)
+      else {
+        expect(undo.text).toContain("keeps ~/.gemini/antigravity-cli/settings.json")
+        expect(readJson(file)).toEqual(
+          change === "setting" || change === "replaced" ? { keep: 123 } : change === "rule" ? { permissions: { allow: [SPAWN] } } : {},
+        )
+      }
+    }
+  })
+
+  test("agy undo cleans up empty keys when the recorded rules are already gone", () => {
+    for (const original of [undefined, '{"keep":true}', '{"permissions":{"deny":[]}}']) {
+      const f = fixture()
+      const file = f.files.agySettings
+      if (original === undefined) rmSync(file)
+      else writeFileSync(file, original)
+      expect(setup(f, { harness: "agy", write: true }).code).toBe(0)
+      const current = readJson(file)
+      current.permissions.allow = []
+      writeFileSync(file, JSON.stringify(current) + (original === undefined ? "\n" : ""))
+      expect(setup(f, { harness: "agy", undo: true, write: true }).code).toBe(0)
+      expect(existsSync(file) ? readFileSync(file, "utf8") : undefined).toBe(original)
+    }
+  })
+
+  test("agy undo of a released manifest preserves the user's rule and formatting", () => {
+    const f = fixture()
+    const file = f.files.agySettings
+    const old = TOOLS.map((tool) => `mcp(${SERVER}/${tool.name})`).filter((rule) => rule !== SPAWN)
+    const user = ["command(git)", SPAWN]
+    writeFileSync(file, JSON.stringify({ permissions: { allow: [...user, ...old] } }))
+    put(manifestFile(f.env), JSON.stringify({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules: old }] }), 0o600)
+    expect(setup(f, { harness: "agy", undo: true, write: true }).code).toBe(0)
+    expect(readFileSync(file, "utf8")).toBe(JSON.stringify({ permissions: { allow: user } }))
+  })
+
+  test("agy ignores and forgets unrelated manifest strings on upgrade and undo", () => {
+    for (const undo of [false, true]) {
+      const f = fixture()
+      const other = ["command(git)", "mcp(other/relay_spawn)", "mcp(*)", "mcp(scp/relay_spawn)extra", "mcp(scp/*)"]
+      expect(setup(f, { harness: "agy", write: true }).code).toBe(0)
+      writeFileSync(f.files.agySettings, JSON.stringify({ permissions: { allow: [...other, ...agyRules()] } }))
+      own(f, [...agyRules(), ...other])
+      expect(setup(f, { harness: "agy", write: true, undo }).code).toBe(0)
+      expect(readJson(f.files.agySettings).permissions.allow).toEqual(undo ? other : [...other, ...agyRules()])
+      if (!undo) expect(owned(f)).toEqual(agyRules())
+    }
+  })
+
+  test("agy leaves unreadable settings and their recorded rules untouched on write and undo", () => {
+    const f = fixture()
+    expect(setup(f, { harness: "agy", write: true }).code).toBe(0)
+    own(f, [SPAWN])
+    for (const bytes of Object.values(UNREADABLE)) {
+      writeFileSync(f.files.agySettings, bytes)
+      for (const undo of [false, true]) {
+        const { code, text } = setup(f, { harness: "agy", write: true, undo })
+        expect(code).toBe(1)
+        expect(text).toContain("! permissions: could not read agy settings in ~/.gemini/antigravity-cli/settings.json")
+        expect(text).toContain("may still allow relay tools")
+        expect(readFileSync(f.files.agySettings)).toEqual(bytes)
+        expect(owned(f)).toEqual([SPAWN])
+      }
     }
   })
 
@@ -831,7 +928,8 @@ describe("relay setup on a lived-in HOME", () => {
       writeFileSync(f.files.agySettings, bytes)
       const { code, text } = setup(f, { write: true })
       expect(code).toBe(0)
-      expect(text).toContain("agy (not installed):\n  permissions: skipped, ~/.gemini/antigravity-cli/settings.json: ")
+      expect(text).toContain("agy (not installed):\n  ! permissions: could not read agy settings in ~/.gemini/antigravity-cli/settings.json")
+      expect(text).toContain("may still allow relay tools")
       expect(readFileSync(f.files.agySettings)).toEqual(bytes)
     }
   })
@@ -899,7 +997,47 @@ describe("relay setup on a lived-in HOME", () => {
     expect(owned(f)).toEqual(agyRules())
   })
 
-  test("a manifest write that fails after the settings changed: what was removed is forgotten as gone, what was added stays the user's", () => {
+  test("agy records additions before the settings write and recovers on retry or undo", () => {
+    for (const retry of [false, true]) {
+      const f = fixture()
+      const before = readFileSync(f.files.agySettings)
+      const blocker = join(dirname(f.files.agySettings), `.settings.json.tmp-${process.pid}`)
+      mkdirSync(blocker)
+      const options = { harness: "agy", write: true, hooks: false }
+      expect(setup(f, options).code).toBe(1)
+      expect(owned(f)).toEqual(agyRules())
+      expect(readFileSync(f.files.agySettings)).toEqual(before)
+      rmSync(blocker, { recursive: true })
+      if (retry) {
+        expect(setup(f, options).code).toBe(0)
+        expect(owned(f)).toEqual(agyRules())
+        expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...agyRules()])
+      }
+      expect(setup(f, { ...options, undo: true }).code).toBe(0)
+      expect(readFileSync(f.files.agySettings)).toEqual(before)
+      expect(existsSync(manifestFile(f.env))).toBe(false)
+    }
+  })
+
+  test("agy retry keeps a user duplicate when a removal was interrupted before the final manifest write", () => {
+    const f = fixture()
+    const options = { harness: "agy", write: true, hooks: false }
+    expect(setup(f, options).code).toBe(0)
+    own(f, [...agyRules(), SPAWN])
+    const file = f.files.agySettings
+    const keep = [SPAWN, "command(git)", ...agyRules()]
+    writeFileSync(file, JSON.stringify({ permissions: { allow: [...keep, SPAWN] } }))
+    const blocker = join(dirname(file), `.settings.json.tmp-${process.pid}`)
+    mkdirSync(blocker)
+    expect(setup(f, options).code).toBe(1)
+    rmSync(blocker, { recursive: true })
+    writeFileSync(file, JSON.stringify({ permissions: { allow: keep } }))
+    expect(setup(f, options).code).toBe(0)
+    expect(readJson(file).permissions.allow).toEqual(keep)
+    expect(owned(f)).toEqual(agyRules())
+  })
+
+  test("a failed manifest write prevents agy settings additions until a retry", () => {
     const f = fixture()
     expect(setup(f, { write: true, hooks: false }).code).toBe(0)
     const last = agyRules().at(-1)!
@@ -912,16 +1050,13 @@ describe("relay setup on a lived-in HOME", () => {
     const { code, text } = setup(f, { write: true, harness: "agy", hooks: false })
     expect(code).toBe(1)
     expect(text).toContain("agy permissions: FAILED")
-    expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...agyRules()])
+    expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...agyRules().slice(0, -1), SPAWN])
     expect(owned(f)).toEqual([...agyRules().slice(0, -1), SPAWN])
     rmSync(blocker, { recursive: true })
-    expect(setup(f, { harness: "agy", hooks: false }).text).toContain(
-      "permissions: forget 1 rules setup added to ~/.gemini/antigravity-cli/settings.json that are gone",
-    )
     expect(setup(f, { write: true, harness: "agy", hooks: false }).code).toBe(0)
-    expect(owned(f)).toEqual(agyRules().slice(0, -1))
-    expect(setup(f, { undo: true, write: true, harness: "agy", hooks: false }).text).toContain("permissions: keeps 1 relay tool rule in")
-    expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", last])
+    expect(owned(f)).toEqual(agyRules())
+    expect(setup(f, { undo: true, write: true, harness: "agy", hooks: false }).code).toBe(0)
+    expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)"])
   })
 
   test("setup removes as many copies of a rule as it recorded: an identical entry beyond those is the user's and named", () => {
@@ -937,7 +1072,7 @@ describe("relay setup on a lived-in HOME", () => {
       `remove 1 permissions.allow rules from ~/.gemini/antigravity-cli/settings.json that setup added and no longer writes\n      ${SPAWN}\n`,
     )
     expect(text).toContain(`! permissions: ~/.gemini/antigravity-cli/settings.json allows ${SPAWN} ${STRAY}${SPAWNS}\n`)
-    expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...agyRules(), SPAWN])
+    expect(readJson(f.files.agySettings).permissions.allow).toEqual([SPAWN, "command(swarm)", ...agyRules()])
   })
 })
 

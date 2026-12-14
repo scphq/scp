@@ -22,6 +22,8 @@
         "harness": { "enum": ["claude", "codex", "opencode", "grok", "muse", "agy"] },
         "kind": { "enum": ["mcp", "rules", "hooks"] },
         "file": { "$ref": "common.schema.json#/$defs/AbsolutePath" },
+        "created": { "description": "what the agy rules edit created or replaced", "enum": ["file", "permissions", "allow", "permissions:null", "allow:null"] },
+        "retained": { "description": "copies kept during a pending duplicate removal", "type": "array", "items": { "type": "string" } },
         "rules": { "description": "the agy permission rules setup added, kind rules only", "type": "array", "items": { "type": "string" } }
       },
       "additionalProperties": false
