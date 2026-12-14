@@ -1034,9 +1034,10 @@ impl Core {
                 .into_iter()
                 .flatten()
                 .copied()
-                .filter(|other| *other != id)
-                .peekable();
-            let no_tool = !tool_holder(hook) && !tools.contains(key) && held.peek().is_none();
+                .filter(|other| *other != id);
+            let no_tool = !tool_holder(hook)
+                && !tools.contains(key)
+                && holders.get(key).into_iter().flatten().all(|other| *other == id);
             let pair = if cohort.len() > 1 {
                 session_pair(cohort, &sessions, None, None, &[], None)
             } else if let Some(p) = text(hook, "process")
