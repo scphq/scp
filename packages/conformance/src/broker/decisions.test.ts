@@ -373,22 +373,11 @@ brokerSuite("broker decisions", (start) => {
         for (const params of [{ body: "elsewhere" }, { choice: "pg" }])
           expect([params, await refusal(answer(human, asked.id, { to: "lap/bob", ...params }))]).toEqual([params, "invalid_params"]);
       };
-      const queued = () => {
-        const db = new Database(join(desk.target.dir, "relay.db"), { readonly: true });
-        try {
-          return db.query("SELECT name FROM sqlite_master WHERE name = 'outbox'").get()
-            ? (db.query("SELECT COUNT(*) AS n FROM outbox").get() as { n: number }).n
-            : 0;
-        } finally {
-          db.close();
-        }
-      };
       let framed = false;
       const trap = hub.dropOn("ada", "desk", "forward").then(() => (framed = true));
       await refused();
       await Bun.sleep(300);
       expect(framed).toBe(false);
-      expect(queued()).toBe(0);
       const upgrades = hub.upgrades.length;
       void a.request("ask", { to: "lap/bob", body: "plain", wait_s: 0 }).catch(() => {});
       await trap;
@@ -400,9 +389,16 @@ brokerSuite("broker decisions", (start) => {
       hub.drain("ada", rollout);
       await waitFor(async () => (await state()) === "updating", "desk queueing for the update", 15_000);
       expect(await a.request<{ queued?: true }>("send", { to: "lap/bob", body: "queued", client_id: "q1" })).toMatchObject({ queued: true });
-      expect(queued()).toBe(1);
       await refused();
-      expect(queued()).toBe(1);
+      // relay.db is read with the broker stopped, as the suite does elsewhere: a store may hold the file while it runs
+      await desk.closeWires();
+      await desk.target.stop();
+      const db = new Database(join(desk.target.dir, "relay.db"), { readwrite: true });
+      try {
+        expect(db.query("SELECT client_id FROM outbox").all()).toEqual([{ client_id: "q1" }]);
+      } finally {
+        db.close();
+      }
     } finally {
       await hub.stop();
     }
