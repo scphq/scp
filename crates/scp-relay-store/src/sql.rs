@@ -648,10 +648,6 @@ impl Transaction {
                 .await?;
             }
         }
-        for (log, e) in changes.events {
-            valid(&e.detail)?;
-            self.execute(&format!("INSERT INTO {}(account_id,at,kind,endpoint,reference,detail) VALUES($1,$2,$3,$4,$5,$6)",event_table(log)),args![a,e.at,&e.kind,&e.endpoint,&e.reference,&e.detail]).await?;
-        }
         for endpoint in changes.clear_inboxes {
             let ids = self.texts("SELECT DISTINCT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2", args![a, &endpoint], "id").await?;
             self.execute(
@@ -836,15 +832,73 @@ impl Transaction {
             )
             .await?;
         }
-        for endpoint in changes.drop_topic_unread {
-            self.execute(
-                "DELETE FROM topic_subs WHERE account_id=$1 AND endpoint=$2",
-                args![a, &endpoint],
-            )
-            .await?;
-            self.execute("DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND acked_at IS NULL AND message_id IN (SELECT id FROM messages WHERE account_id=$1 AND envelope LIKE '%\"via\":%')",args![a,&endpoint]).await?;
+        let mut events = changes.events;
+        if let Some(drop) = changes.drop_topic_unread {
+            let (deliveries, subscriptions) = self.drop_topic_unread(a, &drop).await?;
+            if deliveries > 0 || subscriptions > 0 {
+                let (log, mut event) = drop.event;
+                event.detail = serde_json::json!({
+                    "machine": drop.machine,
+                    "deliveries": deliveries,
+                    "subscriptions": subscriptions,
+                })
+                .to_string();
+                events.push((log, event));
+            }
+        }
+        for (log, e) in events {
+            valid(&e.detail)?;
+            self.execute(&format!("INSERT INTO {}(account_id,at,kind,endpoint,reference,detail) VALUES($1,$2,$3,$4,$5,$6)",event_table(log)),args![a,e.at,&e.kind,&e.endpoint,&e.reference,&e.detail]).await?;
         }
         Ok(())
+    }
+
+    async fn drop_topic_unread(&mut self, a: &str, drop: &TopicMailDrop) -> Result<(u64, u64)> {
+        let previous: Option<bool> = self
+            .one(
+                "DELETE FROM hub_state WHERE account_id=$1 AND key=$2 RETURNING payload",
+                args![a, &drop.state_key],
+            )
+            .await?;
+        if previous != Some(true) {
+            return Ok((0, 0));
+        }
+        let endpoints = "SELECT id FROM endpoints WHERE account_id=$1 AND machine=$2";
+        let subscriptions = self
+            .execute(
+                &format!(
+                    "DELETE FROM topic_subs WHERE account_id=$1 AND endpoint IN ({endpoints})"
+                ),
+                args![a, &drop.machine],
+            )
+            .await?;
+        // Objectives can carry the item topic in via even without an obj tag.
+        let topics = match self {
+            Self::Sqlite(_) => {
+                "SELECT 1 FROM messages WHERE account_id=$1 AND id=deliveries.message_id
+                 AND json_type(envelope,'$.obj') IS NULL AND json_type(envelope,'$.via')='text'
+                 AND instr(json_extract(envelope,'$.via'),'/#')>1
+                 AND instr(json_extract(envelope,'$.via'),'/#obj.')=0"
+            }
+            Self::Postgres(_) => {
+                r"SELECT 1 FROM (
+                     SELECT id,replace(envelope,E'\\u0000',E'\\u0001')::jsonb AS doc
+                     FROM messages WHERE account_id=$1
+                 ) m WHERE m.id=deliveries.message_id
+                 AND doc->'obj' IS NULL AND jsonb_typeof(doc->'via')='string'
+                 AND strpos(doc->>'via','/#')>1 AND strpos(doc->>'via','/#obj.')=0"
+            }
+        };
+        let deliveries = self
+            .execute(
+                &format!(
+                    "DELETE FROM deliveries WHERE account_id=$1 AND acked_at IS NULL
+                     AND endpoint IN ({endpoints}) AND EXISTS ({topics})"
+                ),
+                args![a, &drop.machine],
+            )
+            .await?;
+        Ok((deliveries, subscriptions))
     }
 
     /// Topic rows: an insert for a new one, an update only while its sequence is the one it was read at; then the removals.

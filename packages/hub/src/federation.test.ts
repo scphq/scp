@@ -46,6 +46,38 @@ const view = (address: string, extra: Record<string, unknown> = {}) => ({
   ...extra,
 })
 
+test("dropping topic mail counts unread publishes from both inboxes and preserves either objectives marker", () => {
+  const { core, db } = setup({ user: "team", auth: "account", xinbox: true })
+  core.mirror("lab", [view("local/worker")], { auth: "account+bridge" })
+  const endpoint = core.remoteEndpoint("lab", "worker")
+  const add = (id: string, via: string, obj?: object) => {
+    const sent = core.send(core.humanId(), { to: "lab/worker", body: id })
+    db.query("UPDATE messages SET via = ?, obj = ? WHERE id = ?").run(via, obj ? JSON.stringify(obj) : null, sent.id)
+    return core.xinsert({
+      id,
+      endpoint,
+      from_account: "peer",
+      client_id: id,
+      sender: "peer/desk/source",
+      message: JSON.stringify({ via, obj }),
+      thread: id,
+      grant: null,
+      at: START,
+      expires_at: START + 60000,
+    })
+  }
+  const acked = add("read", "peer/#news")
+  db.query("UPDATE deliveries SET acked_at = ?").run(START)
+  db.query("INSERT INTO xcursor (endpoint, acked_seq) VALUES (?, ?)").run(endpoint, acked)
+  add("tagged", "peer/#news", { space: "work", item: "it_1", seq: 1, type: "assigned" })
+  add("virtual", "peer/#obj.work.1")
+  add("unread", "peer/#news")
+  const dropped = core.dropTopicMail("lab")
+  expect(db.query("SELECT body FROM deliveries JOIN messages ON message_id = id ORDER BY seq").values()).toEqual([["read"], ["tagged"], ["virtual"]])
+  expect(db.query("SELECT id FROM xinbox ORDER BY seq").values()).toEqual([["read"], ["tagged"], ["virtual"]])
+  expect(dropped).toEqual({ deliveries: 2, subscriptions: 0 })
+})
+
 test("mirror candidates read local agents in the history window, plus live agents", () => {
   const { core, clock } = setup({ machine: "desk", historicAfterS: 48 * 3600 })
   const claim = (handle: string) => core.claim({ handle, harness: "codex" }).endpoint.id

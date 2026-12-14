@@ -167,6 +167,27 @@ function setup(
 }
 
 describe("machines", () => {
+  test("a bridge without topics keeps a direct client's queued publish on its first and subsequent hellos", async () => {
+    const { connect, ok, disconnect, db } = setup()
+    const owner = connect()
+    const { account } = await ok(owner, "hello", { protocol: PROTOCOL, machine: "desk", human: true, tty: true })
+    const topic = `${account}/#news`
+    await ok(owner, "topic_create", { topic, open: "org", subscribe: false })
+    const client = connect()
+    await ok(client, "hello", { protocol: PROTOCOL, machine: "lab", claim: { handle: "worker" } })
+    await ok(client, "subscribe", { topic })
+    const { id } = await ok(owner, "publish", { topic, body: "news" })
+    disconnect(client)
+    for (const topics of [null, 0]) {
+      expect(db.query("SELECT topics FROM machines WHERE name = 'lab'").get()).toEqual({ topics })
+      const bridge = connect()
+      await ok(bridge, "hello", { protocol: PROTOCOL, machine: "lab", bridge: true })
+      expect(db.query("SELECT message_id FROM deliveries WHERE message_id = ?").all(id)).toEqual([{ message_id: id }])
+      expect(db.query("SELECT COUNT(*) AS n FROM topic_subs").get()).toEqual({ n: 1 })
+      disconnect(bridge)
+    }
+  })
+
   test("a machine binds to the first token; another token naming it is refused", async () => {
     const { connect, ok, fails } = setup()
     await ok(connect("tok_a"), "hello", { protocol: PROTOCOL, machine: "laptop", bridge: true })
