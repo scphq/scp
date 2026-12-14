@@ -13,10 +13,10 @@
  * target name; without one the TypeScript broker.
  */
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import type { ObjectivesClient, ObjItemView } from "@scp-dev/core";
+import { newId, type ObjectivesClient, type ObjItemView, type ObjRecord } from "@scp-dev/core";
 import { externalCases } from "./external-cases";
 import { removedCases } from "./removed-cases";
-import { type Connection, connectTarget, targets } from "./targets";
+import { type Connection, connectTarget, HUMAN, targets } from "./targets";
 
 setDefaultTimeout(30_000);
 let connection: Connection | undefined;
@@ -48,6 +48,58 @@ async function space(client: ObjectivesClient) {
 
 for (const target of targets) {
   describe(`portable objectives [${target}]`, () => {
+    if (target === "provider" || target === "provider-url")
+      test("replaying obj_ask_sent keeps the mapping and deadline and never reopens an answered ask", async () => {
+        let now = Date.now();
+        connection = await connectTarget(target, false, () => now);
+        if (!connection.parts.includes("objectives.ask")) return;
+        const { client: c, db } = connection;
+        const provider = connection.host!();
+        const system = { ...HUMAN, principal: "system", name: "host" };
+        const agent = newId("ep");
+        await provider.syncPrincipals([
+          { id: HUMAN.principal, kind: HUMAN.kind, name: HUMAN.name, address: "local/", steward: true },
+          { id: agent, kind: "agent", name: "worker", address: "local/worker", steward: false },
+        ]);
+        const s = await space(c);
+        await c.spaceMember({ space: s.address, principal: agent, role: "member" });
+        const { id: item } = await c.create({ space: s.address, kind: "issue", title: "work", agent });
+        const { ask } = await c.ask(item, "ready?");
+        const message = newId("msg");
+        const report = { comment: ask.id, message, to: agent };
+        const sent = () => provider.call(system, "obj_ask_sent", report);
+        const answer = (from: string, body: string) => provider.call(system, "obj_answered", { message, from, body });
+        const answers = async () => {
+          const replies: ObjRecord[] = [];
+          let cursor: string | null = null;
+          do {
+            const page = await c.records("comment", { item }, { cursor });
+            replies.push(...page.records.filter((r) => r.kind === "answer"));
+            cursor = page.cursor;
+          } while (cursor);
+          return replies;
+        };
+
+        // The binding exposes answers but no registration deadline.
+        const registrations = () => db?.query("SELECT message, comment, target, expires_at FROM obj_asks").all();
+        await sent();
+        const original = registrations();
+        if (target === "provider") expect(original).toEqual([{ message, comment: ask.id, target: agent, expires_at: now + 7 * 86_400_000 }]);
+        now += 86_400_000;
+        await sent();
+        if (target === "provider") expect(registrations()).toEqual(original);
+        await answer(HUMAN.principal, "wrong target");
+        expect(await answers()).toEqual([]);
+        await answer(agent, "yes");
+        const first = await answers();
+        expect(first).toHaveLength(1);
+        expect(first[0]).toMatchObject({ reply_to: ask.id, author: agent, body: "yes" });
+        await sent();
+        if (target === "provider") expect(registrations()).toEqual([]);
+        await answer(agent, "second");
+        expect(await answers()).toEqual(first);
+      });
+
     test("a space gets its key and default states, and items get short ids, addresses and a project path", async () => {
       const c = await connect(target);
       const s = await space(c);
