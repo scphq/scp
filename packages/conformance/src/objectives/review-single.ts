@@ -61,6 +61,7 @@ export function registerSingleReview(label: string, open: () => Promise<Connecti
       ({ parts, client: c } = connection);
       if (!label.startsWith("provider")) expect(parts).toContain("objectives");
       expect(parts).toContain("objectives.reviews");
+      if (label === "broker:rust" || label === "broker:rust-turso") expect(parts).not.toContain("objectives.reviews.org");
       expect(parts).toContain("objectives.wake");
     });
     afterEach(async () => {

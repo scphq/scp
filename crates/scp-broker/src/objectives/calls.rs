@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use scp_core::protocol::{BROKER_STOPPING, CLI_NAME, ErrorCode, LIMITS};
-use scp_objectives::engine::{AskSent, OBJ_MUTATING};
+use scp_objectives::engine::{AskSent, OBJ_MUTATING, check_unserved_reviews};
 use scp_objectives::types::ObjCaller;
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
@@ -668,6 +668,7 @@ async fn forward(
             ),
         ));
     }
+    check_unserved_reviews(method, params).map_err(rpc)?;
     let handle = if text(&sender, "kind") == Some("human") {
         ""
     } else {
@@ -1182,6 +1183,7 @@ pub(super) async fn provider_call(
     local: Map<String, Value>,
     wait: f64,
 ) -> Result<Value, RpcError> {
+    check_unserved_reviews(method, &local).map_err(rpc)?;
     external.principals_fresh(shared).await?;
     let key = params
         .get("client_id")
@@ -1553,6 +1555,9 @@ impl Core {
         }
         if caller.read_only {
             return Err(unauthorized("this session only reads objectives"));
+        }
+        if self.obj.local_review_writer() {
+            return Ok(());
         }
         if self.obj.review == ReviewPolicy::Unknown {
             let table = self
