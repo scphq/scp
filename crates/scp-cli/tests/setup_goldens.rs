@@ -800,8 +800,16 @@ fn kimi_setup_write_and_undo_match() {
             for text in snap.files.values_mut() {
                 *text = text.replace(home, "<root>");
             }
-            assert_eq!(serde_json::json!(snap.files), case["files"], "{name} {mode}");
-            assert_eq!(serde_json::json!(snap.modes), case["modes"], "{name} {mode}");
+            assert_eq!(
+                serde_json::json!(snap.files),
+                case["files"],
+                "{name} {mode}"
+            );
+            assert_eq!(
+                serde_json::json!(snap.modes),
+                case["modes"],
+                "{name} {mode}"
+            );
             let got = Path::new(&manifest)
                 .exists()
                 .then(|| std::fs::read(&manifest).unwrap());
