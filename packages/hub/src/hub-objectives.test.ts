@@ -1,6 +1,6 @@
 // biome-ignore-all lint/suspicious/noExplicitAny: JSON-RPC results and frames are untyped wire data
 import { Database } from "bun:sqlite"
-import { expect, setSystemTime, test } from "bun:test"
+import { expect, setSystemTime, spyOn, test } from "bun:test"
 import { FakeJudgeClient, LocalObjectivesProvider, PROTOCOL, RelayCore, sha256Hex, type Sql, type SqlValue } from "@scp-dev/core"
 import { HUB_LIMITS, type HubConn, type HubDeps, type HubGrant, type HubSocket, RelayHub } from "./hub"
 
@@ -1418,7 +1418,7 @@ async function chatFixture({ sync = true, reviews = true, directory }: { sync?: 
   }
   const end = (entry: typeof probe) => f.call(owner, "obj_chat_end", { chat: entry.chat })
   const states = async (socket: FakeSocket, ...chats: (typeof probe)[]) => (await f.ok(socket, syncMethod, { chats })).states
-  return { ...f, link, owner, start, ready, end, states }
+  return { ...f, link, owner, item, start, ready, end, states }
 }
 
 function failNextChatBindingLookup(sql: Sql) {
@@ -1612,10 +1612,7 @@ test("review recovery delivers each assignment and event once when the directory
   expect(link.pushes("deliver").map((d) => d.message.obj.item)).toEqual(ids)
 })
 
-test("review recovery publishes a chat turn that finishes judging after an empty flush", async () => {
-  const { hub, call, code, owner, frames, start, ready } = await chatFixture({ reviews: false })
-  const entry = await start()
-  await ready(entry)
+function pauseJudge(hub: RelayHub) {
   const judging = Promise.withResolvers<void>()
   const answer = Promise.withResolvers<{ text: string }>()
   const judge = () => {
@@ -1633,14 +1630,56 @@ test("review recovery publishes a chat turn that finishes judging after an empty
     },
     { env: { JUDGE_API_KEY: "k" }, client: () => ({ judge }) },
   )
+  return {
+    judging: judging.promise,
+    pass: () => answer.resolve({ text: JSON.stringify({ verdict: "pass", categories: [], reason: "ok", redactions: [] }) }),
+  }
+}
+
+test("an ask sent across turning review on is recorded once on the live core", async () => {
+  const { hub, call, owner, item, link, frames, sql } = await chatFixture({ reviews: false })
+  const { judging, pass } = pauseJudge(hub)
+  // biome-ignore lint/complexity/useLiteralKeys: both cores share the same ask and delivery tables
+  const current = () => hub["relay"]
+  const prior = current()
+  const oldRecord = spyOn(prior.objectives, "askSent")
+  const oldDelivery = spyOn(prior, "delivery")
+  const oldFlush = spyOn(prior, "flushObjOutbox")
+  frames.length = 0
+  link.frames.length = 0
+  const sent = call(owner, "obj_ask", { item: item.id, text: "A or B?", client_id: "ask-1" })
+  await judging
+  hub.enableReviews()
+  const live = current()
+  expect(live).not.toBe(prior)
+  const record = spyOn(live.objectives, "askSent")
+  pass()
+  const result = await sent
+  expect(result.message).toBeString()
+  expect(oldRecord).not.toHaveBeenCalled()
+  expect(record).toHaveBeenCalledTimes(1)
+  expect(sql.all("SELECT comment, message FROM obj_asks")).toEqual([{ comment: result.ask.id, message: result.message }])
+  expect(frames).toHaveLength(1)
+  hub.objFlush()
+  expect(oldDelivery).not.toHaveBeenCalled()
+  expect(link.pushes("deliver").map((d) => [d.message.kind, d.message.id])).toEqual([["request", result.message]])
+  expect(oldFlush).not.toHaveBeenCalled()
+  expect(frames.map(({ frame }) => frame.event)).toMatchObject([{ type: "asked", item: item.id }])
+})
+
+test("review recovery publishes a chat turn that finishes judging after an empty flush", async () => {
+  const { hub, call, code, owner, frames, start, ready } = await chatFixture({ reviews: false })
+  const entry = await start()
+  await ready(entry)
+  const { judging, pass } = pauseJudge(hub)
   frames.length = 0
   const send = (text: string) => call(owner, "obj_chat_send", { chat: entry.chat, text })
   const sent = send("a turn")
-  await judging.promise
+  await judging
   hub.enableReviews()
   hub.objFlush()
   expect(frames).toEqual([])
-  answer.resolve({ text: JSON.stringify({ verdict: "pass", categories: [], reason: "ok", redactions: [] }) })
+  pass()
   expect(await sent).toHaveProperty("id")
   hub.objFlush()
   expect(frames.map(({ frame }) => frame)).toMatchObject([{ type: "obj_chat", chat: entry.chat, message: { text: "a turn" } }])
