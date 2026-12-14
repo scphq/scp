@@ -11,7 +11,7 @@ const root = mkdtempSync(join(process.env.HOME!, "help-native-"))
 const log = join(root, "route.log")
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 
-const LAUNCHERS = ["claude", "codex", "muse", "pi", "t3code", "opencode", "agy", "grok"]
+const LAUNCHERS = ["claude", "codex", "muse", "pi", "t3code", "opencode", "agy", "grok", "kimi"]
 const BROKER_VERBS = ["spawn-wake", "codex-wake", "claude-wake", "claude-bg-task"]
 const verbs = [...Object.keys(VERBS), ...LAUNCHERS, "setup", "hook"]
 

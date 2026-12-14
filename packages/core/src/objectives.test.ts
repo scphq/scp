@@ -617,6 +617,61 @@ test("an ask is a comment the host sends; the agent's reply is stored as its ans
   })
 })
 
+test("chat sources refuse absent history, unknown links and disallowed modes before creating or launching anything", () => {
+  const { w, item } = lane()
+  const before = w.emitted
+  for (const [chatSource, code] of [
+    [null, "invalid_params"],
+    [{ unknown: true }, "unavailable"],
+    [{ harness: "claude-code", modes: ["seeded"], rev: "a".repeat(32) }, "invalid_params"],
+  ] as const) {
+    w.endpoints.set("ep_w", ep({ chatSource }))
+    const params = { item: item.id, mode: "fork" }
+    expect(err(() => w.call(w.human, "obj_chat_start", params))).toBe(code)
+    expect(err(() => w.call(w.agent("ep_w"), "obj_chat_start", params))).toBe("scope_refused")
+  }
+  expect(w.call(w.human, "obj_chats", { item: item.id }).chats).toEqual([])
+  expect(w.emitted).toBe(before)
+  expect(w.chatsStarted).toEqual([])
+})
+
+test("chat sources select the reported harness and mode, and a replay keeps the original launch", () => {
+  const { w, item } = lane()
+  const before = w.emitted
+  const report = { harness: "claude-custom", modes: ["fork", "seeded"] as const, rev: "b".repeat(32) }
+  w.endpoints.set("ep_w", ep({ harness: "codex", session: null, transcript: null, chatSource: report }))
+  const params = { item: item.id, client_id: "once" }
+  const first = w.call(w.human, "obj_chat_start", params)
+  expect(first).toMatchObject({ state: "starting", mode: "fork", harness: report.harness })
+  expect(JSON.stringify(first)).not.toContain(report.rev)
+  const second = w.call(w.human, "obj_chat_start", { item: item.id, mode: "seeded" })
+  expect(second).toMatchObject({ state: "starting", mode: "seeded", harness: report.harness })
+  w.endpoints.set("ep_w", ep({ chatSource: null }))
+  expect(w.call(w.human, "obj_chat_start", params)).toMatchObject({ id: first.id, mode: "fork", harness: report.harness })
+  expect(w.call(w.human, "obj_chats", { item: item.id }).chats).toHaveLength(2)
+  expect(w.emitted).toBe(before + 2)
+  expect(w.chatsStarted).toMatchObject([
+    { chat: first.id, harness: report.harness, mode: "fork", source_rev: report.rev },
+    { chat: second.id, harness: report.harness, mode: "seeded", source_rev: report.rev },
+  ])
+})
+
+test("chat sources check a resolved batch reference and roll back earlier items and starts", () => {
+  const { w, item } = lane()
+  const before = w.emitted
+  w.endpoints.set("ep_w", ep({ chatSource: { harness: "claude", modes: ["seeded"], rev: "c".repeat(32) } }))
+  const ops = [
+    { method: "obj_chat_start", params: { item: item.id } },
+    { method: "obj_create", params: { space: "scp", kind: "issue", title: "work", agent: "ep_w" } },
+    { method: "obj_chat_start", params: { item: "$1", mode: "fork" } },
+  ]
+  expect(err(() => w.call(w.human, "obj_batch", { ops }))).toBe("invalid_params")
+  expect(w.call(w.human, "obj_items", { space: "scp", count: true }).total).toBe(1)
+  expect(w.call(w.human, "obj_chats", { item: item.id }).chats).toEqual([])
+  expect(w.emitted).toBe(before)
+  expect(w.chatsStarted).toEqual([])
+})
+
 test("a side chat forks the lane's session for its human owner only, and its messages expire with the space's retention", () => {
   const { w, item } = lane()
   w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })

@@ -19,6 +19,7 @@ const WAKE_LAUNCH: [harness: string, line: string][] = [
   ["opencode", "opencode                          its scp plugin wakes an idle session (on by default)"],
   ["agy", `${CLI_NAME} agy --name <name>        headless: each message resumes its conversation`],
   ["grok", `${CLI_NAME} grok --name <name>       headless: each message resumes its session`],
+  ["kimi", `${CLI_NAME} kimi --name <name>       headless: each message resumes its session`],
   ["t3code", `${CLI_NAME} t3code --thread <id>    T3 Code: messages start or steer the thread's turns`],
 ]
 

@@ -2,6 +2,7 @@
 //! org's spaces through the hub, and what the broker does around every call: the messages it delivers, the agents it wakes, the
 //! watchers it tells and the side chats it starts and stops.
 mod calls;
+pub(crate) mod chat_source;
 pub(crate) mod chat_sync;
 mod engine;
 mod external;
@@ -34,6 +35,7 @@ pub(crate) use external::Report;
 pub use external::provider_from_env;
 
 use crate::authority::Actor;
+use crate::bridge::link::{SOURCE_CHANGED, SourcePin};
 use crate::core::{Core, text};
 use crate::proto::RpcError;
 use crate::state::{ConnectionId, Mode};
@@ -88,8 +90,11 @@ pub(crate) enum ChatOut {
 pub(crate) enum ChatOrigin<'a> {
     Local,
     Provider(&'a str),
-    Hub(&'a str),
-    Synced(&'a str, &'a HubChat, u64),
+    Hub {
+        address: &'a str,
+        sync: Option<(&'a HubChat, u64)>,
+        pin: Option<&'a SourcePin>,
+    },
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -100,6 +105,7 @@ pub(crate) enum ChatId {
 
 pub(crate) struct PendingChat {
     pub params: Map<String, Value>,
+    pub pin: Option<SourcePin>,
     pub report: Report,
 }
 
@@ -253,6 +259,7 @@ pub struct Obj {
     retry_armed: bool,
     /// the `(caller, client_id)` of asks and chat turns whose send is in progress on the local engine
     pub(crate) sending: Shared<HashSet<(String, String)>>,
+    ask_attempts: external::Attempts,
 }
 
 impl Obj {
@@ -291,6 +298,7 @@ impl Obj {
             shared: OnceLock::new(),
             retry_armed: false,
             sending: Arc::default(),
+            ask_attempts: external::Attempts::default(),
         }
     }
 
@@ -298,6 +306,7 @@ impl Obj {
     pub fn replica(&self, store: Arc<dyn Storage>) -> Self {
         let mut obj = Self::over(store, self.dir.clone(), true, self.chat_grace);
         obj.external = self.external.clone();
+        obj.ask_attempts = self.ask_attempts.clone();
         obj.served = self.served.clone();
         obj.chat_command = self.chat_command.clone();
         obj.remote_peek = self.remote_peek;
@@ -1030,7 +1039,9 @@ impl Core {
             return None;
         }
         match origin {
-            ChatOrigin::Hub(endpoint) | ChatOrigin::Synced(endpoint, _, _) => {
+            ChatOrigin::Hub {
+                address: endpoint, ..
+            } => {
                 let account = self
                     .federation
                     .account
@@ -1075,7 +1086,10 @@ impl Core {
         report: Option<external::Report>,
     ) -> bool {
         let id = match origin {
-            ChatOrigin::Synced(_, key, _) => ChatId::Synced(key.clone()),
+            ChatOrigin::Hub {
+                sync: Some((key, _)),
+                ..
+            } => ChatId::Synced(key.clone()),
             _ if self.registered_chat(&chat.chat).is_some() => return false,
             _ => ChatId::Legacy(chat.chat.clone()),
         };
@@ -1104,7 +1118,12 @@ impl Core {
             })
         });
         let Some(mut process) = self.obj.chat_launcher() else {
-            report("unsupported".into(), false);
+            if let ChatOrigin::Hub { pin: Some(pin), .. } = origin {
+                self.bridge_changed(&pin.id);
+                report(SOURCE_CHANGED.into(), false);
+            } else {
+                report("unsupported".into(), false);
+            }
             return false;
         };
         let mut line = match serde_json::to_value(&chat) {
@@ -1116,7 +1135,23 @@ impl Core {
         if let Some(digest) = self.chat_digest(&chat, origin).await {
             line.insert("peek_digest".into(), digest);
         }
-        if let ChatOrigin::Synced(_, key, generation) = origin {
+        if let ChatOrigin::Hub {
+            address,
+            pin: Some(pin),
+            ..
+        } = origin
+            && (chat.source != pin.id
+                || !pin.source.modes().contains(&chat.mode.as_str())
+                || !pin.current(self, address).await)
+        {
+            report(SOURCE_CHANGED.into(), false);
+            return false;
+        }
+        if let ChatOrigin::Hub {
+            sync: Some((key, generation)),
+            ..
+        } = origin
+        {
             if self.live_chat(key).is_err()
                 || !key.owns(self)
                 || !self.bridge().is_some_and(|b| b.sync_link(generation))

@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RelayClient, socketPath } from "@scp-dev/broker";
-import { swarmBinary } from "./environment";
+import { machineBrokers, swarmBinary } from "./environment";
 import { ensureBuilt, Machine } from "./machines";
 import { enabled, ProcessTarget, type Target, targetNames, waitFor } from "./targets";
 import { BrokerWire, WireError } from "./broker/wire";
@@ -289,6 +289,60 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     expect(messages.find((m) => m.obj?.type === "commented")).toMatchObject({ kind: "status", via: topic, obj: { item: item.id, type: "commented" } });
   }, 60000);
 
+  test.skipIf(name !== "ts" && name !== "hosted")(
+    "chat sources reject a transcript replaced between mirror and launch without a child",
+    async () => {
+      const kinds = new Set<boolean>();
+      for (const suffix of machineBrokers === "mixed" ? ["a", "b"] : [""]) {
+        const gate = bridgeGate(target.url, token);
+        const worker = new Machine(`source${suffix}`, { url: gate.url } as Target, token);
+        kinds.add(worker.native);
+        const marker = join(worker.env.SCP_DIR!, "launched");
+        worker.env.SCP_TEST_HOOKS = "1";
+        worker.env.SCP_TEST_OBJ_CHAT_COMMAND = JSON.stringify(["sh", "-c", 'touch "$SCP_DIR/launched"; cat >/dev/null']);
+        const human = await RelayClient.connect(socketPath(desk.env.SCP_DIR!));
+        let agent: RelayClient | undefined;
+        try {
+          await human.hello({ human: true, tty: true });
+          await worker.start();
+          agent = await RelayClient.connect(socketPath(worker.env.SCP_DIR!));
+          await agent.hello({ claim: { handle: "worker", harness: "codex", cwd: worker.root, exact: true } });
+          const path = join(worker.root, "history.jsonl");
+          writeFileSync(path, "old history\n");
+          await agent.request("event", { kind: "tool", session_id: "history", transcript_path: path });
+          expect(gate.sources).toBe(true);
+          await waitFor(() => gate.reported, "the hub to accept the source report");
+          const address = `acme/${worker.name}/worker`;
+          await waitFor(async () => (await desk.list()).some((e) => e.address === address), "the worker mirror");
+          const slug = `sources${suffix}`;
+          await human.request("obj_space_create", { slug, key: slug.toUpperCase(), org: true });
+          const space = `acme/${slug}`;
+          await human.request("obj_space_member", { space, principal: address, role: "member" });
+          const item = await human.request<{ id: string }>("obj_create", { space, kind: "issue", title: "work", agent: address });
+          gate.pauseStart = true;
+          const chat = await human.request<{ id: string }>("obj_chat_start", { item: item.id });
+          const resume = await waitFor(() => gate.resume, "a held start");
+          writeFileSync(`${path}.new`, "new history\n");
+          renameSync(`${path}.new`, path);
+          resume();
+          const failed = await waitFor(async () => {
+            const { chats } = await human.request<{ chats: { id: string; state: string; reason: string }[] }>("obj_chats", { item: item.id });
+            return chats.find((c) => c.id === chat.id && c.state === "failed");
+          }, "the broker's failure report");
+          expect(failed.reason).toBe("chat source changed");
+          expect(existsSync(marker)).toBe(false);
+        } finally {
+          agent?.close();
+          human.close();
+          await worker.stop();
+          gate.stop();
+        }
+      }
+      if (machineBrokers === "mixed") expect(kinds.size).toBe(2);
+    },
+    60000,
+  );
+
   // Consecutive machines put one launcher on each broker in mixed runs.
   for (const partition of ["relink", "timeout"] as const) {
     const run = async () => {
@@ -328,8 +382,11 @@ echo late
         await human.hello({ human: true, tty: true });
         await worker.start();
         agent = await RelayClient.connect(socketPath(worker.env.SCP_DIR!));
-        await agent.hello({ claim: { handle: "worker", harness: "codex", exact: true } });
-        await agent.request("event", { kind: "tool", session_id: "local-session" });
+        await agent.hello({ claim: { handle: "worker", harness: "codex", cwd: worker.root, exact: true } });
+        const path = join(worker.root, "local-session.jsonl");
+        writeFileSync(path, "worker history\n");
+        await agent.request("event", { kind: "tool", session_id: "local-session", transcript_path: path });
+        if (gate.sources) await waitFor(() => gate.reported, "the hub to accept the source report");
         const address = `acme/${worker.name}/worker`;
         await waitFor(async () => (await desk.list()).some((e) => e.address === address), "the worker mirror");
         const space = `acme/${worker.name}`;
@@ -559,6 +616,10 @@ function bridgeGate(url: string, token: string) {
     hang: false,
     hungStateAt: 0,
     lostSync: false,
+    sources: false,
+    reported: false,
+    pauseStart: false,
+    resume: undefined as (() => void) | undefined,
     disconnect() {
       gate.offline = true;
       for (const link of links) link.close();
@@ -589,7 +650,14 @@ function bridgeGate(url: string, token: string) {
         links.add(hub);
         hub.onclose = () => socket.close();
         hub.onmessage = ({ data }) => {
-          const method = held.get(JSON.parse(String(data)).id);
+          const frame = JSON.parse(String(data));
+          if (frame.result?.chat_sources) gate.sources = true;
+          if (held.get(frame.id) === "mirror" && frame.result) gate.reported = true;
+          if (gate.pauseStart && frame.method === "obj_chat") {
+            gate.resume = () => socket.send(String(data));
+            return;
+          }
+          const method = held.get(frame.id);
           if (method === "obj_chat_sync") gate.lostSync = true;
           else if (method === "obj_chat_state") gate.hungStateAt ||= performance.now();
           else socket.send(String(data));
@@ -599,6 +667,7 @@ function bridgeGate(url: string, token: string) {
         const { id, method, params } = JSON.parse(String(data));
         if (method === "local_events") gate.localEvents.push(...params.events);
         const op = method === "obj_forward" ? params.method : method;
+        if (method === "mirror" && params.endpoints.some((v: { chat_source?: unknown }) => v.chat_source)) socket.data.held.set(id, "mirror");
         if (op === "obj_chat_sync") gate.syncs++;
         if (op === "obj_chat_reply") gate.replies++;
         if (gate.hang && (op === "obj_chat_state" || (op === "obj_chat_sync" && gate.hungStateAt))) socket.data.held.set(id, op);

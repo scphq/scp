@@ -1061,6 +1061,126 @@ async fn a_flush_drops_what_a_rolled_back_change_queued() {
 }
 
 #[tokio::test]
+async fn negotiated_chat_sources_keep_session_harness_cwd_and_history_together() {
+    let (dir, mut core) = core().await;
+    let log = dir.join("live.jsonl");
+    std::fs::write(&log, "first turn").unwrap();
+    let revive = json!({
+        "harness": "claude-code", "session": "revived", "cwd": dir,
+        "argv": ["never-run", "private-arg"],
+    });
+    let mut row = crate::store::Row::from([
+        ("handle".into(), SqlValue::Text("lead".into())),
+        ("kind".into(), SqlValue::Text("agent".into())),
+        ("harness".into(), SqlValue::Text("codex".into())),
+        ("harness_session".into(), SqlValue::Text("live".into())),
+        (
+            "harness_transcript".into(),
+            SqlValue::Text(log.display().to_string()),
+        ),
+        ("cwd".into(), SqlValue::Text("/".into())),
+        ("wake_ref".into(), SqlValue::Text(revive.to_string())),
+    ]);
+    assert!(core.obj_chat_source(&row, "holder.0").is_none());
+    core.obj.chat_command = Some(vec![dir.join("missing").display().to_string()]);
+    assert!(core.obj_chat_source(&row, "holder.0").is_none());
+    core.obj.chat_command = Some(vec!["sh".into()]);
+    let resolve = |row: &crate::store::Row| core.obj_chat_source(row, "holder.0");
+    assert!(core.obj_chat_source(&row, "no-holder").is_none());
+    assert!(core.obj_chat_source(&row, ".0").is_none());
+    let live = resolve(&row).unwrap();
+    assert_eq!(live.harness, "codex");
+    assert_eq!(live.session.as_deref(), Some("live"));
+    assert_eq!(live.cwd.as_deref(), Some("/"));
+    assert_eq!(live.transcript.as_deref(), log.to_str());
+    assert_eq!(live.modes(), &["seeded"]);
+    row.insert("harness_session".into(), SqlValue::Text("other".into()));
+    assert!(resolve(&row).is_none());
+
+    row.remove("harness_session");
+    let revived = resolve(&row).unwrap();
+    assert_eq!(revived.harness, "claude-code");
+    assert_eq!(revived.session.as_deref(), Some("revived"));
+    assert_eq!(revived.cwd.as_deref(), dir.to_str());
+    assert!(revived.transcript.is_none());
+    assert_eq!(revived.modes(), &["fork"]);
+    row.insert("wake_ref".into(), SqlValue::Text("{}".into()));
+    let own = resolve(&row).unwrap();
+    assert_eq!(own.harness, "codex");
+    assert!(own.session.is_none());
+    assert_eq!(own.modes(), &["seeded"]);
+    row.remove("harness_transcript");
+    row.insert("harness_session".into(), SqlValue::Text("id-only".into()));
+    assert!(resolve(&row).is_none());
+    row.insert("harness".into(), SqlValue::Text("claude".into()));
+    assert_eq!(resolve(&row).unwrap().modes(), &["fork"]);
+    row.insert("harness_session".into(), SqlValue::Text("-bad".into()));
+    assert!(resolve(&row).is_none());
+}
+
+#[tokio::test]
+async fn a_seed_needs_a_supported_local_agent_and_a_readable_nonempty_file() {
+    let (dir, mut core) = core().await;
+    core.obj.chat_command = Some(vec!["sh".into()]);
+    let log = dir.join("history");
+    let mut row = crate::store::Row::from([
+        ("kind".into(), SqlValue::Text("agent".into())),
+        ("handle".into(), SqlValue::Text("lead".into())),
+        ("harness".into(), SqlValue::Text("claude-code".into())),
+        ("cwd".into(), SqlValue::Text(dir.display().to_string())),
+        (
+            "harness_transcript".into(),
+            SqlValue::Text(dir.display().to_string()),
+        ),
+    ]);
+    let resolve = |row: &crate::store::Row| core.obj_chat_source(row, "holder.0");
+    assert!(resolve(&row).is_none());
+    row.insert(
+        "harness_transcript".into(),
+        SqlValue::Text(log.display().to_string()),
+    );
+    assert!(resolve(&row).is_none());
+    std::fs::write(&log, "").unwrap();
+    assert!(resolve(&row).is_none());
+    std::fs::write(&log, "turn").unwrap();
+    for harness in [
+        "claudette",
+        "claudeish",
+        "codex-desktop",
+        "cli",
+        "hook",
+        "mcp",
+        "shell",
+    ] {
+        row.insert("harness".into(), SqlValue::Text(harness.into()));
+        assert!(resolve(&row).is_none(), "{harness}");
+    }
+    for harness in [
+        "claude",
+        "claude-code",
+        "codex",
+        "agy",
+        "grok",
+        "pi",
+        "opencode",
+        "muse",
+    ] {
+        row.insert("harness".into(), SqlValue::Text(harness.into()));
+        assert_eq!(resolve(&row).unwrap().modes(), &["seeded"], "{harness}");
+    }
+    for (field, value) in [
+        ("kind", "human"),
+        ("handle", "gone:lead"),
+        ("remote", "other/lead"),
+        ("cwd", log.to_str().unwrap()),
+    ] {
+        let mut bad = row.clone();
+        bad.insert(field.into(), SqlValue::Text(value.into()));
+        assert!(resolve(&bad).is_none(), "{field}");
+    }
+}
+
+#[tokio::test]
 async fn a_chat_without_a_launcher_reports_unsupported() {
     let (_dir, mut core) = core().await;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1635,18 +1755,23 @@ async fn review_fence(engine: Engine) {
 
     let space = call("obj_space_create", json!({"slug": "alpha", "key": "ALP"}))
         .await
-        .expect("write without a policy table");
-    store
-        .all(
-            "CREATE TABLE obj_review_policy (space TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)",
-            &[],
-        )
-        .await
-        .expect("policy table");
+        .expect("write before marking the home");
+    assert_eq!(
+        store
+            .all(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'obj_review_policy'",
+                &[],
+            )
+            .await
+            .expect("policy table")
+            .len(),
+        1
+    );
     let space_id = space["id"].as_str().expect("space id");
     store
         .all(
-            "INSERT INTO obj_review_policy (space, generation) VALUES (?, 1)",
+            "INSERT INTO obj_review_policy (space, generation) VALUES (?, 1)
+             ON CONFLICT(space) DO UPDATE SET generation = excluded.generation",
             &[SqlValue::Text(space_id.into())],
         )
         .await

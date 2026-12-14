@@ -65,6 +65,7 @@ import { type ChatClock, ChatLaunches, missingChat, monotonic, ownsChat, type Re
 import { type Deliver, type JudgeClientFactory, JudgeGate } from "./judge-gate"
 import { ownsBrokerLock, releaseBrokerLock, sameFile, takeBrokerLock } from "./lock"
 import { encodeLine, LineReader, LineWriter, MAX_LINE } from "./ndjson"
+import { objectiveErrorDetail, requireOrgPart, reviewMethod, servesReviews } from "./obj-route"
 import { accountHome, accountHomeVerified, policyPath as defaultPolicyPath, privateDir, shortHostname, socketPath } from "./paths"
 import { ProcessReader } from "./process-key"
 import { runnerService } from "./runners"
@@ -224,6 +225,7 @@ interface Connection {
 
 /** the caller the broker is when it calls its objectives provider itself (Appendix I, host calls) */
 const OBJ_SYSTEM = { principal: "system", kind: "human" as const, name: "relay", steward: true, read_only: false }
+const OBJ_SHORT_ID = /^[A-Z][A-Z0-9]{0,9}-\d{1,9}$/
 const SWEEP_MS = 10 * 60_000
 const POLICY_RETRY_MS = 3_000
 /** this broker process, so a host copy of a send left pending by an earlier process is not taken for one still running */
@@ -702,7 +704,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
   if (options.bridge || options.link) loadPolicy()
   if (options.bridge)
-    bridge = startBridge({ ...options.bridge, core, onRemote: remoteHooks, outbox: new Outbox(db), now: options.now, grantRetryMs: options.objectivesRetryMs })
+    bridge = startBridge({
+      ...options.bridge,
+      core,
+      chatCommand,
+      onRemote: remoteHooks,
+      outbox: new Outbox(db),
+      now: options.now,
+      grantRetryMs: options.objectivesRetryMs,
+    })
   else if (options.link)
     bridge = options.link({
       core,
@@ -792,6 +802,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       },
     }
     void providerJobs()
+  } else {
+    core.objAskPending = (tool, hook) => {
+      for (const { method, payload } of objAttempts) {
+        if (method === "obj_ask" && (payload.to === tool || payload.to === hook)) return true
+      }
+      return false
+    }
   }
   wakers = startWakers({
     core,
@@ -1071,7 +1088,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       membership(result.endpoint, session, true, result.merge.survivorWas)
       subagentsMoved(survivor)
       bridge?.resync()
-    }
+    } else if (binding.releasedHook) bridge?.sourceChanged?.(core.whoami(binding.releasedHook))
     return { ...result, admitted: result.merge ? core.processOf(result.merge.survivor) : binding.admitted?.process }
   }
 
@@ -1417,13 +1434,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (!hasId || closing) return
       if (error instanceof RelayError) {
         const code = error.code === "method_not_found" ? -32601 : error.code === "invalid_params" ? -32602 : -32000
+        const detail = request.method.startsWith("obj_") ? objectiveErrorDetail({ ...error.detail, code: error.code }) : error.detail
+        const retry = error.retryAfterS
         write(s, {
           jsonrpc: "2.0",
           id,
           error: {
             code,
             message: error.message,
-            data: { ...error.detail, code: error.code, ...(error.retryAfterS ? { retry_after: error.retryAfterS } : {}) },
+            data: { ...detail, code: error.code, ...(retry !== undefined && Number.isFinite(retry) && retry >= 0 ? { retry_after: retry } : {}) },
           },
         })
       } else {
@@ -1621,6 +1640,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const tookOver = join !== undefined && [...before.values()].some((view) => view.id !== endpoint.id && view.address === endpoint.address)
         if (rehomed || handedOff || tookOver || (under !== undefined && before.get(endpoint.id)?.parent !== endpoint.parent)) bridge?.resync()
         else if ((before.get(endpoint.id)?.presence ?? known.get(endpoint.id) ?? "offline") !== endpoint.presence) presenceChanged(endpoint)
+        else bridge?.sourceChanged?.(endpoint)
         return {
           endpoint,
           ...(subagent ? { subagent, ...(created ? { created } : {}) } : {}),
@@ -1741,6 +1761,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         notifyFleet({ type: "presence", endpoint: endpoint.address, presence: endpoint.presence, harness: endpoint.harness, labels: endpoint.labels })
       }
       if (!s.data.brief || moved) bridge?.changed(endpoint.id)
+      else bridge?.sourceChanged?.(endpoint)
       return {
         endpoint,
         ...(token ? { token } : {}),
@@ -1870,18 +1891,24 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         loadPolicy()
         if (policyError) throw new RelayError("policy_refused", policyError)
         let origin: JudgeOrigin | undefined
-        const released = await judge.release(id, { redacted: params.redacted === true, by: core.addressOf(me) }, (from, send, at) => {
-          origin = at
-          if (at.objectives && (objProvider || !at.obj?.comment)) {
-            const saved = objHold(id)
-            if (!saved) throw new RelayError("unavailable", "this hold can only be refused because its Objectives record is missing")
-            if ("comment" in saved) at.obj = saved
-          }
-          if (objProvider && at.obj?.comment) at.obj = { via: at.obj.via, obj: at.obj.obj }
-          return deliver(from, send, at)
-        })
-        await objHoldReleased(id, released, origin)
-        return released
+        let attempt: ReturnType<typeof askAttempt>
+        try {
+          const released = await judge.release(id, { redacted: params.redacted === true, by: core.addressOf(me) }, (from, send, at) => {
+            origin = at
+            if (at.objectives && (objProvider || !at.obj?.comment)) {
+              const saved = objHold(id)
+              if (!saved) throw new RelayError("unavailable", "this hold can only be refused because its Objectives record is missing")
+              if ("comment" in saved) at.obj = saved
+            }
+            if (objProvider && at.obj?.comment) at.obj = { via: at.obj.via, obj: at.obj.obj }
+            if (!objProvider && at.obj) attempt = askAttempt(at.obj)
+            return deliver(from, send, at)
+          })
+          await objHoldReleased(id, released, origin)
+          return released
+        } finally {
+          if (attempt) objAttempts.delete(attempt)
+        }
       }
       case "hold_refuse": {
         const reason = required(reviewer(s, params), "reason")
@@ -2066,6 +2093,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const after = core.whoami(me)
         if ((known.get(me) ?? "offline") !== after.presence) presenceChanged(after)
         else if (after.wake !== wake) bridge?.changed(me)
+        else bridge?.sourceChanged?.(after)
         return row
       }
       case "inject": {
@@ -2232,7 +2260,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     on: boolean,
     replay?: unknown,
   ): Promise<unknown> | unknown {
-    if (target.org) return forwardObj(s, "obj_subscribe", { topic: target.topic, on, ...(replay !== undefined ? { replay } : {}) })
+    if (target.org) return forwardObj(s, "obj_subscribe", { topic: target.topic, on, ...(replay !== undefined ? { replay } : {}) }, "topic")
     const provider = options.objectivesProvider
     if (provider)
       return principalsFresh().then(() =>
@@ -2300,6 +2328,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
   }
 
+  function askAttempt({ comment, to }: Pick<ObjTag, "comment" | "to">) {
+    if (!to || (!objProvider && !comment)) return
+    const attempt = { method: objProvider ? "obj_ask_sent" : "obj_ask", payload: { comment, to } }
+    objAttempts.add(attempt)
+    return attempt
+  }
+
   /**
    * sends what an ask or a chat turn returned through the ordinary send path (the policy, every send check and the judge), as the caller's
    * endpoint or the human, and reports it back; a retried `client_id` answers its stored result without sending again
@@ -2360,22 +2395,20 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         if (!spec.address) throw new RelayError("not_found", "the item's agent is gone")
         const tag = { comment: spec.comment!, to: spec.to!, via: spec.via ?? null, obj: spec.obj ?? null }
         if (!objProvider) origin.obj = tag
-        const attempt = objProvider && spec.to ? { method: "obj_ask_sent", payload: { to: spec.to } } : null
-        if (attempt) objAttempts.add(attempt)
+        const attempt = askAttempt(tag)
         let sent: SendResult
         try {
           sent = await send({ to: spec.address, body: spec.text, thread: spec.thread, kind: "request" })
+          if (sent.held) {
+            if (objProvider || sent.held.side !== "local") core.objState(`hold:${sent.held.hold_id}`, JSON.stringify(tag))
+          } else if (!origin.recordedAsk) await registerAsk(sent.id, () => sink.askSent(spec.comment!, { message: sent.id, to: spec.to }))
         } finally {
           if (attempt) objAttempts.delete(attempt)
         }
         if (sent.held) {
-          if (objProvider || sent.held.side !== "local") core.objState(`hold:${sent.held.hold_id}`, JSON.stringify(tag))
           await sink.askSent(spec.comment!, { error: "held" })
           final = { ...out, message: null, pending: false, held: true }
-        } else {
-          if (!origin.recordedAsk) await registerAsk(sent.id, () => sink.askSent(spec.comment!, { message: sent.id, to: spec.to }))
-          final = { ...out, message: sent.id }
-        }
+        } else final = { ...out, message: sent.id }
       } catch (error) {
         if (origin.recordedAsk) {
           log(`Objectives ask bookkeeping failed (${error instanceof Error ? error.name : "error"})`)
@@ -2826,14 +2859,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
     }
     if (method === "obj_forward") throw new RelayError("unauthorized", "obj_forward is a bridge method")
+    if (method === "obj_chat_sync") throw new RelayError("method_not_found", "obj_chat_sync is a bridge method")
     const actor = objActor(s)
-    if (objOrgCall(method, params)) {
-      if (actor === null && OBJ_MUTATING.has(method)) throw new RelayError("unauthorized", "this session only reads objectives")
+    if (objReadOnly(actor) && OBJ_MUTATING.has(method)) throw new RelayError("unauthorized", "this session only reads objectives")
+    if (objCallHome(method, params) === "org") {
       const row = launcherReservation(method, params)
       if (row) return await launcherCall(s, method, params, row)
       return forwardObj(s, method, params)
     }
-    const { home: _, wait_s: __, ...local } = params
+    const { wait_s: _, ...local } = stripObjRouting(method, params)
     const provider = options.objectivesProvider
     if (provider) {
       await principalsFresh()
@@ -3006,39 +3040,81 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (text.startsWith("chat_") && launches.find(text)) return "org"
     if (options.objectivesProvider && core.objState(`hubchat:${text}`) === "1") return "org"
     if (options.objectivesProvider || core.objectives.hasRef(text)) return "local"
-    return /^(obj|spc|chat|cmt|rel|lnk|lbl|cyc|ms|viw|tpl|upd|st)_|^[A-Z][A-Z0-9]{0,9}-\d{1,9}$/.test(text) ? "org" : "local"
+    return /^(obj|spc|chat|cmt|rel|lnk|lbl|cyc|ms|viw|tpl|upd|st)_/.test(text) || OBJ_SHORT_ID.test(text) ? "org" : "local"
   }
 
-  /** where an `obj_*` call goes: `home: "org"`, an org space, item, parent or chat, or `org: true` on a space create send it to the hub */
-  function objCallHome(method: string, params: Record<string, unknown>): "org" | "local" | null {
-    if (method === "obj_chat_sync") throw new RelayError("method_not_found", "obj_chat_sync is a bridge method")
+  type ObjHome = "local" | "org"
+
+  function objHome(value: unknown): ObjHome | undefined {
+    if (value !== undefined && value !== "local" && value !== "org") throw new RelayError("invalid_params", "home is local or org")
+    return value
+  }
+
+  function reviewHome(item: unknown, home?: ObjHome, inherited?: ObjHome): ObjHome | null {
+    const text = typeof item === "string" ? item.trim() : ""
+    const slash = text.indexOf("/")
+    if (slash > 0) {
+      const prefix = text.slice(0, slash)
+      const account = bridge?.objectiveRoute?.()?.account
+      if (prefix === core.user && prefix === (account ?? bridge?.status().account)) {
+        if (home) return home
+        throw new RelayError("invalid_params", "the account is also a local alias, qualify the item with local/ or pass home")
+      }
+      if (objLocalRef(text)) {
+        if (home === "org") throw new RelayError("invalid_params", "a local item cannot have an org home")
+        return "local"
+      }
+      if (account && prefix !== account) throw new RelayError("not_found", "unknown objectives home")
+      return "org"
+    }
+    const selected = home ?? inherited
+    if (selected) return selected
+    const resolved = objRefHome(text)
+    // The hub does not publish an inventory of its independently allocated short ids.
+    if (resolved === "local" && bridge && !objProvider && OBJ_SHORT_ID.test(text)) {
+      const route = bridge.objectiveRoute?.()
+      if (route && !servesReviews(route)) return resolved
+      const account = route?.account ?? bridge.status().account
+      throw new RelayError("invalid_params", `ambiguous item in local and org${account ? ` (${account})` : ""}, qualify the item or pass home`)
+    }
+    return resolved
+  }
+
+  function objCallHome(method: string, params: Record<string, unknown>, inherited?: ObjHome): ObjHome | null {
+    const home = objHome(params.home)
+    if (method === "obj_batch") return objBatchHome(params.ops, home)
+    if (reviewMethod(method)) return reviewHome(params.item, home, inherited)
+    if (method === "obj_space_create") return params.org === true || (home ?? inherited) === "org" ? "org" : "local"
     const row = launcherReservation(method, params)
     if (row) launches.require(row, bridge?.chatSync?.() ?? null)
-    if (params.home !== undefined && params.home !== "local" && params.home !== "org") throw new RelayError("invalid_params", "home is local or org")
-    if (method === "obj_space_create") return params.org === true || params.home === "org" ? "org" : "local"
-    if (method === "obj_batch" && Array.isArray(params.ops)) {
-      const homes: ("org" | "local" | null)[] = []
-      for (const op of params.ops) {
-        const opParams = ((op as { params?: unknown })?.params ?? {}) as Record<string, unknown>
-        const named = objBatchRefs(opParams).map((i) => homes[i] ?? null)
-        const method = String((op as { method?: unknown })?.method)
-        if (launcherReservation(method, opParams)) throw new RelayError("invalid_params", "a chat launcher must call the broker outside a batch")
-        const homed =
-          params.home !== undefined && opParams.home === undefined && !named.length && !objRefs(method, opParams).some(objLocalRef)
-            ? { ...opParams, home: params.home }
-            : opParams
-        const own = objCallHome(method, homed)
-        const local = own === "local" && (opParams.home === "local" || objRefs(method, opParams).some(objLocalRef))
-        homes.push(own === "org" || (named.includes("org") && !local) ? "org" : (own ?? named.find((h) => h !== null) ?? null))
-      }
-      if (homes.includes("org") && homes.includes("local"))
-        throw new RelayError("invalid_params", "a batch is on this machine's spaces or on the org's, not both")
-      return homes.includes("org") ? "org" : homes.includes("local") ? "local" : null
-    }
-    const homes = objRefs(method, params).map(objRefHome)
+    const refs = objRefs(method, params)
+    const homes = refs.map(objRefHome)
     if (homes.includes("org")) return "org"
-    if (params.home === "org" || params.home === "local") return params.home
+    if (home) return home
+    if (inherited && !refs.some(objLocalRef)) return inherited
     return homes.includes("local") ? "local" : null
+  }
+
+  function objBatchHome(ops: unknown, home?: ObjHome): ObjHome | null {
+    if (!Array.isArray(ops)) return home ?? null
+    const homes: (ObjHome | null)[] = []
+    for (const op of ops) {
+      const method = op?.method
+      const params = op?.params ?? {}
+      try {
+        if (method === "obj_chat_sync") throw new RelayError("method_not_found", "obj_chat_sync is a bridge method")
+        if (launcherReservation(method, params)) throw new RelayError("invalid_params", "a chat launcher must call the broker outside a batch")
+        const refs = objBatchRefs(reviewMethod(method) ? params.item : params)
+        const inherited = refs.map((i) => homes[i]).find((h) => h != null) ?? home
+        homes.push(method === "obj_batch" ? null : objCallHome(method, params, inherited))
+      } catch (error) {
+        if (error instanceof RelayError) throw new RelayError(error.code, `op ${homes.length}: ${error.message}`, error.retryAfterS, { op: homes.length })
+        throw error
+      }
+    }
+    if (homes.includes("org") && homes.includes("local"))
+      throw new RelayError("invalid_params", "a batch is on this machine's spaces or on the org's, not both")
+    return homes.includes("org") ? "org" : homes.includes("local") ? "local" : (home ?? null)
   }
 
   /** the references that decide an `obj_*` call's home, a relation's ends among them */
@@ -3075,27 +3151,84 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return []
   }
 
-  function objOrgCall(method: string, params: Record<string, unknown>): boolean {
-    return objCallHome(method, params) === "org"
+  function stripObjRouting(method: string, params: Record<string, unknown>): Record<string, unknown> {
+    const { home: _, ...sent } = params
+    if (method === "obj_space_create") delete sent.org
+    if (method === "obj_batch" && Array.isArray(sent.ops)) {
+      sent.ops = sent.ops.map((op) =>
+        op?.params && typeof op.params === "object" && !Array.isArray(op.params) && op.method !== "obj_batch"
+          ? { ...op, params: stripObjRouting(op.method, op.params) }
+          : op,
+      )
+    }
+    return sent
   }
 
-  function forwardObj(s: Conn<Connection>, method: string, params: Record<string, unknown>, launcher?: LauncherOrigin): Promise<unknown> {
+  function objReadOnly(actor: ScopeActor | null): boolean {
+    return actor === null || (actor.kind === "endpoint" && actor.auth === "lineage")
+  }
+
+  function forwardObj(s: Conn<Connection>, method: string, params: Record<string, unknown>, destination?: "topic" | LauncherOrigin): Promise<unknown> {
+    const actor = objLiveActor(s)
+    const narrow = objReadOnly(actor)
+    if (narrow && OBJ_MUTATING.has(method)) throw new RelayError("unauthorized", "this session only reads objectives")
     if (!bridge) throw new RelayError("not_found", `the org's objectives are on its hub, and this broker is not linked to one (${CLI_NAME} cloud enable)`)
-    if (!bridge.objectives?.() || !bridge.objForward) throw new RelayError("unavailable", "the hub does not serve objectives; local spaces are local/<space>")
-    const from = s.data.lineage ?? s.data.endpoint ?? core.humanId()
-    const narrow = s.data.lineage !== undefined && s.data.own !== true
-    const { org: _, home: __, ...sent } = params
-    return bridge.objForward(from, method, sent, {
-      ...(launcher ? { launcher } : {}),
-      ...(s.data.tty === undefined ? {} : { tty: atTerminal(s) }),
+    const link = bridge
+    const route = link.objectiveRoute?.()
+    const checkParts = () => {
+      const legacy = !link.objectiveRoute && link.objectives?.()
+      requireOrgPart(legacy ? { account: "", has: (part) => part === "objectives" } : route, method, params)
+    }
+    checkParts()
+    if (!link.objForward) throw new RelayError("unavailable", "the hub does not serve objectives")
+    const { endpoint, lineage, own, ticket, terminal } = s.data
+    const tty = atTerminal(s)
+    const from = actor?.kind === "endpoint" ? actor.id : core.humanId()
+    function verifyObjOrigin() {
+      if (
+        closing ||
+        inputEnded(s) ||
+        s.data.endpoint !== endpoint ||
+        s.data.lineage !== lineage ||
+        s.data.own !== own ||
+        s.data.terminal !== terminal ||
+        s.data.ticket !== ticket ||
+        (ticket !== undefined && core.wakeTicketHolder(ticket) !== endpoint) ||
+        atTerminal(s) !== tty
+      )
+        throw new RelayError("unauthorized", "the objectives session ended")
+      const current = objLiveActor(s)
+      if (
+        current?.kind !== actor?.kind ||
+        objReadOnly(current) !== narrow ||
+        (current?.kind === "endpoint" && (current.id !== from || actor?.kind !== "endpoint" || current.auth !== actor.auth))
+      )
+        throw new RelayError("unauthorized", "the objectives caller changed")
+      if (link.objectiveRoute?.() !== route) throw new RelayError("unavailable", "the objectives link changed")
+      if (!destination) {
+        let home: ObjHome | null
+        try {
+          home = objCallHome(method, params)
+        } catch {
+          home = null
+        }
+        if (home !== "org") throw new RelayError("unavailable", "the objectives home changed")
+      }
+      checkParts()
+    }
+    return link.objForward(from, method, stripObjRouting(method, params), {
+      verify: verifyObjOrigin,
+      ...(destination && destination !== "topic" ? { launcher: destination } : {}),
+      ...(s.data.tty === undefined ? {} : { tty }),
       ...(narrow ? { narrow } : {}),
     })
   }
 
-  /** what `hello` lists: the broker's capabilities, `hook` with a hook handler, and the optional objectives parts its provider serves */
   function helloCapabilities(): string[] {
-    const objectives = objServed ? ["objectives", ...(options.objectivesProvider?.capabilities() ?? core.objParts())] : []
-    return [...BROKER_CAPABILITIES, ...(options.hook ? ["hook"] : []), ...objectives]
+    const org = "objectives.reviews.org"
+    const local = objServed ? ["objectives", ...(objProvider?.capabilities() ?? core.objParts())].filter((part) => part !== org) : []
+    if (objServed && bridge?.objForward && servesReviews(bridge.objectiveRoute?.())) local.push(org)
+    return [...BROKER_CAPABILITIES, ...(options.hook ? ["hook"] : []), ...local]
   }
 
   /** a watcher whose endpoint disappeared no longer receives frames */
@@ -3205,7 +3338,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
   }
 
-  function hubChat(params: Record<string, unknown>) {
+  function hubChat(params: Record<string, unknown>, check?: () => ReturnType<FederatedCore["objLocalSource"]>) {
     const { chat, token, endpoint: address } = params
     if (closing || typeof chat !== "string" || !chat || typeof token !== "string" || objChats.has(chat)) return
     const link = bridge?.chatSync?.()
@@ -3217,8 +3350,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       const state = { chat, state: "failed", reason, token, ...(clean ? { clean } : {}) }
       void bridge?.objForward?.(core.humanId(), "obj_chat_state", state, link && current ? { launcher: { link: current } } : {}).catch(() => {})
     }
+    const source = check ? check() : typeof address === "string" ? core.objLocalSource(address) : null
+    if (check && !source) return
     if (link && (typeof params.chat_endpoint !== "string" || typeof address !== "string")) return report("the launcher could not be reserved")
-    const source = typeof address === "string" ? core.objLocalSource(address) : null
     if (!link && options.objectivesProvider) core.objState(`hubchat:${chat}`, "1")
     if (!source) return report("the agent is not on this machine")
     const start = (local: NonNullable<typeof source>, row?: Reservation) => {
@@ -3240,6 +3374,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         { hub: address },
         report,
         row,
+        check,
       )
     }
     if (!link) return start(source)
@@ -3252,6 +3387,10 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (!row) return
     onExpiry.set(row, () => report("chat confirmation timed out"))
     awaitingStart.set(row, () => {
+      if (check) {
+        if (launches.active(row)) start(source, row)
+        return
+      }
       const local = typeof address === "string" ? core.objLocalSource(address) : null
       if (!local || local.id !== row.source || local.retired || address !== `${row.account}/${row.machine}/${core.objPrincipal(local.id)?.name}`) {
         launches.stop(row)
@@ -3327,6 +3466,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     origin: ChatOrigin,
     report: (reason: string, clean: boolean) => void = (reason, clean) => core.objectives.chatFailed(chat.chat, reason, clean),
     row?: Reservation,
+    check?: () => ReturnType<FederatedCore["objLocalSource"]>,
   ): void {
     const key = row ?? chat.chat
     if (objChats.has(key) || (!row && launches.find(chat.chat))) return
@@ -3343,6 +3483,10 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     try {
       const peek_digest = chatDigest(chat, origin)
       const { SCP_OBJ_CHAT_REMOTE_PEEK: _consent, ...env } = process.env
+      if (check && !check()) {
+        if (row) launches.stop(row)
+        return
+      }
       const child = spawnChild(command[0]!, command.slice(1), { detached: true, stdio: ["pipe", "ignore", "ignore"], env: { ...env, SCP_DIR: dir } })
       objChats.set(key, child)
       if (row) launches.spawned(row)
@@ -3355,7 +3499,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       child.once("exit", (code) => done(code ? `the launcher exited ${code}` : "the launcher exited", row ? code === 0 : !code))
       child.unref()
       child.stdin?.on("error", () => {})
-      child.stdin?.end(`${JSON.stringify({ scp: 1, event: "chat", ...chat, peek_digest, ...(row ? { chat_sync: true } : {}) })}\n`)
+      const { source_rev: _rev, source_link: _link, ...input } = chat
+      child.stdin?.end(`${JSON.stringify({ scp: 1, event: "chat", ...input, peek_digest, ...(row ? { chat_sync: true } : {}) })}\n`)
     } catch {
       exit("the launcher could not start")
     }

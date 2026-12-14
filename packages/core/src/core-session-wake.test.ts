@@ -730,9 +730,23 @@ test("a provider ask keeps its target split while the send waits for the judge",
 })
 
 function judgeHolds(sql: Sql) {
-  sql.all("CREATE TABLE judge_holds (id TEXT PRIMARY KEY, from_ep TEXT, state TEXT NOT NULL)")
+  sql.all("CREATE TABLE judge_holds (id TEXT PRIMARY KEY, from_ep TEXT, state TEXT NOT NULL, origin TEXT NOT NULL DEFAULT '{}')")
   sql.all("INSERT INTO judge_holds (id, state) VALUES ('ask', 'held'), ('other', 'held'), ('chat', 'held')")
 }
+
+test("a held provider ask needs a complete comment and target in one source", () => {
+  const pair = split()
+  const { core, a, b, sql, repair } = pair
+  bindProvider(core)
+  judgeHolds(sql)
+  sql.all("UPDATE judge_holds SET origin = ? WHERE id = 'ask'", JSON.stringify({ obj: { comment: "cmt_1", to: b } }))
+  expectSplit(pair)
+  sql.all("UPDATE judge_holds SET origin = ? WHERE id = 'ask'", JSON.stringify({ obj: { comment: "cmt_1" } }))
+  core.objState("hold:ask", JSON.stringify({ to: a }))
+  core.objState("hold:other", JSON.stringify({ comment: 123, to: b }))
+  core.objState("hold:chat", JSON.stringify({ comment: "", to: a, chat: "chat_1", seq: 1 }))
+  expect(repair().merge?.survivor).toBe(b)
+})
 
 test("a held provider ask keeps either target split until the hold clears", () => {
   for (const side of ["a", "b"] as const) {

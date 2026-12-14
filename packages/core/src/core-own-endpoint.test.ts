@@ -51,7 +51,7 @@ function setup() {
     return core.claim({ handle: name, harness: "codex", grant: token, process: key(worker), session: key(worker), lineage: [key(worker), key(pid)] }).endpoint
   }
   /** a named background worker of `lead`, stopped by the claude-bg policy and woken by its ticket under a new session id, hooks first */
-  const woken = (name: string, pid: number, n: number) => {
+  const woken = (name: string, pid: number, n: number, beforeMove?: (id: string, session: string) => void) => {
     const grant = core.grant(self(lead.id), { name }).token
     const started = session(n)
     hook(pid, started)
@@ -70,6 +70,7 @@ function setup() {
     const resumed = session(n + 1)
     const hooks = hook(pid + 1, resumed)
     expect(hooks.id).not.toBe(row.id)
+    beforeMove?.(hooks.id, resumed)
     expect(shim(pid + 1, { handle: name, harness_session: resumed, harness_origin: started, ticket }).id).toBe(row.id)
     tool(row.id, pid + 1, resumed)
     return { row, hooks, pid: pid + 1, resumed }
@@ -104,6 +105,28 @@ describe("a session's own endpoint", () => {
     expect(unread(a.row.id)).toEqual(["wake up", "finished"])
     expect(unread(b.hooks.id)).toEqual([])
     expect(unread(b.row.id)).toEqual(["wake up"])
+  })
+
+  test("a hook move clears the transcript on the row it left", () => {
+    const { core, woken } = setup()
+    const { hooks } = woken("lane-a", 10, 1, (id, session) => {
+      const path = `/logs/${session}.jsonl`
+      core.event(id, { kind: "tool", session_id: session, transcript_path: path }, { transient: true, process: key(11) })
+      expect(core.objLocalSource(id)?.transcript).toBe(path)
+    })
+    expect(core.objLocalSource(hooks.id)?.transcript).toBeNull()
+  })
+
+  test("a fresh grant clears the previous holder's transcript", () => {
+    const { core, lead, shim, dead } = setup()
+    const claim = (pid: number) => shim(pid, { handle: "lane-a", grant: core.grant(self(lead.id), { name: "lane-a" }).token })
+    const { id } = claim(10)
+    core.event(id, { kind: "tool", session_id: "old", transcript_path: "/logs/old.jsonl" })
+    expect(core.objLocalSource(id)?.transcript).toBe("/logs/old.jsonl")
+    core.disconnect(id)
+    dead.add(10)
+    expect(claim(11).id).toBe(id)
+    expect(core.objLocalSource(id)?.transcript).toBeNull()
   })
 
   test("a row a session's hooks left holds no harness process, so no lineage reaches it", () => {

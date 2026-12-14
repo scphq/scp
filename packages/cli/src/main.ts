@@ -272,9 +272,10 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
                                                  A codex exec worker runs no stop hook, so a message you send after its last step
                                                  would be lost: spawn resumes its session with it (codex exec resume, by the session
                                                  id its hooks report), at most twice, before the handback.
-                                                 A codex exec, agy -p, grok -p or muse exec worker stays resumable after it exits (wake
+                                                 A codex exec, agy -p, grok -p, kimi -p or muse exec worker stays resumable after it exits (wake
                                                  spawn-resume): spawn holds its endpoint, and each message to it resumes the same
-                                                 session, every run handing back again as a reply. --idle S (default
+                                                 session, every run handing back again as a reply. A kimi worker that opens a worktree
+                                                 (-w/--worktree) runs once because its hooks run in the worktree. --idle S (default
                                                  $SCP_SPAWN_IDLE_AFTER_S or spawn.idle_after_s, else $SCP_IDLE_AFTER_S or
                                                  lifecycle.idle_after_s, else 600 s, when detached, none in the
                                                  foreground; Infinity: until ended; 0: never held) lets it go after S quiet seconds;
@@ -314,6 +315,9 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
                                                  refuses interactive flags and starts only with the scp hooks installed
   ${CLI_NAME} grok [--name N] [--] [grok args...]
                                                  runs grok headless: each new message resumes its session as a turn
+  ${CLI_NAME} kimi [--name N] [--] [kimi args...]
+                                                 runs kimi headless: each new message resumes its session as a turn;
+                                                 starts only with the scp hooks installed
   ${CLI_NAME} t3code [--name N] --thread THREAD [--base-dir DIR]
                                                  wakes a T3 Code thread: each new message starts or steers its turn
   Run from an agent's shell, these launchers and ${CLI_NAME} claude link what they start under that agent by themselves, with the
@@ -831,7 +835,7 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
   if (verb === "muse") return (await import("./muse")).museCommand(rest)
   if (verb === "t3code") return (await import("./t3code")).t3codeCommand(rest, process.env, cwd)
   if (verb === "opencode") return (await import("./opencode")).opencodeCommand(rest, process.env, undefined, cwd)
-  if (verb === "agy" || verb === "grok") return (await import("./resume")).resumeCommand(verb, rest, process.env, cwd)
+  if (verb === "agy" || verb === "grok" || verb === "kimi") return (await import("./resume")).resumeCommand(verb, rest, process.env, cwd)
   if (verb === "spawn") {
     const { splitSpawn, spawnCommand } = await import("./spawn")
     const { flags } = splitSpawn(rest)

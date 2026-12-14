@@ -769,6 +769,7 @@ const SPAWNER_IDENTITY = [
   "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
   "SCP_AGY_CONVERSATION_FILE",
   "KIMI_CODE_SESSION_ID",
+  "SCP_KIMI_SESSION_FILE",
 ]
 
 /** the harness's environment: ours without the spawner's identity, plus the grant's variables and --labels */

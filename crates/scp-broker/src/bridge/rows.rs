@@ -1569,6 +1569,7 @@ impl Core {
         row: &Row,
         view: &Value,
         redact: bool,
+        active: bool,
     ) -> Result<Value, RpcError> {
         let mut scope = self.mirror_scope(world, row).await?;
         let title = scope.remove("title");
@@ -1597,6 +1598,9 @@ impl Core {
         if view["kind"] == "agent" {
             out["wake"] = view.get("wake").cloned().unwrap_or(Value::Null);
             out["active_at"] = view.get("active_at").cloned().unwrap_or(Value::Null);
+            if let Some(bridge) = &self.federation.bridge {
+                bridge.attach_chat_source(self, row, &mut out, active);
+            }
         }
         Ok(out)
     }

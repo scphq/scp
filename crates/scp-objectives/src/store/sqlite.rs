@@ -679,6 +679,14 @@ impl ObjSql for SqliteObjStore {
     fn in_transaction(&self) -> Option<bool> {
         Some(self.snapshot().is_some() || self.inside())
     }
+
+    fn in_write_transaction(&self) -> Option<bool> {
+        Some(self.inside() && !self.reading() && self.snapshot().is_none())
+    }
+
+    fn supports_sqlite_review_guards(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

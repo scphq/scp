@@ -27,6 +27,14 @@ const BUILTIN_VIEWS: &[&str] = &["my", "my_agents", "decisions"];
 const UNDER_INDEXED: f64 = 2000.0;
 const INITIATIVE_PROJECTS_SHOWN: usize = 1000;
 const DAY_MS: i64 = 86_400_000;
+const PEER_REVIEW: &str =
+    "i.id IN (SELECT item FROM obj_reviews WHERE reviewer = ? AND state = 'requested')";
+
+fn review_principals(view: &ObjItemView, principals: &mut Vec<String>) {
+    if let Some(round) = view.review.as_ref().and_then(|r| r.latest.as_ref()) {
+        principals.extend([round.reviewer.clone(), round.requested_by.clone()]);
+    }
+}
 
 pub(crate) fn done(cat: ObjCategory) -> bool {
     matches!(cat, ObjCategory::Completed | ObjCategory::Canceled)
@@ -225,7 +233,7 @@ impl Objectives {
             return Ok(out);
         }
         for r in self
-            .sql
+            .sql()
             .all(
                 "SELECT item, label FROM obj_item_labels WHERE item IN (SELECT value FROM json_each(?)) ORDER BY label",
                 &[SqlValue::json_list(ids)],
@@ -238,7 +246,7 @@ impl Objectives {
     }
 
     pub(crate) async fn initiatives_of(&self, project: &str) -> Res<Vec<String>> {
-        self.sql
+        self.sql()
             .all(
                 "SELECT initiative FROM obj_initiative_projects WHERE project = ? ORDER BY initiative",
                 &sql_args![project],
@@ -250,7 +258,7 @@ impl Objectives {
     }
 
     async fn count_by(&self, query: &str, ids: &SqlValue) -> Res<HashMap<String, i64>> {
-        self.sql
+        self.sql()
             .all(query, std::slice::from_ref(ids))
             .await?
             .iter()
@@ -351,6 +359,7 @@ impl Objectives {
             archived_at: iso(r.archived_at),
             version: r.version as u64,
             decision_reason: None,
+            review: None,
             extra: Map::new(),
         };
         if body {
@@ -368,7 +377,17 @@ impl Objectives {
         caller: &'b ObjCaller,
         body: bool,
     ) -> BoxFuture<'b, Res<Vec<ObjItemView>>> {
-        Box::pin(self.views_now(rows, caller, body))
+        self.views_with_reviews(rows, caller, body, false)
+    }
+
+    pub(in crate::engine) fn views_with_reviews<'b>(
+        &'b self,
+        rows: &'b [ItemRow],
+        caller: &'b ObjCaller,
+        body: bool,
+        reviews: bool,
+    ) -> BoxFuture<'b, Res<Vec<ObjItemView>>> {
+        Box::pin(self.views_now(rows, caller, body, reviews))
     }
 
     async fn views_now(
@@ -376,6 +395,7 @@ impl Objectives {
         rows: &[ItemRow],
         caller: &ObjCaller,
         body: bool,
+        reviews: bool,
     ) -> Res<Vec<ObjItemView>> {
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -385,7 +405,7 @@ impl Objectives {
         let ids = SqlValue::json_list(&id_list);
         let mut subs = HashMap::new();
         for row in self
-            .sql
+            .sql()
             .all(
                 "SELECT target, COUNT(*) AS n, SUM(CASE WHEN principal = ? THEN 1 ELSE 0 END) AS mine
                  FROM obj_subs WHERE target IN (SELECT value FROM json_each(?)) GROUP BY target",
@@ -404,12 +424,21 @@ impl Objectives {
                 &ids,
             )
             .await?;
-        let links = self
-            .count_by(
-                "SELECT item AS k, COUNT(*) AS n FROM obj_links WHERE item IN (SELECT value FROM json_each(?)) AND removed_at IS NULL GROUP BY item",
-                &ids,
+        let (links, material_links, latest) = if reviews {
+            (
+                HashMap::new(),
+                self.review_links(&ids).await?,
+                self.latest_reviews(rows).await?,
             )
-            .await?;
+        } else {
+            let counts = self
+                .count_by(
+                    "SELECT item AS k, COUNT(*) AS n FROM obj_links WHERE item IN (SELECT value FROM json_each(?)) AND removed_at IS NULL GROUP BY item",
+                    &ids,
+                )
+                .await?;
+            (counts, HashMap::new(), HashMap::new())
+        };
         let rel_src = self
             .count_by(
                 "SELECT src AS k, COUNT(*) AS n FROM obj_relations WHERE src IN (SELECT value FROM json_each(?)) AND removed_at IS NULL GROUP BY src",
@@ -423,7 +452,7 @@ impl Objectives {
             )
             .await?;
         let blocked: HashSet<String> = self
-            .sql
+            .sql()
             .all(
                 "SELECT DISTINCT r.dst FROM obj_relations r JOIN obj_items s ON s.id = r.src
            WHERE r.dst IN (SELECT value FROM json_each(?)) AND r.type = 'blocks' AND r.removed_at IS NULL AND s.state_cat NOT IN ('completed', 'canceled') AND s.archived_at IS NULL",
@@ -463,7 +492,20 @@ impl Objectives {
             view.blocked = blocked.contains(&r.id);
             view.relations_count = (n(&rel_src, &r.id) + n(&rel_dst, &r.id)) as u64;
             view.comments_count = n(&comments, &r.id) as u64;
-            view.links_count = n(&links, &r.id) as u64;
+            if reviews {
+                let live = material_links
+                    .get(&r.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                view.links_count = live.len() as u64;
+                view.review = Some(crate::types::ObjReviewSummary {
+                    mode: space.review.mode(),
+                    material: review::material_digest(r, live)?,
+                    latest: latest.get(&r.id).map(ReviewRow::latest),
+                });
+            } else {
+                view.links_count = n(&links, &r.id) as u64;
+            }
             if r.kind == ObjKind::Project {
                 view.members = Some(
                     serde_json::from_value(json_stored(r.members.as_deref(), json!([]))?)
@@ -508,7 +550,7 @@ impl Objectives {
         let mut after = String::new();
         loop {
             let page = self
-                .sql
+                .sql()
                 .all(
                     "SELECT p.* FROM obj_initiative_projects ip JOIN obj_items p ON p.id = ip.project WHERE ip.initiative = ? AND p.id > ? ORDER BY p.id LIMIT 1000",
                     &sql_args![&r.id, &after],
@@ -578,8 +620,10 @@ impl Objectives {
     async fn get_now(&self, ctx: &mut Ctx, p: &Params) -> Res<Value> {
         if p.get("view") == Some(&Value::from("decision")) {
             let mut q = Params::new();
-            if let Some(item) = p.get("item") {
-                q.insert("item".into(), item.clone());
+            for key in ["item", "reviews"] {
+                if let Some(value) = p.get(key) {
+                    q.insert(key.into(), value.clone());
+                }
             }
             return self.context(ctx, &q).await;
         }
@@ -595,8 +639,9 @@ impl Objectives {
             .await?
             .ok_or_else(|| sql::storage(format!("item {} is gone", item.id)))?;
         let caller = ctx.caller.clone();
+        let reviews = p.get("reviews") == Some(&Value::Bool(true));
         let first = self
-            .views(std::slice::from_ref(&row), &caller, true)
+            .views_with_reviews(std::slice::from_ref(&row), &caller, true, reviews)
             .await?
             .into_iter()
             .next()
@@ -626,12 +671,16 @@ impl Objectives {
             .chain([first.creator.clone()])
             .chain(first.members.clone().unwrap_or_default())
             .collect();
+        review_principals(&first, &mut principals);
         let Value::Object(mut view) = to_json(&first)? else {
             return Err(sql::storage("an item view is not an object"));
         };
         for inc in include {
             if inc == "children" {
                 let mut q = Params::new();
+                if reviews {
+                    q.insert("reviews".into(), Value::Bool(true));
+                }
                 q.insert("space".into(), Value::from(space.row.id.clone()));
                 q.insert(
                     "filter".into(),
@@ -642,6 +691,11 @@ impl Objectives {
                 for c in page["items"].as_array().into_iter().flatten() {
                     for k in ["owner", "agent"] {
                         if let Some(s) = c[k].as_str() {
+                            principals.push(s.to_owned());
+                        }
+                    }
+                    for k in ["reviewer", "requested_by"] {
+                        if let Some(s) = c["review"]["latest"][k].as_str() {
                             principals.push(s.to_owned());
                         }
                     }
@@ -792,7 +846,10 @@ impl Objectives {
             None | Some(Value::Null) => {}
             Some(f) => filters.push(check_filter(f, nodes)?),
         }
-        let d = self.sql.dialect();
+        for filter in &filters {
+            review::check_review_filter(filter, self.reviews_enabled())?;
+        }
+        let d = self.sql().dialect();
         let list: Vec<Space> = spaces.iter().map(|(s, _)| s.clone()).collect();
         let space_ids: Vec<&str> = list.iter().map(|s| s.row.id.as_str()).collect();
         let single = list.len() == 1;
@@ -819,20 +876,33 @@ impl Objectives {
             args.extend(c.args);
         }
         let mut sort_keys: Vec<SortKey> = Vec::new();
+        let reviews = p.get("reviews") == Some(&Value::Bool(true));
+        let peer_reviews = decisions && reviews;
         if decisions {
             let me = SqlValue::from(&ctx.caller.principal);
             let (nh_sql, nh_args) = needs_human(&list, d);
+            let mut gargs = Vec::new();
+            let (admit, rank) = if peer_reviews {
+                args.push(me.clone());
+                gargs.push(me.clone());
+                (
+                    format!("{PEER_REVIEW} OR "),
+                    format!("WHEN {PEER_REVIEW} THEN 0 "),
+                )
+            } else {
+                (String::new(), String::new())
+            };
             let grp = format!(
-                "(CASE WHEN i.owner = ? AND {nh_sql} THEN 1
+                "(CASE {rank}WHEN i.owner = ? AND {nh_sql} THEN 1
         WHEN i.owner = ? AND EXISTS (SELECT 1 FROM obj_relations r JOIN obj_items s ON s.id = r.src WHERE r.dst = i.id AND r.type = 'blocks' AND r.removed_at IS NULL
           AND s.state_cat NOT IN ('completed', 'canceled') AND s.agent IS NULL AND s.archived_at IS NULL) THEN 2
         WHEN EXISTS (SELECT 1 FROM obj_notifs n WHERE n.principal = ? AND n.item = i.id AND n.reason IN ('mention', 'review') AND n.read_at IS NULL AND n.archived_at IS NULL) THEN 3
         WHEN i.owner = ? AND i.agent IS NULL AND i.state_cat = 'started' THEN 4 END)"
             );
-            let mut gargs = vec![me.clone()];
+            gargs.push(me.clone());
             gargs.extend(nh_args);
             gargs.extend([me.clone(), me.clone(), me.clone()]);
-            where_.push("(i.owner = ? OR i.id IN (SELECT item FROM obj_notifs WHERE principal = ? AND reason IN ('mention', 'review') AND read_at IS NULL AND archived_at IS NULL))".into());
+            where_.push(format!("({admit}i.owner = ? OR i.id IN (SELECT item FROM obj_notifs WHERE principal = ? AND reason IN ('mention', 'review') AND read_at IS NULL AND archived_at IS NULL))"));
             where_.push(format!(
                 "{grp} IS NOT NULL AND i.state_cat NOT IN ('completed', 'canceled') AND i.archived_at IS NULL"
             ));
@@ -965,7 +1035,15 @@ impl Objectives {
         let mut page_where = vec![base_where];
         let mut page_args = args.clone();
         if let Some(cursor) = p.get("cursor").filter(|c| !c.is_null()) {
-            let raw = decode_cursor(cursor, sort_keys.len())?;
+            let mut raw = decode_cursor(cursor, sort_keys.len() + usize::from(peer_reviews))?;
+            let tagged =
+                raw.last().and_then(Value::as_str) == Some(ObjDecisionReason::PeerReview.as_str());
+            if decisions && tagged != peer_reviews {
+                return Err(invalid("invalid review cursor"));
+            }
+            if peer_reviews {
+                raw.pop();
+            }
             let typed = raw.iter().zip(&sort_keys).all(|(v, k)| {
                 v.is_null()
                     || if text_key(&k.expr) {
@@ -1013,7 +1091,7 @@ impl Objectives {
         all_args.extend(order_args);
         all_args.push(SqlValue::Int(limit as i64 + 1));
         let rows = self
-            .sql
+            .sql()
             .all(
                 &format!(
                     "SELECT i.*, {select} FROM obj_items i WHERE {} ORDER BY {order} LIMIT ?",
@@ -1031,19 +1109,21 @@ impl Objectives {
         let body =
             matches!(p.get("fields"), Some(Value::Array(f)) if f.contains(&Value::from("body")));
         let caller = ctx.caller.clone();
-        let mut views = self.views(&items, &caller, body).await?;
+        let mut views = self
+            .views_with_reviews(&items, &caller, body, reviews)
+            .await?;
         if decisions {
-            const REASONS: [ObjDecisionReason; 4] = [
+            const REASONS: [ObjDecisionReason; 5] = [
+                ObjDecisionReason::PeerReview,
                 ObjDecisionReason::Review,
                 ObjDecisionReason::Blocked,
                 ObjDecisionReason::Mention,
                 ObjDecisionReason::Unassigned,
             ];
             for (v, r) in views.iter_mut().zip(page) {
-                let n = js_to_number(&sql_json(r.get("k0"))) - 1.0;
-                let reason = (n >= 0.0 && n.fract() == 0.0)
-                    .then(|| REASONS.get(n as usize).copied())
-                    .flatten()
+                let reason = REASONS
+                    .get(r.int("k0")? as usize)
+                    .copied()
                     .unwrap_or(ObjDecisionReason::Review);
                 v.decision_reason = Some(reason);
             }
@@ -1053,13 +1133,18 @@ impl Objectives {
             principals.extend(v.owner.iter().cloned());
             principals.extend(v.agent.iter().cloned());
             principals.push(v.creator.clone());
+            review_principals(v, &mut principals);
         }
         let cursor = match page.last() {
-            Some(last) if more => Value::from(encode_cursor(
-                &(0..sort_keys.len())
+            Some(last) if more => {
+                let mut values = (0..sort_keys.len())
                     .map(|i| sql_json(last.get(&format!("k{i}"))))
-                    .collect::<Vec<_>>(),
-            )),
+                    .collect::<Vec<_>>();
+                if peer_reviews {
+                    values.push(Value::from(ObjDecisionReason::PeerReview.as_str()));
+                }
+                Value::from(encode_cursor(&values))
+            }
             _ => Value::Null,
         };
         let principals = self.principal_map(principals).await?;
@@ -1113,7 +1198,7 @@ impl Objectives {
                 for s in spaces {
                     let today = today_in(&s.row.timezone, self.host.now())?;
                     let mut cycles: Vec<(String, String, String)> = self
-                        .sql
+                        .sql()
                         .all(
                             "SELECT * FROM obj_records WHERE space = ? AND type = 'cycle' AND archived_at IS NULL",
                             &sql_args![&s.row.id],
@@ -1211,6 +1296,7 @@ fn needs_human(spaces: &[Space], d: Dialect) -> (String, Vec<SqlValue>) {
 #[derive(Clone, Copy)]
 enum Conv<'f> {
     Str,
+    Reviewer,
     Priority,
     PrioRank,
     Estimate,
@@ -1320,7 +1406,7 @@ impl<'a> Compiler<'a> {
             ctx,
             spaces,
             args: Vec::new(),
-            dialect: obj.sql.dialect(),
+            dialect: obj.sql().dialect(),
             now: obj.host.now(),
             zone: None,
         }
@@ -1370,6 +1456,12 @@ impl<'a> Compiler<'a> {
     async fn conv(&mut self, conv: Conv<'_>, v: Option<&Value>, now: i64) -> Res<SqlValue> {
         Ok(match conv {
             Conv::Str => SqlValue::Text(js_string(&or_undefined(v))),
+            Conv::Reviewer => match v {
+                Some(Value::Null) => SqlValue::from(""),
+                Some(Value::String(s)) if s == "me" => SqlValue::from(&self.ctx.caller.principal),
+                Some(Value::String(s)) => SqlValue::from(s),
+                _ => return Err(invalid("invalid reviewer filter value")),
+            },
             Conv::Priority => SqlValue::Int(priority_of(&or_undefined(v))?),
             Conv::PrioRank => SqlValue::Int(prio_rank(priority_of(&or_undefined(v))?)),
             Conv::Estimate => match v {
@@ -1481,6 +1573,23 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    async fn review_cond(&mut self, c: &ObjCond) -> Res<String> {
+        let state = c.field == "review";
+        let field = if state { "state" } else { "reviewer" };
+        let col = format!(
+            "(SELECT r.{field} FROM obj_review_items p JOIN obj_reviews r ON r.id = p.latest_id
+              WHERE p.item = i.id AND (r.used_version IS NULL OR i.state_cat = 'completed'))"
+        );
+        let (expr, conv) = if state {
+            (format!("IFNULL({col}, 'none')"), Conv::Str)
+        } else if matches!(c.op, ObjOp::Null | ObjOp::NotNull) || c.value == Some(Value::Null) {
+            (col, Conv::Reviewer)
+        } else {
+            (format!("IFNULL({col}, '')"), Conv::Reviewer)
+        };
+        self.scalar(&expr, c, conv, self.now).await
+    }
+
     async fn cond(&mut self, c: &ObjCond) -> Res<String> {
         let now = self.now;
         let field = c.field.as_str();
@@ -1548,6 +1657,7 @@ impl<'a> Compiler<'a> {
             "created_at" | "updated_at" | "completed_at" => {
                 self.scalar(&format!("i.{field}"), c, Conv::Time, now).await
             }
+            "review" | "reviewer" => self.review_cond(c).await,
             "owner" | "creator" => {
                 self.scalar(&format!("i.{field}"), c, Conv::Principal(field), now)
                     .await
