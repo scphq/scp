@@ -386,6 +386,20 @@ impl Writer {
         }
     }
 
+    async fn review_marked(&self) -> Result<bool, RpcError> {
+        if !self.tx.enlist || !self.tx.engine.reviews_enabled() {
+            return Ok(false);
+        }
+        let rows = self
+            .tx
+            .engine
+            .sql()
+            .all("SELECT 1 FROM obj_review_policy WHERE space = ''", &[])
+            .await
+            .map_err(rpc)?;
+        Ok(!rows.is_empty())
+    }
+
     async fn binding(&self, core: &Core, principal: &str) -> Result<(), RpcError> {
         if self.tx.enlist {
             let out = core
@@ -918,17 +932,7 @@ impl Core {
             writer.binding(self, principal).await?;
         }
         // Holders can predate activation. Only outstanding rounds need the permanent marker.
-        if !self.obj.engine.reviews_enabled()
-            || matches!(impact, Impact::Ids([]))
-            || self
-                .obj
-                .engine
-                .sql()
-                .all("SELECT 1 FROM obj_review_policy WHERE space = ''", &[])
-                .await
-                .map_err(rpc)?
-                .is_empty()
-        {
+        if matches!(impact, Impact::Ids([])) || !writer.review_marked().await? {
             return Ok(());
         }
         self.reconcile_identities(&writer, impact).await
@@ -1491,7 +1495,9 @@ impl Core {
         };
         if let Err(error) = mapping.await {
             locked(&outbox).rollback(marks);
-            if writer().is_some() {
+            if let Some(writer) = writer()
+                && (self.obj.external.is_some() || writer.review_marked().await?)
+            {
                 return Err(error);
             }
             tracing::warn!(error = %error.message, "objectives: a spawn grant's mapping failed and maps nothing");

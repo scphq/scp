@@ -772,7 +772,7 @@ mod tests {
 
     #[tokio::test]
     async fn placement_and_direct_redemption_each_map_once() -> Result<(), RpcError> {
-        for by_session in [true, false] {
+        for (by_session, fault) in [(true, true), (false, true), (true, false), (false, false)] {
             let mut core = fixture().await?;
             let scope = issue(&mut core).await?;
             let fields = grant_fields();
@@ -780,31 +780,24 @@ mod tests {
             let generation = core.obj_cache_epoch();
             let worker = core.must_endpoint("worker").await?;
             let store = core.store.clone();
-            store
-                .all(
-                    "CREATE TRIGGER reject_mapping BEFORE UPDATE OF objective ON endpoints
-                     BEGIN SELECT RAISE(ABORT, 'mapping failed'); END",
-                    &[],
-                )
-                .await?;
-            let failed = tx
-                .run(core.redeem(&worker, &scope, &fields, by_session))
-                .await;
-            assert!(failed.is_err());
-            assert!(core.spent_grant(&scope).await?.is_none());
-            assert!(!core.world().await?.is_member("ops", "worker"));
-            assert_eq!(
-                text(&core.must_endpoint("worker").await?, "parent_ep"),
-                None
-            );
-            assert_eq!(store.all("SELECT id FROM obj_items", &[]).await?.len(), 1);
-            store.all("DROP TRIGGER reject_mapping", &[]).await?;
-
+            if fault {
+                store
+                    .all(
+                        "CREATE TRIGGER reject_mapping BEFORE UPDATE OF objective ON endpoints
+                         BEGIN SELECT RAISE(ABORT, 'mapping failed'); END",
+                        &[],
+                    )
+                    .await?;
+            }
             let before = generation.load(Ordering::Acquire);
             tx.run(core.redeem(&worker, &scope, &fields, by_session))
                 .await?;
             let at = generation.load(Ordering::Acquire);
-            assert_eq!(at, before + 2);
+            if fault {
+                store.all("DROP TRIGGER reject_mapping", &[]).await?;
+            } else {
+                assert_eq!(at, before + 2);
+            }
             let grant = core.spent_grant(&scope).await?.expect("spent");
             assert_eq!(text(&grant, "used_by"), Some("worker"));
             let worker = core.must_endpoint("worker").await?;
@@ -814,12 +807,17 @@ mod tests {
             tx.run(core.redeem(&worker, &scope, &fields, by_session))
                 .await?;
             assert_eq!(generation.load(Ordering::Acquire), at);
-            let mapped = json_column(&worker, "objective", Value::Null);
-            let items = store
-                .all("SELECT id FROM obj_items WHERE agent = 'worker'", &[])
-                .await?;
-            assert_eq!(items.len(), 1);
-            assert_eq!(text(&items[0], "id"), mapped["item"].as_str());
+            if fault {
+                assert_eq!(text(&worker, "objective"), None);
+                assert_eq!(store.all("SELECT id FROM obj_items", &[]).await?.len(), 1);
+            } else {
+                let mapped = json_column(&worker, "objective", Value::Null);
+                let items = store
+                    .all("SELECT id FROM obj_items WHERE agent = 'worker'", &[])
+                    .await?;
+                assert_eq!(items.len(), 1);
+                assert_eq!(text(&items[0], "id"), mapped["item"].as_str());
+            }
             let placements = store
                 .all("SELECT id FROM audit WHERE event = 'scope_place'", &[])
                 .await?;

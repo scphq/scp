@@ -1710,13 +1710,17 @@ impl Storage for Failing {
 }
 
 async fn failing_core() -> (PathBuf, Arc<Failing>, Core) {
+    failing_core_with_origin(false).await
+}
+
+async fn failing_core_with_origin(builtin: bool) -> (PathBuf, Arc<Failing>, Core) {
     let dir = temp_dir();
     let paths = Paths::new(dir.clone());
     let failing = Arc::new(Failing {
         inner: Arc::new(SqliteStore::open(&paths.database).expect("store")),
         fault: Default::default(),
         once: Default::default(),
-        builtin: false,
+        builtin,
         hits: Default::default(),
     });
     let core = Core::new(
@@ -1918,6 +1922,10 @@ impl ReviewClient {
         self.call_as(self.conn, method, args).await
     }
 
+    async fn ok(&self, method: &str, args: Value) -> Value {
+        self.call(method, args).await.expect(method)
+    }
+
     async fn fenced(&self, method: &str, args: Value) {
         let error = self.call(method, args).await.expect_err(method);
         assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable, "{method}");
@@ -2116,11 +2124,7 @@ mod review_native {
             client
         }
 
-        pub(super) async fn ok(&self, method: &str, args: Value) -> Value {
-            self.call(method, args).await.expect(method)
-        }
-
-        async fn refused(&self, method: &str, args: Value, reason: &str) {
+        pub(super) async fn refused(&self, method: &str, args: Value, reason: &str) {
             let error = self.call(method, args).await.unwrap_err();
             let data = error.data.unwrap();
             assert_eq!(data.code, ErrorCode::ScopeRefused);
@@ -2133,7 +2137,7 @@ mod review_native {
         }
     }
 
-    fn enable() -> Value {
+    pub(super) fn enable() -> Value {
         json!({
             "space":"alpha","reason":"Require a second opinion","client_id":"enable",
             "set":{"settings":{"review":{"mode":"required","reviewer":"either"}}}
@@ -4424,6 +4428,262 @@ async fn a_grant_mapping_whose_granter_lookup_fails_maps_nothing_and_does_not_fa
     assert_eq!(integer(&items[0], "n"), Some(1));
     let row = core.must_endpoint("ep_w").await.expect("row");
     assert_eq!(text(&row, "objective"), None);
+}
+
+mod grant_mapping {
+    use super::*;
+    use crate::objectives::Watch;
+    use crate::store::Row;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::mpsc;
+
+    const ASSIGN: &str = "UPDATE endpoints SET objective";
+
+    struct Home {
+        client: ReviewClient,
+        store: Arc<Failing>,
+        project: Value,
+    }
+
+    impl Home {
+        async fn new() -> Self {
+            let (_dir, store, core) = failing_core_with_origin(true).await;
+            assert_eq!(core.obj.local_review_writer(), !cfg!(feature = "turso"));
+            let client = ReviewClient::new(core).await;
+            let lead = client.shared.lock().await.state.connect();
+            client
+                .call_as(
+                    lead,
+                    "hello",
+                    json!({"protocol":"scp/1","claim":{"handle":"lead","harness":"codex"}}),
+                )
+                .await
+                .unwrap();
+            client
+                .ok(
+                    "obj_space_create",
+                    json!({"slug":"alpha","key":"ALP","access":"org_write",
+                           "settings":{"fleet":true}}),
+                )
+                .await;
+            let project = client
+                .ok(
+                    "obj_create",
+                    json!({"space":"alpha","kind":"project","title":"Parent"}),
+                )
+                .await;
+            assert!(store.all(REVIEW_MARKER, &[]).await.unwrap().is_empty());
+            Self {
+                client,
+                store,
+                project: project["id"].clone(),
+            }
+        }
+
+        #[cfg(not(feature = "turso"))]
+        async fn require_review(&self) {
+            let changed = self
+                .client
+                .ok("obj_space_update", review_native::enable())
+                .await;
+            assert_eq!(changed["settings"]["review"]["mode"], "required");
+            assert_eq!(self.store.all(REVIEW_MARKER, &[]).await.unwrap().len(), 1);
+        }
+
+        async fn grant(&self, parent: &Value) -> (Value, mpsc::UnboundedReceiver<Value>) {
+            let grant = self
+                .client
+                .ok(
+                    "grant",
+                    json!({"under":"lead","objective":{"item":parent,"kind":"issue"}}),
+                )
+                .await;
+            let (send, frames) = mpsc::unbounded_channel();
+            let mut core = self.client.shared.lock().await;
+            let conn = self.client.conn;
+            core.state.connections.get_mut(&conn).unwrap().events = Some(send);
+            core.obj.watch.insert(conn, Watch::All);
+            (grant["token"].clone(), frames)
+        }
+
+        async fn claim(&self, token: &Value) -> Result<Value, RpcError> {
+            let conn = self.client.shared.lock().await.state.connect();
+            let claim = json!({
+                "handle":"worker","harness":"codex","grant":token,"cwd":"/work",
+                "process":"pid:999999:worker","lineage":["pid:999999:worker"]
+            });
+            self.client
+                .call_as(conn, "hello", json!({"protocol":"scp/1","claim":claim}))
+                .await
+        }
+
+        async fn rows(&self, sql: &str) -> Vec<Row> {
+            self.store.all(sql, &[]).await.expect(sql)
+        }
+
+        async fn history(&self) -> [Vec<Row>; 2] {
+            [
+                self.rows("SELECT * FROM obj_items ORDER BY id").await,
+                self.rows("SELECT * FROM obj_events ORDER BY seq").await,
+            ]
+        }
+
+        async fn worker(&self, reply: &Value) -> Row {
+            let id = reply["endpoint"]["id"].as_str().unwrap();
+            let grants = self.rows("SELECT used_by, under FROM grants").await;
+            assert_eq!(grants.len(), 1);
+            assert_eq!(text(&grants[0], "used_by"), Some(id));
+            let mut rows = self
+                .rows("SELECT * FROM endpoints WHERE handle = 'worker'")
+                .await;
+            assert_eq!(rows.len(), 1);
+            let worker = rows.pop().unwrap();
+            assert_eq!(text(&worker, "id"), Some(id));
+            assert_eq!(text(&worker, "parent_ep"), text(&grants[0], "under"));
+            worker
+        }
+
+        async fn claim_unmapped(&self, parent: &Value) {
+            let (token, frames) = self.grant(parent).await;
+            let before = self.history().await;
+            let reply = self.claim(&token).await.unwrap();
+            let worker = self.worker(&reply).await;
+            assert_eq!(text(&worker, "objective"), None);
+            assert_eq!(self.history().await, before);
+            assert!(frames.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn unmarked_home_commits_the_claim_after_an_endpoint_write_failure() {
+        let home = Home::new().await;
+        home.store.arm(Some(ASSIGN));
+        home.claim_unmapped(&home.project).await;
+        assert_eq!(home.store.hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn only_a_failed_mapping_in_a_review_writer_needs_the_marker() {
+        let home = Home::new().await;
+        let (token, _) = home.grant(&json!("local/alpha/ALP-999")).await;
+        let reply = home.claim(&token).await.unwrap();
+        let id = reply["endpoint"]["id"].as_str().unwrap();
+        let mut grant = home.rows("SELECT * FROM grants").await.pop().unwrap();
+        let core = home.client.shared.lock().await;
+        let tx = core.obj_directory();
+        home.store
+            .arm(Some("SELECT 1 FROM obj_review_policy WHERE space = ''"));
+        tx.run(core.obj_map_in_tx(&grant, id)).await.unwrap();
+        assert_eq!(home.store.hits.load(Ordering::SeqCst), 0);
+
+        let spec = json!({"item":home.project,"kind":"issue"});
+        grant.insert("objective".into(), SqlValue::Text(spec.to_string()));
+        *home.store.once.lock().unwrap() = Some((ASSIGN, SqlValue::Text(id.into())));
+        let result = tx.run(core.obj_map_in_tx(&grant, id)).await;
+        let hits = if cfg!(feature = "turso") {
+            result.unwrap();
+            1
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable);
+            2
+        };
+        assert_eq!(home.store.hits.load(Ordering::SeqCst), hits);
+        tx.run(core.obj_map_in_tx(&grant, id)).await.unwrap();
+        assert!(text(&core.must_endpoint(id).await.unwrap(), "objective").is_some());
+        assert_eq!(home.store.hits.load(Ordering::SeqCst), hits);
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn required_home_commits_the_claim_for_a_missing_item() {
+        let home = Home::new().await;
+        home.require_review().await;
+        home.claim_unmapped(&json!("local/alpha/ALP-999")).await;
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn required_home_commits_the_claim_without_a_child_of_a_completed_project() {
+        let home = Home::new().await;
+        let done = home
+            .client
+            .ok(
+                "obj_update",
+                json!({"item":home.project,"set":{"status":"completed"}}),
+            )
+            .await;
+        assert_eq!(done["state_category"], "completed");
+        home.require_review().await;
+        home.client
+            .refused(
+                "obj_create",
+                json!({"parent":home.project,"kind":"issue","title":"Child"}),
+                "reopen_first",
+            )
+            .await;
+        home.claim_unmapped(&home.project).await;
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn required_home_rolls_back_the_claim_and_retries_the_same_grant() {
+        let home = Home::new().await;
+        home.require_review().await;
+        check_rollback_and_retry(&home).await;
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn disabling_review_keeps_the_claim_rollback_rule() {
+        let home = Home::new().await;
+        home.require_review().await;
+        let changed = home
+            .client
+            .ok(
+                "obj_space_update",
+                json!({"space":"alpha","reason":"Finish with one human",
+                       "set":{"settings":{"review":{"mode":"none"}}}}),
+            )
+            .await;
+        assert_eq!(changed["settings"]["review"]["mode"], "none");
+        assert_eq!(home.rows(REVIEW_MARKER).await.len(), 1);
+        check_rollback_and_retry(&home).await;
+    }
+
+    #[cfg(not(feature = "turso"))]
+    async fn check_rollback_and_retry(home: &Home) {
+        let (token, mut frames) = home.grant(&home.project).await;
+        let before = home.history().await;
+        let grants = home.rows("SELECT * FROM grants").await;
+        assert_eq!(grants.len(), 1);
+        assert_eq!(text(&grants[0], "used_by"), None);
+        home.store.arm(Some(ASSIGN));
+        let error = home.claim(&token).await.unwrap_err();
+        home.store.arm(None);
+        assert_eq!(error.code, -32603);
+        assert_eq!(home.store.hits.load(Ordering::SeqCst), 1);
+        assert!(
+            home.rows("SELECT id FROM endpoints WHERE handle = 'worker'")
+                .await
+                .is_empty()
+        );
+        assert_eq!(home.rows("SELECT * FROM grants").await, grants);
+        assert_eq!(home.history().await, before);
+        assert!(frames.is_empty());
+
+        let reply = home.claim(&token).await.unwrap();
+        let worker = home.worker(&reply).await;
+        let mapped = crate::grants::json_column(&worker, "objective", Value::Null);
+        let children = home
+            .rows("SELECT id, parent, agent FROM obj_items WHERE kind = 'issue'")
+            .await;
+        assert_eq!(children.len(), 1);
+        assert_eq!(text(&children[0], "id"), mapped["item"].as_str());
+        assert_eq!(text(&children[0], "parent"), home.project.as_str());
+        assert_eq!(text(&children[0], "agent"), text(&worker, "id"));
+        assert_eq!(frames.try_recv().unwrap()["method"], "obj");
+    }
 }
 
 #[tokio::test]
