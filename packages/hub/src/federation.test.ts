@@ -408,9 +408,8 @@ describe("across machines", () => {
     const local = broker.claim({ handle: "chat-abcdef" })
     hub.mirror("laptop", [view("local/chat-abcdef")])
     const human = hub.claimHuman(false)
-    const sent = hub.send(human.id, { to: "laptop/chat-abcdef", body: "a turn", thread: "chat:chat_1" })
     const tag = { space: "ada/scp", item: "obj_1", seq: 3, type: "chat", chat: "chat_1" }
-    hub.objTag(sent.id, null, tag)
+    const sent = hub.send(human.id, { to: "laptop/chat-abcdef", body: "a turn", thread: "chat:chat_1" }, { obj: { via: null, obj: tag } })
     broker.admit(local.endpoint.id, delivered(hub, sent.deliveries[0]!.seq))
     const plain = hub.send(human.id, { to: "laptop/chat-abcdef", body: "plain", thread: "chat:chat_1" })
     broker.admit(local.endpoint.id, delivered(hub, plain.deliveries[0]!.seq))
