@@ -195,6 +195,82 @@ fn send(reader: &mut BufReader<UnixStream>, value: Value) {
 }
 
 #[test]
+fn codex_trust_is_on_user_install_stdout_and_status_stderr() {
+    let temp = Temp::new();
+    let root = temp.0.canonicalize().unwrap();
+    let bin = root.join("codex");
+    fs::write(
+        &bin,
+        include_str!("../../scp-cli/tests/fixtures/codex-trust.sh"),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.join("mode"), "install\n").unwrap();
+    let run = |args: &[&str]| {
+        let mut command = temp.swarm(args);
+        command
+            .current_dir(&root)
+            .env("HOME", &root)
+            .env("PATH", &root);
+        let result = output(command);
+        assert!(result.status.success(), "{}", text(&result.stderr));
+        result
+    };
+    let install = run(&[
+        "hooks", "install", "--harness", "codex", "--scope", "user", "--write",
+    ]);
+    assert!(install.stderr.is_empty());
+    let stdout = text(&install.stdout);
+    let warning = &stdout[stdout.find("! Codex has disabled").unwrap()..];
+    assert!(
+        warning.contains("! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit")
+    );
+    let project = run(&["hooks", "install", "--harness", "codex", "--print"]);
+    assert!(!text(&project.stdout).contains("! Codex"));
+    assert!(!root.join("r/codex-trust.json").exists());
+
+    fs::create_dir_all(root.join("r")).unwrap();
+    fs::set_permissions(root.join("r"), fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = UnixListener::bind(root.join("r/relay.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        for method in ["receipts", "snapshot", "snapshot"] {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(6)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            assert_eq!(line(&mut reader)["method"], "hello");
+            send(
+                &mut reader,
+                json!({"id":1,"result":{"broker":{},"endpoint":{"kind":"human"}}}),
+            );
+            assert_eq!(line(&mut reader)["method"], method);
+            let result = if method == "receipts" {
+                json!({"id":"msg_1","recipients":[]})
+            } else {
+                json!({"endpoints":[]})
+            };
+            send(&mut reader, json!({"id":2,"result":result}));
+        }
+    });
+    let receipt = run(&["status", "msg_1", "--json"]);
+    assert!(receipt.stderr.is_empty());
+    assert!(!root.join("r/codex-trust.json").exists());
+    for _ in 0..2 {
+        let status = run(&["status", "--all", "--json"]);
+        let snapshot: Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(
+            snapshot,
+            json!({"endpoints":[],"mcp":{"mode":"all","mounts":[]}})
+        );
+        assert_eq!(text(&status.stderr), warning);
+    }
+    server.join().unwrap();
+    let starts = fs::read_to_string(root.join("starts")).unwrap();
+    assert_eq!(starts.lines().count(), 2);
+}
+
+#[test]
 fn a_routed_hook_serves_the_routers_parent() {
     let temp = Temp::new();
     fs::create_dir(temp.0.join("r")).unwrap();

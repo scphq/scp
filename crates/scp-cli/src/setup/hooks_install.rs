@@ -792,9 +792,13 @@ pub fn hooks(call: &Call) -> Done {
         block_stop: parsed.on("block-stop-on-unread"),
         push_wait,
     };
-    install_hooks(&options, call.env, &safe_cwd(), now_s(), &mut |line| {
-        out(&line)
-    })?;
+    let cwd = safe_cwd();
+    install_hooks(&options, call.env, &cwd, now_s(), &mut |line| out(&line))?;
+    if options.harness.as_deref() == Some("codex") && options.scope.as_deref() == Some("user") {
+        for line in super::codex_trust::installed_lines(call.env, &cwd, false) {
+            out(&line);
+        }
+    }
     Ok(0)
 }
 

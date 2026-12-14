@@ -419,6 +419,40 @@ fn setup_command(
     assert_eq!(case["stderr"], stderr.into_inner(), "{name} {mode}");
 }
 
+#[test]
+fn codex_trust_matches_on_write_plan_and_no_op_write() {
+    let g = goldens();
+    let now_s = g["now"].as_i64().unwrap() / 1000;
+    let root = scratch();
+    let home = root.to_str().unwrap();
+    let env = setup_env(home);
+    executable(home, "swarm", "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
+    executable(home, "codex", include_str!("fixtures/codex-trust.sh"));
+    std::fs::create_dir(root.join(".codex")).unwrap();
+    std::fs::write(
+        mcp_file("codex", &env),
+        format!(
+            "[features]\nhooks = false\n[mcp_servers.scp]\ncommand = \"{home}/swarm\"\nargs = [\"mcp\", \"--harness\", \"codex\"]\n"
+        ),
+    )
+    .unwrap();
+    for case in g["codexTrust"].as_array().unwrap() {
+        let mode = if case["mode"] == "unsupported" {
+            "unsupported\n"
+        } else {
+            "setup\n"
+        };
+        std::fs::write(root.join("mode"), mode).unwrap();
+        let options = SetupOptions {
+            harness: Some("codex".into()),
+            write: case["mode"] != "plan",
+            ..SetupOptions::default()
+        };
+        setup_command(&env, home, now_s, "codex trust", case, options);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn agy_run(env: &Env, home: &str, now_s: i64, name: &Value, case: &Value) {
     let mode = match case["mode"].as_str().unwrap() {
         "write" => AgyRules::Write,
@@ -524,11 +558,8 @@ fn codex_setup_plans_hooks_and_manifests_match() {
         let home = root.to_str().unwrap();
         let env = setup_env(home);
         executable(home, "swarm", "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
-        executable(
-            home,
-            "codex",
-            "#!/bin/sh\necho \"scp $HOME/swarm mcp --harness codex\"\n",
-        );
+        executable(home, "codex", include_str!("fixtures/codex-trust.sh"));
+        std::fs::write(root.join("mode"), "trusted-setup\n").unwrap();
         let mcp = mcp_file("codex", &env);
         std::fs::create_dir_all(Path::new(&mcp).parent().unwrap()).unwrap();
         std::fs::write(

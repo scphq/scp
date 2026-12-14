@@ -547,6 +547,12 @@ pub fn relay_setup_with_output(
                 }
             }
         }
+        if !options.write
+            && *harness == "codex"
+            && let Some(target) = plan.hooks.get(harness)
+        {
+            super::codex_trust::setup(&env, &found[harness], target, print);
+        }
         if options.undo && mine.is_empty() {
             out("  nothing setup added");
         }
@@ -713,6 +719,9 @@ pub fn relay_setup_with_output(
                 in_place,
                 &format!("{harness} hooks: {status} in {}", target.file),
             );
+            if *harness == "codex" {
+                super::codex_trust::setup(&env, cli, target, print);
+            }
             if *harness == "claude" && in_place {
                 cache_claude_version(cli, &env, &run_neutral);
             }

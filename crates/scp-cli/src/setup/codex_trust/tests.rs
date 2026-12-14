@@ -1,0 +1,430 @@
+use super::*;
+use crate::setup::command::{SetupOptions, relay_setup_with_output};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SERVER: &str = include_str!("../../../tests/fixtures/codex-trust.sh");
+const HOOKS: &str = r#"{"hooks":{
+    "Stop":[{"hooks":[{"command":"echo swarm hook codex"}]},
+            {"hooks":[{"command":"echo swarm hook codex"},{"command":"swarm hook codex"}]}],
+    "UserPromptSubmit":[{"hooks":[{"command":"swarm hook codex"}]}]
+}}"#;
+
+struct Fixture {
+    root: Scratch,
+    env: Env,
+    home: String,
+    file: String,
+    config: String,
+    bin: String,
+}
+
+fn executable(path: &str, script: &str) {
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn fixture(mode: &str) -> Fixture {
+    let base = join(&[&std::env::temp_dir().to_string_lossy(), "probe-"]);
+    let root = Scratch(real(&make_temp_dir(&base).unwrap()).unwrap());
+    let home = join(&[&root.0, "codex-home"]);
+    fs::create_dir(&home).unwrap();
+    let env = Env::from([
+        ("HOME".into(), root.0.clone()),
+        ("PATH".into(), root.0.clone()),
+        ("CODEX_HOME".into(), home.clone()),
+        ("XDG_STATE_HOME".into(), join(&[&root.0, "state"])),
+        ("SCP_NATIVE".into(), "0".into()),
+        ("SCP_ENGINE".into(), "ts".into()),
+        ("CODEX_THREAD_ID".into(), "omitted".into()),
+        ("OPENAI_API_KEY".into(), "omitted".into()),
+    ]);
+    let file = join(&[&home, "hooks.json"]);
+    let config = join(&[&home, "config.toml"]);
+    let bin = join(&[&root.0, "codex"]);
+    fs::write(&file, HOOKS).unwrap();
+    fs::write(
+        &config,
+        format!(
+            r#"model = "omitted"
+[features]
+hooks = true
+[plugins.example]
+enabled = true
+[mcp_servers.example]
+command = "omitted"
+[hooks.state."{file}:stop:1:1"]
+enabled = true
+trusted_hash = "saved"
+extra = "omitted"
+[hooks.state."/other/hooks.json:stop:1:1"]
+enabled = false
+[hooks.state."{file}:user_prompt_submit:0:0"]
+trusted_hash = "prompt"
+"#
+        ),
+    )
+    .unwrap();
+    executable(&bin, SERVER);
+    fs::write(join(&[&root.0, "mode"]), format!("{mode}\n")).unwrap();
+    Fixture {
+        root,
+        env,
+        home,
+        file,
+        config,
+        bin,
+    }
+}
+
+impl Fixture {
+    fn path(&self, name: &str) -> String {
+        join(&[&self.root.0, name])
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.path(name)).unwrap()
+    }
+
+    fn starts(&self) -> usize {
+        fs::read_to_string(self.path("starts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    fn snapshot(&self) -> Vec<(String, SystemTime, Vec<u8>)> {
+        let mut files: Vec<_> = fs::read_dir(&self.home)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let time = fs::metadata(&path).unwrap().modified().unwrap();
+                (
+                    path.to_string_lossy().into_owned(),
+                    time,
+                    fs::read(path).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn probe(&self) -> Probe<Vec<Hook>> {
+        check(&self.env, &self.file, &self.bin, &[], false, &mut false)
+    }
+
+    fn lines(&self, cached: bool) -> Vec<String> {
+        installed_lines(&self.env, &self.root.0, cached)
+    }
+
+    fn assert_clean(&self) {
+        let home = self.read("dirs");
+        assert!(!Path::new(home.lines().next().unwrap()).exists());
+        let pid: i32 = self.read("starts").lines().last().unwrap().parse().unwrap();
+        // SAFETY: signal zero tests for a live process without sending a signal.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+}
+
+#[test]
+fn isolated_inventory_preserves_user_slots_and_only_copies_saved_state() {
+    let f = fixture("trusted");
+    let before = f.snapshot();
+    let hooks = f.probe().unwrap();
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(hooks[0].event, "Stop");
+    assert_eq!(hooks[0].key, format!("{}:stop:1:1", f.file));
+    assert_eq!(hooks[1].event, "UserPromptSubmit");
+    assert_eq!(hooks[1].key, format!("{}:user_prompt_submit:0:0", f.file));
+    assert!(hooks.iter().all(|hook| hook.status == "trusted"));
+    let dirs = f.read("dirs");
+    let dirs: Vec<_> = dirs.lines().collect();
+    let home = dirs[0];
+    assert_ne!(home, f.root.0);
+    for (i, name) in ["work", ".codex", ".config", ".data", ".state", ".cache"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(dirs[i + 1], format!("{home}/{name}"));
+    }
+    let requests: Vec<Value> = f
+        .read("requests")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            json!({"method":"initialize","id":1,"params":{
+                "clientInfo":{"name":"swarm","version":"1"}
+            }}),
+            json!({"method":"initialized"}),
+            json!({"method":"hooks/list","id":2,"params":{"cwds":[dirs[1]]}}),
+        ]
+    );
+    assert_eq!(f.read("copy"), HOOKS);
+    let config = read_toml(&f.path("config")).unwrap().unwrap().to_value();
+    let scratch = format!("{home}/.codex/hooks.json");
+    assert_eq!(
+        config,
+        json!({"hooks":{"state":{
+            (format!("{scratch}:stop:1:1")): {"enabled":true, "trusted_hash":"saved"},
+            (format!("{scratch}:user_prompt_submit:0:0")): {"trusted_hash":"prompt"}
+        }}})
+    );
+    f.assert_clean();
+    assert!(f.lines(false).is_empty());
+    assert_eq!(f.snapshot(), before);
+}
+
+#[test]
+fn modified_and_untrusted_follow_file_order_and_disabled_is_separate_from_managed() {
+    let f = fixture("mixed");
+    assert_eq!(
+        f.lines(false),
+        [
+            format!(
+                "! Codex is skipping the swarm hooks for Stop, UserPromptSubmit in {}: they are not trusted.",
+                f.file
+            ),
+            "Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).".to_owned()
+        ]
+    );
+    let f = fixture("disabled");
+    fs::write(
+        &f.config,
+        format!(
+            "[features]\nhooks = false\n[hooks.state.\"{}:user_prompt_submit:0:0\"]\nenabled = false\n",
+            f.file
+        ),
+    )
+    .unwrap();
+    let hooks = f.probe().unwrap();
+    assert_eq!(hooks[0].status, "managed");
+    assert_eq!(hooks[1].status, "disabled");
+    assert_eq!(
+        f.lines(false),
+        [
+            "! Codex hooks are disabled by features.hooks = false in config.toml.".to_owned(),
+            format!(
+                "! Codex has disabled the swarm hooks for UserPromptSubmit in {}.",
+                f.file
+            )
+        ]
+    );
+    assert!(f.read("config").contains("enabled = false"));
+    assert!(!f.read("config").contains("features"));
+}
+
+#[test]
+fn missing_binary_bad_config_ambiguous_paths_and_foreign_hooks_never_start_codex() {
+    let f = fixture("trusted");
+    assert_eq!(
+        check(&f.env, &f.file, &f.path("missing"), &[], false, &mut false).err(),
+        Some("codex not found")
+    );
+    fs::write(&f.config, "[").unwrap();
+    assert_eq!(f.probe().err(), Some("could not parse config.toml"));
+    assert!(f.lines(true).is_empty());
+    for bad in [
+        "state = false",
+        "state.\"<slot>\".enabled = 1",
+        "state.\"<slot>\".trusted_hash = false",
+    ] {
+        let state = bad.replace("<slot>", &format!("{}:stop:1:1", f.file));
+        fs::write(&f.config, format!("[hooks]\n{state}")).unwrap();
+        assert_eq!(f.probe().err(), Some(INVALID));
+    }
+    fs::write(
+        &f.config,
+        format!("[hooks.state.\"{}/./hooks.json:stop:1:1\"]", f.home),
+    )
+    .unwrap();
+    assert_eq!(f.probe().err(), Some(AMBIGUOUS));
+    symlink(&f.home, f.path("alias")).unwrap();
+    let alias = f.path("alias/hooks.json");
+    assert_eq!(
+        check(&f.env, &alias, &f.bin, &[], false, &mut false).err(),
+        Some(AMBIGUOUS)
+    );
+    fs::write(&f.file, HOOKS.replace("swarm", "myswarm")).unwrap();
+    assert!(f.lines(false).is_empty());
+    fs::remove_file(&f.file).unwrap();
+    assert!(f.lines(false).is_empty());
+    assert_eq!(f.starts(), 0);
+}
+
+#[test]
+fn rejects_rpc_errors_and_unmatched_inventories_and_removes_scratch() {
+    let problems = "Codex reported problems loading hooks";
+    for (mode, reason) in [
+        ("unsupported", "hooks/list failed or is unsupported"),
+        ("init", "Codex initialization failed"),
+        ("exit", "Codex exited before replying"),
+        ("json", MALFORMED),
+        ("shape", MALFORMED),
+        ("id", MALFORMED),
+        ("oversize", "Codex reply too large"),
+        ("missing", MISMATCH),
+        ("duplicate", MALFORMED),
+        ("event", MISMATCH),
+        ("source", MISMATCH),
+        ("command", MISMATCH),
+        ("unknown", MALFORMED),
+        ("warnings", problems),
+        ("errors", problems),
+    ] {
+        let f = fixture(mode);
+        let before = f.snapshot();
+        assert_eq!(f.probe().err(), Some(reason), "{mode}");
+        f.assert_clean();
+        assert_eq!(f.snapshot(), before, "{mode}");
+    }
+}
+
+#[test]
+fn deadline_reaps_a_stuck_server_and_removes_scratch() {
+    let f = fixture("timeout");
+    let before = f.snapshot();
+    let start = Instant::now();
+    assert_eq!(f.probe().err(), Some(TIMEOUT));
+    assert!((Duration::from_secs(5)..Duration::from_secs(7)).contains(&start.elapsed()));
+    f.assert_clean();
+    assert_eq!(f.snapshot(), before);
+}
+
+#[test]
+fn status_retries_failures_and_never_caches_in_the_codex_home() {
+    let f = fixture("unsupported");
+    assert!(f.lines(true).is_empty());
+    assert!(f.lines(true).is_empty());
+    assert_eq!(f.starts(), 2);
+    assert!(!exists(&f.path("state/scp/codex-trust.json")));
+
+    let mut f = fixture("trusted");
+    let before = f.snapshot();
+    f.env.insert("SCP_DIR".into(), f.home.clone());
+    assert!(f.lines(true).is_empty());
+    assert_eq!(f.snapshot(), before);
+}
+
+fn set_time(path: &str, time: SystemTime) {
+    fs::File::open(path).unwrap().set_modified(time).unwrap();
+}
+
+#[test]
+fn status_shares_the_js_cache_format_and_invalidates_each_key_input() {
+    let mut f = fixture("mixed");
+    let time = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+    for path in [&f.file, &f.config, &f.bin] {
+        set_time(path, time);
+    }
+    let before = f.snapshot();
+    let lines = f.lines(true);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(f.lines(true), lines);
+    assert_eq!(f.starts(), 1);
+    assert_eq!(f.snapshot(), before);
+    let cache = f.path("state/scp/codex-trust.json");
+    assert_eq!(fs::metadata(&cache).unwrap().mode() & 0o777, 0o600);
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
+    let stamp = |path: &str| json!([fs::metadata(path).unwrap().len(), 1_700_000_000_123.456_8]);
+    let key = json!([f.file, stamp(&f.file), stamp(&f.config), f.bin, stamp(&f.bin)]);
+    assert_eq!(
+        saved,
+        json!({"key": key.to_string(), "hooks": [
+            {"event":"Stop","key":format!("{}:stop:1:1", f.file),"status":"modified"},
+            {"event":"UserPromptSubmit","key":format!("{}:user_prompt_submit:0:0", f.file),"status":"untrusted"}
+        ]})
+    );
+    fs::write(&cache, "{").unwrap();
+    assert_eq!(f.lines(true), lines);
+    assert_eq!(f.starts(), 2);
+
+    let mut calls = 2;
+    for path in [&f.file, &f.config, &f.bin] {
+        let earlier = time - Duration::from_secs(10);
+        set_time(path, earlier);
+        assert_eq!(f.lines(true), lines);
+        calls += 1;
+        assert_eq!(f.starts(), calls, "mtime of {path}");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"\n")
+            .unwrap();
+        set_time(path, earlier);
+        assert_eq!(f.lines(true), lines);
+        calls += 1;
+        assert_eq!(f.starts(), calls, "size of {path}");
+    }
+    fs::remove_file(&f.config).unwrap();
+    assert_eq!(f.lines(true), lines);
+    assert_eq!(f.lines(true), lines);
+    calls += 1;
+    assert_eq!(f.starts(), calls);
+
+    let next = f.path("next");
+    fs::rename(&f.bin, &next).unwrap();
+    symlink(&next, &f.bin).unwrap();
+    assert_eq!(f.lines(true), lines);
+    assert_eq!(f.lines(true), lines);
+    calls += 1;
+    assert_eq!(f.starts(), calls, "resolved binary path");
+
+    let new_home = f.path("other-home");
+    fs::rename(&f.home, &new_home).unwrap();
+    f.env.insert("CODEX_HOME".into(), new_home.clone());
+    let moved = f.lines(true);
+    assert!(moved[0].contains(&new_home));
+    assert_eq!(f.lines(true), moved);
+    calls += 1;
+    assert_eq!(f.starts(), calls, "hooks path");
+    assert_eq!(f.lines(false), moved);
+    calls += 1;
+    assert_eq!(f.starts(), calls, "fresh install check");
+
+    f.env.insert("SCP_DIR".into(), f.path("broker"));
+    assert_eq!(f.lines(true), moved);
+    assert!(exists(&f.path("broker/codex-trust.json")));
+    assert_eq!(f.starts(), calls + 1);
+}
+
+#[test]
+fn setup_probes_fresh_and_skips_undo_no_hooks_and_undetected_codex() {
+    let f = fixture("mixed");
+    executable(&f.path("swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
+    assert_eq!(f.lines(true).len(), 2);
+    let run = |undo, no_hooks| {
+        let options = SetupOptions {
+            harness: Some("codex".into()),
+            undo,
+            no_hooks,
+            ..SetupOptions::default()
+        };
+        let output = std::cell::RefCell::new(Vec::new());
+        let code = relay_setup_with_output(
+            &options,
+            f.env.clone(),
+            &f.root.0,
+            0,
+            &|line| output.borrow_mut().push(line.to_owned()),
+            &|_| {},
+        );
+        assert_eq!(code, Ok(0));
+        output.into_inner().join("\n")
+    };
+    assert!(
+        run(false, false).contains("! Codex is skipping the swarm hooks for Stop, UserPromptSubmit")
+    );
+    assert!(!run(true, false).contains("! Codex"));
+    assert!(!run(false, true).contains("! Codex"));
+    fs::remove_file(&f.bin).unwrap();
+    assert!(!run(false, false).contains("! Codex"));
+    assert!(f.lines(false).is_empty());
+    assert_eq!(f.starts(), 2);
+}

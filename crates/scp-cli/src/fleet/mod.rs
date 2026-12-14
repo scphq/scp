@@ -5,7 +5,7 @@ pub mod mounts;
 pub mod view;
 
 use crate::open::Opened;
-use crate::term::{note, out};
+use crate::term::{err, note, out};
 use crate::{Call, Done, Fail, Run, Verb, usage};
 use json::Json;
 use scp_core::protocol::CLI_NAME;
@@ -509,6 +509,10 @@ fn status<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
                 .into_iter()
                 .map(|line| format!("! {line}")),
         );
+        let cwd = scp_mcp::identity::safe_cwd();
+        for line in crate::setup::codex_trust::installed_lines(call.env, &cwd, true) {
+            err(&line);
+        }
         let mounted = mounts::mount_engines(call.env);
         if flags.on("json") {
             if let (Some(mut broker), Some(engine)) = (broker, engine) {
