@@ -378,6 +378,7 @@ const DAY_MS = 86_400_000
 const MIN_ALARM_MS = 60_000
 const REVALIDATE_RETRY_MS = 30_000
 const REVALIDATE_ERROR = "revalidate_error:"
+const GRANT_EXPIRED = "the token grant expired, reconnect"
 const DENIED = "denied:"
 const TOUCH_MS = 10_000
 /** how long the hub remembers an ended credential, well past the time an objectives call takes from its Worker's check to the hub */
@@ -1121,7 +1122,7 @@ export class RelayHub {
     for (const socket of [...this.deps.sockets()]) {
       const grant = socket.conn.grant
       if (grant.expiresAt <= now) {
-        this.kick(socket, "the token grant expired, reconnect", 4001)
+        this.kick(socket, GRANT_EXPIRED, 4001)
         continue
       }
       const key = JSON.stringify([grant.tokenId, grant.userId, grant.actorId, grant.expiresAt, grant.scoped, grant.role])
@@ -2617,10 +2618,10 @@ export class RelayHub {
   private checkBinding(socket: HubSocket, expiry = true): void {
     const { id, grant, role, machine, grantBinding } = socket.conn
     const { tokenId, actorId, userId, expiresAt } = grant
-    if (this.gone.has(id) || (expiry && expiresAt <= this.now()) || role === "new") throw new RelayError("unauthorized", "connection ended")
+    if (this.gone.has(id) || role === "new") throw new RelayError("unauthorized", "connection ended")
     if (role === "bridge" && !this.deps.sockets().some((s) => s.conn.id === id)) throw new RelayError("unauthorized", "the bridge was replaced")
-    if (!this.boundMachine(socket.conn)) return
     if (
+      this.boundMachine(socket.conn) &&
       !one(
         this.deps.sql,
         `SELECT 1 FROM machines WHERE name = ? AND token_id = ? AND actor_id IS ? AND user_id IS ?
@@ -2635,6 +2636,10 @@ export class RelayHub {
       )
     )
       throw new RelayError("unauthorized", "the machine binding changed")
+    if (expiry && expiresAt <= this.now()) {
+      this.kick(socket, GRANT_EXPIRED, 4001)
+      throw new RelayError("unavailable", GRANT_EXPIRED)
+    }
   }
 
   private objSession(socket: HubSocket, sender: string, handle?: string): () => void {

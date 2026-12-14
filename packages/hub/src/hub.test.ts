@@ -667,6 +667,16 @@ describe("auth and lifecycle", () => {
     expect(hub.nextAlarm()).toBe(clock.now + 86_400_000)
   })
 
+  test("a bridge request at grant expiry closes with 4001 before the alarm without a permanent refusal", async () => {
+    const { clock, connect, ok, rpc } = setup()
+    const socket = connect()
+    await ok(socket, "hello", { protocol: PROTOCOL, machine: "desk", bridge: true, objectives: true })
+    clock.now = socket.conn.grant.expiresAt
+    const reply = await rpc(socket, "mirror", { full: true, endpoints: [] })
+    expect(reply).toBeUndefined()
+    expect(socket.closedWith).toEqual({ code: 4001, reason: "the token grant expired, reconnect" })
+  })
+
   test("the alarm asks about every open grant before it waits on any, so the host can check them in one batch", async () => {
     const { hub, connect, ok } = setup()
     for (const [i, token] of ["tok_a", "tok_b", "tok_c"].entries())
