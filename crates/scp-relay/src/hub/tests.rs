@@ -992,12 +992,19 @@ async fn topic_drops(hub: &Hub, g: &Grant) -> Vec<Value> {
 #[tokio::test]
 async fn bridge_hello_without_prior_topics_keeps_mail_on_ten_reconnects() {
     let (hub, g, endpoint) = bridge_mail(false).await;
-    let queued = hub.store.deliveries(&g.user_id, &endpoint, 0).await.unwrap();
+    let queued = hub
+        .store
+        .deliveries(&g.user_id, &endpoint, 0)
+        .await
+        .unwrap();
     assert_eq!(queued.len(), 2);
     for _ in 0..10 {
         bridge(&hub, &g, "desk").await;
         assert_eq!(
-            hub.store.deliveries(&g.user_id, &endpoint, 0).await.unwrap(),
+            hub.store
+                .deliveries(&g.user_id, &endpoint, 0)
+                .await
+                .unwrap(),
             queued
         );
     }
@@ -1010,7 +1017,10 @@ async fn bridge_hello_drops_topic_mail_once_when_topics_stop() {
     let a = &g.user_id;
     let topic = hub.store.topic(a, "news").await.unwrap().unwrap();
     bridge_with_topics(&hub, &g, "desk", true).await;
-    assert_eq!(hub.store.deliveries(a, &endpoint, 0).await.unwrap().len(), 2);
+    assert_eq!(
+        hub.store.deliveries(a, &endpoint, 0).await.unwrap().len(),
+        2
+    );
     assert_eq!(hub.store.topic_subs(a, &topic.id).await.unwrap().len(), 1);
     assert!(topic_drops(&hub, &g).await.is_empty());
     for _ in 0..2 {

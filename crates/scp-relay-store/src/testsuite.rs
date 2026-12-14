@@ -2609,7 +2609,9 @@ async fn topics_suite(s: Arc<dyn RelayStore>) {
     s.hub_write(a, disable.clone()).await.unwrap();
     let left = s.deliveries(a, "s1", 0).await.unwrap();
     assert_eq!(
-        left.iter().map(|d| d.message_id.as_str()).collect::<Vec<_>>(),
+        left.iter()
+            .map(|d| d.message_id.as_str())
+            .collect::<Vec<_>>(),
         ["read", "ask", "tagged", "virtual", "nested", "direct"]
     );
     let published = s.message_deliveries(a, "published").await.unwrap();
