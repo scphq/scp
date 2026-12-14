@@ -298,6 +298,105 @@ async fn hook_exit_checks_pid_existence_without_comparing_start_keys() {
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
 }
 
+#[tokio::test]
+async fn a_wake_ticket_carries_the_background_session_from_the_shim_or_its_earlier_start() {
+    use scp_broker::core::{now_ms, text};
+    use scp_core::protocol::ErrorCode;
+
+    for (origin, early_start) in [(false, false), (true, false), (false, true)] {
+        let (mut core, dir) = fixture().await;
+        let (lead, _) = hello(&mut core, json!({"claim":{"handle":"lead"}})).await;
+        let grant = call(&mut core, lead, "grant", json!({"name":"w1"})).await;
+        let (old, worker) = hello(
+            &mut core,
+            json!({"claim":{"handle":"w1","harness":"claude-code","grant":grant["token"],
+                "process":"pid:4194304:old","session":"before","harness_session":"before"}}),
+        )
+        .await;
+        let id = worker["endpoint"]["id"].as_str().unwrap();
+        call(
+            &mut core,
+            old,
+            "event",
+            json!({"kind":"tool","session_id":"before","transcript_path":"/work/before.jsonl"}),
+        )
+        .await;
+        let record = json!({"via":"claude-bg","harness":"claude-code","session":"before",
+            "cwd":"/work","argv":["claude","--bg","--resume","before"]});
+        core.broker_hibernate(id, "claude-bg", Some(&record.to_string()))
+            .await
+            .unwrap();
+        core.disconnect(old).await;
+        call(
+            &mut core,
+            lead,
+            "send",
+            json!({"to":"w1","body":"while stopped"}),
+        )
+        .await;
+        let job = core.wake_due(id, now_ms()).await.unwrap().unwrap();
+        let hook = json!({"transient":true,"claim":{"handle":"claude-app","harness":"claude-code",
+            "process":process(),"session":process(),"harness_session":"after"}});
+        let (first, fresh) = hello(&mut core, hook.clone()).await;
+        let temp = fresh["endpoint"]["id"].as_str().unwrap();
+        assert_ne!(temp, id);
+        let mut shim = json!({"claim":{"handle":"w1","harness":"claude-code","grant":grant["token"],
+            "process":process(),"session":process(),"ticket":scp_broker::claims::token("kwt")}});
+        if origin {
+            shim["claim"]["harness_origin"] = json!("before");
+        }
+        if early_start {
+            call(
+                &mut core,
+                first,
+                "event",
+                json!({"kind":"session_start","summary":"resume","session_id":"after",
+                    "transcript_path":"/work/after.jsonl"}),
+            )
+            .await;
+        } else {
+            shim["claim"]["harness_session"] = json!("after");
+        }
+        let error = hello_error(&mut core, shim.clone()).await;
+        assert_eq!(error.data.unwrap().code, ErrorCode::Unauthorized);
+        let row = core.must_endpoint(id).await.unwrap();
+        assert_eq!(text(&row, "harness_session"), Some("before"));
+        assert_eq!(text(&row, "harness_transcript"), Some("/work/before.jsonl"));
+
+        shim["claim"]["ticket"] = json!(job.ticket.expect("wake ticket"));
+        let (conn, back) = hello(&mut core, shim).await;
+        assert_eq!(back["endpoint"]["id"], id);
+        assert_eq!(back["endpoint"]["address"], "local/w1");
+        assert_eq!(back["endpoint"]["parent"], "local/lead");
+        let row = core.must_endpoint(id).await.unwrap();
+        assert_eq!(text(&row, "harness_session"), Some("after"));
+        assert_eq!(
+            text(&row, "harness_transcript"),
+            early_start.then_some("/work/after.jsonl")
+        );
+        let released = core.must_endpoint(temp).await.unwrap();
+        assert_eq!(text(&released, "harness_session"), None);
+        assert_eq!(text(&released, "harness_transcript"), None);
+        let (next, joined) = hello(&mut core, hook).await;
+        assert_eq!(joined["endpoint"]["id"], id);
+        call(
+            &mut core,
+            next,
+            "event",
+            json!({"kind":"tool","session_id":"after"}),
+        )
+        .await;
+        let row = core.must_endpoint(id).await.unwrap();
+        assert_eq!(text(&row, "harness_session"), Some("after"));
+        assert_eq!(
+            call(&mut core, conn, "inbox", json!({})).await["messages"][0]["body"]["text"],
+            "while stopped"
+        );
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+}
+
 async fn handoff_origin(core: &mut Core) -> (u64, Value) {
     let (conn, origin) = hello(
         core,

@@ -202,6 +202,66 @@ describe("a background session the harness daemon runs", () => {
       expect(local(core)).toEqual(["local/lead", "local/w1"])
     })
 
+  for (const reported of [false, true]) {
+    test(`a ticket carries an earlier resume and its transcript when the shim ${reported ? "reports" : "omits"} the new id`, () => {
+      const { core, hook, shim, named, w1 } = stopped()
+      const ticket = core.wakeDue(w1.id)!.ticket!
+      const fresh = hook(13, { harness_session: S2 }).endpoint
+      expect(fresh.id).not.toBe(w1.id)
+      const transcript = `/work/${S2}.jsonl`
+      core.event(fresh.id, { kind: "session_start", summary: "resume", session_id: S2, transcript_path: transcript }, { transient: true, process: key(13) })
+      expect(shim(13, { ...named, ticket, ...(reported ? { harness_session: S2 } : {}) }).endpoint.id).toBe(w1.id)
+      expect(core.objLocalSource(w1.id)).toMatchObject({ session: S2, transcript })
+      expect(core.objLocalSource(fresh.id)).toMatchObject({ session: null, transcript: null })
+    })
+  }
+
+  test("a ticketed shim arriving first replaces the old id and drops its transcript only once", () => {
+    const { core, hook, shim, tool, named, w1, sql } = stopped()
+    sql.all("UPDATE endpoints SET harness_transcript = ? WHERE id = ?", `/work/${S}.jsonl`, w1.id)
+    const ticket = core.wakeDue(w1.id)!.ticket!
+    expect(shim(13, { ...named, ticket, harness_session: S2 }).endpoint.id).toBe(w1.id)
+    expect(core.objLocalSource(w1.id)).toMatchObject({ session: S2, transcript: null })
+    expect(hook(13, { harness_session: S }).endpoint.id).toBe(w1.id)
+    tool(w1.id, 13, S)
+    expect(core.objLocalSource(w1.id)).toMatchObject({ session: S2, transcript: null })
+  })
+
+  test("a ticketed shim takes no transcript from a hook that reported a different id", () => {
+    const { core, hook, shim, named, w1 } = stopped()
+    const ticket = core.wakeDue(w1.id)!.ticket!
+    const fresh = hook(13, { harness_session: "other" }).endpoint
+    core.event(fresh.id, { kind: "tool", session_id: "other", transcript_path: "/work/other.jsonl" }, { transient: true, process: key(13) })
+    expect(core.objLocalSource(fresh.id)).toMatchObject({ session: "other", transcript: "/work/other.jsonl" })
+    expect(shim(13, { ...named, ticket, harness_session: S2 }).endpoint.id).toBe(w1.id)
+    expect(core.objLocalSource(w1.id)).toMatchObject({ session: S2, transcript: null })
+  })
+
+  test("a wake ticket without a new id gives a later hook no right to change it", () => {
+    const { core, hook, shim, tool, named, w1 } = stopped()
+    const ticket = core.wakeDue(w1.id)!.ticket!
+    expect(shim(13, { ...named, ticket }).endpoint.id).toBe(w1.id)
+    expect(hook(13, { harness_session: S2 }).endpoint.id).toBe(w1.id)
+    tool(w1.id, 13, S2)
+    expect(core.objLocalSource(w1.id)?.session).toBe(S)
+  })
+
+  test("a wrong ticket or a return by origin alone cannot carry the new id to the named endpoint", () => {
+    const { core, hook, shim, tool, named, w1, sql } = stopped()
+    const transcript = `/work/${S}.jsonl`
+    sql.all("UPDATE endpoints SET harness_transcript = ? WHERE id = ?", transcript, w1.id)
+    expect(core.wakeDue(w1.id)?.ticket).toMatch(/^kwt_/)
+    const fresh = hook(13, { harness_session: S2 }).endpoint
+    const fork = { ...named, harness_session: S2, harness_origin: S }
+    expect(() => shim(13, { ...fork, ticket: `kwt_${"0".repeat(64)}` })).toThrow("unknown or spent")
+    expect(core.objLocalSource(w1.id)).toMatchObject({ session: S, transcript })
+    expect(hook(13, { harness_session: S2 }).endpoint.id).toBe(fresh.id)
+    expect(shim(13, fork).endpoint.id).toBe(w1.id)
+    expect(hook(13, { harness_session: S2 }).endpoint.id).toBe(w1.id)
+    tool(w1.id, 13, S2)
+    expect(core.objLocalSource(w1.id)).toMatchObject({ session: S, transcript })
+  })
+
   test("stopped under its default handle, a resume whose hooks walked to a suffix takes the handle back by its origin", () => {
     const ctx = setup()
     const { core, lead, hook, shim, tool, peer, dead, clock } = ctx

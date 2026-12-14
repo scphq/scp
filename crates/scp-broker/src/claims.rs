@@ -1361,6 +1361,36 @@ impl Core {
         if admitted && surfaced.is_none() && session.is_some() {
             session = fields.session.clone();
         }
+        if ticketed.is_some() && harness == "claude-code" {
+            let hooks = moved_hooks.as_ref();
+            let hook_session = hooks.and_then(|r| text(r, "harness_session"));
+            let transcript = hooks.and_then(|r| text(r, "harness_transcript"));
+            if let Some(reported) = fields.harness_session.as_deref().or(hook_session)
+                && !reported.is_empty()
+                && text(&row, "harness_session") != Some(reported)
+            {
+                self.store
+                    .all(
+                        "UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?",
+                        &[
+                            opt(Some(reported)),
+                            opt(transcript.filter(|_| hook_session == Some(reported))),
+                            opt(Some(id)),
+                        ],
+                    )
+                    .await?;
+            }
+            if let Some(hooks) = hooks
+                && transcript.is_some()
+            {
+                self.store
+                    .all(
+                        "UPDATE endpoints SET harness_transcript = NULL WHERE id = ?",
+                        &[opt(text(hooks, "id"))],
+                    )
+                    .await?;
+            }
+        }
         let mut moved = Vec::new();
         if let Some(hooks) = moved_hooks {
             moved = self

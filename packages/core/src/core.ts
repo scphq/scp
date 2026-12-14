@@ -1739,6 +1739,17 @@ export class RelayCore {
     let back: EndpointRow | undefined
     const hooksLeft = ticketed ? this.ticketHooks(ticketed, harness, fields) : undefined
     if (hooksLeft) ({ moved, stopBlocks } = this.leaveHooks(hooksLeft, ticketed!.id, scope.probe))
+    if (ticketed && harness === "claude-code") {
+      const reported = fields.harness_session ?? hooksLeft?.harness_session
+      if (reported && reported !== ticketed.harness_session)
+        this.sql.all(
+          `UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?`,
+          reported,
+          hooksLeft?.harness_session === reported ? hooksLeft.harness_transcript : null,
+          ticketed.id,
+        )
+      if (hooksLeft?.harness_transcript) this.sql.all(`UPDATE endpoints SET harness_transcript = NULL WHERE id = ?`, hooksLeft.id)
+    }
     const pair = attempt && !transient && attempt.before.length >= 2 ? this.sessionPairBefore(attempt) : undefined
     const direct = pair && pair.hook.id === row?.id && pair.key === fields.session ? pair : undefined
     const open = !row || presenceOf(row, now) === "offline"
