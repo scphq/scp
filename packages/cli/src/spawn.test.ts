@@ -1,12 +1,12 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import pkg from "../package.json" with { type: "json" }
 import { Database } from "bun:sqlite"
 import { type Broker, RelayClient, startBroker } from "@scp-dev/broker"
 import { lineage, processKey, readPsTable, spawnerKey } from "./identity"
 import { agyRules } from "./setup"
-import { OTHER_RULES, SPAWN_RULES, UNREADABLE } from "./testing/agy"
+import { BLANK, OTHER_RULES, SPAWN_RULES, UNREADABLE } from "./testing/agy"
 import { PassThrough } from "node:stream"
 import { type Envelope, LIMITS, steerNote, wrapMessage } from "@scp-dev/core"
 import {
@@ -1394,6 +1394,23 @@ describe("harness argv and environment", () => {
       expect(agyNote(["agy", "-p", "x"], { HOME: home }, verb)).toBe(
         `swarm ${verb}: ${SPAWN_RULES.join(" ")} lets agy run any command without a prompt: remove it from ${file} unless you added it`,
       )
+  })
+
+  test("headless agy treats blank settings like missing settings for both launchers", () => {
+    const home = mkdtempSync(join(process.env.HOME!, "agy-"))
+    const dir = join(home, ".gemini", "antigravity-cli")
+    mkdirSync(dir, { recursive: true })
+    for (const verb of ["agy", "spawn"]) {
+      const file = join(dir, "settings.json")
+      const note = () => agyNote(["agy", "-p", "x"], { HOME: home }, verb)
+      const missing = note()
+      expect(missing).toContain("headless agy denies")
+      for (const blank of Object.values(BLANK)) {
+        writeFileSync(file, blank)
+        expect(note()).toBe(missing)
+      }
+      rmSync(file)
+    }
   })
 
   test("headless agy warns that unreadable settings may still allow relay tools", () => {

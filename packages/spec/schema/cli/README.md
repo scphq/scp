@@ -124,6 +124,13 @@ Keyword limits: map keys are constrained in descriptions only (there is no `prop
 - Reader: the native broker without `$SCP_CLI_ARGV`, for its built-in wakers and tasks. It uses the file only while its first word is an
   absolute path to an executable file and every absolute word exists.
 
+## agy-tools.json
+
+`options` maps each preset name to an ordered list of relay tools. `active` must name one of those presets. TypeScript
+(`packages/cli/src/setup.ts`) and Rust (`crates/scp-cli/src/spawn/text.rs`) embed the file at build time. Setup and the
+headless launch checks use the selected list. When switching presets, regenerate the setup and spawn goldens and update
+the docs that describe which tools setup allows.
+
 ## setup-manifest
 
 - Path: config directory `setup.json`.
@@ -135,7 +142,8 @@ Keyword limits: map keys are constrained in descriptions only (there is no `prop
   dropped; `version` is not checked.
 - Invariants: one item per (harness, kind, file); `rules` is what setup owns in that file after its last edit: the rules it recorded that the
   file still holds, one per copy, plus those the edit added. A retry preserves the copies listed in `retained`. The optional `created`
-  field tells undo which file or key setup created or which null value it replaced.
+  field tells undo which file or key setup created or which null value it replaced. For a blank agy settings file, `blank` holds
+  the original whitespace (including the empty string) for undo.
 
 ## claude-version
 

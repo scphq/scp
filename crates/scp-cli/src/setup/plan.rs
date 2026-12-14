@@ -743,6 +743,15 @@ fn agy_edit(item: &Json, records: &[Json], mode: AgyRules) -> Result<AgyEdit, St
     if let Some(key) = created {
         tracked.set("created", Json::str(key));
     }
+    let blank = if permissions.is_none() {
+        text.as_deref()
+    } else {
+        record.and_then(|r| r.get("blank")).and_then(Json::as_str)
+    }
+    .filter(|s| created == Some("permissions") && s.trim_matches(js_space).is_empty());
+    if let Some(original) = blank {
+        tracked.set("blank", Json::str(original));
+    }
     let cleanup = mode == AgyRules::Undo
         && created.is_some()
         && matches!(list, Some(Json::Arr(entries)) if entries.is_empty());
@@ -753,7 +762,11 @@ fn agy_edit(item: &Json, records: &[Json], mode: AgyRules) -> Result<AgyEdit, St
             let rules = Json::Arr(allow.to_vec()).compact();
             original == &format!("{{\"permissions\":{{\"allow\":{rules}}}}}\n")
         });
-    let keep_file = text.is_some() && previous == Some("file") && !remove_file && owned.is_empty();
+    let keep_file = mode == AgyRules::Undo
+        && text.is_some()
+        && previous == Some("file")
+        && !remove_file
+        && owned.is_empty();
     let duplicates: Vec<Json> = next
         .iter()
         .copied()
@@ -761,7 +774,8 @@ fn agy_edit(item: &Json, records: &[Json], mode: AgyRules) -> Result<AgyEdit, St
         .map(Json::str)
         .collect();
     let content = (!removed.is_empty() || !added.is_empty() || cleanup).then(|| {
-        edit_field(text.as_deref().unwrap_or("{}\n"), "permissions", |object| {
+        let source = text.as_deref().filter(|s| !s.trim_matches(js_space).is_empty());
+        let edited = edit_field(source.unwrap_or("{}\n"), "permissions", |object| {
             if empty
                 && matches!(created, Some("file" | "permissions" | "permissions:null"))
                 && permissions.is_some_and(|p| p.entries().len() == 1)
@@ -778,7 +792,11 @@ fn agy_edit(item: &Json, records: &[Json], mode: AgyRules) -> Result<AgyEdit, St
                     entries.extend(added.iter().map(|rule| Json::str(rule.as_str()).compact()));
                 }))
             }))
-        })
+        });
+        if empty && edited == "{}\n" && let Some(original) = blank {
+            return original.to_owned();
+        }
+        edited
     });
     let gone = ours.len() - held.len();
     let after = owning(&tracked, &owned);
@@ -943,7 +961,7 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
             let Some(content) = applied.content else {
                 return Ok(None);
             };
-            // Until the rename succeeds, both old and new copies must be recoverable.
+            // Until the settings rename succeeds, the manifest must cover both additions and removals.
             if let Some(before) = applied.before {
                 write_manifest(&env, now_s, &before)?;
             }
@@ -1737,23 +1755,6 @@ mod agy_tests {
         let error = (plan.steps[0].apply)().unwrap_err();
         assert!(error.contains("the agy rules to remove changed after planning"));
         assert_eq!(fs::read_to_string(&file).unwrap(), original);
-        fs::remove_dir_all(ctx.cwd).unwrap();
-    }
-
-    #[test]
-    fn agy_undo_restores_the_original_bytes() {
-        let (mut ctx, file) = scratch();
-        for original in [
-            "{\"trustedWorkspaces\":[]}",
-            " {\r\n\t\"permissions\": {\"allow\": null}\r\n}\r\n",
-            r#"{"permissions":{"all\u006fw" : [ "x,]}", {"a":[1,2]}, "\ud83d\ude00", "\\ud800" ]},"a":-0}"#,
-        ] {
-            fs::write(&file, original).unwrap();
-            apply(&mut ctx, AgyRules::Write).unwrap();
-            assert!(fs::read_to_string(&file).unwrap().contains(&agy_rules()[0]));
-            apply(&mut ctx, AgyRules::Undo).unwrap();
-            assert_eq!(fs::read_to_string(&file).unwrap(), original);
-        }
         fs::remove_dir_all(ctx.cwd).unwrap();
     }
 

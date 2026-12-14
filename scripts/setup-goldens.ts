@@ -31,7 +31,19 @@ import {
 } from "../packages/cli/src/hooks";
 import { installHooks, mcpInstall } from "../packages/cli/src/install";
 import { mountVars, mountWith, pinMode } from "../packages/cli/src/native";
-import { agySettingsFile, hookContent, launcherPrefixes, manifestFile, planAgyRules, readManifest, writeManifest } from "../packages/cli/src/setup";
+import {
+  agyRules,
+  agySettingsFile,
+  hookContent,
+  launcherPrefixes,
+  manifestFile,
+  planAgyRules,
+  readManifest,
+  relaySetup,
+  writeManifest,
+} from "../packages/cli/src/setup";
+import { BLANK, ORIGINALS, UNREADABLE } from "../packages/cli/src/testing/agy";
+import { UP_SETUP } from "../packages/cli/src/up";
 import { TOOLS } from "../packages/core/src/mcp-tools";
 
 process.env.TZ = "UTC";
@@ -451,26 +463,43 @@ const vars = VARS.flatMap((saved) =>
 );
 const pins = VARS.flatMap((saved) => MOUNT_ENVS.map((env) => ({ vars: JSON.stringify(saved), env, out: JSON.stringify(pinMode(saved, env)) })));
 
-function agySetup(upgrade: boolean) {
+type AgyCase = {
+  settings?: string | Buffer;
+  record?: { rules: string[]; created?: string; retained?: string[] };
+  modes?: ("up" | "write" | "undo")[];
+};
+
+function agySetup(name: string, { settings, record, modes = ["write", "undo"] }: AgyCase) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agy-goldens-")));
-  const env = { HOME: root };
+  const env = { HOME: root, PATH: root, SCP_ENGINE: "ts", SCP_NATIVE: "0" };
   const now = new Date(NOW);
   const file = agySettingsFile(env);
-  const record = manifestFile(env);
+  const manifest = manifestFile(env);
   const strip = (text: string) => text.replaceAll(root, "<root>");
-  const read = (path: string) => (existsSync(path) ? strip(readFileSync(path, "utf8")) : null);
-  const files = () => ({ settings: read(file), manifest: read(record) });
+  const read = (path: string) => {
+    if (!existsSync(path)) return null;
+    const bytes = readFileSync(path);
+    const text = bytes.toString();
+    return Buffer.from(text).equals(bytes) ? strip(text) : Array.from(bytes);
+  };
+  const files = () => ({ settings: read(file), manifest: read(manifest) });
   try {
-    if (upgrade) {
-      const spawn = "mcp(scp/relay_spawn)";
-      const rules = TOOLS.map(({ name }) => `mcp(scp/${name})`);
+    if (settings !== undefined) {
       mkdirSync(dirname(file), { recursive: true });
-      mkdirSync(dirname(record), { recursive: true });
-      writeFileSync(file, json({ permissions: { allow: ["command(git)", spawn, "mcp(*/relay_s*)", ...rules] } }));
-      writeFileSync(record, json({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules }] }));
+      writeFileSync(file, settings);
+    }
+    if (record) {
+      mkdirSync(dirname(manifest), { recursive: true });
+      writeFileSync(manifest, json({ version: 1, added: [{ harness: "agy", kind: "rules", file, ...record }] }));
     }
     const before = files();
-    const runs = (["write", "undo"] as const).map((mode) => {
+    const runs = modes.map((mode) => {
+      if (mode === "up") {
+        writeFileSync(join(root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o755 });
+        const lines: string[] = [];
+        const code = relaySetup(UP_SETUP, { env, now, cwd: root, out: (line) => lines.push(line) });
+        return { mode, code, lines: lines.filter((line) => line.startsWith("swarm ") || line.includes("! permissions: will remove")), ...files() };
+      }
       const plan: Parameters<typeof planAgyRules>[0] = { steps: [], lines: [], problems: 0, warnings: 0, hooks: new Map() };
       planAgyRules(plan, { env, now, added: readManifest(env) }, mode);
       const lines = plan.lines.flatMap(({ text, step }) => (step ? step.plan : [text!])).map(strip);
@@ -478,12 +507,48 @@ function agySetup(upgrade: boolean) {
         step.apply();
         if (step.manifest) writeManifest(env, now, step.manifest);
       }
-      return { mode, lines, ...files() };
+      return { mode, problems: plan.problems, lines, ...files() };
     });
-    return { name: upgrade ? "upgrade from 2.1.0" : "fresh install", before, runs };
+    return { name, before, runs };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+}
+
+function agyCases() {
+  const spawn = "mcp(scp/relay_spawn)";
+  const rules = TOOLS.map(({ name }) => `mcp(scp/${name})`);
+  const created = { rules: agyRules(), created: "file" };
+  return [
+    agySetup("fresh install", {}),
+    agySetup("upgrade", {
+      settings: json({ permissions: { allow: ["command(git)", spawn, "mcp(*/relay_s*)", ...rules] } }),
+      record: { rules },
+      modes: ["up", "write", "undo"],
+    }),
+    ...Object.entries({ ...BLANK, ...ORIGINALS }).map(([name, settings]) => agySetup(name, { settings })),
+    ...Object.entries(UNREADABLE).map(([name, settings]) => agySetup(name, { settings, record: { rules: [spawn] } })),
+    agySetup("changed file", {
+      settings: JSON.stringify({ keep: 123, permissions: { allow: created.rules } }),
+      record: created,
+      modes: ["undo"],
+    }),
+    agySetup("replaced rules", {
+      settings: JSON.stringify({ permissions: { allow: created.rules } }),
+      record: { created: "file", rules: [spawn] },
+      modes: ["write"],
+    }),
+    agySetup("empty created key", {
+      settings: '{"permissions":{"deny":[],"allow":[]}}',
+      record: { ...created, created: "allow" },
+      modes: ["undo"],
+    }),
+    agySetup("retained duplicate", {
+      settings: JSON.stringify({ permissions: { allow: [spawn] } }),
+      record: { rules: [spawn], retained: [spawn] },
+      modes: ["undo"],
+    }),
+  ];
 }
 
 function goldens(): string {
@@ -494,7 +559,7 @@ function goldens(): string {
     launches,
     entries,
     agy,
-    agySetup: [agySetup(false), agySetup(true)],
+    agySetup: agyCases(),
     muse,
     opencode,
     handlers: HANDLERS,

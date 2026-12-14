@@ -350,7 +350,7 @@ function agySettings(file: string) {
     }
     let parsed: unknown
     try {
-      parsed = JSON.parse(text)
+      parsed = text.trim() ? JSON.parse(text) : {}
     } catch {
       throw new Error("it is not valid JSON")
     }
@@ -358,6 +358,10 @@ function agySettings(file: string) {
     for (const [unit] of text.matchAll(/\\\\|\\ud[89ab][\da-f]{2}\\ud[c-f][\da-f]{2}|\\ud[89a-f][\da-f]{2}/gi))
       if (unit.length === 6) throw new Error("it has a lone surrogate escape, which rewriting it here would change")
     if (!isObject(parsed)) throw new Error("not a JSON object")
+    if (parsed.permissions !== undefined) {
+      const raw = uniqueField(text, "permissions")
+      if (isObject(parsed.permissions) && parsed.permissions.allow !== undefined) uniqueField(raw, "allow")
+    }
     config = parsed
   }
   const permissions = config.permissions ?? {}
@@ -578,6 +582,7 @@ export interface Added {
   kind: Kind
   file: string
   rules?: string[]
+  blank?: string
   created?: "file" | "permissions" | "allow" | "permissions:null" | "allow:null"
   /** User copies that must survive a retry while removing duplicates. */
   retained?: string[]
@@ -611,6 +616,8 @@ const remember = (item: Added) => (added: Added[]) => {
     existing.rules = item.rules
     if (item.created) existing.created = item.created
     else delete existing.created
+    if (item.blank !== undefined) existing.blank = item.blank
+    else delete existing.blank
     if (item.retained) existing.retained = item.retained
     else delete existing.retained
   }
@@ -893,18 +900,33 @@ function jsonParts(text: string) {
   return { entries, render: (next: string[]) => text.slice(0, start) + next.join(",") + text.slice(start + body.length) }
 }
 
-/** Edit only the last occurrence, as JSON.parse reads it, including an escaped key. */
+function fieldPrefix(entry: string, key: string) {
+  const match = /^\s*("(?:\\.|[^"\\])*")\s*:\s*/.exec(entry)!
+  return JSON.parse(match[1]!) === key ? match[0] : undefined
+}
+
+function uniqueField(text: string, key: string): string {
+  let found: string | undefined
+  for (const entry of jsonParts(text).entries) {
+    const prefix = fieldPrefix(entry, key)
+    if (!prefix) continue
+    if (found !== undefined) throw new Error(`it repeats the ${key} key, which agy may read differently`)
+    found = entry.slice(prefix.length).trimEnd()
+  }
+  if (found === undefined) throw new Error("it is not valid JSON")
+  return found
+}
+
 function editField(text: string, key: string, edit: (value: string | undefined) => string | undefined): string {
   const { entries, render } = jsonParts(text)
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const entry = entries[i]!
-    const match = /^\s*("(?:\\.|[^"\\])*")\s*:\s*/.exec(entry)!
-    if (JSON.parse(match[1]!) !== key) continue
+  for (const [i, entry] of entries.entries()) {
+    const prefix = fieldPrefix(entry, key)
+    if (!prefix) continue
     const end = entry.trimEnd().length
-    const value = entry.slice(match[0].length, end)
+    const value = entry.slice(prefix.length, end)
     const next = edit(value === "null" ? undefined : value)
     if (next === undefined) entries.splice(i, 1)
-    else entries[i] = match[0] + next + entry.slice(end)
+    else entries[i] = prefix + next + entry.slice(end)
     return render(entries)
   }
   const next = edit(undefined)
@@ -950,15 +972,17 @@ function agyEdit(item: Added, record: Added | undefined, mode: AgyMode) {
   else if (permissions.allow === undefined) created = "allow"
   else if (permissions.allow === null) created = "allow:null"
   const tracked: Added = created ? { ...item, created } : item
+  const blank = config.permissions === undefined ? text : record?.blank
+  if (created === "permissions" && typeof blank === "string" && !blank.trim()) tracked.blank = blank
   const cleanup = mode === "undo" && created && Array.isArray(permissions.allow) && !allow.length
   const empty = !next.length && (removed.length > 0 || cleanup)
   const removeFile = empty && created === "file" && text === `{"permissions":{"allow":${JSON.stringify(allow)}}}\n`
-  const keepFile = text !== undefined && record?.created === "file" && !removeFile && !owned.length
+  const keepFile = mode === "undo" && text !== undefined && record?.created === "file" && !removeFile && !owned.length
   const duplicates = next.filter((rule): rule is string => typeof rule === "string" && removed.includes(rule))
   const pending = duplicates.length ? { ...tracked, retained: duplicates } : tracked
   let content: string | undefined
   if (removed.length || added.length || cleanup) {
-    content = editField(text ?? "{}\n", "permissions", (object) => {
+    content = editField(text?.trim() ? text : "{}\n", "permissions", (object) => {
       if (empty && created && created !== "allow" && created !== "allow:null" && Object.keys(permissions).length === 1)
         return created === "permissions:null" ? "null" : undefined
       return editField(object ?? "{}", "allow", (array) => {
@@ -967,6 +991,7 @@ function agyEdit(item: Added, record: Added | undefined, mode: AgyMode) {
         return render([...entries.filter((_, i) => keep[i]), ...added.map((rule) => JSON.stringify(rule))])
       })
     })
+    if (empty && tracked.blank !== undefined && content === "{}\n") content = tracked.blank
   }
   return {
     content,
@@ -982,7 +1007,6 @@ function agyEdit(item: Added, record: Added | undefined, mode: AgyMode) {
   }
 }
 
-/** Prune obsolete rules even when agy is absent from PATH. */
 export function planAgyRules(plan: Plan, ctx: Pick<Ctx, "env" | "now" | "added">, mode: AgyMode) {
   const file = agySettingsFile(ctx.env)
   const item: Added = { harness: "agy", kind: "rules", file }
@@ -1035,7 +1059,7 @@ export function planAgyRules(plan: Plan, ctx: Pick<Ctx, "env" | "now" | "added">
         throw new Error(`the agy rules to remove changed after planning. Rerun ${CLI_NAME} setup`)
       manifest = applied.after
       if (applied.content === undefined) return undefined
-      // Until the rename succeeds, both old and new copies must be recoverable.
+      // Until the settings rename succeeds, the manifest must cover both additions and removals.
       if (applied.before) writeManifest(ctx.env, ctx.now, applied.before)
       if (applied.removeFile) return removeWithBackup(resolved(file), ctx.now)
       return writeFile(file, applied.content, ctx.now)
@@ -1560,7 +1584,11 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   const wanted = SETUP_HARNESSES.filter((harness) => options.harness === undefined || options.harness === harness)
   const selected = wanted.filter((harness) => found.has(harness))
   const missing = wanted.filter((harness) => !found.has(harness))
-  const action = options.fromUp ? "checking for changes" : options.write ? "applying" : "dry run, nothing is written (add --write to apply)"
+  const action = options.fromUp
+    ? "applying unless agy rules would be removed"
+    : options.write
+      ? "applying"
+      : "dry run, nothing is written (add --write to apply)"
   out(`${CLI_NAME} setup${options.undo ? " --undo" : ""}: ${action}`)
   let hooks = options.hooks !== false
   let unresolved = 0

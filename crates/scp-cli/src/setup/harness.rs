@@ -569,7 +569,7 @@ pub fn remember(item: Json) -> Change {
         };
         if let Some(rules) = item.get("rules") {
             existing.set("rules", rules.clone());
-            for key in ["created", "retained"] {
+            for key in ["created", "blank", "retained"] {
                 if let Some(value) = item.get(key) {
                     existing.set(key, value.clone());
                 } else if let Json::Obj(fields) = existing {

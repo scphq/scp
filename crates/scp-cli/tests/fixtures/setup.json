@@ -861,6 +861,7 @@
       "runs": [
         {
           "mode": "write",
+          "problems": 0,
           "lines": [
             "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
             "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
@@ -870,6 +871,7 @@
         },
         {
           "mode": "undo",
+          "problems": 0,
           "lines": [
             "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
             "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
@@ -880,14 +882,26 @@
       ]
     },
     {
-      "name": "upgrade from 2.1.0",
+      "name": "upgrade",
       "before": {
         "settings": "{\n  \"permissions\": {\n    \"allow\": [\n      \"command(git)\",\n      \"mcp(scp/relay_spawn)\",\n      \"mcp(*/relay_s*)\",\n      \"mcp(scp/relay_whoami)\",\n      \"mcp(scp/relay_list)\",\n      \"mcp(scp/relay_send)\",\n      \"mcp(scp/relay_spawn)\",\n      \"mcp(scp/relay_status)\",\n      \"mcp(scp/relay_reply)\",\n      \"mcp(scp/relay_inbox)\",\n      \"mcp(scp/relay_ask)\",\n      \"mcp(scp/relay_ask_wait)\",\n      \"mcp(scp/relay_set_status)\",\n      \"mcp(scp/relay_set_now)\",\n      \"mcp(scp/relay_join)\",\n      \"mcp(scp/relay_link_accept)\",\n      \"mcp(scp/relay_leave)\",\n      \"mcp(scp/relay_set_title)\",\n      \"mcp(scp/relay_rules)\",\n      \"mcp(scp/relay_group)\",\n      \"mcp(scp/relay_publish)\",\n      \"mcp(scp/relay_subscribe)\",\n      \"mcp(scp/relay_topics)\",\n      \"mcp(scp/relay_objectives)\",\n      \"mcp(scp/relay_peers)\",\n      \"mcp(scp/relay_peek)\",\n      \"mcp(scp/relay_set_peek)\"\n    ]\n  }\n}\n",
         "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_spawn)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
       },
       "runs": [
         {
+          "mode": "up",
+          "code": 1,
+          "lines": [
+            "swarm setup: applying unless agy rules would be removed",
+            "  ! permissions: will remove mcp(scp/relay_spawn) from ~/.gemini/antigravity-cli/settings.json",
+            "swarm up: setup dry run, no setup changes written. Run swarm setup --write to confirm the agy rule removal, then rerun swarm up"
+          ],
+          "settings": "{\n  \"permissions\": {\n    \"allow\": [\n      \"command(git)\",\n      \"mcp(scp/relay_spawn)\",\n      \"mcp(*/relay_s*)\",\n      \"mcp(scp/relay_whoami)\",\n      \"mcp(scp/relay_list)\",\n      \"mcp(scp/relay_send)\",\n      \"mcp(scp/relay_spawn)\",\n      \"mcp(scp/relay_status)\",\n      \"mcp(scp/relay_reply)\",\n      \"mcp(scp/relay_inbox)\",\n      \"mcp(scp/relay_ask)\",\n      \"mcp(scp/relay_ask_wait)\",\n      \"mcp(scp/relay_set_status)\",\n      \"mcp(scp/relay_set_now)\",\n      \"mcp(scp/relay_join)\",\n      \"mcp(scp/relay_link_accept)\",\n      \"mcp(scp/relay_leave)\",\n      \"mcp(scp/relay_set_title)\",\n      \"mcp(scp/relay_rules)\",\n      \"mcp(scp/relay_group)\",\n      \"mcp(scp/relay_publish)\",\n      \"mcp(scp/relay_subscribe)\",\n      \"mcp(scp/relay_topics)\",\n      \"mcp(scp/relay_objectives)\",\n      \"mcp(scp/relay_peers)\",\n      \"mcp(scp/relay_peek)\",\n      \"mcp(scp/relay_set_peek)\"\n    ]\n  }\n}\n",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_spawn)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
           "mode": "write",
+          "problems": 0,
           "lines": [
             "! permissions: will remove mcp(scp/relay_spawn) from <root>/.gemini/antigravity-cli/settings.json",
             "! permissions: <root>/.gemini/antigravity-cli/settings.json allows mcp(scp/relay_spawn) mcp(*/relay_s*) outside setup's allow list, which setup has no record of adding: remove what you did not add yourself (relay_spawn lets agy run any command without a prompt)",
@@ -898,12 +912,841 @@
         },
         {
           "mode": "undo",
+          "problems": 0,
           "lines": [
             "! permissions: <root>/.gemini/antigravity-cli/settings.json allows mcp(scp/relay_spawn) mcp(*/relay_s*) outside setup's allow list, which setup has no record of adding: remove what you did not add yourself (relay_spawn lets agy run any command without a prompt)",
             "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
             "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
           ],
           "settings": "{\n  \"permissions\": {\n    \"allow\": [\n      \"command(git)\",\n      \"mcp(scp/relay_spawn)\",\n      \"mcp(*/relay_s*)\"\n    ]\n  }\n}\n",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "empty",
+      "before": {
+        "settings": "",
+        "manifest": null
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"permissions\":{\"allow\":[\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\"]}}\n",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"created\": \"permissions\",\n      \"blank\": \"\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "whitespace",
+      "before": {
+        "settings": "\t  ",
+        "manifest": null
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"permissions\":{\"allow\":[\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\"]}}\n",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"created\": \"permissions\",\n      \"blank\": \"\\t  \",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "\t  ",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "unicodeSpace",
+      "before": {
+        "settings": " ﻿",
+        "manifest": null
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"permissions\":{\"allow\":[\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\"]}}\n",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"created\": \"permissions\",\n      \"blank\": \" ﻿\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": " ﻿",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "multiline",
+      "before": {
+        "settings": " \t\r\n  \n",
+        "manifest": null
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"permissions\":{\"allow\":[\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\"]}}\n",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"created\": \"permissions\",\n      \"blank\": \" \\t\\r\\n  \\n\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": " \t\r\n  \n",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "noNewline",
+      "before": {
+        "settings": "{\"trustedWorkspaces\":[]}",
+        "manifest": null
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"trustedWorkspaces\":[],\"permissions\":{\"allow\":[\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\"]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"created\": \"permissions\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"trustedWorkspaces\":[]}",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "deny",
+      "before": {
+        "settings": " { \"permissions\" : { \"deny\": [\"command(x)\"] } }  \r\n",
+        "manifest": null
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": " { \"permissions\" : { \"deny\": [\"command(x)\"],\"allow\":[\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\"] } }  \r\n",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"created\": \"allow\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": " { \"permissions\" : { \"deny\": [\"command(x)\"] } }  \r\n",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "nullPermissions",
+      "before": {
+        "settings": "{\"permissions\":null}",
+        "manifest": null
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"permissions\":{\"allow\":[\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\"]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"created\": \"permissions:null\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"permissions\":null}",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "nullAllow",
+      "before": {
+        "settings": "{\"permissions\": {\"allow\": null}}",
+        "manifest": null
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"permissions\": {\"allow\": [\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\"]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"created\": \"allow:null\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"permissions\": {\"allow\": null}}",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "tabs",
+      "before": {
+        "settings": " {\r\n\t\"permissions\": {\"allow\": null}\r\n}\r\n",
+        "manifest": null
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": " {\r\n\t\"permissions\": {\"allow\": [\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\"]}\r\n}\r\n",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"created\": \"allow:null\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": " {\r\n\t\"permissions\": {\"allow\": null}\r\n}\r\n",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "crlf",
+      "before": {
+        "settings": "{\r\n\t\"permissions\": { \"allow\" : [ \r\n ] }\r\n}\r\n",
+        "manifest": null
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\r\n\t\"permissions\": { \"allow\" : [\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\" \r\n ] }\r\n}\r\n",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\r\n\t\"permissions\": { \"allow\" : [ \r\n ] }\r\n}\r\n",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "escaped",
+      "before": {
+        "settings": "{\"z\":1e+9,\"3\":9,\"permissions\":{\"all\\u006fw\" : [ \"x,]}\", {\"a\":[1,2]}, \"\\ud83d\\ude00\", \"\\\\ud800\" ]},\"a\":-0}",
+        "manifest": null
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"z\":1e+9,\"3\":9,\"permissions\":{\"all\\u006fw\" : [ \"x,]}\", {\"a\":[1,2]}, \"\\ud83d\\ude00\", \"\\\\ud800\",\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\" ]},\"a\":-0}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"z\":1e+9,\"3\":9,\"permissions\":{\"all\\u006fw\" : [ \"x,]}\", {\"a\":[1,2]}, \"\\ud83d\\ude00\", \"\\\\ud800\" ]},\"a\":-0}",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "escapedAllow",
+      "before": {
+        "settings": "{\"permissions\":{\"all\\u006fw\" : [ \"x,]}\", {\"a\":[1,2]}, \"\\ud83d\\ude00\", \"\\\\ud800\" ]},\"a\":-0}",
+        "manifest": null
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"permissions\":{\"all\\u006fw\" : [ \"x,]}\", {\"a\":[1,2]}, \"\\ud83d\\ude00\", \"\\\\ud800\",\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\" ]},\"a\":-0}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"permissions\":{\"all\\u006fw\" : [ \"x,]}\", {\"a\":[1,2]}, \"\\ud83d\\ude00\", \"\\\\ud800\" ]},\"a\":-0}",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "nested",
+      "before": {
+        "settings": "{\"other\":{\"permissions\":{},\"allow\":1,\"allow\":2},\"permiss\\u0069ons\":{\"allow\":[{\"a:b\":[\"雪\", \"🍂\"]}],\"deny\":[]}}",
+        "manifest": null
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "add 23 permissions.allow rules to <root>/.gemini/antigravity-cli/settings.json (headless agy denies MCP tools without them)",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"other\":{\"permissions\":{},\"allow\":1,\"allow\":2},\"permiss\\u0069ons\":{\"allow\":[{\"a:b\":[\"雪\", \"🍂\"]},\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\"],\"deny\":[]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"other\":{\"permissions\":{},\"allow\":1,\"allow\":2},\"permiss\\u0069ons\":{\"allow\":[{\"a:b\":[\"雪\", \"🍂\"]}],\"deny\":[]}}",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "surrogate",
+      "before": {
+        "settings": "{\"note\":\"\\ud83d\",\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}}",
+        "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it has a lone surrogate escape, which rewriting it here would change). They may still allow relay tools"
+          ],
+          "settings": "{\"note\":\"\\ud83d\",\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it has a lone surrogate escape, which rewriting it here would change). They may still allow relay tools"
+          ],
+          "settings": "{\"note\":\"\\ud83d\",\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "bom",
+      "before": {
+        "settings": "﻿{\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}}",
+        "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it is not valid JSON). They may still allow relay tools"
+          ],
+          "settings": "﻿{\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it is not valid JSON). They may still allow relay tools"
+          ],
+          "settings": "﻿{\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "comment",
+      "before": {
+        "settings": "// comment\n{\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}}",
+        "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it is not valid JSON). They may still allow relay tools"
+          ],
+          "settings": "// comment\n{\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it is not valid JSON). They may still allow relay tools"
+          ],
+          "settings": "// comment\n{\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "bytes",
+      "before": {
+        "settings": [
+          123,
+          34,
+          110,
+          111,
+          116,
+          101,
+          34,
+          58,
+          34,
+          255,
+          34,
+          44,
+          34,
+          112,
+          101,
+          114,
+          109,
+          105,
+          115,
+          115,
+          105,
+          111,
+          110,
+          115,
+          34,
+          58,
+          123,
+          34,
+          97,
+          108,
+          108,
+          111,
+          119,
+          34,
+          58,
+          91,
+          34,
+          109,
+          99,
+          112,
+          40,
+          115,
+          99,
+          112,
+          47,
+          114,
+          101,
+          108,
+          97,
+          121,
+          95,
+          115,
+          112,
+          97,
+          119,
+          110,
+          41,
+          34,
+          93,
+          125,
+          125
+        ],
+        "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it is not valid UTF-8, which reading it as text would change). They may still allow relay tools"
+          ],
+          "settings": [
+            123,
+            34,
+            110,
+            111,
+            116,
+            101,
+            34,
+            58,
+            34,
+            255,
+            34,
+            44,
+            34,
+            112,
+            101,
+            114,
+            109,
+            105,
+            115,
+            115,
+            105,
+            111,
+            110,
+            115,
+            34,
+            58,
+            123,
+            34,
+            97,
+            108,
+            108,
+            111,
+            119,
+            34,
+            58,
+            91,
+            34,
+            109,
+            99,
+            112,
+            40,
+            115,
+            99,
+            112,
+            47,
+            114,
+            101,
+            108,
+            97,
+            121,
+            95,
+            115,
+            112,
+            97,
+            119,
+            110,
+            41,
+            34,
+            93,
+            125,
+            125
+          ],
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it is not valid UTF-8, which reading it as text would change). They may still allow relay tools"
+          ],
+          "settings": [
+            123,
+            34,
+            110,
+            111,
+            116,
+            101,
+            34,
+            58,
+            34,
+            255,
+            34,
+            44,
+            34,
+            112,
+            101,
+            114,
+            109,
+            105,
+            115,
+            115,
+            105,
+            111,
+            110,
+            115,
+            34,
+            58,
+            123,
+            34,
+            97,
+            108,
+            108,
+            111,
+            119,
+            34,
+            58,
+            91,
+            34,
+            109,
+            99,
+            112,
+            40,
+            115,
+            99,
+            112,
+            47,
+            114,
+            101,
+            108,
+            97,
+            121,
+            95,
+            115,
+            112,
+            97,
+            119,
+            110,
+            41,
+            34,
+            93,
+            125,
+            125
+          ],
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "truncated",
+      "before": {
+        "settings": "{\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}",
+        "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it is not valid JSON). They may still allow relay tools"
+          ],
+          "settings": "{\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it is not valid JSON). They may still allow relay tools"
+          ],
+          "settings": "{\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "repeatedPermissions",
+      "before": {
+        "settings": "{\"permissions\":{\"allow\":[\"mcp(*)\"]},\"permiss\\u0069ons\":{\"allow\":[]}}",
+        "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it repeats the permissions key, which agy may read differently). They may still allow relay tools"
+          ],
+          "settings": "{\"permissions\":{\"allow\":[\"mcp(*)\"]},\"permiss\\u0069ons\":{\"allow\":[]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it repeats the permissions key, which agy may read differently). They may still allow relay tools"
+          ],
+          "settings": "{\"permissions\":{\"allow\":[\"mcp(*)\"]},\"permiss\\u0069ons\":{\"allow\":[]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "repeatedAllow",
+      "before": {
+        "settings": "{\"permissions\":{\"all\\u006fw\":[\"mcp(*)\"],\"allow\":[]}}",
+        "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it repeats the allow key, which agy may read differently). They may still allow relay tools"
+          ],
+          "settings": "{\"permissions\":{\"all\\u006fw\":[\"mcp(*)\"],\"allow\":[]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "problems": 1,
+          "lines": [
+            "! permissions: could not read agy settings in <root>/.gemini/antigravity-cli/settings.json (it repeats the allow key, which agy may read differently). They may still allow relay tools"
+          ],
+          "settings": "{\"permissions\":{\"all\\u006fw\":[\"mcp(*)\"],\"allow\":[]}}",
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+        }
+      ]
+    },
+    {
+      "name": "changed file",
+      "before": {
+        "settings": "{\"keep\":123,\"permissions\":{\"allow\":[\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\"]}}",
+        "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ],\n      \"created\": \"file\"\n    }\n  ]\n}\n"
+      },
+      "runs": [
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "permissions: keeps <root>/.gemini/antigravity-cli/settings.json because it changed after setup created it",
+            "remove 23 permissions.allow rules from <root>/.gemini/antigravity-cli/settings.json",
+            "mcp(scp/relay_whoami) mcp(scp/relay_list) mcp(scp/relay_send) mcp(scp/relay_status) mcp(scp/relay_reply) mcp(scp/relay_inbox) mcp(scp/relay_ask) mcp(scp/relay_ask_wait) mcp(scp/relay_set_status) mcp(scp/relay_set_now) mcp(scp/relay_join) mcp(scp/relay_link_accept) mcp(scp/relay_leave) mcp(scp/relay_set_title) mcp(scp/relay_rules) mcp(scp/relay_group) mcp(scp/relay_publish) mcp(scp/relay_subscribe) mcp(scp/relay_topics) mcp(scp/relay_objectives) mcp(scp/relay_peers) mcp(scp/relay_peek) mcp(scp/relay_set_peek)"
+          ],
+          "settings": "{\"keep\":123}",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "replaced rules",
+      "before": {
+        "settings": "{\"permissions\":{\"allow\":[\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\"]}}",
+        "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"created\": \"file\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "problems": 0,
+          "lines": [
+            "permissions: 23 relay tool rules already in <root>/.gemini/antigravity-cli/settings.json",
+            "forget 1 rules setup added to <root>/.gemini/antigravity-cli/settings.json that are gone"
+          ],
+          "settings": "{\"permissions\":{\"allow\":[\"mcp(scp/relay_whoami)\",\"mcp(scp/relay_list)\",\"mcp(scp/relay_send)\",\"mcp(scp/relay_status)\",\"mcp(scp/relay_reply)\",\"mcp(scp/relay_inbox)\",\"mcp(scp/relay_ask)\",\"mcp(scp/relay_ask_wait)\",\"mcp(scp/relay_set_status)\",\"mcp(scp/relay_set_now)\",\"mcp(scp/relay_join)\",\"mcp(scp/relay_link_accept)\",\"mcp(scp/relay_leave)\",\"mcp(scp/relay_set_title)\",\"mcp(scp/relay_rules)\",\"mcp(scp/relay_group)\",\"mcp(scp/relay_publish)\",\"mcp(scp/relay_subscribe)\",\"mcp(scp/relay_topics)\",\"mcp(scp/relay_objectives)\",\"mcp(scp/relay_peers)\",\"mcp(scp/relay_peek)\",\"mcp(scp/relay_set_peek)\"]}}",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "empty created key",
+      "before": {
+        "settings": "{\"permissions\":{\"deny\":[],\"allow\":[]}}",
+        "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_whoami)\",\n        \"mcp(scp/relay_list)\",\n        \"mcp(scp/relay_send)\",\n        \"mcp(scp/relay_status)\",\n        \"mcp(scp/relay_reply)\",\n        \"mcp(scp/relay_inbox)\",\n        \"mcp(scp/relay_ask)\",\n        \"mcp(scp/relay_ask_wait)\",\n        \"mcp(scp/relay_set_status)\",\n        \"mcp(scp/relay_set_now)\",\n        \"mcp(scp/relay_join)\",\n        \"mcp(scp/relay_link_accept)\",\n        \"mcp(scp/relay_leave)\",\n        \"mcp(scp/relay_set_title)\",\n        \"mcp(scp/relay_rules)\",\n        \"mcp(scp/relay_group)\",\n        \"mcp(scp/relay_publish)\",\n        \"mcp(scp/relay_subscribe)\",\n        \"mcp(scp/relay_topics)\",\n        \"mcp(scp/relay_objectives)\",\n        \"mcp(scp/relay_peers)\",\n        \"mcp(scp/relay_peek)\",\n        \"mcp(scp/relay_set_peek)\"\n      ],\n      \"created\": \"allow\"\n    }\n  ]\n}\n"
+      },
+      "runs": [
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "remove the empty permissions.allow setup created in <root>/.gemini/antigravity-cli/settings.json"
+          ],
+          "settings": "{\"permissions\":{\"deny\":[]}}",
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "retained duplicate",
+      "before": {
+        "settings": "{\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}}",
+        "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"agy\",\n      \"kind\": \"rules\",\n      \"file\": \"<root>/.gemini/antigravity-cli/settings.json\",\n      \"rules\": [\n        \"mcp(scp/relay_spawn)\"\n      ],\n      \"retained\": [\n        \"mcp(scp/relay_spawn)\"\n      ]\n    }\n  ]\n}\n"
+      },
+      "runs": [
+        {
+          "mode": "undo",
+          "problems": 0,
+          "lines": [
+            "! permissions: <root>/.gemini/antigravity-cli/settings.json allows mcp(scp/relay_spawn) outside setup's allow list, which setup has no record of adding: remove what you did not add yourself (relay_spawn lets agy run any command without a prompt)",
+            "forget 1 rules setup added to <root>/.gemini/antigravity-cli/settings.json that are gone"
+          ],
+          "settings": "{\"permissions\":{\"allow\":[\"mcp(scp/relay_spawn)\"]}}",
           "manifest": null
         }
       ]

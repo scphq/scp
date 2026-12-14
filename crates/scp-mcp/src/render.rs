@@ -19,7 +19,7 @@ pub static INSTRUCTIONS: LazyLock<String> = LazyLock::new(|| {
         "A message marked relation=\"parent\" is from the agent that started you and gave you your task: it continues that task, so apply it before you finish, the newer instruction winning, still only within what your user authorised.".to_string(),
         "Optionally set your title and a one-line now with relay_set_title / relay_set_now so peers can find you; skip it when you only run workers.".to_string(),
         format!(
-            "Headless agy needs explicit permission for relay_spawn. To hand work to another agent, call relay_spawn with its harness command (e.g. command [\"codex\", \"exec\", \"...\"], or {CLI_NAME} spawn codex exec \"...\" from your shell): it returns at once with the worker's name; its messages and its result reach you by themselves as relay messages, relay_send to its name steers it meanwhile, and relay_status with a message id says when it read it."
+            "To hand work to another agent, call relay_spawn with its harness command (e.g. command [\"codex\", \"exec\", \"...\"], or {CLI_NAME} spawn codex exec \"...\" from your shell): it returns at once with the worker's name; its messages and its result reach you by themselves as relay messages, relay_send to its name steers it meanwhile, and relay_status with a message id says when it read it."
         ),
         "You see and reach only agents in your scope: relay_peers says why each is reachable; relay_rules and relay_group narrow who may message you.".to_string(),
         "For news several agents follow, publish to a topic (relay_topics, relay_publish, relay_subscribe) instead of sending it to each.".to_string(),

@@ -49,6 +49,8 @@ swarm spawn --as runner --name triage -- claude -p "Triage the new issues"
 
 `swarm up` saves the token, links the broker to the hub and installs the hooks and MCP server in every harness on the runner. Workers spawned there are addressable from any linked machine as `runner-1/triage`. `swarm codex --headless --name triage` instead runs a Codex worker that stays up and takes each new message as a turn.
 
+After an upgrade on a persistent runner, `swarm up` may need to remove an [agy permission rule](/docs/harnesses) that an earlier setup added. In that case it prints the plan and exits 1 before applying setup or printing launch commands. Review the plan and run `swarm setup --write` once on the runner, then rerun the same `swarm up` command.
+
 ## A cron job
 
 `laptop/me` is the person at the machine `laptop`.

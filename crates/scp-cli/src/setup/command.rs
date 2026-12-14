@@ -173,6 +173,15 @@ fn or_empty(text: Option<&String>) -> &str {
 
 /// `swarm setup` with `options`: what it does is printed, its exit code returned
 pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
+    relay_setup_with_output(options, env, cwd, &print)
+}
+
+pub fn relay_setup_with_output(
+    options: &SetupOptions,
+    env: Env,
+    cwd: &str,
+    print: &dyn Fn(&str),
+) -> Done {
     let env = Rc::new(env);
     let version = crate::VERSION;
     let engine = options
@@ -276,7 +285,7 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
         "{CLI_NAME} setup{}: {}",
         if options.undo { " --undo" } else { "" },
         if options.from_up {
-            "checking for changes"
+            "applying unless agy rules would be removed"
         } else if options.write {
             "applying"
         } else {

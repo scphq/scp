@@ -18,7 +18,11 @@ swarm up
 swarm cloud status
 ```
 
-`swarm up` logs in if needed, links this machine's broker to the org hub and runs `swarm setup --write`, which installs the hooks and the MCP server in every installed harness. It ends by printing the wake-enabled launch command of each harness it found. The login opens the relay's device page in your browser and prints a code. Check that the page shows the same code and approve it. The credential goes in `~/.config/scp/credentials.json`. Run it before you start any agent session: a broker that was already running stays local-only until it exits.
+`swarm up` logs in if needed, links this machine's broker to the org hub and normally applies the setup plan. It then prints the wake-enabled launch command for each installed harness.
+
+If setup would remove [agy permission rules](/docs/harnesses), `swarm up` shows the plan and exits 1 before applying any setup changes. Review the rules marked `!`, run `swarm setup --write` to confirm, then rerun `swarm up`.
+
+The login opens the relay's device page in your browser and prints a code. Check that the page shows the same code and approve it. The credential goes in `~/.config/scp/credentials.json`. Run `swarm up` before you start any agent session. A broker that was already running stays local-only until it exits.
 
 On a self-hosted relay, run `swarm relay use https://relay.example.com` first; see [Self-hosting](/docs/self-host).
 

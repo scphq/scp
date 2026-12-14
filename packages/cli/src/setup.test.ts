@@ -8,7 +8,7 @@ import { BLOCK_STOP, claudeVersionFile, hookCommand, hookEntries, hasOurHooks, s
 import { TOOLS } from "@scp-dev/mcp"
 import agyTools from "../../spec/schema/cli/agy-tools.json" with { type: "json" }
 import { UP_SETUP } from "./up"
-import { OTHER_RULES, SPAWN_RULES, UNREADABLE } from "./testing/agy"
+import { BLANK, ORIGINALS, OTHER_RULES, SPAWN_RULES, UNREADABLE } from "./testing/agy"
 import { goneHookClients } from "./install"
 import {
   type Added,
@@ -728,7 +728,9 @@ describe("relay setup on a lived-in HOME", () => {
     const expected = options[active as keyof typeof options].map((name) => `mcp(${SERVER}/${name})`)
     expect(agyRules()).toEqual(expected)
     const f = fixture()
-    expect(setup(f, UP_SETUP).code).toBe(0)
+    const up = setup(f, UP_SETUP)
+    expect(up.code).toBe(0)
+    expect(up.text).toContain("swarm setup: applying unless agy rules would be removed")
     expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...expected])
     expect(owned(f)).toEqual(expected)
     expect(setup(f).text).toContain("everything is in place; nothing to do")
@@ -831,15 +833,33 @@ describe("relay setup on a lived-in HOME", () => {
     expect(text).toContain(`  ! agy permissions: ~/.gemini/antigravity-cli/settings.json still allows ${rules} outside setup's allow list${SPAWNS}`)
   })
 
+  test("agy treats blank settings as an empty object and restores the original whitespace on undo", () => {
+    for (const original of Object.values(BLANK)) {
+      const f = fixture()
+      const options = { harness: "agy", write: true }
+      writeFileSync(f.files.agySettings, original)
+      expect(setup(f, UP_SETUP).code).toBe(0)
+      expect(readJson(f.files.agySettings).permissions.allow).toEqual(agyRules())
+      expect(setup(f, options).code).toBe(0)
+      expect(setup(f, { ...options, undo: true }).code).toBe(0)
+      expect(readFileSync(f.files.agySettings, "utf8")).toBe(original)
+    }
+  })
+
+  test("agy reports a changed setup-created file only on undo", () => {
+    const f = fixture()
+    const file = f.files.agySettings
+    rmSync(file)
+    const options = { harness: "agy", write: true }
+    expect(setup(f, options).code).toBe(0)
+    own(f, [SPAWN])
+    const note = "keeps ~/.gemini/antigravity-cli/settings.json because it changed after setup created it"
+    expect(setup(f, { ...options, undo: true, write: false }).text).toContain(note)
+    expect(setup(f, options).text).not.toContain(note)
+  })
+
   test("agy undo restores the exact original bytes, including missing keys and whitespace", () => {
-    for (const original of [
-      '{"trustedWorkspaces":[]}',
-      ' { "permissions" : { "deny": ["command(x)"] } }  \r\n',
-      '{"permissions":null}',
-      '{"permissions": {"allow": null}}',
-      '{\r\n\t"permissions": { "allow" : [ \r\n ] }\r\n}\r\n',
-      '{"z":1e+9,"3":9,"permissions":{"all\\u006fw" : [ "x,]}", {"a":[1,2]}, "\\ud83d\\ude00", "\\\\ud800" ]},"a":-0}',
-    ]) {
+    for (const original of Object.values(ORIGINALS)) {
       const f = fixture()
       writeFileSync(f.files.agySettings, original)
       expect(setup(f, { harness: "agy", write: true }).code).toBe(0)

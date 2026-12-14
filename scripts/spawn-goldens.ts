@@ -9,7 +9,7 @@ import { firstRun, framed, holdClaim, idleSeconds, parseHoldRef, refProblem, res
 import { steerPrompt } from "../packages/cli/src/hooks";
 import { readConversation } from "../packages/cli/src/resume";
 import { agyRules } from "../packages/cli/src/setup";
-import { OTHER_RULES, SPAWN_RULES, UNREADABLE } from "../packages/cli/src/testing/agy";
+import { BLANK, OTHER_RULES, SPAWN_RULES, UNREADABLE } from "../packages/cli/src/testing/agy";
 import {
   agyNote,
   closedStdin,
@@ -136,6 +136,8 @@ const VALUES = [
   "on = true",
 ].join("\n");
 
+const agySettings = { ...BLANK, repeatedPermissions: UNREADABLE.repeatedPermissions, repeatedAllow: UNREADABLE.repeatedAllow };
+
 /** the fixture files, by path under the fixture directory */
 const FILES: Record<string, Fixture> = {
   "codex/node/config.toml": codex('command = "node"\nargs = ["/x/cli.js", "mcp", "--harness", "codex"]'),
@@ -154,6 +156,7 @@ const FILES: Record<string, Fixture> = {
   "codex/scalar/config.toml": '[mcp_servers]\nscp = "string"\n',
   "codex/other/config.toml": '[mcp_servers.other]\ncommand = "x"\n',
   "codex/empty/config.toml": "",
+  ...Object.fromEntries(Object.entries(agySettings).map(([name, text]) => [`agy/${name}/.gemini/antigravity-cli/settings.json`, text])),
   "agy/globs/.gemini/antigravity-cli/settings.json": line({ permissions: { allow: [...agyRules(), ...SPAWN_RULES, ...OTHER_RULES, SPAWN_RULES[0]] } }),
   "agy/comment/.gemini/antigravity-cli/settings.json": UNREADABLE.comment,
   "agy/bytes/.gemini/antigravity-cli/settings.json": UNREADABLE.bytes,
@@ -769,8 +772,9 @@ for (const values of DEFAULTS)
 each("handbackBytes", "value", ["1", "16384", "16385", "0", "", "007", "12a", " 5", "5\n", "-1", "1.5", "1e3", "99999999999999999999999", "٣"]);
 
 const AGY = ["agy", "-p", "x"];
-for (const home of ["globs", "surrogate"]) add("agyNote", { command: AGY, verb: "agy", env: { HOME: `${F}/agy/${home}` } });
+for (const home of ["globs", "surrogate", ...Object.keys(agySettings)]) add("agyNote", { command: AGY, verb: "agy", env: { HOME: `${F}/agy/${home}` } });
 for (const home of [
+  ...Object.keys(agySettings),
   "full",
   "partial",
   "partial-spawn",
