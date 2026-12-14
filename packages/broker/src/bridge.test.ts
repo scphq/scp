@@ -422,6 +422,36 @@ describe("review bridge", () => {
     expect(await freshParts(f.broker)).toContain(orgReviews)
   })
 
+  test("a revoked notice withdraws reviews before the close code decides whether to reconnect or park", async () => {
+    const f = await reviewLink()
+    const reason = "the token could not be revalidated, try again"
+    const from = f.broker.core.humanId()
+    for (const code of [1013, 1008]) {
+      f.broker.core.mirror("other", [{ address: "local/worker", kind: "agent", presence: "online", parent_ep: null, depth: 0 }])
+      const socket = f.socket()
+      const before = f.bridge.status()
+      const count = f.requests.length
+      socket.receive({ method: "revoked", params: { reason } })
+      expect(f.bridge.status()).toEqual(before)
+      expect(f.bridge.objectiveRoute!()).toBeNull()
+      await expect(f.bridge.objForward!(from, "obj_reviews", { item: "W-1" })).rejects.toMatchObject({ code: "unavailable" })
+      await expect(f.bridge.forward(from, { to: "other/worker", body: "hello" })).rejects.toMatchObject({ code: "unavailable" })
+      await expect(f.bridge.topicForward!(from, "topics", {})).rejects.toMatchObject({ code: "unavailable" })
+      expect(f.requests).toHaveLength(count)
+
+      const closed = new Promise<void>((resolve) => socket.addEventListener("close", () => resolve(), { once: true }))
+      f.fake.sockets("team")[0]!.close(code, "ended")
+      await closed
+      if (code === 1013) {
+        expect(f.bridge.status()).toMatchObject({ connected: false, state: "connecting", last_error: expect.stringContaining("1013") })
+        await f.linked()
+        expect(f.socket()).not.toBe(socket)
+      } else {
+        expect(f.bridge.status()).toMatchObject({ connected: false, state: "parked", last_error: `revoked or unauthorized: ${reason}` })
+      }
+    }
+  })
+
   test("revocation, replacement, rollout and restart discard the previous capabilities", async () => {
     const f = await reviewLink()
     for (const code of [1008, 4000, 4001, 4012]) {

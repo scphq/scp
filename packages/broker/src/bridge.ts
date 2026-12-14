@@ -392,6 +392,11 @@ export function startBridge(options: BridgeOptions): Bridge {
     return epoch.route
   }
 
+  function disconnect() {
+    connected = false
+    invalidateRoute(currentEpoch)
+  }
+
   function invalidateRoute(epoch: ObjectiveEpoch | null) {
     if (!epoch || currentEpoch !== epoch) return
     currentEpoch = null
@@ -406,7 +411,6 @@ export function startBridge(options: BridgeOptions): Bridge {
     sourceInputs.clear()
     reported.clear()
     ready = false
-    connected = false
     epoch.cancel.abort()
     for (const [id, waiter] of pending) {
       if (waiter.socket !== epoch.socket) continue
@@ -426,7 +430,7 @@ export function startBridge(options: BridgeOptions): Bridge {
         reject(new RelayError("unavailable", `the hub did not answer ${method} within ${replyTimeoutMs / 1000} s`))
         if (currentEpoch === epoch) {
           hungUp = socket
-          invalidateRoute(epoch)
+          disconnect()
           socket.close(1000, "the hub stopped answering")
         }
       }, replyTimeoutMs + waitMs)
@@ -490,7 +494,7 @@ export function startBridge(options: BridgeOptions): Bridge {
       fail(error) {
         if (currentEpoch !== epoch) return
         const linked = epoch.published
-        invalidateRoute(epoch)
+        disconnect()
         const relay = error instanceof RelayError ? error : null
         const why = error instanceof Error ? error.message : String(error)
         if (linked) {
@@ -509,7 +513,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     currentEpoch = epoch
     const timer = setTimeout(() => {
       if (socket.readyState !== 0 || currentEpoch !== epoch) return
-      invalidateRoute(epoch)
+      disconnect()
       socket.close()
     }, CONNECT_TIMEOUT_MS)
     socket.addEventListener("open", () => {
@@ -521,10 +525,10 @@ export function startBridge(options: BridgeOptions): Bridge {
     })
     socket.addEventListener("error", () => {})
     socket.addEventListener("close", (event) => {
-      const wasUp = connected
-      invalidateRoute(epoch)
       clearTimeout(timer)
       if (ws !== socket) return
+      const wasUp = connected
+      disconnect()
       ws = null
       const close = event as CloseEvent
       const why = `${close.code}${close.reason ? ` ${close.reason}` : ""}`
@@ -721,13 +725,12 @@ export function startBridge(options: BridgeOptions): Bridge {
 
   /** the hub said it is updating: the bridge waits on `notice`, logging the change once, not each check */
   function enterUpdating(notice: RolloutNotice) {
-    invalidateRoute(currentEpoch)
+    disconnect()
     clearTimeout(retryTimer)
     clearTimeout(rolloutTimer)
     if (shutDown) return
     const fresh = !updating || updating.notice.id !== notice.id
     updating = { notice, since: fresh || !updating ? new Date().toISOString() : updating.since, until: Date.now() + notice.wait_s * 1000 }
-    connected = false
     lastError = null
     if (fresh) {
       since = updating.since
@@ -1217,13 +1220,12 @@ export function startBridge(options: BridgeOptions): Bridge {
       case "revoked":
         revokedReason = typeof params.reason === "string" ? params.reason : null
         invalidateRoute(epoch)
-        setState(false, `revoked or unauthorized: ${revokedReason ?? "the hub closed the bridge"}`)
         return
       case "rollout": {
         const notice = rolloutNotice(params)
         if (notice) {
           told = { socket: epoch.socket, notice }
-          invalidateRoute(epoch)
+          disconnect()
         }
         return
       }
@@ -1333,7 +1335,7 @@ export function startBridge(options: BridgeOptions): Bridge {
 
   /** resolves when the link is up, false when `ms` passed or the bridge stopped first */
   function linkUp(ms: number): Promise<boolean> {
-    if (connected && ws?.readyState === 1) return Promise.resolve(true)
+    if (currentEpoch?.published && ws?.readyState === 1) return Promise.resolve(true)
     if (shutDown || parked) return Promise.resolve(false)
     return new Promise((resolve) => {
       const done = (up: boolean) => {
@@ -1388,8 +1390,10 @@ export function startBridge(options: BridgeOptions): Bridge {
     const handle = handleOf(from)
     if (handle === null)
       throw new RelayError("policy_refused", `${sender} is not mirrored to the hub (the bridge's mirror selectors), so it can't message other machines`)
-    if (!connected && updating && outbox) return keep(from, params, origin)
-    if (!connected) throw unavailable()
+    if (!currentEpoch?.published) {
+      if (updating && outbox) return keep(from, params, origin)
+      throw unavailable()
+    }
     if (flushing) await flushing
     const clientId = params.client_id ?? newId("fwd")
     const sent = routed({ ...params, client_id: clientId })
@@ -1476,7 +1480,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     })
     try {
       expireOutbox()
-      for (let item = outbox.next(Date.now()); item && connected; item = outbox.next(Date.now())) {
+      for (let item = outbox.next(Date.now()); item && currentEpoch?.published; item = outbox.next(Date.now())) {
         let handle: string | null
         try {
           handle = handleOf(item.from)
@@ -1801,7 +1805,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     clearTimeout(retryTimer)
     leaveUpdating()
     if (ws) {
-      if (!connected) relinked = true
+      if (!currentEpoch?.published) relinked = true
       return
     }
     void reconnect().then(() => {
@@ -1811,7 +1815,7 @@ export function startBridge(options: BridgeOptions): Bridge {
 
   async function stop() {
     shutDown = true
-    invalidateRoute(currentEpoch)
+    disconnect()
     clearInterval(grantTimer)
     clearTimeout(retryTimer)
     clearTimeout(localTimer)
@@ -1850,7 +1854,7 @@ export function startBridge(options: BridgeOptions): Bridge {
       const secret = typeof sent.body === "string" ? findSecret(sent.body) : null
       if (secret) throw new RelayError("secret_refused", `the message looks like it carries a credential (${secret}); send a reference instead`)
     }
-    if (!connected) throw unavailable()
+    if (!currentEpoch?.published) throw unavailable()
     if (flushing) await flushing
     return request("topic_forward", {
       from: handle,
