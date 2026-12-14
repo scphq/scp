@@ -1418,9 +1418,10 @@ async fn pages_match_ordinary() {
         assert_eq!(paged, expected);
         assert_eq!(paged, off);
         assert!(calls < single_calls);
-        // Off probes the marker once. Each checked delivery loads item, space and role, then journals.
+        // Both SQLite paths check the marker. Only the disabled PostgreSQL path does too.
         let deliveries = paged["delivered"].as_array().unwrap().len();
-        assert_eq!(calls + 1, off_calls + 4 * deliveries);
+        let extra = usize::from(dialect() == Dialect::Postgres);
+        assert_eq!(calls + extra, off_calls + 4 * deliveries);
         let (retry, _) = run_page(n, Run::Retry).await;
         assert_eq!(retry, expected);
     }

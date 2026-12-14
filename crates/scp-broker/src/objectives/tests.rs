@@ -1618,38 +1618,62 @@ async fn an_endpoint_shows_its_objective_in_views_and_listings_while_the_item_is
     );
 }
 
-/// the broker's store, with statements that start with an armed prefix failing as a storage failure would
+struct Fault {
+    prefix: String,
+    skip: usize,
+    after: bool,
+    host: Option<Shared<Outbox>>,
+}
+
 struct Failing {
     inner: Arc<dyn Storage>,
-    prefix: std::sync::Mutex<Option<(String, usize)>>,
+    fault: std::sync::Mutex<Option<Fault>>,
     once: std::sync::Mutex<Option<(&'static str, SqlValue)>>,
+    builtin: bool,
+    hits: std::sync::atomic::AtomicUsize,
 }
 
 impl Failing {
     fn arm(&self, prefix: Option<&str>) {
-        *self.prefix.lock().expect("prefix") = prefix.map(|p| (p.to_owned(), 0));
+        *self.fault.lock().unwrap() = prefix.map(|prefix| Fault {
+            prefix: prefix.into(),
+            skip: 0,
+            after: false,
+            host: None,
+        });
     }
 
-    fn fails(&self, statement: &str) -> bool {
-        self.prefix
-            .lock()
-            .expect("prefix")
-            .as_mut()
-            .is_some_and(|(prefix, skip)| {
-                if !statement.trim_start().starts_with(prefix.as_str()) {
-                    return false;
-                }
-                if *skip == 0 {
-                    return true;
-                }
-                *skip -= 1;
-                false
-            })
+    fn check(&self, statement: &str, after: bool) -> crate::store::StoreResult<()> {
+        if let Some(fault) = self.fault.lock().unwrap().as_mut()
+            && fault.after == after
+            && statement.trim_start().starts_with(fault.prefix.as_str())
+        {
+            if fault.skip > 0 {
+                fault.skip -= 1;
+                return Ok(());
+            }
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(queue) = &fault.host {
+                // The writer checks host failures after the engine stages its outbox.
+                super::locked(queue).failed = Some("armed host failure".into());
+            } else {
+                return Err(crate::store::StoreError::Database("armed failure".into()));
+            }
+        }
+        Ok(())
     }
 }
 
 #[async_trait::async_trait]
 impl Storage for Failing {
+    fn origin(&self) -> crate::store::StorageOrigin {
+        if self.builtin {
+            self.inner.origin()
+        } else {
+            crate::store::StorageOrigin::Unknown
+        }
+    }
+
     async fn all(
         &self,
         statement: &str,
@@ -1658,13 +1682,18 @@ impl Storage for Failing {
         let once = super::locked(&self.once).take_if(|(prefix, value)| {
             statement.trim_start().starts_with(*prefix) && params.contains(value)
         });
-        if once.is_some() || self.fails(statement) {
+        if once.is_some() {
+            self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Err(crate::store::StoreError::Database("armed failure".into()));
         }
-        if let Some(transaction) = crate::store::active(self) {
-            return transaction.lock().await.all(statement, params).await;
-        }
-        self.inner.all(statement, params).await
+        self.check(statement, false)?;
+        let rows = if let Some(transaction) = crate::store::active(self) {
+            transaction.lock().await.all(statement, params).await?
+        } else {
+            self.inner.all(statement, params).await?
+        };
+        self.check(statement, true)?;
+        Ok(rows)
     }
 
     async fn read(
@@ -1681,12 +1710,18 @@ impl Storage for Failing {
 }
 
 async fn failing_core() -> (PathBuf, Arc<Failing>, Core) {
+    failing_core_with_origin(false).await
+}
+
+async fn failing_core_with_origin(builtin: bool) -> (PathBuf, Arc<Failing>, Core) {
     let dir = temp_dir();
     let paths = Paths::new(dir.clone());
     let failing = Arc::new(Failing {
         inner: Arc::new(SqliteStore::open(&paths.database).expect("store")),
-        prefix: std::sync::Mutex::new(None),
-        once: std::sync::Mutex::new(None),
+        fault: Default::default(),
+        once: Default::default(),
+        builtin,
+        hits: Default::default(),
     });
     let core = Core::new(
         failing.clone(),
@@ -1707,160 +1742,1565 @@ fn params(value: Value) -> serde_json::Map<String, Value> {
 }
 
 #[tokio::test]
-async fn review_fence_on_sqlite() {
-    review_fence(Engine::Sqlite).await;
-}
+#[ignore]
+async fn native_review_write_rates() {
+    const WARM: usize = 500;
+    const RUN: usize = 5_000;
+    const MARKER: &str = "SELECT 1 FROM obj_review_policy WHERE space = ''";
+    for workload in ["title", "group"] {
+        let (dir, mut core) = core().await;
+        let store = core.store.clone();
+        assert!(store.all(MARKER, &[]).await.unwrap().is_empty());
+        let human = core.human_id().await.unwrap().unwrap();
+        let conn = core.state.connect();
+        core.state
+            .bind(conn, Some(human), crate::state::Mode::Human { tty: true });
+        let shared = Arc::new(tokio::sync::Mutex::new(core));
+        let call = async |method: &str, args: Value| {
+            let guard = shared.clone().lock_owned().await;
+            Box::pin(Core::execute(
+                shared.clone(),
+                guard,
+                conn,
+                method.to_owned(),
+                params(args),
+            ))
+            .await
+            .expect(method)
+        };
+        let (method, changes) = if workload == "title" {
+            call("obj_space_create", json!({"slug":"bench","key":"BEN"})).await;
+            let item = call(
+                "obj_create",
+                json!({"space":"bench","kind":"issue","title":"seed"}),
+            )
+            .await;
+            assert_eq!(item["version"], 1);
+            let edits =
+                ["first", "second"].map(|title| json!({"item":item["id"],"set":{"title":title}}));
+            ("obj_update", edits)
+        } else {
+            store
+                .all(
+                    "INSERT INTO endpoints (id, handle, kind, harness, created_at, labels)
+                     VALUES ('ep_worker', 'worker', 'agent', 'codex', 1, '{}')",
+                    &[],
+                )
+                .await
+                .unwrap();
+            call("group", json!({"action":"create","name":"bench"})).await;
+            let moves = ["add", "remove"]
+                .map(|action| json!({"action":action,"name":"bench","endpoint":"local/worker"}));
+            ("group", moves)
+        };
+        let membership =
+            "SELECT 1 FROM group_members WHERE name = 'bench' AND endpoint = 'ep_worker'";
+        for i in 0..WARM {
+            call(method, changes[i % 2].clone()).await;
+            if workload == "group" && i < 2 {
+                assert_eq!(store.all(membership, &[]).await.unwrap().len(), 1 - i);
+            }
+        }
+        assert!(store.all(MARKER, &[]).await.unwrap().is_empty());
+        let start = std::time::Instant::now();
+        for i in 0..RUN {
+            let result = call(method, changes[i % 2].clone()).await;
+            if workload == "group" {
+                assert_eq!(result["member"], i % 2 == 0);
+            } else {
+                assert_eq!(result["version"], WARM + i + 2);
+            }
+        }
+        let rate = RUN as f64 / start.elapsed().as_secs_f64();
+        if workload == "title" {
+            let rows = store
+                .all("SELECT title, version FROM obj_items", &[])
+                .await
+                .unwrap();
+            assert_eq!(text(&rows[0], "title"), Some("second"));
+            assert_eq!(integer(&rows[0], "version"), Some((RUN + WARM + 1) as i64));
+        } else {
+            assert!(store.all(membership, &[]).await.unwrap().is_empty());
+            let rows = store
+                .all(
+                    "SELECT COUNT(*) AS n FROM audit WHERE event = 'scope_group' AND endpoint = 'ep_worker'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(integer(&rows[0], "n"), Some((RUN + WARM) as i64));
+        }
+        assert!(store.all(MARKER, &[]).await.unwrap().is_empty());
+        drop(shared);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+        println!("\nBENCH workload={workload} ops_per_s={rate:.3}");
+    }
 
-#[cfg(feature = "turso")]
-#[tokio::test(flavor = "multi_thread")]
-async fn review_fence_on_turso() {
-    review_fence(Engine::Turso).await;
-}
-
-async fn review_fence(engine: Engine) {
-    let (_dir, mut core) = core_with(engine).await;
+    let (dir, core) = core().await;
     let store = core.store.clone();
-    let human = core.human_id().await.expect("human").expect("human id");
-    let conn = core.state.connect();
-    core.state
-        .bind(conn, Some(human), crate::state::Mode::Human { tty: true });
-    let observer = core.state.connect();
-    core.state
-        .bind(observer, None, crate::state::Mode::Observer);
-    let lineage = core.state.connect();
-    core.state.bind(lineage, None, crate::state::Mode::Observer);
-    core.state.connections.get_mut(&lineage).unwrap().lineage = Some("ep_alice".into());
+    assert!(store.all(MARKER, &[]).await.unwrap().is_empty());
+    let human = core.human_id().await.unwrap().unwrap();
     let shared = Arc::new(tokio::sync::Mutex::new(core));
-    let call_as = async |conn, method: &str, args: Value| {
-        let guard = shared.clone().lock_owned().await;
-        Box::pin(Core::execute(
+    let hello = params(json!({"protocol":scp_core::protocol::PROTOCOL,"human":true,"tty":true}));
+    let mut elapsed = std::time::Duration::ZERO;
+    for i in 0..WARM + RUN {
+        if i == WARM {
+            assert!(store.all(MARKER, &[]).await.unwrap().is_empty());
+        }
+        let mut guard = shared.clone().lock_owned().await;
+        let conn = guard.state.connect();
+        let start = std::time::Instant::now();
+        let result = Box::pin(Core::execute(
             shared.clone(),
+            guard,
+            conn,
+            "hello".to_owned(),
+            hello.clone(),
+        ))
+        .await
+        .unwrap();
+        if i >= WARM {
+            elapsed += start.elapsed();
+        }
+        assert_eq!(result["endpoint"]["id"], human);
+        Box::pin(shared.lock().await.disconnect(conn)).await;
+    }
+    let rate = RUN as f64 / elapsed.as_secs_f64();
+    let rows = store
+        .all(
+            "SELECT connections, (SELECT COUNT(*) FROM audit WHERE event = 'claim'
+             AND endpoint = endpoints.id) AS n FROM endpoints WHERE handle = '_human'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(integer(&rows[0], "connections"), Some(0));
+    assert_eq!(integer(&rows[0], "n"), Some((RUN + WARM) as i64));
+    assert!(store.all(MARKER, &[]).await.unwrap().is_empty());
+    drop(shared);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+    println!("\nBENCH workload=hello ops_per_s={rate:.3}");
+}
+
+struct ReviewClient {
+    shared: crate::core::SharedCore,
+    conn: crate::state::ConnectionId,
+}
+
+impl ReviewClient {
+    async fn new(mut core: Core) -> Self {
+        let human = core.human_id().await.unwrap().unwrap();
+        let conn = core.state.connect();
+        core.state
+            .bind(conn, Some(human), crate::state::Mode::Human { tty: true });
+        Self {
+            shared: Arc::new(tokio::sync::Mutex::new(core)),
+            conn,
+        }
+    }
+
+    async fn call_as(
+        &self,
+        conn: crate::state::ConnectionId,
+        method: &str,
+        args: Value,
+    ) -> Result<Value, RpcError> {
+        let guard = self.shared.clone().lock_owned().await;
+        Box::pin(Core::execute(
+            self.shared.clone(),
             guard,
             conn,
             method.to_owned(),
             params(args),
         ))
         .await
-    };
-    let call = async |method: &str, args: Value| call_as(conn, method, args).await;
-    let refused = async |method: &str, args: Value| {
-        let error = call(method, args).await.expect_err(method);
-        let code = error.data.expect("code").code;
-        assert_eq!(code, ErrorCode::Unavailable, "{method}");
+    }
+
+    async fn call(&self, method: &str, args: Value) -> Result<Value, RpcError> {
+        self.call_as(self.conn, method, args).await
+    }
+
+    async fn ok(&self, method: &str, args: Value) -> Value {
+        self.call(method, args).await.expect(method)
+    }
+
+    async fn fenced(&self, method: &str, args: Value) {
+        let error = self.call(method, args).await.expect_err(method);
+        assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable, "{method}");
         assert_eq!(
             error.message, "this home requires review support",
             "{method}"
         );
-    };
+    }
 
-    let space = call("obj_space_create", json!({"slug": "alpha", "key": "ALP"}))
-        .await
-        .expect("write before marking the home");
-    assert_eq!(
-        store
-            .all(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'obj_review_policy'",
-                &[],
-            )
+    async fn check_readers(&self, item: &Value, worker: &str) -> crate::state::ConnectionId {
+        let (observer, lineage) = {
+            let mut core = self.shared.lock().await;
+            let observer = core.state.connect();
+            core.state
+                .bind(observer, None, crate::state::Mode::Observer);
+            let lineage = core.state.connect();
+            core.state.bind(lineage, None, crate::state::Mode::Observer);
+            core.state.connections.get_mut(&lineage).unwrap().lineage = Some(worker.into());
+            (observer, lineage)
+        };
+        let update = json!({"item": item["id"], "set": {"state": "done"}});
+        for reader in [observer, lineage] {
+            let error = self
+                .call_as(reader, "obj_update", update.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error.data.unwrap().code, ErrorCode::Unauthorized);
+            assert_eq!(error.message, "this session only reads objectives");
+            let mut core = self.shared.lock().await;
+            let missing = params(json!({"topic":"local/#obj.missing.9"}));
+            let error = Box::pin(core.obj_subscription(reader, "subscribe", &missing))
+                .await
+                .unwrap_err();
+            assert_eq!(error.data.unwrap().code, ErrorCode::Unauthorized);
+            assert_eq!(error.message, "this session only reads objectives");
+        }
+        observer
+    }
+
+    async fn check_fence(&self, item: &Value, replay: &Value) {
+        let observer = self.check_readers(item, "ep_worker").await;
+        let update = json!({"item": item["id"], "set": {"state": "done"}});
+        self.fenced("obj_create", replay.clone()).await;
+        for &method in OBJ_MUTATING {
+            let args = match method {
+                "obj_update" => update.clone(),
+                "obj_batch" => json!({"ops": [{"method": "obj_update", "params": update}]}),
+                "obj_release" => json!({"agent": "local/worker"}),
+                "obj_subscribe" => json!({"item": item["id"], "on": false}),
+                "obj_inbox_mark" => json!({"all": true, "read": true}),
+                _ => json!({}),
+            };
+            self.fenced(method, args).await;
+        }
+        for method in ["subscribe", "unsubscribe", "mute"] {
+            for topic in ["local/#obj.alpha.1", "local/#obj.missing.9"] {
+                self.fenced(method, json!({"topic": topic, "muted": true}))
+                    .await;
+            }
+        }
+        self.call("obj_spaces", json!({})).await.unwrap();
+        self.call("obj_items", json!({"space":"alpha"}))
             .await
-            .expect("policy table")
-            .len(),
-        1
-    );
-    let space_id = space["id"].as_str().expect("space id");
-    store
-        .all(
-            "INSERT INTO obj_review_policy (space, generation) VALUES (?, 1)
-             ON CONFLICT(space) DO UPDATE SET generation = excluded.generation",
-            &[SqlValue::Text(space_id.into())],
-        )
-        .await
-        .expect("space policy");
-    store
-        .all(
-            "INSERT INTO endpoints (id, handle, kind, harness, created_at, labels) VALUES ('ep_alice', 'alice', 'agent', 'codex', 1, '{}')",
-            &[],
-        )
-        .await
-        .expect("agent");
-    call(
-        "obj_space_member",
-        json!({"space": "alpha", "principal": "local/alice", "role": "member"}),
+            .unwrap();
+        let target = json!({"item":item["id"]});
+        self.call("obj_context", target.clone()).await.unwrap();
+        let after = self.call_as(observer, "obj_get", target).await.unwrap();
+        assert_eq!(after["state"], item["state"]);
+        assert_eq!(after["version"], item["version"]);
+    }
+}
+
+fn no_review_offer(core: &Core) {
+    let hello = core.hello_result(Value::Null, None);
+    let caps = hello["capabilities"].as_array().unwrap();
+    assert!(caps.iter().any(|c| c == "objectives"));
+    assert!(!caps.iter().any(|c| c == "objectives.reviews"));
+    assert!(!caps.iter().any(|c| c == "objectives.reviews.org"));
+    assert!(!core.obj.local_review_writer());
+}
+
+async fn review_open(dir: &std::path::Path, store: Arc<dyn Storage>) -> Core {
+    Core::new(
+        store,
+        Limits::default(),
+        Paths::new(dir.to_owned()),
+        dir.join("policy.json"),
     )
     .await
-    .expect("write with only a space policy");
-    let item = call(
-        "obj_create",
-        json!({"space": "alpha", "kind": "issue", "title": "work", "agent": "local/alice"}),
-    )
-    .await
-    .expect("item");
+    .unwrap()
+}
+
+#[tokio::test]
+async fn review_fence_retries_both_probes_and_propagates_storage_errors() {
+    let (_dir, store, core) = failing_core().await;
+    no_review_offer(&core);
+    let client = ReviewClient::new(core).await;
+    let topic = json!({"topic":"local/#obj.missing.1"});
+    store
+        .all("DROP TABLE obj_review_policy", &[])
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        store.arm(Some("SELECT 1 AS y FROM sqlite_master"));
+        let err = client.call("subscribe", topic.clone()).await.unwrap_err();
+        assert_eq!(err.code, -32603);
+        store.arm(None);
+        let err = client.call("subscribe", topic.clone()).await.unwrap_err();
+        assert_eq!(super::code_of(&err), ErrorCode::NotFound);
+        assert!(client.shared.lock().await.obj.review == super::ReviewPolicy::Unknown);
+    }
+    let ddl = scp_objectives::engine::schema::OBJ_SCHEMA
+        .iter()
+        .find(|s| s.starts_with("CREATE TABLE IF NOT EXISTS obj_review_policy "))
+        .unwrap();
+    store.all(ddl, &[]).await.unwrap();
+    for _ in 0..2 {
+        store.arm(Some("SELECT 1 AS y FROM obj_review_policy"));
+        let err = client.call("subscribe", topic.clone()).await.unwrap_err();
+        assert_eq!(err.code, -32603);
+        store.arm(None);
+        let err = client.call("subscribe", topic.clone()).await.unwrap_err();
+        assert_eq!(super::code_of(&err), ErrorCode::NotFound);
+        assert!(client.shared.lock().await.obj.review == super::ReviewPolicy::TablePresent);
+    }
     store
         .all("INSERT INTO obj_review_policy (space) VALUES ('')", &[])
         .await
-        .expect("home marker");
-
-    let update = json!({"item": item["id"], "set": {"state": "done"}});
-    for reader in [observer, lineage] {
-        let error = call_as(reader, "obj_update", update.clone())
-            .await
-            .expect_err("read-only update");
-        assert_eq!(error.data.expect("code").code, ErrorCode::Unauthorized);
-        assert_eq!(error.message, "this session only reads objectives");
-    }
-    for &method in OBJ_MUTATING {
-        let args = match method {
-            "obj_update" => update.clone(),
-            "obj_batch" => json!({"ops": [{"method": "obj_update", "params": update}]}),
-            "obj_release" => json!({"agent": "local/alice"}),
-            "obj_subscribe" => json!({"item": item["id"], "on": false}),
-            "obj_inbox_mark" => json!({"all": true, "read": true}),
-            _ => json!({}),
-        };
-        refused(method, args).await;
-    }
-    for method in ["subscribe", "unsubscribe", "mute"] {
-        let args = json!({"topic": "local/#obj.alpha.1", "muted": true});
-        refused(method, args).await;
-    }
-    call("obj_spaces", json!({})).await.expect("spaces");
-    call("obj_items", json!({"space": "alpha"}))
-        .await
-        .expect("items");
-    let target = json!({"item": item["id"]});
-    call("obj_context", target.clone()).await.expect("context");
-    let after = call_as(observer, "obj_get", target).await.expect("item");
-    assert_eq!(after["state"], item["state"]);
-    assert_eq!(after["version"], item["version"]);
-
-    shared
-        .lock()
-        .await
-        .obj_release("ep_alice")
-        .await
-        .expect("release");
-    let rows = store
-        .all("SELECT agent, last_agent FROM obj_items", &[])
-        .await
-        .expect("released item");
-    assert_eq!(rows[0]["agent"], SqlValue::Null);
-    assert_eq!(text(&rows[0], "last_agent"), Some("ep_alice"));
-
+        .unwrap();
+    client.fenced("subscribe", topic.clone()).await;
     store
         .all("DELETE FROM obj_review_policy WHERE space = ''", &[])
         .await
-        .expect("remove marker");
-    refused("obj_update", update).await;
+        .unwrap();
+    client.fenced("subscribe", topic).await;
+}
 
-    let org = call("obj_space_create", json!({"home": "org"}))
+#[cfg(not(feature = "turso"))]
+#[test]
+fn review_unavailable_driver_does_not_fall_back_to_sqlite() {
+    let dir = temp_dir();
+    let path = Paths::new(dir.clone()).database;
+    assert!(Engine::Turso.open(&path).is_err());
+    assert!(!path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn review_fence_on_unknown_store() {
+    review_fence(Engine::Sqlite, true).await;
+}
+
+#[cfg(feature = "turso")]
+#[tokio::test]
+async fn review_fence_on_feature_sqlite() {
+    review_fence(Engine::Sqlite, false).await;
+}
+
+#[cfg(feature = "turso")]
+#[tokio::test(flavor = "multi_thread")]
+async fn review_fence_on_turso() {
+    review_fence(Engine::Turso, false).await;
+}
+
+const REVIEW_MARKER: &str = "SELECT generation FROM obj_review_policy WHERE space = ''";
+const REVIEW_GUARDS: &str = "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'
+    AND name GLOB 'obj_review_guard_v1_*' ORDER BY name";
+
+#[cfg(not(feature = "turso"))]
+mod review_native {
+    use super::*;
+    use crate::identity::review_identity::history;
+    use crate::objectives::locked;
+    use scp_objectives::types::{ObjCaller, ObjCallerKind};
+
+    impl ReviewClient {
+        pub(super) async fn ready(mut core: Core) -> Self {
+            assert!(core.obj.local_review_writer());
+            let conn = core.state.connect();
+            let client = Self {
+                shared: Arc::new(tokio::sync::Mutex::new(core)),
+                conn,
+            };
+            let hello = client
+                .ok(
+                    "hello",
+                    json!({"protocol":"scp/1","human":true,"tty":true,
+                           "capabilities":["local_addresses"]}),
+                )
+                .await;
+            let parts = hello["capabilities"].as_array().unwrap();
+            for part in ["objectives", "objectives.wake", "objectives.reviews"] {
+                assert!(parts.iter().any(|p| p == part), "{part}");
+            }
+            assert!(!parts.iter().any(|p| p == "objectives.reviews.org"));
+            client
+        }
+
+        pub(super) async fn refused(&self, method: &str, args: Value, reason: &str) {
+            let error = self.call(method, args).await.unwrap_err();
+            let data = error.data.unwrap();
+            assert_eq!(data.code, ErrorCode::ScopeRefused);
+            assert_eq!(data.extra["reason"], reason);
+        }
+
+        async fn snapshot(&self) -> Vec<Vec<crate::store::Row>> {
+            let core = self.shared.lock().await;
+            history(&core).await
+        }
+    }
+
+    pub(super) fn enable() -> Value {
+        json!({
+            "space":"alpha","reason":"Require a second opinion","client_id":"enable",
+            "set":{"settings":{"review":{"mode":"required","reviewer":"either"}}}
+        })
+    }
+
+    #[tokio::test]
+    async fn unmarked_group_changes_skip_round_scans() {
+        use std::sync::atomic::Ordering;
+
+        const SCAN: &str = "SELECT r.*, p.latest_id FROM obj_reviews r";
+        let dir = temp_dir();
+        let store = Arc::new(Failing {
+            inner: Engine::Sqlite
+                .open(&Paths::new(dir.clone()).database)
+                .unwrap(),
+            fault: Default::default(),
+            once: Default::default(),
+            builtin: true,
+            hits: Default::default(),
+        });
+        let core = review_open(&dir, store.clone()).await;
+        crate::endpoints::tests::seed(&core).await.unwrap();
+        let client = ReviewClient::ready(core).await;
+        client
+            .ok("obj_space_create", json!({"slug":"alpha","key":"ALP"}))
+            .await;
+        let change = |action| json!({"name":"ops","action":action,"endpoint":"local/worker"});
+        let members = "SELECT 1 FROM group_members WHERE name = 'ops' AND endpoint = 'worker'";
+        for prefix in [
+            "SELECT * FROM endpoints WHERE handle = ?",
+            "SELECT * FROM topics WHERE id IN (SELECT topic FROM topic_subs)",
+            "SELECT 1 FROM obj_review_policy WHERE space = ''",
+            SCAN,
+        ] {
+            store.arm(Some(prefix));
+            client.ok("group", change("add")).await;
+            assert_eq!(store.all(members, &[]).await.unwrap().len(), 1);
+            client.ok("group", change("remove")).await;
+            assert!(store.all(members, &[]).await.unwrap().is_empty());
+            assert_eq!(store.hits.load(Ordering::SeqCst), 0, "{prefix}");
+        }
+        client
+            .ok("group", json!({"name":"ops","action":"rules","in":[]}))
+            .await;
+        assert_eq!(store.hits.load(Ordering::SeqCst), 0);
+        assert!(store.all(REVIEW_MARKER, &[]).await.unwrap().is_empty());
+
+        store.arm(None);
+        client.ok("obj_space_update", enable()).await;
+        for (index, action) in ["add", "remove"].into_iter().enumerate() {
+            store.arm(Some(SCAN));
+            let err = client.call("group", change(action)).await.unwrap_err();
+            assert_eq!(err.data.unwrap().code, ErrorCode::Unavailable);
+            assert_eq!(store.hits.load(Ordering::SeqCst), index + 1);
+            assert_eq!(store.all(members, &[]).await.unwrap().len(), index);
+            store.arm(None);
+            client.ok("group", change(action)).await;
+        }
+        drop(client);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_human_cannot_approve_through_an_agent_and_a_peer_approval_is_used_once() {
+        let (_dir, core) = core().await;
+        let store = core.store.clone();
+        let client = ReviewClient::ready(core).await;
+        let agent = client.shared.lock().await.state.connect();
+        let claimed = client
+            .call_as(
+                agent,
+                "hello",
+                json!({"protocol":"scp/1","capabilities":["local_addresses"],
+                       "claim":{"handle":"worker","harness":"codex"}}),
+            )
+            .await
+            .unwrap();
+        let worker = claimed["endpoint"]["id"].as_str().unwrap();
+        let space = client
+            .ok(
+                "obj_space_create",
+                json!({"slug":"alpha","key":"ALP","access":"org_write",
+                       "settings":{"review":{"mode":"required","reviewer":"either",
+                                             "default_reviewer":"local/worker"}}}),
+            )
+            .await;
+        assert_eq!(space["settings"]["review"]["mode"], "required");
+        assert_eq!(space["settings"]["review"]["default_reviewer"], worker);
+        let events = client.ok("obj_events", json!({"space":"alpha"})).await;
+        assert!(
+            events["events"][0]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("Independent review needs a second human account.")
+        );
+        let lane = client
+            .ok(
+                "obj_create",
+                json!({"space":"alpha","kind":"issue","title":"Lane","agent":worker}),
+            )
+            .await;
+        let wake = client.ok("obj_wake", json!({"item":lane["id"]})).await;
+        assert_eq!(wake["target"], worker);
+        assert_eq!(wake["outcome"], "live");
+
+        let item = client
+            .ok(
+                "obj_create",
+                json!({"space":"alpha","kind":"issue","title":"Work"}),
+            )
+            .await;
+        client.check_readers(&item, worker).await;
+        let target = json!({"item":item["id"]});
+        let pins = client.ok("obj_reviews", target.clone()).await;
+        let request = |reviewer: &str| {
+            json!({"item":item["id"],"reviewer":reviewer,"if_version":pins["version"],
+                   "if_material":pins["material"],"if_review":pins["latest_id"]})
+        };
+        let before = client.snapshot().await;
+        for reviewer in ["me", worker] {
+            client
+                .refused("obj_review_request", request(reviewer), "review_ineligible")
+                .await;
+        }
+        let close = json!({"item":item["id"],"set":{"state":"done"},"client_id":"close"});
+        client
+            .refused("obj_update", close.clone(), "review_required")
+            .await;
+        assert_eq!(client.snapshot().await, before);
+
+        store
+            .all(
+                "INSERT INTO endpoints (id, handle, kind, created_at)
+                 VALUES ('ep_peer', 'peer', 'human', 1)",
+                &[],
+            )
+            .await
+            .unwrap();
+        let round = client.ok("obj_review_request", request("ep_peer")).await;
+        assert_eq!(round["review"]["state"], "requested");
+        let vote = json!({"item":item["id"],"review":round["review"]["id"],"decision":"approved"});
+        for conn in [client.conn, agent] {
+            let err = client
+                .call_as(conn, "obj_review_decide", vote.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err.data.unwrap().code, ErrorCode::ScopeRefused);
+            assert_eq!(err.message, "only the named reviewer can decide");
+        }
+        {
+            let mut core = client.shared.lock().await;
+            let peer = ObjCaller {
+                principal: "ep_peer".into(),
+                kind: ObjCallerKind::Human,
+                steward: false,
+                read_only: false,
+            };
+            let approved = Box::pin(core.obj_call(&peer, "obj_review_decide", params(vote)))
+                .await
+                .unwrap();
+            assert_eq!(approved["review"]["state"], "approved");
+            Box::pin(core.obj_flush()).await;
+        }
+        let done = client.ok("obj_update", close.clone()).await;
+        assert_eq!(done["state_category"], "completed");
+        let used = client.snapshot().await;
+        assert_eq!(client.ok("obj_update", close).await, done);
+        assert_eq!(client.snapshot().await, used);
+        client
+            .ok(
+                "obj_update",
+                json!({"item":item["id"],"set":{"state":"in_progress"}}),
+            )
+            .await;
+        client
+            .refused(
+                "obj_update",
+                json!({"item":item["id"],"set":{"state":"done"}}),
+                "review_required",
+            )
+            .await;
+        let history = client.ok("obj_reviews", target).await;
+        let rounds = history["reviews"].as_array().unwrap();
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0]["id"], round["review"]["id"]);
+        assert_eq!(rounds[0]["used_version"], done["version"]);
+        let uses = store
+            .all(
+                "SELECT 1 FROM obj_events WHERE summary = 'Independent review approval used'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(uses.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn late_activation_checks_guard_definitions_before_replay() {
+        let (dir, core) = core().await;
+        let path = core.paths.database.clone();
+        let store = core.store.clone();
+        let client = ReviewClient::ready(core).await;
+        let replay = json!({"slug":"alpha","key":"ALP","client_id":"first"});
+        let original = client.ok("obj_space_create", replay.clone()).await;
+        assert!(store.all(REVIEW_MARKER, &[]).await.unwrap().is_empty());
+        let other = Engine::Sqlite.open(&path).unwrap();
+        let writer = ReviewClient::ready(review_open(&dir, other.clone()).await).await;
+        writer.ok("obj_space_update", enable()).await;
+        let guards = other.all(REVIEW_GUARDS, &[]).await.unwrap();
+        assert_eq!(guards.len(), 3);
+        assert_eq!(
+            client.ok("obj_space_create", replay.clone()).await,
+            original
+        );
+        let item = client
+            .ok(
+                "obj_create",
+                json!({"space":"alpha","kind":"issue","title":"Late"}),
+            )
+            .await;
+        client
+            .refused(
+                "obj_update",
+                json!({"item":item["id"],"set":{"state":"done"}}),
+                "review_required",
+            )
+            .await;
+        for row in &guards {
+            let name = text(row, "name").unwrap();
+            other
+                .all(&format!("DROP TRIGGER {name}"), &[])
+                .await
+                .unwrap();
+            for replaced in [false, true] {
+                if replaced {
+                    let ddl = format!(
+                        "CREATE TRIGGER {name} AFTER INSERT ON obj_items BEGIN SELECT 1; END"
+                    );
+                    other.all(&ddl, &[]).await.unwrap();
+                }
+                let damaged = other.all(REVIEW_GUARDS, &[]).await.unwrap();
+                let err = client
+                    .call("obj_space_create", replay.clone())
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.data.unwrap().code, ErrorCode::Unavailable);
+                assert_eq!(err.message, "the objectives store failed");
+                assert_eq!(other.all(REVIEW_GUARDS, &[]).await.unwrap(), damaged);
+            }
+            other
+                .all(&format!("DROP TRIGGER {name}"), &[])
+                .await
+                .unwrap();
+            other.all(text(row, "sql").unwrap(), &[]).await.unwrap();
+            assert_eq!(
+                client.ok("obj_space_create", replay.clone()).await,
+                original
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_home_retains_guards_and_serves_writes_replay_and_topics_after_restart() {
+        let (dir, core) = core().await;
+        let path = core.paths.database.clone();
+        let store = core.store.clone();
+        let client = ReviewClient::ready(core).await;
+        client
+            .ok("obj_space_create", json!({"slug":"alpha","key":"ALP"}))
+            .await;
+        client.ok("obj_space_update", enable()).await;
+        let marker = store.all(REVIEW_MARKER, &[]).await.unwrap();
+        let guards = store.all(REVIEW_GUARDS, &[]).await.unwrap();
+        assert_eq!(marker.len(), 1);
+        assert_eq!(guards.len(), 3);
+        let mut disable = json!({
+            "space":"alpha","set":{"settings":{"review":{"mode":"none"}}},"client_id":"disable"
+        });
+        let err = client
+            .call("obj_space_update", disable.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.data.unwrap().code, ErrorCode::InvalidParams);
+        disable["reason"] = json!("Finish with one human");
+        let changed = client.ok("obj_space_update", disable.clone()).await;
+        assert_eq!(changed["settings"]["review"]["mode"], "none");
+        assert_eq!(store.all(REVIEW_MARKER, &[]).await.unwrap(), marker);
+        assert_eq!(store.all(REVIEW_GUARDS, &[]).await.unwrap(), guards);
+        drop((client, store));
+
+        let store = Engine::Sqlite.open(&path).unwrap();
+        let client = ReviewClient::ready(review_open(&dir, store.clone()).await).await;
+        assert_eq!(client.ok("obj_space_update", disable).await, changed);
+        let events = client.ok("obj_events", json!({"space":"alpha"})).await;
+        let changes: Vec<_> = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| &event["changes"])
+            .filter(|change| change["review"]["to"]["mode"] == "none")
+            .collect();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0]["review"]["from"]["mode"], "required");
+        assert_eq!(changes[0]["reason"]["to"], "Finish with one human");
+        let item = client
+            .ok(
+                "obj_create",
+                json!({"space":"alpha","kind":"issue","title":"Ordinary"}),
+            )
+            .await;
+        let close = json!({"item":item["id"],"set":{"state":"done"},"client_id":"close"});
+        let done = client.ok("obj_update", close.clone()).await;
+        assert_eq!(done["state_category"], "completed");
+        assert_eq!(client.ok("obj_update", close).await, done);
+        for (method, subscribed) in [
+            ("unsubscribe", false),
+            ("subscribe", true),
+            ("mute", false),
+            ("mute", true),
+            ("unsubscribe", false),
+        ] {
+            let mut args = json!({"topic":"local/#obj.alpha.1"});
+            if method == "mute" {
+                args["muted"] = json!(!subscribed);
+            }
+            client.ok(method, args).await;
+            let rows = store
+                .all(
+                    "SELECT 1 FROM obj_subs WHERE target = ?",
+                    &[SqlValue::Text(item["id"].as_str().unwrap().into())],
+                )
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), usize::from(subscribed), "{method}");
+        }
+        assert_eq!(store.all(REVIEW_MARKER, &[]).await.unwrap(), marker);
+        assert_eq!(store.all(REVIEW_GUARDS, &[]).await.unwrap(), guards);
+    }
+
+    #[tokio::test]
+    async fn activation_rolls_back_every_stage_and_retries_the_same_client_id() {
+        const REPLAY: &str = "INSERT OR REPLACE INTO obj_idem";
+        for (prefix, host) in [
+            ("UPDATE obj_spaces SET settings", false),
+            (
+                "INSERT INTO obj_review_policy (space, generation) VALUES ('', 1)",
+                false,
+            ),
+            ("CREATE TRIGGER obj_review_guard_v1_settings", false),
+            ("CREATE TRIGGER obj_review_guard_v1_done", false),
+            ("CREATE TRIGGER obj_review_guard_v1_insert", false),
+            (
+                "INSERT INTO obj_review_policy (space, generation) VALUES (?, ?)",
+                false,
+            ),
+            ("INSERT INTO obj_events", false),
+            (REPLAY, false),
+            (REPLAY, true),
+        ] {
+            let dir = temp_dir();
+            let store = Arc::new(Failing {
+                inner: Engine::Sqlite
+                    .open(&Paths::new(dir.clone()).database)
+                    .unwrap(),
+                fault: Default::default(),
+                once: Default::default(),
+                builtin: true,
+                hits: Default::default(),
+            });
+            let core = review_open(&dir, store.clone()).await;
+            let queue = core.obj.outbox.clone();
+            let client = ReviewClient::ready(core).await;
+            client
+                .ok("obj_space_create", json!({"slug":"alpha","key":"ALP"}))
+                .await;
+            client.ok("obj_watch", json!({})).await;
+            let (send, mut frames) = tokio::sync::mpsc::unbounded_channel();
+            {
+                let mut core = client.shared.lock().await;
+                core.state.connections.get_mut(&client.conn).unwrap().events = Some(send);
+            }
+            let before = client.snapshot().await;
+            *store.fault.lock().unwrap() = Some(Fault {
+                prefix: prefix.into(),
+                skip: 0,
+                after: true,
+                host: host.then_some(queue.clone()),
+            });
+            let err = client.call("obj_space_update", enable()).await.unwrap_err();
+            store.arm(None);
+            assert_eq!(
+                store.hits.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{prefix}"
+            );
+            assert_eq!(err.data.unwrap().code, ErrorCode::Unavailable, "{prefix}");
+            assert_eq!(client.snapshot().await, before, "{prefix}");
+            assert!(store.all(REVIEW_MARKER, &[]).await.unwrap().is_empty());
+            assert!(store.all(REVIEW_GUARDS, &[]).await.unwrap().is_empty());
+            assert_eq!(locked(&queue).marks(), [0; 3]);
+            assert!(locked(&queue).failed.is_none());
+            assert!(frames.is_empty());
+
+            let changed = client.ok("obj_space_update", enable()).await;
+            assert_eq!(changed["settings"]["review"]["mode"], "required");
+            assert_eq!(store.all(REVIEW_MARKER, &[]).await.unwrap().len(), 1);
+            assert_eq!(store.all(REVIEW_GUARDS, &[]).await.unwrap().len(), 3);
+            let generations = store
+                .all(
+                    "SELECT generation FROM obj_review_policy WHERE space != ''",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(generations.len(), 1);
+            assert_eq!(integer(&generations[0], "generation"), Some(1));
+            let frame = frames.try_recv().unwrap();
+            assert_eq!(frame["method"], "obj");
+            assert_eq!(
+                frame["params"]["event"]["changes"]["review"]["to"]["mode"],
+                "required"
+            );
+            let committed = client.snapshot().await;
+            assert_eq!(client.ok("obj_space_update", enable()).await, changed);
+            assert_eq!(client.snapshot().await, committed);
+            assert!(frames.is_empty());
+            drop((client, store));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+async fn review_fence(engine: Engine, custom: bool) {
+    let dir = temp_dir();
+    let path = Paths::new(dir.clone()).database;
+    let open = || -> Arc<dyn Storage> {
+        let store = engine.open(&path).unwrap();
+        if custom {
+            Arc::new(Failing {
+                inner: store,
+                fault: Default::default(),
+                once: Default::default(),
+                builtin: false,
+                hits: Default::default(),
+            })
+        } else {
+            store
+        }
+    };
+    let store = open();
+    let core = review_open(&dir, store.clone()).await;
+    no_review_offer(&core);
+    let client = ReviewClient::new(core).await;
+    let space = client
+        .call("obj_space_create", json!({"slug":"alpha","key":"ALP"}))
         .await
-        .expect_err("no linked hub");
-    assert_eq!(org.data.expect("code").code, ErrorCode::NotFound);
+        .unwrap();
+    let id = space["id"].as_str().unwrap();
+    let other = engine.open(&path).unwrap();
+    other
+        .all(
+            "UPDATE obj_review_policy SET generation = 1 WHERE space = ?",
+            &[SqlValue::Text(id.into())],
+        )
+        .await
+        .unwrap();
+    store
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, harness, created_at, labels)
+             VALUES ('ep_worker', 'worker', 'agent', 'codex', 1, '{}')",
+            &[],
+        )
+        .await
+        .unwrap();
+    client
+        .call(
+            "obj_space_member",
+            json!({"space":"alpha","principal":"local/worker","role":"member"}),
+        )
+        .await
+        .unwrap();
+    let replay = json!({
+        "space":"alpha","kind":"issue","title":"work","agent":"local/worker","client_id":"first"
+    });
+    let item = client.call("obj_create", replay.clone()).await.unwrap();
+    assert_eq!(
+        client.call("obj_create", replay.clone()).await.unwrap(),
+        item
+    );
+    for method in ["obj_reviews", "obj_review_request", "obj_review_decide"] {
+        let err = client
+            .call(method, json!({"item":item["id"]}))
+            .await
+            .unwrap_err();
+        assert_eq!(super::code_of(&err), ErrorCode::MethodNotFound);
+    }
+    for (method, args) in [
+        ("obj_get", json!({"item":item["id"],"reviews":false})),
+        (
+            "obj_items",
+            json!({"space":"alpha","filter":"review:approved"}),
+        ),
+        (
+            "obj_space_update",
+            json!({
+                "space":"alpha","reason":"Enable",
+                "set":{"settings":{"review":{"mode":"required","reviewer":"human"}}}
+            }),
+        ),
+    ] {
+        let err = client.call(method, args).await.unwrap_err();
+        assert_eq!(super::code_of(&err), ErrorCode::InvalidParams);
+    }
+    assert!(store.all(REVIEW_MARKER, &[]).await.unwrap().is_empty());
+    let rows = other
+        .all("SELECT settings FROM obj_spaces", &[])
+        .await
+        .unwrap();
+    let mut settings: Value = serde_json::from_str(text(&rows[0], "settings").unwrap()).unwrap();
+    for (generation, policy) in [
+        (2, json!({"mode":"required","reviewer":"human"})),
+        (3, json!({"mode":"none"})),
+    ] {
+        settings["review"] = policy;
+        crate::store::transaction(other.clone(), async {
+            if generation == 2 {
+                other
+                    .all("INSERT INTO obj_review_policy VALUES ('', 1)", &[])
+                    .await?;
+            }
+            other
+                .all(
+                    "UPDATE obj_review_policy SET generation = ? WHERE space = ?",
+                    &[SqlValue::Int(generation), SqlValue::Text(id.into())],
+                )
+                .await?;
+            other
+                .all(
+                    "UPDATE obj_spaces SET settings = ? WHERE id = ?",
+                    &[
+                        SqlValue::Text(settings.to_string()),
+                        SqlValue::Text(id.into()),
+                    ],
+                )
+                .await?;
+            Ok::<_, crate::store::StoreError>(())
+        })
+        .await
+        .unwrap();
+        client.check_fence(&item, &replay).await;
+    }
+    drop(other);
+    drop(client);
+    drop(store);
+
+    let store = open();
+    let core = review_open(&dir, store.clone()).await;
+    no_review_offer(&core);
+    let client = ReviewClient::new(core).await;
+    client.check_fence(&item, &replay).await;
+    assert_eq!(store.all(REVIEW_MARKER, &[]).await.unwrap().len(), 1);
+    let guards = store.all(REVIEW_GUARDS, &[]).await.unwrap();
+    assert_eq!(
+        guards.len(),
+        if !custom && engine == Engine::Sqlite {
+            3
+        } else {
+            0
+        }
+    );
+    {
+        let mut core = client.shared.lock().await;
+        core.obj_directory()
+            .run(core.obj_retire_in_tx("ep_worker"))
+            .await
+            .unwrap();
+        core.obj_flush().await;
+        let rows = store
+            .all("SELECT agent, last_agent FROM obj_items", &[])
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["agent"], SqlValue::Null);
+        assert_eq!(text(&rows[0], "last_agent"), Some("ep_worker"));
+        let grant = crate::store::Row::from([
+            (
+                "issuer".into(),
+                SqlValue::Text(core.human_id().await.unwrap().unwrap()),
+            ),
+            (
+                "objective".into(),
+                SqlValue::Text(json!({"item":item["id"]}).to_string()),
+            ),
+        ]);
+        core.obj_directory()
+            .run(core.obj_map_in_tx(&grant, "ep_worker"))
+            .await
+            .unwrap();
+        core.obj_flush().await;
+        let row = core.must_endpoint("ep_worker").await.unwrap();
+        assert!(text(&row, "objective").is_some());
+        let rows = store.all("SELECT agent FROM obj_items", &[]).await.unwrap();
+        assert_eq!(text(&rows[0], "agent"), Some("ep_worker"));
+    }
+    assert_eq!(store.all(REVIEW_MARKER, &[]).await.unwrap().len(), 1);
+    let org = client
+        .call("obj_space_create", json!({"home":"org"}))
+        .await
+        .unwrap_err();
+    assert_eq!(super::code_of(&org), ErrorCode::NotFound);
     let external = super::external::External::new(fake(), None);
-    shared.lock().await.obj.external = Some(Arc::new(external));
-    call("obj_space_create", json!({"slug": "beta", "key": "BET"}))
+    client.shared.lock().await.obj.external = Some(Arc::new(external));
+    client
+        .call("obj_space_create", json!({"slug":"beta","key":"BET"}))
         .await
-        .expect("provider write");
+        .unwrap();
+}
+
+#[tokio::test]
+async fn review_requires_controller_hooks_even_with_sqlite_and_host_opt_in() {
+    use scp_objectives::engine::{
+        MyAgents, ObjChatLaunch, ObjChatMessageOut, ObjChatStop, ObjDelivery, ObjEmitted,
+        ObjEndpointState, ObjHost, ObjRequest, Objectives, Res,
+    };
+    use scp_objectives::types::{ObjCaller, ObjPrincipalView};
+
+    struct WithoutControllers(Arc<Objectives>);
+
+    #[async_trait::async_trait]
+    impl ObjHost for WithoutControllers {
+        fn serve_reviews(&self) -> bool {
+            true
+        }
+        fn sqlite_review_guards(&self) -> bool {
+            true
+        }
+        fn home(&self) -> String {
+            self.0.host().home()
+        }
+        fn is_home(&self, segment: &str) -> bool {
+            self.0.host().is_home(segment)
+        }
+        fn now(&self) -> i64 {
+            self.0.host().now()
+        }
+        fn hash(&self, value: &str) -> String {
+            self.0.host().hash(value)
+        }
+        async fn principal(&self, id: &str) -> Option<ObjPrincipalView> {
+            self.0.host().principal(id).await
+        }
+        async fn resolve(&self, input: &str) -> Option<String> {
+            self.0.host().resolve(input).await
+        }
+        async fn ancestors(&self, endpoint: &str) -> Vec<String> {
+            self.0.host().ancestors(endpoint).await
+        }
+        async fn authority(&self, a: &str, b: &str) -> bool {
+            self.0.host().authority(a, b).await
+        }
+        async fn steward(&self, principal: &str) -> bool {
+            self.0.host().steward(principal).await
+        }
+        async fn my_agents(&self, caller: &ObjCaller) -> MyAgents {
+            self.0.host().my_agents(caller).await
+        }
+        fn secret(&self, text: &str) -> Option<String> {
+            self.0.host().secret(text)
+        }
+        async fn deliver(&self, delivery: ObjDelivery) -> Res<()> {
+            self.0.host().deliver(delivery).await
+        }
+        async fn endpoint(&self, id: &str) -> Option<ObjEndpointState> {
+            self.0.host().endpoint(id).await
+        }
+        async fn request(&self, request: ObjRequest) -> Res<String> {
+            self.0.host().request(request).await
+        }
+        fn redact(&self, text: &str) -> String {
+            self.0.host().redact(text)
+        }
+        async fn start_chat(&self, chat: ObjChatLaunch) -> Res<()> {
+            self.0.host().start_chat(chat).await
+        }
+        async fn chat_message(&self, message: ObjChatMessageOut) -> Res<()> {
+            self.0.host().chat_message(message).await
+        }
+        async fn purge_thread(&self, thread: &str) -> Res<()> {
+            self.0.host().purge_thread(thread).await
+        }
+        async fn end_chat(&self, chat: ObjChatStop) -> Res<()> {
+            self.0.host().end_chat(chat).await
+        }
+        async fn emit(&self, event: ObjEmitted) -> Res<()> {
+            self.0.host().emit(event).await
+        }
+    }
+
+    let (_dir, mut core) = core().await;
+    let host = Arc::new(WithoutControllers(core.obj.engine.clone()));
+    core.obj.engine = Arc::new(Objectives::new(core.obj.sql.clone(), host, None));
+    core.lend(core.obj.engine.migrate()).await.unwrap();
+    assert!(core.obj.engine.host().review_host().is_none());
+    assert!(!core.obj.engine.reviews_enabled());
+    no_review_offer(&core);
+    let store = core.store.clone();
+    let client = ReviewClient::new(core).await;
+    let space = json!({"slug":"alpha","key":"ALP","client_id":"first"});
+    client
+        .call("obj_space_create", space.clone())
+        .await
+        .unwrap();
+    let err = client.call("obj_reviews", json!({})).await.unwrap_err();
+    assert_eq!(super::code_of(&err), ErrorCode::MethodNotFound);
+    let err = client
+        .call("obj_spaces", json!({"reviews":true}))
+        .await
+        .unwrap_err();
+    assert_eq!(super::code_of(&err), ErrorCode::InvalidParams);
+    store
+        .all("INSERT INTO obj_review_policy VALUES ('', 1)", &[])
+        .await
+        .unwrap();
+    client.fenced("obj_space_create", space).await;
+}
+
+#[tokio::test]
+async fn review_failed_probe_preserves_base_service_and_rollback_preserves_old_guards() {
+    use std::sync::atomic::Ordering;
+
+    let dir = temp_dir();
+    let store = Arc::new(Failing {
+        inner: Engine::Sqlite
+            .open(&Paths::new(dir.clone()).database)
+            .unwrap(),
+        fault: Default::default(),
+        once: Default::default(),
+        builtin: true,
+        hits: Default::default(),
+    });
+    store.arm(Some("CREATE TRIGGER obj_review_guard_v1_insert"));
+    let core = review_open(&dir, store.clone()).await;
+    assert_eq!(store.hits.load(Ordering::SeqCst), 1);
+    no_review_offer(&core);
+    let client = ReviewClient::new(core).await;
+    client
+        .call("obj_space_create", json!({"slug":"alpha","key":"ALP"}))
+        .await
+        .unwrap();
+    assert!(store.all(REVIEW_MARKER, &[]).await.unwrap().is_empty());
+    assert!(store.all(REVIEW_GUARDS, &[]).await.unwrap().is_empty());
+    drop(client);
+    store.arm(None);
+    let restored = review_open(&dir, store.clone()).await;
+    #[cfg(not(feature = "turso"))]
+    {
+        let client = ReviewClient::ready(restored).await;
+        let spaces = client.ok("obj_spaces", json!({"reviews":true})).await;
+        assert_eq!(spaces["spaces"][0]["settings"]["review"]["mode"], "none");
+    }
+    #[cfg(feature = "turso")]
+    {
+        no_review_offer(&restored);
+        drop(restored);
+    }
+    assert!(store.all(REVIEW_MARKER, &[]).await.unwrap().is_empty());
+    assert!(store.all(REVIEW_GUARDS, &[]).await.unwrap().is_empty());
+    store.arm(Some("CREATE TRIGGER obj_review_guard_v1_insert"));
+    store
+        .all("UPDATE obj_review_policy SET generation = 1", &[])
+        .await
+        .unwrap();
+    store
+        .all(
+            "CREATE TRIGGER obj_review_guard_v1_done AFTER INSERT ON obj_items BEGIN SELECT 1; END",
+            &[],
+        )
+        .await
+        .unwrap();
+    let old = store.all(REVIEW_GUARDS, &[]).await.unwrap();
+    let core = review_open(&dir, store.clone()).await;
+    assert_eq!(store.hits.load(Ordering::SeqCst), 2);
+    no_review_offer(&core);
+    assert_eq!(store.all(REVIEW_GUARDS, &[]).await.unwrap(), old);
+    assert_eq!(store.all(REVIEW_MARKER, &[]).await.unwrap().len(), 1);
+    let client = ReviewClient::new(core).await;
+    client
+        .fenced("obj_inbox_mark", json!({"all":true,"read":true}))
+        .await;
+    drop(client);
+    store.arm(None);
+    let restored = review_open(&dir, store.clone()).await;
+    #[cfg(not(feature = "turso"))]
+    {
+        let client = ReviewClient::ready(restored).await;
+        let result = client
+            .ok(
+                "obj_create",
+                json!({"space":"alpha","kind":"issue","title":"Recovered"}),
+            )
+            .await;
+        let view = client
+            .ok("obj_get", json!({"item":result["id"],"reviews":true}))
+            .await;
+        assert_eq!(view["review"]["mode"], "none");
+    }
+    #[cfg(feature = "turso")]
+    no_review_offer(&restored);
+    assert_eq!(store.all(REVIEW_MARKER, &[]).await.unwrap().len(), 1);
+    assert_eq!(store.all(REVIEW_GUARDS, &[]).await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn review_native_reopen_recovers_marker_and_repairs_only_damaged_guards() {
+    let (dir, core) = core().await;
+    let store = core.store.clone();
+    let path = core.paths.database.clone();
+    drop(core);
+    let reopen = async || {
+        let fresh = Engine::Sqlite.open(&path).unwrap();
+        drop(review_open(&dir, fresh).await);
+    };
+    reopen().await;
+    assert!(store.all(REVIEW_MARKER, &[]).await.unwrap().is_empty());
+    assert!(store.all(REVIEW_GUARDS, &[]).await.unwrap().is_empty());
+    for sql in [
+        "CREATE TRIGGER unrelated AFTER INSERT ON obj_items BEGIN SELECT 1; END",
+        "INSERT INTO obj_review_policy VALUES ('', 1)",
+    ] {
+        store.all(sql, &[]).await.unwrap();
+    }
+    reopen().await;
+    let healthy = store.all(REVIEW_GUARDS, &[]).await.unwrap();
+    assert_eq!(healthy.len(), 3);
+    let version = "PRAGMA main.schema_version";
+    let before = store.all(version, &[]).await.unwrap();
+    reopen().await;
+    assert_eq!(store.all(version, &[]).await.unwrap(), before);
+    for sql in [
+        "DELETE FROM obj_review_policy WHERE space = ''",
+        "INSERT INTO obj_review_policy VALUES ('old', 2)",
+        "DROP TRIGGER obj_review_guard_v1_insert",
+        "DROP TRIGGER obj_review_guard_v1_settings",
+        "DROP TRIGGER obj_review_guard_v1_done",
+        "CREATE TRIGGER obj_review_guard_v1_settings BEFORE UPDATE OF settings ON obj_spaces BEGIN SELECT 1; END",
+    ] {
+        store.all(sql, &[]).await.unwrap();
+    }
+    let done = text(&healthy[0], "sql").unwrap();
+    assert!(done.contains("BEFORE UPDATE OF state_cat"));
+    for damaged in [
+        done.replace("BEFORE UPDATE", "AFTER UPDATE"),
+        done.replace("UPDATE OF state_cat", "UPDATE OF title"),
+    ] {
+        store
+            .all("DROP TRIGGER IF EXISTS obj_review_guard_v1_done", &[])
+            .await
+            .unwrap();
+        store.all(&damaged, &[]).await.unwrap();
+        reopen().await;
+        assert_eq!(store.all(REVIEW_MARKER, &[]).await.unwrap().len(), 1);
+        assert_eq!(store.all(REVIEW_GUARDS, &[]).await.unwrap(), healthy);
+    }
+    let unrelated = "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'unrelated'";
+    assert_eq!(store.all(unrelated, &[]).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn review_native_guards_check_legacy_statements_and_batch_rollback() {
+    let (dir, core) = core().await;
+    let store = core.store.clone();
+    drop(core);
+    let run = async |sql: &str| {
+        store.all(sql, &[]).await.unwrap();
+    };
+    run("INSERT INTO obj_review_policy VALUES ('', 1)").await;
+    drop(review_open(&dir, store.clone()).await);
+    assert_eq!(store.all(REVIEW_GUARDS, &[]).await.unwrap().len(), 3);
+    run(r#"INSERT INTO obj_spaces
+        (id,slug,key,name,description,access,timezone,settings,states,next_number,seq,created_at,created_by)
+        VALUES ('p','p','P','P','','private','UTC','{"review":{"mode":"required"}}','[]',1,0,1,'creator'),
+               ('q','q','Q','Q','','private','UTC','{}','[]',1,0,1,'creator')"#).await;
+    let insert = "INSERT INTO obj_items
+        (id,space,number,kind,title,body,state_cat,priority,prio_rank,creator,path,depth,rank,created_at,updated_at,version)
+        VALUES";
+    run(&format!(
+        "{insert}
+        ('x','p',1,'issue','x','','unstarted',0,1,'creator','/x/',0,'a',1,1,1),
+        ('y','p',2,'issue','y','','unstarted',0,1,'creator','/y/',0,'b',1,1,1),
+        ('z','q',1,'issue','z','','completed',0,1,'creator','/z/',0,'a',1,1,1)"
+    ))
+    .await;
+    let refused = async |sql: &str| {
+        let err = store.all(sql, &[]).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .ends_with("review required: this store needs an engine with review support"),
+            "{err}"
+        );
+    };
+    for bad in [
+        "{",
+        "{}",
+        r#"{"review":null}"#,
+        r#"{"review":[]}"#,
+        r#"{"review":1}"#,
+    ] {
+        refused(&format!(
+            "UPDATE obj_spaces SET settings = '{bad}' WHERE id = 'p'"
+        ))
+        .await;
+    }
+    run("UPDATE obj_spaces SET settings = json_set(settings, '$.other', 1) WHERE id = 'p'").await;
+    run("UPDATE obj_spaces SET settings = '{' WHERE id = 'q'").await;
+    run("UPDATE obj_items SET state_cat = 'unstarted' WHERE id = 'z'").await;
+    run("UPDATE obj_items SET state_cat = 'completed' WHERE id = 'z'").await;
+    run("UPDATE obj_spaces SET settings = '{}' WHERE id = 'q'").await;
+    refused(&format!(
+        "{insert}
+        ('n','p',3,'issue','n','','completed',0,1,'creator','/n/',0,'a',1,1,1)"
+    ))
+    .await;
+    let close = "UPDATE obj_items SET state_cat = 'completed', version = 2 WHERE id = 'x'";
+    let seq = "SELECT seq FROM obj_spaces WHERE id = 'p'";
+    let batch: crate::store::StoreResult<()> = crate::store::transaction(store.clone(), async {
+        run("UPDATE obj_spaces SET seq = 1 WHERE id = 'p'").await;
+        refused(close).await;
+        assert_eq!(integer(&store.all(seq, &[]).await?[0], "seq"), Some(1));
+        Err(crate::store::StoreError::Database("abort batch".into()))
+    })
+    .await;
+    assert!(batch.is_err());
+    assert_eq!(
+        integer(&store.all(seq, &[]).await.unwrap()[0], "seq"),
+        Some(0)
+    );
+    for sql in [
+        "INSERT INTO obj_reviews
+         (id,space,item,requested_by,reviewer,reviewer_controller,version,material,generation,request_seq,requested_at,state)
+         VALUES ('r','p','x','creator','peer','peer',1,'m',1,1,1,'requested')",
+        "UPDATE obj_reviews SET state = 'approved', item = 'y'",
+        "UPDATE obj_reviews SET item = 'x', used_version = 3",
+    ] {
+        run(sql).await;
+        refused(close).await;
+    }
+    crate::store::transaction(store.clone(), async {
+        run("UPDATE obj_reviews SET used_version = 2").await;
+        run("UPDATE obj_items SET state_cat = 'canceled' WHERE id = 'x'").await;
+        refused(close).await;
+        run("UPDATE obj_items SET state_cat = 'unstarted', archived_at = 1 WHERE id = 'x'").await;
+        refused(close).await;
+        run("UPDATE obj_items SET archived_at = NULL WHERE id = 'x'").await;
+        run(close).await;
+        Ok::<_, crate::store::StoreError>(())
+    })
+    .await
+    .unwrap();
+    crate::store::transaction(store.clone(), async {
+        run("UPDATE obj_reviews SET item = 'y', used_version = NULL").await;
+        run("UPDATE obj_items SET state_cat = 'completed', version = version + 1").await;
+        run("UPDATE obj_reviews SET used_version = 2").await;
+        Ok::<_, crate::store::StoreError>(())
+    })
+    .await
+    .unwrap();
+    let rows = store
+        .all(
+            "SELECT version FROM obj_items WHERE state_cat = 'completed' ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(integer(&rows[0], "version"), Some(3));
+    assert_eq!(integer(&rows[1], "version"), Some(2));
+}
+
+async fn review_hub(core: &mut Core, calls: Shared<Vec<String>>) -> Arc<crate::bridge::Bridge> {
+    use crate::bridge::{Bridge, BridgeConfig};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+        while let Some(Ok(frame)) = ws.next().await {
+            let Message::Text(body) = frame else {
+                continue;
+            };
+            let request: Value = serde_json::from_str(body.as_str()).unwrap();
+            if !request["id"].is_u64() {
+                continue;
+            }
+            let result = match request["method"].as_str() {
+                Some("hello") => json!({
+                    "account":"org","others":[],"endpoints":[],
+                    "capabilities":["objectives","objectives.wake","objectives.reviews"]
+                }),
+                Some("obj_forward") => {
+                    let method = request["params"]["method"].as_str().unwrap();
+                    super::locked(&calls).push(method.to_owned());
+                    json!({"served":"org"})
+                }
+                _ => json!({}),
+            };
+            let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+            ws.send(Message::text(reply.to_string())).await.unwrap();
+        }
+    });
+    Bridge::attach(
+        BridgeConfig::new(&url, "desk", Some("fixture".into())),
+        core,
+    )
+}
+
+async fn check_review_route(client: &ReviewClient, home: &str, traffic: &Shared<Vec<String>>) {
+    let call = async |method: &str, mut args: Value| {
+        args["home"] = json!(home);
+        client.call(method, args).await
+    };
+    for method in ["obj_reviews", "obj_review_request", "obj_review_decide"] {
+        let err = call(method, json!({"item":"ALP-1"})).await.unwrap_err();
+        assert_eq!(super::code_of(&err), ErrorCode::MethodNotFound);
+    }
+    let space = format!("{home}/alpha");
+    let err = client
+        .call("obj_items", json!({"space":space,"reviews":false}))
+        .await
+        .unwrap_err();
+    assert_eq!(super::code_of(&err), ErrorCode::InvalidParams);
+    let err = call(
+        "obj_batch",
+        json!({"ops":[{"method":"obj_review_decide","params":{"item":"ALP-1"}}]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(super::code_of(&err), ErrorCode::MethodNotFound);
+    let tree = json!({"and":[{"not":{"or":[{"field":"reviewer","op":"null"}]}}]});
+    for (method, args) in [
+        ("obj_get", json!({"reviews":false})),
+        ("obj_space_create", json!({"settings":{"review":null}})),
+        (
+            "obj_space_update",
+            json!({"set":{"settings":{"review":{}}}}),
+        ),
+        ("obj_items", json!({"filter":"-review:approved,dismissed"})),
+        ("obj_items", json!({"filter":tree})),
+        ("obj_put", json!({"type":"view","filter":"has:reviewer"})),
+        ("obj_put", json!({"type":"view","filter":tree})),
+        (
+            "obj_batch",
+            json!({"ops":[
+                {"method":"obj_space_create","params":{"slug":"alpha","key":"ALP"}},
+                {"method":"obj_space_update","params":{"space":"$0","set":{"settings":"$0.settings"}}}
+            ]}),
+        ),
+        (
+            "obj_batch",
+            json!({"ops":[{"method":"obj_batch","params":{"ops":[
+                {"method":"obj_get","params":{"reviews":true}}
+            ]}}]}),
+        ),
+    ] {
+        let err = call(method, args).await.unwrap_err();
+        assert_eq!(super::code_of(&err), ErrorCode::InvalidParams, "{method}");
+    }
+    assert!(super::locked(traffic).is_empty());
+
+    for (method, args) in [
+        (
+            "obj_batch",
+            json!({"ops":[
+                {"method":"obj_create","params":{"space":space,"title":"review:approved","kind":"issue","body":"reviews"}},
+                {"method":"obj_update","params":{"item":"$0","set":{"state":"done"}}}
+            ]}),
+        ),
+        (
+            "obj_put",
+            json!({"space":space,"type":"view","name":"reviews","filter":"\"review:approved\""}),
+        ),
+        (
+            "obj_items",
+            json!({"space":space,"q":"review:approved","view":"viw_saved"}),
+        ),
+    ] {
+        assert_eq!(call(method, args).await.unwrap()["served"], home);
+    }
+}
+
+#[tokio::test]
+async fn review_inputs_never_reach_a_capable_hub_or_http_provider() {
+    use std::time::Duration;
+
+    let (_dir, mut core) = core().await;
+    let hub = Shared::default();
+    let bridge = review_hub(&mut core, hub.clone()).await;
+    let client = ReviewClient::new(core).await;
+    bridge.spawn(client.shared.clone());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !bridge.connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        bridge.outbox_flushed().await.unwrap();
+    })
+    .await
+    .expect("hub handshake");
+    assert!(bridge.objectives());
+    let hello = client.shared.lock().await.hello_result(Value::Null, None);
+    assert!(
+        !hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "objectives.reviews.org")
+    );
+    let provider = Shared::default();
+    let external = super::external::review_provider(provider.clone()).await;
+    {
+        let mut core = client.shared.lock().await;
+        core.obj.external = Some(external);
+        no_review_offer(&core);
+        assert!(
+            core.obj
+                .capabilities()
+                .iter()
+                .any(|c| c == "objectives.wake")
+        );
+    }
+    let err = client.call("obj_forward", json!({})).await.unwrap_err();
+    assert_eq!(super::code_of(&err), ErrorCode::Unauthorized);
+    let observer = {
+        let mut core = client.shared.lock().await;
+        let observer = core.state.connect();
+        core.state
+            .bind(observer, None, crate::state::Mode::Observer);
+        observer
+    };
+    let err = client
+        .call_as(observer, "obj_review_request", json!({"home":"org"}))
+        .await
+        .unwrap_err();
+    assert_eq!(super::code_of(&err), ErrorCode::Unauthorized);
+    check_review_route(&client, "org", &hub).await;
+    assert!(super::locked(&provider).is_empty());
+    check_review_route(&client, "local", &provider).await;
+    let watch = client.call("obj_watch", json!({})).await.unwrap();
+    assert_eq!(watch["watching"], json!(["local/alpha"]));
+    assert_eq!(
+        *super::locked(&provider),
+        [
+            "/principals",
+            "obj_batch",
+            "obj_put",
+            "obj_items",
+            "obj_spaces"
+        ]
+    );
+    assert_eq!(*super::locked(&hub), ["obj_batch", "obj_put", "obj_items"]);
+    bridge.stop();
 }
 
 async fn watched_items(
@@ -1987,7 +3427,12 @@ async fn a_failed_fleet_lookup_neither_delays_nor_repeats_the_wake() {
     let waiter = core.state.waiter("ep_alice");
     let wake = waiter.notified();
     // The first endpoint snapshot finds the wake root, the second checks fleet visibility.
-    *super::locked(&failing.prefix) = Some(("DELETE FROM endpoints_touched".into(), 1));
+    *super::locked(&failing.fault) = Some(Fault {
+        prefix: "DELETE FROM endpoints_touched".into(),
+        skip: 1,
+        after: false,
+        host: None,
+    });
     core.obj_flush().await;
     assert!(wake.now_or_never().is_some());
     assert_eq!(super::locked(&core.obj.outbox).deliveries.len(), 1);
@@ -2983,6 +4428,338 @@ async fn a_grant_mapping_whose_granter_lookup_fails_maps_nothing_and_does_not_fa
     assert_eq!(integer(&items[0], "n"), Some(1));
     let row = core.must_endpoint("ep_w").await.expect("row");
     assert_eq!(text(&row, "objective"), None);
+}
+
+mod grant_mapping {
+    use super::*;
+    use crate::objectives::Watch;
+    use crate::objectives::external::External;
+    use crate::store::Row;
+    use std::sync::atomic::Ordering;
+    use tokio::sync::mpsc;
+
+    const ASSIGN: &str = "UPDATE endpoints SET objective";
+
+    struct Home {
+        client: ReviewClient,
+        store: Arc<Failing>,
+        project: Value,
+    }
+
+    impl Home {
+        async fn new() -> Self {
+            let (_dir, store, core) = failing_core_with_origin(true).await;
+            assert_eq!(core.obj.local_review_writer(), !cfg!(feature = "turso"));
+            let client = ReviewClient::new(core).await;
+            let lead = client.shared.lock().await.state.connect();
+            client
+                .call_as(
+                    lead,
+                    "hello",
+                    json!({"protocol":"scp/1","claim":{"handle":"lead","harness":"codex"}}),
+                )
+                .await
+                .unwrap();
+            client
+                .ok(
+                    "obj_space_create",
+                    json!({"slug":"alpha","key":"ALP","access":"org_write",
+                           "settings":{"fleet":true}}),
+                )
+                .await;
+            let project = client
+                .ok(
+                    "obj_create",
+                    json!({"space":"alpha","kind":"project","title":"Parent"}),
+                )
+                .await;
+            assert!(store.all(REVIEW_MARKER, &[]).await.unwrap().is_empty());
+            Self {
+                client,
+                store,
+                project: project["id"].clone(),
+            }
+        }
+
+        #[cfg(not(feature = "turso"))]
+        async fn require_review(&self) {
+            let changed = self
+                .client
+                .ok("obj_space_update", review_native::enable())
+                .await;
+            assert_eq!(changed["settings"]["review"]["mode"], "required");
+            assert_eq!(self.store.all(REVIEW_MARKER, &[]).await.unwrap().len(), 1);
+        }
+
+        async fn grant(&self, parent: &Value) -> (Value, mpsc::UnboundedReceiver<Value>) {
+            let grant = self
+                .client
+                .ok(
+                    "grant",
+                    json!({"under":"lead","objective":{"item":parent,"kind":"issue"}}),
+                )
+                .await;
+            let (send, frames) = mpsc::unbounded_channel();
+            let mut core = self.client.shared.lock().await;
+            let conn = self.client.conn;
+            core.state.connections.get_mut(&conn).unwrap().events = Some(send);
+            core.obj.watch.insert(conn, Watch::All);
+            (grant["token"].clone(), frames)
+        }
+
+        async fn claim(&self, token: &Value) -> Result<Value, RpcError> {
+            let conn = self.client.shared.lock().await.state.connect();
+            let claim = json!({
+                "handle":"worker","harness":"codex","grant":token,"cwd":"/work",
+                "process":"pid:999999:worker","lineage":["pid:999999:worker"]
+            });
+            self.client
+                .call_as(conn, "hello", json!({"protocol":"scp/1","claim":claim}))
+                .await
+        }
+
+        async fn rows(&self, sql: &str) -> Vec<Row> {
+            self.store.all(sql, &[]).await.expect(sql)
+        }
+
+        async fn history(&self) -> [Vec<Row>; 2] {
+            [
+                self.rows("SELECT * FROM obj_items ORDER BY id").await,
+                self.rows("SELECT * FROM obj_events ORDER BY seq").await,
+            ]
+        }
+
+        async fn worker(&self, reply: &Value) -> Row {
+            let id = reply["endpoint"]["id"].as_str().unwrap();
+            let grants = self.rows("SELECT used_by, under FROM grants").await;
+            assert_eq!(grants.len(), 1);
+            assert_eq!(text(&grants[0], "used_by"), Some(id));
+            let mut rows = self
+                .rows("SELECT * FROM endpoints WHERE handle = 'worker'")
+                .await;
+            assert_eq!(rows.len(), 1);
+            let worker = rows.pop().unwrap();
+            assert_eq!(text(&worker, "id"), Some(id));
+            assert_eq!(text(&worker, "parent_ep"), text(&grants[0], "under"));
+            worker
+        }
+
+        async fn claim_unmapped(&self, parent: &Value) {
+            let (token, frames) = self.grant(parent).await;
+            let before = self.history().await;
+            let reply = self.claim(&token).await.unwrap();
+            let worker = self.worker(&reply).await;
+            assert_eq!(text(&worker, "objective"), None);
+            assert_eq!(self.history().await, before);
+            assert!(frames.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn unmarked_home_commits_the_claim_after_an_endpoint_write_failure() {
+        let home = Home::new().await;
+        home.store.arm(Some(ASSIGN));
+        home.claim_unmapped(&home.project).await;
+        assert_eq!(home.store.hits.load(Ordering::SeqCst), 1);
+    }
+
+    async fn external_home() -> (Home, Arc<RecordingProvider>) {
+        let home = Home::new().await;
+        let provider = Arc::new(RecordingProvider::default());
+        {
+            let mut core = home.client.shared.lock().await;
+            core.obj.external = Some(Arc::new(External::new(provider.clone(), None)));
+            assert!(!core.obj.local_review_writer());
+            assert!(core.obj_jobs_due(1).await.unwrap().is_empty());
+        }
+        home.store
+            .all(
+                r#"CREATE TRIGGER prior_mapping AFTER UPDATE OF used_by ON grants
+                   BEGIN
+                     UPDATE endpoints SET objective = '{"item":"org/w/W-1"}', obj_spend = 'g_old'
+                     WHERE id = NEW.used_by;
+                   END"#,
+                &[],
+            )
+            .await
+            .unwrap();
+        (home, provider)
+    }
+
+    async fn failed_external_mapping(prefix: &str) {
+        let (home, provider) = external_home().await;
+        let shared = &home.client.shared;
+        let binding = shared.lock().await.obj.shared.set(Arc::downgrade(shared));
+        assert!(binding.is_ok());
+        let (token, frames) = home.grant(&home.project).await;
+        *home.store.fault.lock().unwrap() = Some(Fault {
+            prefix: prefix.into(),
+            skip: 0,
+            after: true,
+            host: None,
+        });
+        let reply = home.claim(&token).await.unwrap();
+        home.store.arm(None);
+        assert_eq!(home.store.hits.load(Ordering::SeqCst), 1);
+        let worker = home.worker(&reply).await;
+        assert_eq!(text(&worker, "objective"), Some(r#"{"item":"org/w/W-1"}"#));
+        assert_eq!(text(&worker, "obj_spend"), Some("g_old"));
+        assert!(home.rows("SELECT * FROM obj_host_jobs").await.is_empty());
+        let id = text(&worker, "id").unwrap();
+        assert!(!shared.lock().await.obj_host_bound(id, id).await.unwrap());
+        assert!(provider.calls.lock().unwrap().is_empty());
+        assert!(frames.is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_job_insert_failure_preserves_the_claim_and_previous_mapping() {
+        failed_external_mapping("INSERT INTO obj_host_jobs").await;
+    }
+
+    #[tokio::test]
+    async fn external_clear_failure_preserves_the_claim_and_previous_mapping() {
+        failed_external_mapping("UPDATE endpoints SET objective = NULL, obj_spend = NULL").await;
+    }
+
+    #[tokio::test]
+    async fn external_mapping_clears_the_previous_spend_and_queues_one_job() {
+        let (home, _) = external_home().await;
+        let (token, _) = home.grant(&home.project).await;
+        let reply = home.claim(&token).await.unwrap();
+        let worker = home.worker(&reply).await;
+        assert_eq!(text(&worker, "objective"), None);
+        assert_eq!(text(&worker, "obj_spend"), None);
+        let jobs = home.rows("SELECT kind, payload FROM obj_host_jobs").await;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(text(&jobs[0], "kind"), Some("obj_grant_map"));
+        let job = crate::grants::json_column(&jobs[0], "payload", Value::Null);
+        assert_eq!(job["endpoint"], reply["endpoint"]["id"]);
+        assert_eq!(job["objective"]["item"], home.project);
+        assert_eq!(job["objective"]["kind"], "issue");
+    }
+
+    #[tokio::test]
+    async fn only_a_failed_mapping_in_a_review_writer_needs_the_marker() {
+        let home = Home::new().await;
+        let (token, _) = home.grant(&json!("local/alpha/ALP-999")).await;
+        let reply = home.claim(&token).await.unwrap();
+        let id = reply["endpoint"]["id"].as_str().unwrap();
+        let mut grant = home.rows("SELECT * FROM grants").await.pop().unwrap();
+        let core = home.client.shared.lock().await;
+        let tx = core.obj_directory();
+        home.store
+            .arm(Some("SELECT 1 FROM obj_review_policy WHERE space = ''"));
+        tx.run(core.obj_map_in_tx(&grant, id)).await.unwrap();
+        assert_eq!(home.store.hits.load(Ordering::SeqCst), 0);
+
+        let spec = json!({"item":home.project,"kind":"issue"});
+        grant.insert("objective".into(), SqlValue::Text(spec.to_string()));
+        *home.store.once.lock().unwrap() = Some((ASSIGN, SqlValue::Text(id.into())));
+        let result = tx.run(core.obj_map_in_tx(&grant, id)).await;
+        let hits = if cfg!(feature = "turso") {
+            result.unwrap();
+            1
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable);
+            2
+        };
+        assert_eq!(home.store.hits.load(Ordering::SeqCst), hits);
+        tx.run(core.obj_map_in_tx(&grant, id)).await.unwrap();
+        assert!(text(&core.must_endpoint(id).await.unwrap(), "objective").is_some());
+        assert_eq!(home.store.hits.load(Ordering::SeqCst), hits);
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn required_home_commits_the_claim_for_a_missing_item() {
+        let home = Home::new().await;
+        home.require_review().await;
+        home.claim_unmapped(&json!("local/alpha/ALP-999")).await;
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn required_home_commits_the_claim_without_a_child_of_a_completed_project() {
+        let home = Home::new().await;
+        let done = home
+            .client
+            .ok(
+                "obj_update",
+                json!({"item":home.project,"set":{"status":"completed"}}),
+            )
+            .await;
+        assert_eq!(done["state_category"], "completed");
+        home.require_review().await;
+        home.client
+            .refused(
+                "obj_create",
+                json!({"parent":home.project,"kind":"issue","title":"Child"}),
+                "reopen_first",
+            )
+            .await;
+        home.claim_unmapped(&home.project).await;
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn required_home_rolls_back_the_claim_and_retries_the_same_grant() {
+        let home = Home::new().await;
+        home.require_review().await;
+        check_rollback_and_retry(&home).await;
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn disabling_review_keeps_the_claim_rollback_rule() {
+        let home = Home::new().await;
+        home.require_review().await;
+        let changed = home
+            .client
+            .ok(
+                "obj_space_update",
+                json!({"space":"alpha","reason":"Finish with one human",
+                       "set":{"settings":{"review":{"mode":"none"}}}}),
+            )
+            .await;
+        assert_eq!(changed["settings"]["review"]["mode"], "none");
+        assert_eq!(home.rows(REVIEW_MARKER).await.len(), 1);
+        check_rollback_and_retry(&home).await;
+    }
+
+    #[cfg(not(feature = "turso"))]
+    async fn check_rollback_and_retry(home: &Home) {
+        let (token, mut frames) = home.grant(&home.project).await;
+        let before = home.history().await;
+        let grants = home.rows("SELECT * FROM grants").await;
+        assert_eq!(grants.len(), 1);
+        assert_eq!(text(&grants[0], "used_by"), None);
+        home.store.arm(Some(ASSIGN));
+        let error = home.claim(&token).await.unwrap_err();
+        home.store.arm(None);
+        assert_eq!(error.code, -32603);
+        assert_eq!(home.store.hits.load(Ordering::SeqCst), 1);
+        assert!(
+            home.rows("SELECT id FROM endpoints WHERE handle = 'worker'")
+                .await
+                .is_empty()
+        );
+        assert_eq!(home.rows("SELECT * FROM grants").await, grants);
+        assert_eq!(home.history().await, before);
+        assert!(frames.is_empty());
+
+        let reply = home.claim(&token).await.unwrap();
+        let worker = home.worker(&reply).await;
+        let mapped = crate::grants::json_column(&worker, "objective", Value::Null);
+        let children = home
+            .rows("SELECT id, parent, agent FROM obj_items WHERE kind = 'issue'")
+            .await;
+        assert_eq!(children.len(), 1);
+        assert_eq!(text(&children[0], "id"), mapped["item"].as_str());
+        assert_eq!(text(&children[0], "parent"), home.project.as_str());
+        assert_eq!(text(&children[0], "agent"), text(&worker, "id"));
+        assert_eq!(frames.try_recv().unwrap()["method"], "obj");
+    }
 }
 
 #[tokio::test]
@@ -4028,6 +5805,7 @@ async fn a_failed_queue_write_rolls_back_only_the_mapping_and_a_failed_claim_sen
     failing.arm(Some("UPDATE endpoints SET objective = NULL, obj_spend"));
     let (_, worker) = claim_grant(&mut core, "worker", &grant).await;
     failing.arm(None);
+    assert_eq!(failing.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(bridge_jobs(&core).await.is_empty());
     let row = core.must_endpoint(&worker).await.unwrap();
     assert_eq!(text(&row, "obj_spend"), None);

@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use scp_core::protocol::LIMITS;
 
 use crate::core::{Core, now_ms, text};
+use crate::objectives::Impact;
 use crate::proto::RpcError;
 use crate::store::SqlValue;
 use crate::views::presence;
@@ -114,12 +115,21 @@ impl Core {
                 &[SqlValue::Int(now - 3_600_000)],
             )
             .await?;
-        self.store
-            .all(
-                "DELETE FROM group_members WHERE endpoint NOT IN (SELECT id FROM endpoints)",
-                &[],
-            )
-            .await?;
+        let tx = self.obj_directory();
+        tx.run(async {
+            let removed = self.store
+                .all(
+                    "DELETE FROM group_members WHERE endpoint NOT IN (SELECT id FROM endpoints) RETURNING endpoint",
+                    &[],
+                )
+                .await?;
+            if !removed.is_empty() {
+                Box::pin(self.obj_changed(&[], Impact::All)).await?;
+            }
+            Ok(())
+        })
+        .await?;
+        Box::pin(self.obj_flush()).await;
         self.sweep_topics().await?;
         self.store
             .all(
@@ -278,14 +288,13 @@ impl Core {
             if ids.is_empty() {
                 break;
             }
-            let store = self.store.clone();
-            let chunked = ids.clone();
-            let this = &*self;
-            crate::store::transaction(store.clone(), async move {
-                for id in &chunked {
-                    Box::pin(this.obj_release(id)).await?;
+            let tx = self.obj_directory();
+            tx.run(async {
+                for id in &ids {
+                    Box::pin(self.obj_before_binding(id)).await?;
+                    Box::pin(self.obj_retire_in_tx(id)).await?;
                 }
-                for chunk in chunked.chunks(50) {
+                for chunk in ids.chunks(50) {
                     let marks = vec!["?"; chunk.len()].join(", ");
                     let values: Vec<SqlValue> = chunk.iter().map(|id| s(id)).collect();
                     for (table, column) in [
@@ -297,7 +306,7 @@ impl Core {
                         ("aliases", "endpoint"),
                         ("endpoints", "id"),
                     ] {
-                        store
+                        self.store
                             .all(
                                 &format!("DELETE FROM {table} WHERE {column} IN ({marks})"),
                                 &values,
@@ -305,11 +314,12 @@ impl Core {
                             .await?;
                     }
                 }
-                Ok::<_, RpcError>(())
+                Box::pin(self.obj_changed(&[], Impact::All)).await
             })
             .await?;
             retired += ids.len();
             self.forget(&ids);
+            Box::pin(self.obj_flush()).await;
         }
         Ok(retired)
     }
@@ -331,29 +341,30 @@ impl Core {
         for chunk in ids.chunks(50) {
             let marks = vec!["?"; chunk.len()].join(", ");
             let values: Vec<SqlValue> = chunk.iter().map(|id| s(id)).collect();
-            let store = self.store.clone();
-            let this = &*self;
-            crate::store::transaction(store.clone(), async move {
+            let tx = self.obj_directory();
+            tx.run(async {
                 for id in chunk {
-                    Box::pin(this.obj_release(id)).await?;
+                    Box::pin(self.obj_before_binding(id)).await?;
+                    Box::pin(self.obj_retire_in_tx(id)).await?;
                 }
-                store
+                self.store
                     .all(
                         &format!("DELETE FROM aliases WHERE endpoint IN ({marks})"),
                         &values,
                     )
                     .await?;
-                store
+                self.store
                     .all(
                         &format!("DELETE FROM endpoints WHERE id IN ({marks})"),
                         &values,
                     )
                     .await?;
-                Ok::<_, RpcError>(())
+                Box::pin(self.obj_changed(&[], Impact::All)).await
             })
             .await?;
+            self.forget(chunk);
+            Box::pin(self.obj_flush()).await;
         }
-        self.forget(&ids);
         Ok(())
     }
 
@@ -386,6 +397,7 @@ impl Core {
                 .is_empty();
             if gone || !seen {
                 self.drop_group(&name).await?;
+                Box::pin(self.obj_flush()).await;
             }
         }
         Ok(())
@@ -434,5 +446,85 @@ mod tests {
         let mut row = crate::store::Row::new();
         row.insert("n".into(), SqlValue::Int(7));
         assert_eq!(integer(&row, "n"), Some(7));
+    }
+}
+
+#[cfg(all(test, not(feature = "turso")))]
+mod review_sweep {
+    use super::*;
+    use crate::identity::review_identity::{
+        dismissed, execute, history, home, issue, revision, rounds,
+    };
+
+    #[tokio::test]
+    async fn both_deletions_capture_the_outgoing_controller_before_the_row_disappears() {
+        for handle_bound in [false, true] {
+            let mut core = home().await;
+            rounds(&mut core, "ep_review").await;
+            let item = issue(&core).await;
+            let id = item["id"].as_str().unwrap();
+            core.store
+                .all(
+                    "UPDATE obj_items SET owner = 'ep_review' WHERE id = ?",
+                    &[s(id)],
+                )
+                .await
+                .unwrap();
+            execute(&core, "DELETE FROM deliveries").await;
+            execute(&core, "DELETE FROM messages").await;
+            execute(
+                &core,
+                "UPDATE endpoints SET last_seen = 9000000000000 WHERE id != 'ep_review'",
+            )
+            .await;
+            if !handle_bound {
+                execute(
+                    &core,
+                    "UPDATE endpoints SET handle = '_gone_ep_review' WHERE id = 'ep_review'",
+                )
+                .await;
+            }
+            let initial = revision(&core).await;
+            let before = history(&core).await;
+            let now = now_ms();
+            execute(
+                &core,
+                "CREATE TRIGGER reject_delete BEFORE DELETE ON endpoints
+                BEGIN SELECT RAISE(ABORT, 'delete failed'); END",
+            )
+            .await;
+            if handle_bound {
+                assert!(Box::pin(core.prune_handle_bound(now)).await.is_err());
+            } else {
+                assert!(Box::pin(core.retire_endpoints(now)).await.is_err());
+            }
+            assert_eq!(history(&core).await, before);
+            assert_eq!(revision(&core).await, initial);
+            assert!(core.state.addresses.contains_key("ep_review"));
+            execute(&core, "DROP TRIGGER reject_delete").await;
+            if handle_bound {
+                Box::pin(core.prune_handle_bound(now)).await.unwrap();
+            } else {
+                assert_eq!(Box::pin(core.retire_endpoints(now)).await.unwrap(), 1);
+            }
+            assert_eq!(revision(&core).await, initial + 1);
+            assert!(core.by_id("ep_review").await.unwrap().is_none());
+            assert!(!core.state.addresses.contains_key("ep_review"));
+            dismissed(&core, "ep_review").await;
+            let rows = core
+                .store
+                .all(
+                    "SELECT owner, review_contributors FROM obj_items WHERE id = ?",
+                    &[s(id)],
+                )
+                .await
+                .unwrap();
+            assert_eq!(text(&rows[0], "owner"), Some("ep_review"));
+            let contributors: Vec<String> =
+                serde_json::from_str(text(&rows[0], "review_contributors").unwrap()).unwrap();
+            assert!(contributors.contains(&core.human_id().await.unwrap().unwrap()));
+            assert!(contributors.iter().any(|id| id == "ep_peer"));
+            let _ = std::fs::remove_dir_all(&core.paths.dir);
+        }
     }
 }

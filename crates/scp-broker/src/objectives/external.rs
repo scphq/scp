@@ -1421,6 +1421,79 @@ async fn advance_grant_revision(core: &Core, item: &str) -> Result<(), RpcError>
 }
 
 #[cfg(test)]
+pub(super) async fn review_provider(calls: Shared<Vec<String>>) -> Arc<External> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = HttpProviderOptions {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        secret: ProviderSecret::Value("fixture".into()),
+        timeout: Some(Duration::from_secs(5)),
+    };
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let path = line.split_whitespace().nth(1).unwrap().to_owned();
+            let mut length = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            let result = match path.as_str() {
+                "/capabilities" => json!({"capabilities":[
+                    "objectives.wake","objectives.reviews","objectives.reviews.org"
+                ]}),
+                "/principals" => {
+                    locked(&calls).push(path);
+                    json!({})
+                }
+                "/rpc" => {
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    let method = request["method"].as_str().unwrap();
+                    locked(&calls).push(method.to_owned());
+                    let result = if method == "obj_spaces" {
+                        json!({"spaces":[{"address":"local/alpha"}]})
+                    } else {
+                        json!({"served":"local"})
+                    };
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":result})
+                }
+                _ => panic!("unexpected path {path}"),
+            };
+            let body = result.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            reader
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let provider =
+        HttpObjectivesProvider::with_client(options, reqwest::Client::builder().no_proxy())
+            .unwrap();
+    let external = Arc::new(External::new(Arc::new(provider), None));
+    assert!(external.start().await);
+    external
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::objectives::calls::provider_call;

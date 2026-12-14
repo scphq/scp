@@ -181,7 +181,11 @@ pub(in crate::engine) struct ReviewWrite(());
 
 impl Objectives {
     pub(in crate::engine) fn review_write(&self, ctx: &Ctx) -> Res<ReviewWrite> {
-        if !ctx.in_tx || ctx.snapshot || self.sql.in_write_transaction() != Some(true) {
+        if !ctx.in_tx
+            || ctx.snapshot
+            || self.sql.in_transaction() != Some(true)
+            || self.sql.in_write_transaction() != Some(true)
+        {
             return Err(sql::storage("review needs a writer transaction"));
         }
         Ok(ReviewWrite(()))
@@ -241,7 +245,11 @@ impl Objectives {
             return Ok(());
         }
         if after.required() && !before.is_some_and(ObjReviewPolicy::required) {
-            schema::fence_writers(self.sql(), self.host.sqlite_review_guards()).await?;
+            let mode = self.guard_mode();
+            if self.sql.dialect() == Dialect::Sqlite && mode == schema::GuardMode::Off {
+                return Err(sql::storage("SQLite review guards unavailable"));
+            }
+            schema::fence_writers(self.sql(), mode).await?;
         }
         let generation = (before.is_some() || after.required()) as i64;
         self.sql
@@ -407,14 +415,9 @@ impl Objectives {
 
 #[cfg(test)]
 mod tests {
-    mod support {
-        use crate as scp_objectives;
-        include!("../../tests/support/mod.rs");
-    }
-
     use super::*;
+    use crate::engine::support::{self, START, World, human, store};
     use facts::ContributionChange;
-    use support::{START, World, human, store};
 
     async fn issue(w: &World) -> ItemRow {
         let v = w.ok(&human(), "obj_create", json!({
@@ -460,6 +463,56 @@ mod tests {
             }),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn full_directory_pass_enlists_dismissal_and_defers_publication() {
+        let (w, peer) = capable(true).await;
+        let item = issue(&w).await;
+        approve(&w, &item, &peer).await;
+        let obj = &w.obj;
+        assert!(obj.all_identities_changed_in_tx().await.is_err());
+        let barrier = w.state.lock().unwrap().barrier.clone();
+        let guard = barrier.write_owned().await;
+        let emitted = {
+            let mut s = w.state.lock().unwrap();
+            s.retired.insert(peer.principal.clone());
+            s.revision += 1;
+            s.emitted.len()
+        };
+        let failed = obj
+            .sql()
+            .transaction(Box::pin(async {
+                assert!(obj.identity_changed_in_tx(&[]).await?.is_empty());
+                assert_eq!(obj.all_identities_changed_in_tx().await?.events.len(), 1);
+                Err(invalid("rollback"))
+            }))
+            .await;
+        assert_eq!(failed.unwrap_err().code, ErrorCode::InvalidParams);
+        assert!(
+            obj.latest_review(&item)
+                .await
+                .unwrap()
+                .unwrap()
+                .outstanding()
+        );
+        let mut pending = None;
+        obj.sql()
+            .transaction(Box::pin(async {
+                pending = Some(obj.all_identities_changed_in_tx().await?);
+                assert!(obj.all_identities_changed_in_tx().await?.is_empty());
+                Ok(Value::Null)
+            }))
+            .await
+            .unwrap();
+        obj.enqueue_committed(pending.unwrap());
+        assert_eq!(w.state.lock().unwrap().emitted.len(), emitted);
+        drop(guard);
+        obj.flush().await;
+        obj.flush().await;
+        assert_eq!(w.state.lock().unwrap().emitted.len(), emitted + 1);
+        let round = obj.latest_review(&item).await.unwrap().unwrap();
+        assert_eq!(round.state, ObjReviewState::Dismissed);
     }
 
     #[tokio::test]
@@ -1146,6 +1199,22 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        if sql.dialect() == Dialect::Sqlite {
+            let guards = "SELECT name FROM sqlite_master WHERE type = 'trigger'
+                          AND name GLOB 'obj_review_guard_v1_*'";
+            assert!(sql.all(guards, &[]).await.unwrap().is_empty());
+            w.state.lock().unwrap().fail_after_enlist = false;
+            w.ok(
+                &human(),
+                "obj_space_update",
+                json!({
+                    "space":"scp","reason":"Require a peer",
+                    "set":{"settings":{"review":{"mode":"required","reviewer":"either"}}}
+                }),
+            )
+            .await;
+            assert_eq!(sql.all(guards, &[]).await.unwrap().len(), 3);
+        }
     }
 
     #[tokio::test]
@@ -1178,7 +1247,7 @@ mod tests {
         let result = sql
             .transaction(Box::pin(async {
                 assert_eq!(sql.in_write_transaction(), Some(true));
-                schema::fence_writers(sql, false).await?;
+                schema::fence_writers(sql, schema::GuardMode::Off).await?;
                 assert_eq!(w.code(&h, "obj_release", json!({})).await, "unavailable");
                 Err(invalid("rollback"))
             }))

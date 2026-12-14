@@ -230,6 +230,8 @@ tokio::task_local! {
     static IN_TX: usize;
     /// set inside [`ObjSql::read`]: its transaction only reads
     static IN_READ: usize;
+    /// A read borrowing a writer keeps nested transactions on that writer as savepoints.
+    static JOINED_READ: usize;
     static SNAPSHOT: (usize, Arc<Mutex<Lease>>);
 }
 
@@ -623,8 +625,11 @@ impl ObjSql for SqliteObjStore {
     }
 
     async fn read<'a>(&'a self, work: TxWork<'a>) -> Result<Value, RelayError> {
-        if self.snapshot().is_some() || self.inside() {
+        if self.snapshot().is_some() || self.reading() {
             return work.await;
+        }
+        if self.inside() {
+            return JOINED_READ.scope(self.key(), work).await;
         }
         let _gate = self.shared.gate.lock().await;
         let mut unsettled = Unsettled(Some(self.shared.clone()));
@@ -681,7 +686,8 @@ impl ObjSql for SqliteObjStore {
     }
 
     fn in_write_transaction(&self) -> Option<bool> {
-        Some(self.inside() && !self.reading() && self.snapshot().is_none())
+        let joined = JOINED_READ.try_with(|k| *k == self.key()).unwrap_or(false);
+        Some(self.inside() && !self.reading() && !joined && self.snapshot().is_none())
     }
 
     fn supports_sqlite_review_guards(&self) -> bool {
@@ -855,15 +861,21 @@ mod tests {
         let s = &store;
         store
             .transaction(Box::pin(async move {
+                assert_eq!(s.in_write_transaction(), Some(true));
                 s.read(Box::pin(async move {
+                    assert_eq!(s.in_transaction(), Some(true));
+                    assert_eq!(s.in_write_transaction(), Some(false));
                     s.transaction(Box::pin(async move {
+                        assert_eq!(s.in_write_transaction(), Some(false));
                         s.all("INSERT INTO t_rd (n) VALUES (?)", &[SqlValue::Int(2)])
                             .await?;
                         Ok(Value::Null)
                     }))
                     .await
                 }))
-                .await
+                .await?;
+                assert_eq!(s.in_write_transaction(), Some(true));
+                Ok(Value::Null)
             }))
             .await
             .unwrap();
