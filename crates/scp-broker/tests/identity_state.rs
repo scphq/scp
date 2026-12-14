@@ -388,6 +388,45 @@ async fn handoff_moves_children_and_mail_for_hooks_and_connecting_claims() {
 }
 
 #[tokio::test]
+async fn handoff_keeps_only_the_transcript_of_the_incoming_session() {
+    for session in ["earlier", "fork"] {
+        let (mut core, dir) = fixture().await;
+        handoff_origin(&mut core).await;
+        let mut claim = handoff_claim();
+        claim["harness_handoff"] = json!(false);
+        let (conn, fork) = hello(&mut core, json!({"transient":true,"claim":claim})).await;
+        let id = fork["endpoint"]["id"].as_str().unwrap();
+        let path = format!("/logs/{session}.jsonl");
+        call(
+            &mut core,
+            conn,
+            "event",
+            json!({"kind":"tool","session_id":session,"transcript_path":path}),
+        )
+        .await;
+        let row = core.must_endpoint(id).await.unwrap();
+        assert_eq!(
+            scp_broker::core::text(&row, "harness_transcript"),
+            Some(path.as_str())
+        );
+        let (_, retry) = hello(&mut core, json!({"transient":true,"claim":handoff_claim()})).await;
+        assert_eq!(retry["endpoint"]["id"], id);
+        assert_eq!(retry["endpoint"]["address"], "local/lead");
+        let row = core.must_endpoint(id).await.unwrap();
+        assert_eq!(
+            scp_broker::core::text(&row, "harness_session"),
+            Some("fork")
+        );
+        assert_eq!(
+            scp_broker::core::text(&row, "harness_transcript"),
+            (session == "fork").then_some(path.as_str())
+        );
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+}
+
+#[tokio::test]
 async fn handoff_waits_for_recent_hooks_and_skips_origins_busy_since_creation() {
     for busy in [false, true] {
         let (mut core, dir) = fixture().await;
@@ -581,7 +620,7 @@ async fn handoff_and_live_relink_skip_ineligible_origins() {
 }
 
 #[tokio::test]
-async fn a_shim_taking_back_its_name_after_its_hooks_derived_claim_is_never_rehomed_onto_it() {
+async fn a_shim_taking_back_its_name_leaves_no_transcript_or_session_on_the_hooks_row() {
     let (mut core, dir) = fixture().await;
     let (lane_conn, lane) = hello(
         &mut core,
@@ -609,20 +648,30 @@ async fn a_shim_taking_back_its_name_after_its_hooks_derived_claim_is_never_reho
         .expect("ended lane");
     let process = format!("pid:{}:Mon-Jan-1-00:00:00-1900", std::process::id());
     let derived = json!({"transient":true,"claim":{"handle":"app","harness":"agent-test","session":"next-process","process":process,"harness_session":"next","derived":true}});
-    let (hook, _) = hello(&mut core, derived.clone()).await;
+    let (hook, hooks) = hello(&mut core, derived.clone()).await;
+    let hooks_id = hooks["endpoint"]["id"].as_str().unwrap();
+    assert_ne!(hooks_id, lane_id);
     call(
         &mut core,
         hook,
         "event",
-        json!({"kind":"tool","session_id":"next"}),
+        json!({"kind":"tool","session_id":"next","transcript_path":"/logs/next.jsonl"}),
     )
     .await;
+    let row = core.must_endpoint(hooks_id).await.unwrap();
+    assert_eq!(
+        scp_broker::core::text(&row, "harness_transcript"),
+        Some("/logs/next.jsonl")
+    );
     let (_, shim) = hello(
         &mut core,
         json!({"claim":{"handle":"lane-a","harness":"agent-test","session":"next-process","process":process,"harness_session":"next"}}),
     )
     .await;
     assert_eq!(shim["endpoint"]["id"], json!(lane_id));
+    let row = core.must_endpoint(hooks_id).await.unwrap();
+    assert_eq!(scp_broker::core::text(&row, "harness_session"), None);
+    assert_eq!(scp_broker::core::text(&row, "harness_transcript"), None);
     let (_, again) = hello(&mut core, derived).await;
     assert_eq!(again["endpoint"]["id"], json!(lane_id));
     assert_eq!(again["endpoint"]["address"], "local/lane-a");

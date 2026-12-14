@@ -712,7 +712,8 @@ describe("bridge", () => {
       send(data: string) {
         const { id, method, params } = JSON.parse(data)
         if (method === "mirror") this.mirrors.push(params)
-        const result = method === "hello" ? { account: "ada", endpoints: [] } : {}
+        const result =
+          method === "hello" ? { account: "ada", endpoints: [], capabilities: ["objectives", "objectives.chat"], chat_sources: this === sockets[1] } : {}
         this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ id, result }) }))
         if (method === "mirror" && !params.full) afterReply?.()
       }
@@ -733,7 +734,7 @@ describe("bridge", () => {
     const pushed = await a.bridge!.mirrorNow!([...Array<string>(32).fill(a.core.humanId()), id])
     await waitFor(() => a.bridge!.status().connected, "the replacement bridge")
     expect(sockets[1]!.mirrors.map((frame) => frame.full)).toEqual([true])
-    expect(sockets[1]!.mirrors[0]!.endpoints.find((v) => v.address === "local/tail")?.presence).toBe("offline")
+    expect(sockets[1]!.mirrors[0]!.endpoints.find((v) => v.address === "local/tail")).toMatchObject({ presence: "offline", chat_source: null })
     expect(pushed).toBe(false)
   })
 

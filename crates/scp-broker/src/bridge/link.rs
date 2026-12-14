@@ -2,6 +2,9 @@
 
 mod chats;
 mod grants;
+mod sources;
+
+pub(crate) use sources::{SOURCE_CHANGED, SourcePin};
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -488,6 +491,8 @@ struct Link {
     /// the hub serves objectives
     objectives: bool,
     chat_sync: bool,
+    chat_sources: Option<HashMap<String, sources::Reported>>,
+    grant_binding: Option<String>,
     chat_retry: Arc<Notify>,
     grants: grants::GrantLink,
 }
@@ -590,6 +595,8 @@ impl Bridge {
                 topics: false,
                 objectives: false,
                 chat_sync: false,
+                chat_sources: None,
+                grant_binding: None,
                 chat_retry: Arc::default(),
                 grants: grants::GrantLink::default(),
             }),
@@ -859,6 +866,7 @@ impl Bridge {
             let mut link = self.link();
             link.shut_down = true;
             link.chat_sync = false;
+            link.chat_sources = None;
             link.local_queue.clear();
             link.connected = false;
             link.hello_complete = false;
@@ -1145,6 +1153,7 @@ impl Bridge {
         required: bool,
     ) -> Option<MirrorBatch> {
         let generation = self.ready_generation()?;
+        let day_only = self.link().day_only;
         let world = core.world().await.ok()?;
         let now = now_ms();
         let mut views = Vec::new();
@@ -1158,7 +1167,11 @@ impl Bridge {
             let Ok(view) = core.view(&row).await else {
                 continue;
             };
-            let Ok(mut out) = core.outward(&world, &row, &view, self.config.redact).await else {
+            let active = in_mirror(&view, now, day_only);
+            let Ok(mut out) = core
+                .outward(&world, &row, &view, self.config.redact, active)
+                .await
+            else {
                 continue;
             };
             let handle = handle_in(view["address"].as_str().unwrap_or("")).to_owned();
@@ -1166,13 +1179,12 @@ impl Bridge {
             if !link.current(generation) {
                 return None;
             }
-            let reach = in_mirror(&view, now, link.day_only);
-            if required || reach {
+            if required || active {
                 link.known.insert(handle);
             } else if !link.known.remove(&handle) {
                 continue;
             }
-            if !reach {
+            if !active {
                 retire(&mut out);
             }
             link.sent.insert(id.clone(), fingerprint(&out));
@@ -1390,6 +1402,7 @@ impl Bridge {
             link.generation += 1;
             link.hello_complete = false;
             link.chat_sync = false;
+            link.chat_sources = None;
             link.revoked_reason = None;
             link.handshake_error = None;
             link.generation
@@ -1442,6 +1455,7 @@ impl Bridge {
             link.hello_complete = false;
             link.ready = false;
             link.chat_sync = false;
+            link.chat_sources = None;
             link.flushing = false;
             let was_up = std::mem::replace(&mut link.connected, false);
             (
@@ -1637,6 +1651,7 @@ impl Bridge {
         let mut params = json!({
             "protocol": PROTOCOL, "machine": self.config.machine, "bridge": true,
             "parts": true, "topics": true, "objectives": true, "chat_sync": true,
+            "chat_sources": true,
         });
         if self.link().yielding {
             params["yield"] = json!(true);
@@ -1658,13 +1673,18 @@ impl Bridge {
                 }
                 guard.federation.account = Some(account.clone());
                 guard.federation.aliases = HashSet::from([account.clone()]);
-                link.topics = hello["capabilities"]
-                    .as_array()
-                    .is_some_and(|caps| caps.iter().any(|c| c == "topics"));
-                link.objectives = hello["capabilities"]
-                    .as_array()
-                    .is_some_and(|caps| caps.iter().any(|c| c == "objectives"));
+                let has = |name: &str| {
+                    hello["capabilities"]
+                        .as_array()
+                        .is_some_and(|caps| caps.iter().any(|c| c == name))
+                };
+                link.topics = has("topics");
+                link.objectives = has("objectives");
                 link.chat_sync = link.objectives && hello["chat_sync"] == true;
+                link.chat_sources =
+                    (link.objectives && has("objectives.chat") && hello["chat_sources"] == true)
+                        .then(HashMap::new);
+                link.grant_binding = sources::grant_binding(&hello);
                 link.chat_retry = Arc::default();
                 link.grants = self.grant_hello(&hello, link.objectives);
                 link.hello_complete = true;
@@ -2009,7 +2029,9 @@ impl Bridge {
         let mut views = Vec::new();
         let mut prints = HashMap::new();
         for (row, view) in &left {
-            let mut out = core.outward(&world, row, view, self.config.redact).await?;
+            let mut out = core
+                .outward(&world, row, view, self.config.redact, false)
+                .await?;
             retire(&mut out);
             prints.insert(
                 text(row, "id").unwrap_or_default().to_owned(),
@@ -2019,8 +2041,11 @@ impl Bridge {
         }
         for key in sent {
             let (row, view) = get(key);
-            let mut out = core.outward(&world, row, view, self.config.redact).await?;
-            if !kept.contains(&key) || !in_mirror(view, now, day_only) {
+            let active = kept.contains(&key) && in_mirror(view, now, day_only);
+            let mut out = core
+                .outward(&world, row, view, self.config.redact, active)
+                .await?;
+            if !active {
                 retire(&mut out);
             }
             prints.insert(
@@ -2046,6 +2071,9 @@ impl Bridge {
         let mut link = self.link();
         if link.current(generation) {
             link.known = known;
+            if let Some(sources) = &mut link.chat_sources {
+                sources.retain(|id, _| prints.contains_key(id));
+            }
             link.sent.extend(prints);
             link.next_history = tokio::time::Instant::now() + HISTORY_EVERY;
         }
@@ -2054,21 +2082,24 @@ impl Bridge {
 
     /// a delta's rows for `id`, after the parents the hub may not have on this link; empty when no delta goes out
     async fn delta(&self, core: &Core, id: &str) -> Result<Vec<Value>, RpcError> {
-        let Some(row) = core.by_id(id).await? else {
+        let Some(row) = core
+            .by_id(id)
+            .await?
+            .filter(|r| core.mirrored(&self.config.mirror, r))
+        else {
+            self.forget_source(id);
             return Ok(Vec::new());
         };
-        if !core.mirrored(&self.config.mirror, &row) {
-            return Ok(Vec::new());
-        }
         let view = core.view(&row).await?;
         let handle = handle_in(view["address"].as_str().unwrap_or("")).to_owned();
         let now = now_ms();
         let day_only = self.link().day_only;
         let reach = in_mirror(&view, now, day_only);
+        let mut newly_known = false;
         {
             let mut link = self.link();
             if reach {
-                link.known.insert(handle);
+                newly_known = link.known.insert(handle);
             } else if !link.known.remove(&handle) {
                 return Ok(Vec::new());
             }
@@ -2102,14 +2133,25 @@ impl Bridge {
         }
         let mut out = Vec::new();
         for (row, view) in &chain {
-            let mut wire = core.outward(&world, row, view, self.config.redact).await?;
-            if !in_mirror(view, now, day_only) {
+            let active = in_mirror(view, now, day_only);
+            let mut wire = core
+                .outward(&world, row, view, self.config.redact, active)
+                .await?;
+            if !active {
                 retire(&mut wire);
             }
-            self.link().sent.insert(
-                text(row, "id").unwrap_or_default().to_owned(),
-                fingerprint(&wire),
-            );
+            let print = fingerprint(&wire);
+            let mut link = self.link();
+            if reach
+                && !newly_known
+                && chain.len() == 1
+                && link.chat_sources.is_some()
+                && link.sent.get(id) == Some(&print)
+            {
+                continue;
+            }
+            link.sent
+                .insert(text(row, "id").unwrap_or_default().to_owned(), print);
             out.push(wire);
         }
         Ok(out)
@@ -2221,17 +2263,20 @@ impl Bridge {
                     else {
                         continue;
                     };
-                    let Ok(mut out) = guard.outward(&world, &row, &view, self.config.redact).await
+                    let active = in_mirror(&view, now_ms(), self.link().day_only);
+                    let Ok(mut out) = guard
+                        .outward(&world, &row, &view, self.config.redact, active)
+                        .await
                     else {
                         continue;
                     };
+                    if !active {
+                        retire(&mut out);
+                    }
                     {
                         let mut link = self.link();
                         if !link.current(generation) {
                             continue;
-                        }
-                        if !in_mirror(&view, now_ms(), link.day_only) {
-                            retire(&mut out);
                         }
                         link.known.remove(&was);
                         link.known
@@ -2337,6 +2382,17 @@ impl Bridge {
         ) else {
             return;
         };
+        let omitted = self.link().chat_sources.as_ref().is_some_and(|sources| {
+            sources.keys().any(|id| {
+                world
+                    .row(id)
+                    .is_none_or(|r| !guard.mirrored(&self.config.mirror, r))
+            })
+        });
+        if omitted {
+            self.resync();
+            return;
+        }
         let now = now_ms();
         // a per-handle lookup on a short scan would read the entire history again
         let left: Vec<String> = if recent_only {
@@ -2361,7 +2417,10 @@ impl Bridge {
             if !guard.mirrored(&self.config.mirror, &row) || in_mirror(&view, now, day_only) {
                 continue;
             }
-            let Ok(mut out) = guard.outward(&world, &row, &view, self.config.redact).await else {
+            let Ok(mut out) = guard
+                .outward(&world, &row, &view, self.config.redact, false)
+                .await
+            else {
                 continue;
             };
             retire(&mut out);
@@ -2385,17 +2444,20 @@ impl Bridge {
                 continue;
             }
             let id = text(&row, "id").unwrap_or_default().to_owned();
-            let Ok(out) = guard.outward(&world, &row, &view, self.config.redact).await else {
+            let active = in_mirror(&view, now, day_only);
+            let Ok(out) = guard
+                .outward(&world, &row, &view, self.config.redact, active)
+                .await
+            else {
                 continue;
             };
             let print = fingerprint(&out);
             let known = handle_in(view["address"].as_str().unwrap_or(""));
-            let reach = in_mirror(&view, now, day_only);
             let moved = {
                 let link = self.link();
                 match link.sent.get(&id) {
-                    Some(sent) => *sent != print || reach != link.known.contains(known),
-                    None => reach || link.known.contains(known),
+                    Some(sent) => *sent != print || active != link.known.contains(known),
+                    None => active || link.known.contains(known),
                 }
             };
             if !moved {

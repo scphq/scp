@@ -157,6 +157,8 @@ export interface ObjHost {
   startChat(chat: {
     chat: string
     source: string
+    source_rev?: string
+    source_link?: string
     endpoint: string
     mode: string
     seed: string
@@ -711,6 +713,9 @@ export interface ObjEndpointState {
   session: string | null
   transcript: string | null
   cwd: string | null
+  /** Private bridge state. Absence keeps legacy session inference. */
+  chatSource?: { unknown: true } | null | { rev: string; harness: string; modes: readonly ("fork" | "seeded")[] }
+  chatSourceLink?: string
 }
 
 interface ChatRow {
@@ -6215,11 +6220,16 @@ export class Objectives {
     const target = this.wakeTarget(item)
     const source = target ? this.host.endpoint(target) : null
     if (!target || !source || source.retired) throw new RelayError("invalid_params", `${this.shortId(space, item)} has no agent whose session could be forked`)
-    if (!source.session && !source.transcript) throw new RelayError("invalid_params", "the agent's harness session is not known")
-    const native = FORK_HARNESSES.some((h) => source.harness === h || source.harness?.startsWith(`${h}-`))
-    const mode = p.mode === undefined ? (native ? "fork" : "seeded") : p.mode
+    const report = source.chatSource
+    if (report && "unknown" in report) throw new RelayError("unavailable", "the agent's chat source is unknown")
+    if (report === null || (!report && !source.session && !source.transcript))
+      throw new RelayError("invalid_params", "the agent's harness session is not known")
+    const harness = report?.harness ?? source.harness
+    const native = FORK_HARNESSES.some((h) => harness === h || harness?.startsWith(`${h}-`))
+    const mode = p.mode === undefined ? (report ? report.modes[0] : native ? "fork" : "seeded") : p.mode
     if (mode !== "fork" && mode !== "seeded") throw new RelayError("invalid_params", "mode is fork or seeded")
-    if (mode === "fork" && !native) throw new RelayError("invalid_params", `${source.harness ?? "this harness"} has no session fork: use mode seeded`)
+    if (report && !report.modes.includes(mode)) throw new RelayError("invalid_params", "the agent's chat source does not support this mode")
+    if (!report && mode === "fork" && !native) throw new RelayError("invalid_params", `${harness ?? "this harness"} has no session fork: use mode seeded`)
     const atSeq =
       p.at === undefined ? (one<{ s: number | null }>(this.sql, `SELECT MAX(seq) AS s FROM obj_events WHERE item = ?`, item.id)!.s ?? 0) : Number(p.at)
     const atEvent = one<{ at: number }>(this.sql, `SELECT at FROM obj_events WHERE space = ? AND seq = ? AND item = ?`, space.id, atSeq, item.id)
@@ -6245,7 +6255,7 @@ export class Objectives {
       space.id,
       item.id,
       ctx.caller.principal,
-      source.harness,
+      harness,
       mode,
       source.machine,
       target,
@@ -6263,13 +6273,15 @@ export class Objectives {
       {
         chat: id,
         source: target,
+        ...(report ? { source_rev: report.rev } : {}),
+        ...(source.chatSourceLink ? { source_link: source.chatSourceLink } : {}),
         endpoint,
         mode,
         seed,
         item: item.id,
         at_seq: atSeq,
         token,
-        harness: source.harness,
+        harness,
         session: source.session,
         transcript: source.transcript,
         cwd: source.cwd,
