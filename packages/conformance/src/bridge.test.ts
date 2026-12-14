@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { RelayClient, socketPath } from "@scp-dev/broker";
@@ -291,7 +292,7 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
   // Consecutive machines put one launcher on each broker in mixed runs.
   for (const partition of ["relink", "timeout"] as const) {
     const run = async () => {
-      const gate = chatGate(target.url, token);
+      const gate = bridgeGate(target.url, token);
       const worker = new Machine(`ch${partition}`, { url: gate.url } as Target, token);
       if (worker.native) worker.env.SCP_CLI_ARGV = JSON.stringify(worker.program);
       const grace = 4000;
@@ -475,13 +476,83 @@ echo late
     await waitFor(async () => (await desk.list()).some((e) => e.address === "acme/sleeper/ada" && e.presence === "online"), "resumed mirror");
     expect((await m.inbox("ada")).filter((e) => e.id === sent.id)).toHaveLength(1);
   }, 60000);
+
+  test("a spawn's handback on a linked broker reaches the hub's watchers as local traffic of kind handback", async () => {
+    const hub = await Wire.connect(target.url, token);
+    sockets.push(hub);
+    await hub.hello({ machine: "onlooker", bridge: true });
+    await hub.result("watch");
+    const gate = bridgeGate(target.url, token);
+    const bench = new Machine("bench", { url: gate.url } as Target, token);
+    const clients: RelayClient[] = [];
+    try {
+      writeFileSync(
+        join(bench.env.XDG_CONFIG_HOME!, "scp/cloud.json"),
+        JSON.stringify({ bridge: true, machine: bench.name, url: gate.url, mirror: ["harness:cli", "harness:relay"] }),
+      );
+      await bench.start({ cloud: false });
+      await bench.linked();
+      const lead = await bench.claim("lead");
+      const joinWorker = async (handle: string, harness: string) => {
+        const { token: grant } = await lead.grant({ name: handle, spawn: true });
+        const client = await RelayClient.connect(socketPath(bench.env.SCP_DIR!));
+        clients.push(client);
+        await client.hello({ claim: { handle, harness, grant } });
+        return grant;
+      };
+      const hidden = await joinWorker("hidden", "codex");
+      const grant = await joinWorker("worker", "cli");
+      const rows = async () => (await hub.result<{ endpoints: { address: string }[] }>("list", { all: true })).endpoints.map((e) => e.address);
+      await waitFor(async () => {
+        const mirrored = await rows();
+        return mirrored.includes("acme/bench/lead") && mirrored.includes("acme/bench/worker");
+      }, "spawner and worker mirrored");
+      const exited = await lead.spawnExit({ grant, code: 0, output: "PRIVATE-HANDBACK-OUTPUT" });
+      const never = await lead.grant({ name: "never", spawn: true });
+      const system = await lead.spawnExit({ grant: never.token, code: 5 });
+      const unmirrored = await lead.spawnExit({ grant: hidden, code: 0 });
+      const { messages } = await lead.request<{ messages: { id: string; thread: string; from: { address: string } }[] }>("inbox");
+      expect(messages.find((m) => m.id === system.handback)?.from.address).toBe("local/relay");
+      expect(messages.find((m) => m.id === unmirrored.handback)?.from.address).toBe("local/hidden");
+      const stored = messages.find((m) => m.id === exited.handback)!;
+      const marker = await lead.request<{ id: string }>("send", { to: "worker", body: "PRIVATE-MARKER-BODY" });
+      const hashed = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 32);
+      const local = () => hub.notifications("fleet").filter((e) => e.local === true);
+      await waitFor(() => local().some((e) => e.id === hashed(marker.id)), "the marker's local event");
+      expect(await rows()).not.toContain("acme/bench/hidden");
+      // The hub silently discards reports from unknown handles.
+      expect(gate.localEvents.filter((e) => e.kind === "handback").map((e) => e.id)).toEqual([hashed(stored.id)]);
+      const before = local().slice(
+        0,
+        local().findIndex((e) => e.id === hashed(marker.id)),
+      );
+      expect(before.filter((e) => e.kind === "handback")).toEqual([
+        {
+          type: "message",
+          local: true,
+          machine: "bench",
+          kind: "handback",
+          from: "acme/bench/worker",
+          to: ["acme/bench/lead"],
+          id: hashed(stored.id),
+          thread: hashed(stored.thread),
+          at: expect.anything(),
+        },
+      ]);
+      expect(JSON.stringify(hub.notifications("fleet"))).not.toMatch(/PRIVATE-(HANDBACK-OUTPUT|MARKER-BODY)/);
+    } finally {
+      for (const client of clients) client.close();
+      await bench.stop().finally(() => gate.stop());
+    }
+  }, 60000);
 });
 
 /** One machine's link. Drop selected responses while leaving its broker and launcher connected. */
-function chatGate(url: string, token: string) {
+function bridgeGate(url: string, token: string) {
   type Link = { hub: WebSocket; held: Map<number, string> };
   const links = new Set<WebSocket>();
   const gate = {
+    localEvents: [] as { kind: string; id: string }[],
     syncs: 0,
     replies: 0,
     offline: false,
@@ -526,6 +597,7 @@ function chatGate(url: string, token: string) {
       },
       message(socket, data) {
         const { id, method, params } = JSON.parse(String(data));
+        if (method === "local_events") gate.localEvents.push(...params.events);
         const op = method === "obj_forward" ? params.method : method;
         if (op === "obj_chat_sync") gate.syncs++;
         if (op === "obj_chat_reply") gate.replies++;

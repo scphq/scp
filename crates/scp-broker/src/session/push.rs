@@ -8,6 +8,7 @@ use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
 
 use super::{HookOf, flag, js_whitespace, seq_list, sv, utf16_cut, wrap_message};
+use crate::bridge::LocalDelivery;
 use crate::claims::{hash, valid_token};
 use crate::core::{Core, SharedCore, integer, now_ms, text};
 use crate::proto::RpcError;
@@ -277,6 +278,9 @@ async fn wait_unlocked(
     let guard = shared.clone().lock_owned().await;
     Ok(guard.state.connections.contains_key(&conn).then_some(guard))
 }
+
+/// a posted message's watcher event and its report to the hub, both sent once it is committed
+type Posted = (Value, LocalDelivery);
 
 struct Exit<'a> {
     code: i64,
@@ -831,7 +835,7 @@ impl Core {
         thread: &str,
         hop: i64,
         reply_to: Option<&str>,
-    ) -> Result<String, RpcError> {
+    ) -> Result<Posted, RpcError> {
         let now = now_ms();
         let id = msg_id(now);
         let expires = now.saturating_add(self.cap("ttlDefaultS", 604_800).saturating_mul(1000));
@@ -850,7 +854,18 @@ impl Core {
                 &[SqlValue::Int(now), sv(recipient)],
             )
             .await?;
-        Ok(id)
+        let local = LocalDelivery {
+            id: id.clone(),
+            thread: thread.to_owned(),
+            kind: "handback".to_owned(),
+            from: text(from, "id").unwrap_or("").to_owned(),
+            to: vec![recipient.to_owned()],
+            at: now,
+        };
+        Ok((
+            json!({"type": "message", "id": id, "thread": thread, "kind": "message", "from": address(from), "to": [address(to)], "hop": hop}),
+            local,
+        ))
     }
 
     fn stderr_tail(&self, stderr: &str) -> String {
@@ -867,7 +882,7 @@ impl Core {
         grant: &Row,
         spender: Option<&Row>,
         exit: &Exit<'_>,
-    ) -> Result<Option<String>, RpcError> {
+    ) -> Result<Option<Posted>, RpcError> {
         if text(grant, "handback").is_some() {
             return Ok(None);
         }
@@ -985,16 +1000,19 @@ impl Core {
                 .ok_or_else(RpcError::internal)?,
         };
         let hop = spender.map_or(0, |s| self.handback_hop(s, now));
-        let id = self
+        let posted = self
             .post(&from, me, &body.join("\n\n"), &thread, hop, None)
             .await?;
         self.store
             .all(
                 "UPDATE grants SET handback = ? WHERE token_hash = ?",
-                &[sv(&id), sv(text(grant, "token_hash").unwrap_or(""))],
+                &[
+                    sv(&posted.1.id),
+                    sv(text(grant, "token_hash").unwrap_or("")),
+                ],
             )
             .await?;
-        Ok(Some(id))
+        Ok(Some(posted))
     }
 
     /// a held spawn's handback for its later run `run`: one per run, a reply to the woken message or the first handback, in its thread
@@ -1006,7 +1024,7 @@ impl Core {
         run: i64,
         exit: &Exit<'_>,
         reply_to: Option<&str>,
-    ) -> Result<Option<String>, RpcError> {
+    ) -> Result<Option<Posted>, RpcError> {
         let token = text(grant, "token_hash").unwrap_or("");
         if self.store.all("UPDATE grants SET run = ? WHERE token_hash = ? AND COALESCE(run, 1) < ? RETURNING token_hash", &[SqlValue::Int(run), sv(token), SqlValue::Int(run)]).await?.is_empty() {
             return Ok(None);
@@ -1153,8 +1171,11 @@ impl Core {
             .map(|s| handback_output(s, false, 2 * self.cap("stderrBytes", 1024)))
             .unwrap_or_default();
         let me = self.actor_row(conn).await?;
-        let (result, spawner) = crate::store::transaction(self.store.clone(), async {
+        let (result, spawner, posted) = crate::store::transaction(self.store.clone(), async {
             let (grant, spender) = self.spawn_grant(&me, token).await?;
+            if integer(&grant, "spawn") != Some(1) {
+                return Err(RpcError::new(ErrorCode::NotFound, "no such spawn grant"));
+            }
             let now = now_ms();
             let spawner = match self.by_id(text(&grant, "issuer").unwrap_or("")).await? {
                 Some(row) => row,
@@ -1168,6 +1189,7 @@ impl Core {
                     return Ok((
                         json!({"joined":false,"name":name,"endpoint":null,"handback":null}),
                         spawner_id,
+                        None,
                     ));
                 }
                 self.store.all("UPDATE grants SET revoked_at = COALESCE(revoked_at, ?) WHERE token_hash = ?", &[SqlValue::Int(now), sv(&token_hash)]).await?;
@@ -1187,21 +1209,23 @@ impl Core {
                     exits: &[],
                     stderr: &stderr,
                 };
-                let handback = if started == Some(false) {
+                let posted = if started == Some(false) {
                     None
                 } else {
                     self.handback(&spawner, &grant, None, &exit).await?
                 };
+                let handback = posted.as_ref().map(|(_, local)| local.id.as_str());
                 self.audit(
                     "spawn_exit",
                     text(&me, "id"),
-                    handback.as_deref(),
+                    handback,
                     json!({"by":address(&me),"code":code,"joined":false,"handback":handback}),
                 )
                 .await?;
                 return Ok((
                     json!({"joined":false,"name":name,"endpoint":null,"handback":handback}),
                     spawner_id,
+                    posted,
                 ));
             };
             let spender_id = text(&spender, "id").unwrap_or("").to_owned();
@@ -1231,13 +1255,14 @@ impl Core {
                 exits: &exits,
                 stderr: &stderr,
             };
-            let handback = if run == 1 {
+            let posted = if run == 1 {
                 self.handback(&spawner, &grant, Some(&spender), &exit)
                     .await?
             } else {
                 self.run_handback(&spawner, &grant, &spender, run, &exit, reply_to)
                     .await?
             };
+            let handback = posted.as_ref().map(|(_, local)| local.id.as_str());
             if run == 1 && handback.is_some() {
                 self.store
                     .all(
@@ -1250,17 +1275,24 @@ impl Core {
             if run > 1 {
                 detail["run"] = json!(run);
             }
-            self.audit("spawn_exit", Some(&spender_id), handback.as_deref(), detail)
+            self.audit("spawn_exit", Some(&spender_id), handback, detail)
                 .await?;
             let view = self.view(&self.must_endpoint(&spender_id).await?).await?;
             Ok::<_, RpcError>((
                 json!({"joined":true,"name":name,"endpoint":view,"handback":handback}),
                 spawner_id,
+                posted,
             ))
         })
         .await?;
-        if !result["handback"].is_null() {
-            self.state.wake(&spawner);
+        if let Some((event, local)) = posted {
+            self.delivered(&spawner).await;
+            self.bridge_local(local);
+            self.notify_watchers(event).await;
+        }
+        if !result["endpoint"].is_null() {
+            self.notify_watchers(json!({"type": "status", "endpoint": result["endpoint"]["address"], "status": result["endpoint"]["status"]})).await;
+            self.bridge_changed(result["endpoint"]["id"].as_str().unwrap_or(""));
         }
         Ok(result)
     }

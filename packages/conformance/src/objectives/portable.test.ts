@@ -13,75 +13,20 @@
  * target name; without one the TypeScript broker.
  */
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { ObjectivesClient, type ObjItemView } from "@scp-dev/core";
-import { ensureBuilt } from "../../../cli/src/testing/fixtures";
-import { BrokerTarget } from "../broker/target";
-import { BrokerWire } from "../broker/wire";
-import { objProviderSecret, objProviderUrl, objTargets, objToken, objUrl } from "../environment";
+import type { ObjectivesClient, ObjItemView } from "@scp-dev/core";
 import { externalCases } from "./external-cases";
 import { removedCases } from "./removed-cases";
-import { startReferenceProvider } from "./reference-provider";
+import { type Connection, connectTarget, targets } from "./targets";
 
 setDefaultTimeout(30_000);
-const targets = (objTargets ?? "broker,broker-provider,provider").split(",").filter(Boolean);
-const cleanups: (() => Promise<void> | void)[] = [];
+let connection: Connection | undefined;
 afterEach(async () => {
-  for (const fn of cleanups.splice(0).reverse()) await fn();
+  await connection?.close();
 });
 
-const HUMAN = { principal: "ep_conformance_human", kind: "human", name: "human", steward: true, read_only: false };
-
-/** the optional parts the last connected implementation serves (SPEC 21.11) */
-let parts: string[] = [];
-
-/** a client of a fresh implementation; every space it creates is new to it */
-async function connect(target: string): Promise<ObjectivesClient> {
-  const [kind, engine = "ts"] = target.split(":") as [string, string?];
-  if (kind === "broker" || kind === "broker-provider") {
-    ensureBuilt();
-    const broker = new BrokerTarget(engine);
-    if (kind === "broker-provider") {
-      const provider = startReferenceProvider({ secret: `ref-${crypto.randomUUID()}` });
-      cleanups.push(() => provider.stop());
-      broker.env.SCP_OBJECTIVES_URL = provider.url;
-      broker.env.SCP_OBJECTIVES_REF_SECRET = provider.secret;
-      broker.env.SCP_OBJECTIVES_SECRET_ENV = "SCP_OBJECTIVES_REF_SECRET";
-    }
-    await broker.start();
-    cleanups.push(() => broker.stop());
-    const wire = await BrokerWire.connect(broker.socket);
-    cleanups.push(() => wire.close());
-    const hello = (await wire.hello({ human: true, tty: true })) as { capabilities: string[] };
-    parts = hello.capabilities.filter((c) => c.startsWith("objectives."));
-    return new ObjectivesClient((method, params) => wire.request(method, params, { unchecked: true }));
-  }
-  if (target === "provider" || target === "provider-url") {
-    const own = target === "provider" ? startReferenceProvider({ secret: `ref-${crypto.randomUUID()}` }) : null;
-    if (own) cleanups.push(() => own.stop());
-    const url = own?.url ?? objProviderUrl!;
-    const secret = own?.secret ?? objProviderSecret!;
-    const caps = (await (await fetch(`${url}/capabilities`, { headers: { authorization: `Bearer ${secret}` } })).json()) as { capabilities?: string[] };
-    parts = caps.capabilities ?? [];
-    let id = 0;
-    return new ObjectivesClient(async (method, params) => {
-      const res = await fetch(`${url}/rpc`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${secret}`, "content-type": "application/json", "x-scp-obj-caller": JSON.stringify(HUMAN) },
-        body: JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params }),
-      });
-      const body = (await res.json()) as { result?: unknown; error?: { message: string; data?: { code?: string } } };
-      if (body.error) throw Object.assign(new Error(body.error.message), { code: body.error.data?.code });
-      return body.result;
-    });
-  }
-  if (target === "url") {
-    const boot = (await (await fetch(`${objUrl}/v1/obj/bootstrap`, { headers: { authorization: `Bearer ${objToken}` } })).json()) as {
-      capabilities?: string[];
-    };
-    parts = boot.capabilities ?? [];
-    return ObjectivesClient.http({ base: objUrl!, token: objToken! });
-  }
-  throw new Error(`unknown objectives target ${target}`);
+async function connect(target: string) {
+  connection = await connectTarget(target);
+  return connection.client;
 }
 
 const code = async (p: Promise<unknown>): Promise<string> => {
@@ -252,7 +197,7 @@ for (const target of targets) {
 
     test("saved views, the my view and the decision queue", async () => {
       const c = await connect(target);
-      if (!parts.includes("objectives.views")) return;
+      if (!connection!.parts.includes("objectives.views")) return;
       const s = await space(c);
       const a = await c.create({ space: s.address, kind: "issue", title: "mine", state: "in_review" });
       await c.create({ space: s.address, kind: "issue", title: "other", state: "done" });

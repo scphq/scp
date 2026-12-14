@@ -7,6 +7,7 @@ import {
   type ObjectivesProvider,
   type ObjHost,
   type ObjProviderFrame,
+  type ObjTag,
   RATE_LIMITS,
   parseLimits,
   wireLimits,
@@ -57,7 +58,7 @@ import {
   type SessionProbe,
   type Wake,
 } from "@scp-dev/core"
-import { FederatedCore, type JudgeLimits } from "@scp-dev/hub"
+import { FederatedCore, type JudgeLimits, type JudgeOrigin } from "@scp-dev/hub"
 import type { RelayClient } from "./client"
 import { type Bridge, type BridgeConfig, type BridgeHooks, type LauncherOrigin, remoteSend, startBridge } from "./bridge"
 import { type ChatClock, ChatLaunches, missingChat, monotonic, ownsChat, type Reservation, unconfirmed } from "./chat-launches"
@@ -145,7 +146,7 @@ export interface BrokerOptions {
 export interface LinkContext {
   core: FederatedCore
   hooks: BridgeHooks
-  send: Deliver
+  send: (from: string, params: SendParams, origin: Pick<JudgeOrigin, "tty" | "unverified" | "machine">) => Promise<SendResult>
 }
 
 export type LinkFactory = (context: LinkContext) => Bridge
@@ -547,6 +548,11 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       },
       log,
       wake,
+      holdAsk: (id, tag, insert) =>
+        db.transaction(() => {
+          insert()
+          core.objState(`hold:${id}`, JSON.stringify(tag))
+        }),
       expired: (id) => {
         objHoldRefused(id).catch((error) => log(`relay broker: an expired hold's chat turn was not taken back: ${(error as Error).message}`))
       },
@@ -697,7 +703,12 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   if (options.bridge || options.link) loadPolicy()
   if (options.bridge)
     bridge = startBridge({ ...options.bridge, core, onRemote: remoteHooks, outbox: new Outbox(db), now: options.now, grantRetryMs: options.objectivesRetryMs })
-  else if (options.link) bridge = options.link({ core, hooks: remoteHooks, send: (from, params, origin) => judge.send(from, params, origin, deliver) })
+  else if (options.link)
+    bridge = options.link({
+      core,
+      hooks: remoteHooks,
+      send: (from, params, { tty, unverified, machine }) => judge.send(from, params, compact({ tty, unverified, machine }), deliver),
+    })
   const objStart = async () => {
     if (objServed || !objProvider?.start) return
     await objProvider.start().then(
@@ -1858,16 +1869,18 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const id = required(reviewer(s, params), "id")
         loadPolicy()
         if (policyError) throw new RelayError("policy_refused", policyError)
-        const released = await judge.release(id, { redacted: params.redacted === true, by: core.addressOf(me) }, (from, send, origin) => {
-          if (!origin.objectives) return deliver(from, send, origin)
-          const kept = core.objState(`hold:${id}`)
-          if (!kept) throw new RelayError("unavailable", "this hold can only be refused because its Objectives record is missing")
-          if (origin.obj) return deliver(from, send, origin)
-          // A held ask without a tag in the judge's origin stores it with the comment id.
-          const { via, obj } = JSON.parse(kept) as { via: string | null; obj: unknown }
-          return deliver(from, send, { ...origin, obj: { via, obj } })
+        let origin: JudgeOrigin | undefined
+        const released = await judge.release(id, { redacted: params.redacted === true, by: core.addressOf(me) }, (from, send, at) => {
+          origin = at
+          if (at.objectives && (objProvider || !at.obj?.comment)) {
+            const saved = objHold(id)
+            if (!saved) throw new RelayError("unavailable", "this hold can only be refused because its Objectives record is missing")
+            if ("comment" in saved) at.obj = saved
+          }
+          if (objProvider && at.obj?.comment) at.obj = { via: at.obj.via, obj: at.obj.obj }
+          return deliver(from, send, at)
         })
-        await objHoldReleased(id, released)
+        await objHoldReleased(id, released, origin)
         return released
       }
       case "hold_refuse": {
@@ -2130,7 +2143,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
 
   /** a send as `from` to local endpoints or, through the bridge, other machines; wakes the recipients and tells the watchers */
-  const deliver: Deliver = async (from, send, { obj, ...origin }) => {
+  const deliver: Deliver = async (from, send, at) => {
+    const { tty, unverified, machine, obj } = at
+    const origin = compact({ tty, unverified, machine })
     if (isTopicAddress(send.to)) return publishNow(from, send, origin) as unknown as SendResult
     let result: SendResult
     const remote = remoteSend(core, send.to)
@@ -2139,29 +2154,53 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         throw new RelayError("not_found", `no endpoint ${[send.to].flat().join(", ")}: this broker is not linked to a hub (${CLI_NAME} cloud enable)`)
       result = await bridge.forward(from, send, origin)
     } else {
-      result = core.send(from, send, obj ? { ...origin, obj } : origin)
+      try {
+        result = core.send(from, send, at)
+      } catch (error) {
+        if (!obj?.comment || error instanceof RelayError) throw error
+        throw new RelayError("unavailable", "the broker could not store the ask")
+      }
+    }
+    if (obj && send.kind === "request" && !result.held) {
+      // The bridge has already sent the request even if local registration fails.
+      if (remote && obj.comment) at.recordedAsk = result.id
+      // A forward or an older broker can leave an existing request without its tag or ask.
+      if (remote || result.duplicate)
+        db.transaction(() => {
+          db.all(
+            `UPDATE messages SET via = ?, obj = ? WHERE id = ? AND obj IS NULL AND via IS NULL`,
+            obj.via,
+            obj.obj ? JSON.stringify(obj.obj) : null,
+            result.id,
+          )
+          if (obj.comment) core.objectives.askSent(obj.comment, { message: result.id, to: obj.to })
+        })
+      if (!remote && obj.comment) at.recordedAsk = result.id
     }
     if (!result.duplicate && !remote)
-      bridge?.local?.({
-        id: result.id,
-        thread: result.thread,
-        kind: send.kind ?? "message",
-        from,
-        to: result.deliveries.map((d) => d.endpoint),
-        at: (options.now ?? Date.now)(),
+      judge.notifyAfterSend(!!at.recordedAsk, () =>
+        bridge?.local?.({
+          id: result.id,
+          thread: result.thread,
+          kind: send.kind ?? "message",
+          from,
+          to: result.deliveries.map((d) => d.endpoint),
+          at: (options.now ?? Date.now)(),
+        }),
+      )
+    if (!result.duplicate && !result.queued)
+      judge.notifyAfterSend(!!at.recordedAsk, () => {
+        for (const delivery of result.deliveries) wake(delivery.endpoint)
+        notifyFleet({
+          type: "message",
+          id: result.id,
+          thread: result.thread,
+          kind: send.kind ?? "message",
+          from: core.addressOf(from),
+          to: result.deliveries.map((d) => d.address),
+          hop: result.hop,
+        })
       })
-    if (!result.duplicate && !result.queued) {
-      for (const delivery of result.deliveries) wake(delivery.endpoint)
-      notifyFleet({
-        type: "message",
-        id: result.id,
-        thread: result.thread,
-        kind: send.kind ?? "message",
-        from: core.addressOf(from),
-        to: result.deliveries.map((d) => d.address),
-        hop: result.hop,
-      })
-    }
     return result
   }
 
@@ -2292,11 +2331,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       return out
     }
     const from = s.data.lineage ?? s.data.endpoint ?? core.humanId()
-    const origin = { ...(s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }), objectives: true }
+    const origin: JudgeOrigin = {
+      ...(s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }),
+      objectives: true,
+      obj: { via: spec.via ?? null, obj: spec.obj },
+    }
     const send = async (body: SendParams) => {
       loadPolicy()
       if (policyError) throw new RelayError("policy_refused", policyError)
-      return judge.send(from, body, { ...origin, obj: { via: spec.via ?? null, obj: spec.obj } }, deliver)
+      return judge.send(from, body, origin, deliver)
     }
     let final: Record<string, unknown>
     if (method === "obj_chat_send") {
@@ -2315,6 +2358,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     } else {
       try {
         if (!spec.address) throw new RelayError("not_found", "the item's agent is gone")
+        const tag = { comment: spec.comment!, to: spec.to!, via: spec.via ?? null, obj: spec.obj ?? null }
+        if (!objProvider) origin.obj = tag
         const attempt = objProvider && spec.to ? { method: "obj_ask_sent", payload: { to: spec.to } } : null
         if (attempt) objAttempts.add(attempt)
         let sent: SendResult
@@ -2324,20 +2369,25 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           if (attempt) objAttempts.delete(attempt)
         }
         if (sent.held) {
-          core.objState(`hold:${sent.held.hold_id}`, JSON.stringify({ comment: spec.comment, to: spec.to, via: spec.via ?? null, obj: spec.obj ?? null }))
+          if (objProvider || sent.held.side !== "local") core.objState(`hold:${sent.held.hold_id}`, JSON.stringify(tag))
           await sink.askSent(spec.comment!, { error: "held" })
           final = { ...out, message: null, pending: false, held: true }
         } else {
-          await registerAsk(sent.id, () => sink.askSent(spec.comment!, { message: sent.id, to: spec.to }))
+          if (!origin.recordedAsk) await registerAsk(sent.id, () => sink.askSent(spec.comment!, { message: sent.id, to: spec.to }))
           final = { ...out, message: sent.id }
         }
       } catch (error) {
-        const code = error instanceof RelayError ? error.code : "unavailable"
-        await sink.askSent(spec.comment!, { error: code })
-        final = { ...out, message: null, pending: false, error: code }
+        if (origin.recordedAsk) {
+          log(`Objectives ask bookkeeping failed (${error instanceof Error ? error.name : "error"})`)
+          final = { ...out, message: origin.recordedAsk }
+        } else {
+          const code = error instanceof RelayError ? error.code : "unavailable"
+          await sink.askSent(spec.comment!, { error: code })
+          final = { ...out, message: null, pending: false, error: code }
+        }
       }
     }
-    sink.idemStore(caller, params.client_id, final)
+    sink.idemStore(caller, params.client_id, !objProvider && method === "obj_ask" && final.error === "unavailable" ? null : final)
     return final
   }
 
@@ -2394,21 +2444,29 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     throw new RelayError("unavailable", `${objective?.short_id ?? item} kept changing while its mapping was checked`)
   }
 
-  /** a held ask whose hold was released: its message now takes the answer; a held chat turn now shows */
-  async function objHoldReleased(hold: string, released: { id?: string }): Promise<void> {
+  function objHold(hold: string): ObjTag | { chat: string; seq: number } | null {
     const kept = core.objState(`hold:${hold}`)
-    if (!kept || typeof released.id !== "string") return
-    const turn = JSON.parse(kept) as { chat?: string; seq?: number }
-    if (typeof turn.chat === "string") {
-      await objSink().chatSent(turn.chat, Number(turn.seq))
+    return kept ? JSON.parse(kept) : null
+  }
+
+  /** a held ask whose hold was released: its message now takes the answer; a held chat turn now shows */
+  async function objHoldReleased(hold: string, released: SendResult, origin?: JudgeOrigin): Promise<void> {
+    if (typeof released.id !== "string") return
+    const saved = origin?.recordedAsk ? origin.obj : (objHold(hold) ?? origin?.obj)
+    if (!saved) return
+    if ("chat" in saved) {
+      await objSink().chatSent(saved.chat, Number(saved.seq))
       core.objState(`hold:${hold}`, "")
       objFlush()
       return
     }
-    const ask = JSON.parse(kept) as { comment: string; to?: string }
-    await registerAsk(released.id, () => objSink().askSent(ask.comment, { message: released.id!, ...(ask.to ? { to: ask.to } : {}) }))
-    core.objState(`hold:${hold}`, "")
-    objFlush()
+    const { comment, to } = saved
+    if (!comment) return
+    if (!origin?.recordedAsk) await registerAsk(released.id, () => objSink().askSent(comment, { message: released.id, ...(to ? { to } : {}) }))
+    judge.notifyAfterSend(!!origin?.recordedAsk, () => {
+      core.objState(`hold:${hold}`, "")
+      objFlush()
+    })
   }
 
   /** a hold refused or expired unreviewed: a chat turn it carried is taken back, and the hold is forgotten */
@@ -2859,7 +2917,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
       core.objReleaseTurns(turns)
     }
-    objFlush()
+    judge.notifyAfterSend(method === "obj_ask" && typeof result.message === "string", objFlush)
     const wait = Math.min(Number(params.wait_s ?? 0) || 0, LIMITS.waitMaxS)
     if (wait > 0 && method === "obj_ask" && result.pending)
       return objWait(s, wait, () => {

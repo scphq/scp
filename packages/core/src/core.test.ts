@@ -1976,7 +1976,15 @@ describe("spawn bindings", () => {
     const t = setup()
     const main = t.core.claim({ handle: "main", harness: "claude-code", process: key(1), lineage: [key(1)] }).endpoint
     const actor = { kind: "endpoint" as const, id: main.id, auth: "lineage" as const }
-    const grant = t.core.grant(actor, { name: "wm1", title: "docs pass", labels: { role: "worker" }, scope: "parent", bind_process: key(5), ...params })
+    const grant = t.core.grant(actor, {
+      name: "wm1",
+      title: "docs pass",
+      labels: { role: "worker" },
+      scope: "parent",
+      bind_process: key(5),
+      spawn: true,
+      ...params,
+    })
     const shim = (pid: number, extra: Record<string, unknown> = {}) =>
       t.core.claim({ handle: "muse-work", harness: "muse", process: key(pid), session: key(pid), lineage: [key(pid), key(5), key(1)], ...extra })
     const used = () => (t.db.query("SELECT used_by FROM grants WHERE bound_process IS NOT NULL").get() as { used_by: string | null }).used_by
@@ -2171,7 +2179,7 @@ describe("spawn bindings", () => {
     const { core, main } = spawned()
     const lead = core.claim({ handle: "lead", harness: "codex", process: key(40), lineage: [key(40), key(1)] }).endpoint
     const issuer = { kind: "endpoint" as const, id: lead.id, auth: "lineage" as const }
-    const grant = core.grant(issuer, { name: "wl", bind_process: key(45) })
+    const grant = core.grant(issuer, { name: "wl", bind_process: key(45), spawn: true })
     const worker = core.claim({ handle: "w", harness: "codex", process: key(46), session: key(46), lineage: [key(46), key(45), key(40), key(1)] }).endpoint
     expect(worker.address).toBe("local/wl")
     const result = core.spawnExit({ kind: "endpoint", id: main.id, auth: "lineage" }, { grant: grant.token, code: 2 })
@@ -2471,7 +2479,7 @@ describe("spawn bindings", () => {
     let n = 0
     const body = (output: string) =>
       core
-        .delivered(main.id, core.spawnExit(actor, { grant: core.grant(actor, { name: `h${++n}` }).token, code: 0, output }).handback)!
+        .delivered(main.id, core.spawnExit(actor, { grant: core.grant(actor, { name: `h${++n}`, spawn: true }).token, code: 0, output }).handback)!
         .body.text.split("\n\n")
         .slice(1)
         .join("\n\n")
