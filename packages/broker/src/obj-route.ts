@@ -54,6 +54,7 @@ export function requireOrgPart(route: ObjectiveRoute | null | undefined, method:
   params.ops.forEach((op, i) => {
     if (!object(op) || typeof op.method !== "string") return
     try {
+      if (op.method === "obj_batch") throw new RelayError("invalid_params", "a batch cannot contain another batch")
       checkLegacy(op.method, object(op.params) ? op.params : {})
     } catch (error) {
       if (error instanceof RelayError) throw new RelayError(error.code, `op ${i}: ${error.message}`, error.retryAfterS, { op: i })

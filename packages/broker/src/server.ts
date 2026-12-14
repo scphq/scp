@@ -3072,7 +3072,9 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const resolved = objRefHome(text)
     // The hub does not publish an inventory of its independently allocated short ids.
     if (resolved === "local" && bridge && !objProvider && OBJ_SHORT_ID.test(text)) {
-      const account = bridge.objectiveRoute?.()?.account ?? bridge.status().account
+      const route = bridge.objectiveRoute?.()
+      if (route && !servesReviews(route)) return resolved
+      const account = route?.account ?? bridge.status().account
       throw new RelayError("invalid_params", `ambiguous item in local and org${account ? ` (${account})` : ""}, qualify the item or pass home`)
     }
     return resolved
@@ -3225,7 +3227,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   function helloCapabilities(): string[] {
     const org = "objectives.reviews.org"
     const local = objServed ? ["objectives", ...(objProvider?.capabilities() ?? core.objParts())].filter((part) => part !== org) : []
-    if (bridge?.objForward && servesReviews(bridge.objectiveRoute?.())) local.push(org)
+    if (objServed && bridge?.objForward && servesReviews(bridge.objectiveRoute?.())) local.push(org)
     return [...BROKER_CAPABILITIES, ...(options.hook ? ["hook"] : []), ...local]
   }
 

@@ -441,7 +441,7 @@ describe("review bridge", () => {
     expect(await freshParts(restarted)).not.toContain(orgReviews)
   })
 
-  test("local parts and the org review suffix vary independently", async () => {
+  test("the org review suffix requires objectives but is independent of local review support", async () => {
     for (const parts of [undefined, [], ["objectives.wake", orgReviews], null]) {
       const provider: ObjectivesProvider | undefined =
         parts === undefined
@@ -457,7 +457,7 @@ describe("review bridge", () => {
             }
       const f = await reviewLink({ provider })
       const local = parts === null ? [] : ["objectives", ...(parts ?? f.broker.core.objParts()).filter((p) => p !== orgReviews)]
-      expect(await freshParts(f.broker)).toEqual([...local, orgReviews])
+      expect(await freshParts(f.broker)).toEqual(parts === null ? [] : [...local, orgReviews])
       const client = await f.human()
       for (const hello of [
         { capabilities: [] },
@@ -504,6 +504,34 @@ describe("review bridge", () => {
     const item = await human.request<Item>("obj_create", { ...issue, space: "work" })
     expect(await human.request("obj_reviews", { item: item.short_id })).toMatchObject({ reviews: [] })
     await expect(human.request("obj_reviews", { item: item.short_id, home: "org" })).rejects.toMatchObject({ code: "not_found" })
+  })
+
+  test("a live hub without reviews permits bare local review ids until a relink enables reviews", async () => {
+    const f = await reviewLink({ hello: { capabilities: ["objectives", "objectives.wake"] } })
+    const human = await f.human()
+    await human.request("obj_space_create", reviewSpace)
+    const item = await human.request<Item>("obj_create", { ...issue, space: "work" })
+    const history = () => human.request("obj_reviews", { item: item.short_id })
+    const local = await human.request("obj_reviews", { item: item.id })
+    expect(await history()).toEqual(local)
+    f.control.hello = { capabilities: [] }
+    await f.relink()
+    expect(await history()).toEqual(local)
+    f.control.hello = { capabilities: reviewParts }
+    await f.relink()
+    await expect(history()).rejects.toMatchObject({ code: "invalid_params", message: expect.stringContaining("qualify the item or pass home") })
+    expect(f.sent()).toEqual([])
+  })
+
+  test("a legacy route refuses a nested batch at its outer op index before forwarding", async () => {
+    const f = await reviewLink({ hello: { capabilities: ["objectives"] } })
+    const human = await f.human()
+    const create = { method: "obj_space_create", params: { slug: "work", key: "W" } }
+    const review = { method: "obj_review_request", params: { item: "W-1" } }
+    const ops = [create, { method: "obj_batch", params: { ops: [review] } }]
+    await expect(human.request("obj_batch", { home: "org", ops })).rejects.toMatchObject({ code: "invalid_params", detail: { op: 1 } })
+    expect(f.forwards).toEqual([])
+    expect(f.sent()).toEqual([])
   })
 
   test("a legacy hub receives no review methods, policy, options or filters", async () => {

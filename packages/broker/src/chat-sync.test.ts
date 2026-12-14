@@ -1188,24 +1188,59 @@ test("objective grant mirror construction failure withdraws the route", async ()
   }
 })
 
-test("objective mirror wait keeps one deadline while successive deltas are acknowledged", async () => {
-  const f = await objectiveLink({}, "", { replyTimeoutMs: 200 })
-  f.control.hold = "mirror"
-  f.bridge.changed(f.human)
-  const result = Promise.allSettled([f.forward()])
-  const stream = setInterval(() => {
-    f.bridge.changed(f.human)
-    f.replies.shift()?.()
-  }, 20)
-  try {
-    expect(await Promise.race([result, Bun.sleep(600)])).toMatchObject([{ status: "rejected", reason: { code: "unavailable" } }])
-    expect(f.sent()).toEqual([])
-    expect(f.bridge.objectives!()).toBe(true)
-  } finally {
-    clearInterval(stream)
+for (const step of ["call", "handshake"]) {
+  test(`objective ${step} completes during a stream of unrelated deltas`, async () => {
+    const f = await objectiveLink({}, step === "handshake" ? "subscribe" : "")
+    const other = f.claim("other")
+    f.control.hold = "mirror"
+    f.bridge.changed(other)
+    f.bridge.changed(other)
+    const call = step === "call" ? Promise.allSettled([f.forward()]) : undefined
+    if (!call) f.replies.shift()!()
+    await Bun.sleep(0)
+    const complete = () => (call ? f.sent().length === 1 : f.bridge.objectives!())
+    expect(complete()).toBe(false)
+    const advance = async () => {
+      f.bridge.changed(other)
+      f.replies.shift()!()
+      await Bun.sleep(0)
+      expect(f.replies).toHaveLength(2)
+    }
+    await advance()
+    expect(complete()).toBe(false)
+    await advance()
+    expect(complete()).toBe(true)
+    if (call) expect(await call).toEqual([{ status: "fulfilled", value: {} }])
     for (const reply of f.replies) reply()
-  }
-  expect(await f.forward()).toEqual({})
+  })
+}
+
+test("objective call waits for a later sender mirror and fails if it is refused", async () => {
+  const f = await objectiveLink()
+  f.control.hold = "mirror"
+  f.bridge.changed(f.claim("other"))
+  const result = Promise.allSettled([f.forward()])
+  f.bridge.changed(f.human)
+  f.replies.shift()!()
+  expect(await Promise.race([result, Bun.sleep(0)])).toBeUndefined()
+  expect(f.sent()).toEqual([])
+  f.replies.shift()!({ code: "invalid_params" })
+  expect(await result).toMatchObject([{ status: "rejected", reason: { code: "unavailable" } }])
+  expect(f.bridge.objectiveRoute!()).toBeNull()
+  expect(f.sent()).toEqual([])
+})
+
+test("objective call waits for every chunk of a pending mirror group for other endpoints", async () => {
+  const f = await objectiveLink()
+  f.control.hold = "mirror"
+  const mirror = f.bridge.mirrorNow!(Array.from({ length: 33 }, (_, i) => f.claim(`w${i}`)))
+  const call = f.forward()
+  f.replies.shift()!()
+  await until(() => !!f.replies.length)
+  expect(f.sent()).toEqual([])
+  f.replies.shift()!()
+  expect(await mirror).toBe(true)
+  expect(await call).toEqual({})
 })
 
 test("objective sender cannot use an excluded or absent full-sync row", async () => {

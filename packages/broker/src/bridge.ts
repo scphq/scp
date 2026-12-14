@@ -293,6 +293,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   let account: string | null = null
   let hubTopics = false
   type Sender = { handle: string; holder: string | null }
+  type Mirror = { epoch: ObjectiveEpoch; pending: Promise<void> }
   type ObjectiveEpoch = {
     socket: WebSocket
     generation: number
@@ -303,7 +304,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     binding: string | null
     published: boolean
     mirrors: Set<Promise<void>>
-    senders: Map<string, Sender>
+    senders: Map<string, Sender & { mirror: Promise<void> }>
     cancel: AbortController
     fail(error: unknown): void
   }
@@ -677,9 +678,9 @@ export function startBridge(options: BridgeOptions): Bridge {
     const renames =
       offlineRenames?.account === account && (!grantLink.target || offlineRenames.target === grantLink.target) ? offlineRenames.handles : undefined
     const limit = Math.min(cap, SYNC_ENDPOINTS)
-    await trackMirror(epoch, async () => {
+    await trackMirror(epoch, async (mirror) => {
       try {
-        await sendFull(epoch, limit, renames)
+        await sendFull(mirror, limit, renames)
       } catch (error) {
         if (!open(epoch)) return
         if (dayOnly || !(error instanceof RelayError && error.code === "too_large" && error.message.includes(" endpoints") && core.extendedHistory)) throw error
@@ -687,7 +688,7 @@ export function startBridge(options: BridgeOptions): Bridge {
         known.clear()
         if (historyFallbackCap === undefined) log(`relay bridge: limiting mirror history to one day until the endpoint limit increases: ${error.message}`)
         historyFallbackCap = cap
-        await sendFull(epoch, limit, renames)
+        await sendFull(mirror, limit, renames)
       }
     })
     if (!open(epoch)) return
@@ -702,9 +703,8 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (!open(epoch)) return
     await request("subscribe", { after: cursor() }, 0, epoch)
     if (!open(epoch)) return
-    const deadline = Date.now() + replyTimeoutMs
-    while (epoch.mirrors.size) {
-      await waitForMirrors(epoch, deadline)
+    if (epoch.mirrors.size) {
+      await waitOnEpoch(epoch, Promise.all(epoch.mirrors), Date.now() + replyTimeoutMs)
       if (!open(epoch)) return
     }
     attempt = 0
@@ -849,7 +849,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   }
 
   /** A multi-frame mirror stays pending across the gaps between sequential requests. */
-  async function trackMirror<T>(epoch: ObjectiveEpoch, send: () => Promise<T>): Promise<T> {
+  async function trackMirror<T>(epoch: ObjectiveEpoch, send: (mirror: Mirror) => Promise<T>): Promise<T> {
     if (!open(epoch)) throw unavailable()
     let done!: () => void
     const pending = new Promise<void>((resolve) => {
@@ -857,7 +857,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     })
     epoch.mirrors.add(pending)
     try {
-      return await send()
+      return await send({ epoch, pending })
     } catch (error) {
       epoch.fail(error)
       throw error
@@ -882,10 +882,6 @@ export function startBridge(options: BridgeOptions): Bridge {
       signal.addEventListener("abort", cancel)
       work.then(() => finish(), finish)
     })
-  }
-
-  function waitForMirrors(epoch: ObjectiveEpoch, deadline: number) {
-    return waitOnEpoch(epoch, Promise.all(epoch.mirrors), deadline)
   }
 
   function mirrored(view: EndpointView): boolean {
@@ -1030,12 +1026,12 @@ export function startBridge(options: BridgeOptions): Bridge {
     return incarnation.slice(0, dot)
   }
 
-  /** Send order determines the mapping. It is usable only after all pending mirrors succeed. */
-  function outward(epoch: ObjectiveEpoch, view: EndpointView, retiring = false): object {
+  /** Send order determines the mapping, even if acknowledgements arrive out of order. */
+  function outward({ epoch, pending }: Mirror, view: EndpointView, retiring = false): object {
     const { title, ...scope } = core.mirrorScope(view.id)
     const wake = view.wake ?? null
     if (retiring) epoch.senders.delete(view.id)
-    else epoch.senders.set(view.id, { handle: handleIn(view.address), holder: view.kind === "human" ? null : holder(scope.incarnation) })
+    else epoch.senders.set(view.id, { handle: handleIn(view.address), holder: view.kind === "human" ? null : holder(scope.incarnation), mirror: pending })
     return {
       ...scope,
       ...(chatSources && view.kind === "agent" ? { chat_source: chatReport(view, retiring ? null : scope.incarnation) } : {}),
@@ -1056,7 +1052,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   /**
    * the full mirror: the reachable rows and their parents, plus what the hub may still show reachable so it learns otherwise
    */
-  function localViews(epoch: ObjectiveEpoch, renames?: OfflineRenames["handles"]): object[] {
+  function localViews(mirror: Mirror, renames?: OfflineRenames["handles"]): object[] {
     const views = core.mirrorCandidates(known, dayOnly).filter(mirrored)
     const at = now()
     const parentOf = parents(views)
@@ -1078,9 +1074,9 @@ export function startBridge(options: BridgeOptions): Bridge {
       const ids = new Set([...kept].map((view) => view.id))
       for (const id of reported.keys()) if (!ids.has(id)) reported.delete(id)
     }
-    epoch.senders.clear()
+    mirror.epoch.senders.clear()
     return [...new Set(sent)].map((view) => {
-      const row = outward(epoch, view, !kept.has(view) || !reachable(view, at, dayOnly))
+      const row = outward(mirror, view, !kept.has(view) || !reachable(view, at, dayOnly))
       const was = renames?.[view.id]
       return was ? { ...row, was } : row
     })
@@ -1131,11 +1127,11 @@ export function startBridge(options: BridgeOptions): Bridge {
    * only what the whole sync left out, once its last frame is in; the first keeps `full`.
    */
   function fullMirror(
-    epoch: ObjectiveEpoch,
+    mirror: Mirror,
     limit: number,
     renames?: OfflineRenames["handles"],
   ): { endpoints: object[]; full: boolean; sync?: { id: string; part: number; parts: number } }[] {
-    const views = localViews(epoch, renames)
+    const views = localViews(mirror, renames)
     // a hub keeps accepted parts even when it refuses a later one
     if (views.length > limit) throw new RelayError("too_large", `the mirror needs ${views.length} endpoints, over the hub's limit of ${limit}`)
     const frames = endpointParts(views)
@@ -1144,8 +1140,8 @@ export function startBridge(options: BridgeOptions): Bridge {
     return frames.map((endpoints, i) => ({ endpoints, full: i === 0, sync: { id, part: i + 1, parts: frames.length } }))
   }
 
-  function sendFull(epoch: ObjectiveEpoch, limit = Infinity, renames?: OfflineRenames["handles"]) {
-    return Promise.all(fullMirror(epoch, limit, renames).map((params) => request("mirror", params, 0, epoch)))
+  function sendFull(mirror: Mirror, limit = Infinity, renames?: OfflineRenames["handles"]) {
+    return Promise.all(fullMirror(mirror, limit, renames).map((params) => request("mirror", params, 0, mirror.epoch)))
   }
 
   /** the handle the hub knows a local endpoint by ("" for the human inbox), or null when it is not mirrored */
@@ -1564,12 +1560,11 @@ export function startBridge(options: BridgeOptions): Bridge {
       if (reported.has(view.id)) resync()
       return
     }
-    const endpoints = withParents(view, at).map((row) => outward(epoch, row, !reachable(row, at, dayOnly)))
-    sendDelta(epoch, endpoints)
+    sendDelta(epoch, (mirror) => withParents(view, at).map((row) => outward(mirror, row, !reachable(row, at, dayOnly))))
   }
 
-  function sendDelta(epoch: ObjectiveEpoch, endpoints: object[]) {
-    void trackMirror(epoch, () => request("mirror", { endpoints, full: false }, 0, epoch)).catch(epoch.fail)
+  function sendDelta(epoch: ObjectiveEpoch, rows: (mirror: Mirror) => object[]) {
+    void trackMirror(epoch, (mirror) => request("mirror", { endpoints: rows(mirror), full: false }, 0, epoch)).catch(epoch.fail)
   }
 
   let expiredAt = Number.NEGATIVE_INFINITY
@@ -1624,13 +1619,13 @@ export function startBridge(options: BridgeOptions): Bridge {
             return [id, handleOf(id), scope.incarnation, scope.parent_ep, scope.parent_addr]
           }),
         )
-      const sent = await trackMirror(epoch, async () => {
+      const sent = await trackMirror(epoch, async (mirror) => {
         const views = core.objGrantMirrors(job).map((id) => core.whoami(id))
         if (!views.every(mirrored)) return null
         const original = placement()
         for (let i = 0; i < views.length; i += MIRROR_NOW_BATCH) {
           if (i && (!active() || placement() !== original)) return false
-          const endpoints = views.slice(i, i + MIRROR_NOW_BATCH).map((view) => outward(epoch, view, !reachable(view, now(), dayOnly)))
+          const endpoints = views.slice(i, i + MIRROR_NOW_BATCH).map((view) => outward(mirror, view, !reachable(view, now(), dayOnly)))
           await request("mirror", { endpoints, full: false }, 0, epoch)
         }
         return original
@@ -1698,7 +1693,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   async function mirrorNow(endpoints: string[]): Promise<boolean> {
     const epoch = currentEpoch
     if (!ready || !epoch) return false
-    return trackMirror(epoch, async () => {
+    return trackMirror(epoch, async (mirror) => {
       let sent = false
       for (let i = 0; i < endpoints.length; i += MIRROR_NOW_BATCH) {
         if (!open(epoch)) throw unavailable()
@@ -1712,7 +1707,7 @@ export function startBridge(options: BridgeOptions): Bridge {
             epoch.senders.delete(id)
             continue
           }
-          if (delta(view, at)) rows.push(outward(epoch, view, !reachable(view, at, dayOnly)))
+          if (delta(view, at)) rows.push(outward(mirror, view, !reachable(view, at, dayOnly)))
           else epoch.senders.delete(id)
         }
         if (!rows.length) continue
@@ -1738,7 +1733,7 @@ export function startBridge(options: BridgeOptions): Bridge {
       if (!mirrored(view)) return resync()
       known.delete(was)
       known.add(handleIn(view.address))
-      sendDelta(epoch, [{ ...outward(epoch, view, !reachable(view, now(), dayOnly)), was }])
+      sendDelta(epoch, (mirror) => [{ ...outward(mirror, view, !reachable(view, now(), dayOnly)), was }])
     } catch (error) {
       epoch.fail(error)
     }
@@ -1746,7 +1741,7 @@ export function startBridge(options: BridgeOptions): Bridge {
 
   function resync() {
     const epoch = currentEpoch
-    if (ready && epoch) void trackMirror(epoch, () => sendFull(epoch)).catch(epoch.fail)
+    if (ready && epoch) void trackMirror(epoch, (mirror) => sendFull(mirror)).catch(epoch.fail)
   }
 
   function activity(endpoint: string, row: ActivityRow) {
@@ -1888,12 +1883,17 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (!epoch || !route) throw unavailable()
     requireOrgPart(route, method, params)
     const sender = objectiveSender(from)
+    let snapshot = epoch.mirrors.size ? Promise.all(epoch.mirrors) : undefined
     let deadline: number | undefined
-    while (flushing || epoch.mirrors.size) {
+    for (;;) {
       if (flushing) await waitOnEpoch(epoch, flushing)
       else {
+        const latest = epoch.senders.get(from)?.mirror
+        const pending = snapshot ?? (latest && epoch.mirrors.has(latest) ? latest : undefined)
+        if (!pending) break
         deadline ??= Date.now() + replyTimeoutMs
-        await waitForMirrors(epoch, deadline)
+        await waitOnEpoch(epoch, pending, deadline)
+        snapshot = undefined
       }
       if (liveRoute() !== route) throw unavailable()
     }
@@ -1905,7 +1905,8 @@ export function startBridge(options: BridgeOptions): Bridge {
     }
     const { handle, holder } = objectiveSender(from)
     const sent = epoch.senders.get(from)
-    if (liveRoute() !== route || epoch.mirrors.size || sender.holder !== holder || sent?.handle !== handle || sent.holder !== holder) throw unavailable()
+    if (liveRoute() !== route || sender.holder !== holder || sent?.handle !== handle || sent.holder !== holder || epoch.mirrors.has(sent.mirror))
+      throw unavailable()
     const waitS = Math.min(Math.max(Number(params.wait_s ?? 0) || 0, 0), LIMITS.waitMaxS)
     return request(
       "obj_forward",
