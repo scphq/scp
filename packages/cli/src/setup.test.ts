@@ -515,6 +515,57 @@ describe("relay setup", () => {
     expect(existsSync(kimiConfig)).toBe(false)
   })
 
+  function rewriteKimi(f: Fixture, afterPlan: () => void) {
+    const bin = join(f.home, "new", "swarm")
+    put(bin, "#!/bin/sh\n", 0o755)
+    const code = relaySetup(
+      { harness: "kimi", write: true, bin, blockStop: true },
+      {
+        env: f.env,
+        cwd: join(f.home, "work"),
+        run: fakeRun(f),
+        out: (line) => {
+          if (line === "kimi:") afterPlan()
+        },
+      },
+    )
+    expect(code).toBe(0)
+    expect(readJson(f.files.kimi).mcpServers.scp.command).toBe(bin)
+    expect(kimiHooks(readFileSync(f.files.kimiConfig, "utf8"))).toEqual(kimiHookRules({ blockStop: true }))
+  }
+
+  test("Kimi undo removes files setup rewrote after a fresh install", () => {
+    for (const overlap of [false, true]) {
+      const f = fixture()
+      const { kimi, kimiConfig } = f.files
+      const options = { harness: "kimi", write: true }
+      rmSync(kimiConfig)
+      const install = () => expect(setup(f, options).code).toBe(0)
+      if (!overlap) install()
+      rewriteKimi(f, () => {
+        if (overlap) install()
+      })
+      expect(setup(f, { ...options, undo: true }).code).toBe(0)
+      expect([existsSync(kimi), existsSync(kimiConfig)]).toEqual([false, false])
+    }
+  })
+
+  test("Kimi undo keeps files the user replaced after setup planned a rewrite", () => {
+    const f = fixture()
+    const { kimi, kimiConfig } = f.files
+    const options = { harness: "kimi", write: true }
+    rmSync(kimiConfig)
+    expect(setup(f, options).code).toBe(0)
+    rewriteKimi(f, () => {
+      writeFileSync(kimi, '{"mcpServers":{}}')
+      writeFileSync(kimiConfig, "")
+    })
+    expect(setup(f, { ...options, undo: true }).code).toBe(0)
+    expect([existsSync(kimi), existsSync(kimiConfig)]).toEqual([true, true])
+    expect(readJson(kimi)).toEqual({ mcpServers: {} })
+    expect(readFileSync(kimiConfig, "utf8")).toBe("")
+  })
+
   test("Kimi undo keeps files the user replaced before setup ran again", () => {
     const f = fixture()
     const { kimi, kimiConfig } = f.files

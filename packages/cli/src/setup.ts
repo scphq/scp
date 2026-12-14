@@ -631,7 +631,10 @@ export function writeManifest(env: Env, now: Date, change: (added: Added[]) => A
   else if (existsSync(file)) unlinkSync(file)
 }
 
-const remember = (item: Added) => (added: Added[]) => {
+type InstallItem = Added & { clearCreated?: boolean }
+
+const remember = (pending: InstallItem) => (added: Added[]) => {
+  const { clearCreated, ...item } = pending
   const existing = added.find((other) => sameItem(other, item))
   if (!existing) return [...added, item]
   if (item.rules) {
@@ -643,7 +646,7 @@ const remember = (item: Added) => (added: Added[]) => {
     if (item.retained) existing.retained = item.retained
     else delete existing.retained
   } else if (item.created === "file") existing.created = "file"
-  else if (item.harness === "kimi") delete existing.created
+  else if (clearCreated) delete existing.created
   return added
 }
 
@@ -713,14 +716,20 @@ function addStep(plan: Plan, step: Step) {
   plan.lines.push({ harness: step.harness, step })
 }
 
-/** only claim a new Kimi file if it was still missing when the step ran */
-function fileInstall(item: Added | undefined, apply: Step["apply"]): Pick<Step, "apply" | "manifest"> {
+/** recheck tracked Kimi files even when the plan found our entry */
+function installItem(ctx: Ctx, item: Added, present: boolean): Added | undefined {
+  return !present || (item.harness === "kimi" && ctx.added.some((other) => sameItem(other, item))) ? item : undefined
+}
+
+function fileInstall(item: InstallItem | undefined, launch: HookLaunch | undefined, apply: Step["apply"]): Pick<Step, "apply" | "manifest"> {
   if (item?.harness !== "kimi") return { apply, manifest: item && remember(item) }
   return {
     apply: () => {
       const missing = !existsSync(item.file)
+      const ours = !missing && (launch ? hasHooks("kimi", item.file, launch) : mountedEntry("kimi", item.file) !== undefined)
       const saved = apply()
       if (missing && !saved) item.created = "file"
+      else if (!ours) item.clearCreated = true
       return saved
     },
     manifest: remember(item),
@@ -816,7 +825,7 @@ function planMount(plan: Plan, harness: SetupHarness, mount: Mount, ctx: Ctx) {
   const revars = mount.native || nativeVars(had)
   const vars = revars ? mountVars(pinned, mount) : pinned
   const withVars: Json = revars || pinned !== had ? { [envKey(harness)]: vars } : {}
-  const item: Added | undefined = entry ? undefined : { harness, kind: "mcp", file }
+  const item = installItem(ctx, { harness, kind: "mcp", file }, entry !== undefined)
   const verb = entry
     ? `update ${SERVER} (now: ${current?.map(shellWord).join(" ") || "unparsed"}${entryEnabled(harness, entry) ? "" : ", disabled; setup enables it"})`
     : `add ${SERVER}`
@@ -921,7 +930,7 @@ function planMount(plan: Plan, harness: SetupHarness, mount: Mount, ctx: Ctx) {
             .map(([name, inner]) => `${key}.${SERVER}.${name} = ${JSON.stringify((redacted({ [name]: inner }) as Json)[name])}`)
             .join(", ")} (its other keys kept${dropped.length ? `, and ${dropped.join(", ")} dropped` : ""})`
         : `${key}.${SERVER} = ${JSON.stringify(redacted(value))}`
-      addStep(plan, { harness, label: "mcp", file, plan: [`${verb} in ${file}`, detail], ...fileInstall(item, edit.apply) })
+      addStep(plan, { harness, label: "mcp", file, plan: [`${verb} in ${file}`, detail], ...fileInstall(item, undefined, edit.apply) })
     }
   }
 }
@@ -1321,7 +1330,7 @@ function planHooks(plan: Plan, harness: SetupHarness, ctx: Ctx) {
     problem(plan, harness, `hooks: skipped, ${file} is unreadable (${message(error)})`)
     return
   }
-  const item: Added | undefined = hasHooks(kind, file, ctxLaunch(ctx)) ? undefined : { harness, kind: "hooks", file }
+  const item = installItem(ctx, { harness, kind: "hooks", file }, hasHooks(kind, file, ctxLaunch(ctx)))
   if (kind === "muse") {
     const dir = pluginDir(file)
     const record = museInstalled(env)
@@ -1375,7 +1384,7 @@ function planHooks(plan: Plan, harness: SetupHarness, ctx: Ctx) {
     label: "hooks",
     file,
     plan: [`${what}${why}${held}`],
-    ...fileInstall(item, () => {
+    ...fileInstall(item, launch, () => {
       const next = desiredHooks(kind, file, blockStop, launch)
       return next === undefined ? undefined : writeFile(file, next, now, { mode: 0o644 })
     }),

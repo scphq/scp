@@ -27,7 +27,7 @@ use scp_mcp::identity::git_toplevel;
 use scp_mcp::ps::{Env, basename, dirname, join};
 use scp_mcp::render::js_space;
 use sha2::{Digest, Sha256};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -125,8 +125,18 @@ fn no_action() -> Apply {
     Box::new(|| Ok(None))
 }
 
-/// only claim a new Kimi file if it was still missing when the step ran
-fn file_install(item: Option<Json>, apply: Apply) -> (Apply, Option<Change>) {
+/// recheck tracked Kimi files even when the plan found our entry
+fn install_item(ctx: &Ctx, item: Json, present: bool) -> Option<Json> {
+    let tracked =
+        item_harness(&item) == "kimi" && ctx.added.iter().any(|other| same_item(other, &item));
+    (!present || tracked).then_some(item)
+}
+
+fn file_install(
+    item: Option<Json>,
+    launch: Option<HookLaunch>,
+    apply: Apply,
+) -> (Apply, Option<Change>) {
     let Some(item) = item else {
         return (apply, None);
     };
@@ -134,21 +144,24 @@ fn file_install(item: Option<Json>, apply: Apply) -> (Apply, Option<Change>) {
         return (apply, Some(remember(item)));
     }
     let file = item_file(&item).to_owned();
-    let created = Rc::new(Cell::new(false));
-    let recorded = created.clone();
+    let item = Rc::new(RefCell::new(item));
+    let recorded = item.clone();
     let write = Box::new(move || {
         let missing = !exists(&file);
+        let ours = !missing
+            && match &launch {
+                Some(launch) => has_hooks("kimi", &file, launch),
+                None => mounted_entry("kimi", &file)?.is_some(),
+            };
         let saved = apply()?;
-        created.set(missing && saved.is_none());
+        if missing && saved.is_none() {
+            item.borrow_mut().set("created", Json::str("file"));
+        } else if !ours {
+            item.borrow_mut().set("clearCreated", Json::Bool(true));
+        }
         Ok(saved)
     });
-    let manifest: Change = Rc::new(move |added| {
-        let mut item = item.clone();
-        if recorded.get() {
-            item.set("created", Json::str("file"));
-        }
-        remember(item)(added)
-    });
+    let manifest: Change = Rc::new(move |added| remember(recorded.borrow().clone())(added));
     (write, Some(manifest))
 }
 
@@ -346,7 +359,7 @@ pub fn plan_mount(
     } else {
         Json::Obj(Vec::new())
     };
-    let item = entry.is_none().then(|| added_item(harness, "mcp", &file));
+    let item = install_item(ctx, added_item(harness, "mcp", &file), entry.is_some());
     let verb = match &entry {
         Some(entry) => {
             let now = current
@@ -614,7 +627,7 @@ fn plan_json_mount(plan: &mut Plan, harness: &'static str, mount: &Mount, parts:
         })
     };
     let (apply, manifest) = match json_edit(file, edit, now_s, None) {
-        Ok(Some(edit)) => file_install(item, edit.apply),
+        Ok(Some(edit)) => file_install(item, None, edit.apply),
         Ok(None) => return,
         Err(error) => {
             plan.problem(harness, format!("mcp: skipped, {file}: {error}"));
@@ -1354,8 +1367,11 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
             return Ok(());
         }
     };
-    let item =
-        (!has_hooks(kind, &file, &ctx.launch())).then(|| added_item(harness, "hooks", &file));
+    let item = install_item(
+        ctx,
+        added_item(harness, "hooks", &file),
+        has_hooks(kind, &file, &ctx.launch()),
+    );
     if kind == "muse" {
         let dir = plugin_dir(&file);
         let record = muse_installed(env).ok().flatten();
@@ -1488,6 +1504,7 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
     let target = file.clone();
     let (apply, manifest) = file_install(
         item,
+        Some(launch.clone()),
         Box::new(move || {
             match desired_hooks(kind, &target, block_stop, &launch)
                 .map_err(|error| hook_message(&error))?
@@ -1993,11 +2010,16 @@ mod kimi_tests {
         ctx.added = read_manifest(&ctx.env).unwrap();
     }
 
-    fn install(ctx: &mut Ctx) {
-        let mount = setup_mount("kimi", &["swarm".to_owned()], None, &ctx.env);
+    fn install_plan(ctx: &Ctx, bin: &str) -> Plan {
+        let mount = setup_mount("kimi", &[bin.to_owned()], None, &ctx.env);
         let mut plan = Plan::default();
         plan_mount(&mut plan, "kimi", &mount, ctx).unwrap();
         plan_hooks(&mut plan, "kimi", ctx).unwrap();
+        plan
+    }
+
+    fn install(ctx: &mut Ctx) {
+        let plan = install_plan(ctx, "swarm");
         apply(ctx, plan);
     }
 
@@ -2054,6 +2076,48 @@ mod kimi_tests {
         apply(&mut ctx, plan);
         assert!(!exists(&mcp));
         assert!(!exists(&hooks));
+        fs::remove_dir_all(ctx.cwd).unwrap();
+    }
+
+    #[test]
+    fn kimi_undo_removes_files_setup_rewrote_after_a_fresh_install() {
+        for overlap in [false, true] {
+            let (mut ctx, mcp, hooks) = scratch();
+            if !overlap {
+                install(&mut ctx);
+            }
+            ctx.block_stop = true;
+            let rewrite = install_plan(&ctx, "/new/swarm");
+            if overlap {
+                ctx.block_stop = false;
+                install(&mut ctx);
+            }
+            apply(&mut ctx, rewrite);
+            assert!(read_text(&mcp).unwrap().contains("/new/swarm"));
+            assert!(read_text(&hooks).unwrap().contains(BLOCK_STOP));
+            let plan = undo(&ctx);
+            apply(&mut ctx, plan);
+            assert!(!exists(&mcp));
+            assert!(!exists(&hooks));
+            fs::remove_dir_all(ctx.cwd).unwrap();
+        }
+    }
+
+    #[test]
+    fn kimi_undo_keeps_files_the_user_replaced_after_setup_planned_a_rewrite() {
+        let (mut ctx, mcp, hooks) = scratch();
+        install(&mut ctx);
+        ctx.block_stop = true;
+        let rewrite = install_plan(&ctx, "/new/swarm");
+        fs::write(&mcp, EMPTY).unwrap();
+        fs::write(&hooks, "").unwrap();
+        apply(&mut ctx, rewrite);
+        assert!(read_text(&mcp).unwrap().contains("/new/swarm"));
+        assert!(read_text(&hooks).unwrap().contains(BLOCK_STOP));
+        let plan = undo(&ctx);
+        apply(&mut ctx, plan);
+        assert_eq!(read_json(&mcp).unwrap().unwrap().compact(), EMPTY);
+        assert_eq!(read_text(&hooks).unwrap(), "");
         fs::remove_dir_all(ctx.cwd).unwrap();
     }
 

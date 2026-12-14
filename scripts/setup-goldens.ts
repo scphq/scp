@@ -600,7 +600,7 @@ function setupCommand(env: { HOME: string; PATH: string }, options: SetupOptions
   return { code, stdout, stderr };
 }
 
-function kimiUndo(name: string, before: Record<string, string>, prepend?: string) {
+function kimiUndo(name: string, before: Record<string, string>, edit?: { file: string; from: string; to: string }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "kimi-goldens-")));
   const env = { HOME: root, PATH: root, SCP_ENGINE: "ts", SCP_NATIVE: "0" };
   const dir = join(root, ".kimi-code");
@@ -610,18 +610,22 @@ function kimiUndo(name: string, before: Record<string, string>, prepend?: string
     mkdirSync(dir);
     writeFileSync(join(root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o755 });
     writeFileSync(join(root, "kimi"), "#!/bin/sh\n", { mode: 0o755 });
-    for (const [file, text] of Object.entries(before)) writeFileSync(join(dir, file), text);
+    for (const [file, text] of Object.entries(before)) {
+      writeFileSync(join(dir, file), text);
+      chmodSync(join(dir, file), 0o644);
+    }
     const runs = ["write", "undo"].map((mode) => {
-      if (mode === "undo" && prepend) {
-        const file = join(dir, "config.toml");
-        writeFileSync(file, prepend + readFileSync(file, "utf8"));
+      if (mode === "undo" && edit) {
+        const file = join(dir, edit.file);
+        writeFileSync(file, readFileSync(file, "utf8").replace(edit.from, edit.to));
       }
       const harness = "kimi";
       const output = setupCommand(env, { harness, write: true, undo: mode === "undo" });
-      const files = Object.fromEntries(Object.entries(snapshot(dir).files).map(([file, text]) => [file, strip(text)]));
-      return { mode, harness, ...output, files, manifest: existsSync(manifest) ? strip(readFileSync(manifest, "utf8")) : null };
+      const { files, modes } = snapshot(dir);
+      for (const [file, text] of Object.entries(files)) files[file] = strip(text);
+      return { mode, harness, ...output, files, modes, manifest: existsSync(manifest) ? strip(readFileSync(manifest, "utf8")) : null };
     });
-    return { name, before, prepend, runs };
+    return { name, before, edit, runs };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -829,7 +833,8 @@ function goldens(): string {
       kimiUndo("fresh install", {}),
       kimiUndo("existing mcp.json", { "mcp.json": '{"mcpServers":{}}' }),
       kimiUndo("existing config.toml", { "config.toml": "" }),
-      kimiUndo("edited config.toml", {}, 'default_model = "k"\n'),
+      kimiUndo("edited config.toml", {}, { file: "config.toml", from: "", to: 'default_model = "k"\n' }),
+      kimiUndo("edited mcp.json", {}, { file: "mcp.json", from: "{", to: '{\n  "keep": true,' }),
     ],
     mcp,
     mounts,
