@@ -952,9 +952,11 @@ async fn queue_topic_mail(hub: &Hub, g: &Grant, endpoint: &str) {
     let now = crate::now_ms();
     let topic = format!("{}/#news", g.account);
     let item = format!("{}/#obj.work.1", g.account);
+    let assignment = json!({"via":item,"obj":{"type":"assigned"}});
     let ask = json!({"via":item,"obj":{"type":"asked"}});
     for (id, kind, envelope) in [
         ("publish", "message", json!({"via":topic})),
+        ("assignment", "status", assignment),
         ("ask", "request", ask),
     ] {
         hub.store
@@ -1002,7 +1004,7 @@ async fn bridge_hello_without_prior_topics_keeps_mail_on_ten_reconnects() {
         .deliveries(&g.user_id, &endpoint, 0)
         .await
         .unwrap();
-    assert_eq!(queued.len(), 2);
+    assert_eq!(queued.len(), 3);
     for _ in 0..10 {
         bridge(&hub, &g, "desk").await;
         assert_eq!(
@@ -1017,7 +1019,7 @@ async fn bridge_hello_without_prior_topics_keeps_mail_on_ten_reconnects() {
 }
 
 #[tokio::test]
-async fn bridge_hello_drops_direct_client_topic_mail_once() {
+async fn bridge_hello_drops_direct_client_topic_mail_once_while_adoption_keeps_the_ask() {
     let (hub, g) = fixture().await;
     let topic = format!("{}/#news", g.account);
     let claimed = hub
@@ -1036,33 +1038,41 @@ async fn bridge_hello_drops_direct_client_topic_mail_once() {
     assert!(claimed[1].get("error").is_none(), "{claimed}");
     let endpoint = claimed[0]["result"]["endpoint"]["id"].as_str().unwrap();
     queue_topic_mail(&hub, &g, endpoint).await;
-    check_topic_drop(&hub, &g, endpoint).await;
+    check_reconnects_without_topics(&hub, &g, endpoint).await;
 }
 
 #[tokio::test]
 async fn bridge_hello_drops_topic_mail_once_when_topics_stop() {
     let (hub, g, endpoint) = bridge_mail(true).await;
     bridge_with_topics(&hub, &g, "desk", true).await;
-    check_topic_drop(&hub, &g, &endpoint).await;
+    check_reconnects_without_topics(&hub, &g, &endpoint).await;
 }
 
-async fn check_topic_drop(hub: &Hub, g: &Grant, endpoint: &str) {
+async fn check_reconnects_without_topics(hub: &Hub, g: &Grant, endpoint: &str) {
     let a = &g.user_id;
     let topic = hub.store.topic(a, "news").await.unwrap().unwrap();
-    assert_eq!(hub.store.deliveries(a, endpoint, 0).await.unwrap().len(), 2);
+    assert_eq!(hub.store.deliveries(a, endpoint, 0).await.unwrap().len(), 3);
     assert_eq!(hub.store.topic_subs(a, &topic.id).await.unwrap().len(), 1);
     assert!(topic_drops(hub, g).await.is_empty());
     for _ in 0..=10 {
         bridge(hub, g, "desk").await;
+        check_topic_drop(hub, g, &topic.id).await;
         let left = hub.store.deliveries(a, endpoint, 0).await.unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].message_id, "ask");
-        assert!(hub.store.topic_subs(a, &topic.id).await.unwrap().is_empty());
-        assert_eq!(
-            topic_drops(hub, g).await,
-            [json!({"machine":"desk","deliveries":1,"subscriptions":1})]
-        );
+        assert_eq!(left.len(), 2);
+        assert_eq!(left[0].message_id, "assignment");
+        assert_eq!(left[1].message_id, "ask");
     }
+}
+
+async fn check_topic_drop(hub: &Hub, g: &Grant, topic: &str) {
+    let a = &g.user_id;
+    let published = hub.store.message_deliveries(a, "publish").await.unwrap();
+    assert!(published.is_empty());
+    assert!(hub.store.topic_subs(a, topic).await.unwrap().is_empty());
+    assert_eq!(
+        topic_drops(hub, g).await,
+        [json!({"machine":"desk","deliveries":1,"subscriptions":1})]
+    );
 }
 
 #[tokio::test]

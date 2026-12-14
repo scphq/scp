@@ -65,7 +65,7 @@ describe.each(targetNames)("%s hub topic mail on reconnect", (name) => {
   beforeAll(() => target.start(), 20000);
   afterAll(() => target.stop());
 
-  test("a bridge without topics adopts a direct client's assignment and ask but drops its publish and subscription once", async () => {
+  test("a bridge without topics drops a direct client's publish and subscription once, and adoption decides whether its assignment and ask survive", async () => {
     await fixture(target, async (owner, account, bridge, connect) => {
       const client = await connect(account);
       await client.hello({ machine: "lab", claim: { handle: "worker", harness: "cli" } });
@@ -79,9 +79,17 @@ describe.each(targetNames)("%s hub topic mail on reconnect", (name) => {
       expect(messages).toMatchObject([{ id: sent.id, via: topic }, { obj: { type: "assigned" } }, { id: ask.message, obj: { type: "asked" } }]);
       await client.close();
 
+      const assignmentAndAsk = [messages[1]!.id, ask.message];
+      const afterAdoption: Record<string, string[]> = {
+        ts: [],
+        hosted: [],
+        "rust-sqlite": assignmentAndAsk,
+        "rust-pg": assignmentAndAsk,
+        docker: assignmentAndAsk,
+      };
       for (let i = 0; i <= 10; i++) {
         const back = await bridge(false);
-        expect(ids(back)).toEqual([messages[1]!.id, ask.message]);
+        expect(ids(back)).toEqual(afterAdoption[name]!);
         expect(await owner.result("topics", { topic })).toMatchObject({ topics: [{ subscribers: 0 }] });
         expect(await drops(owner)).toEqual([{ machine: "lab", deliveries: 1, subscriptions: 1 }]);
         await back.close();

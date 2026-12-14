@@ -4,4 +4,4 @@
 "scp-relay": patch
 ---
 
-A bridge without topic support now keeps unread objectives asks and status messages, and the hub logs any topic deliveries and subscriptions it drops when the bridge stops serving topics or takes over from direct clients.
+The hub no longer treats objectives asks and status messages as topic deliveries. When a bridge stops serving topics or takes over from direct clients without enabling topics, the hub logs how many unread publishes and subscriptions it drops.
