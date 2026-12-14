@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { type BridgeConfig, type Hello, RelayClient, startBroker } from "@scp-dev/broker";
 import { type EndpointView, HttpObjectivesProvider } from "@scp-dev/core";
 import { startReferenceProvider } from "./objectives/reference-provider";
-import { ProcessTarget, targetNames, waitFor } from "./targets";
+import { enabled, ProcessTarget, targetNames, waitFor } from "./targets";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -180,7 +180,13 @@ async function setup(name: string, options: { old?: boolean; provider?: boolean;
 const view = (client: RelayClient) => client.request<EndpointView>("whoami", {});
 const mapped = (client: RelayClient) => waitFor(async () => (await view(client)).objective, "confirmed org objective", 3000);
 
-describe.each(targetNames.filter((name) => name === "ts" || name === "hosted"))("%s hub spawn grants", (name) => {
+const grantHubs = new Set(["ts", "hosted", "rust-sqlite", "rust-pg"]);
+describe.each(targetNames.filter((name) => grantHubs.has(name)))("%s hub spawn grants", (name) => {
+  if (!enabled(name)) {
+    test.skip("requires SCP_RELAY_BIN");
+    return;
+  }
+
   test.each([false, true])(
     "a claim maps the hub worker despite a colliding local id (provider %s)",
     async (provider) => {

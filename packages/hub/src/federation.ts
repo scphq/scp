@@ -1335,24 +1335,66 @@ export class FederatedCore extends RelayCore {
         if (options.full) {
           const missing = this.sql
             .all<FederatedRow>(
-              `SELECT * FROM endpoints INDEXED BY endpoints_remote WHERE remote >= ? AND remote < ? AND token_hash IS NULL AND (connections > 0 OR mirrored_presence = 'hibernated')`,
+              `SELECT * FROM endpoints INDEXED BY endpoints_remote WHERE remote >= ? AND remote < ? AND token_hash IS NULL
+               AND (connections > 0 OR mirrored_presence = 'hibernated' OR wake IS NOT NULL)`,
               ...prefixRange(`${machine}/`),
             )
             .filter((row) => !seen.has(row.remote!))
           for (const row of missing) this.applied(this.applying?.byId.get(row.id) ?? row)
           for (const row of missing) {
             const hibernated = row.mirrored_presence === "hibernated"
-            if (hibernated) this.sql.all(`UPDATE endpoints SET connections = 0, mirrored_presence = 'offline', waking_until = NULL WHERE id = ?`, row.id)
-            else this.sql.all(`UPDATE endpoints SET connections = 0, last_seen = ? WHERE id = ?`, now, row.id)
-            const after = { ...row, connections: 0, ...(hibernated ? { mirrored_presence: "offline" as const, waking_until: null } : { last_seen: now }) }
+            const presence = hibernated || row.connections > 0
+            const wake = row.wake && HOOK_WAKE.test(row.wake) ? row.wake : null
+            if (!presence && wake === row.wake) continue
+            const after = {
+              ...row,
+              connections: 0,
+              wake,
+              last_seen: !hibernated && row.connections > 0 ? now : row.last_seen,
+              ...(hibernated ? { mirrored_presence: "offline" as const, waking_until: null } : {}),
+            }
+            this.sql.all(
+              `UPDATE endpoints SET connections = 0, wake = ?, last_seen = ?, mirrored_presence = ?, waking_until = ? WHERE id = ?`,
+              wake,
+              after.last_seen,
+              after.mirrored_presence,
+              after.waking_until,
+              row.id,
+            )
             this.applied(after)
-            changes.push({ view: this.remoteView(after), added: false, presence: true, status: false })
+            changes.push({ view: this.remoteView(after), added: false, presence, status: false })
           }
         }
       } finally {
         this.applying = null
       }
       return changes
+    })
+  }
+
+  /** whether this broker keeps inactive agents past the wakeable day */
+  get extendedHistory(): boolean {
+    return this.historicAfterS > LIMITS.listOfflineWithinS
+  }
+
+  /** local rows in the mirror window, live rows and those the link may still need to retire */
+  mirrorCandidates(known?: ReadonlySet<string>, dayOnly = false): EndpointView[] {
+    const now = this.now()
+    this.endExited(now)
+    const seconds = dayOnly ? LIMITS.listOfflineWithinS : Math.max(LIMITS.listOfflineWithinS, this.historicAfterS)
+    const active = Number.isFinite(seconds) ? this.activeSql(now - seconds * 1000) : undefined
+    return this.pass(() => {
+      const rows = this.sql.all<EndpointRow>(
+        `SELECT * FROM endpoints WHERE remote IS NULL AND kind != 'system' AND substr(handle, 1, ${GONE_PREFIX.length}) != '${GONE_PREFIX}'
+         AND (kind = 'human' OR connections > 0 OR wakers > 0 OR waker_left >= ? OR substr(session, 1, 4) = 'sub:'
+              OR ${active?.sql ?? "1"} OR handle IN (SELECT value FROM json_each(?)))
+         ORDER BY kind DESC, handle`,
+        now - LIMITS.restartGraceS * 1000,
+        ...(active?.params ?? []),
+        JSON.stringify(active && known ? [...known] : []),
+      )
+      this.known(rows)
+      return rows.map((row) => this.view(row))
     })
   }
 

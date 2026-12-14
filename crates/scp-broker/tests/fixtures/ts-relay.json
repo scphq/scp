@@ -1,7 +1,7 @@
 {
   "endpoints": [
     {
-      "id": "ep_0loyw3v28890b822576534112",
+      "id": "ep_0loyw3v28194cc91b6dec8690",
       "handle": "_relay",
       "kind": "system",
       "harness": "relay",
@@ -72,7 +72,7 @@
       "session_key": null
     },
     {
-      "id": "ep_0loyw3v289e5e1836b6564bef",
+      "id": "ep_0loyw3v286f50becc6ec6b9ae",
       "handle": "_human",
       "kind": "human",
       "harness": "human",

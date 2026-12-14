@@ -1,5 +1,5 @@
 use super::*;
-use scp_relay_store::Machine;
+use scp_relay_store::{GrantStore, Machine};
 
 /// A bridge link counts against `bridgeHandshakes` this long without finishing its first full mirror.
 const HANDSHAKE_MS: i64 = 60_000;
@@ -205,9 +205,12 @@ impl AccountHub {
         }
         if bridge {
             next.role = "bridge".into();
-            next.chat_sync = p["objectives"] == true
+            let objectives = p["objectives"] == true && self.obj_served();
+            if objectives {
+                next.offer_grants(self.store.grant_store(), &mut info);
+            }
+            next.chat_sync = objectives
                 && p["chat_sync"] == true
-                && self.obj_served()
                 && scp_objectives::OBJ_PARTS.contains(&"objectives.chat");
             if next.chat_sync {
                 info["chat_sync"] = json!(true);
@@ -523,6 +526,15 @@ impl AccountHub {
 }
 
 impl Connection {
+    pub(super) fn offer_grants(&mut self, store: Option<&dyn GrantStore>, info: &mut Value) {
+        if store.is_some()
+            && let Some(binding) = &self.binding
+        {
+            self.grant_maps = true;
+            info["grant_maps"] = json!({"version":1,"binding":binding});
+        }
+    }
+
     /// Stage the machine and the binding this hello read for the same conditional write.
     pub(super) fn stage_machine(
         &mut self,

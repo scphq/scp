@@ -362,6 +362,33 @@ pub struct HubWrite {
     pub idempotency_results: Vec<(String, String, String)>,
 }
 
+/// The relay rows used to authorize one bridge grant, including cross-machine ancestors.
+pub struct GrantSnapshot {
+    pub machines: Vec<Machine>,
+    pub members: Vec<Member>,
+    pub endpoints: Vec<Endpoint>,
+    pub objective_machines: std::collections::HashSet<String>,
+    /// External authentication can supply a grant without a stored credential.
+    pub credential: Option<Credential>,
+    pub denied_at: Option<i64>,
+}
+
+/// Held until the objectives transaction finishes. Dropping it must release the locks.
+#[async_trait]
+pub trait GrantGuard: Send {
+    async fn release(self: Box<Self>) -> Result<()>;
+}
+
+/// Keeps the snapshot stable across processes, including newly placed ancestors.
+#[async_trait]
+pub trait GrantStore: Send + Sync {
+    async fn lock_grant(
+        &self,
+        account_id: &str,
+        token_id: &str,
+    ) -> Result<(GrantSnapshot, Box<dyn GrantGuard>)>;
+}
+
 /// Backend contract for host authentication and per-account hub state.
 /// Every method is atomic; no backend reads wall time or panics on bad input.
 /// Hub methods must scope every read and write by `account_id`. A missing account
@@ -391,6 +418,11 @@ pub struct HubWrite {
 /// append without deduplication. Only explicit purge methods remove old entries.
 #[async_trait]
 pub trait RelayStore: Send + Sync + 'static {
+    /// Only stores with a cross-process authority guard can serve bridge grants.
+    fn grant_store(&self) -> Option<&dyn GrantStore> {
+        None
+    }
+
     // Host accounts and members.
     /// Insert an account, or return the existing handle's row atomically.
     async fn create_account(&self, account: Account) -> Result<Account>;
