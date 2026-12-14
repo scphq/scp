@@ -643,7 +643,8 @@ pub fn install_hooks(
     if let Some((_, report)) = &codex {
         let prefix = if options.write { "# " } else { "# --write: " };
         for line in &report.lines {
-            out(format!("{prefix}{}", line.text));
+            let mark = if options.write && line.manual { "! " } else { "" };
+            out(format!("{prefix}{mark}{}", line.text));
         }
         for line in &report.review {
             out(format!("{prefix}{line}"));
@@ -665,6 +666,8 @@ pub fn install_hooks(
                 Some(backup) => format!("wrote {target} (backup {backup})"),
                 None => format!("wrote {target}"),
             }
+        } else if codex.as_ref().is_some_and(|(_, report)| report.manual()) {
+            format!("{target}: {CLI_NAME} hooks need manual review (see the lines marked !)")
         } else {
             format!("{target} already has the {CLI_NAME} hooks")
         });

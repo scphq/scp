@@ -26,11 +26,12 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import agyTools from "../../spec/schema/cli/agy-tools.json" with { type: "json" }
 import { RelayUsage } from "./common"
-import { codexCommands, mergeCodexHooks } from "./codex-hooks"
+import { codexCommands, codexHooksUnchanged, mergeCodexHooks } from "./codex-hooks"
 import {
   AGY_HOOK_SET,
   agyHookSet,
   BLOCK_STOP,
+  checkSurrogates,
   claudeVersionFile,
   hasOurHooks,
   type HookLaunch,
@@ -39,6 +40,7 @@ import {
   mergeHooks,
   musePlugin,
   opencodePlugin,
+  readSettingsText,
   shellQuote,
 } from "./hooks"
 import { goneClientLine, goneClients, hooksTarget } from "./install"
@@ -369,21 +371,14 @@ function agySettings(file: string) {
   let text: string | undefined
   let config: Json = {}
   if (existsSync(file)) {
-    const bytes = readFileSync(file)
-    try {
-      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)
-    } catch {
-      throw new Error("it is not valid UTF-8, which reading it as text would change")
-    }
+    text = readSettingsText(file)
     let parsed: unknown
     try {
       parsed = text.trim() ? JSON.parse(text) : {}
     } catch {
       throw new Error("it is not valid JSON")
     }
-    // Skip escaped backslashes and complete pairs, including in keys shadowed by later keys.
-    for (const [unit] of text.matchAll(/\\\\|\\ud[89ab][\da-f]{2}\\ud[c-f][\da-f]{2}|\\ud[89a-f][\da-f]{2}/gi))
-      if (unit.length === 6) throw new Error("it has a lone surrogate escape, which rewriting it here would change")
+    checkSurrogates(text)
     if (!isObject(parsed)) throw new Error("not a JSON object")
     if (parsed.permissions !== undefined) {
       const raw = uniqueField(text, "permissions")
@@ -707,7 +702,6 @@ function problem(plan: Plan, harness: SetupHarness, text: string) {
   note(plan, harness, `! ${text}`)
 }
 
-/** Work left to the user. Verification can still fail after a write. */
 function warn(plan: Plan, harness: SetupHarness, text: string) {
   plan.warnings.add(harness)
   note(plan, harness, `! ${text}`)
@@ -1218,7 +1212,7 @@ const ctxLaunch = (ctx: Ctx): HookLaunch => ({ ...(ctx.hookLaunch ? { launcher: 
 
 function readCodexHooks(file: string, launch: HookLaunch, blockStop: boolean | undefined) {
   const target = resolved(file)
-  const original = existsSync(target) ? readFileSync(target, "utf8") : undefined
+  const original = existsSync(target) ? readSettingsText(target) : undefined
   const entries = blockStop === undefined ? {} : hookEntries("codex", { ...launch, blockStop })
   return { target, ...mergeCodexHooks(original, entries, launcherPrefixes(launch)) }
 }
@@ -1256,8 +1250,7 @@ function planCodexHooks(plan: Plan, file: string, ctx: Ctx, action: { blockStop:
       plan: [head, ...details, ...review],
       afterWrite: review,
       apply: () => {
-        if (resolved(file) !== target || (existsSync(target) ? readFileSync(target, "utf8") : undefined) !== original)
-          throw new Error(`${file} changed after planning. Rerun ${CLI_NAME} setup`)
+        if (resolved(file) !== target || !codexHooksUnchanged(target, original)) throw new Error(`${file} changed after planning. Rerun ${CLI_NAME} setup`)
         return edit ? writeFile(file, content!, ctx.now, { mode: 0o644 }) : undefined
       },
       manifest,
@@ -1908,13 +1901,15 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       const target = plan.hooks.get(harness)
       if (!target) continue
       let inPlace = false
+      let needsReview = false
       try {
         if (target.kind === "codex") {
           const { original, content, manual } = readCodexHooks(target.file, target.launch, target.blockStop)
+          needsReview = manual
           inPlace = !manual && original === content
         } else inPlace = desiredHooks(target.kind, target.file, target.blockStop, target.launch) === undefined
       } catch {}
-      check(inPlace, `${harness} hooks: ${inPlace ? "in place" : "missing"} in ${target.file}`)
+      check(inPlace, `${harness} hooks: ${inPlace ? "in place" : needsReview ? "needs review" : "missing"} in ${target.file}`)
       if (harness === "claude" && inPlace) cacheClaudeVersion(cli, env, runNeutral)
       if (target.kind === "muse" && inPlace) {
         const plugin = verifyMusePlugin(cli, pluginDir(target.file), runNeutral, readFileSync(resolved(target.file), "utf8"))

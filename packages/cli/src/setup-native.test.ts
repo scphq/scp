@@ -900,6 +900,29 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
     same(shadowed, [["setup"]])
   })
 
+  test("both engines refuse lossy Codex hook edits in setup and install", () => {
+    const install = ["hooks", "install", "--harness", "codex", "--scope", "user"]
+    const setup = ["setup", "--harness", "codex"]
+    for (const [text, reason] of [
+      ['{"keep":"\\uD800"}', "lone surrogate"],
+      ['{"keep":"\xff"}', "not valid UTF-8"],
+    ] as const) {
+      const steps = same(
+        (dir) => put(join(dir, SETTINGS.codex), Buffer.from(text, "latin1")),
+        [install, [...install, "--write"], setup, [...setup, "--write"]],
+        { installed: ["codex"] },
+      )
+      expect(steps.map((step) => step.code)).toEqual([0, 125, 0, 1])
+      expect(steps[0]!.stdout).not.toContain("# --write:")
+      expect(steps[1]!.stderr).toContain(reason)
+      for (const step of steps.slice(2)) expect(step.stdout).toContain(reason)
+      for (const step of steps) {
+        expect(step.files[SETTINGS.codex]).toBe(`644 ${text}`)
+        expect(Object.keys(step.files).some((file) => file.startsWith(`${SETTINGS.codex}.bak`))).toBe(false)
+      }
+    }
+  })
+
   test("what would not survive a rewrite is refused by the native engine, and the file stays as it was", () => {
     const refused = (file: string, text: string | Buffer, harness: string, word: string) => {
       const dir = home()
@@ -917,7 +940,6 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
     const lone = '{"keep": "\\ud800"}'
     for (const [harness, file] of [
       ["claude", SETTINGS.claude],
-      ["codex", SETTINGS.codex],
       ["agy", SETTINGS.agy],
       ["agy", SETTINGS.rules],
       ["muse", SETTINGS.muse],

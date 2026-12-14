@@ -3,7 +3,7 @@ import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { CLI_NAME, LIMITS, validHandle } from "@scp-dev/core"
 import { RelayUsage } from "./common"
-import { mergeCodexHooks } from "./codex-hooks"
+import { codexHooksUnchanged, mergeCodexHooks } from "./codex-hooks"
 import {
   AGY_HOOK_SET,
   AGY_UNVERIFIED,
@@ -19,6 +19,7 @@ import {
   opencodePlugin,
   PUSH_WAIT,
   PUSH_WAIT_DEFAULT_S,
+  readSettingsText,
   type Scope,
 } from "./hooks"
 import { gitToplevel } from "./identity"
@@ -135,9 +136,9 @@ type CodexPlan = ReturnType<typeof mergeCodexHooks> & { file: string }
  */
 function writeAtomic(target: string, content: string, now: Date, planned?: CodexPlan): { changed: boolean; backup?: string } {
   const file = writeTarget(target)
-  const existing = existsSync(file) ? readFileSync(file, "utf8") : undefined
-  if (planned && (file !== planned.file || existing !== planned.original))
+  if (planned && (file !== planned.file || !codexHooksUnchanged(file, planned.original)))
     throw new RelayUsage(`${target} changed after planning. Rerun ${CLI_NAME} hooks install`)
+  const existing = planned ? planned.original : existsSync(file) ? readFileSync(file, "utf8") : undefined
   if (existing === content) return { changed: false }
   mkdirSync(dirname(file), { recursive: true })
   let backup: string | undefined
@@ -204,7 +205,7 @@ export function installHooks(options: InstallOptions): number {
     const hooks = hookEntries(harness, blockStop)
     try {
       const file = writeTarget(target)
-      const original = existsSync(file) ? readFileSync(file, "utf8") : undefined
+      const original = existsSync(file) ? readSettingsText(file) : undefined
       codex = { ...mergeCodexHooks(original, hooks), file }
     } catch (error) {
       if (options.write) {
@@ -242,13 +243,16 @@ export function installHooks(options: InstallOptions): number {
   }
   if (codex) {
     const prefix = options.write ? "# " : "# --write: "
-    for (const line of codex.lines) options.out(prefix + line.text)
+    for (const line of codex.lines) options.out(prefix + (options.write && line.manual ? "! " : "") + line.text)
     for (const line of codex.review) options.out(prefix + line)
   }
   if (options.write) {
     const result = writeAtomic(target, content, now, codex)
-    options.out(result.changed ? `wrote ${target}${result.backup ? ` (backup ${result.backup})` : ""}` : `${target} already has the ${CLI_NAME} hooks`)
-    if (result.changed) options.out("# restart sessions started before this install: harnesses read hooks only at session start")
+    if (result.changed) {
+      options.out(`wrote ${target}${result.backup ? ` (backup ${result.backup})` : ""}`)
+      options.out("# restart sessions started before this install: harnesses read hooks only at session start")
+    } else if (codex?.manual) options.out(`${target}: ${CLI_NAME} hooks need manual review (see the lines marked !)`)
+    else options.out(`${target} already has the ${CLI_NAME} hooks`)
     for (const line of codex?.review ?? []) options.out(`# ${line}`)
   }
   for (const line of injectionNotes(harness, scope, target, options.blockStop === true, options.pushWait ?? PUSH_WAIT_DEFAULT_S)) options.out(`# ${line}`)

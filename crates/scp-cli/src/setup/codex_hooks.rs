@@ -542,6 +542,20 @@ mod tests {
     }
 
     #[test]
+    fn two_trailing_swarm_groups_trim_back_to_the_last_foreign_group() {
+        let want = entries();
+        let mut hooks = want.to_value();
+        let stop = hooks["Stop"][0].clone();
+        let foreign = json!({"hooks":[{"type":"command","command":"notify"}]});
+        hooks["Stop"] = json!([stop, foreign, stop, stop]);
+        let report = run(&hooks, &want);
+        hooks["Stop"] = json!([stop, foreign]);
+        assert_eq!(written(&report), hooks);
+        assert_eq!(report.lines[0].text, "Stop: removed 2:0, 3:0");
+        assert!(report.review.is_empty());
+    }
+
+    #[test]
     fn updates_in_place_keep_later_handlers_groups_and_existing_empty_groups() {
         let want = entries();
         let mut hooks = want.to_value();
@@ -654,6 +668,21 @@ mod tests {
         after[0].group = 2;
         after[0].index = 1;
         assert_eq!(changes(&before, &after, &[]).1, ["2:1 -> 2:1 (event, type)"]);
+    }
+
+    #[test]
+    fn interrupt_clamps_five_seconds_to_three_but_changing_to_two_needs_review() {
+        let interrupt = |timeout: u32| {
+            json!({"Interrupt":[{"hooks":[
+                {"type":"command","command":"swarm hook codex","timeout":timeout}
+            ]}]})
+        };
+        let hooks = interrupt(5);
+        assert!(run(&hooks, &Json::from(&interrupt(3))).replacement.is_none());
+        let report = run(&hooks, &Json::from(&interrupt(2)));
+        assert_eq!(written(&report), interrupt(2));
+        assert_eq!(report.lines[0].text, "Interrupt: 0:0 -> 0:0 (timeout)");
+        assert_eq!(report.review.len(), 2);
     }
 
     #[test]
@@ -823,20 +852,35 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
-    #[test]
-    fn install_refuses_drift_before_making_a_backup() {
+    fn install_fixture(text: &str) -> (String, Env, String, InstallOptions) {
         let base = std::env::temp_dir().join("codex-install-");
         let home = make_temp_dir(base.to_str().unwrap()).unwrap();
         let env = Env::from([("HOME".to_owned(), home.clone())]);
         let file = format!("{home}/.codex/hooks.json");
         fs::create_dir_all(format!("{home}/.codex")).unwrap();
-        fs::write(&file, "{}").unwrap();
+        fs::write(&file, text).unwrap();
         let options = InstallOptions {
             harness: Some("codex".into()),
             scope: Some("user".into()),
             write: true,
             ..InstallOptions::default()
         };
+        (home, env, file, options)
+    }
+
+    #[test]
+    fn unchanged_install_preserves_crlf_bytes_without_a_backup() {
+        let text = json_text(&Json::object(vec![("hooks", entries())])).replace('\n', "\r\n");
+        let (home, env, file, options) = install_fixture(&text);
+        install_hooks(&options, &env, &home, 1_800_000_000, &mut |_| {}).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+        assert_eq!(fs::read_dir(format!("{home}/.codex")).unwrap().count(), 1);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn install_refuses_drift_before_making_a_backup() {
+        let (home, env, file, options) = install_fixture("{}");
         let result = install_hooks(&options, &env, &home, 1_800_000_000, &mut |line| {
             if line.starts_with("# Codex will skip") {
                 fs::write(&file, "changed").unwrap();

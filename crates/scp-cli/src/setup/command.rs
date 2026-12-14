@@ -694,22 +694,24 @@ pub fn relay_setup_with_output(
             let Some(target) = plan.hooks.get(harness) else {
                 continue;
             };
-            let in_place = if target.kind == "codex" {
-                codex_hooks::read_setup(&target.file, Some(target.block_stop), &target.launch)
-                    .is_ok_and(|(_, report)| !report.manual() && report.replacement.is_none())
+            let (in_place, status) = if target.kind == "codex" {
+                let block_stop = Some(target.block_stop);
+                match codex_hooks::read_setup(&target.file, block_stop, &target.launch) {
+                    Ok((_, report)) if report.manual() => (false, "needs review"),
+                    Ok((_, report)) if report.replacement.is_none() => (true, "in place"),
+                    _ => (false, "missing"),
+                }
+            } else if matches!(
+                desired_hooks(target.kind, &target.file, target.block_stop, &target.launch),
+                Ok(None)
+            ) {
+                (true, "in place")
             } else {
-                matches!(
-                    desired_hooks(target.kind, &target.file, target.block_stop, &target.launch),
-                    Ok(None)
-                )
+                (false, "missing")
             };
             check(
                 in_place,
-                &format!(
-                    "{harness} hooks: {} in {}",
-                    if in_place { "in place" } else { "missing" },
-                    target.file
-                ),
+                &format!("{harness} hooks: {status} in {}", target.file),
             );
             if *harness == "claude" && in_place {
                 cache_claude_version(cli, &env, &run_neutral);

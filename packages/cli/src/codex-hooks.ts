@@ -1,5 +1,6 @@
+import { existsSync, readFileSync } from "node:fs"
 import { CLI_NAME } from "@scp-dev/core"
-import { hookClient, type hookEntries, ours, shellWords } from "./hooks"
+import { checkSurrogates, hookClient, type hookEntries, ours, shellWords } from "./hooks"
 
 type Json = Record<string, unknown>
 type Group = Json & { hooks?: Json[] }
@@ -156,6 +157,7 @@ export function codexHookChanges(before: Slot[], after: Slot[], manual: number[]
 
 function parseSettings(text: string): unknown {
   const settings: unknown = JSON.parse(text)
+  checkSurrogates(text)
   // In valid JSON only a key can be followed by a colon.
   const objects: Set<string>[] = []
   for (const [token, quoted, colon] of text.matchAll(/[{}]|("(?:[^"\\]|\\.)*")(\s*:)?/g)) {
@@ -169,6 +171,10 @@ function parseSettings(text: string): unknown {
     }
   }
   return settings
+}
+
+export function codexHooksUnchanged(file: string, original: string | undefined): boolean {
+  return existsSync(file) ? original !== undefined && readFileSync(file).equals(Buffer.from(original)) : original === undefined
 }
 
 export function mergeCodexHooks(existing: string | undefined, entries: Entries, prefixes: readonly string[] = []) {

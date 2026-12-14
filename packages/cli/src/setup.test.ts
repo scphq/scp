@@ -1547,17 +1547,24 @@ describe("Codex hook slots", () => {
     }
   })
 
-  test("duplicate keys skip the file without a backup", () => {
-    const f = fixture()
-    const file = userHooks(f).codex
-    const before = '{"hooks":{"Stop":[],"\\u0053top":[]}}'
-    put(file, before, 0o644)
-    const result = setup(f, options)
-    expect(result.code).toBe(1)
-    expect(result.text).toContain('hooks: skipped, ~/.codex/hooks.json is unreadable (duplicate key "Stop")')
-    expect(readFileSync(file, "utf8")).toBe(before)
-    expect(readdirSync(dirname(file)).some((name) => name.startsWith("hooks.json.bak-"))).toBe(false)
-  })
+  for (const [name, before, reason] of [
+    ["duplicate keys", Buffer.from('{"hooks":{"Stop":[],"\\u0053top":[]}}'), 'duplicate key "Stop"'],
+    ["invalid UTF-8", Buffer.from('{"keep":"\xff"}', "latin1"), "it is not valid UTF-8, which reading it as text would change"],
+    ["a lone surrogate", Buffer.from('{"keep":"\\uD800"}'), "it has a lone surrogate escape, which rewriting it here would change"],
+  ] as const) {
+    test(`setup skips ${name} in plan and write without a backup`, () => {
+      const f = fixture()
+      const file = userHooks(f).codex
+      writeFileSync(file, before)
+      for (const write of [false, true]) {
+        const result = setup(f, { ...options, write })
+        expect(result.code).toBe(write ? 1 : 0)
+        expect(result.text).toContain(`hooks: skipped, ~/.codex/hooks.json is unreadable (${reason})`)
+        expect(readFileSync(file)).toEqual(before)
+        expect(readdirSync(dirname(file)).some((name) => name.startsWith("hooks.json.bak-"))).toBe(false)
+      }
+    })
+  }
 
   test("cleaning up an obsolete launcher keeps all six current declarations at group 1", () => {
     const f = fixture()
@@ -1593,7 +1600,7 @@ describe("Codex hook slots", () => {
     expect(dry.text).toContain("nothing to change automatically")
     const result = setup(f, options)
     expect(result.code).toBe(1)
-    expect(result.text).toContain("codex hooks: missing in ~/.codex/hooks.json")
+    expect(result.text).toContain("codex hooks: needs review in ~/.codex/hooks.json")
     expect(result.text).not.toContain(warning)
     expect(readFileSync(file, "utf8")).toBe(before)
   })
@@ -1605,7 +1612,7 @@ describe("Codex hook slots", () => {
     put(file, JSON.stringify({ hooks: { PostToolUse: [shared] } }), 0o644)
     const result = setup(f, options)
     expect(result.text).toContain("codex hooks: done")
-    expect(result.text).toContain("codex hooks: missing in ~/.codex/hooks.json")
+    expect(result.text).toContain("codex hooks: needs review in ~/.codex/hooks.json")
     expect(result.code).toBe(1)
     expect(readJson(file).hooks.PostToolUse).toEqual([shared])
   })
@@ -1669,6 +1676,22 @@ describe("Codex hook slots", () => {
     expect(result.text).toContain("SessionStart: manual review")
     expect(result.text).not.toContain(warning)
     expect(readJson(manifestFile(f.env)).added).toContainEqual({ kind: "hooks", harness: "codex", file })
+  })
+
+  test("setup refuses invalid bytes that decode to the planned replacement character", () => {
+    const f = fixture()
+    const file = userHooks(f).codex
+    const changed = Buffer.from('{"keep":"\xff"}', "latin1")
+    writeFileSync(file, changed.toString("utf8"))
+    const run = fakeRun(f)
+    const result = setup(f, options, (argv, cwd) => {
+      if (argv[2] === "add") writeFileSync(file, changed)
+      return run(argv, cwd)
+    })
+    expect(result.code).toBe(1)
+    expect(result.text).toContain("hooks.json changed after planning")
+    expect(readFileSync(file)).toEqual(changed)
+    expect(readdirSync(dirname(file)).some((name) => name.startsWith("hooks.json.bak-"))).toBe(false)
   })
 
   for (const undo of [false, true]) {
