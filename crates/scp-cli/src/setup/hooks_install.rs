@@ -1,6 +1,7 @@
 //! `swarm hooks install`: where each harness keeps its hooks, the content written there, the atomic write with its backup, and the hook
 //! files setup brings up to date.
 
+use super::codex_hooks::{self, Snapshot};
 use super::files::{read_bytes, read_text};
 use super::hook_cmd::{
     AGY_HOOK_SET, AGY_UNVERIFIED, BLOCK_STOP, HookLaunch, HookOptions, PUSH_WAIT,
@@ -151,26 +152,38 @@ fn io(syscall: &str, path: &str) -> impl Fn(std::io::Error) -> String {
     move |error| node_fs_error(&error, &syscall, &path)
 }
 
-/// Writes `content` over `target` via a temp file and rename, keeping its mode and backing it up first (with that mode); a symlinked
-/// target is written through to the file it points at. Unchanged when the file already holds it.
-pub fn write_atomic(target: &str, content: &str, now_s: i64) -> Result<Written, String> {
+fn write_target(target: &str) -> Result<String, String> {
     let linked = exists(target)
         && std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink());
-    let file = if linked {
+    Ok(if linked {
         std::fs::canonicalize(target)
             .map_err(io("realpath", target))?
             .to_string_lossy()
             .into_owned()
     } else {
         target.to_owned()
-    };
+    })
+}
+
+/// Write through a symlink, keeping the mode and backing up the file before replacement.
+pub fn write_atomic(target: &str, content: &str, now_s: i64) -> Result<Written, String> {
+    let file = write_target(target)?;
     let existing = if exists(&file) {
         let bytes = std::fs::read(&file).map_err(io("open", &file))?;
         Some(String::from_utf8_lossy(&bytes).into_owned())
     } else {
         None
     };
-    if existing.as_deref() == Some(content) {
+    write_at(file, existing.as_deref(), content, now_s)
+}
+
+fn write_at(
+    file: String,
+    existing: Option<&str>,
+    content: &str,
+    now_s: i64,
+) -> Result<Written, String> {
+    if existing == Some(content) {
         return Ok(Written {
             changed: false,
             backup: None,
@@ -245,7 +258,7 @@ pub fn resolved(file: &str) -> Result<String, String> {
 }
 
 /// a JSON parse failure: Node's words for an empty file, one generic line for the rest, whose wording differs by engine and position
-fn parse_error(text: &str) -> String {
+pub(super) fn parse_error(text: &str) -> String {
     if text.trim_matches(js_space).is_empty() {
         "Unexpected end of JSON input".into()
     } else {
@@ -305,6 +318,7 @@ pub const PROTO_EVENT: &str = "its hooks have a __proto__ event, which a merge w
 /// why the content of a hooks file could not be built
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookError {
+    Syntax(String),
     /// what JavaScript throws, as Node words it
     Thrown(String),
     /// the file is readable, and rewriting it would lose something in it
@@ -314,7 +328,7 @@ pub enum HookError {
 impl HookError {
     pub fn message(&self) -> &str {
         match self {
-            HookError::Thrown(message) => message,
+            HookError::Syntax(message) | HookError::Thrown(message) => message,
             HookError::Refused(reason) => reason,
         }
     }
@@ -386,6 +400,12 @@ pub fn hook_content(
     block_stop: bool,
     launch: &HookLaunch,
 ) -> Result<String, HookError> {
+    if kind == "codex" {
+        let report = codex_hooks::setup_merge(existing, Some(block_stop), launch)?;
+        return Ok(report
+            .replacement
+            .unwrap_or_else(|| existing.unwrap_or_default().to_owned()));
+    }
     let options = HookOptions {
         block_stop,
         launch: launch.clone(),
@@ -505,7 +525,40 @@ pub fn install_hooks(
         push_wait: options.push_wait.map(|w| w as u32),
         ..HookOptions::default()
     };
+    let mut codex = None;
     let content = match harness {
+        "codex" => {
+            let entries = hook_entries(harness, &hook_options);
+            let preview = || -> Result<_, HookError> {
+                let snapshot = Snapshot::read(write_target(&target)?)?;
+                let report = codex_hooks::merge(snapshot.original.as_deref(), &entries, &[])?;
+                Ok((snapshot, report))
+            };
+            match preview() {
+                Ok(plan) => codex = Some(plan),
+                Err(error) if options.write => {
+                    let reason = match &error {
+                        HookError::Syntax(message) => format!("is not valid JSON ({message})"),
+                        _ => error.message().to_owned(),
+                    };
+                    return Err(usage(format!(
+                        "{target}: {reason}; fix it or add the hooks by hand"
+                    )));
+                }
+                Err(_) => {}
+            }
+            if options.write
+                && let Some((snapshot, report)) = &mut codex
+            {
+                report
+                    .replacement
+                    .take()
+                    .or_else(|| snapshot.original.clone())
+                    .expect("install always supplies hooks for a missing file")
+            } else {
+                json_text(&Json::object(vec![("hooks", entries)]))
+            }
+        }
         "opencode" => opencode_plugin(options.block_stop, &HookLaunch::default()),
         "muse" => json_text(&muse_plugin(&hook_options)),
         "kimi" => {
@@ -536,7 +589,7 @@ pub fn install_hooks(
                         Ok(settings)
                     });
                 settings = read.map_err(|error| match error {
-                    HookError::Thrown(error) => usage(format!(
+                    HookError::Syntax(error) | HookError::Thrown(error) => usage(format!(
                         "{target} is not valid JSON ({error}); fix it or add the hooks by hand"
                     )),
                     HookError::Refused(reason) => usage(format!(
@@ -586,9 +639,27 @@ pub fn install_hooks(
         };
         out(format!("# {what} {target} (or rerun with --write)"));
         out(content.trim_end_matches(js_space).to_owned());
-    } else {
-        let written =
-            write_atomic(&target, &content, now_s).map_err(|e| Fail::Call(CallError::Io(e)))?;
+    }
+    if let Some((_, report)) = &codex {
+        let prefix = if options.write { "# " } else { "# --write: " };
+        for line in &report.lines {
+            out(format!("{prefix}{}", line.text));
+        }
+        for line in &report.review {
+            out(format!("{prefix}{line}"));
+        }
+    }
+    if options.write {
+        let written = if let Some((snapshot, _)) = &codex {
+            let file = write_target(&target).map_err(|e| Fail::Call(CallError::Io(e)))?;
+            snapshot
+                .check(&target, &file, "hooks install")
+                .map_err(usage)?;
+            write_at(file, snapshot.original.as_deref(), &content, now_s)
+        } else {
+            write_atomic(&target, &content, now_s)
+        }
+        .map_err(|e| Fail::Call(CallError::Io(e)))?;
         out(if written.changed {
             match written.backup {
                 Some(backup) => format!("wrote {target} (backup {backup})"),
@@ -601,6 +672,11 @@ pub fn install_hooks(
             out(
                 "# restart sessions started before this install: harnesses read hooks only at session start".into(),
             );
+        }
+        if let Some((_, report)) = &codex {
+            for line in &report.review {
+                out(format!("# {line}"));
+            }
         }
     }
     let wait = options.push_wait.map_or(PUSH_WAIT_DEFAULT_S, |w| w as u32);
@@ -645,11 +721,7 @@ fn injection_notes(
             pushed,
             "Grok runs these hooks too, but drops a prompt hook's context: it gets new messages after tools".into(),
         ],
-        "codex" => vec![
-            reach,
-            pushed,
-            "Codex runs new hooks only after you review them in /hooks".into(),
-        ],
+        "codex" => vec![reach, pushed],
         "agy" => vec![
             format!(
                 "agy reads nothing from a PostToolUse hook, so new relay messages go in before each model call (PreInvocation) as ephemeral steps; {held}"
@@ -747,12 +819,13 @@ mod tests {
     }
 
     #[test]
-    fn a_proto_event_is_refused_and_only_for_a_merge() {
+    fn a_proto_event_survives_the_codex_merge() {
         let text = r#"{"hooks":{"__proto__":[]}}"#;
         let launch = HookLaunch::default();
         let refused = Err(HookError::Refused(PROTO_EVENT));
         assert_eq!(hook_content("claude", Some(text), false, &launch), refused);
-        assert_eq!(hook_content("codex", Some(text), false, &launch), refused);
+        let codex = hook_content("codex", Some(text), false, &launch).unwrap();
+        assert!(codex.contains(r#""__proto__": []"#));
         assert!(hook_content("agy", Some(text), false, &launch).is_ok());
         let top = r#"{"__proto__":{"a":1},"k":1}"#;
         assert!(hook_content("claude", Some(top), false, &launch).is_ok());

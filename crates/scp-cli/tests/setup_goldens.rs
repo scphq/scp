@@ -345,7 +345,7 @@ fn rand_suffix() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn agy_bytes(value: &Value, home: &str) -> Option<Vec<u8>> {
+fn fixture_bytes(value: &Value, home: &str) -> Option<Vec<u8>> {
     match value {
         Value::Null => None,
         Value::String(text) => Some(text.replace("<root>", home).into_bytes()),
@@ -353,15 +353,17 @@ fn agy_bytes(value: &Value, home: &str) -> Option<Vec<u8>> {
     }
 }
 
+fn executable(home: &str, name: &str, script: &str) {
+    let path = Path::new(home).join(name);
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn agy_binaries(env: &Env, home: &str, installed: bool) {
-    let executable = |name: &str, script: &str| {
-        let path = Path::new(home).join(name);
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    };
-    executable("swarm", "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
+    executable(home, "swarm", "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
     if installed {
         executable(
+            home,
             "agy",
             "#!/bin/sh\necho \"scp: $HOME/swarm mcp --harness agy\"\n",
         );
@@ -379,12 +381,14 @@ fn agy_binaries(env: &Env, home: &str, installed: bool) {
     }
 }
 
-fn agy_command(env: &Env, home: &str, now_s: i64, name: &Value, case: &Value) {
-    let options = SetupOptions {
-        write: case["mode"] != "plan",
-        from_up: case["mode"] == "up",
-        ..SetupOptions::default()
-    };
+fn setup_command(
+    env: &Env,
+    home: &str,
+    now_s: i64,
+    name: &str,
+    case: &Value,
+    options: SetupOptions,
+) {
     let stdout = std::cell::RefCell::new(String::new());
     let stderr = std::cell::RefCell::new(String::new());
     let capture = |stream: &std::cell::RefCell<String>, line: &str| {
@@ -463,7 +467,7 @@ fn agy_setup_plans_settings_and_manifests_match() {
             ("manifest", manifest_file(&env)),
         ];
         for (key, path) in &paths {
-            if let Some(bytes) = agy_bytes(&spec["before"][*key], home) {
+            if let Some(bytes) = fixture_bytes(&spec["before"][*key], home) {
                 std::fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
                 std::fs::write(path, bytes).unwrap();
             }
@@ -474,7 +478,12 @@ fn agy_setup_plans_settings_and_manifests_match() {
         }
         for case in runs {
             if case.get("stdout").is_some() {
-                agy_command(&env, home, now_s, &spec["name"], case);
+                let options = SetupOptions {
+                    write: case["mode"] != "plan",
+                    from_up: case["mode"] == "up",
+                    ..SetupOptions::default()
+                };
+                setup_command(&env, home, now_s, spec["name"].as_str().unwrap(), case, options);
             } else {
                 agy_run(&env, home, now_s, &spec["name"], case);
             }
@@ -484,12 +493,62 @@ fn agy_setup_plans_settings_and_manifests_match() {
                     .then(|| std::fs::read(path).unwrap());
                 assert_eq!(
                     got,
-                    agy_bytes(&case[*key], home),
+                    fixture_bytes(&case[*key], home),
                     "{} {} {key}",
                     spec["name"],
                     case["mode"]
                 );
             }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn codex_setup_plans_hooks_and_manifests_match() {
+    let g = goldens();
+    let now_s = g["now"].as_i64().unwrap() / 1000;
+    for case in g["codexSetup"].as_array().unwrap() {
+        let root = scratch();
+        let home = root.to_str().unwrap();
+        let env = Env::from([
+            ("HOME".to_owned(), home.to_owned()),
+            ("PATH".to_owned(), home.to_owned()),
+            ("SCP_NATIVE".to_owned(), "0".to_owned()),
+            ("SCP_ENGINE".to_owned(), "ts".to_owned()),
+        ]);
+        executable(home, "swarm", "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
+        executable(
+            home,
+            "codex",
+            "#!/bin/sh\necho \"scp $HOME/swarm mcp --harness codex\"\n",
+        );
+        let mcp = mcp_file("codex", &env);
+        std::fs::create_dir_all(Path::new(&mcp).parent().unwrap()).unwrap();
+        std::fs::write(
+            mcp,
+            format!("[mcp_servers.scp]\ncommand = \"{home}/swarm\"\nargs = [\"mcp\", \"--harness\", \"codex\"]\n"),
+        ).unwrap();
+        let paths = [
+            ("hooks", hooks_target("codex", "user", &env, home)),
+            ("manifest", manifest_file(&env)),
+        ];
+        for (key, path) in &paths {
+            if let Some(bytes) = fixture_bytes(&case["before"][*key], home) {
+                std::fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            }
+        }
+        let options = SetupOptions {
+            harness: Some("codex".into()),
+            write: case["mode"] != "plan",
+            undo: case["mode"] == "undo",
+            ..SetupOptions::default()
+        };
+        setup_command(&env, home, now_s, "codex", case, options);
+        for (key, path) in &paths {
+            let got = Path::new(path).exists().then(|| std::fs::read(path).unwrap());
+            assert_eq!(got, fixture_bytes(&case[*key], home), "{} {key}", case["mode"]);
         }
         std::fs::remove_dir_all(&root).unwrap();
     }
