@@ -20,18 +20,29 @@ export const delivered = (wire: Wire, id: string) =>
   waitFor(() => (wire.notifications("deliver") as Delivered[]).find((d) => d.message.id === id), "message delivery");
 export const forward = (wire: Wire, to: string, extra: object = {}, from = "source") =>
   wire.result<SendResult>("forward", { from, params: { to, body: "hello", ...extra } });
+type Run = (f: {
+  target: ProcessTarget;
+  connect: (account?: string) => Promise<Wire>;
+  bridge: (account: string, machine: string, endpoints?: object[]) => Promise<Wire>;
+}) => Promise<void>;
+
 export async function scenario(
   name: string,
-  run: (f: {
-    target: ProcessTarget;
-    connect: (account?: string) => Promise<Wire>;
-    bridge: (account: string, machine: string, endpoints?: object[]) => Promise<Wire>;
-  }) => Promise<void>,
+  run: Run,
   limits: Record<string, number> = {},
   wake: Partial<HubWakeOptions> = {},
   env: Record<string, string> = {},
 ) {
   const target = new ProcessTarget(name);
+  try {
+    await target.start(limits, wake, [], env);
+    await scenarioOn(target, run);
+  } finally {
+    await target.stop();
+  }
+}
+
+export async function scenarioOn(target: ProcessTarget, run: Run) {
   const sockets: Wire[] = [];
   const tokens = new Map<string, string>();
   const connect = async (account = "acme") => {
@@ -46,7 +57,6 @@ export async function scenario(
   };
   const errors: unknown[] = [];
   try {
-    await target.start(limits, wake, [], env);
     await run({
       target,
       connect,
@@ -62,7 +72,6 @@ export async function scenario(
     errors.push(error);
   } finally {
     const results = await Promise.allSettled(sockets.map((wire) => wire.close()));
-    await target.stop();
     errors.push(...results.filter((r) => r.status === "rejected").map((r) => r.reason));
   }
   if (errors.length === 1) throw errors[0];
