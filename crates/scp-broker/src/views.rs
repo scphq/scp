@@ -364,8 +364,8 @@ impl Core {
             {
                 view["peekable"] = json!(level);
             }
-            if view["wake"].is_null()
-                && let Some(note) = notes.get(text(&row, "id").unwrap_or_default())
+            if let Some(note) = notes.get(text(&row, "id").unwrap_or_default())
+                && (view["wake"].is_null() || matches!(note, WakeNote::Superseded))
             {
                 note.show(&mut view);
             }
@@ -907,6 +907,7 @@ impl Core {
 enum WakeNote {
     Split(Option<String>),
     NoTool,
+    Superseded,
 }
 
 impl WakeNote {
@@ -919,8 +920,38 @@ impl WakeNote {
                 }
             }
             Self::NoTool => view["wake_note"] = json!("no_tool_surface"),
+            Self::Superseded => view["wake"] = Value::Null,
         }
     }
+}
+
+fn mcp_wake(row: &Row) -> bool {
+    matches!(text(row, "wake"), Some("channels" | "claude-inbox"))
+}
+
+fn discovery_hook(row: &Row) -> bool {
+    integer(row, "hook_seen").is_some()
+        && integer(row, "wakers").unwrap_or(0) == 0
+        && (crate::wake::wake_of(row).is_none()
+            || (integer(row, "connections").unwrap_or(0) == 0
+                && text(row, "token_hash").is_some()
+                && text(row, "harness_session").is_none()
+                && text(row, "surface").is_none()
+                && mcp_wake(row)))
+}
+
+fn verified_process_without_session_id(
+    row: &Row,
+    sessions: &crate::state::SurfaceSessions,
+    observed: &scp_mcp::ps::start_key::Observation,
+) -> bool {
+    let id = text(row, "id").unwrap_or_default();
+    crate::identity::session_key(row) == text(row, "process")
+        && !sessions.draining.contains(id)
+        && !sessions.ids.contains_key(id)
+        && text(row, "harness_session").is_none()
+        && text(row, "surface").is_none()
+        && crate::identity::verified_process(row, observed, false)
 }
 
 impl Core {
@@ -984,10 +1015,7 @@ impl Core {
                         .flatten(),
                 );
             }
-            if integer(row, "hook_seen").is_some()
-                && integer(row, "wakers").unwrap_or(0) == 0
-                && crate::wake::wake_of(row).is_none()
-            {
+            if discovery_hook(row) {
                 hooks.push(row);
             }
         }
@@ -1006,7 +1034,9 @@ impl Core {
                 .into_iter()
                 .flatten()
                 .copied()
-                .filter(|other| *other != id);
+                .filter(|other| *other != id)
+                .peekable();
+            let no_tool = !tool_holder(hook) && !tools.contains(key) && held.peek().is_none();
             let pair = if cohort.len() > 1 {
                 session_pair(cohort, &sessions, None, None, &[], None)
             } else if let Some(p) = text(hook, "process")
@@ -1034,13 +1064,32 @@ impl Core {
                     .into_iter()
                     .flatten()
                     .filter(|(k, other)| *other != id && plausible_start(k, Some(o)));
-                if possible.iter().all(|r| text(r, "id") == Some(id)) {
-                    if !tool_holder(hook)
-                        && !tools.contains(key)
-                        && held.next().is_none()
-                        && occupied.next().is_none()
-                    {
+                let Some(other) = possible.iter().find(|r| text(r, "id") != Some(id)) else {
+                    if no_tool && occupied.next().is_none() {
                         notes.insert(id.to_owned(), WakeNote::NoTool);
+                    }
+                    continue;
+                };
+                // Without session ids, report each literal binding's own MCP surface.
+                if possible.len() == 2
+                    && possible.iter().any(|r| text(r, "id") == Some(id))
+                    && tool_holder(other)
+                    && possible
+                        .iter()
+                        .all(|row| verified_process_without_session_id(row, &sessions, o))
+                {
+                    if occupied.any(|(_, holder)| Some(*holder) != text(other, "id")) {
+                        continue;
+                    }
+                    if no_tool {
+                        notes.insert(id.to_owned(), WakeNote::NoTool);
+                    }
+                    if mcp_wake(hook)
+                        && integer(other, "connections").unwrap_or(0) > 0
+                        && integer(other, "wakers").unwrap_or(0) > 0
+                        && mcp_wake(other)
+                    {
+                        notes.insert(id.to_owned(), WakeNote::Superseded);
                     }
                     continue;
                 }
@@ -1057,7 +1106,7 @@ impl Core {
                 session_pair(&possible, &sessions, None, None, &[], Some(o))
                     .filter(|pair| occupied.all(|(_, other)| pair.includes(other)))
             } else {
-                if !tool_holder(hook) && !tools.contains(key) && held.next().is_none() {
+                if no_tool {
                     notes.insert(id.to_owned(), WakeNote::NoTool);
                 }
                 continue;

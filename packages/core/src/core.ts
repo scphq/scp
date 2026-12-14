@@ -2838,7 +2838,7 @@ export class RelayCore {
     }
     const plan = new Map<number, string>()
     for (const [pid, { rows, holders }] of groups) {
-      const hook = rows.find(hookWithoutWake)
+      const hook = rows.find(discoveryHook)
       if (!hook || (!rows.some((r) => r.process !== hook.process) && !holders.some(([id]) => id !== hook.id))) continue
       const identity = rows.map((r) => [r.id, r.process, r.process_key, r.session, r.session_key, r.harness_session, r.surface, r.created_at])
       plan.set(pid, JSON.stringify([identity, holders]))
@@ -3501,14 +3501,15 @@ export class RelayCore {
       .filter((row) => !viewer || row.id === viewer.id || this.mayMessage(viewer, row, viewer.kind === "human"))
       .map((row) => {
         const view = this.view(row, shown)
-        if (view.wake === null) Object.assign(view, notes?.get(row.id))
+        const note = notes?.get(row.id)
+        if (view.wake === null || note?.wake === null) Object.assign(view, note)
         return peeker && this.peekableBy(peeker, row, viewer?.kind === "human") ? { ...view, peekable: row.peek! } : view
       })
       .filter((view) => !filters.presence || view.presence === filters.presence)
   }
 
   private wakeNotes(live: Map<string, SessionPresence>, viewer: EndpointRow | undefined, unverified: boolean) {
-    const notes = new Map<string, Pick<EndpointView, "wake_note" | "wake_on">>()
+    const notes = new Map<string, Pick<EndpointView, "wake_note" | "wake_on" | "wake">>()
     const byProcess = new Map<string, EndpointRow[]>()
     const holders = new Map<string, string[]>()
     const byPid = new Map<number, EndpointRow[]>()
@@ -3543,7 +3544,7 @@ export class RelayCore {
         if (row.session) tools.add(row.session)
         if (row.session_key) tools.add(row.session_key)
       }
-      if (hookWithoutWake(row)) hooks.push(row)
+      if (discoveryHook(row)) hooks.push(row)
     }
     let tree: ReturnType<RelayCore["sessionTree"]> | undefined
     for (const hook of hooks) {
@@ -3552,23 +3553,36 @@ export class RelayCore {
       const rows = byProcess.get(hook.process ?? "") ?? []
       let pair: SessionPair | undefined
       if (rows.length <= 1) {
+        const noTool = !toolHolder(hook) && !tools.has(key) && !holders.get(key)?.some((id) => id !== hook.id)
         const pid = processPid(hook.process)
         const others = pid ? (byPid.get(pid) ?? []) : []
         const observed = pid ? (this.observeProcess?.(pid, "match") ?? undefined) : undefined
         const possible = others.filter((row) => plausible(row.process, observed))
         const outside = (pid ? (heldByPid.get(pid) ?? []) : []).filter((row) => plausible(row.session, observed)).map((row) => row.id)
-        if (possible.some((row) => row.id !== hook.id)) {
-          // A separate tool claim can leave the hook with its own token after a veto. Only discovery discounts it.
-          if (toolHolder(hook)) {
-            const index = possible.findIndex((row) => row.id === hook.id)
-            if (index >= 0) possible[index] = { ...hook, token_hash: null, connections: 0 }
-          }
-          pair = skewPair(possible, live, observed, outside)
-        } else {
-          if (!toolHolder(hook) && !tools.has(key) && !holders.get(key)?.some((id) => id !== hook.id) && !outside.some((id) => id !== hook.id))
-            notes.set(hook.id, { wake_note: "no_tool_surface" })
+        const other = possible.find((row) => row.id !== hook.id)
+        if (!other) {
+          if (noTool && !outside.some((id) => id !== hook.id)) notes.set(hook.id, { wake_note: "no_tool_surface" })
           continue
         }
+        // Without session ids, report each literal binding's own MCP surface.
+        if (
+          observed &&
+          possible.length === 2 &&
+          possible.includes(hook) &&
+          toolHolder(other) &&
+          possible.every((row) => verifiedProcessWithoutSessionId(row, live, observed)) &&
+          outside.every((id) => id === hook.id || id === other.id)
+        ) {
+          if (noTool) notes.set(hook.id, { wake_note: "no_tool_surface" })
+          if (mcpWake(hook) && other.connections && other.wakers && mcpWake(other)) notes.set(hook.id, { wake: null })
+          continue
+        }
+        // A separate tool claim can leave the hook with its own token after a veto. Only discovery discounts it.
+        if (toolHolder(hook)) {
+          const index = possible.findIndex((row) => row.id === hook.id)
+          if (index >= 0) possible[index] = { ...hook, token_hash: null, connections: 0 }
+        }
+        pair = skewPair(possible, live, observed, outside)
       } else if (rows.length === 2) pair = sessionPair(rows, live)
       if (!pair || pair.hook.id !== hook.id || holders.get(key)?.some((id) => id !== hook.id && id !== pair.tool.id)) continue
       const tool = pair.tool
@@ -11266,8 +11280,24 @@ function toolHolder(row: EndpointRow): boolean {
   return row.token_hash !== null || row.connections > 0
 }
 
-function hookWithoutWake(row: EndpointRow): boolean {
-  return row.hook_seen !== null && !row.wakers && !wakeOf(row)
+function mcpWake(row: EndpointRow): boolean {
+  return row.wake === "channels" || row.wake === "claude-inbox"
+}
+
+function discoveryHook(row: EndpointRow): boolean {
+  if (row.hook_seen === null || row.wakers) return false
+  return !wakeOf(row) || (!row.connections && row.token_hash !== null && !row.harness_session && !row.surface && mcpWake(row))
+}
+
+function verifiedProcessWithoutSessionId(row: EndpointRow, live: Map<string, SessionPresence>, observed: ProcessObservation): boolean {
+  return (
+    !!row.process &&
+    (row.session ?? row.session_key) === row.process &&
+    derivedKeys(row) &&
+    !live.get(row.id)?.draining &&
+    !rowSessions(row, live).size &&
+    !!canonical(row.process, row.process_key, observed)
+  )
 }
 
 function candidate(row: EndpointRow): boolean {

@@ -1314,12 +1314,16 @@ pub(crate) fn plausible_start(process: &str, observed: Option<&Observation>) -> 
     }
 }
 
+pub(crate) fn verified_process(row: &Row, o: &Observation, near_ok: bool) -> bool {
+    text(row, "process").is_some_and(|p| {
+        !conflicts(row, p)
+            && start_key::canonical(HOST, p, text(row, "process_key"), Some(o), near_ok).is_some()
+    })
+}
+
 fn verified_row(row: &Row, o: &Observation) -> bool {
     text(row, "harness_session").is_some_and(crate::claims::harness_session)
-        && text(row, "process").is_some_and(|p| {
-            !conflicts(row, p)
-                && start_key::canonical(HOST, p, text(row, "process_key"), Some(o), true).is_some()
-        })
+        && verified_process(row, o, true)
 }
 
 pub(crate) fn session_pair(

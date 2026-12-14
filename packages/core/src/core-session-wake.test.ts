@@ -2161,6 +2161,92 @@ test("zone resumed pair refuses two missing stored sessions", () => {
   expect(repair().merge).toBeUndefined()
 })
 
+test("zone discovery without session ids requires two unambiguous process spellings", () => {
+  const { pair, live, host, sql } = zone()
+  const { a, b, note } = pair()
+  sql.all("UPDATE endpoints SET harness_session = NULL, surface = NULL WHERE id IN (?, ?)", a, b)
+  expect(note()).not.toHaveProperty("wake_note")
+  live.get(a)!.sessions = []
+  host.readable = false
+  expect(note()).not.toHaveProperty("wake_note")
+  host.readable = true
+  live.get(a)!.draining = true
+  expect(note()).not.toHaveProperty("wake_note")
+  live.get(a)!.draining = false
+  sql.all("UPDATE endpoints SET process = ?, session = ?, session_key = ? WHERE id = ?", drift, drift, drift, b)
+  expect(note()).not.toHaveProperty("wake_note")
+  sql.all("UPDATE endpoints SET process = ?, session = ?, session_key = ? WHERE id = ?", west, west, west, b)
+  expect(note()).toMatchObject({ wake_note: "no_tool_surface" })
+  sql.all("INSERT INTO endpoints (id,handle,kind,harness,session,created_at) VALUES ('third','third','agent','other',?,?)", third, startMs)
+  expect(note()).not.toHaveProperty("wake_note")
+})
+
+test("zone discovery without session ids shows the hook and only the active MCP wake after reconnect", () => {
+  const { core, open, live, sql, clock, row, aliases, host } = zone()
+  const { a, token } = open()
+  const b = core.joinSession({ handle: "coordinator", ...shifted(west) }, "coordinator").id
+  sql.all("UPDATE endpoints SET hook_seen = ?, process_key = NULL WHERE id IN (?, ?)", clock.now, a, b)
+  core.setWake(a, "channels")
+  core.resetConnections()
+  live.clear()
+  const resumed = core.sessionOperation(
+    () => live,
+    (probe) => ({ endpoint: core.resume(token, {}, probe) }),
+  )
+  expect(resumed.endpoint.id).toBe(a)
+  core.waker(a, true)
+  live.set(a, { connections: 1, wakers: 1, sessions: [] })
+  const listing = () => {
+    const list = core.list({ all: true }, live)
+    const peers = core.peers(core.humanId(), { all: true }, live)
+    return [a, b].map((id) => {
+      const view = list.find((v) => v.id === id)!
+      const peer = peers.find((p) => p.address === view.address)!
+      expect(view.presence).toBe("online")
+      expect(peer.presence).toBe("online")
+      expect(peer.wake_note).toBe(view.wake_note)
+      expect(view).not.toHaveProperty("wake_on")
+      expect(peer).not.toHaveProperty("wake_on")
+      return { wake: view.wake, note: view.wake_note }
+    })
+  }
+  const before = listing()
+  core.waker(a, false)
+  core.disconnect(a)
+  live.delete(a)
+  const oldWake = () => core.list({ all: true }, live).find((view) => view.id === a)?.wake
+  expect(oldWake()).toBe("channels")
+  const next = core.sessionOperation(
+    () => live,
+    (probe) => core.claim({ handle: "coordinator", ...shifted(west) }, { instance: "next", probe }),
+  )
+  expect(next.endpoint.id).toBe(b)
+  expect(oldWake()).toBe("channels")
+  core.setWake(b, "channels")
+  core.waker(b, true)
+  live.set(b, { connections: 1, wakers: 1, sessions: [] })
+  expect({ before, after: listing() }).toEqual({
+    before: [
+      { wake: "channels", note: undefined },
+      { wake: null, note: "no_tool_surface" },
+    ],
+    after: [
+      { wake: null, note: undefined },
+      { wake: "channels", note: undefined },
+    ],
+  })
+  expect(core.discoveryPlan().has(instant.pid)).toBe(true)
+  expect(row(a)).toMatchObject({ connections: 0, wakers: 0, wake: "channels", waker_left: clock.now })
+  host.readable = false
+  expect(oldWake()).toBe("channels")
+  host.readable = true
+  core.setWake(a, "claude-inbox")
+  expect(oldWake()).toBeNull()
+  core.setWake(a, "codex-queue")
+  expect(oldWake()).toBe("codex-queue")
+  expect(aliases()).toEqual([])
+})
+
 test("zone pair diagnosis survives a compatibility veto without moving bindings", () => {
   const { core, pair, row, sql } = zone()
   const { a, b, repair, note, control } = pair()

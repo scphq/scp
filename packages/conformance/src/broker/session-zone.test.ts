@@ -3,6 +3,7 @@ import { expect } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { peerPresenceText, type PeerView } from "@scp-dev/core";
 import { waitFor } from "../targets";
 import { type BrokerFixture, brokerSuite, type Start, test } from "./suite";
 import { type BrokerWire, refusal, type View } from "./wire";
@@ -99,7 +100,7 @@ async function agents(reader: BrokerWire) {
 }
 
 async function discovery(reader: BrokerWire) {
-  const { peers } = await reader.request<{ peers: { address: string; wake_note?: string; wake_on?: string }[] }>("peers", { all: true });
+  const { peers } = await reader.request<{ peers: PeerView[] }>("peers", { all: true });
   return [await agents(reader), peers] as const;
 }
 
@@ -843,6 +844,50 @@ brokerSuite("broker session zone", (start) => {
     const atStart = { created: second * 1000, hookSeen: Date.now(), lastSeen: Date.now() };
     await heals(start, { ...pair, toolTimes: atStart, hookTimes: atStart }, null);
   }, 60_000);
+
+  test("zone discovery without session ids shows the hook and only the active MCP wake after reconnect", async () => {
+    const { broker, token, id, survivor, b } = await seed(start, { toolId: null, hookId: null });
+    const first = await resume(broker, token, { instance });
+    await first.wire.request("wake", { via: "channels" });
+    // Restart with the waker connected so its wake survives the next disconnect in restart grace.
+    await broker.target.stop();
+    await broker.closeWires();
+    await broker.target.start();
+    const { wire, endpoint } = await resume(broker, token, { instance });
+    expect(endpoint.id).toBe(id);
+    await wire.request("wake", { via: "channels" });
+    const human = await broker.human();
+    const check = async (reconnected: boolean) => {
+      const [list, peers] = await discovery(human);
+      for (const address of [tool, hook]) {
+        const view = list.find((e) => e.address === address)!;
+        const peer = peers.find((e) => e.address === address)!;
+        const active = address === (reconnected ? hook : tool);
+        const hookOnly = !reconnected && address === hook;
+        expect(view).toMatchObject({ id: address === tool ? id : survivor, presence: "online", wake: active ? "channels" : null });
+        expect(view.wake_note).toBe(hookOnly ? "no_tool_surface" : undefined);
+        expect(view).not.toHaveProperty("wake_on");
+        expect(peer).not.toHaveProperty("wake_on");
+        expect(peerPresenceText(peer)).toBe(hookOnly ? "online (turn, no MCP)" : "online");
+      }
+    };
+    await check(false);
+    await wire.close();
+    await waitFor(async () => {
+      const { agents } = await human.request<{ agents: { id: string; connections: number }[] }>("agents");
+      return agents.find((e) => e.id === id)?.connections === 0;
+    }, "old tool disconnect");
+    const next = await broker.agent("coordinator", "claude-code", { instance: "next" }, claim(b, null));
+    expect(next.id).toBe(survivor);
+    await next.request("wake", { via: "channels" });
+    await check(true);
+    await broker.target.stop();
+    database(broker, (db) => {
+      history(db);
+      expect(stored(db, id)).toMatchObject({ harness_session: null, connections: 0, wakers: 0, wake: "channels" });
+      expect(stored(db, survivor)).toMatchObject({ harness_session: null, connections: 1, wakers: 1, wake: "channels" });
+    });
+  });
 
   test("discovery distinguishes a blocked split from a lone hook", async () => {
     const { broker, human, wire, survivor, a, b, key, token } = await held(start, { ...resumedRows(), hookRules: true });

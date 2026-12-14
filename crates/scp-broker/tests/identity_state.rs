@@ -4808,6 +4808,64 @@ mod zone {
     }
 
     #[tokio::test]
+    async fn discovery_without_session_ids_shows_only_the_active_mcp_wake_after_reconnect() {
+        let (mut core, dir) = fixture().await;
+        let token = pair(&core).await;
+        let now = scp_broker::core::now_ms();
+        core.store
+            .all(
+                "UPDATE endpoints SET harness_session = NULL, hook_seen = ?,
+                 waker_left = CASE WHEN id = 'a' THEN ? END
+                 WHERE id IN ('a','b')",
+                &[SqlValue::Int(now), SqlValue::Int(now)],
+            )
+            .await
+            .unwrap();
+        with_observer(observe, async {
+            let (tool, _) = hello(&mut core, json!({"resume":token,"instance":"active"})).await;
+            call(&mut core, tool, "wake", json!({"via":"channels"})).await;
+            let (human, _) = hello(&mut core, json!({"human":true,"tty":true})).await;
+            for reconnected in [false, true] {
+                if reconnected {
+                    core.disconnect(tool).await;
+                    let process = start("01:00:00");
+                    let claim = json!({"instance":"next","claim":{"handle":"coordinator",
+                        "harness":"claude-code","process":process,"session":process}});
+                    let (next, result) = hello(&mut core, claim).await;
+                    assert_eq!(result["endpoint"]["id"], "b");
+                    call(&mut core, next, "wake", json!({"via":"channels"})).await;
+                }
+                for (method, field) in [("list", "endpoints"), ("peers", "peers")] {
+                    let result = call(&mut core, human, method, json!({"all":true})).await;
+                    let rows = result[field].as_array().unwrap();
+                    for (address, hook) in [("local/tool", false), ("local/coordinator", true)] {
+                        let row = rows.iter().find(|r| r["address"] == address).unwrap();
+                        assert_eq!(row["presence"], "online");
+                        assert!(row.get("wake_on").is_none());
+                        if hook && !reconnected {
+                            assert_eq!(row["wake_note"], "no_tool_surface");
+                        } else {
+                            assert!(row.get("wake_note").is_none());
+                        }
+                        if method == "list" {
+                            let wake = (hook == reconnected).then_some("channels");
+                            assert_eq!(row.get("wake"), Some(&json!(wake)));
+                        } else {
+                            assert!(row.get("wake").is_none());
+                        }
+                    }
+                }
+            }
+            let old = core.must_endpoint("a").await.unwrap();
+            assert_eq!(text(&old, "wake"), Some("channels"));
+            assert_no_merge(&core, "reconnect").await;
+        })
+        .await;
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn discovery_survives_a_veto_then_the_tool_socket_moves() {
         let (mut core, dir) = fixture().await;
         let token = pair(&core).await;
