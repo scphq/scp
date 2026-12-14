@@ -187,6 +187,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     const init = await s.request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } })
     expect(init.result).toMatchObject({ protocolVersion: "2025-06-18", serverInfo: { name: "scp" }, capabilities: { tools: {} } })
     expect(String(init.result!.instructions).startsWith(PREAMBLE)).toBe(true)
+    expect(String(init.result!.instructions)).toContain("\nTo hand work to another agent, call relay_spawn")
     expect(init.result!.capabilities).not.toHaveProperty("experimental")
     expect((await s.request("initialize", { protocolVersion: "1999-01-01" })).result!.protocolVersion).toBe(MCP_PROTOCOLS[0])
     const tools = (await s.request("tools/list")).result!.tools as { name: string; description: string }[]

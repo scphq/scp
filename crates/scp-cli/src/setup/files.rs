@@ -69,6 +69,43 @@ pub fn read_rewritable_json(file: &str) -> Result<Option<Json>, String> {
     json_object(&rewritable_text(file)?).map(Some)
 }
 
+pub fn agy_settings(file: &str) -> Result<(Option<String>, Json), String> {
+    if !exists(file) {
+        return Ok((None, Json::Obj(Vec::new())));
+    }
+    let text = read_text(file)?;
+    if text.trim_matches(js_space).is_empty() {
+        return Ok((Some(text), Json::Obj(Vec::new())));
+    }
+    let config = Json::parse(text.as_bytes()).ok_or("it is not valid JSON")?;
+    if lone_surrogate(&text) {
+        return Err(LONE_SURROGATE.to_owned());
+    }
+    if !matches!(config, Json::Obj(_)) {
+        return Err("not a JSON object".into());
+    }
+    if let Some(permissions) = config.get("permissions") {
+        let raw = unique_field(&text, "permissions")?;
+        if permissions.get("allow").is_some() {
+            unique_field(raw, "allow")?;
+        }
+        if !matches!(permissions, Json::Null | Json::Obj(_)) {
+            return Err("its permissions key is not an object".into());
+        }
+        if !matches!(
+            permissions.get("allow"),
+            None | Some(Json::Null | Json::Arr(_))
+        ) {
+            return Err("its permissions.allow is not a list".into());
+        }
+    }
+    Ok((Some(text), config))
+}
+
+pub fn unreadable_agy(file: &str, reason: &str) -> String {
+    format!("could not read agy settings in {file} ({reason}). They may still allow relay tools")
+}
+
 /// whether every integer in `value` is one a JavaScript number holds exactly, as `smol-toml` requires
 fn safe_integers(value: &toml::Value) -> bool {
     match value {
@@ -146,6 +183,12 @@ pub fn backup(file: &str, now_s: i64) -> Result<String, String> {
     std::fs::copy(file, &path).map_err(fs_error("copyfile", file))?;
     set_mode(&path, file_mode(file)?)?;
     Ok(path)
+}
+
+pub fn remove_with_backup(target: &str, now_s: i64) -> Result<Option<String>, String> {
+    let saved = backup(target, now_s)?;
+    std::fs::remove_file(target).map_err(fs_error("unlink", target))?;
+    Ok(Some(saved))
 }
 
 /// how [`write_file`] treats what it replaces
@@ -239,6 +282,89 @@ fn json_text(original: Option<&str>, value: &Json) -> String {
         .map_or_else(|| "  ".to_owned(), indent_of);
     let gap: String = gap.chars().take(10).collect();
     format!("{}\n", value.indented(&gap))
+}
+
+/// Split a validated object or array at its own commas, keeping the closing whitespace outside the edit.
+fn json_parts(text: &str) -> (&str, Vec<&str>, &str) {
+    let start = text.len() - text.trim_start().len() + 1;
+    let body = text[start..text.trim_end().len() - 1].trim_end();
+    let mut entries = Vec::new();
+    let (mut from, mut depth, mut quoted, mut escaped) = (0, 0, false, false);
+    for (i, byte) in body.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if byte == b'"' {
+            quoted = !quoted;
+        } else if quoted {
+            escaped = byte == b'\\';
+        } else {
+            match byte {
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => {
+                    entries.push(&body[from..i]);
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !body.is_empty() {
+        entries.push(&body[from..]);
+    }
+    (&text[..start], entries, &text[start + body.len()..])
+}
+
+fn field_value<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
+    let (name, raw) = entry.split_once(':')?;
+    (Json::parse(name.as_bytes()).as_ref().and_then(Json::as_str) == Some(key)).then(|| raw.trim())
+}
+
+fn unique_field<'a>(text: &'a str, key: &str) -> Result<&'a str, String> {
+    let mut fields = json_parts(text)
+        .1
+        .into_iter()
+        .filter_map(|entry| field_value(entry, key));
+    let value = fields.next().ok_or("it is not valid JSON")?;
+    if fields.next().is_some() {
+        return Err(format!(
+            "it repeats the {key} key, which agy may read differently"
+        ));
+    }
+    Ok(value)
+}
+
+pub fn edit_parts(text: &str, edit: impl FnOnce(&mut Vec<String>)) -> String {
+    let (prefix, entries, suffix) = json_parts(text);
+    let mut entries = entries.into_iter().map(str::to_owned).collect();
+    edit(&mut entries);
+    format!("{prefix}{}{suffix}", entries.join(","))
+}
+
+pub fn edit_field(
+    text: &str,
+    key: &str,
+    edit: impl FnOnce(Option<&str>) -> Option<String>,
+) -> String {
+    edit_parts(text, |entries| {
+        for i in 0..entries.len() {
+            let entry = &entries[i];
+            let Some(value) = field_value(entry, key) else {
+                continue;
+            };
+            let end = entry.trim_end().len();
+            let start = end - value.len();
+            if let Some(next) = edit((value != "null").then_some(value)) {
+                entries[i].replace_range(start..end, &next);
+            } else {
+                entries.remove(i);
+            }
+            return;
+        }
+        if let Some(next) = edit(None) {
+            entries.push(format!("\"{key}\":{next}"));
+        }
+    })
 }
 
 /// a change to a JSON object: its new value, None when it leaves the file alone

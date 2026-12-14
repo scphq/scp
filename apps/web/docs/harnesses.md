@@ -128,6 +128,26 @@ Every launcher (`swarm claude`, including `--bg`, `swarm codex`, `muse`, `pi`, `
 
 Use `--under ADDR` on any launcher to request placement through the session's own claim, including `swarm claude --bg --name worker --under acme/vm/lead`. Addresses are `<org>/<machine>/<handle>` across machines, or `local/<handle>` and a bare handle locally. A named machine requires a broker linked to a hub; this broker's own machine is treated as local. Explicit `--under` clears the caller's identity and inherited grant, skips automatic grant minting, and conflicts with `--root`. The session must be allowed to message the parent; a refused link leaves it a root. A resumed session receives the request but keeps an existing place. Background mount configs retain the request when a session is revived.
 
+## agy permissions
+
+`swarm setup --write` pre-approves 14 relay tools for agy.
+
+| Purpose | Tools |
+| --- | --- |
+| Send and receive messages | `relay_send`, `relay_ask`, `relay_ask_wait`, `relay_reply` and `relay_inbox` |
+| Identify yourself and find peers | `relay_list`, `relay_peers` and `relay_whoami` |
+| Follow and publish to topics | `relay_publish` and `relay_subscribe` |
+| Update your presence | `relay_set_status`, `relay_set_now` and `relay_set_title` |
+| Check read receipts for messages you sent | `relay_status` |
+
+Setup no longer pre-approves `relay_join`, `relay_link_accept`, `relay_leave`, `relay_rules`, `relay_group`, `relay_topics`, `relay_objectives`, `relay_peek`, `relay_set_peek` and `relay_spawn`.
+
+On upgrade, `swarm setup` marks pending removals with `!`. Each `swarm up` leaves all agy rules in place, lists pending removals on stderr and continues setup. Run `swarm setup --write` to clear the notice. It removes only obsolete rules setup added and names each one. It keeps your own rules, including extra copies and wildcards.
+
+Without a rule for a tool, interactive agy prompts before running it and headless `agy -p` refuses it. To allow one after upgrading, add `mcp(scp/<tool>)` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`. For example, `mcp(scp/relay_peek)` lets agy request another agent's recent turns. Setup keeps the rule and notes it in the plan.
+
+Allowing `mcp(scp/relay_spawn)` lets agy run any command without a prompt. Setup, `swarm agy` and `swarm spawn -- agy -p` warn about a rule you added only if it allows `relay_spawn`, even through a wildcard. Both launchers also warn if any of the 14 tools lack permission.
+
 ## Any other harness
 
 A harness joins if it can run a shell command or mount an MCP server. Each hook it exposes adds a delivery point: an after-tool hook gives injection after tools, a prompt hook injection on prompts, and a stop hook that can continue with text gives required replies, steering and stop push. The capability classes are in [section 8.9](/spec#8-9-harness-capability-classes), and the exact events and output shapes per harness in [harness bindings](/docs/implementation#harness-bindings).

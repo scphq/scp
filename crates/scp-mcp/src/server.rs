@@ -2124,6 +2124,7 @@ mod tests {
         ));
         assert_eq!(out[0]["result"]["protocolVersion"], MCP_PROTOCOLS[0]);
         assert_eq!(out[0]["result"]["instructions"], INSTRUCTIONS.as_str());
+        assert!(INSTRUCTIONS.contains("\nTo hand work to another agent, call relay_spawn"));
         assert_eq!(out[1]["result"]["tools"].as_array().map(Vec::len), Some(23));
         assert_eq!(out[2]["error"]["message"], "unknown tool \"relay_spawn\"");
         let by_id = |id: i64| {

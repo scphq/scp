@@ -9,6 +9,7 @@ import { firstRun, framed, holdClaim, idleSeconds, parseHoldRef, refProblem, res
 import { steerPrompt } from "../packages/cli/src/hooks";
 import { readConversation } from "../packages/cli/src/resume";
 import { agyRules } from "../packages/cli/src/setup";
+import { BLANK, OTHER_RULES, SPAWN_RULES, UNREADABLE } from "../packages/cli/src/testing/agy";
 import {
   agyNote,
   closedStdin,
@@ -135,6 +136,8 @@ const VALUES = [
   "on = true",
 ].join("\n");
 
+const agySettings = { ...BLANK, repeatedPermissions: UNREADABLE.repeatedPermissions, repeatedAllow: UNREADABLE.repeatedAllow };
+
 /** the fixture files, by path under the fixture directory */
 const FILES: Record<string, Fixture> = {
   "codex/node/config.toml": codex('command = "node"\nargs = ["/x/cli.js", "mcp", "--harness", "codex"]'),
@@ -153,10 +156,18 @@ const FILES: Record<string, Fixture> = {
   "codex/scalar/config.toml": '[mcp_servers]\nscp = "string"\n',
   "codex/other/config.toml": '[mcp_servers.other]\ncommand = "x"\n',
   "codex/empty/config.toml": "",
+  ...Object.fromEntries(Object.entries(agySettings).map(([name, text]) => [`agy/${name}/.gemini/antigravity-cli/settings.json`, text])),
+  "agy/globs/.gemini/antigravity-cli/settings.json": line({ permissions: { allow: [...agyRules(), ...SPAWN_RULES, ...OTHER_RULES, SPAWN_RULES[0]] } }),
+  "agy/comment/.gemini/antigravity-cli/settings.json": UNREADABLE.comment,
+  "agy/bytes/.gemini/antigravity-cli/settings.json": UNREADABLE.bytes,
+  "agy/truncated/.gemini/antigravity-cli/settings.json": UNREADABLE.truncated,
   "agy/full/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules(), "other"] } }, null, 2)}\n`,
-  "agy/partial/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: agyRules().slice(1) } })}\n`,
+  "agy/partial/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: agyRules().slice(0, -1) } })}\n`,
   "agy/surrogate/.gemini/antigravity-cli/settings.json": `{"note":"\\ud83d","permissions":${JSON.stringify({ allow: agyRules() })}}\n`,
   "agy/scalar/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: "mcp(scp/relay_send)" } })}\n`,
+  "agy/stale/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules(), "mcp(scp/relay_spawn)", "mcp(scp/relay_group)", "mcp(*)", "mcp(scp/relay_spawn)"] } })}\n`,
+  "agy/partial-spawn/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules().slice(2), "mcp(scp/*)"] } })}\n`,
+  "agy/group/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules(), "mcp(scp/relay_group)"] } })}\n`,
   "agy/invalid/.gemini/antigravity-cli/settings.json": `\ufeff${JSON.stringify({ permissions: { allow: agyRules() } })}\n`,
   "agy/array/.gemini/antigravity-cli/settings.json": "[]\n",
   "agy/null/.gemini/antigravity-cli/settings.json": "null\n",
@@ -761,7 +772,25 @@ for (const values of DEFAULTS)
 each("handbackBytes", "value", ["1", "16384", "16385", "0", "", "007", "12a", " 5", "5\n", "-1", "1.5", "1e3", "99999999999999999999999", "٣"]);
 
 const AGY = ["agy", "-p", "x"];
-for (const home of ["full", "partial", "surrogate", "scalar", "invalid", "array", "null", "missing"])
+for (const home of ["globs", "surrogate", ...Object.keys(agySettings)]) add("agyNote", { command: AGY, verb: "agy", env: { HOME: `${F}/agy/${home}` } });
+for (const home of [
+  ...Object.keys(agySettings),
+  "full",
+  "partial",
+  "partial-spawn",
+  "surrogate",
+  "scalar",
+  "stale",
+  "group",
+  "globs",
+  "comment",
+  "bytes",
+  "truncated",
+  "invalid",
+  "array",
+  "null",
+  "missing",
+])
   add("agyNote", { command: AGY, env: { HOME: `${F}/agy/${home}` } });
 for (const command of [
   ["agy"],
