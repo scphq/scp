@@ -1681,6 +1681,14 @@ function zone() {
       () => live,
       (probe) => core.claim({ ...shifted(process, id), join_only: true }, { transient: true, probe }),
     )
+  const stop = (id: string, process: string, session_id: string) =>
+    core.sessionOperation(
+      () => live,
+      (probe) => {
+        core.event(id, { kind: "stop", session_id, transcript_path: `/work/${session_id}.jsonl` }, { transient: true, process, probe })
+        return { endpoint: core.whoami(id) }
+      },
+    )
   const pair = (spelling = west) => {
     const { a, token } = open("one")
     const b = core.joinSession({ handle: "coordinator", ...shifted(spelling) }, "coordinator").id
@@ -1695,12 +1703,13 @@ function zone() {
   }
   const history = () => ({
     bindings: sql.all(
-      "SELECT id, handle, process, session, session_key, process_key, harness_session, surface, token_hash FROM endpoints WHERE kind = 'agent' ORDER BY id",
+      `SELECT id, handle, parent_ep, process, session, session_key, process_key, harness_session, harness_transcript, surface, token_hash
+       FROM endpoints WHERE kind = 'agent' ORDER BY id`,
     ),
     aliases: state.aliases(),
     audit: sql.all("SELECT * FROM audit ORDER BY id"),
   })
-  return { ...state, live, host, open, pair, contact, joinOnly, history }
+  return { ...state, live, host, open, pair, contact, joinOnly, stop, history }
 }
 
 function resumedPair(spelling = west) {
@@ -1990,6 +1999,23 @@ test("zone resumed pair leaves a dead run of the same session on its own handle"
   expect(aliases()).toEqual([{ handle: "tool", endpoint: b }])
 })
 
+test("zone a dead run with a plausible third spelling on the same pid keeps all three handles separate", () => {
+  const { sql, b, repair, history } = resumedPair()
+  sql.all(
+    `INSERT INTO endpoints (id,handle,kind,harness,process,session_key,harness_session,created_at,hook_ended)
+     VALUES ('former','former','agent','claude-code',?,?,'one',?,?)`,
+    third,
+    third,
+    startMs - 172_800_000,
+    startMs - 86_400_000,
+  )
+  const before = history()
+  const result = repair()
+  expect(result.endpoint.id).toBe(b)
+  expect(result.merge).toBeUndefined()
+  expect(history()).toEqual(before)
+})
+
 test("zone a keyed tool claim on the hook repairs a resumed pair with a matching session", () => {
   const { a, b, core, live } = resumedPair()
   const result = core.sessionOperation(
@@ -2077,19 +2103,72 @@ test("zone resumed pair refuses a stale key even with a matching caller session"
 })
 
 test("zone resumed pair waits for a matching event when the hook omits its harness session", () => {
-  const { a, b, core, contact, live, aliases } = resumedPair()
+  const { a, b, contact, stop, aliases } = resumedPair()
   const hello = contact()
   expect(hello.endpoint.id).toBe(b)
   expect(hello.merge).toBeUndefined()
   expect(aliases()).toEqual([])
-  const result = core.sessionOperation(
-    () => live,
-    (probe) => {
-      core.event(b, { kind: "stop", session_id: "one" }, { transient: true, process: west, probe })
-      return { endpoint: core.whoami(b) }
-    },
-  )
-  expect(result.merge).toMatchObject({ retired: a, survivor: b })
+  expect(stop(b, west, "one").merge).toMatchObject({ retired: a, survivor: b })
+})
+
+for (const age of ["before", "at"]) {
+  test(`zone a literal hook cannot replace a conflicting session for a later repair when created ${age} process start`, () => {
+    const { core, open, sql, stop, contact, history } = zone()
+    const created = age === "before" ? startMs - 1 : startMs
+    const { a } = open("harness")
+    const b = core.joinSession({ handle: "coordinator", ...shifted(west) }, "coordinator").id
+    sql.all("UPDATE endpoints SET harness_session = 'harness' WHERE id = ?", a)
+    sql.all("UPDATE endpoints SET created_at = ?, harness_session = 'other', harness_transcript = '/work/other.jsonl' WHERE id = ?", created, b)
+    const before = history()
+    expect(contact(west, "harness").endpoint.id).toBe(b)
+    expect(stop(b, west, "harness").merge).toBeUndefined()
+    const afterEvent = history()
+    const next = contact(west, "harness")
+    expect(next.endpoint.id).toBe(b)
+    expect(next.merge).toBeUndefined()
+    expect(afterEvent).toEqual(before)
+    expect(history()).toEqual(before)
+  })
+}
+
+test("zone a conflicting session end still releases the hook without replacing its session id", () => {
+  const { core, pair, row, clock, sql } = zone()
+  const { b } = pair()
+  sql.all("UPDATE endpoints SET harness_transcript = '/work/one.jsonl' WHERE id = ?", b)
+  core.event(b, { kind: "session_end", session_id: "other" }, { transient: true, process: west })
+  expect(row(b)).toMatchObject({ session: null, hook_ended: clock.now, hook_seen: null, harness_session: "one", harness_transcript: "/work/one.jsonl" })
+})
+
+test("zone a literal hook can change its session without another plausible spelling", () => {
+  for (const other of [undefined, "pid:42:Mon-Jan-1-02:00:07-2024"]) {
+    const { contact, stop, row, sql } = zone()
+    const b = contact().endpoint.id
+    stop(b, west, "other")
+    if (other)
+      sql.all(
+        `INSERT INTO endpoints (id,handle,kind,harness,process,session_key,created_at)
+         VALUES ('former','former','agent','claude-code',?,?,?)`,
+        other,
+        other,
+        startMs,
+      )
+    expect(stop(b, west, "harness").merge).toBeUndefined()
+    expect(row(b)).toMatchObject({ harness_session: "harness", harness_transcript: "/work/harness.jsonl" })
+  }
+})
+
+test("zone a literal hook on a tool holder can change its session even with another spelling", () => {
+  for (const connected of [true, false]) {
+    const { core, live, pair, stop, row, sql } = zone()
+    const { a } = pair()
+    if (connected) sql.all("UPDATE endpoints SET token_hash = NULL WHERE id = ?", a)
+    else {
+      core.disconnect(a)
+      live.clear()
+    }
+    expect(stop(a, east, "other").merge).toBeUndefined()
+    expect(row(a)).toMatchObject({ harness_session: "other", harness_transcript: "/work/other.jsonl" })
+  }
 })
 
 test("zone resumed pair selects the hook on a third spelling only with a matching session", () => {

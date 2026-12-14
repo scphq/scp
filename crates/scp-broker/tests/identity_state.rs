@@ -3640,8 +3640,9 @@ mod zone {
     async fn bindings(core: &Core) -> Vec<Row> {
         core.store
             .all(
-                "SELECT id, handle, process, session, session_key, process_key,
-                 harness_session, surface, token_hash FROM endpoints WHERE kind = 'agent' ORDER BY id",
+                "SELECT id, handle, parent_ep, process, session, session_key, process_key,
+                 harness_session, harness_transcript, surface, token_hash
+                 FROM endpoints WHERE kind = 'agent' ORDER BY id",
                 &[],
             )
             .await
@@ -4257,11 +4258,7 @@ mod zone {
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn an_earlier_run_with_the_same_session_id_keeps_its_own_handle() {
-        let (mut core, dir) = fixture().await;
-        let token = resumed_pair(&core).await;
-        let dead = "pid:4194304:Sun-Dec-31-23:00:00-2023";
+    async fn earlier_run(core: &Core, dead: &str) {
         core.store
             .all(
                 "INSERT INTO endpoints (id,handle,kind,harness,process,session_key,
@@ -4272,6 +4269,14 @@ mod zone {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_earlier_run_with_the_same_session_id_keeps_its_own_handle() {
+        let (mut core, dir) = fixture().await;
+        let token = resumed_pair(&core).await;
+        let dead = "pid:4194304:Sun-Dec-31-23:00:00-2023";
+        earlier_run(&core, dead).await;
         let request = reported_hook(&start("01:00:00"));
         let (_, joined) = with_observer(observe, hello(&mut core, request)).await;
         assert_eq!(joined["endpoint"]["id"], "b");
@@ -4296,31 +4301,92 @@ mod zone {
     }
 
     #[tokio::test]
-    async fn an_event_cannot_repair_by_overwriting_a_conflicting_id() {
+    async fn a_dead_run_with_a_plausible_third_spelling_keeps_all_three_handles_separate() {
         let (mut core, dir) = fixture().await;
-        resumed_pair(&core).await;
-        with_observer(observe, async {
-            let (conn, _) = hello(&mut core, hook(&start("01:00:00"))).await;
-            let wrong = json!({"kind":"stop","session_id":"other"});
-            call(&mut core, conn, "event", wrong).await;
-            assert_no_merge(&core, "different event id").await;
-            assert_eq!(
-                text(&core.must_endpoint("b").await.unwrap(), "harness_session"),
-                Some("other")
-            );
-            let event = json!({"kind":"stop","session_id":"same"});
-            call(&mut core, conn, "event", event.clone()).await;
-            assert_no_merge(&core, "different stored id before the event").await;
-            core.store
-                .all("UPDATE endpoints SET hook_seen = NULL WHERE id = 'b'", &[])
-                .await
-                .unwrap();
-            call(&mut core, conn, "event", event).await;
-            assert!(text(&core.must_endpoint("b").await.unwrap(), "token_hash").is_some());
-        })
-        .await;
+        let token = resumed_pair(&core).await;
+        earlier_run(&core, &start("05:45:00")).await;
+        let before = bindings(&core).await;
+        let (_, tool) = with_observer(observe, hello(&mut core, json!({"resume":token}))).await;
+        assert_eq!(tool["endpoint"]["id"], "a");
+        let request = reported_hook(&start("01:00:00"));
+        let (_, joined) = with_observer(observe, hello(&mut core, request)).await;
+        assert_eq!(joined["endpoint"]["id"], "b");
+        assert_no_merge(&core, "third spelling on the same pid").await;
+        assert_eq!(bindings(&core).await, before);
         drop(core);
         tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_event_cannot_replace_a_conflicting_id_for_a_later_repair() {
+        for created in [START_MS - 1, START_MS] {
+            let (mut core, dir) = fixture().await;
+            pair(&core).await;
+            core.store
+                .all(
+                    "UPDATE endpoints SET harness_session = 'harness', surface = 'harness'
+                     WHERE id = 'a'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            core.store
+                .all(
+                    "UPDATE endpoints SET created_at = ?, harness_session = 'other',
+                     harness_transcript = '/work/other.jsonl' WHERE id = 'b'",
+                    &[SqlValue::Int(created)],
+                )
+                .await
+                .unwrap();
+            let before = bindings(&core).await;
+            with_observer(observe, async {
+                let literal = start("01:00:00");
+                let (conn, joined) = hello(&mut core, hook(&literal)).await;
+                assert_eq!(joined["endpoint"]["id"], "b");
+                let event = json!({"kind":"stop","session_id":"harness",
+                    "transcript_path":"/work/harness.jsonl"});
+                call(&mut core, conn, "event", event).await;
+                assert_no_merge(&core, "conflicting event").await;
+                assert_eq!(bindings(&core).await, before);
+                let mut next = hook(&literal);
+                next["claim"]["harness_session"] = json!("harness");
+                let (_, joined) = hello(&mut core, next).await;
+                assert_eq!(joined["endpoint"]["id"], "b");
+                assert_no_merge(&core, "next hello").await;
+                assert_eq!(bindings(&core).await, before);
+            })
+            .await;
+            drop(core);
+            tokio::fs::remove_dir_all(dir).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_literal_hook_can_change_a_lone_session_with_or_without_a_tool() {
+        for connected in [false, true] {
+            let (mut core, dir) = fixture().await;
+            with_observer(observe, async {
+                let literal = start("01:00:00");
+                let claim = json!({"transient":!connected,"claim":{"handle":"coordinator",
+                    "harness":"claude-code","session":literal,"process":literal}});
+                let (_, first) = hello(&mut core, claim).await;
+                let id = first["endpoint"]["id"].as_str().unwrap();
+                let (conn, joined) = hello(&mut core, hook(&literal)).await;
+                assert_eq!(joined["endpoint"]["id"], id);
+                for session in ["other", "harness"] {
+                    let event = json!({"kind":"stop","session_id":session,
+                        "transcript_path":format!("/work/{session}.jsonl")});
+                    call(&mut core, conn, "event", event).await;
+                    let row = core.must_endpoint(id).await.unwrap();
+                    assert_eq!(text(&row, "harness_session"), Some(session));
+                    assert_eq!(text(&row, "token_hash").is_some(), connected);
+                }
+                assert_no_merge(&core, "lone literal endpoint").await;
+            })
+            .await;
+            drop(core);
+            tokio::fs::remove_dir_all(dir).await.unwrap();
+        }
     }
 
     #[tokio::test]

@@ -1443,7 +1443,7 @@ impl Core {
                 &[SqlValue::Int(activity - self.cap("activityKeep", 5000))],
             )
             .await?;
-        let me = self.must_endpoint(id).await?;
+        let mut me = self.must_endpoint(id).await?;
         let mut own = self.holds(&me, &hook).await?;
         let reported = params
             .get("session_id")
@@ -1492,6 +1492,15 @@ impl Core {
             self.settle(id).await?;
             self.turn_runs(id).await?;
         }
+        // holds can move the binding from a dead process.
+        if own
+            && hook.transient
+            && reported.is_some()
+            && text(&me, "process").is_some()
+            && !self.hook_owns(&me, hook.process.as_deref())
+        {
+            me = self.must_endpoint(id).await?;
+        }
         if own
             && agent.is_none()
             && let Some(session) = reported
@@ -1501,20 +1510,22 @@ impl Core {
             } else if kind == "session_end" {
                 self.finish_stop(&me, StopSignal::End(session)).await?;
             }
-            let transcript = params
-                .get("transcript_path")
-                .and_then(Value::as_str)
-                .filter(|v| v.starts_with('/'));
-            self.store
-                .all(
-                    "UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?",
-                    &[sv(session), opt(transcript.map(str::to_owned)), sv(id)],
-                )
-                .await?;
-            if text(&me, "harness_session") != Some(session)
-                || text(&me, "harness_transcript") != transcript
-            {
-                self.bridge_source_changed(id);
+            if !self.preserve_hook_session(&me, session).await? {
+                let transcript = params
+                    .get("transcript_path")
+                    .and_then(Value::as_str)
+                    .filter(|v| v.starts_with('/'));
+                self.store
+                    .all(
+                        "UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?",
+                        &[sv(session), opt(transcript.map(str::to_owned)), sv(id)],
+                    )
+                    .await?;
+                if text(&me, "harness_session") != Some(session)
+                    || text(&me, "harness_transcript") != transcript
+                {
+                    self.bridge_source_changed(id);
+                }
             }
         }
         if kind == "session_end" {

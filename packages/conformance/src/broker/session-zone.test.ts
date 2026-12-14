@@ -70,7 +70,8 @@ function identities(db: Database) {
   return {
     rows: db
       .query<{ id: string }, []>(
-        "SELECT id, handle, process, session, session_key, process_key, harness_session, surface, token_hash FROM endpoints WHERE kind = 'agent' ORDER BY id",
+        `SELECT id, handle, parent_ep, process, session, session_key, process_key, harness_session, harness_transcript, surface, token_hash
+         FROM endpoints WHERE kind = 'agent' ORDER BY id`,
       )
       .all(),
     audit: db.query("SELECT * FROM audit ORDER BY id").all(),
@@ -666,17 +667,62 @@ brokerSuite("broker session zone", (start) => {
     await merged(pair, pair.wire, pair.token);
   });
 
-  test("an owning event cannot repair a split by writing the required session id itself", async () => {
-    for (const hookId of [null, "other"]) {
-      const { broker, wire, id, survivor, b } = await held(start, { ...resumedRows(), hookId, hookSurface: null });
+  test("an owning event cannot repair a split by supplying a missing session id itself", async () => {
+    const { broker, wire, id, survivor, b } = await held(start, { ...resumedRows(), hookId: null, hookSurface: null });
+    const owner = await broker.hook({ handle: "coordinator", ...claim(b, null) });
+    expect(owner.hello.endpoint).toMatchObject({ id: survivor, wake: null });
+    await owner.request("event", { kind: "stop", session_id: harness });
+    expect(await wire.request("whoami")).toMatchObject({ id, address: tool, wake });
+    await broker.target.stop();
+    database(broker, (db) => {
+      history(db);
+      expect(stored(db, survivor)).toMatchObject({ harness_session: harness, process_key: null, token_hash: null });
+    });
+  });
+
+  for (const age of ["before", "at"]) {
+    test(`a literal hook cannot replace a conflicting session for a later repair when created ${age} process start`, async () => {
+      const { second } = observation();
+      const hookTimes = { ...resumedRows(second).hookTimes, created: second * 1000 - (age === "before" ? 1 : 0) };
+      const { broker, survivor, b, token, id } = await seedStopped(start, { hookTimes, hookId: "other" });
+      const before = database(broker, (db) => {
+        db.query("UPDATE endpoints SET harness_transcript = '/work/other.jsonl' WHERE id = ?").run(survivor);
+        return identities(db).rows;
+      });
+      await broker.target.start();
+      const { wire } = await resume(broker, token, { instance, harness_session: harness });
       const owner = await broker.hook({ handle: "coordinator", ...claim(b, null) });
       expect(owner.hello.endpoint).toMatchObject({ id: survivor, wake: null });
-      await owner.request("event", { kind: "stop", session_id: harness });
-      expect(await wire.request("whoami")).toMatchObject({ id, address: tool, wake });
+      await owner.request("event", { kind: "stop", session_id: harness, transcript_path: `/work/${harness}.jsonl` });
+      expect(await wire.request("whoami")).toMatchObject({ id, address: tool });
+      await broker.target.stop();
+      expect(database(broker, identities).rows).toEqual(before);
+      await broker.closeWires();
+      await broker.target.start();
+      expect(await direct(broker, b, harness)).toMatchObject({ id: survivor, address: hook, wake: null });
+      await broker.target.stop();
+      expect(database(broker, identities).rows).toEqual(before);
+    });
+  }
+
+  test("a literal hook can change its session on a lone endpoint with or without a tool connection", async () => {
+    const { b } = observation();
+    for (const connected of [false, true]) {
+      const broker = await start();
+      if (connected) await broker.agent("coordinator", "claude-code", { instance }, claim(b, "other"));
+      const owner = await broker.hook({ handle: "coordinator", ...claim(b, null) });
+      const id = owner.hello.endpoint!.id;
+      for (const session_id of ["other", harness]) {
+        await owner.request("event", { kind: "stop", session_id, transcript_path: `/work/${session_id}.jsonl` });
+      }
       await broker.target.stop();
       database(broker, (db) => {
         history(db);
-        expect(stored(db, survivor)).toMatchObject({ harness_session: harness, process_key: null, token_hash: null });
+        expect(stored(db, id)).toMatchObject({
+          connections: connected ? 1 : 0,
+          harness_session: harness,
+          harness_transcript: `/work/${harness}.jsonl`,
+        });
       });
     }
   });
@@ -724,6 +770,20 @@ brokerSuite("broker session zone", (start) => {
       expect(stored(db, survivor)).toMatchObject({ ...literal(b), process_key: key, token_hash: expect.any(String) });
       expect(stored(db, third!)).toMatchObject({ handle: "third", process: dead, harness_session: harness, token_hash: null });
     });
+  });
+
+  test("a dead run with a plausible third spelling on the same pid keeps all three handles separate", async () => {
+    const { broker, b, survivor, third, id, token } = await seedStopped(start, { ...resumedRows(), third: observation().legacy(0) });
+    const before = database(broker, (db) => {
+      db.query("UPDATE endpoints SET session = NULL, hook_seen = NULL, hook_ended = created_at, last_seen = created_at WHERE id = ?").run(third!);
+      return identities(db).rows;
+    });
+    await broker.target.start();
+    const { wire } = await resume(broker, token);
+    expect(await direct(broker, b, harness)).toMatchObject({ id: survivor, address: hook, wake: null });
+    expect(await wire.request("whoami")).toMatchObject({ id, address: tool });
+    await broker.target.stop();
+    expect(database(broker, identities).rows).toEqual(before);
   });
 
   test("the first owning hook with the session id heals even when both rows lack recent activity", async () => {
