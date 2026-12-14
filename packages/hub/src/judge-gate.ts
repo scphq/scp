@@ -279,21 +279,21 @@ export class JudgeGate {
     if (event) {
       try {
         this.o.core.auditJudge(event, from, result.id, detail)
-      } catch {
-        this.logDeliveryFailure("audit", result.id)
+      } catch (error) {
+        this.logDeliveryFailure("audit", result.id, error)
       }
     }
     try {
       this.remember(from, params, result)
-    } catch {
-      this.logDeliveryFailure("judge_sent", result.id)
+    } catch (error) {
+      this.logDeliveryFailure("judge_sent", result.id, error)
     }
     return result
   }
 
-  private logDeliveryFailure(step: string, id: string): void {
+  private logDeliveryFailure(step: string, id: string, error: unknown): void {
     try {
-      this.o.log(`judge ${step} failed for message ${id}`)
+      this.o.log(`judge ${step} failed for message ${id} (${error instanceof Error ? error.name : "error"})`)
     } catch {}
   }
 

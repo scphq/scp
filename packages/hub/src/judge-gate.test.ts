@@ -96,29 +96,33 @@ function code(fn: () => unknown): string | undefined {
 }
 
 describe("hub judge", () => {
-  for (const verdict of ["pass", "redact"]) {
-    for (const [step, keyed] of [
-      ["judge_sent", true],
-      ["audit", true],
-      ["audit", false],
-    ] as const) {
-      test(`${verdict} ${keyed ? "with" : "without"} client_id returns the delivered message after a failed ${step} write`, async () => {
+  for (const [verdict, step, source] of [
+    ["pass", "judge_sent", "model"],
+    ["redact", "judge_sent", "model"],
+    ["pass", "audit", "error"],
+    ["redact", "audit", "model"],
+    ["redact", "audit", "error"],
+  ] as const) {
+    const outcome = source === "error" ? `${verdict} after a judge error` : verdict
+    for (const keyed of step === "audit" ? [true, false] : [true]) {
+      test(`${outcome} ${keyed ? "with" : "without"} client_id returns the delivered message after a failed ${step} write`, async () => {
         const { hub, bridge, ok, sql, judgeLogs } = setup()
-        const body = "internal schedule"
+        const prefiltered = source === "error" && verdict === "redact"
+        const body = prefiltered ? "email team@example.com" : "internal schedule"
         const redact = JSON.stringify({ verdict, categories: ["private"], reason: "test", redactions: [{ quote: "internal", kind: "private" }] })
-        const reply = verdict === "redact" ? redact : step === "audit" ? new Error("judge unavailable") : answer("pass")
+        const reply = source === "error" ? new Error("judge unavailable") : verdict === "redact" ? redact : answer("pass")
         hub.configureJudge(POLICY, { env: { JUDGE_API_KEY: "k" }, client: () => new FakeJudgeClient([reply]) })
         const sender = await bridge("laptop", "impl")
         const recipient = await bridge("desk", "review")
         const send = () => ok(sender, "forward", { from: "impl", params: { to: "desk/review", body, client_id: keyed ? "retry" : undefined } })
         const delivered = () => recipient.pushes("deliver").map((p) => p.message.id)
         const statement = step === "judge_sent" ? "INSERT OR REPLACE INTO judge_sent" : "INSERT INTO audit"
-        const event = verdict === "redact" ? "judge_redact" : "judge_skipped"
+        const event = source === "error" ? "judge_skipped" : "judge_redact"
         const all = sql.all
         sql.all = (query, ...params) => {
           if (query.includes(statement) && (step !== "audit" || params.includes(event))) {
             sql.all = all
-            throw new Error(body)
+            throw new TypeError(body)
           }
           return all(query, ...params)
         }
@@ -127,10 +131,12 @@ describe("hub judge", () => {
         expect(sent.id).toBeString()
         expect(delivered()).toEqual([sent.id])
         expect(sent.duplicate).toBeUndefined()
-        if (verdict === "redact") expect(sent.redacted).toEqual({ n: 1, kinds: ["private"] })
+        if (verdict === "redact") expect(sent.redacted).toEqual({ n: 1, kinds: [prefiltered ? "email" : "private"] })
+        if (prefiltered) expect(recipient.pushes("deliver")[0].message.body.text).toBe("email [redacted email]")
         expect(judgeLogs).toHaveLength(1)
         expect(judgeLogs[0]).toContain(step)
         expect(judgeLogs[0]).toContain(sent.id)
+        expect(judgeLogs[0]).toContain("TypeError")
         expect(judgeLogs[0]).not.toContain(body)
         if (keyed) {
           if (step === "audit") expect(sql.all("SELECT client_id FROM judge_sent")).toEqual([{ client_id: "retry" }])
