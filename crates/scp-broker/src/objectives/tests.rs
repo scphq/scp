@@ -2141,6 +2141,63 @@ mod review_native {
     }
 
     #[tokio::test]
+    async fn unmarked_group_changes_skip_round_scans() {
+        use std::sync::atomic::Ordering;
+
+        const SCAN: &str = "SELECT r.*, p.latest_id FROM obj_reviews r";
+        let dir = temp_dir();
+        let store = Arc::new(Failing {
+            inner: Engine::Sqlite
+                .open(&Paths::new(dir.clone()).database)
+                .unwrap(),
+            fault: Default::default(),
+            builtin: true,
+            hits: Default::default(),
+        });
+        let core = review_open(&dir, store.clone()).await;
+        crate::endpoints::tests::seed(&core).await.unwrap();
+        let client = ReviewClient::ready(core).await;
+        client
+            .ok("obj_space_create", json!({"slug":"alpha","key":"ALP"}))
+            .await;
+        let change = |action| json!({"name":"ops","action":action,"endpoint":"local/worker"});
+        let members = "SELECT 1 FROM group_members WHERE name = 'ops' AND endpoint = 'worker'";
+        for prefix in [
+            "SELECT * FROM endpoints WHERE handle = ?",
+            "SELECT * FROM topics WHERE id IN (SELECT topic FROM topic_subs)",
+            "SELECT 1 FROM obj_review_policy WHERE space = ''",
+            SCAN,
+        ] {
+            store.arm(Some(prefix));
+            client.ok("group", change("add")).await;
+            assert_eq!(store.all(members, &[]).await.unwrap().len(), 1);
+            client.ok("group", change("remove")).await;
+            assert!(store.all(members, &[]).await.unwrap().is_empty());
+            assert_eq!(store.hits.load(Ordering::SeqCst), 0, "{prefix}");
+        }
+        client
+            .ok("group", json!({"name":"ops","action":"rules","in":[]}))
+            .await;
+        assert_eq!(store.hits.load(Ordering::SeqCst), 0);
+        assert!(store.all(REVIEW_MARKER, &[]).await.unwrap().is_empty());
+
+        store.arm(None);
+        client.ok("obj_space_update", enable()).await;
+        for (index, action) in ["add", "remove"].into_iter().enumerate() {
+            store.arm(Some(SCAN));
+            let err = client.call("group", change(action)).await.unwrap_err();
+            assert_eq!(err.data.unwrap().code, ErrorCode::Unavailable);
+            assert_eq!(store.hits.load(Ordering::SeqCst), index + 1);
+            assert_eq!(store.all(members, &[]).await.unwrap().len(), index);
+            store.arm(None);
+            client.ok("group", change(action)).await;
+        }
+        drop(client);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn one_human_cannot_approve_through_an_agent_and_a_peer_approval_is_used_once() {
         let (_dir, core) = core().await;
         let store = core.store.clone();

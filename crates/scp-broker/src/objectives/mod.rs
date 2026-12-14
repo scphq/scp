@@ -438,7 +438,7 @@ impl DirectoryWrite {
         self.directory
             .revision
             .store(changes.revision, Ordering::Release);
-        {
+        if queued.jobs || queued.marks() != [0; 3] {
             let mut out = locked(&self.outbox);
             out.deliveries.extend(queued.deliveries);
             out.events.extend(queued.events);
@@ -661,10 +661,11 @@ impl Obj {
     }
 
     pub(crate) fn local_review_writer(&self) -> bool {
-        self.served.load(Ordering::SeqCst)
-            && self.external.is_none()
-            && self.driver.local()
-            && self.engine.reviews_enabled()
+        self.served.load(Ordering::SeqCst) && self.reconciles_reviews()
+    }
+
+    pub(crate) fn reconciles_reviews(&self) -> bool {
+        self.external.is_none() && self.driver.local() && self.engine.reviews_enabled()
     }
 
     /// `objectives` and the optional parts served, as `hello` lists them; nothing while an external provider is not ready
@@ -866,11 +867,7 @@ impl Core {
             .await
     }
 
-    pub(crate) async fn obj_changed(
-        &self,
-        bindings: &[String],
-        impact: Impact<'_>,
-    ) -> Result<(), RpcError> {
+    fn advance_directory(&self) -> Result<Arc<Writer>, RpcError> {
         let writer = self.directory_writer().map_err(rpc)?;
         writer.tx.cache_epoch.fetch_add(1, Ordering::SeqCst);
         {
@@ -880,14 +877,56 @@ impl Core {
                 .checked_add(1)
                 .ok_or_else(|| rpc(unavailable()))?;
         }
+        Ok(writer)
+    }
+
+    pub(crate) async fn obj_changed(
+        &self,
+        bindings: &[String],
+        impact: Impact<'_>,
+    ) -> Result<(), RpcError> {
+        let writer = self.advance_directory()?;
         if !writer.tx.enlist {
             return Ok(());
         }
         for principal in bindings {
             writer.binding(self, principal).await?;
         }
+        // Holders can predate activation. Only outstanding rounds need the permanent marker.
+        if !self.obj.engine.reviews_enabled()
+            || matches!(impact, Impact::Ids([]))
+            || self
+                .obj
+                .engine
+                .sql()
+                .all("SELECT 1 FROM obj_review_policy WHERE space = ''", &[])
+                .await
+                .map_err(rpc)?
+                .is_empty()
+        {
+            return Ok(());
+        }
+        self.reconcile_identities(&writer, impact).await
+    }
+
+    pub(crate) async fn obj_membership_changed(&self, row: &Row) -> Result<(), RpcError> {
+        let writer = self.advance_directory()?;
+        if writer.tx.enlist && self.obj.engine.reviews_enabled() {
+            match row.get("marked") {
+                Some(SqlValue::Int(0)) => {}
+                Some(SqlValue::Int(1)) => self.reconcile_identities(&writer, Impact::All).await?,
+                _ => return Err(rpc(unavailable())),
+            }
+        }
+        Ok(())
+    }
+
+    async fn reconcile_identities(
+        &self,
+        writer: &Writer,
+        impact: Impact<'_>,
+    ) -> Result<(), RpcError> {
         let out = match impact {
-            Impact::Ids([]) => return Ok(()),
             Impact::Ids(ids) => self.lend(self.obj.engine.identity_changed_in_tx(ids)).await,
             Impact::All => {
                 self.lend(self.obj.engine.all_identities_changed_in_tx())

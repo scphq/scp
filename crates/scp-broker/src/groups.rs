@@ -148,42 +148,64 @@ impl Core {
     }
 
     async fn join(&self, name: &str, endpoint: &str, by: &str) -> Result<(), RpcError> {
+        let statement = if self.obj.reconciles_reviews() {
+            "INSERT OR IGNORE INTO group_members (name, endpoint, added_by, at)
+             VALUES (?, ?, ?, ?)
+             RETURNING EXISTS(SELECT 1 FROM obj_review_policy WHERE space = '') AS marked"
+        } else {
+            "INSERT OR IGNORE INTO group_members (name, endpoint, added_by, at)
+             VALUES (?, ?, ?, ?) RETURNING endpoint"
+        };
         let added = self
             .store
             .all(
-                "INSERT OR IGNORE INTO group_members (name, endpoint, added_by, at)
-                 VALUES (?, ?, ?, ?) RETURNING endpoint",
+                statement,
                 &[s(name), s(endpoint), s(by), SqlValue::Int(now_ms())],
             )
             .await?;
-        if !added.is_empty() {
-            Box::pin(self.obj_changed(&[], Impact::All)).await?;
+        if let Some(row) = added.first() {
+            Box::pin(self.obj_membership_changed(row)).await?;
         }
         Ok(())
     }
 
     /// A member leaves, and its allowances into the group's caps, and those its membership gave, go with it.
     pub(crate) async fn leave_group(&self, name: &str, endpoint: &str) -> Result<(), RpcError> {
-        let row = self.endpoint(endpoint).await?;
-        let removed = self
-            .store
-            .all(
-                "DELETE FROM group_members WHERE name = ? AND endpoint = ? RETURNING endpoint",
-                &[s(name), s(endpoint)],
-            )
-            .await?;
-        if removed.is_empty() {
-            return Ok(());
-        }
-        Box::pin(self.obj_changed(&[], Impact::All)).await?;
-        self.prune_topics().await?;
-        let Some(row) = row else {
+        let (removed, endpoint_row) = if self.obj.reconciles_reviews() {
+            let rows = self
+                .store
+                .all(
+                    "DELETE FROM group_members WHERE name = ? AND endpoint = ?
+                     RETURNING EXISTS(SELECT 1 FROM obj_review_policy WHERE space = '') AS marked,
+                               EXISTS(SELECT 1 FROM topic_subs) AS subscribed,
+                               (SELECT caps FROM endpoints WHERE id = ?) AS caps",
+                    &[s(name), s(endpoint), s(endpoint)],
+                )
+                .await?;
+            (rows, None)
+        } else {
+            let row = self.endpoint(endpoint).await?;
+            let rows = self
+                .store
+                .all(
+                    "DELETE FROM group_members WHERE name = ? AND endpoint = ? RETURNING endpoint",
+                    &[s(name), s(endpoint)],
+                )
+                .await?;
+            (rows, row)
+        };
+        let Some(change) = removed.first() else {
             return Ok(());
         };
-        if text(&row, "caps").is_none() {
+        Box::pin(self.obj_membership_changed(change)).await?;
+        if integer(change, "subscribed") != Some(0) {
+            self.prune_topics().await?;
+        }
+        let row = endpoint_row.as_deref().unwrap_or(change);
+        if text(row, "caps").is_none() {
             return Ok(());
         }
-        let mut caps = caps_of(&row);
+        let mut caps = caps_of(row);
         for dir in DIRS {
             caps.allow
                 .remove(&scp_core::scope::group_cap_key(name, dir));
@@ -237,7 +259,18 @@ impl Core {
         params: &Map<String, Value>,
     ) -> Result<Value, RpcError> {
         let actor = self.actor_of(conn)?;
-        let me = self.actor_endpoint(&actor).await?;
+        let action = params.get("action").and_then(Value::as_str).unwrap_or("");
+        let me = if matches!(action, "add" | "remove")
+            && actor.at_terminal()
+            && self.obj.reconciles_reviews()
+            && let Some(id) = self.state.connections[&conn].endpoint.as_deref()
+            && let Some(row) = self.endpoint(id).await?
+            && text(&row, "handle") == Some(crate::world::HUMAN_HANDLE)
+        {
+            (*row).clone()
+        } else {
+            self.actor_endpoint(&actor).await?
+        };
         let target_text = params.get("name").map(|n| {
             format!(
                 "group:{}",
@@ -245,7 +278,6 @@ impl Core {
             )
         });
         self.need_tty(&actor, &me, target_text).await?;
-        let action = params.get("action").and_then(Value::as_str).unwrap_or("");
         let world = self.world().await?;
         let me_id = row_id(&me).to_owned();
         if action == "ls" {
@@ -374,6 +406,56 @@ impl Core {
         .await
     }
 
+    fn local_member<'a>(&self, world: &'a World, actor: &Actor, value: &str) -> Option<&'a Row> {
+        if !actor.at_terminal() || !self.obj.reconciles_reviews() {
+            return None;
+        }
+        let handle = scp_core::address::without_local(value.trim());
+        if !crate::claims::valid_handle(handle) {
+            return None;
+        }
+        world.by_handle(handle).filter(|row| {
+            Self::is_local_row(row)
+                && text(row, "kind") == Some("agent")
+                && text(row, "caps").is_none()
+                && text(row, "parent_ep").is_none()
+        })
+    }
+
+    async fn audit_membership(
+        &self,
+        target: &Row,
+        mut detail: Value,
+        cached: bool,
+    ) -> Result<(), RpcError> {
+        detail["endpoint"] = json!(address(target));
+        if !cached {
+            return self
+                .audit("scope_group", Some(row_id(target)), None, detail)
+                .await;
+        }
+        // The snapshot preceded BEGIN IMMEDIATE. A stale target must roll back the membership too.
+        let rows = self
+            .store
+            .all(
+                "INSERT INTO audit (at, event, endpoint, detail)
+                 SELECT ?, 'scope_group', id, ? FROM endpoints
+                 WHERE id = ? AND handle = ? AND kind = 'agent' AND remote IS NULL
+                   AND caps IS NULL AND parent_ep IS NULL RETURNING id",
+                &[
+                    SqlValue::Int(now_ms()),
+                    SqlValue::Text(detail.to_string()),
+                    s(row_id(target)),
+                    crate::views::opt(text(target, "handle")),
+                ],
+            )
+            .await?;
+        if rows.is_empty() {
+            return Err(RpcError::new(ErrorCode::Unavailable, "group member changed"));
+        }
+        Ok(())
+    }
+
     async fn group_add(
         &self,
         world: &World,
@@ -394,9 +476,14 @@ impl Core {
                 )
                 .await);
         }
-        let target = match optional(params, "endpoint")? {
-            None => me.clone(),
-            Some(value) => self.scope_target(world, me, &value).await?,
+        let endpoint = optional(params, "endpoint")?;
+        let cached = endpoint
+            .as_deref()
+            .and_then(|v| self.local_member(world, actor, v));
+        let target = match (cached, endpoint) {
+            (Some(row), _) => row.clone(),
+            (_, None) => me.clone(),
+            (_, Some(value)) => self.scope_target(world, me, &value).await?,
         };
         if text(&target, "kind") != Some("agent") {
             return Err(RpcError::invalid_params("only agent endpoints join groups"));
@@ -434,9 +521,8 @@ impl Core {
         let tx = self.obj_directory();
         tx.run(async {
             self.join(&group.name, id, me_id).await?;
-            let mut row = detail.clone();
-            row["endpoint"] = json!(address(&target));
-            self.audit("scope_group", Some(id), None, row).await?;
+            self.audit_membership(&target, detail.clone(), cached.is_some())
+                .await?;
             // A membership can widen other limits, never the joining group's own caps.
             if id != me_id
                 && world.authority(me_id, id)
@@ -499,8 +585,13 @@ impl Core {
         }
         let me_id = row_id(me);
         let endpoint = optional(params, "endpoint")?;
-        let named = match (&endpoint, world.stewards(me_id, group)) {
-            (Some(value), true) => self.lookup(value).await.ok(),
+        let cached = endpoint
+            .as_deref()
+            .and_then(|v| self.local_member(world, actor, v))
+            .filter(|r| world.is_member(&group.name, row_id(r)));
+        let named = match (cached, &endpoint, world.stewards(me_id, group)) {
+            (Some(row), _, _) => Some(row.clone()),
+            (_, Some(value), true) => self.lookup(value).await.ok(),
             _ => None,
         };
         let target = match named.filter(|r| world.is_member(&group.name, row_id(r))) {
@@ -561,9 +652,7 @@ impl Core {
         let tx = self.obj_directory();
         tx.run(async {
             self.leave_group(&group.name, id).await?;
-            let mut row = detail;
-            row["endpoint"] = json!(address(&target));
-            self.audit("scope_group", Some(id), None, row).await?;
+            self.audit_membership(&target, detail, cached.is_some()).await?;
             Ok(json!({"name": group.name, "endpoint": address(&target), "member": false}))
         })
         .await
@@ -1288,6 +1377,61 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn stale_member_snapshot_rolls_back_the_group_write() -> Result<(), RpcError> {
+        let mut core = fixture().await?;
+        let conn = terminal(&mut core);
+        core.store
+            .all(
+                "CREATE TRIGGER move_member AFTER INSERT ON group_members
+                 BEGIN UPDATE endpoints SET handle = 'moved' WHERE id = NEW.endpoint; END",
+                &[],
+            )
+            .await?;
+        let err = group(&mut core, conn, "add").await.unwrap_err();
+        assert_eq!(err.data.unwrap().code, ErrorCode::Unavailable);
+        assert!(!core.world().await?.is_member("ops", "worker"));
+        assert!(core.by_handle("worker").await?.is_some());
+        let audit = "SELECT 1 FROM audit WHERE event = 'scope_group' AND endpoint = 'worker'";
+        assert!(core.store.all(audit, &[]).await?.is_empty());
+        core.store.all("DROP TRIGGER move_member", &[]).await?;
+        group(&mut core, conn, "add").await?;
+        assert_eq!(core.store.all(audit, &[]).await?.len(), 1);
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn leaving_a_group_prunes_its_topic_subscriptions() -> Result<(), RpcError> {
+        let mut core = fixture().await?;
+        let conn = terminal(&mut core);
+        group(&mut core, conn, "add").await?;
+        core.store
+            .all(
+                "INSERT INTO topics (id, name, owner, access, grp, publish, retain, seq, created_at)
+                 VALUES ('t', 'news', 'parent', 'group:ops', 'g', 'subscribers', 0, 0, 1)",
+                &[],
+            )
+            .await?;
+        core.store
+            .all(
+                "INSERT INTO topic_subs (topic, endpoint, cursor, muted, at)
+                 VALUES ('t', 'worker', 0, 1, 1), ('t', 'parent', 0, 0, 1)",
+                &[],
+            )
+            .await?;
+        group(&mut core, conn, "remove").await?;
+        let rows = core
+            .store
+            .all("SELECT endpoint FROM topic_subs", &[])
+            .await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(text(&rows[0], "endpoint"), Some("parent"));
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn membership_allows_and_then_prunes_existing_caps() -> Result<(), RpcError> {
         let mut core = fixture().await?;
@@ -1370,6 +1514,59 @@ mod tests {
         assert_eq!(rows.as_array().unwrap().len(), 1);
         assert!(rows[0].get("stale").is_none());
         assert!(core.world().await?.authority("admin", "worker"));
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "turso"))]
+    #[tokio::test]
+    async fn next_join_reconciles_rounds_activated_by_another_writer() -> Result<(), RpcError> {
+        use crate::identity::review_identity::{dismissed, execute, revision, rounds};
+        use crate::proto::Limits;
+        use crate::store::Engine;
+
+        let mut core = fixture().await?;
+        assert!(core.obj.local_review_writer());
+        execute(
+            &core,
+            "INSERT INTO endpoints (id, handle, kind, created_at, depth)
+             VALUES ('ep_peer', 'peer', 'human', 1, 0)",
+        )
+        .await;
+        let mut other = Core::new(
+            Engine::Sqlite.open(&core.paths.database)?,
+            Limits::default(),
+            core.paths.clone(),
+            core.policy_file.clone(),
+        )
+        .await?;
+        let conn = terminal(&mut core);
+        admin(&mut core, conn, "grant", false).await?;
+        let start = revision(&core).await;
+        group(&mut core, conn, "add").await?;
+        group(&mut core, conn, "remove").await?;
+        assert_eq!(revision(&core).await, start + 2);
+        let marker = "SELECT 1 FROM obj_review_policy WHERE space = ''";
+        assert!(core.store.all(marker, &[]).await?.is_empty());
+
+        let owner = other.obj_caller(Some(&Actor::Human { tty: true })).await?;
+        let space = json!({"slug":"work","key":"WK","access":"org_write",
+                           "settings":{"review":{"mode":"required","reviewer":"either"}}});
+        Box::pin(other.obj_call(
+            &owner,
+            "obj_space_create",
+            space.as_object().unwrap().clone(),
+        ))
+        .await?;
+        rounds(&mut other, "admin").await;
+        execute(&other, "UPDATE obj_items SET last_agent = 'worker'").await;
+        assert_eq!(core.store.all(marker, &[]).await?.len(), 1);
+        group(&mut core, conn, "add").await?;
+        dismissed(&core, "admin").await;
+        group(&mut core, conn, "remove").await?;
+        dismissed(&core, "admin").await;
+        assert_eq!(revision(&core).await, start + 4);
+        drop(other);
         let _ = std::fs::remove_dir_all(&core.paths.dir);
         Ok(())
     }
