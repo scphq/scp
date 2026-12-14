@@ -496,14 +496,16 @@ fn tell(link: &mut Link, model: &mut Model) {
 /// Esc with the next key), so it is `Modified`: it never types or answers. Only a press of `t` or `x` with exactly Control and no lock
 /// state is a chord, as the bare control byte of a legacy terminal reads
 fn key_of(key: KeyEvent) -> Option<Key> {
-    match key.kind {
-        KeyEventKind::Release => return None,
-        KeyEventKind::Repeat => return Some(Key::Other),
-        KeyEventKind::Press => {}
+    if key.kind == KeyEventKind::Release {
+        return None;
     }
+    // before repeats, so that a held key with Alt, Meta or Super is ignored like its press
     let merged = KeyModifiers::ALT | KeyModifiers::META | KeyModifiers::SUPER;
     if key.modifiers.intersects(merged) {
         return Some(Key::Modified);
+    }
+    if key.kind == KeyEventKind::Repeat {
+        return Some(Key::Other);
     }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let chord = key.modifiers == KeyModifiers::CONTROL && key.state.is_empty();
@@ -1002,6 +1004,30 @@ mod tests {
         let key = pressed(KeyCode::Up, KeyModifiers::ALT).unwrap();
         assert_eq!(model.key(key, 0), None);
         assert_eq!(model.key(Key::Esc, 1), Some(Action::Quit));
+    }
+
+    /// Alt+Up pressed and held while keys hold after a request left: neither the press nor its repeat releases the hold
+    #[test]
+    fn a_held_key_with_alt_keeps_the_typing_hold() {
+        let mut model = Model::new("local/".into(), "ep_me".into(), None);
+        model.orch = Some(crate::model::Orch {
+            id: "ep_lead".into(),
+            address: "local/lead".into(),
+        });
+        model.lost = true;
+        let mut held = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
+        for kind in [
+            KeyEventKind::Press,
+            KeyEventKind::Repeat,
+            KeyEventKind::Repeat,
+        ] {
+            held.kind = kind;
+            if let Some(key) = key_of(held) {
+                model.key(key, 0);
+            }
+            assert!(model.lost, "{kind:?}");
+        }
+        assert_eq!(key_of(held), Some(Key::Modified));
     }
 
     /// the operator side of a socket pair, and the client of the other end
