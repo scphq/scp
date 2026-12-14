@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::claims::same_harness;
 use crate::core::{Core, integer, now_ms, text};
 use crate::proto::RpcError;
+use crate::reports::RESET_REPORTS;
 use crate::scrub::{find_secret, redact_secrets, strip_control};
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
@@ -283,13 +284,13 @@ impl Core {
         params: &Map<String, Value>,
         hook: &HookOf,
     ) -> Result<Value, RpcError> {
-        let me = self.must_endpoint(endpoint).await?;
-        if !self.holds(&me, hook).await? {
+        let (me, own) = self.hook_holder(endpoint, hook).await?;
+        if !own {
             return Ok(json!({"prompted":false}));
         }
-        let signal = params
-            .get("session_id")
-            .and_then(Value::as_str)
+        let session = params.get("session_id").and_then(Value::as_str);
+        self.report_hook(&me, hook, session, false).await?;
+        let signal = session
             .filter(|_| flag(params, "steer"))
             .map_or(StopSignal::Release, StopSignal::Steer);
         self.finish_stop(&me, signal).await?;
@@ -341,6 +342,8 @@ const GONE_PREFIX: &str = "_gone_";
 pub struct HookOf {
     pub transient: bool,
     pub process: Option<String>,
+    pub harness_session: Option<String>,
+    pub report_epoch: Option<i64>,
 }
 
 fn sv(value: impl Into<String>) -> SqlValue {
@@ -563,6 +566,8 @@ impl Core {
             HookOf {
                 transient: connection.mode == Mode::Transient,
                 process: connection.process.clone(),
+                harness_session: connection.harness_session.clone(),
+                report_epoch: connection.report_epoch,
             },
         ))
     }
@@ -611,13 +616,28 @@ impl Core {
         if preview {
             return Ok(true);
         }
-        self.store
+        let taken = self
+            .store
             .all(
-                "UPDATE endpoints SET process = ?,process_key = NULL WHERE id = ? AND process = ?",
+                &format!("UPDATE endpoints SET {RESET_REPORTS}, process = ?,process_key = NULL WHERE id = ? AND process = ? RETURNING id"),
                 &[sv(process), sv(text(row, "id").unwrap_or("")), sv(held)],
             )
             .await?;
-        Ok(true)
+        Ok(!taken.is_empty())
+    }
+
+    async fn hook_holder(&self, id: &str, hook: &HookOf) -> Result<(Row, bool), RpcError> {
+        let mut row = self.must_endpoint(id).await?;
+        let own = self.holds(&row, hook).await?;
+        // A takeover advances the epoch before the taking hook can report.
+        if own
+            && hook.transient
+            && text(&row, "process").is_some()
+            && !self.hook_owns(&row, hook.process.as_deref())
+        {
+            row = self.must_endpoint(id).await?;
+        }
+        Ok((row, own))
     }
 
     pub fn hook_owns(&self, row: &Row, process: Option<&str>) -> bool {
@@ -1546,8 +1566,7 @@ impl Core {
                 &[SqlValue::Int(activity - self.cap("activityKeep", 5000))],
             )
             .await?;
-        let me = self.must_endpoint(id).await?;
-        let mut own = self.holds(&me, &hook).await?;
+        let (me, mut own) = self.hook_holder(id, &hook).await?;
         let reported = params
             .get("session_id")
             .and_then(Value::as_str)
@@ -1591,6 +1610,10 @@ impl Core {
         } else {
             None
         };
+        if own && agent.is_none() {
+            self.report_hook(&me, &hook, reported, kind == "session_end")
+                .await?;
+        }
         if own && agent.is_none() && kind == "tool" {
             self.settle(id).await?;
             self.turn_runs(id, hook.transient.then_some(now)).await?;

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::authority::Actor;
-use crate::state::ConnectionId;
+use crate::state::{ConnectionId, SurfaceSessions};
 use crate::store::{Row, SqlValue};
 use crate::world::{HUMAN_HANDLE, World};
 
@@ -269,11 +269,13 @@ impl Core {
             world = Some((w, shown));
         }
         let peek_world = self.world().await?;
+        let sessions = self.listing_sessions();
         let notes = if diagnostics {
             self.wake_notes(
                 &peek_world,
                 viewer,
                 viewer.is_some_and(|id| peek_world.is_human(id)),
+                &sessions,
             )
             .await?
         } else {
@@ -363,6 +365,11 @@ impl Core {
                 )
             {
                 view["peekable"] = json!(level);
+            }
+            if matches!(view["presence"].as_str(), Some("online" | "idle"))
+                && crate::reports::show_note(&row, &sessions)
+            {
+                view["hook_note"] = json!("no_hook_reported");
             }
             if let Some(note) = notes.get(text(&row, "id").unwrap_or_default())
                 && (view["wake"].is_null() || matches!(note, WakeNote::Superseded))
@@ -787,7 +794,9 @@ impl Core {
         let historic = params.get("all") == Some(&Value::Bool(true))
             || params.get("historic") == Some(&Value::Bool(true));
         let mut world = self.world().await?;
-        let notes = self.wake_notes(&world, Some(&viewer), unverified).await?;
+        let notes = self
+            .wake_notes(&world, Some(&viewer), unverified, &self.listing_sessions())
+            .await?;
         world.view_as(Some(&viewer), true);
         let mut peers = Vec::new();
         for row in world.listed() {
@@ -955,11 +964,20 @@ fn verified_process_without_session_id(
 }
 
 impl Core {
+    fn listing_sessions(&self) -> std::borrow::Cow<'_, SurfaceSessions> {
+        self.state
+            .frozen_sessions
+            .as_ref()
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| std::borrow::Cow::Owned(self.state.surface_sessions()))
+    }
+
     async fn wake_notes(
         &self,
         world: &World,
         viewer: Option<&str>,
         unverified: bool,
+        sessions: &SurfaceSessions,
     ) -> Result<HashMap<String, WakeNote>, RpcError> {
         use crate::identity::{
             plausible_start, session_candidate, session_key, session_pair, tool_holder,
@@ -974,12 +992,6 @@ impl Core {
         let mut holders = HashMap::<&str, Vec<&str>>::new();
         let mut tools = HashSet::<&str>::new();
         let mut hooks = Vec::new();
-        let sessions = self
-            .state
-            .frozen_sessions
-            .as_ref()
-            .map(std::borrow::Cow::Borrowed)
-            .unwrap_or_else(|| std::borrow::Cow::Owned(self.state.surface_sessions()));
         for row in world.listed() {
             if let Some(key) = text(row, "session") {
                 if Core::is_local_row(row)
@@ -1043,7 +1055,7 @@ impl Core {
                     .flatten()
                     .all(|other| *other == id);
             let pair = if cohort.len() > 1 {
-                session_pair(cohort, &sessions, None, None, &[], None)
+                session_pair(cohort, sessions, None, None, &[], None)
             } else if let Some(p) = text(hook, "process")
                 && let Some(pid) = start_key::full_pid(p).filter(|_| start_key::recognized(HOST, p))
                 && let Some(candidates) = by_pid.get(&pid)
@@ -1081,7 +1093,7 @@ impl Core {
                     && tool_holder(other)
                     && possible
                         .iter()
-                        .all(|row| verified_process_without_session_id(row, &sessions, o))
+                        .all(|row| verified_process_without_session_id(row, sessions, o))
                 {
                     if occupied.any(|(_, holder)| Some(*holder) != text(other, "id")) {
                         continue;
@@ -1108,7 +1120,7 @@ impl Core {
                     projected.insert("connections".into(), SqlValue::Int(0));
                     *slot = &projected;
                 }
-                session_pair(&possible, &sessions, None, None, &[], Some(o))
+                session_pair(&possible, sessions, None, None, &[], Some(o))
                     .filter(|pair| occupied.all(|(_, other)| pair.includes(other)))
             } else {
                 if no_tool {
