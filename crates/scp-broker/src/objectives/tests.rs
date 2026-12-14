@@ -1851,7 +1851,9 @@ async fn an_answer_poll_reads_a_bounded_number_of_pages_syncing_principals_befor
 async fn a_provider_event_that_archives_an_open_item_clears_its_objective() {
     let (_dir, mut core) = core().await;
     let human = core.human_id().await.expect("human").expect("human id");
-    let external = Arc::new(super::external::External::new(fake(), None));
+    let provider = Arc::new(GateProvider::default());
+    let external = Arc::new(super::external::External::new(provider.clone(), None));
+    core.obj.external = Some(external.clone());
     core.store
         .all(
             "UPDATE endpoints SET objective = ? WHERE id = ?",
@@ -1865,12 +1867,13 @@ async fn a_provider_event_that_archives_an_open_item_clears_its_objective() {
         )
         .await
         .expect("objective");
+    let archived_at = "2026-12-10T00:00:00.000Z";
     let frame = serde_json::from_value::<scp_objectives::ObjProviderFrame>(json!({
         "type": "event",
         "space": "local/scp",
         "seq": 2,
         "event": {"id": "evt_2", "space": "spc_1", "seq": 2, "at": "2026-12-10T00:00:00.000Z", "actor": human, "item": "obj_1", "type": "archived", "changes": null, "record": null, "summary": "archived"},
-        "item": {"id": "obj_1", "state_category": "started", "archived_at": "2026-12-10T00:00:00.000Z"},
+        "item": {"id": "obj_1", "state_category": "started", "archived_at": archived_at},
         "readers": [],
     }))
     .expect("frame");
@@ -1879,6 +1882,14 @@ async fn a_provider_event_that_archives_an_open_item_clears_its_objective() {
             .process(&mut core, super::external::Event::Frame(0, Box::new(frame)))
             .await
     );
+    let shared = Arc::new(tokio::sync::Mutex::new(core));
+    *super::locked(&provider.next) = Some(Ok(json!({
+        "agent": human, "state_category": "started", "archived_at": archived_at
+    })));
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    assert!(super::locked(&provider.next).is_none());
+    let core = shared.lock().await;
     let rows = core
         .store
         .all(
@@ -1888,6 +1899,48 @@ async fn a_provider_event_that_archives_an_open_item_clears_its_objective() {
         .await
         .expect("row");
     assert_eq!(text(&rows[0], "objective"), None);
+}
+
+#[tokio::test]
+async fn archiving_an_open_item_clears_its_objective_only_after_a_recheck() {
+    let (shared, provider, external) = grant_jobs().await;
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+
+    let archived_at = "2026-12-10T00:00:00.000Z";
+    let mut archive = item_frame("archived", Value::Null);
+    archive
+        .item
+        .as_mut()
+        .expect("item")
+        .insert("archived_at".into(), json!(archived_at));
+    let frame = scp_objectives::ObjProviderFrame::Event(archive);
+    {
+        let mut core = shared.lock().await;
+        let before = core.must_endpoint("ep_w").await.expect("row");
+        let mapped = text(&before, "objective").expect("mapped grant");
+        assert!(
+            external
+                .process(&mut core, super::external::Event::Frame(0, Box::new(frame)))
+                .await
+        );
+        let row = core.must_endpoint("ep_w").await.expect("row");
+        assert_eq!(text(&row, "objective"), Some(mapped));
+        let jobs = core.obj_jobs_due(50).await.expect("due");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].1, "grant_recheck");
+    }
+
+    *super::locked(&provider.next) = Some(Ok(json!({
+        "agent": "ep_w", "state_category": "started", "archived_at": archived_at
+    })));
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    assert!(super::locked(&provider.next).is_none());
+    let core = shared.lock().await;
+    let row = core.must_endpoint("ep_w").await.expect("row");
+    assert_eq!(text(&row, "objective"), None);
+    assert!(core.obj_jobs_due(50).await.expect("due").is_empty());
 }
 
 #[tokio::test]
@@ -2467,9 +2520,11 @@ async fn a_hub_chat_started_here_is_the_orgs_while_a_provider_serves_this_machin
 }
 
 /// a provider whose `obj_get` waits, once it has said it is reading, until the test lets it answer
+#[derive(Default)]
 struct GateProvider {
     reading: tokio::sync::Notify,
     go: tokio::sync::Notify,
+    next: std::sync::Mutex<Option<Result<Value, scp_core::protocol::RelayError>>>,
 }
 
 #[async_trait::async_trait]
@@ -2494,9 +2549,12 @@ impl scp_objectives::ObjectivesProvider for GateProvider {
                 Ok(json!({"item": "obj_1", "short_id": "ALP-1", "address": "local/alpha/ALP-1"}))
             }
             "obj_get" => {
+                let answer = super::locked(&self.next).take();
                 self.reading.notify_one();
                 self.go.notified().await;
-                Ok(json!({"agent": "ep_w", "state_category": "started", "archived_at": null}))
+                answer.unwrap_or_else(|| {
+                    Ok(json!({"agent": "ep_w", "state_category": "started", "archived_at": null}))
+                })
             }
             _ => Ok(Value::Null),
         }
@@ -2520,10 +2578,7 @@ async fn an_item_archived_while_its_grant_mapping_is_checked_never_becomes_the_e
         )
         .await
         .expect("agent");
-    let provider = Arc::new(GateProvider {
-        reading: tokio::sync::Notify::new(),
-        go: tokio::sync::Notify::new(),
-    });
+    let provider = Arc::new(GateProvider::default());
     let external = Arc::new(super::external::External::new(provider.clone(), None));
     core.obj.external = Some(external.clone());
     let shared = Arc::new(tokio::sync::Mutex::new(core));
@@ -2573,6 +2628,307 @@ fn item_frame(kind: &str, changes: Value) -> scp_objectives::provider::ObjProvid
         "readers": [],
     }))
     .expect("frame")
+}
+
+fn closed_frame() -> scp_objectives::provider::ObjProviderEvent {
+    let mut close = item_frame("updated", json!({}));
+    close
+        .item
+        .as_mut()
+        .expect("item")
+        .insert("state_category".into(), json!("completed"));
+    close
+}
+
+type GrantJobs = (
+    crate::core::SharedCore,
+    Arc<GateProvider>,
+    Arc<super::external::External>,
+);
+
+async fn grant_jobs() -> GrantJobs {
+    grant_jobs_with(Engine::Sqlite).await
+}
+
+async fn grant_jobs_with(engine: Engine) -> GrantJobs {
+    let (_dir, mut core) = core_with(engine).await;
+    core.store
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, harness, created_at, labels) VALUES ('ep_w', 'w', 'agent', 'codex', 1, '{}')",
+            &[],
+        )
+        .await
+        .expect("agent");
+    let provider = Arc::new(GateProvider::default());
+    let external = Arc::new(super::external::External::new(provider.clone(), Some(0)));
+    core.obj.external = Some(external.clone());
+    core.obj_job_add("obj_grant_map", &json!({"endpoint": "ep_w"}), 0)
+        .await
+        .expect("grant");
+    // Leave the core unbound so only the test drives the retry queue.
+    let shared = Arc::new(tokio::sync::Mutex::new(core));
+    (shared, provider, external)
+}
+
+#[tokio::test]
+async fn a_late_close_keeps_a_fresh_grant_until_a_recheck_confirms_reassignment() {
+    let (shared, provider, external) = grant_jobs().await;
+    let objective = async || {
+        let row = shared
+            .lock()
+            .await
+            .must_endpoint("ep_w")
+            .await
+            .expect("row");
+        text(&row, "objective").map(str::to_owned)
+    };
+    let reading = async || {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            provider.reading.notified(),
+        )
+        .await
+        .expect("obj_get");
+    };
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    let mapped = objective().await;
+    assert!(mapped.is_some());
+    reading().await;
+
+    external
+        .event(&mut *shared.lock().await, closed_frame())
+        .await
+        .expect("late close");
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    assert_eq!(objective().await, mapped);
+    reading().await;
+
+    let assign =
+        |from: &str, to: &str| item_frame("assigned", json!({"agent": {"from": from, "to": to}}));
+    let away = || Ok(json!({"agent": "ep_x", "state_category": "started", "archived_at": null}));
+    external
+        .event(&mut *shared.lock().await, assign("ep_w", "ep_x"))
+        .await
+        .expect("away");
+    *super::locked(&provider.next) = Some(away());
+    tokio::join!(external.jobs(&shared), async {
+        reading().await;
+        external
+            .event(&mut *shared.lock().await, assign("ep_x", "ep_w"))
+            .await
+            .expect("back");
+        provider.go.notify_one();
+        reading().await;
+        provider.go.notify_one();
+    });
+    assert_eq!(objective().await, mapped);
+
+    external
+        .event(&mut *shared.lock().await, assign("ep_w", "ep_x"))
+        .await
+        .expect("reassigned");
+    *super::locked(&provider.next) = Some(Err(scp_core::protocol::RelayError::new(
+        scp_core::protocol::ErrorCode::Unavailable,
+        "offline",
+    )));
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    assert_eq!(objective().await, mapped);
+    *super::locked(&provider.next) = Some(away());
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    assert_eq!(objective().await, None);
+}
+
+#[tokio::test]
+async fn a_forbidden_or_unassigned_recheck_clears_the_grant() {
+    for answer in [
+        Err(scp_core::protocol::RelayError::new(
+            scp_core::protocol::ErrorCode::Unauthorized,
+            "forbidden",
+        )),
+        Ok(json!({"id": "obj_1", "principals": {}})),
+    ] {
+        let (shared, provider, external) = grant_jobs().await;
+        provider.go.notify_one();
+        external.jobs(&shared).await;
+        let row = shared
+            .lock()
+            .await
+            .must_endpoint("ep_w")
+            .await
+            .expect("row");
+        assert!(text(&row, "objective").is_some());
+        external
+            .event(&mut *shared.lock().await, closed_frame())
+            .await
+            .expect("close");
+        *super::locked(&provider.next) = Some(answer);
+        provider.go.notify_one();
+        external.jobs(&shared).await;
+        let core = shared.lock().await;
+        let row = core.must_endpoint("ep_w").await.expect("row");
+        assert_eq!(text(&row, "objective"), None);
+        assert!(core.obj_jobs_due(50).await.expect("due").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_omitted_agent_finishes_the_grant_without_mapping_or_retrying() {
+    let (shared, provider, external) = grant_jobs().await;
+    *super::locked(&provider.next) = Some(Ok(json!({"id": "obj_1", "principals": {}})));
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    let core = shared.lock().await;
+    let row = core.must_endpoint("ep_w").await.expect("row");
+    assert_eq!(text(&row, "objective"), None);
+    assert!(core.obj_jobs_due(50).await.expect("due").is_empty());
+}
+
+#[tokio::test]
+async fn a_close_during_a_grant_read_invalidates_it_even_after_an_earlier_close() {
+    let (shared, provider, external) = grant_jobs().await;
+    external
+        .event(&mut *shared.lock().await, closed_frame())
+        .await
+        .expect("earlier close");
+    tokio::join!(external.jobs(&shared), async {
+        provider.reading.notified().await;
+        external
+            .event(&mut *shared.lock().await, closed_frame())
+            .await
+            .expect("new close");
+        *super::locked(&provider.next) = Some(Ok(json!({
+            "agent": "ep_w", "state_category": "completed"
+        })));
+        provider.go.notify_one();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            provider.reading.notified(),
+        )
+        .await
+        .expect("fresh read");
+        provider.go.notify_one();
+    });
+    let row = shared
+        .lock()
+        .await
+        .must_endpoint("ep_w")
+        .await
+        .expect("row");
+    assert_eq!(text(&row, "objective"), None);
+}
+
+#[tokio::test]
+async fn a_superseded_recheck_cannot_clear_the_grant() {
+    let (shared, provider, external) = grant_jobs().await;
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    provider.reading.notified().await;
+    external
+        .event(&mut *shared.lock().await, closed_frame())
+        .await
+        .expect("close");
+    *super::locked(&provider.next) = Some(Ok(json!({"agent": null})));
+    tokio::join!(external.jobs(&shared), async {
+        provider.reading.notified().await;
+        external
+            .event(&mut *shared.lock().await, closed_frame())
+            .await
+            .expect("repeated close");
+        provider.go.notify_one();
+    });
+    let core = shared.lock().await;
+    let row = core.must_endpoint("ep_w").await.expect("row");
+    assert!(text(&row, "objective").is_some());
+    assert_eq!(core.obj_jobs_due(50).await.expect("due").len(), 1);
+}
+
+async fn recheck_with_malformed_rows(engine: Engine) {
+    let (shared, provider, external) = grant_jobs_with(engine).await;
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    {
+        let mut core = shared.lock().await;
+        core.store
+            .all(
+                "INSERT INTO endpoints (id, handle, kind, harness, created_at, labels, objective)
+                 VALUES ('ep_bad', 'bad', 'agent', 'codex', 1, '{}', 'not json')",
+                &[],
+            )
+            .await
+            .expect("malformed objective");
+        core.store
+            .all(
+                "INSERT INTO obj_host_jobs (kind, payload, attempts, next_at)
+                 VALUES ('obj_release', 'not json', 0, 9000000000000), ('grant_recheck', 'not json', 0, 9000000000000)",
+                &[],
+            )
+            .await
+            .expect("malformed jobs");
+        external
+            .event(&mut core, closed_frame())
+            .await
+            .expect("close");
+        let jobs = core.obj_jobs_due(50).await.expect("due");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].1, "grant_recheck");
+        assert_eq!(jobs[0].2, json!({"item": "obj_1", "endpoint": "ep_w"}));
+    }
+    *super::locked(&provider.next) = Some(Ok(json!({"agent": null})));
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    let core = shared.lock().await;
+    let row = core.must_endpoint("ep_w").await.expect("worker");
+    assert_eq!(text(&row, "objective"), None);
+    let bad = core.must_endpoint("ep_bad").await.expect("other endpoint");
+    assert_eq!(text(&bad, "objective"), Some("not json"));
+}
+
+#[tokio::test]
+async fn grant_recheck_ignores_malformed_rows_on_sqlite() {
+    recheck_with_malformed_rows(Engine::Sqlite).await;
+}
+
+#[cfg(feature = "turso")]
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_recheck_ignores_malformed_rows_on_turso() {
+    recheck_with_malformed_rows(Engine::Turso).await;
+}
+
+#[tokio::test]
+async fn repeated_closes_replace_a_pending_recheck_without_advancing_the_revision() {
+    let (shared, provider, external) = grant_jobs().await;
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    external
+        .event(&mut *shared.lock().await, closed_frame())
+        .await
+        .expect("close");
+    *super::locked(&provider.next) = Some(Err(scp_core::protocol::RelayError::new(
+        scp_core::protocol::ErrorCode::RateLimited,
+        "busy",
+    )));
+    provider.go.notify_one();
+    external.jobs(&shared).await;
+    let mut core = shared.lock().await;
+    let revision = core.obj_state("rev:obj_1", None).await.expect("revision");
+    assert_eq!(core.obj_jobs_due(50).await.expect("due")[0].3, 1);
+    for _ in 0..5 {
+        external
+            .event(&mut core, closed_frame())
+            .await
+            .expect("repeated close");
+    }
+    let jobs = core.obj_jobs_due(50).await.expect("due");
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].3, 0);
+    assert_eq!(
+        core.obj_state("rev:obj_1", None).await.expect("revision"),
+        revision
+    );
 }
 
 /// a provider whose first `obj_get` waits until the test lets it answer and reads the item as `ep_x`'s; later reads find it `ep_w`'s

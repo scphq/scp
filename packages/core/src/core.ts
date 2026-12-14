@@ -2860,7 +2860,7 @@ export class RelayCore {
          jobs AS (SELECT kind, CASE WHEN json_valid(payload) THEN payload END AS payload FROM obj_host_jobs)
          SELECT 1 FROM pair, jobs WHERE (
            (kind IN ('obj_idem_store', 'provider_idem_store') AND json_extract(payload, '$.caller') IN (tool, hook))
-           OR (kind IN ('obj_grant_map', 'provider_grant_map') AND json_extract(payload, '$.endpoint') IN (tool, hook))
+           OR (kind IN ('obj_grant_map', 'provider_grant_map', 'grant_recheck') AND json_extract(payload, '$.endpoint') IN (tool, hook))
            OR (kind = 'obj_grant_map' AND json_extract(payload, '$.granter') IN (tool, hook))
            OR (kind = 'provider_grant_map' AND json_extract(payload, '$.mapping') IS NULL AND json_extract(payload, '$.spend.granter') IN (tool, hook))
            OR (kind = 'obj_release' AND tool IN (json_extract(payload, '$.agent'), json_extract(payload, '$.to')))
@@ -10165,12 +10165,14 @@ export class RelayCore {
     this.sql.all(`UPDATE obj_host_jobs SET payload = ? WHERE id = ?`, JSON.stringify(job), id)
   }
 
-  objProviderGrantDone(id: number, job: ProviderGrant, confirmed = false): void {
-    this.tx(() => {
+  /** Finish the job and report whether it installed its mapping. */
+  objProviderGrantDone(id: number, job: ProviderGrant, confirmed = false): boolean {
+    return this.tx(() => {
       this.objJobDone(id, false, 0)
-      if (!this.objProviderCurrent(job)) return
+      if (!this.objProviderCurrent(job)) return false
       const { target, home, holder, op_id } = job
-      if (confirmed && job.mapping && this.objProviderGrantLive(job))
+      const installed = confirmed && !!job.mapping && this.objProviderGrantLive(job)
+      if (installed)
         this.sql.all(
           `UPDATE endpoints SET objective = ?, obj_provider = ? WHERE id = ?`,
           JSON.stringify(job.mapping),
@@ -10178,13 +10180,15 @@ export class RelayCore {
           job.endpoint,
         )
       else this.sql.all(`UPDATE endpoints SET obj_provider = NULL WHERE id = ?`, job.endpoint)
+      return installed
     })
   }
 
   /** an endpoint's objective as an external provider mapped it */
-  objSetObjective(endpoint: string, objective: { item: string; short_id: string; address: string } | null): void {
-    this.sql.all(
-      `UPDATE endpoints SET objective = ? WHERE id = ? AND obj_spend IS NULL AND obj_provider IS NULL`,
+  objSetObjective(endpoint: string, objective: { item: string; short_id: string; address: string } | null): boolean {
+    return !!one(
+      this.sql,
+      `UPDATE endpoints SET objective = ? WHERE id = ? AND obj_spend IS NULL AND obj_provider IS NULL RETURNING id`,
       objective ? JSON.stringify(objective) : null,
       endpoint,
     )

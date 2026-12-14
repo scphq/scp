@@ -831,6 +831,7 @@ test("queued host jobs do not keep a session split without an external provider"
   bindProvider(core)
   const jobs = [
     core.objJobAdd("obj_grant_map", { endpoint: a }),
+    core.objJobAdd("grant_recheck", { endpoint: a, item: "obj_1" }),
     core.objJobAdd("provider_grant_map", { spend: { granter: b } }),
     core.objJobAdd("obj_release", { agent: a }),
     core.objJobAdd("obj_ask_sent", { to: a }),
@@ -856,6 +857,18 @@ test("a pending legacy grant mapping keeps its worker and granter split", () => 
       core.objJobDone(id, false, 0)
       expect(repair().merge?.survivor).toBe(b)
     }
+  }
+})
+
+test("a pending grant recheck keeps either endpoint split until the job finishes", () => {
+  for (const side of ["a", "b"] as const) {
+    const pair = split()
+    const { core, b, repair } = pair
+    bindProvider(core)
+    const id = core.objJobAdd("grant_recheck", { endpoint: pair[side], item: "obj_1" })
+    expectSplit(pair)
+    core.objJobDone(id, false, 0)
+    expect(repair().merge?.survivor).toBe(b)
   }
 })
 

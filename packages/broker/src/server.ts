@@ -2206,33 +2206,57 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return final
   }
 
-  /** a provider's grant mapping becomes the endpoint's objective */
-  async function grantMapped(endpoint: string, mapped: unknown): Promise<void> {
-    const objective = await checkGrant(endpoint, mapped)
-    if (!closing && objective) core.objSetObjective(endpoint, objective)
+  function advanceGrantRevision(item: string): void {
+    core.objState(`rev:${item}`, String(Number(core.objState(`rev:${item}`) ?? 0) + 1))
   }
 
-  async function checkGrant(endpoint: string, mapped: unknown): Promise<EndpointView["objective"]> {
-    if (!mapped || typeof mapped !== "object" || typeof (mapped as { item?: unknown }).item !== "string") return
-    const objective = mapped as { item: string; short_id: string; address: string }
+  function grantMapped(endpoint: string, mapped: unknown): Promise<boolean> {
+    return checkGrant(endpoint, { mapped, finish: (objective) => !!objective && core.objSetObjective(endpoint, objective) })
+  }
+
+  type GrantCheck = { mapped: unknown; finish: (objective: EndpointView["objective"]) => boolean } | { item: string; job: number }
+
+  /** Finish a mapping in the same turn as the revision check. A frame can only remove the mapping it questioned. */
+  async function checkGrant(endpoint: string, check: GrantCheck): Promise<boolean> {
+    if (closing) return false
+    let item: string
+    let objective: EndpointView["objective"]
+    if ("job" in check) item = check.item
+    else {
+      const { mapped } = check
+      if (!mapped || typeof mapped !== "object" || !("item" in mapped) || typeof mapped.item !== "string") return check.finish(undefined)
+      objective = mapped as NonNullable<EndpointView["objective"]>
+      item = objective.item
+    }
     const caller = core.objProviderCaller({ kind: "endpoint", id: endpoint, auth: "session" })
-    const marks = () => core.objState(`rev:${objective.item}`)
+    const marks = () => core.objState(`rev:${item}`)
     for (let read = 0; read < 5; read++) {
       const before = marks()
-      const now = (await options.objectivesProvider!.call(caller, "obj_get", { item: objective.item }).catch((error) => {
-        if (error instanceof RelayError && error.code !== "unavailable") return null
-        throw error
-      })) as {
-        agent?: string | null
-        state_category?: string
-        archived_at?: string | null
-      } | null
-      if (closing) return
+      // A late close may predate this grant. Either an open or a new close must invalidate the read.
+      if (objective && core.objState(`closed:${item}`) === "1") core.objState(`closed:${item}`, "checking")
+      let result: unknown
+      try {
+        result = await options.objectivesProvider!.call(caller, "obj_get", { item })
+      } catch (error) {
+        if (error instanceof RelayError && error.code === "rate_limited") throw new RelayError("unavailable", error.message)
+        if (error instanceof RelayError && error.code === "unavailable") throw error
+        if (objective && !(error instanceof RelayError)) throw error
+        result = { agent: null }
+      }
+      if (closing || ("job" in check && !core.objJobLive(check.job))) return false
       if (marks() !== before) continue
-      if (now?.agent === endpoint && now.state_category !== "completed" && now.state_category !== "canceled" && !now.archived_at) return objective
-      return
+      if (!result || typeof result !== "object" || Array.isArray(result)) throw new RelayError("unavailable", "obj_get did not return an object")
+      const now = result as Record<string, unknown>
+      const current = now.agent === endpoint && now.state_category !== "completed" && now.state_category !== "canceled" && !now.archived_at
+      if ("job" in check) {
+        if (!current) core.objClearObjective(item, endpoint)
+        return false
+      }
+      const installed = check.finish(current ? objective : undefined)
+      if (installed) advanceGrantRevision(item)
+      return installed
     }
-    throw new RelayError("unavailable", `${objective.short_id} kept changing while its mapping was checked`)
+    throw new RelayError("unavailable", `${objective?.short_id ?? item} kept changing while its mapping was checked`)
   }
 
   /** a held ask whose hold was released: its message now takes the answer; a held chat turn now shows */
@@ -2372,7 +2396,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
   }
 
-  async function mapProviderGrant(provider: ObjectivesProvider, id: number, job: ProviderGrant): Promise<void> {
+  async function mapProviderGrant(provider: ObjectivesProvider, id: number, job: ProviderGrant): Promise<boolean> {
     const { target, endpoint, op_id, spend } = job
     if (!core.objProviderGrantLive(job)) return core.objProviderGrantDone(id, job)
     if (target !== providerTarget || !objServed) throw new RelayError("unavailable", "waiting for the original provider")
@@ -2383,7 +2407,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           core.objProviderGrantDone(id, job)
           core.objJobAdd("obj_grant_map", { ...spend, ...job.legacy, endpoint, client_id: `grant:${endpoint}` }, 0)
         })
-        return
+        return false
       }
       job.home = home
       core.objProviderGrantSave(id, job)
@@ -2393,15 +2417,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       const answer = (await provider.call(OBJ_SYSTEM, "provider_grant_map", { home: job.home, op_id, endpoint, ...spend })) as {
         mapping: ProviderGrant["mapping"] | null
       }
-      if (closing) return
+      if (closing) return false
       if (answer?.mapping === undefined) throw new RelayError("unavailable", "invalid grant answer")
       if (!answer.mapping) return core.objProviderGrantDone(id, job)
       job.mapping = answer.mapping
       core.objProviderGrantSave(id, job)
     }
     if (!core.objProviderGrantLive(job)) return core.objProviderGrantDone(id, job)
-    const objective = await checkGrant(endpoint, job.mapping)
-    if (!closing) core.objProviderGrantDone(id, job, !!objective)
+    return checkGrant(endpoint, { mapped: job.mapping, finish: (objective) => core.objProviderGrantDone(id, job, !!objective) })
   }
 
   /** retries the provider jobs that are due */
@@ -2451,13 +2474,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           const message = String((job.payload as { message?: unknown }).message)
           if (asksRegistering.has(message) || core.objAskRegistering(message)) continue
         }
-        if (!idemCurrent(job.kind, job.payload as Record<string, unknown>)) {
-          core.objJobDone(job.id, false, job.attempts)
-          continue
-        }
         const payload = job.payload as Record<string, unknown>
-        const answer = await provider.call(OBJ_SYSTEM, job.kind, payload)
-        if (job.kind === "obj_grant_map" && typeof payload.endpoint === "string") await grantMapped(payload.endpoint, answer)
+        if (job.kind === "grant_recheck") {
+          if (typeof payload.endpoint === "string" && typeof payload.item === "string") await checkGrant(payload.endpoint, { item: payload.item, job: job.id })
+        } else if (idemCurrent(job.kind, payload)) {
+          const answer = await provider.call(OBJ_SYSTEM, job.kind, payload)
+          if (job.kind === "obj_grant_map" && typeof payload.endpoint === "string") await grantMapped(payload.endpoint, answer)
+        }
         if (!closing) core.objJobDone(job.id, false, job.attempts)
       } catch (error) {
         if (closing) return
@@ -2933,19 +2956,39 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
     if (frame.type !== "event" || !Array.isArray(frame.readers)) return
     const changes = frame.event?.changes as Record<string, { from: unknown; to: unknown }> | null
-    if (frame.event?.item && typeof changes?.agent?.from === "string") core.objClearObjective(frame.event.item, changes.agent.from)
+    const from = changes?.agent?.from
     const item = frame.event?.item
     let moved = !!(item && changes?.agent)
     const category = frame.item?.state_category
-    if (item && category) {
-      const closed = category === "completed" || category === "canceled" || !!frame.item?.archived_at
-      if (closed) core.objClearObjective(item, null)
-      if (closed !== (core.objState(`closed:${item}`) === "1")) {
-        core.objState(`closed:${item}`, closed ? "1" : "")
+    const closed = category === "completed" || category === "canceled" || !!frame.item?.archived_at
+    if (item && (category || closed)) {
+      const state = closed ? "1" : ""
+      if ((core.objState(`closed:${item}`) ?? "") !== state) {
+        core.objState(`closed:${item}`, state)
         moved = true
       }
     }
-    if (item && moved) core.objState(`rev:${item}`, String(Number(core.objState(`rev:${item}`) ?? 0) + 1))
+    if (item && moved) advanceGrantRevision(item)
+    if (item && (closed || typeof from === "string")) {
+      const mapped = db
+        .all<{ id: string }>(
+          `SELECT id FROM endpoints WHERE objective IS NOT NULL AND obj_spend IS NULL
+           AND json_extract(CASE WHEN json_valid(objective) THEN objective END, '$.item') = ?`,
+          item,
+        )
+        .filter(({ id }) => closed || id === from)
+      for (const { id } of mapped) {
+        db.all(
+          `DELETE FROM obj_host_jobs WHERE kind = 'grant_recheck'
+           AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.item') = ?
+           AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.endpoint') = ?`,
+          item,
+          id,
+        )
+        core.objJobAdd("grant_recheck", { item, endpoint: id }, 0)
+      }
+      if (mapped.length) void providerJobs()
+    }
     for (const c of connections) {
       if (!c.data.objWatch || c.data.closed) continue
       if (c.data.objWatch !== "all" && !c.data.objWatch.has(frame.space)) continue
