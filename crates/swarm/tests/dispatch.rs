@@ -699,7 +699,7 @@ fn a_permission_request_waits_for_the_operator_that_started_its_agent() {
     let started = until(&mut operator, |f| f["method"] == "started");
     assert_eq!(
         started["params"],
-        json!({"endpoint": {"id": bound["endpoint"]["id"], "address": "local/lead"}, "approvals": true})
+        json!({"endpoint": {"id": bound["endpoint"]["id"], "address": "local/lead"}, "placed": true, "approvals": true})
     );
     let mut solo = claim("solo", "solo", Value::Null);
     solo["claim"].as_object_mut().unwrap().remove("grant");
