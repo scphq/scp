@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { ObjectivesClient, PASS_GATE, PROTOCOL, sha256Hex, type SqlValue, type XContact } from "@scp-dev/core";
+import { ObjectivesClient, PASS_GATE, PROTOCOL, RelayCore, sha256Hex, type SqlValue, type XContact } from "@scp-dev/core";
 import { type AccountMember, type HubGrant, type HubRole, type HubSocket, RelayHub } from "@scp-dev/hub";
 import { type ProcessTarget, waitFor } from "../targets";
 import { type Frame, Wire } from "../wire";
@@ -21,6 +21,7 @@ function embedded(account: string, personal = false) {
   const dashboards = new Map<string, Dashboard>();
   const peers = new Map<string, { contact: XContact; hub: RelayHub }>();
   let since = Date.now();
+  let clockOffsetMs = 0;
   let hold = false;
   let pause: (() => Promise<void>) | undefined;
   function open() {
@@ -28,6 +29,7 @@ function embedded(account: string, personal = false) {
       sql: { all: <T>(query: string, ...args: SqlValue[]) => db.query(query).all(...args) as T[] },
       transaction: (run) => db.transaction(run)(),
       hash: sha256Hex,
+      now: () => Date.now() + clockOffsetMs,
       sockets: () => [...live],
       save: () => {},
       hostWriteFails: marker,
@@ -86,6 +88,7 @@ function embedded(account: string, personal = false) {
       peers.set(peer, { hub: remote, contact: { peerId: peer, peerHandle: peer, dir: "both", limits: null, allow: [{ machine: "*", sel: "tree:root" }] } });
     },
     holdDashboard(value: boolean) {
+      if (hold && !value) clockOffsetMs += RelayCore.OBJ_RETRY_MS;
       hold = value;
     },
     pauseDirectory() {
