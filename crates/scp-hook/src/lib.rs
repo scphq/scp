@@ -1064,13 +1064,7 @@ fn permission_rpc(
     };
     rpc.send(&json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":"scp/1","capabilities":["local_addresses"],"observe":true}}))?;
     let hello = rpc.response(1, false)?;
-    let serves = |name: &str| {
-        hello["capabilities"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|c| c == name))
-    };
-    // the hello counts only when it came, was decoded and checked within the reach
-    if !serves("hook") || !serves("approvals") || now() >= rpc.deadline.ends() {
+    if !reached(&hello, &rpc.deadline) {
         return Ok(());
     }
     rpc.deadline = deadline.clone();
@@ -1081,6 +1075,16 @@ fn permission_rpc(
     };
     rpc.send(&frame)?;
     deliver(rpc, deadline)
+}
+
+/// whether a broker that serves hooks and approvals answered `hello` within `reach`: decoded and checked before it ran out
+fn reached(hello: &Value, reach: &Deadline) -> bool {
+    let serves = |name: &str| {
+        hello["capabilities"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c == name))
+    };
+    serves("hook") && serves("approvals") && now() < reach.ends()
 }
 
 /// prints the `hook` result and confirms what was printed
@@ -1177,6 +1181,45 @@ mod tests {
             rpc.response(2, true).is_ok(),
             "the hook result may take the time it asks for"
         );
+    }
+
+    #[test]
+    fn a_hello_counts_only_when_it_was_checked_within_the_reach() {
+        let hello = json!({"capabilities": ["hook", "approvals"]});
+        assert!(reached(&hello, &Deadline::new(now() + 1_000, false)));
+        assert!(
+            !reached(&hello, &Deadline::new(now(), false)),
+            "checked once the reach ran out"
+        );
+        let hook_only = json!({"capabilities": ["hook"]});
+        assert!(!reached(&hook_only, &Deadline::new(now() + 1_000, false)));
+    }
+
+    extern "C" fn nothing(_: libc::c_int) {}
+
+    #[test]
+    fn a_read_a_signal_interrupts_is_tried_again() {
+        // a handler without SA_RESTART, so that the signal interrupts the blocked receive
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+            libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut());
+        }
+        let line = frame(json!({"jsonrpc": "2.0", "id": 1, "result": {"capabilities": ["hook"]}}));
+        let mut rpc = scripted(2_000, move |mut broker| {
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = broker.write_all(&line);
+        });
+        let reader = unsafe { libc::pthread_self() } as usize;
+        let interrupt = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            unsafe { libc::pthread_kill(reader as libc::pthread_t, libc::SIGUSR2) };
+        });
+        assert!(
+            rpc.response(1, false).is_ok(),
+            "the interrupted read went on"
+        );
+        interrupt.join().unwrap();
     }
 
     /// a request whose line is `size` bytes, newline included
