@@ -66,15 +66,24 @@ export function resumable(command: string[]): Resumable | undefined {
   return name === "codex" || name === "agy" || name === "grok" || name === "muse" || name === "kimi" ? name : undefined
 }
 
-/** a headless agy, grok or kimi command (a prompt flag, no `--`) as its launch reads it, with the words before its arguments */
-function headless(harness: "agy" | "grok" | "kimi", command: string[], uuid?: () => string) {
+function parsedLaunch(harness: "agy" | "grok" | "kimi", command: string[], uuid?: () => string) {
   const at = programAt(command)
   try {
     const launch = resumeLaunch(harness, ["--", ...command.slice(at + 1)], {}, uuid)
-    return launch.first && !launch.base.includes("--") ? { prefix: command.slice(0, at + 1), launch } : undefined
+    const worktree = harness === "kimi" && launch.opening.some((flag, i) => i % 2 === 0 && (flag === "-w" || flag === "--worktree"))
+    return { prefix: command.slice(0, at + 1), launch, worktree }
   } catch {
     return undefined
   }
+}
+
+export function kimiWorktree(command: string[]): boolean {
+  return resumable(command) === "kimi" && parsedLaunch("kimi", command)?.worktree === true
+}
+
+function headless(harness: "agy" | "grok" | "kimi", command: string[], uuid?: () => string) {
+  const found = parsedLaunch(harness, command, uuid)
+  return found?.launch.first && !found.launch.base.includes("--") && !found.worktree ? found : undefined
 }
 
 /**
@@ -95,7 +104,11 @@ export function firstRun(command: string[], uuid: () => string = randomUUID): { 
  */
 export function resumeSession(command: string[], session: string | null | undefined): string | undefined {
   const harness = resumable(command)
-  if (harness === "agy" || harness === "kimi") session ??= headless(harness, command)?.launch.id
+  if (harness === "kimi") {
+    const found = headless(harness, command)
+    if (!found) return undefined
+    session ??= found.launch.id
+  } else if (harness === "agy") session ??= headless(harness, command)?.launch.id
   return session && SESSION.test(session) ? session : undefined
 }
 

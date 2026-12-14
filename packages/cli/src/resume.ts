@@ -76,7 +76,8 @@ export const KIMI_HELP = `${CLI_NAME} kimi [--name N | --as N] [--root] [--under
   runs kimi headless with wake on. A -p prompt starts the first turn. Without one, the first message
   starts it. New messages start a resumed turn (kimi -S <id> -p <message>), including for a kimi -p
   worker held or revived by ${CLI_NAME} spawn. They never arrive through a held stop because print mode does
-  not continue after a denied stop. Kimi assigns each new session an id. Only the opening turn takes
+  not continue after a denied stop. A kimi worker started by ${CLI_NAME} spawn with -w/--worktree runs once.
+  Kimi assigns each new session an id. Under ${CLI_NAME} kimi, only the opening turn takes
   --agent, --agent-file, --environment, --environment-cwd and -w/--worktree. ${CLI_NAME} kimi refuses them with
   a session id. It also refuses -c, --continue and -C because they continue the directory's latest session.
   Use -S <id> to choose the session to resume. Each of -S, --session, -r and --resume requires an id.

@@ -358,6 +358,17 @@ test("a grok -p worker is durable: its ref leaves out the allow rules launch add
   await f.lead.request("spawn_end", { endpoint: "hg" })
 })
 
+test("a kimi worktree worker runs once and tells its spawner why it cannot resume", async () => {
+  const f = await fixture()
+  const runner = f.spawn("--idle", "60", "--name", "kw", "--", "kimi", "-w", "wt1", "-p", "hi")
+  expect((await f.next("kw")).body.text).toBe(
+    "worker local/kw finished (exit 0)\n\nturn done\n\nnot resumable: with -w/--worktree, Kimi runs its hooks in a different directory from the spawn runner",
+  )
+  await waitFor(() => !alive(runner), 10_000, "the worktree runner to exit")
+  expect(await f.view("kw")).toMatchObject({ wake: null, presence: "offline", status: { state: "done" } })
+  expect(f.turns()).toEqual([{ args: ["-w", "wt1", "-p", "hi"], address: "local/kw" }])
+})
+
 test("a durable kimi -p worker resumes the session its hook reported when a message wakes it", async () => {
   const f = await fixture()
   const runner = f.spawn("--durable", "--idle", "2", "--name", "kd", "--", "kimi", "-m", "opus", "-p", "remember HERON")

@@ -107,6 +107,7 @@ pub struct ResumeWords {
     pub base: Vec<String>,
     /// the conversation to resume, when known before a turn ran
     pub id: Option<String>,
+    worktree: bool,
 }
 
 fn given(word: &str, flag: &str) -> bool {
@@ -131,6 +132,20 @@ pub fn resume_words(
     rest: &[String],
     uuid: impl FnOnce() -> String,
 ) -> Option<ResumeWords> {
+    parsed_launch(harness, rest, uuid).filter(|words| !words.worktree)
+}
+
+pub(super) fn kimi_worktree(command: &[String]) -> bool {
+    resumable(command) == Some("kimi")
+        && parsed_launch("kimi", &command[program_at(command) + 1..], random_uuid)
+            .is_some_and(|words| words.worktree)
+}
+
+fn parsed_launch(
+    harness: &str,
+    rest: &[String],
+    uuid: impl FnOnce() -> String,
+) -> Option<ResumeWords> {
     let spec = match harness {
         "agy" => &AGY,
         "kimi" => &KIMI,
@@ -143,6 +158,7 @@ pub fn resume_words(
     let mut ids: Vec<(&str, String)> = Vec::new();
     let mut prompt = false;
     let mut opened = false;
+    let mut worktree = false;
     let mut j = 0;
     while j < rest.len() {
         let arg = &rest[j];
@@ -169,6 +185,7 @@ pub fn resume_words(
             prompt = true;
         } else if spec.opens.contains(&valued) {
             opened = true;
+            worktree |= matches!(valued, "-w" | "--worktree");
         } else {
             if harness == "kimi" && (value.is_empty() || value.starts_with('-')) {
                 return None;
@@ -189,6 +206,7 @@ pub fn resume_words(
             first: prompt.then(|| rest.to_vec()),
             base,
             id,
+            worktree,
         });
     }
     let chosen = id_of("-r")
@@ -209,6 +227,7 @@ pub fn resume_words(
         first,
         base,
         id: Some(id),
+        worktree,
     })
 }
 
@@ -252,9 +271,11 @@ pub fn first_run(
 /// in, grok's and muse's the one it was given
 pub fn resume_session(command: &[String], session: Option<&str>) -> Option<String> {
     let session = match (session, resumable(command)) {
-        (None, Some(harness @ ("agy" | "kimi"))) => {
-            headless(harness, command, random_uuid).and_then(|(_, w)| w.id)
+        (session, Some("kimi")) => {
+            let (_, words) = headless("kimi", command, random_uuid)?;
+            session.map(str::to_owned).or(words.id)
         }
+        (None, Some("agy")) => headless("agy", command, random_uuid).and_then(|(_, w)| w.id),
         (session, _) => session.map(str::to_owned),
     };
     session.filter(|s| session_shaped(s))
