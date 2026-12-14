@@ -20,6 +20,9 @@
             "local",
             "org"
           ]
+        },
+        "reviews": {
+          "type": "boolean"
         }
       },
       "required": [
@@ -28,16 +31,7 @@
       "additionalProperties": false
     },
     "Result": {
-      "type": "object",
-      "properties": {
-        "item": {
-          "$ref": "../types.schema.json#/$defs/ObjItemView"
-        }
-      },
-      "required": [
-        "item"
-      ],
-      "additionalProperties": true
+      "$ref": "../types.schema.json#/$defs/ObjContext"
     }
   }
 }

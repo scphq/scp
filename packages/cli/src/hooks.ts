@@ -24,6 +24,7 @@ import {
 } from "@scp-dev/core"
 import {
   BrokerUnavailable,
+  readProcessKey,
   type ConnectRetry,
   connectBroker,
   type HelloResult,
@@ -241,7 +242,7 @@ function peekTurn(event: HookEvent, named: string, payload: Json): { role: "user
   return { role, text }
 }
 
-export interface HookOptions extends Pick<IdentityInput, "startOf" | "psTable" | "inferHarness" | "stateDir"> {
+export interface HookOptions extends Pick<IdentityInput, "readProcessKey" | "startOf" | "psTable" | "inferHarness" | "stateDir"> {
   env: Env
   cwd: string
   stdin: AsyncIterable<string | Uint8Array>
@@ -745,6 +746,7 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
           ? {}
           : { inferHarness: (at: number) => harnessAt(at, (options.psTable ?? psTable)() ?? new Map(), options.env) }),
       startOf: () => started,
+      ...(!sub && options.readProcessKey ? { readProcessKey: options.readProcessKey } : {}),
       psTable: options.psTable ?? psTable,
     })
   let claim = identify("dark" in keyed ? undefined : keyed.handle)
@@ -771,7 +773,10 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   }
   const inject = takes && !event.agent && (stop || injectsAt(format, event.kind)) && (options.remaining?.() ?? Number.POSITIVE_INFINITY) >= INJECT_MIN_MS
   try {
-    const posted: Promise<unknown>[] = [client.hello({ transient: true, claim })]
+    const binding = client.hello({ transient: true, claim })
+    // A strict older broker may need a second hello before it can accept events.
+    if (claim.process_key !== undefined && !(await binding.catch(() => undefined))) return
+    const posted: Promise<unknown>[] = [binding]
     const every = tldrEvery(options.env)
     const prompted =
       event.kind === "prompt" && named === "userpromptsubmit" ? client.request<{ tldr?: boolean }>("prompted", every ? { tldr_every: every } : {}) : undefined
@@ -908,6 +913,7 @@ async function wakeHook(harnessArg: string | undefined, payload: Json, waitS: nu
         ? {}
         : { inferHarness: (at: number) => harnessAt(at, psTable() ?? new Map(), options.env) }),
     startOf: () => started,
+    ...(options.readProcessKey ? { readProcessKey: options.readProcessKey } : {}),
     psTable,
   })
   const claim = joinsOnly(options.env, hookFormat(identity.harness, harness), () => psTable()?.get(pid)?.args) ? { ...identity, join_only: true } : identity
@@ -1151,6 +1157,7 @@ export async function relayHookCommand(args: string[], startDaemon: (dir: string
     else
       print(
         await runHook(args, {
+          ...(process.platform === "linux" ? { readProcessKey: (pid: number) => readProcessKey(pid, ends - Date.now()) } : {}),
           env: process.env,
           cwd: safeCwd(),
           stdin: Readable.from([stdin]),

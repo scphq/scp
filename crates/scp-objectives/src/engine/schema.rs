@@ -50,6 +50,8 @@ pub const OBJ_SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS obj_terms (space TEXT NOT NULL, term TEXT NOT NULL, item TEXT NOT NULL, title INTEGER NOT NULL, PRIMARY KEY (space, term, item))",
     "CREATE INDEX IF NOT EXISTS obj_terms_item ON obj_terms (item)",
     "CREATE TABLE IF NOT EXISTS obj_idem (caller TEXT NOT NULL, client_id TEXT NOT NULL, payload_hash TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (caller, client_id))",
+    "CREATE TABLE IF NOT EXISTS obj_grant_receipts (scope TEXT NOT NULL, op_id TEXT NOT NULL, inputs TEXT NOT NULL, answer TEXT NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY (scope, op_id))",
+    "CREATE INDEX IF NOT EXISTS obj_grant_expiry ON obj_grant_receipts (expires_at)",
     "CREATE TABLE IF NOT EXISTS obj_wakes (item TEXT NOT NULL, at INTEGER NOT NULL, by TEXT NOT NULL, reason TEXT NOT NULL, outcome TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS obj_wakes_item ON obj_wakes (item, at)",
     "CREATE INDEX IF NOT EXISTS obj_wakes_by ON obj_wakes (by, at)",

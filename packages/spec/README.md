@@ -1,6 +1,6 @@
 # @scp-dev/spec
 
-The Swarm Communication Protocol specification, version `scp/1`.
+The Swarm Communication Protocol specification, version 2. The wire protocol string is `scp/1`.
 
 [SPEC.md](SPEC.md) is the source of truth for the wire format, addressing and semantics. It is rendered at [scp.dev/spec](https://scp.dev/spec).
 

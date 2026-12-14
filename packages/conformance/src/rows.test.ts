@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { wholeSecondBefore } from "./clock";
 import { enabled, ProcessTarget, type Target, targetNames, waitFor } from "./targets";
 import { Wire } from "./wire";
 
@@ -88,7 +89,7 @@ describe.each(targetNames)("%s hub rows", (name) => {
 
   test("a mirrored timestamp is an RFC 3339 date-time, and anything else is none", async () => {
     await fixture(target, async ({ account, bridge }) => {
-      const at = Date.now() - 2 * HOUR - (Date.now() % 1000);
+      const at = wholeSecondBefore(2 * HOUR);
       const iso = new Date(at).toISOString();
       const pad = (n: number) => String(n).padStart(2, "0");
       const shifted = new Date(at + 2 * HOUR).toISOString().slice(0, 19);

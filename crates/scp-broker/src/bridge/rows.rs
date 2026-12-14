@@ -1594,22 +1594,48 @@ impl Core {
         Ok(out)
     }
 
-    /// the local rows the bridge may mirror, oldest first, with their views; without `historic`, an agent idle for over a day only while its session is live
+    /// whether this broker keeps inactive agents past the wakeable day
+    pub(super) fn extended_history(&self) -> bool {
+        self.limits
+            .get("historicAfterS")
+            .is_none_or(|s| s > LIMITS.list_offline_within_s)
+    }
+
+    /// the local rows the bridge may mirror, oldest first, including the wakeable day
     pub async fn local_rows(&self, historic: bool) -> Result<Vec<(Row, Value)>, RpcError> {
+        let since = match self.limits.get("historicAfterS") {
+            Some(seconds) if !historic => {
+                let ms = i64::try_from(seconds.saturating_mul(1000)).unwrap_or(i64::MAX);
+                now_ms().saturating_sub(ms.max(super::link::WAKEABLE_MIRROR_MS))
+            }
+            _ => i64::MIN,
+        };
+        self.local_rows_since(since).await
+    }
+
+    pub(super) async fn mirror_rows(&self, day_only: bool) -> Result<Vec<(Row, Value)>, RpcError> {
+        if day_only {
+            self.local_rows_since(now_ms() - super::link::WAKEABLE_MIRROR_MS)
+                .await
+        } else {
+            self.local_rows(false).await
+        }
+    }
+
+    async fn local_rows_since(&self, since: i64) -> Result<Vec<(Row, Value)>, RpcError> {
         let rows = self
             .rows_by_id(
-                &format!("SELECT id FROM endpoints WHERE remote IS NULL AND kind != 'system' AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_' AND (? OR kind != 'agent' OR {} >= ? OR COALESCE(connections,0) > 0 OR COALESCE(wakers,0) > 0) ORDER BY created_at, id", crate::views::ACTIVE_SQL),
-                &[SqlValue::Int(i64::from(historic)), SqlValue::Int(now_ms() - 86_400_000)],
+                &format!("SELECT id FROM endpoints WHERE remote IS NULL AND kind != 'system' AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_' AND (kind != 'agent' OR {} >= ? OR COALESCE(connections,0) > 0 OR COALESCE(wakers,0) > 0) ORDER BY created_at, id", crate::views::ACTIVE_SQL),
+                &[SqlValue::Int(since)],
             )
             .await?;
         let mut out = Vec::new();
         for row in rows {
             let row = std::sync::Arc::unwrap_or_clone(row);
             let view = self.view(&row).await?;
-            if !historic
-                && view["kind"] == "agent"
+            if view["kind"] == "agent"
                 && !matches!(view["presence"].as_str(), Some("online" | "idle"))
-                && parse_time(view.get("active_at")).is_some_and(|at| at < now_ms() - 86_400_000)
+                && parse_time(view.get("active_at")).is_some_and(|at| at < since)
             {
                 continue;
             }
