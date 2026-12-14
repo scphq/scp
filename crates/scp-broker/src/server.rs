@@ -249,9 +249,7 @@ impl Broker {
             }
             Err(_) => log(&format!(
                 "relay broker: the core stayed busy at shutdown ({}); stopping without it",
-                holder
-                    .last()
-                    .map_or_else(|| "unknown".into(), |(name, _)| name)
+                shutdown_holder(&holder)
             )),
         }
         stop_waiters.notify_waiters();
@@ -339,7 +337,15 @@ async fn chores(core: SharedCore, mut stopping: watch::Receiver<bool>) {
     }
 }
 
-/// Sample without joining the mutex queue. A handoff can end a hold without a free tick.
+fn shutdown_holder(holder: &Holder) -> String {
+    match holder.last() {
+        Some((name, at)) => format!("{name}, {} s ago", at.elapsed().as_secs()),
+        None => "unknown".into(),
+    }
+}
+
+/// Sample without joining the mutex queue. A handoff to an unnamed holder between samples
+/// can extend the measured duration past the last recorded holder's release.
 async fn watchdog(
     core: SharedCore,
     holder: Arc<Holder>,
@@ -364,7 +370,7 @@ async fn watchdog(
                 holder
                     .last()
                     .filter(|(_, at)| *at >= free)
-                    .unwrap_or_else(|| ("unknown".into(), free)),
+                    .unwrap_or_else(|| ("an unknown holder".into(), free)),
             )
         };
         if warned == current {
@@ -372,8 +378,13 @@ async fn watchdog(
         }
         if let Some((name, at)) = warned.take() {
             let end = current.as_ref().map_or(now, |(_, next)| *next);
+            let event = if current.is_some() {
+                "changed hands"
+            } else {
+                "is free again"
+            };
             report(&format!(
-                "relay broker: {name} released the core after {} ms",
+                "relay broker: the core {event} after {} ms (last taken by {name})",
                 end.saturating_duration_since(at).as_millis()
             ));
         }
@@ -381,7 +392,7 @@ async fn watchdog(
             && now.saturating_duration_since(at) >= CORE_HELD_WARN
         {
             report(&format!(
-                "relay broker: {name} has held the core for {} s; every request waits behind it",
+                "relay broker: the core has been held for {} s, last taken by {name}; every request waits behind it",
                 CORE_HELD_WARN.as_secs()
             ));
             warned = Some((name, at));
@@ -1051,7 +1062,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watchdog_names_a_slow_holder_once_and_reports_its_total_on_handoff() {
+    async fn watchdog_reports_the_last_named_holder_across_an_unnamed_handoff() {
         let dir = std::env::temp_dir().join(format!("scp-watch-{:016x}", rand::random::<u64>()));
         tokio::fs::create_dir(&dir).await.expect("directory");
         let paths = Paths::new(dir.clone());
@@ -1073,19 +1084,34 @@ mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(2100)).await;
         let warning = lines.try_recv().expect("warning at two seconds");
-        assert!(warning.contains("bridge:snapshot has held the core for 2 s"));
+        assert!(warning.contains("the core has been held for 2 s, last taken by bridge:snapshot"));
+        assert_eq!(shutdown_holder(&guard.state.holder), "bridge:snapshot, 2 s ago");
+        drop(guard);
+        let unnamed = core.lock().await;
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(lines.try_recv().is_err());
-        drop(guard);
+        drop(unnamed);
         let next = core.named("sweep").await;
         let elapsed = start.elapsed().as_millis();
         tokio::time::sleep(Duration::from_millis(200)).await;
         let released = lines.try_recv().expect("end of hold");
         assert_eq!(
             released,
-            format!("relay broker: bridge:snapshot released the core after {elapsed} ms")
+            format!(
+                "relay broker: the core changed hands after {elapsed} ms (last taken by bridge:snapshot)"
+            )
         );
         drop(next);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let unnamed = core.lock().await;
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        let warning = lines.try_recv().expect("unnamed hold");
+        assert!(warning.contains("last taken by an unknown holder"));
+        drop(unnamed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let free = lines.try_recv().expect("free sample");
+        assert!(free.contains("the core is free again after"));
+        assert!(free.ends_with("(last taken by an unknown holder)"));
         stop.send(true).unwrap();
         monitor.await.unwrap();
         tokio::time::resume();
@@ -1294,6 +1320,8 @@ mod tests {
                 .await
                 .expect("replica")
                 .expect("a free reader");
+            assert!(Arc::ptr_eq(&core.state.hooks, &replica.state.hooks));
+            assert!(Arc::ptr_eq(&core.state.holder, &replica.state.holder));
             (conn, locked, replica)
         };
         let mut late = open();

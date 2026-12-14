@@ -1472,6 +1472,83 @@
         "  local/w_1 waiting: \"review\""
       ],
       "quotes": true
+    },
+    {
+      "snapshot": {
+        "endpoints": [],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "late": 3,
+            "abandoned": 1
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "hooks: 3 answered late, 1 abandoned since start",
+        "",
+        "agents: 0 online, 0 idle, 0 offline"
+      ],
+      "quotes": false
+    },
+    {
+      "snapshot": {
+        "endpoints": [],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "late": 0,
+            "abandoned": 0
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "",
+        "agents: 0 online, 0 idle, 0 offline"
+      ],
+      "quotes": false
+    },
+    {
+      "snapshot": {
+        "endpoints": [],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "abandoned": " 2 "
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "hooks: 0 answered late, 2 abandoned since start",
+        "",
+        "agents: 0 online, 0 idle, 0 offline"
+      ],
+      "quotes": false
+    },
+    {
+      "snapshot": {
+        "endpoints": [],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "late": "0",
+            "abandoned": -1
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "",
+        "agents: 0 online, 0 idle, 0 offline"
+      ],
+      "quotes": false
     }
   ],
   "events": [

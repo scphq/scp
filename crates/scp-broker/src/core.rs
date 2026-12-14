@@ -878,8 +878,8 @@ impl Core {
         }
     }
 
-    /// A core that reads what this one holds now, for `conn`, over a pinned read of the store: it shares no state with this one and
-    /// cannot write. `None` when the store has no free reader or no tracked endpoint table.
+    /// A read-only core for `conn` over a pinned store snapshot. Broker diagnostics stay live.
+    /// `None` when the store has no free reader or no tracked endpoint table.
     pub async fn replica(&self, conn: ConnectionId) -> Result<Option<Self>, RpcError> {
         let Some(store) = self.store.pinned().await? else {
             return Ok(None);
@@ -892,6 +892,8 @@ impl Core {
             return Ok(None);
         };
         let mut state = State::default();
+        state.hooks = self.state.hooks.clone();
+        state.holder = self.state.holder.clone();
         if let Some(connection) = self.state.connections.get(&conn) {
             state.connections.insert(conn, connection.clone());
         }

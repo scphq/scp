@@ -286,7 +286,9 @@ export function startBridge(options: BridgeOptions): Bridge {
   const writeLog = hooks.log ?? console.error
   const log = (message: string) => {
     const at = new Date().toISOString()
-    for (const line of message.split(/\r?\n/)) writeLog(`${at} ${line}`)
+    const lines = message.split(/\r?\n/)
+    if (lines.at(-1) === "") lines.pop()
+    for (const line of lines) writeLog(`${at} ${line}`)
   }
 
   let token = options.token

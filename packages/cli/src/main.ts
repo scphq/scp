@@ -1894,7 +1894,11 @@ export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: b
       `you: ${me.address} (${me.kind}${me.harness ? `, ${me.harness}` : ""}) ${presenceText(me)}${me.title ? ` ${quoted(me.title)}` : ""}${me.kind === "human" ? "" : `, status ${me.status ? statusText(me.status) : "-"}`}`,
     )
   const hooks = snapshot.broker?.hooks
-  if (hooks && (hooks.late || hooks.abandoned)) out(`hooks: ${hooks.late} answered late, ${hooks.abandoned} abandoned since start`)
+  if (hooks) {
+    const late = Number(hooks.late ?? 0)
+    const abandoned = Number(hooks.abandoned ?? 0)
+    if (late > 0 || abandoned > 0) out(`hooks: ${late} answered late, ${abandoned} abandoned since start`)
+  }
   const agents = snapshot.endpoints.filter((e) => e.kind !== "human")
   const count = (presence: string) => agents.filter((e) => e.presence === presence).length
   out()
