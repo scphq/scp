@@ -288,6 +288,64 @@ brokerSuite("broker lineage", (start) => {
     expect((await sub(broker)).hello.endpoint).toMatchObject({ id: shell.id, status: { state: "waiting", note: "from shell" } });
   });
 
+  test("a stopped subagent wakes its root's waker once and keeps the confirmed message unread", async () => {
+    const broker = await start();
+    const lead = await broker.agent("lead", "claude-code", {}, claim(1));
+    await lead.request("wake", { via: "channels" });
+    const id = "aceb553c19f223c70";
+    const child = await sub(broker, id);
+    const { address } = child.hello.endpoint!;
+    await child.request("status", { state: "done" });
+    const peer = await broker.agent("peer");
+    await (await broker.human()).request("rules_set", { endpoint: "peer", out: ["*"] });
+
+    const waiting = lead.request<{ messages: { seq: number }[]; hold: string }>("inbox", { offer: true, wait_s: 5 });
+    await Bun.sleep(50);
+    const started = Date.now();
+    const sent = await peer.request<{ id: string }>("send", { to: address, body: "one more thing" });
+    const { messages, hold } = await waiting;
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({ id: sent.id, body: { text: "one more thing" }, for: { address, subagent: id } });
+    expect(messages[0]).not.toHaveProperty("relation");
+    expect(messages[0]).not.toHaveProperty("parent_key");
+    expect(hold).toBeString();
+    const seqs = [messages[0]!.seq];
+    expect(await lead.request("injected", { seqs, hold })).toMatchObject({ injected: 1 });
+    expect(await lead.request("inbox", { offer: true })).toMatchObject({ messages: [], hold: null });
+    expect(await lead.request("ack", { seqs })).toEqual({ acked: 0 });
+    expect(await peer.request("receipts", { id: sent.id })).toMatchObject({ recipients: [{ address, shown_at: expect.any(String), read_at: null }] });
+    expect(await child.request("inject")).toMatchObject({ messages: [], unread: 1 });
+    const lineage = [key(40), key(1)];
+    const shell = await broker.agent("lead-explore-aceb", "cli", { self: lineage, brief: true }, { exact: true, lineage });
+    expect(shell.id).toBe(child.hello.endpoint!.id);
+    expect(await shell.request("inbox")).toMatchObject({ messages: [{ id: sent.id, seq: seqs[0] }] });
+    expect(await shell.request("ack", { seqs })).toEqual({ acked: 1 });
+  });
+
+  test("only the root's waker is offered subagent mail and only once the subagent stops", async () => {
+    const broker = await start();
+    const lead = await broker.agent("lead", "claude-code", {}, claim(1));
+    await lead.request("wake", { via: "channels" });
+    const other = await broker.agent("lead", "claude-code", { self: [key(1)] }, { ...claim(1), exact: true });
+    expect(other.id).toBe(lead.id);
+    const peer = await broker.agent("peer", "claude-code", {}, claim(2));
+    await peer.request("wake", { via: "channels" });
+    const hook = await broker.hook({ handle: "lead", ...claim(1) });
+    const child = await sub(broker);
+    const { address } = child.hello.endpoint!;
+    await child.request("status", { state: "working" });
+    await lead.request("send", { to: address, body: "follow up" });
+    expect(await lead.request("inbox", { offer: true })).toMatchObject({ messages: [] });
+    await child.request("status", { state: "done" });
+    expect(await other.request("inbox", { offer: true })).toMatchObject({ messages: [] });
+    expect(await peer.request("inbox", { offer: true })).toMatchObject({ messages: [] });
+    expect(await hook.request("inject")).toMatchObject({ messages: [], unread: 0 });
+    const { messages } = await lead.request<{ messages: unknown[] }>("inbox", { offer: true });
+    expect(messages).toMatchObject([{ body: { text: "follow up" }, for: { address } }]);
+    expect(messages[0]).not.toHaveProperty("relation");
+  });
+
   test("pending subagent titles apply on creation and explicit titles win", async () => {
     const broker = await start();
     const lead = await broker.agent("lead", "claude-code", {}, claim(1));
