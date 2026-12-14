@@ -116,6 +116,45 @@ pub enum MyAgents {
     Some(Vec<String>),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReviewPrincipal {
+    pub view: ObjPrincipalView,
+    pub steward: bool,
+    pub retired: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewPlacement {
+    pub depth: Option<u32>,
+    pub parent_ep: Option<String>,
+    pub parent_addr: Option<String>,
+    pub complete: bool,
+    /// Known endpoint ids through both parent forms, nearest first, even on an incomplete path.
+    pub ancestors: Vec<String>,
+}
+
+/// Owned directory read barrier, acquired before the engine gate and held through SQL commit.
+pub trait ReviewPin: Send + Sync {}
+
+/// All lookups use the pinned directory. Unknown bindings are distinct from failed lookups.
+/// Directory writers take the exclusive barrier and reconcile each change in their transaction.
+#[async_trait]
+pub trait ReviewHost: Send + Sync {
+    async fn pin(&self) -> super::Res<Box<dyn ReviewPin>>;
+    fn identity_revision(&self) -> super::Res<u64>;
+    async fn controller(&self, principal: &str) -> super::Res<Option<String>>;
+    async fn resolve_home(&self, caller: &ObjCaller, input: &str) -> super::Res<Option<String>>;
+    async fn principal_facts(&self, id: &str) -> super::Res<Option<ReviewPrincipal>>;
+    async fn placement(&self, endpoint: &str) -> super::Res<ReviewPlacement>;
+    async fn authority(&self, a: &str, b: &str) -> super::Res<bool>;
+    /// None requires a full pass over outstanding rounds.
+    async fn descendants(&self, changed: &[String]) -> super::Res<Option<Vec<String>>>;
+    async fn human_count(&self) -> super::Res<usize>;
+    /// True for enlisted work, false for a checked refusal. An error aborts the transaction.
+    async fn deliver_status(&self, one_recipient: ObjDelivery) -> super::Res<bool>;
+    async fn request_wake(&self, request: ObjRequest) -> super::Res<bool>;
+}
+
 /// What an engine needs from the broker or hub around it. Calls made while the engine holds a transaction run on the engine's
 /// task, so a host whose store routes by task (like the broker's) reads within that transaction.
 ///
@@ -125,6 +164,19 @@ pub enum MyAgents {
 /// run after commit with the engine gate released and may call the engine again.
 #[async_trait]
 pub trait ObjHost: Send + Sync {
+    fn review_host(&self) -> Option<&dyn ReviewHost> {
+        None
+    }
+    fn serve_reviews(&self) -> bool {
+        false
+    }
+    fn sqlite_review_guards(&self) -> bool {
+        false
+    }
+    #[doc(hidden)]
+    fn test_only_unguarded_postgres_reviews(&self) -> bool {
+        false
+    }
     /// `local` on a broker, the org handle on a hub
     fn home(&self) -> String;
     /// whether an address's first segment names this home

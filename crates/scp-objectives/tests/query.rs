@@ -121,6 +121,79 @@ fn check_filter_matches_ts() {
 }
 
 #[test]
+fn review_filter_forms() {
+    let _guard = Guard;
+    for (text, tree) in [
+        (
+            "review:requested reviewer:me",
+            json!({"and": [{"field":"review","value":"requested"}, {"field":"reviewer","value":"me"}]}),
+        ),
+        (
+            "-review:approved,dismissed has:reviewer",
+            json!({"and": [
+                {"not":{"field":"review","op":"in","value":["approved","dismissed"]}},
+                {"field":"reviewer","op":"not_null"}
+            ]}),
+        ),
+        (
+            "review:none reviewer:null",
+            json!({"and":[{"field":"review","value":"none"}, {"field":"reviewer","value":null}]}),
+        ),
+        (
+            "reviewer:null,me,ep_peer",
+            json!({"field":"reviewer","op":"in","value":[null,"me","ep_peer"]}),
+        ),
+        (
+            "-has:reviewer",
+            json!({"not":{"field":"reviewer","op":"not_null"}}),
+        ),
+        (
+            "review:changes_requested",
+            json!({"field":"review","value":"changes_requested"}),
+        ),
+    ] {
+        let parsed = parse_obj_query(text).unwrap();
+        assert!(parsed.q.is_empty());
+        let filter = parsed.filter.unwrap();
+        assert_eq!(filter, check_filter(&tree, 64).unwrap(), "{text}");
+        assert_eq!(check_filter(&json!(filter), 64).unwrap(), filter);
+    }
+    for tree in [
+        json!({"field":"reviewer","op":"null"}),
+        json!({"field":"reviewer","op":"neq","value":null}),
+        json!({"field":"reviewer","op":"nin","value":["me",null]}),
+        json!({"field":"review","op":"neq","value":"none"}),
+        json!({"field":"review","op":"nin","value":["approved","requested"]}),
+    ] {
+        assert!(check_filter(&tree, 64).is_ok(), "{tree}");
+    }
+    for text in [
+        "review:pending",
+        "review:null",
+        "has:review",
+        "-reviewer:>me",
+        "reviewer:123",
+        "reviewer:\" \"",
+    ] {
+        assert!(parse_obj_query(text).is_err(), "{text}");
+    }
+    for tree in [
+        json!({"field":"review","op":"null"}),
+        json!({"field":"review","op":"not_null"}),
+        json!({"field":"review","op":"in","value":["none",null]}),
+        json!({"field":"review","value":"pending"}),
+        json!({"field":"reviewer"}),
+        json!({"field":"reviewer","value":"  "}),
+        json!({"field":"reviewer","op":"has","value":"me"}),
+        json!({"not":{"field":"reviewer","op":"lt","value":"me"}}),
+        json!({"or":[{"field":"reviewer","op":"nin","value":[false]}]}),
+    ] {
+        let err = check_filter(&tree, 64).unwrap_err();
+        assert_eq!(err.code.as_str(), "invalid_params", "{tree}");
+    }
+}
+
+#[test]
 fn terms_match_ts() {
     let _guard = Guard;
     for c in table("terms") {
@@ -337,7 +410,7 @@ fn small_helpers() {
     ] {
         assert!(!is_date(bad), "{bad:?}");
     }
-    assert_eq!(OBJ_FIELDS.len(), 31);
+    assert_eq!(OBJ_FIELDS.len(), 33);
     assert_eq!(SORT_FIELDS.len(), 9);
 }
 

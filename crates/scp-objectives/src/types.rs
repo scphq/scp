@@ -129,10 +129,35 @@ wire_enum!(ObjPresence, OBJ_PRESENCES { Online = "online", Idle = "idle", Offlin
 wire_enum!(ObjSortDir, OBJ_SORT_DIRS { Asc = "asc", Desc = "desc" });
 wire_enum!(ObjCycleStatus, OBJ_CYCLE_STATUSES { Upcoming = "upcoming", Current = "current", Past = "past" });
 wire_enum!(ObjDecisionReason, OBJ_DECISION_REASONS {
+    PeerReview = "peer_review",
     Review = "review",
     Blocked = "blocked",
     Mention = "mention",
     Unassigned = "unassigned",
+});
+wire_enum!(ObjReviewMode, OBJ_REVIEW_MODES { None = "none", Required = "required" });
+wire_enum!(ObjReviewerClass, OBJ_REVIEWER_CLASSES {
+    Human = "human",
+    Orchestrator = "orchestrator",
+    Either = "either",
+});
+wire_enum!(ObjReviewDecision, OBJ_REVIEW_DECISIONS {
+    Approved = "approved",
+    ChangesRequested = "changes_requested",
+});
+wire_enum!(ObjReviewState, OBJ_REVIEW_STATES {
+    Requested = "requested",
+    Approved = "approved",
+    ChangesRequested = "changes_requested",
+    Dismissed = "dismissed",
+});
+wire_enum!(ObjReviewDismissal, OBJ_REVIEW_DISMISSALS {
+    Replaced = "replaced",
+    MaterialChanged = "material_changed",
+    PolicyChanged = "policy_changed",
+    Ineligible = "ineligible",
+    Canceled = "canceled",
+    SpaceArchived = "space_archived",
 });
 wire_enum!(ObjAgentsEdit, OBJ_AGENTS_EDIT { Own = "own", All = "all" });
 wire_enum!(ObjMirrorDirection, OBJ_MIRROR_DIRECTIONS { In = "in", Out = "out", Both = "both" });
@@ -281,8 +306,74 @@ pub struct ObjCycleSettings {
     pub rollover: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ObjReviewPolicy {
+    #[default]
+    None,
+    Required {
+        reviewer: ObjReviewerClass,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_reviewer: Option<String>,
+    },
+}
+
+impl ObjReviewPolicy {
+    pub fn mode(&self) -> ObjReviewMode {
+        match self {
+            Self::None => ObjReviewMode::None,
+            Self::Required { .. } => ObjReviewMode::Required,
+        }
+    }
+
+    pub fn required(&self) -> bool {
+        matches!(self, Self::Required { .. })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjReview {
+    pub id: String,
+    pub item: String,
+    pub requested_by: String,
+    pub reviewer: String,
+    pub version: u64,
+    pub material: String,
+    pub generation: u64,
+    pub request_seq: u64,
+    pub requested_at: String,
+    pub request_note: Option<String>,
+    pub state: ObjReviewState,
+    pub decided_at: Option<String>,
+    pub decision: Option<ObjReviewDecision>,
+    pub comment: Option<String>,
+    pub dismissed_at: Option<String>,
+    pub dismissal: Option<ObjReviewDismissal>,
+    pub used_version: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjReviewLatest {
+    pub id: String,
+    pub reviewer: String,
+    pub requested_by: String,
+    pub version: u64,
+    pub material: String,
+    pub state: ObjReviewState,
+    pub used_version: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjReviewSummary {
+    pub mode: ObjReviewMode,
+    pub material: String,
+    pub latest: Option<ObjReviewLatest>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObjSpaceSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ObjReviewPolicy>,
     pub agents_edit: ObjAgentsEdit,
     pub notify_ancestors: bool,
     pub update_stale_days: u32,
@@ -301,6 +392,8 @@ pub struct ObjSpaceSettings {
 /// The settable subset of [`ObjSpaceSettings`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ObjSpaceSettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ObjReviewPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents_edit: Option<ObjAgentsEdit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -519,6 +612,8 @@ pub struct ObjItemView {
     pub version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_reason: Option<ObjDecisionReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ObjReviewSummary>,
     /// fields a method adds beside the view, such as `relation` in a context's related items
     #[serde(flatten)]
     pub extra: Map<String, Value>,

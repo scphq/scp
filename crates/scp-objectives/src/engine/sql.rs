@@ -216,6 +216,15 @@ pub trait ObjSql: Send + Sync {
     fn in_transaction(&self) -> Option<bool> {
         None
     }
+
+    /// Positive only after acquiring this home's writer, never in a read snapshot.
+    fn in_write_transaction(&self) -> Option<bool> {
+        None
+    }
+
+    fn supports_sqlite_review_guards(&self) -> bool {
+        false
+    }
 }
 
 /// A store whose statement failures are all storage failures, whatever error its implementation returns, so no failure of
@@ -256,6 +265,14 @@ impl ObjSql for Classified {
 
     fn in_transaction(&self) -> Option<bool> {
         self.0.in_transaction()
+    }
+
+    fn in_write_transaction(&self) -> Option<bool> {
+        self.0.in_write_transaction()
+    }
+
+    fn supports_sqlite_review_guards(&self) -> bool {
+        self.0.supports_sqlite_review_guards()
     }
 }
 

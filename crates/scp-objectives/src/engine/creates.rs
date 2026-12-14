@@ -26,6 +26,7 @@ pub(super) struct Created {
     pub external: Option<ExternalPlan>,
     cycle_day: Option<String>,
     rollup: Rollup,
+    added_to: Option<String>,
     subs: Vec<SqlValue>,
     pub quiet: bool,
     pub seq: i64,
@@ -241,7 +242,18 @@ impl Created {
         subscribers: &IndexSet<String>,
         batch: Option<&mut Creates>,
     ) -> Res<Self> {
+        let added_to = item.parent.clone().filter(|_| !space.review.required());
         let (op, rollup, quiet, seq) = if let Some(batch) = batch {
+            if let Some(parent) = &added_to {
+                let row = batch
+                    .parents
+                    .get_mut(parent)
+                    .ok_or_else(|| sql::storage("missing parent"))?;
+                row.child_epoch = row
+                    .child_epoch
+                    .checked_add(1)
+                    .ok_or_else(|| sql::storage("child epoch overflow"))?;
+            }
             (
                 batch.op,
                 Rollup::Totals(batch.bump(obj, &item).await?),
@@ -274,6 +286,7 @@ impl Created {
             external,
             cycle_day,
             rollup,
+            added_to,
             subs,
             quiet,
             seq,
@@ -286,6 +299,7 @@ impl Created {
 pub(super) async fn write(obj: &Objectives, rows: &[Created]) -> Res<()> {
     let mut spaces = IndexMap::new();
     let mut above = IndexMap::new();
+    let mut epochs = IndexMap::<&str, i64>::new();
     let mut items = Vec::new();
     let mut labels = Vec::new();
     let mut subs = Vec::new();
@@ -294,8 +308,11 @@ pub(super) async fn write(obj: &Objectives, rows: &[Created]) -> Res<()> {
         let item = &row.item;
         spaces.insert(&item.space, (item.number + 1, row.seq));
         if let Rollup::Totals(totals) = &row.rollup {
+            if let Some(parent) = &row.added_to {
+                *epochs.entry(parent).or_default() += 1;
+            }
             for (id, counters) in totals {
-                above.insert(id, *counters);
+                above.insert(id.as_str(), *counters);
             }
         }
         items.push(item);
@@ -334,7 +351,8 @@ pub(super) async fn write(obj: &Objectives, rows: &[Created]) -> Res<()> {
     for row in rows {
         let item = &row.item;
         if let Rollup::Increment(delta) = &row.rollup {
-            obj.bump_ancestors(&item.path, &item.id, *delta).await?;
+            obj.bump_with_parent(&item.path, &item.id, *delta, row.added_to.as_deref())
+                .await?;
         }
         if let (Some(cycle), Some(day)) = (&item.cycle, &row.cycle_day) {
             obj.note_cycle_add(cycle, item.estimate.unwrap_or(1.0), day)
@@ -344,7 +362,8 @@ pub(super) async fn write(obj: &Objectives, rows: &[Created]) -> Res<()> {
     for (id, c) in above {
         sql.all(
             "UPDATE obj_items SET r_issues = ?, r_completed = ?, r_started = ?, r_canceled = ?,
-             p_total = ?, p_completed = ?, p_started = ?, p_canceled = ? WHERE id = ?",
+             p_total = ?, p_completed = ?, p_started = ?, p_canceled = ?,
+             child_epoch = child_epoch + ? WHERE id = ?",
             &sql_args![
                 c[0] as i64,
                 c[1] as i64,
@@ -354,8 +373,16 @@ pub(super) async fn write(obj: &Objectives, rows: &[Created]) -> Res<()> {
                 c[5],
                 c[6],
                 c[7],
+                epochs.shift_remove(id).unwrap_or_default(),
                 id
             ],
+        )
+        .await?;
+    }
+    for (id, delta) in epochs {
+        sql.all(
+            "UPDATE obj_items SET child_epoch = child_epoch + ? WHERE id = ?",
+            &sql_args![delta, id],
         )
         .await?;
     }

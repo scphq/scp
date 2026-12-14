@@ -18,7 +18,7 @@ pub use mirror::{
 };
 pub use provider::{
     CursorStore, LocalObjectivesProvider, OBJ_PARTS, ObjEngine, ObjProviderCaller,
-    ObjProviderFrame, ObjectivesProvider, ProviderTransport, Subscription,
+    ObjProviderFrame, ObjectivesProvider, ProviderTransport, Subscription, obj_parts,
 };
 #[cfg(feature = "http")]
 pub use provider::{HttpObjectivesProvider, HttpProviderOptions, ProviderSecret};
