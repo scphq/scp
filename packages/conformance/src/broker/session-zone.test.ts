@@ -166,7 +166,7 @@ async function singleton(start: Start, id: string | null, hints: "both" | "neith
   });
 }
 
-type Times = { created: number; hookSeen: number; lastSeen: number };
+type Times = { created: number; hookSeen: number | null; lastSeen: number };
 
 function resumedRows(second = observation().second) {
   const now = Date.now();
@@ -516,7 +516,7 @@ brokerSuite("broker session zone", (start) => {
     for (const onHook of [false, true]) await fresh(start, onHook, resumedRows());
   });
 
-  test("an active older endpoint heals with a newer endpoint in either role", async () => {
+  test("an older endpoint heals with a newer one in either role when the caller reports the session id", async () => {
     const { toolTimes, hookTimes } = resumedRows();
     await heals(start, { toolTimes });
     await heals(start, { hookTimes });
@@ -643,6 +643,11 @@ brokerSuite("broker session zone", (start) => {
     }
   }, 60_000);
 
+  test("a token resume cannot repair a split without a recorded hook event on the hook endpoint", async () => {
+    const rows = resumedRows();
+    await resumeStaysSplit(start, { ...rows, hookTimes: { ...rows.hookTimes, hookSeen: null } });
+  });
+
   test("a token resume heals an inactive older tool with a verified stored key", async () => {
     const { second, key } = observation();
     const stale = second * 1000 - 1;
@@ -688,16 +693,18 @@ brokerSuite("broker session zone", (start) => {
     await heals(start, pair);
   });
 
-  test("a reused pid cannot override a different session id even after a backward clock step", async () => {
-    const { second, legacy } = observation();
-    const { toolTimes } = resumedRows(second);
-    const afterStep = { ...toolTimes, created: second * 1000 + 3_600_000 };
-    for (const offset of [0, -1, 1]) {
-      const pair = { a: legacy(-3600 + offset), b: legacy(0), toolId: "other" };
-      await noRepair(start, { ...pair, toolTimes });
-      await noRepair(start, { ...pair, toolTimes: afterStep });
-    }
-  }, 60_000);
+  for (const offset of [0, -1, 1]) {
+    test(`a reused pid with ${offset}s drift requires matching session ids even after a backward clock step`, async () => {
+      const { second, legacy } = observation();
+      const { toolTimes } = resumedRows(second);
+      const afterStep = { ...toolTimes, created: second * 1000 + 3_600_000 };
+      for (const times of [toolTimes, afterStep]) {
+        const pair = { a: legacy(-3600 + offset), b: legacy(0), toolTimes: times };
+        await noRepair(start, { ...pair, toolId: "other" });
+        await heals(start, { ...pair, toolId: harness });
+      }
+    }, 60_000);
+  }
 
   test("a matching session id allows an older row only with verified process spellings", async () => {
     const { second, legacy, wrong } = observation();

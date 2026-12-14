@@ -11324,7 +11324,7 @@ function skewPair(
   owner?: string,
   attempt?: SessionAttempt,
 ): SessionPair | undefined {
-  if (!observed || !Number.isSafeInteger(1000 * observed.seconds) || rows.length !== 2) return
+  if (!observed || rows.length !== 2) return
   const tool = rows.find(toolHolder)
   const hook = rows.find((row) => !toolHolder(row))
   if (!tool || !hook || tool.process === hook.process || hook.wakers || wakeOf(hook)) return
@@ -11338,6 +11338,7 @@ function skewPair(
   if (holders.some((id) => id !== tool.id && id !== hook.id)) return
   if (evidence && evidence.rows.length !== 2) return
   const allowEarlier = !attempt || attempt.mode === "resume" || attempt.harnessSession === session || evidence?.eventSession === session
+  if (!allowEarlier && !Number.isSafeInteger(1000 * observed.seconds)) return
   for (const row of rows) {
     const prior = evidence ? evidence.rows.find((old) => old.id === row.id) : row
     if (!prior || prior.process !== row.process || toolHolder(prior) !== toolHolder(row) || live.get(row.id)?.draining) return

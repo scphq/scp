@@ -1928,19 +1928,22 @@ test("zone restart leaves a resumed pair split until the first eligible call", (
 })
 
 for (const earlier of ["tool", "hook"]) {
-  test(`zone pair needs a caller session when only the ${earlier} predates process start by one millisecond`, () => {
-    const { a, b, sql, contact, aliases } = resumedPair()
-    sql.all("UPDATE endpoints SET created_at = ? WHERE id = ?", startMs - 1, earlier === "tool" ? a : b)
+  const boundaryPair = () => {
+    const pair = resumedPair()
+    const { a, b, sql } = pair
+    sql.all("UPDATE endpoints SET created_at = ?, hook_seen = ?, last_seen = NULL WHERE id = ?", startMs - 1, startMs, earlier === "tool" ? a : b)
     sql.all("UPDATE endpoints SET created_at = ? WHERE id = ?", startMs, earlier === "tool" ? b : a)
+    return pair
+  }
+
+  test(`zone pair needs a caller session when only the ${earlier} predates process start by one millisecond`, () => {
+    const { contact, aliases } = boundaryPair()
     expect(contact().merge).toBeUndefined()
     expect(aliases()).toEqual([])
   })
 
   test(`zone pair accepts a matching caller when only the ${earlier} predates process start`, () => {
-    const { a, b, sql, control } = resumedPair()
-    sql.all("UPDATE endpoints SET created_at = ?, hook_seen = ?, last_seen = NULL WHERE id = ?", startMs - 1, startMs, earlier === "tool" ? a : b)
-    sql.all("UPDATE endpoints SET created_at = ? WHERE id = ?", startMs, earlier === "tool" ? b : a)
-    control()
+    boundaryPair().control()
   })
 }
 
@@ -2035,13 +2038,25 @@ for (const [label, spelling, created] of [
   ["one second behind", "pid:42:Mon-Jan-1-00:59:59-2024", startMs - 1],
   ["backward clock step", west, startMs + 1],
 ] as const) {
-  test(`zone pair refuses different sessions on a reused pid with ${label}`, () => {
-    const { a, b, contact, note, sql, aliases } = resumedPair(spelling)
+  const reusedPair = () => {
+    const pair = resumedPair(spelling)
+    const { a, b, sql } = pair
     sql.all("UPDATE endpoints SET created_at = ? WHERE id IN (?, ?)", created, a, b)
+    return pair
+  }
+
+  test(`zone pair refuses different sessions on a reused pid with ${label}`, () => {
+    const { b, contact, note, sql, aliases } = reusedPair()
     sql.all("UPDATE endpoints SET harness_session = 'two', surface = 'two' WHERE id = ?", b)
     expect(note()).not.toHaveProperty("wake_on")
     expect(contact(spelling, "two").merge).toBeUndefined()
     expect(aliases()).toEqual([])
+  })
+
+  test(`zone pair merges matching sessions on a reused pid with ${label}`, () => {
+    const { note, control } = reusedPair()
+    expect(note()).toMatchObject({ wake_note: "split", wake_on: "local/tool" })
+    control()
   })
 }
 
