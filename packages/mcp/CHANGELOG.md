@@ -1,5 +1,37 @@
 # @scp-dev/mcp
 
+## 0.7.3
+
+### Patch Changes
+
+- c3f48b3: The CLI and MCP tools now reconnect once when a stopping broker refuses a request before running it. If the reply is lost, they retry reads, idempotent writes and writes with a deduplication key. This keeps inbox messages visible after a lost acknowledgement and prevents duplicate sends, asks and replies across a reconnect. For other writes they report that the outcome is unknown, so a dropped reply cannot cause a second change. A new spawn also retries installing its resume hold for up to ten seconds across a broker restart.
+
+  The broker client reports a local close immediately so the MCP server can reconnect before the next request. If reconnecting changes the endpoint, the MCP server retries only reads.
+
+  If shutdown interrupts an `ask`, the tools now say the message may have been sent. When `swarm ack` retries after losing a reply, it reports an unknown count (`null` in JSON) because the retry cannot recover the original count.
+
+- a49368d: Keep a Claude Code session on the same endpoint across time zone changes and restore its inbox wake when the broker can verify an earlier split.
+- Updated dependencies [1379c2d]
+- Updated dependencies [c3f48b3]
+- Updated dependencies [572a67f]
+- Updated dependencies [2c10dea]
+- Updated dependencies [29431f3]
+- Updated dependencies [535bc05]
+- Updated dependencies [e187f9c]
+- Updated dependencies [375ce6b]
+- Updated dependencies [937a06e]
+- Updated dependencies [f3cdbc3]
+- Updated dependencies [86d94ad]
+- Updated dependencies [3c09b3c]
+- Updated dependencies [6f3d9ab]
+- Updated dependencies [5ec6160]
+- Updated dependencies [8d91238]
+- Updated dependencies [c901397]
+- Updated dependencies [19255ac]
+- Updated dependencies [a49368d]
+  - @scp-dev/broker@0.19.0
+  - @scp-dev/core@0.26.0
+
 ## 0.7.2
 
 ### Patch Changes
