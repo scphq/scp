@@ -263,20 +263,38 @@ export class JudgeGate {
         return this.hold(from, params, origin, verdict, groups, detail)
       case "redact": {
         const applied = applyRedactions(body, verdict.redactions)
-        const result = await deliver(from, { ...params, body: applied.text }, origin)
+        const delivered = await deliver(from, { ...params, body: applied.text }, origin)
         const redacted = { n: applied.n, kinds: applied.kinds }
-        notifyAfterSend(!!origin.obj?.comment, this.o.log, () =>
-          this.o.core.auditJudge(verdict.source === "error" ? "judge_skipped" : "judge_redact", from, result.id, { ...detail, redacted }),
-        )
-        return this.remember(from, params, { ...result, redacted })
+        return this.recordDelivery(from, params, { ...delivered, redacted }, { ...detail, redacted })
       }
       case "pass": {
         const result = await deliver(from, params, origin)
-        if (verdict.source === "error")
-          notifyAfterSend(!!origin.obj?.comment, this.o.log, () => this.o.core.auditJudge("judge_skipped", from, result.id, detail))
-        return this.remember(from, params, result)
+        return this.recordDelivery(from, params, result, detail)
       }
     }
+  }
+
+  private recordDelivery(from: string, params: SendParams, result: SendResult, detail: JudgeAuditDetail): SendResult {
+    const event = detail.source === "error" ? "judge_skipped" : detail.redacted ? "judge_redact" : null
+    if (event) {
+      try {
+        this.o.core.auditJudge(event, from, result.id, detail)
+      } catch {
+        this.logDeliveryFailure("audit", result.id)
+      }
+    }
+    try {
+      this.remember(from, params, result)
+    } catch {
+      this.logDeliveryFailure("judge_sent", result.id)
+    }
+    return result
+  }
+
+  private logDeliveryFailure(step: string, id: string): void {
+    try {
+      this.o.log(`judge ${step} failed for message ${id}`)
+    } catch {}
   }
 
   /** an earlier judged send or waiting hold under the send's client_id: the same message is answered as before, another one refused as core refuses it */
