@@ -352,8 +352,14 @@ fn session_id(text: &str) -> bool {
 }
 
 /// `bin args` as `spawnSync` runs it, with stdin closed and stderr dropped: its stdout whatever its exit, what it printed before the
-/// timeout's SIGTERM, or the first `max` bytes once it printed more, which ends it too
-fn stdout_of(bin: &str, args: &[&str], env: &Env, timeout_ms: u64, max: usize) -> Option<String> {
+/// timeout's SIGTERM, or the first `max` bytes once it printed more, which ends it too; and whether it exited successfully
+fn stdout_of(
+    bin: &str,
+    args: &[&str],
+    env: &Env,
+    timeout_ms: u64,
+    max: usize,
+) -> Option<(String, bool)> {
     let mut child = std::process::Command::new(bin)
         .args(args)
         .env_clear()
@@ -390,28 +396,29 @@ fn stdout_of(bin: &str, args: &[&str], env: &Env, timeout_ms: u64, max: usize) -
     let over = ended
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .ok();
-    loop {
+    let succeeded = loop {
         match child.try_wait() {
             Ok(None) if over == Some(true) || Instant::now() >= deadline => {
                 // SAFETY: signals the child it started and has not reaped
                 unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
                 let _ = child.wait();
-                break;
+                break false;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(2)),
-            _ => break,
+            Ok(Some(status)) => break status.success(),
+            Err(_) => break false,
         }
-    }
+    };
     if over.is_none() {
         let _ = ended.recv_timeout(Duration::from_millis(100));
     }
     let out = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    Some(String::from_utf8_lossy(&out).into_owned())
+    Some((String::from_utf8_lossy(&out).into_owned(), succeeded))
 }
 
 /// claude's live background sessions, from `claude agents --json`
 fn live_agents(bin: &str, env: &Env) -> Vec<Json> {
-    let Some(listed) = stdout_of(
+    let Some((listed, _)) = stdout_of(
         bin,
         &["agents", "--json"],
         env,
@@ -437,8 +444,8 @@ fn field<'a>(agent: &'a Json, key: &str) -> Option<&'a str> {
 }
 
 /// the short id Claude Code lists the background session `session` under, from `claude agents --json --all` run without the
-/// launcher's identity, so that the caller's grant and root mark never reach it; Err when that listing could not run or printed no
-/// JSON list
+/// launcher's identity, so that the caller's grant and root mark never reach it; Err when that listing did not exit successfully or
+/// printed no JSON list
 fn listed_short(bin: &str, env: &Env, session: &str) -> Result<Option<String>, String> {
     let listed = stdout_of(
         bin,
@@ -447,7 +454,10 @@ fn listed_short(bin: &str, env: &Env, session: &str) -> Result<Option<String>, S
         AGENTS_TIMEOUT_MS,
         AGENTS_MAX_BUFFER,
     );
-    let Some(Json::Arr(agents)) = listed.and_then(|listed| Json::parse(listed.as_bytes())) else {
+    let parsed = listed
+        .filter(|(_, succeeded)| *succeeded)
+        .and_then(|(listed, _)| Json::parse(listed.as_bytes()));
+    let Some(Json::Arr(agents)) = parsed else {
         return Err("claude agents --json --all failed or printed no JSON list".into());
     };
     let agent = agents
@@ -461,7 +471,8 @@ fn listed_short(bin: &str, env: &Env, session: &str) -> Result<Option<String>, S
 /// the name, grant, parent request and root mark the scp mount of the background session `--resume` names ran with, from
 /// `<short id>.json`: a resumed session, or a fork of it under a new id, claims them again rather than the caller's. Anything longer
 /// than a short id names a session only by its full id, given or as a `<id>.jsonl` transcript path, whose short id `short_of` looks
-/// up: never by its first characters. Err when that lookup failed
+/// up: never by its first characters. Err when that lookup failed, or when the listing leaves out a full id whose first characters
+/// name a recorded mount, which may be that session's
 fn prior_mount(
     args: &[String],
     env: &Env,
@@ -472,7 +483,15 @@ fn prior_mount(
     };
     let short = match resumed_session(args) {
         _ if short_id(&target) => Some(target),
-        Some(session) => short_of(&session)?.filter(|short| short_id(short)),
+        Some(session) => match short_of(&session)?.filter(|short| short_id(short)) {
+            None if recorded_mount(env, &session[..8].to_ascii_lowercase()).is_some() => {
+                return Err(format!(
+                    "claude agents --json --all does not list {session}, and a background session recorded here as {} may be it",
+                    session[..8].to_ascii_lowercase()
+                ));
+            }
+            short => short,
+        },
         None => None,
     };
     Ok(short.and_then(|short| recorded_mount(env, &short)))
@@ -1130,7 +1149,14 @@ mod tests {
             listed_short(bin_path, &caller, "0f0f0f0f-1111-4000-8000-000000000000"),
             Ok(None)
         );
-        for body in ["exit 1", "echo 'not json'", r#"echo '{"id": "0f0f0f0f"}'"#] {
+        let listing = format!(r#"echo '[{{"id": "0f0f0f0f", "sessionId": "{session}"}}]'"#);
+        for body in [
+            "exit 1",
+            "echo 'not json'",
+            r#"echo '{"id": "0f0f0f0f"}'"#,
+            &format!("{listing}; exit 1"),
+            "echo '[]'; exit 3",
+        ] {
             script(body);
             assert!(listed_short(bin_path, &caller, session).is_err(), "{body}");
         }
@@ -1209,18 +1235,32 @@ mod tests {
         for (key, value) in prior_mount(&transcript, &marked, listed).unwrap().unwrap() {
             worker.insert(key.to_owned(), value);
         }
-        for other in [
-            "/home/u/.claude/projects/p/0f0f0f0f-1111-4000-8000-000000000000.jsonl",
-            "0f0f0f0f-1111-4000-8000-000000000000",
-            "0f0f0f0f-not-a-session",
-            "0f0f0f0fzzzz",
-        ] {
+        for other in ["0f0f0f0f-not-a-session", "0f0f0f0fzzzz"] {
             assert_eq!(
                 prior_mount(&w(&["--resume", other]), &marked, listed),
                 Ok(None),
-                "{other} only starts like a recorded session"
+                "{other} is no session id and only starts like a recorded session"
             );
         }
+        // a full id the listing leaves out, whose first characters name a recorded mount: that mount may be its own, so no resume
+        for other in [
+            "/home/u/.claude/projects/p/0f0f0f0f-1111-4000-8000-000000000000.jsonl",
+            "0f0f0f0f-1111-4000-8000-000000000000",
+        ] {
+            assert!(
+                prior_mount(&w(&["--resume", other]), &marked, listed).is_err(),
+                "{other}"
+            );
+        }
+        assert_eq!(
+            prior_mount(
+                &w(&["--resume", "0e0e0e0e-1111-4000-8000-000000000000"]),
+                &marked,
+                listed
+            ),
+            Ok(None),
+            "a full id with no recorded mount at all is a fresh session"
+        );
         assert!(
             prior_mount(&w(&["--resume", "0f0f0f0f"]), &marked, |_| Err(
                 "unused".into()

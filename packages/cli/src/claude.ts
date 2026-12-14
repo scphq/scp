@@ -204,16 +204,31 @@ function liveAgents(bin: string, env: Env): Agent[] {
   }
 }
 
+type Mount = Record<"SCP_NAME" | "SCP_GRANT" | "SCP_UNDER" | "SCP_ROOT", string>
+
 /**
  * the name, grant, parent request and root mark the scp mount of the background session `--resume` names ran with, from `<short id>.json`: a resumed
  * session, or a fork of it under a new id, claims them again rather than the caller's. Anything longer than a short id names a session only by its full
- * id, given or as a `<id>.jsonl` transcript path, which Claude Code lists under its short id: never by its first characters
+ * id, given or as a `<id>.jsonl` transcript path, which Claude Code lists under its short id: never by its first characters. Throws when the listing
+ * leaves out a full id whose first characters name a recorded mount, which may be that session's
  */
-function priorMount(args: string[], env: Env, bin: string): Record<"SCP_NAME" | "SCP_GRANT" | "SCP_UNDER" | "SCP_ROOT", string> | undefined {
+function priorMount(args: string[], env: Env, bin: string): Mount | undefined {
   const target = resumeTarget(args) ?? ""
   const session = resumedSession(args)
-  const short = SHORT_ID.test(target) ? target : session === undefined ? undefined : listedShort(bin, env, session)
-  if (!short) return undefined
+  if (SHORT_ID.test(target)) return recordedMount(env, target)
+  if (session === undefined) return undefined
+  const short = listedShort(bin, env, session)
+  if (short) return recordedMount(env, short)
+  const prefix = session.slice(0, 8).toLowerCase()
+  if (recordedMount(env, prefix))
+    throw new Error(
+      `${CLI_NAME} claude: cannot tell which background session --resume names (claude agents --json --all does not list ${session}, and a background session recorded here as ${prefix} may be it), so it is not resumed under this shell's name and grant`,
+    )
+  return undefined
+}
+
+/** the scp mount variables recorded for the background session `short` */
+function recordedMount(env: Env, short: string): Mount | undefined {
   try {
     const vars = JSON.parse(readFileSync(join(bgDir(env), `${short}.json`), "utf8"))?.mcpServers?.scp?.env
     if (!vars || typeof vars !== "object") return undefined
@@ -257,14 +272,14 @@ function resumeName(args: string[]): string | undefined {
 
 /**
  * the short id Claude Code lists the background session `session` under, from `claude agents --json --all` run without the launcher's identity, so that
- * the caller's grant and root mark never reach it; throws when that listing failed or printed no JSON list
+ * the caller's grant and root mark never reach it; throws when that listing did not exit successfully or printed no JSON list
  */
 function listedShort(bin: string, env: Env, session: string): string | undefined {
   const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !LAUNCHER_IDENTITY.includes(key)))
   const run = spawnSync(bin, ["agents", "--json", "--all"], { env: clean, encoding: "utf8", timeout: 15_000 })
   let listed: unknown
   try {
-    listed = JSON.parse(run.stdout) as unknown
+    listed = run.status === 0 ? (JSON.parse(run.stdout) as unknown) : undefined
   } catch {
     listed = undefined
   }

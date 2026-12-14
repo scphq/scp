@@ -18,7 +18,7 @@ function fixture(mount?: string[]) {
     join(bin, "claude"),
     [
       "#!/bin/sh",
-      `if [ "$1" = agents ]; then env > "${record}.agents-env"; cat "${home}/agents.json" 2>/dev/null || echo '[]'; exit 0; fi`,
+      `if [ "$1" = agents ]; then env > "${record}.agents-env"; cat "${home}/agents.json" 2>/dev/null || echo '[]'; exit "$(cat "${home}/agents.status" 2>/dev/null || echo 0)"; fi`,
       `printf '%s\\n' "$@" > "${record}.args"`,
       `printf '%s\\n' "$SCP_NAME" "$${CHANNELS_ENV}" "$SCP_GRANT" > "${record}.env"`,
       `env > "${record}.all-env"`,
@@ -209,23 +209,26 @@ describe("swarm claude", () => {
     expect(mountOf().SCP_ROOT).toBeUndefined()
     expect(f.agentsEnv()).not.toContain("SCP_GRANT=")
     expect(f.agentsEnv()).not.toContain("SCP_ROOT=")
-    // a full id or a transcript whose name only starts like the recorded session, or other text that does, is another session: the caller's own mount
-    for (const other of [
-      "/home/u/.claude/projects/p/0f0f0f0f-1111-4000-8000-000000000000.jsonl",
-      "0f0f0f0f-1111-4000-8000-000000000000",
-      "0f0f0f0f-not-a-session",
-      "0f0f0f0fzzzz",
-    ]) {
+    // text that is no session id and only starts like the recorded session: the caller's own mount
+    for (const other of ["0f0f0f0f-not-a-session", "0f0f0f0fzzzz"]) {
       await claudeCommand(["--bg", "--resume", other], caller, () => {}, f.home, { out: () => {} })
       expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead" })
     }
-    // a listing that fails stops the resume rather than giving it the caller's mount
-    writeFileSync(join(f.home, "agents.json"), "not json")
-    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000"]) {
-      await expect(claudeCommand(["--bg", "--resume", target], caller, () => {}, f.home, { out: () => {} })).rejects.toThrow(
+    // a full id the listing leaves out whose first characters name a recorded mount: that mount may be its own, so no resume
+    const stops = (target: string) =>
+      expect(claudeCommand(["--bg", "--resume", target], caller, () => {}, f.home, { out: () => {} })).rejects.toThrow(
         "cannot tell which background session --resume names",
       )
-    }
+    for (const other of ["/home/u/.claude/projects/p/0f0f0f0f-1111-4000-8000-000000000000.jsonl", "0f0f0f0f-1111-4000-8000-000000000000"]) await stops(other)
+    // a full id with no recorded mount at all is a fresh session
+    await claudeCommand(["--bg", "--resume", "0d0d0d0d-1111-4000-8000-000000000000"], caller, () => {}, f.home, { out: () => {} })
+    expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead" })
+    // a listing that fails stops the resume rather than giving it the caller's mount: no JSON list, or a list with an unsuccessful exit
+    writeFileSync(join(f.home, "agents.status"), "1")
+    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000"]) await stops(target)
+    writeFileSync(join(f.home, "agents.status"), "0")
+    writeFileSync(join(f.home, "agents.json"), "not json")
+    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000"]) await stops(target)
   })
 
   test("--resume of a live background session attaches to it instead of starting a second claude", async () => {
