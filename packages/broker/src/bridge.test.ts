@@ -363,7 +363,16 @@ describe("review bridge", () => {
         }
       }
       const hello = await f.take("hello")
-      expect(f.requests[0]!.params).toEqual({ protocol: PROTOCOL, machine: "desk", bridge: true, parts: true, topics: true, objectives: true, chat_sync: true })
+      expect(f.requests[0]!.params).toEqual({
+        protocol: PROTOCOL,
+        machine: "desk",
+        bridge: true,
+        parts: true,
+        topics: true,
+        objectives: true,
+        chat_sync: true,
+        chat_sources: true,
+      })
       const reply = f.replies.find((r) => r.id === f.requests[0]!.id)!.result!
       if (grants) expect(structuredClone(reply.grant_maps)).toMatchObject({ version: 1, binding: expect.stringMatching(/^b_[a-f0-9]{32}$/) })
       else expect(reply.grant_maps).toBeUndefined()
