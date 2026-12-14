@@ -580,7 +580,10 @@ pub fn relay_setup_with_output(
             applied[at] = true;
             if step.harness == "agy" && step.label == "permissions" {
                 for rule in &plan.agy_removals {
-                    out(&format!("  ! agy permissions: removed {rule} from {}", step.file));
+                    out(&format!(
+                        "  ! agy permissions: removed {rule} from {}",
+                        step.file
+                    ));
                 }
             }
             if let Some(change) = &step.manifest {

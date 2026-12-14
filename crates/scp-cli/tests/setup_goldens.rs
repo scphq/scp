@@ -438,7 +438,9 @@ fn agy_setup_plans_settings_and_manifests_match() {
                 agy_run(&env, home, now_s, &spec["name"], case);
             }
             for (key, path) in &paths {
-                let got = Path::new(path).exists().then(|| std::fs::read(path).unwrap());
+                let got = Path::new(path)
+                    .exists()
+                    .then(|| std::fs::read(path).unwrap());
                 assert_eq!(
                     got,
                     agy_bytes(&case[*key], home),

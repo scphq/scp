@@ -323,7 +323,9 @@ fn unique_field<'a>(text: &'a str, key: &str) -> Result<&'a str, String> {
         .filter_map(|entry| field_value(entry, key));
     let value = fields.next().ok_or("it is not valid JSON")?;
     if fields.next().is_some() {
-        return Err(format!("it repeats the {key} key, which agy may read differently"));
+        return Err(format!(
+            "it repeats the {key} key, which agy may read differently"
+        ));
     }
     Ok(value)
 }

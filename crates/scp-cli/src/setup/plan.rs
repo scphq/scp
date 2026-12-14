@@ -729,7 +729,12 @@ fn agy_edit(item: &Json, records: &[Json], mode: AgyRules) -> Result<AgyEdit, St
     let previous = record
         .and_then(|r| r.get("created"))
         .and_then(Json::as_str)
-        .filter(|key| matches!(*key, "file" | "permissions" | "permissions:null" | "allow" | "allow:null"));
+        .filter(|key| {
+            matches!(
+                *key,
+                "file" | "permissions" | "permissions:null" | "allow" | "allow:null"
+            )
+        });
     let created = match (text.as_deref(), permissions, list) {
         (None, _, _) => Some("file"),
         (_, None, _) => Some("permissions"),
@@ -755,7 +760,8 @@ fn agy_edit(item: &Json, records: &[Json], mode: AgyRules) -> Result<AgyEdit, St
     let cleanup = mode == AgyRules::Undo
         && created.is_some()
         && matches!(list, Some(Json::Arr(entries)) if entries.is_empty());
-    let empty = cleanup || (removed.len() == allow.len() && !removed.is_empty() && added.is_empty());
+    let empty =
+        cleanup || (removed.len() == allow.len() && !removed.is_empty() && added.is_empty());
     let remove_file = empty
         && created == Some("file")
         && text.as_ref().is_some_and(|original| {
@@ -774,7 +780,9 @@ fn agy_edit(item: &Json, records: &[Json], mode: AgyRules) -> Result<AgyEdit, St
         .map(Json::str)
         .collect();
     let content = (!removed.is_empty() || !added.is_empty() || cleanup).then(|| {
-        let source = text.as_deref().filter(|s| !s.trim_matches(js_space).is_empty());
+        let source = text
+            .as_deref()
+            .filter(|s| !s.trim_matches(js_space).is_empty());
         let edited = edit_field(source.unwrap_or("{}\n"), "permissions", |object| {
             if empty
                 && matches!(created, Some("file" | "permissions" | "permissions:null"))
@@ -793,7 +801,10 @@ fn agy_edit(item: &Json, records: &[Json], mode: AgyRules) -> Result<AgyEdit, St
                 }))
             }))
         });
-        if empty && edited == "{}\n" && let Some(original) = blank {
+        if empty
+            && edited == "{}\n"
+            && let Some(original) = blank
+        {
             return original.to_owned();
         }
         edited
@@ -868,7 +879,10 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
     if mode != AgyRules::Undo && !removed.is_empty() {
         plan.agy_removals.clone_from(&removed);
         for rule in &removed {
-            plan.note("agy", format!("! permissions: will remove {rule} from {file}"));
+            plan.note(
+                "agy",
+                format!("! permissions: will remove {rule} from {file}"),
+            );
         }
     }
     if keep_file {
@@ -944,7 +958,9 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
         }
     }
     if lines.is_empty() {
-        lines.push(format!("remove the empty permissions.allow setup created in {file}"));
+        lines.push(format!(
+            "remove the empty permissions.allow setup created in {file}"
+        ));
     }
     let change = Rc::new(RefCell::new(after));
     let apply: Apply = {
@@ -1710,7 +1726,8 @@ mod agy_tests {
     use std::fs;
 
     fn scratch() -> (Ctx, String) {
-        let root = make_temp_dir(&join(&[&std::env::temp_dir().to_string_lossy(), "agy-"])).unwrap();
+        let root =
+            make_temp_dir(&join(&[&std::env::temp_dir().to_string_lossy(), "agy-"])).unwrap();
         let ctx = Ctx {
             env: Rc::new(Env::from([("HOME".to_owned(), root.clone())])),
             cwd: root,

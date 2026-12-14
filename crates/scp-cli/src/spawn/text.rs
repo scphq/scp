@@ -170,7 +170,10 @@ pub fn agy_settings_file(env: &Env) -> String {
 const AGY_DATA: &str = include_str!("../../../../packages/spec/schema/cli/agy-tools.json");
 static AGY_TOOLS: LazyLock<Vec<String>> = LazyLock::new(|| {
     let mut data: Value = serde_json::from_str(AGY_DATA).expect("agy-tools.json");
-    let active = data["active"].as_str().expect("active agy option").to_owned();
+    let active = data["active"]
+        .as_str()
+        .expect("active agy option")
+        .to_owned();
     serde_json::from_value(data["options"][active].take()).expect("agy tool list")
 });
 
@@ -224,9 +227,7 @@ pub fn stray_agy_rules<'a>(allow: impl IntoIterator<Item = &'a str>) -> Vec<Stri
         .collect();
     let mut stray: Vec<String> = Vec::new();
     for rule in allow {
-        if extra.iter().any(|tool| covers(rule, tool))
-            && !stray.iter().any(|seen| seen == rule)
-        {
+        if extra.iter().any(|tool| covers(rule, tool)) && !stray.iter().any(|seen| seen == rule) {
             stray.push(rule.to_owned());
         }
     }
@@ -276,7 +277,10 @@ pub fn agy_note(command: &[String], env: &Env, verb: &str) -> Option<String> {
         }
     };
     let mut notes = Vec::new();
-    if !AGY_TOOLS.iter().all(|tool| allow.iter().any(|rule| covers(rule, tool))) {
+    if !AGY_TOOLS
+        .iter()
+        .all(|tool| allow.iter().any(|rule| covers(rule, tool)))
+    {
         notes.push(format!(
             "headless agy denies the relay tools without the permission rules {CLI_NAME} setup writes to {file}; run {CLI_NAME} setup"
         ));
@@ -300,12 +304,19 @@ mod tests {
     fn agy_rules_follow_the_selected_tool_list() {
         let data: Value = serde_json::from_str(AGY_DATA).unwrap();
         let options = &data["options"];
-        assert_eq!(options["A"], serde_json::json!(scp_mcp::tools::tool_names(false)));
-        let mut messaging = MESSAGING.map(|rule| rule.trim_start_matches("mcp__scp__")).to_vec();
+        assert_eq!(
+            options["A"],
+            serde_json::json!(scp_mcp::tools::tool_names(false))
+        );
+        let mut messaging = MESSAGING
+            .map(|rule| rule.trim_start_matches("mcp__scp__"))
+            .to_vec();
         assert_eq!(options["B"], serde_json::json!(messaging));
         messaging.push("relay_status");
         assert_eq!(options["B+status"], serde_json::json!(messaging));
-        let tools = options[data["active"].as_str().unwrap()].as_array().unwrap();
+        let tools = options[data["active"].as_str().unwrap()]
+            .as_array()
+            .unwrap();
         let expected: Vec<_> = tools
             .iter()
             .map(|name| format!("mcp(scp/{})", name.as_str().unwrap()))
