@@ -105,15 +105,17 @@ impl State {
         self.approvals().operators.insert(conn, Operator::default());
     }
 
-    /// a committed claim on `endpoint`, `kept` when the claim was a resume with the endpoint's token or a wake ticket's. The first
-    /// claim to present an operator's start grant spends it, joining the operator's set only when it created the endpoint with that
-    /// grant; an endpoint created with a member's grant joins the member's set. Any other claim of a member's endpoint, but a kept
-    /// one that presents no start grant, ends its approvals first
+    /// a committed claim on `endpoint`, `kept` when the claim was a resume with the endpoint's token or a wake ticket's, `created_by`
+    /// the grant it created and placed the endpoint with, `handed_off` when it also took an older session's handle. The first claim
+    /// to present an operator's start grant spends it, telling the operator whether that grant placed the endpoint and, then, joining
+    /// the operator's set unless the claim handed off; an endpoint created with a member's grant joins the member's set the same way.
+    /// Any other claim of a member's endpoint, but a kept one that presents no start grant, ends its approvals first
     pub fn claimed(
         &self,
         endpoint: &str,
         address: &str,
         created_by: Option<&Row>,
+        handed_off: bool,
         presented: Option<&str>,
         kept: bool,
     ) {
@@ -123,22 +125,23 @@ impl State {
                 .iter_mut()
                 .find_map(|(conn, o)| o.grants.remove(hash).then_some(*conn))
         });
-        let leaves = created_by.is_none() && (!kept || starter.is_some());
+        let joins = created_by.filter(|_| !handed_off);
+        let leaves = joins.is_none() && (!kept || starter.is_some());
         if leaves && self.approvals().member_of(endpoint).is_some() {
             self.unmember(&[endpoint], "reclaim");
         }
         let by = created_by.and_then(|g| text(g, "token_hash"));
         if let Some(conn) = starter {
-            let member = by.is_some() && by == presented;
+            let placed = by.is_some() && by == presented;
+            let member = placed && !handed_off;
             if member && let Some(operator) = self.approvals().operators.get_mut(&conn) {
                 operator.members.insert(endpoint.to_owned());
             }
-            let view =
-                json!({"endpoint": {"id": endpoint, "address": address}, "approvals": member});
+            let view = json!({"endpoint": {"id": endpoint, "address": address}, "placed": placed, "approvals": member});
             return self.tell(conn, "started", view);
         }
         let mut approvals = self.approvals();
-        if let Some(issuer) = created_by.and_then(|g| text(g, "issuer"))
+        if let Some(issuer) = joins.and_then(|g| text(g, "issuer"))
             && let Some(conn) = approvals.member_of(issuer)
             && let Some(operator) = approvals.operators.get_mut(&conn)
         {
@@ -484,6 +487,7 @@ mod tests {
             "ep_lead",
             "local/lead",
             Some(&grant("g1", "ep_human")),
+            false,
             Some("g1"),
             false,
         );
@@ -523,6 +527,7 @@ mod tests {
             "ep_other",
             "local/other",
             Some(&grant("g1", "ep_human")),
+            false,
             Some("g1"),
             false,
         );
@@ -535,6 +540,7 @@ mod tests {
             "ep_w1",
             "local/w1",
             Some(&grant("g2", "ep_lead")),
+            false,
             Some("g2"),
             false,
         );
@@ -547,6 +553,7 @@ mod tests {
             "ep_x",
             "local/x",
             Some(&grant("g3", "ep_human")),
+            false,
             Some("g3"),
             false,
         );
@@ -555,13 +562,14 @@ mod tests {
             None,
             "the human's grant"
         );
-        f.state.claimed("ep_lead", "local/lead", None, None, true);
+        f.state
+            .claimed("ep_lead", "local/lead", None, false, None, true);
         assert!(
             f.state.approvals().member_of("ep_lead").is_some(),
             "a ticket or resume keeps it"
         );
         f.state
-            .claimed("ep_lead", "local/lead", None, Some("g1"), false);
+            .claimed("ep_lead", "local/lead", None, false, Some("g1"), false);
         assert_eq!(
             f.state.approvals().member_of("ep_lead"),
             None,
@@ -585,7 +593,7 @@ mod tests {
             .grants
             .insert("g9".into());
         f.state
-            .claimed("ep_lead", "local/lead", None, Some("g9"), true);
+            .claimed("ep_lead", "local/lead", None, false, Some("g9"), true);
         assert_eq!(f.state.approvals().member_of("ep_lead"), None);
         assert!(waiting.blocking_recv().is_err(), "its prompt was withdrawn");
         assert_eq!(
@@ -646,17 +654,18 @@ mod tests {
             .unwrap()
             .grants
             .insert("g1".into());
-        state.claimed("ep_old", "local/lead", None, Some("g1"), false);
+        state.claimed("ep_old", "local/lead", None, false, Some("g1"), false);
         let started = notes.try_recv().unwrap();
         assert_eq!(
             started["params"],
-            json!({"endpoint": {"id": "ep_old", "address": "local/lead"}, "approvals": false})
+            json!({"endpoint": {"id": "ep_old", "address": "local/lead"}, "placed": false, "approvals": false})
         );
         assert_eq!(state.approvals().member_of("ep_old"), None);
         state.claimed(
             "ep_new",
             "local/lead",
             Some(&grant("g1", "ep_human")),
+            false,
             Some("g1"),
             false,
         );
@@ -665,6 +674,43 @@ mod tests {
             None,
             "spent at its first presentation"
         );
+    }
+
+    #[test]
+    fn a_claim_that_creates_an_endpoint_and_hands_it_off_joins_no_set() {
+        let mut f = fixture();
+        methods(&mut f.notes);
+        f.state
+            .approvals()
+            .operators
+            .get_mut(&f.operator)
+            .unwrap()
+            .grants
+            .insert("g5".into());
+        f.state.claimed(
+            "ep_fork",
+            "local/old",
+            Some(&grant("g5", "ep_human")),
+            true,
+            Some("g5"),
+            false,
+        );
+        let started = f.notes.try_recv().unwrap();
+        assert_eq!(
+            started["params"],
+            json!({"endpoint": {"id": "ep_fork", "address": "local/old"}, "placed": true, "approvals": false})
+        );
+        f.state.claimed(
+            "ep_w1",
+            "local/w1",
+            Some(&grant("g6", "ep_lead")),
+            true,
+            Some("g6"),
+            false,
+        );
+        for id in ["ep_fork", "ep_w1"] {
+            assert_eq!(f.state.approvals().member_of(id), None, "{id}");
+        }
     }
 
     #[test]

@@ -402,6 +402,16 @@ const KNOWN_TOOLS: [&str; 11] = [
 ];
 
 /// whether every number in `value` is an integer within ±(2^53 - 1), which every JSON reader reads the same
+/// `mcp__<server>__<tool>`, both names non-empty and free of whitespace and control characters, so none adds a line to the operation's
+/// header
+fn mcp_tool(name: &str) -> bool {
+    let clean =
+        |part: &str| !part.is_empty() && !part.chars().any(|c| c.is_whitespace() || c.is_control());
+    name.strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .is_some_and(|(server, tool)| clean(server) && clean(tool))
+}
+
 fn exact_numbers(value: &Value) -> bool {
     const MAX_SAFE: u64 = 9_007_199_254_740_991;
     match value {
@@ -430,9 +440,7 @@ pub async fn permission_hook(
         .and_then(Value::as_str)
         .filter(|t| (1..=256).contains(&t.chars().count()))
         .filter(|t| !matches!(*t, "AskUserQuestion" | "ExitPlanMode" | "Monitor"))
-        .filter(|t| {
-            KNOWN_TOOLS.contains(t) || t.strip_prefix("mcp__").is_some_and(|rest| !rest.is_empty())
-        })?;
+        .filter(|t| KNOWN_TOOLS.contains(t) || mcp_tool(t))?;
     let input = payload.get("tool_input").filter(|input| {
         input.is_object()
             && exact_numbers(input)

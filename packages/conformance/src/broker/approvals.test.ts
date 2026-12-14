@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { expect } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -46,7 +47,7 @@ async function started(broker: BrokerFixture, name = "lead") {
     { grant: grant.token, process: harnessKey(), session: "env:perm", harness_session: "perm-session" },
   );
   const note = await notified(operator, "started");
-  expect(note).toEqual({ endpoint: { id: agent.id, address: `local/${name}` }, approvals: true });
+  expect(note).toEqual({ endpoint: { id: agent.id, address: `local/${name}` }, placed: true, approvals: true });
   return { operator, agent };
 }
 
@@ -337,7 +338,7 @@ brokerSuite("broker approvals", (start) => {
     expect(await notified(operator, "member_end")).toEqual({ endpoint: { id: newer.id, address: "local/lead" }, reason: "reclaim" });
     expect(await notified(operator, "prompt_end")).toEqual({ id: open.id, reason: "withdrawn" });
     expect(await hook.call).toBe("");
-    expect(await notified(other, "started")).toEqual({ endpoint: { id: newer.id, address: "local/lead" }, approvals: false });
+    expect(await notified(other, "started")).toEqual({ endpoint: { id: newer.id, address: "local/lead" }, placed: false, approvals: false });
     expect((await hookRpc(broker, ARGS, request(broker), env(broker))).stdout).toBe("");
   });
 
@@ -404,7 +405,7 @@ brokerSuite("broker approvals", (start) => {
     await operator.hello({ operator: true });
     const grant = await operator.request<{ token: string }>("grant", { name: "lead" });
     const hook = await broker.hook({ handle: "lead", process: harnessKey(), session: "env:perm", grant: grant.token });
-    expect(await notified(operator, "started")).toEqual({ endpoint: { id: hook.hello.endpoint!.id, address: "local/lead" }, approvals: false });
+    expect(await notified(operator, "started")).toEqual({ endpoint: { id: hook.hello.endpoint!.id, address: "local/lead" }, placed: false, approvals: false });
     await broker.agent(
       "lead",
       "claude-code",
@@ -424,6 +425,70 @@ brokerSuite("broker approvals", (start) => {
     );
     expect(late.hello.endpoint).toMatchObject({ address: "local/late", parent: null });
     expect(operator.frames.filter((f) => f.method === "started")).toHaveLength(1);
+    // a grant its placement ignored confers what no grant does: no durable spawn ref, which only a spawn holding its worker gives
+    const ref = JSON.stringify({ harness: "claude-code", session: "late-s", cwd: "/w", argv: ["claude", "--resume", "late-s"], idle_s: 60 });
+    expect(await refusal(late.request("wake", { via: "spawn-resume", ref }))).toBe("unauthorized");
+    const plain = await broker.agent("plain", "claude-code", {}, { process: "pid:999997:conformance", session: "env:plain" });
+    expect(await refusal(plain.request("wake", { via: "spawn-resume", ref }))).toBe("unauthorized");
+    await broker.target.stop();
+    const db = new Database(join(broker.target.dir, "relay.db"), { readonly: true });
+    try {
+      const hash = new Bun.CryptoHasher("sha256").update(unused.token).digest("hex");
+      expect(db.query<{ used_by: string | null }, [string]>("SELECT used_by FROM grants WHERE token_hash = ?").get(hash)).toEqual({
+        used_by: null,
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a claim that creates its endpoint with a start grant and hands off an older session joins no set", async () => {
+    const broker = await start();
+    if (!native(broker)) return;
+    // a session that ended holds no hook activity, so a claim that creates its endpoint hands it off at once
+    const origin = await broker.hook({ handle: "old", process: "pid:999981:conformance", session: "env:old", harness_session: "origin-s" });
+    await origin.request("event", { kind: "tool", session_id: "origin-s" });
+    await origin.request("event", { kind: "session_end" });
+    await origin.close();
+    await Bun.sleep(5);
+    const operator = await broker.wire();
+    await operator.hello({ operator: true });
+    const grant = await operator.request<{ token: string }>("grant", { name: "lead" });
+    const fork = await broker.agent(
+      "lead",
+      "claude-code",
+      { instance: "mcp-fork" },
+      { grant: grant.token, process: harnessKey(), session: "env:perm", harness_session: "perm-session", harness_origin: "origin-s", harness_handoff: true },
+    );
+    expect(fork.hello.endpoint).toMatchObject({ address: "local/old" });
+    expect(await notified(operator, "started")).toEqual({ endpoint: { id: fork.id, address: "local/old" }, placed: true, approvals: false });
+    expect((await hookRpc(broker, ARGS, request(broker), env(broker))).stdout).toBe("");
+    expect(operator.frames.some((f) => f.method === "prompt")).toBe(false);
+  });
+
+  test("a relink that takes over a member's endpoint withdraws its open prompt and refuses its answer", async () => {
+    const broker = await start();
+    if (!native(broker)) return;
+    const { operator, agent } = await started(broker);
+    const surface = await broker.hook({ handle: "lead", process: harnessKey(), session: "env:perm", harness_session: "perm-session" });
+    await surface.request("event", { kind: "tool", session_id: "perm-session" });
+    const hook = await held(broker);
+    const open = (await notified(operator, "prompt")).prompt as Prompt;
+    await Bun.sleep(5);
+    const fresh = await broker.agent(
+      "other",
+      "claude-code",
+      {},
+      { process: "pid:999982:conformance", session: "env:fresh", harness_session: "fresh-a", harness_origin: "perm-session" },
+    );
+    const human = await broker.human();
+    const pair = { endpoint: fresh.id, from: "other", to: "lead", by: "origin", live: true };
+    expect(await human.request("relink", { dry_run: true, live: true })).toEqual({ relinked: [pair] });
+    expect(await human.request("relink", { live: true })).toMatchObject({ relinked: [{ ...pair, retired: agent.id }] });
+    expect(await notified(operator, "member_end")).toMatchObject({ endpoint: { id: agent.id }, reason: "takeover" });
+    expect(await notified(operator, "prompt_end")).toEqual({ id: open.id, reason: "withdrawn" });
+    expect(await hook.call).toBe("");
+    expect(await refusal(operator.request("prompt_answer", { id: open.id, choice: "allow" }))).toBe("not_found");
   });
 
   test("an operator reaches nothing but grant and prompt_answer, objectives included", async () => {

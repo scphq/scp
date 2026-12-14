@@ -1272,6 +1272,22 @@ async fn a_whole_permission_request_asks_the_operator_and_prints_only_its_allow_
         (request(json!({"tool_name": "Monitor"})), &whole),
         (request(json!({"tool_name": "Frobnicate"})), &whole),
         (request(json!({"tool_name": "mcp__"})), &whole),
+        (request(json!({"tool_name": "mcp__github"})), &whole),
+        (request(json!({"tool_name": "mcp__github__"})), &whole),
+        (request(json!({"tool_name": "mcp____merge"})), &whole),
+        (request(json!({"tool_name": "mcp__git hub__merge"})), &whole),
+        (
+            request(json!({"tool_name": "mcp__github__merge\nBash"})),
+            &whole,
+        ),
+        (
+            request(json!({"tool_name": "mcp__github__merge\u{85}"})),
+            &whole,
+        ),
+        (
+            request(json!({"tool_name": "mcp__github\u{7}__merge"})),
+            &whole,
+        ),
         (request(json!({"agent_id": null})), &whole),
         (request(json!({"session_id": null})), &whole),
         (request(json!({"session_id": "-bad"})), &whole),

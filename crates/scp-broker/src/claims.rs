@@ -161,6 +161,8 @@ struct Claimed {
     placed: Option<Row>,
     /// the claim took its row back with the row's resume token or a wake ticket
     kept: bool,
+    /// the claim presented a wake ticket the broker validated
+    ticketed: bool,
     subagent: bool,
     superseded: bool,
     /// the claim joined, rehomed or handed off its session, whose marker then follows the row once the claim commits
@@ -1578,6 +1580,7 @@ impl Core {
             created,
             placed,
             kept: ticketed.is_some(),
+            ticketed: ticketed.is_some(),
             subagent: scope.subagent.is_some(),
             superseded,
         })
@@ -2467,15 +2470,32 @@ pub async fn hello_claim(
         .and_then(|c| c.get("grant"))
         .and_then(Value::as_str)
         .map(hash);
-    // a hook's claim never adds to a set nor takes one away, but presenting a start grant spends it
+    // a hook's claim never adds to a set nor takes one away, but presenting a start grant spends it; a repair or a hand-off joins
+    // no set either, the endpoint taking another session's place
     let created_by = claimed.placed.as_ref().filter(|_| !repaired && !transient);
     core.state.claimed(
         &id,
         &address(&row),
         created_by,
+        claimed.retired.is_some(),
         presented.as_deref(),
         claimed.kept || transient,
     );
+    // a durable spawn ref is given only by the endpoint that spent the grant presented, or by a validated wake ticket's run
+    let spender = match &presented {
+        Some(hash) => core
+            .store
+            .all(
+                "SELECT used_by FROM grants WHERE token_hash = ? AND revoked_at IS NULL",
+                &[opt(Some(hash))],
+            )
+            .await?
+            .into_iter()
+            .next(),
+        None => None,
+    };
+    let holder =
+        claimed.ticketed || spender.as_ref().and_then(|g| text(g, "used_by")) == Some(id.as_str());
     if let Some(instance) = instance.and_then(Value::as_str)
         && text(&row, "kind") == Some("agent")
     {
@@ -2547,10 +2567,7 @@ pub async fn hello_claim(
                 .and_then(Value::as_str)
                 .map(str::to_owned);
         }
-        c.holder = params.get("claim").is_some_and(|v| {
-            v.get("grant").is_some_and(Value::is_string)
-                || v.get("ticket").is_some_and(Value::is_string)
-        });
+        c.holder = holder;
     }
     if repaired {
         core.report_merge(&id).await?;
@@ -2711,6 +2728,7 @@ async fn hello_transaction(
                 created: false,
                 placed: None,
                 kept: true,
+                ticketed: false,
                 subagent: false,
                 superseded: false,
                 membership: false,
@@ -2727,6 +2745,7 @@ async fn hello_transaction(
                 created: false,
                 placed: None,
                 kept: false,
+                ticketed: false,
                 subagent: false,
                 superseded: false,
                 membership: false,

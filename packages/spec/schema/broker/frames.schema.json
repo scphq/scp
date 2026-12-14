@@ -400,12 +400,16 @@
               ],
               "additionalProperties": false
             },
+            "placed": {
+              "type": "boolean"
+            },
             "approvals": {
               "type": "boolean"
             }
           },
           "required": [
             "endpoint",
+            "placed",
             "approvals"
           ],
           "additionalProperties": false

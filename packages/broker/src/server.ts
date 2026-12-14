@@ -183,7 +183,7 @@ interface Connection {
   lineage?: string | undefined
   /** the lineage endpoint is the one of the harness whose shell runs the command, bound with no grant: it acts with the endpoint's session reach */
   own?: boolean
-  /** the connection claimed with a grant or a wake ticket, as a spawn holding its worker does: it may give a durable ref */
+  /** the connection claimed with a grant its endpoint spent or a wake ticket, as a spawn holding its worker does: it may give a durable ref */
   holder?: boolean
   /** a broker wake's waker run bound by its wake ticket: the connection acts only while the ticket is current */
   ticket?: string
@@ -1573,7 +1573,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           }),
         )
         if (typeof claim.harness_session === "string") s.data.harnessSession = claim.harness_session
-        s.data.holder = typeof claim.grant === "string" || typeof claim.ticket === "string"
+        s.data.holder = typeof claim.ticket === "string" || (typeof claim.grant === "string" && core.spentBy(claim.grant, claimed.endpoint.id))
         endpoint = claimed.endpoint
         token = claimed.token
         handedOff = claimed.handedOff

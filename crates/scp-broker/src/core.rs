@@ -170,7 +170,15 @@ impl Core {
         if !connection.bound() {
             return Err(RpcError::new(ErrorCode::Unauthorized, "call hello first"));
         }
-        if connection.mode != Mode::Operator && method == "prompt_answer" {
+        // `Core::execute` refuses an operator the rest first, objectives' included; this holds for any other way in
+        let operator = connection.mode == Mode::Operator;
+        if operator && !matches!(method, "grant" | "prompt_answer") {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "an operator connection only starts agents and answers their permission prompts",
+            ));
+        }
+        if !operator && method == "prompt_answer" {
             return Err(RpcError::new(
                 ErrorCode::Unauthorized,
                 "only the operator that started an agent answers its permission prompts",
