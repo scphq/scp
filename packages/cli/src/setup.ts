@@ -125,6 +125,7 @@ export interface SetupOptions {
 }
 
 export interface SetupDeps {
+  checkCodex?: (bin: string, target: HookTarget) => void
   env: Env
   cwd: string
   out: (line: string) => void
@@ -1849,6 +1850,8 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       out(`  ${step.label}: ${head}`)
       for (const line of rest) deps.out(`      ${line}`)
     }
+    const target = plan.hooks.get(harness)
+    if (!options.write && harness === "codex" && target) deps.checkCodex?.(found.get(harness)!, target)
     if (options.undo && !mine.length) out("  nothing setup added")
   }
   unresolved += plan.problems
@@ -1949,6 +1952,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
         } else inPlace = desiredHooks(target.kind, target.file, target.blockStop, target.launch) === undefined
       } catch {}
       check(inPlace, `${harness} hooks: ${inPlace ? "in place" : needsReview ? "needs review" : "missing"} in ${target.file}`)
+      if (harness === "codex") deps.checkCodex?.(cli, target)
       if (harness === "claude" && inPlace) cacheClaudeVersion(cli, env, runNeutral)
       if (target.kind === "muse" && inPlace) {
         const plugin = verifyMusePlugin(cli, pluginDir(target.file), runNeutral, readFileSync(resolved(target.file), "utf8"))
@@ -2020,7 +2024,7 @@ export function parseSetupArgs(args: string[]): SetupOptions | "help" {
 }
 
 /** parses setup flags before the shared command parser */
-export function relaySetupCommand(args: string[], cwd: string, out: (line: string) => void, version = "0.0.0"): number {
+export async function relaySetupCommand(args: string[], cwd: string, out: (line: string) => void, version = "0.0.0"): Promise<number> {
   if (args[0] === "claude-desktop") {
     const desktop = parseClaudeDesktopArgs(args.slice(1))
     if (desktop === "help") {
@@ -2034,5 +2038,5 @@ export function relaySetupCommand(args: string[], cwd: string, out: (line: strin
     out(SETUP_HELP)
     return 0
   }
-  return relaySetup(options, { env: process.env, cwd, out, version })
+  return (await import("./codex-trust")).setupWithTrust(options, { env: process.env, cwd, out, version })
 }

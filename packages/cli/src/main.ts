@@ -886,7 +886,7 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
     if (positionals[0] !== "install" || positionals.length > 1)
       throw new RelayUsage(`${CLI_NAME} hooks takes install --harness claude|codex|opencode|agy|muse|kimi`)
     if (values.write && values.print) throw new RelayUsage("--print and --write: pick one")
-    return (await import("./install")).installHooks({
+    const code = (await import("./install")).installHooks({
       harness: values.harness as string | undefined,
       scope: values.scope as string | undefined,
       write: values.write === true,
@@ -896,6 +896,10 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
       cwd,
       out,
     })
+    if (values.harness === "codex" && values.scope === "user") {
+      for (const line of await (await import("./codex-trust")).installedCodexTrust(process.env, cwd, false)) out(line)
+    }
+    return code
   }
 
   if (verb === "relay") return (await import("./relay")).relayVerb(positionals, values.json === true)
@@ -1368,6 +1372,8 @@ export async function runVerb(
       const engine = broker && snapshot.broker ? brokerEngine(snapshot.broker.pid) : undefined
       const { goneClientLine, goneHookClients } = await import("./install")
       for (const client of goneHookClients(process.env, cwd)) note(`! ${goneClientLine(client)}`)
+      const { installedCodexTrust } = await import("./codex-trust")
+      for (const line of await installedCodexTrust(process.env, cwd, true)) process.stderr.write(`${line}\n`)
       const mcp = { mode: nativeMode(process.env), mounts: (await import("./setup")).mountEngines(process.env) }
       if (asJson) {
         json({ ...(snapshot.broker && engine ? { ...snapshot, broker: { ...snapshot.broker, engine } } : snapshot), mcp })

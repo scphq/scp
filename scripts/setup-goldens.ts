@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { setupWithTrust } from "../packages/cli/src/codex-trust";
 import {
   agyHookSet,
   type HookLaunch,
@@ -781,7 +782,7 @@ function agyCases() {
   ];
 }
 
-function codexSetup() {
+async function codexSetup() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "codex-goldens-")));
   const env = { HOME: root, PATH: root, SCP_ENGINE: "ts", SCP_NATIVE: "0" };
   const file = hooksTarget("codex", "user", env, root);
@@ -790,10 +791,12 @@ function codexSetup() {
   const read = (path: string) => (existsSync(path) ? strip(readFileSync(path, "utf8")) : null);
   try {
     writeFileSync(join(root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o755 });
-    writeFileSync(join(root, "codex"), '#!/bin/sh\necho "scp $HOME/swarm mcp --harness codex"\n', { mode: 0o755 });
+    writeFileSync(join(root, "codex"), readFileSync(join(dirname(FILE), "codex-trust.sh")), { mode: 0o755 });
+    writeFileSync(join(root, "mode"), "trusted-setup\n");
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(mcpFile("codex", env), `[mcp_servers.scp]\ncommand = "${root}/swarm"\nargs = ["mcp", "--harness", "codex"]\n`);
-    return ["plan", "write", "rerun", "manual", "undo"].map((mode) => {
+    const runs = [];
+    for (const mode of ["plan", "write", "rerun", "manual", "undo"]) {
       if (mode === "manual" || mode === "undo") {
         const config = JSON.parse(readFileSync(file, "utf8"));
         if (mode === "manual") {
@@ -803,15 +806,67 @@ function codexSetup() {
         writeFileSync(file, json(config));
       }
       const before = { hooks: read(file), manifest: read(manifest) };
-      const output = setupCommand(env, { harness: "codex", write: mode !== "plan", undo: mode === "undo" });
-      return { mode, before, ...output, hooks: read(file), manifest: read(manifest) };
-    });
+      let stdout = "";
+      let stderr = "";
+      const code = await setupWithTrust(
+        { harness: "codex", write: mode !== "plan", undo: mode === "undo" },
+        {
+          env,
+          now: new Date(NOW),
+          cwd: root,
+          out: (line) => {
+            stdout += `${strip(line)}\n`;
+          },
+          err: (line) => {
+            stderr += `${strip(line)}\n`;
+          },
+        },
+      );
+      runs.push({ mode, before, code, stdout, stderr, hooks: read(file), manifest: read(manifest) });
+    }
+    return runs;
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 }
 
-function goldens(): string {
+async function codexTrust() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "codex-goldens-")));
+  const env = { HOME: root, PATH: root, SCP_ENGINE: "ts", SCP_NATIVE: "0" };
+  try {
+    writeFileSync(join(root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o755 });
+    writeFileSync(join(root, "codex"), readFileSync(join(dirname(FILE), "codex-trust.sh")), { mode: 0o755 });
+    const config = mcpFile("codex", env);
+    mkdirSync(dirname(config), { recursive: true });
+    writeFileSync(config, `[features]\nhooks = false\n[mcp_servers.scp]\ncommand = "${root}/swarm"\nargs = ["mcp", "--harness", "codex"]\n`);
+    const runs = [];
+    for (const mode of ["write", "plan", "unsupported"]) {
+      writeFileSync(join(root, "mode"), mode === "unsupported" ? "unsupported\n" : "setup\n");
+      let stdout = "";
+      let stderr = "";
+      const code = await setupWithTrust(
+        { harness: "codex", write: mode !== "plan" },
+        {
+          env,
+          now: new Date(NOW),
+          cwd: root,
+          out: (line) => {
+            stdout += `${line.replaceAll(root, "<root>")}\n`;
+          },
+          err: (line) => {
+            stderr += `${line.replaceAll(root, "<root>")}\n`;
+          },
+        },
+      );
+      runs.push({ mode, code, stdout, stderr });
+    }
+    return runs;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function goldens(): Promise<string> {
   return json({
     now: NOW,
     quote,
@@ -820,6 +875,7 @@ function goldens(): string {
     entries,
     agy,
     agySetup: agyCases(),
+    codexTrust: await codexTrust(),
     muse,
     opencode,
     handlers: HANDLERS,
@@ -827,7 +883,7 @@ function goldens(): string {
     merges,
     contents,
     scenarios: SCENARIOS.map(scenario),
-    codexSetup: codexSetup(),
+    codexSetup: await codexSetup(),
     kimiSetup,
     kimiUndo: [
       kimiUndo("fresh install", {}),
@@ -843,7 +899,7 @@ function goldens(): string {
   });
 }
 
-const text = goldens();
+const text = await goldens();
 if (process.argv.includes("--check")) {
   let current = "";
   try {
