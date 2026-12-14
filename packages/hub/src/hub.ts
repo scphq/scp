@@ -1,5 +1,5 @@
 import { HOP_FLOOR_MAX, parseLimits, RATE_DURATIONS, RATE_LIMITS, ROLLOUT_CLOSE, type RolloutNotice, wireLimits } from "@scp-dev/core"
-import { OBJ_LIMITS, OBJ_PARTS, type ObjCaller, type ObjLimits, parseFrame } from "@scp-dev/core"
+import { OBJ_LIMITS, OBJ_PARTS, type ObjCaller, type ObjLimits, type ObjTag, parseFrame } from "@scp-dev/core"
 import { MCP_PROTOCOLS, REMOTE_TOOLS, type ToolResult, ToolInputError, str as mcpString, text as mcpText, validHandle } from "@scp-dev/core"
 import { remoteTool, type McpCall } from "./mcp-tools"
 import {
@@ -68,7 +68,7 @@ import {
 } from "@scp-dev/core"
 import { endpointParts, PART_BYTES, renameGroup, PART_VIEWS, SYNC_ENDPOINTS, SYNC_PARTS, SyncTracker, syncPart } from "./parts"
 import { type AccountMember, FederatedCore, MACHINE_NAME, MEMBER_ENDED, type MirrorChange, prefixRange, type RemoteView, type XEndpoint } from "./federation"
-import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits, type Origin } from "./judge-gate"
+import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits, notifyAfterSend, type Origin } from "./judge-gate"
 import { countLocal, type HubStats, hubStatsSql, migrateStats } from "./stats"
 
 export interface McpRequest {
@@ -681,19 +681,18 @@ export class RelayHub {
 
   /** delivers a held message as its sender, every send check run again */
   async holdRelease(id: string, options: { redacted?: boolean; by: string }): Promise<SendResult> {
-    const released = await this.judged().release(id, options, this.deliverJudged)
-    const kept = this.core ? this.relay.objState(`hold:${id}`) : null
-    const turn = kept ? (JSON.parse(kept) as { chat?: string; seq?: number }) : null
-    if (kept && typeof turn?.chat === "string" && typeof released.id === "string") {
-      this.relay.objState(`hold:${id}`, "")
-      this.relay.objectives.chatSent(turn.chat, Number(turn.seq))
-      this.objFlush()
-    } else if (kept && typeof released.id === "string") {
-      const core = this.relay
+    const gate = this.judged()
+    const core = this.relay
+    const kept = core.objState(`hold:${id}`)
+    const saved = kept ? (JSON.parse(kept) as ObjTag | { chat: string; seq: number }) : null
+    const released = await gate.release(id, options, (from, send, origin) => {
+      if (saved && "comment" in saved && !origin.obj?.comment) origin.obj = saved
+      return this.deliverJudged(from, send, origin)
+    })
+    if (saved && typeof released.id === "string") {
       core.objState(`hold:${id}`, "")
-      const ask = JSON.parse(kept) as { comment: string; to?: string }
-      core.objectives.askSent(ask.comment, { message: released.id, to: ask.to })
-      this.objFlush()
+      if ("chat" in saved) core.objectives.chatSent(saved.chat, saved.seq)
+      notifyAfterSend("comment" in saved, this.logAskError, () => this.objFlush())
     }
     return released
   }
@@ -2420,10 +2419,14 @@ export class RelayHub {
     const core = this.relay
     const bytes = this.room(from, send.body)
     const result = core.within(machine, () => core.send(from, send, origin.obj ? { ...origin, objectives: true } : origin))
-    if (!result.duplicate) this.stash(bytes)
-    if (!result.duplicate) this.delivered(from, result, send.kind ?? "message")
+    if (!result.duplicate) {
+      this.stash(bytes)
+      notifyAfterSend(!!origin.obj?.comment, this.logAskError, () => this.delivered(from, result, send.kind ?? "message"))
+    }
     return result
   }
+
+  private readonly logAskError = (error: string) => this.deps.log?.("relay_internal_error", { account: this.account, method: "obj_ask", error })
 
   private readonly deliverJudged: Deliver = async (from, send, { machine, ...origin }) =>
     isTopicAddress(send.to)
@@ -2492,10 +2495,10 @@ export class RelayHub {
         } finally {
           if (sending !== null) this.objSending.delete(sending)
         }
-        core.objectives.idemStore(caller.principal, params.client_id, result)
+        core.objectives.idemStore(caller.principal, params.client_id, method === "obj_ask" && result.error === "unavailable" ? null : result)
       }
     }
-    this.objFlush()
+    notifyAfterSend(method === "obj_ask" && typeof result.message === "string", this.logAskError, () => this.objFlush())
     if (caller.kind === "member" && (method === "obj_inbox_mark" || method === "obj_batch")) {
       try {
         this.deps.objDashboard?.(
@@ -2552,8 +2555,8 @@ export class RelayHub {
     const send = { to: spec.address ?? "", body: spec.text, thread: spec.thread, ...(method === "obj_ask" ? { kind: "request" as const } : {}) } as SendParams
     const gate = this.judgeGate()
     const machine = core.machineOf(from)
-    const tag = spec.obj ? { obj: { via: spec.via ?? null, obj: spec.obj } } : {}
-    const go = () => (gate ? gate.send(from, send, { machine, ...tag }, this.deliverJudged) : Promise.resolve(this.deliverOn(machine, from, send, tag)))
+    const obj: ObjTag = { via: spec.via ?? null, obj: spec.obj, ...(method === "obj_ask" ? { comment: spec.comment!, to: spec.to! } : {}) }
+    const go = () => (gate ? gate.send(from, send, { machine, obj }, this.deliverJudged) : this.deliverOn(machine, from, send, { obj }))
     if (method === "obj_chat_send") {
       try {
         if (!spec.address) throw new RelayError("not_found", "the chat's endpoint is gone")
@@ -2572,10 +2575,9 @@ export class RelayHub {
       const sent = await go()
       if (sent.held) {
         core.objectives.askSent(spec.comment!, { error: "held" })
-        core.objState(`hold:${sent.held.hold_id}`, JSON.stringify({ comment: spec.comment, to: spec.to, via: spec.via ?? null, obj: spec.obj ?? null }))
+        core.objState(`hold:${sent.held.hold_id}`, JSON.stringify(obj))
         return { ...out, message: null, pending: false, held: true }
       }
-      core.objectives.askSent(spec.comment!, { message: sent.id, to: spec.to })
       return { ...out, message: sent.id }
     } catch (error) {
       const code = error instanceof RelayError ? error.code : "unavailable"
