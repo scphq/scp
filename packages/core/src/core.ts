@@ -5021,7 +5021,11 @@ export class RelayCore {
         origin.obj?.via ?? null,
         origin.obj?.obj ? JSON.stringify(origin.obj.obj) : null,
       )
-      if (origin.obj?.comment) this.objectives.askSent(origin.obj.comment, { message: id, to: origin.obj.to })
+      if (origin.obj?.comment) {
+        const { comment, to } = origin.obj
+        if (this.objExternal) this.objQueueAsk(comment, id, to)
+        else this.objectives.askSent(comment, { message: id, to })
+      }
       if (parent) this.sql.all(`UPDATE deliveries SET acked_at = ? WHERE message_id = ? AND endpoint = ? AND acked_at IS NULL`, now, parent.id, from)
       if (parent && kind === "reply" && parent.thread.startsWith("obj:")) {
         if (this.objExternal) this.objExternal.answered(parent.id, from, params.body)
@@ -10271,7 +10275,7 @@ export class RelayCore {
     this.sql.all(`CREATE TABLE IF NOT EXISTS obj_host_seen (id TEXT PRIMARY KEY, at INTEGER NOT NULL)`)
   }
 
-  /** a host job for an external provider (a release, a grant mapping, an answer) that failed, retried until it reaches it */
+  /** a durable host call to the external provider */
   objJobAdd(kind: string, payload: unknown, delayMs: number | undefined = 30_000): number {
     this.objHostTable()
     return one<{ id: number }>(
@@ -10364,7 +10368,24 @@ export class RelayCore {
     )
   }
 
-  /** whether an ask's `obj_ask_sent` waits for a retry: its answer goes to the provider only after it */
+  private objQueueAsk(comment: string, message: string, to: string | undefined): void {
+    if (!to) throw new RelayError("unavailable", "the provider omitted the ask target")
+    this.objJobAdd("obj_ask_sent", { comment, message, to }, 0)
+    this.objDropAskErrors(comment)
+  }
+
+  /** A delivered request supersedes earlier error reports for its ask. */
+  objDropAskErrors(comment: string): void {
+    this.objHostTable()
+    this.sql.all(
+      `DELETE FROM obj_host_jobs WHERE kind = 'obj_ask_sent'
+       AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.comment') = ?
+       AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.error') IS NOT NULL`,
+      comment,
+    )
+  }
+
+  /** An answer waits for its registration even during backoff. */
   objAskRegistering(message: string): boolean {
     this.objHostTable()
     return !!one(
