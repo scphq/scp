@@ -10,6 +10,7 @@ impl AccountHub {
         p: &Value,
     ) -> Result<Value> {
         match method {
+            "bridge_grant_map" if self.obj_served() => self.bridge_grant_map(c, p).await,
             "obj_chat_sync" if c.chat_sync => self.obj_chat_sync(c, p).await,
             "mirror" => {
                 self.mirrored_full = false;

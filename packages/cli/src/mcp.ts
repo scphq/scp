@@ -1,5 +1,5 @@
 import { type Claim, CLI_NAME, validHandle } from "@scp-dev/core"
-import { connectBroker, relayDir } from "@scp-dev/broker"
+import { connectBroker, readProcessKey, relayDir } from "@scp-dev/broker"
 import { runRelayMcp, sessionInboxOf, type SpawnRequest } from "@scp-dev/mcp"
 import { CHANNELS_ENV, RelayUsage, startDaemon } from "./common"
 import { cloudWithoutBroker, coworkLive } from "./hook-fast"
@@ -93,6 +93,7 @@ export function shimIdentityInput(values: Values): IdentityInput {
     ...(values.as !== undefined ? { as: values.as } : {}),
     ...(values.harness !== undefined ? { harness: values.harness } : {}),
     fallbackHarness: "mcp",
+    readProcessKey,
     cwd: safeCwd(),
     env: process.env,
     ...(process.env.SCP_HARNESS_ORIGIN ? { harnessOrigin: process.env.SCP_HARNESS_ORIGIN } : {}),

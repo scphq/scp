@@ -1,6 +1,7 @@
 //! The hub socket: hello, the full mirror, watch and subscribe; deltas out, endpoints and deliveries in.
 
 mod chats;
+mod grants;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,11 +53,14 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const MIRROR_BARRIER: Duration = Duration::from_secs(10);
 /// room left in the hub's frame for the JSON-RPC envelope around a mirror's endpoints
 pub const MIRROR_FRAME_BYTES: usize = 262_144 - 1024;
+/// the most endpoints a hub takes in a mirror sync
+const SYNC_ENDPOINTS: u64 = 65_536;
 /// an inject that fails this many times in a row is rejected to the hub as a dead letter
 const DEAD_LETTER_ATTEMPTS: u32 = 3;
 const RECONCILE_EVERY: Duration = Duration::from_secs(2);
 const CHAT_PERIOD: Duration = Duration::from_secs(30);
 const CHAT_BATCH: usize = 64;
+const HISTORY_EVERY: Duration = Duration::from_secs(60);
 /// how long a read of the rollout status may take
 const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 /// closes after which a link that was up asks the hub whether it is updating
@@ -123,24 +127,34 @@ pub const WAKEABLE_MIRROR_MS: i64 = 86_400_000;
 
 /// what a peer can still reach: a human, a live agent, one active within historicAfterS, or one a message wakes that was active within a day
 pub fn reachable(view: &Value, now: i64) -> bool {
+    in_mirror(view, now, false)
+}
+
+fn in_mirror(view: &Value, now: i64, day_only: bool) -> bool {
     if view["kind"] != "agent"
         || matches!(view["presence"].as_str(), Some("online" | "idle"))
-        || view["historic"] != true
+        || (!day_only && view["historic"] != true)
     {
         return true;
     }
     let wakeable = view["presence"] == "hibernated"
         || view["revivable"] == true
         || !matches!(view.get("wake"), None | Some(Value::Null)) && view["wake"] != "none";
-    wakeable
+    (view["historic"] != true || wakeable)
         && super::rows::parse_time(view.get("active_at"))
             .is_some_and(|at| at >= now - WAKEABLE_MIRROR_MS)
 }
 
-/// a row sent once more as it leaves the mirror: one asleep shows offline, so the hub stops showing it hibernated
+/// a row leaving the mirror shows offline without a broker wake
 fn retire(view: &mut Value) {
     if view["presence"] == "hibernated" {
         view["presence"] = json!("offline");
+    }
+    if view["wake"]
+        .as_str()
+        .is_some_and(|wake| !wake.starts_with("hook:"))
+    {
+        view["wake"] = Value::Null;
     }
 }
 
@@ -436,6 +450,8 @@ struct Link {
     hang_up: Option<Arc<Notify>>,
     generation: u64,
     connected: bool,
+    /// Hub chats can arrive after hello, before the mirror is queued.
+    hello_complete: bool,
     ready: bool,
     /// the hub turned this bridge away: it tries again every `parked`, keeping that state message until it links
     parked: bool,
@@ -453,6 +469,9 @@ struct Link {
     credential_error: Option<String>,
     known: HashSet<String>,
     sent: HashMap<String, String>,
+    next_history: tokio::time::Instant,
+    day_only: bool,
+    history_fallback_cap: Option<u64>,
     inflight: BTreeSet<i64>,
     acked_max: i64,
     local_queue: Vec<Value>,
@@ -470,29 +489,57 @@ struct Link {
     objectives: bool,
     chat_sync: bool,
     chat_retry: Arc<Notify>,
+    grants: grants::GrantLink,
 }
 
-/// removes a request's waiter however its wait ends, also when the caller drops it
-struct Waiting<'a> {
-    bridge: &'a Bridge,
-    id: u64,
-}
-
-impl Drop for Waiting<'_> {
-    fn drop(&mut self) {
-        self.bridge.forget(self.id);
+impl Link {
+    fn current(&self, generation: u64) -> bool {
+        self.generation == generation && self.writer.is_some()
     }
+
+    fn hello_generation(&self) -> Option<u64> {
+        (self.hello_complete && self.writer.is_some()).then_some(self.generation)
+    }
+}
+
+type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, Failure>>>>>;
+type Commands = mpsc::UnboundedReceiver<(u64, Command)>;
+
+/// a queued request removed from pending even when dropped before its answer
+struct Waiting {
+    pending: Pending,
+    id: u64,
+    generation: u64,
+    reply: oneshot::Receiver<Result<Value, Failure>>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&self.id);
+        }
+    }
+}
+
+/// deltas bound to the link whose snapshot they follow
+pub struct MirrorBatch {
+    generation: u64,
+    views: Vec<Value>,
 }
 
 pub struct Bridge {
     pub config: BridgeConfig,
     link: StdMutex<Link>,
-    pending: StdMutex<HashMap<u64, oneshot::Sender<Result<Value, Failure>>>>,
+    pending: Pending,
     next_id: AtomicU64,
-    commands: mpsc::UnboundedSender<Command>,
-    receiver: StdMutex<Option<mpsc::UnboundedReceiver<Command>>>,
+    commands: mpsc::UnboundedSender<(u64, Command)>,
+    receiver: StdMutex<Option<Commands>>,
     up: watch::Sender<bool>,
     kick: Notify,
+    grant_wake: Notify,
+    grant_clock_file: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    grant_clock: AtomicU64,
 }
 
 impl Bridge {
@@ -514,6 +561,7 @@ impl Bridge {
                 hang_up: None,
                 generation: 0,
                 connected: false,
+                hello_complete: false,
                 ready: false,
                 parked: false,
                 yielding: false,
@@ -528,6 +576,9 @@ impl Bridge {
                 credential_error: None,
                 known: HashSet::new(),
                 sent: HashMap::new(),
+                next_history: tokio::time::Instant::now(),
+                day_only: false,
+                history_fallback_cap: None,
                 inflight: BTreeSet::new(),
                 acked_max: 0,
                 local_queue: Vec::new(),
@@ -540,14 +591,20 @@ impl Bridge {
                 objectives: false,
                 chat_sync: false,
                 chat_retry: Arc::default(),
+                grants: grants::GrantLink::default(),
             }),
             config,
-            pending: StdMutex::new(HashMap::new()),
+            pending: Pending::default(),
             next_id: AtomicU64::new(1),
             commands,
             receiver: StdMutex::new(Some(receiver)),
             up: watch::channel(false).0,
             kick: Notify::new(),
+            grant_wake: Notify::new(),
+            grant_clock_file: crate::objectives::test_hook("SCP_TEST_OBJ_GRANT_CLOCK")
+                .map(Into::into),
+            #[cfg(test)]
+            grant_clock: AtomicU64::new(0),
         });
         core.federation.machine = Some(bridge.config.machine.clone());
         core.federation.bridge = Some(bridge.clone());
@@ -564,8 +621,9 @@ impl Bridge {
         self.link().connected
     }
 
-    fn ready(&self) -> bool {
-        self.link().ready
+    fn ready_generation(&self) -> Option<u64> {
+        let link = self.link();
+        (link.ready && link.writer.is_some()).then_some(link.generation)
     }
 
     fn set_state(&self, up: bool, error: Option<String>) {
@@ -803,10 +861,12 @@ impl Bridge {
             link.chat_sync = false;
             link.local_queue.clear();
             link.connected = false;
+            link.hello_complete = false;
             link.ready = false;
             link.writer.take()
         };
         self.up.send_replace(false);
+        self.wake_grants();
         self.reject_pending("the bridge stopped");
         if let Some(writer) = writer {
             let _ = writer.send(Message::Close(Some(CloseFrame {
@@ -833,6 +893,16 @@ impl Bridge {
             .await
     }
 
+    async fn request_on(
+        &self,
+        generation: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, Failure> {
+        self.request_until(method, params, None, Duration::ZERO, Some(generation))
+            .await
+    }
+
     /// a request whose wait for the answer also ends at `deadline`; a full [`REPLY_TIMEOUT`] past `wait` without one hangs up
     /// the socket
     async fn request_until(
@@ -843,53 +913,64 @@ impl Bridge {
         wait: Duration,
         expected: Option<u64>,
     ) -> Result<Value, Failure> {
+        let queued = self.enqueue(expected, method, params)?;
+        self.answer(queued, method, deadline, wait).await
+    }
+
+    /// queues in caller order, independently of when the caller awaits the reply
+    fn enqueue(
+        &self,
+        expected: Option<u64>,
+        method: &str,
+        params: Value,
+    ) -> Result<Waiting, Failure> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        let generation = {
-            let link = self.link();
-            if expected.is_some_and(|generation| generation != link.generation) {
-                return Err(Failure::link("the hub connection changed"));
-            }
-            let Some(writer) = link.writer.clone() else {
-                return Err(Failure::link("the hub is not connected"));
-            };
-            let generation = link.generation;
-            drop(link);
-            if let Ok(mut pending) = self.pending.lock() {
-                pending.insert(id, tx);
-            }
-            let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-            if let Err(error) = writer.send(Message::text(frame.to_string())) {
-                if let Ok(mut pending) = self.pending.lock() {
-                    pending.remove(&id);
-                }
-                return Err(Failure::link(format!(
-                    "the hub connection failed ({error})"
-                )));
-            }
-            generation
+        let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let message = Message::text(frame.to_string());
+        let (tx, reply) = oneshot::channel();
+        let link = self.link();
+        if expected.is_some_and(|generation| generation != link.generation) {
+            return Err(Failure::link("the hub connection changed"));
+        }
+        let Some(writer) = &link.writer else {
+            return Err(Failure::link("the hub is not connected"));
         };
-        let _waiting = Waiting { bridge: self, id };
+        let queued = Waiting {
+            pending: self.pending.clone(),
+            id,
+            generation: link.generation,
+            reply,
+        };
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.insert(id, tx);
+        }
+        writer
+            .send(message)
+            .map_err(|error| Failure::link(format!("the hub connection failed ({error})")))?;
+        Ok(queued)
+    }
+
+    async fn answer(
+        &self,
+        mut queued: Waiting,
+        method: &str,
+        deadline: Option<tokio::time::Instant>,
+        wait: Duration,
+    ) -> Result<Value, Failure> {
         let full = tokio::time::Instant::now() + REPLY_TIMEOUT + wait;
         let until = deadline.map_or(full, |deadline| deadline.min(full));
-        match tokio::time::timeout_at(until, rx).await {
+        match tokio::time::timeout_at(until, &mut queued.reply).await {
             Ok(reply) => reply.unwrap_or_else(|_| Err(Failure::link("the hub connection closed"))),
             Err(_) if until < full => Err(Failure::link(format!(
                 "the hub did not answer {method} in time"
             ))),
             Err(_) => {
-                self.hang_up(generation);
+                self.hang_up(queued.generation);
                 Err(Failure::link(format!(
                     "the hub did not answer {method} within {} s",
                     (REPLY_TIMEOUT + wait).as_secs()
                 )))
             }
-        }
-    }
-
-    fn forget(&self, id: u64) {
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.remove(&id);
         }
     }
 
@@ -903,10 +984,16 @@ impl Bridge {
         }
     }
 
-    fn fire_and_forget(self: &Arc<Self>, method: &'static str, params: Value) {
+    fn fire_and_forget(self: &Arc<Self>, generation: u64, method: &'static str, params: Value) {
+        if let Ok(queued) = self.enqueue(Some(generation), method, params) {
+            self.await_reply(queued, method);
+        }
+    }
+
+    fn await_reply(self: &Arc<Self>, queued: Waiting, method: &'static str) {
         let bridge = self.clone();
         tokio::spawn(async move {
-            if let Err(failure) = bridge.request(method, params).await
+            if let Err(failure) = bridge.answer(queued, method, None, Duration::ZERO).await
                 && failure.code() != Some(ErrorCode::Unavailable)
             {
                 log(&format!(
@@ -918,7 +1005,7 @@ impl Bridge {
     }
 
     fn command(&self, command: Command) {
-        let _ = self.commands.send(command);
+        let _ = self.commands.send((self.link().generation, command));
     }
 
     pub fn changed(&self, endpoint: &str) {
@@ -930,7 +1017,10 @@ impl Bridge {
     }
 
     pub fn renamed(&self, endpoint: &str, was: &str) {
-        self.command(Command::Renamed(endpoint.to_owned(), was.to_owned()));
+        if let Some(generation) = self.ready_generation() {
+            let command = Command::Renamed(endpoint.to_owned(), was.to_owned());
+            let _ = self.commands.send((generation, command));
+        }
     }
 
     pub fn activity(&self, endpoint: &str, row: &Value) {
@@ -995,8 +1085,16 @@ impl Bridge {
 
     /// an `obj_*` call on the org's spaces; never call it holding the core
     pub async fn obj_forward(&self, request: Value) -> Result<Value, RpcError> {
+        self.obj_forward_on(request, None).await
+    }
+
+    async fn obj_forward_on(
+        &self,
+        request: Value,
+        generation: Option<u64>,
+    ) -> Result<Value, RpcError> {
         let wait = forward_wait(&request["params"]["wait_s"]);
-        self.request_until("obj_forward", request, None, wait, None)
+        self.request_until("obj_forward", request, None, wait, generation)
             .await
             .map_err(|f| f.error)
     }
@@ -1036,17 +1134,22 @@ impl Bridge {
     }
 
     /// the deltas of these endpoints for [`Bridge::push_mirror`], read while the caller holds the core
-    pub async fn mirror_views(&self, core: &Core, ids: Vec<String>) -> Vec<Value> {
-        if !self.ready() {
-            return Vec::new();
-        }
-        let Ok(world) = core.world().await else {
-            return Vec::new();
-        };
+    pub async fn mirror_views(&self, core: &Core, ids: &[String]) -> Option<MirrorBatch> {
+        self.mirror_rows(core, ids, false).await
+    }
+
+    async fn mirror_rows(
+        &self,
+        core: &Core,
+        ids: &[String],
+        required: bool,
+    ) -> Option<MirrorBatch> {
+        let generation = self.ready_generation()?;
+        let world = core.world().await.ok()?;
         let now = now_ms();
         let mut views = Vec::new();
         for id in ids {
-            let Ok(Some(row)) = core.by_id(&id).await else {
+            let Ok(Some(row)) = core.by_id(id).await else {
                 continue;
             };
             if !core.mirrored(&self.config.mirror, &row) {
@@ -1060,32 +1163,39 @@ impl Bridge {
             };
             let handle = handle_in(view["address"].as_str().unwrap_or("")).to_owned();
             let mut link = self.link();
-            if reachable(&view, now) {
+            if !link.current(generation) {
+                return None;
+            }
+            let reach = in_mirror(&view, now, link.day_only);
+            if required || reach {
                 link.known.insert(handle);
-            } else if link.known.remove(&handle) {
-                retire(&mut out);
-            } else {
+            } else if !link.known.remove(&handle) {
                 continue;
             }
-            link.sent.insert(id, fingerprint(&out));
+            if !reach {
+                retire(&mut out);
+            }
+            link.sent.insert(id.clone(), fingerprint(&out));
             drop(link);
             views.push(out);
         }
-        views
+        (!views.is_empty()).then_some(MirrorBatch { generation, views })
+    }
+
+    async fn push_mirror_batch(&self, batch: &[Value], generation: u64) -> Result<(), RpcError> {
+        let params = json!({"endpoints": batch, "full": false});
+        self.request_on(generation, "mirror", params)
+            .await
+            .map(|_| ())
+            .map_err(|f| f.error)
     }
 
     /// sends deltas from [`Bridge::mirror_views`]: true once the hub took them within the barrier; never call it holding the core
-    pub async fn push_mirror(&self, views: Vec<Value>) -> bool {
-        if views.is_empty() {
-            return false;
-        }
+    pub async fn push_mirror(&self, batch: MirrorBatch) -> bool {
+        let MirrorBatch { generation, views } = batch;
         let pushed = async {
             for batch in views.chunks(MIRROR_NOW_BATCH) {
-                if self
-                    .request("mirror", json!({"endpoints": batch, "full": false}))
-                    .await
-                    .is_err()
-                {
+                if self.push_mirror_batch(batch, generation).await.is_err() {
                     return false;
                 }
             }
@@ -1116,6 +1226,7 @@ impl Bridge {
             return;
         };
         tokio::spawn(self.clone().commands(core.clone(), receiver));
+        tokio::spawn(self.clone().run_grants(core.clone()));
         tokio::spawn(self.clone().run(core));
     }
 
@@ -1277,6 +1388,7 @@ impl Bridge {
             link.writer = Some(writer);
             link.hang_up = Some(hang_up.clone());
             link.generation += 1;
+            link.hello_complete = false;
             link.chat_sync = false;
             link.revoked_reason = None;
             link.handshake_error = None;
@@ -1327,6 +1439,7 @@ impl Bridge {
                 link.writer = None;
                 link.hang_up = None;
             }
+            link.hello_complete = false;
             link.ready = false;
             link.chat_sync = false;
             link.flushing = false;
@@ -1481,22 +1594,14 @@ impl Bridge {
         let _ = waiter.send(result);
     }
 
-    fn current(&self, generation: u64) -> bool {
-        let link = self.link();
-        link.generation == generation && link.writer.is_some()
-    }
-
     async fn handshake(self: Arc<Self>, core: SharedCore, generation: u64) {
         let result = self.handshake_steps(&core, generation).await;
         let Err(failure) = result else {
-            if self.current(generation) {
+            if self.link().current(generation) {
                 tokio::spawn(self.clone().flush(core, generation));
             }
             return;
         };
-        if !self.current(generation) {
-            return;
-        }
         let message = failure.error.message.clone();
         let error = match failure.code() {
             Some(ErrorCode::Unauthorized | ErrorCode::InvalidParams) => {
@@ -1510,6 +1615,9 @@ impl Bridge {
         };
         let writer = {
             let mut link = self.link();
+            if !link.current(generation) {
+                return;
+            }
             link.handshake_error = Some(error);
             link.writer.clone()
         };
@@ -1533,10 +1641,7 @@ impl Bridge {
         if self.link().yielding {
             params["yield"] = json!(true);
         }
-        let send = |method: &'static str, params| {
-            self.request_until(method, params, None, Duration::ZERO, Some(generation))
-        };
-        let hello = send("hello", params).await?;
+        let hello = self.request_on(generation, "hello", params).await?;
         let account = hello["account"].as_str().unwrap_or_default().to_owned();
         let others: Vec<String> = hello["others"]
             .as_array()
@@ -1544,16 +1649,15 @@ impl Bridge {
             .flatten()
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
-        let frames = {
+        let extended = {
             let mut guard = core.lock().await;
             {
                 let mut link = self.link();
-                if link.generation != generation || link.writer.is_none() {
+                if !link.current(generation) {
                     return Ok(());
                 }
                 guard.federation.account = Some(account.clone());
                 guard.federation.aliases = HashSet::from([account.clone()]);
-                link.ready = true;
                 link.topics = hello["capabilities"]
                     .as_array()
                     .is_some_and(|caps| caps.iter().any(|c| c == "topics"));
@@ -1562,10 +1666,13 @@ impl Bridge {
                     .is_some_and(|caps| caps.iter().any(|c| c == "objectives"));
                 link.chat_sync = link.objectives && hello["chat_sync"] == true;
                 link.chat_retry = Arc::default();
-                link.known.clear();
-                link.sent.clear();
+                link.grants = self.grant_hello(&hello, link.objectives);
+                link.hello_complete = true;
             }
             super::set_others(&account, others);
+            self.grant_reconnect(&guard)
+                .await
+                .map_err(|error| Failure { error, hub: false })?;
             let follow: HashSet<String> = hello["follow"]
                 .as_array()
                 .into_iter()
@@ -1575,12 +1682,36 @@ impl Bridge {
             self.apply_remote(&mut guard, &hello["endpoints"], true, &follow)
                 .await;
             link_pending(&mut guard, false).await;
-            self.full_mirror(&mut guard)
-                .await
-                .map_err(|error| Failure { error, hub: false })?
+            guard.extended_history()
         };
-        for frame in frames {
-            send("mirror", frame).await?;
+        let cap = hello["limits"]["endpoints"].as_u64().unwrap_or(u64::MAX);
+        let limit = cap.min(SYNC_ENDPOINTS);
+        let day_only = self
+            .link()
+            .history_fallback_cap
+            .is_some_and(|fallback| cap <= fallback);
+        if let Err(failure) = self.snapshot(core, generation, limit, day_only).await {
+            if day_only
+                || !extended
+                || failure.code() != Some(ErrorCode::TooLarge)
+                || !failure.error.message.contains(" endpoints")
+            {
+                return Err(failure);
+            }
+            let warn = {
+                let mut link = self.link();
+                if !link.current(generation) {
+                    return Err(failure);
+                }
+                link.history_fallback_cap.replace(cap).is_none()
+            };
+            if warn {
+                log(&format!(
+                    "relay bridge: limiting mirror history to one day until the endpoint limit increases: {}",
+                    failure.error.message
+                ));
+            }
+            self.snapshot(core, generation, limit, true).await?;
         }
         if self.sync_link(generation) {
             let started = tokio::time::Instant::now();
@@ -1590,10 +1721,11 @@ impl Bridge {
                     .periodic_chats(core.clone(), generation, started, ok),
             );
         }
-        send("watch", json!({})).await?;
-        send("subscribe", json!({"after": self.cursor()})).await?;
+        self.request_on(generation, "watch", json!({})).await?;
+        self.request_on(generation, "subscribe", json!({"after": self.cursor()}))
+            .await?;
         let mut link = self.link();
-        if link.generation != generation || link.writer.is_none() {
+        if !link.current(generation) {
             return Ok(());
         }
         link.attempt = 0;
@@ -1603,6 +1735,61 @@ impl Bridge {
         link.yielding = false;
         link.relinked = false;
         self.apply_state(&mut link, true, None);
+        self.retry_local(&mut link);
+        self.wake_grants();
+        Ok(())
+    }
+
+    /// all parts enter the socket queue under the core lock, ahead of the first delta
+    async fn snapshot(
+        &self,
+        core: &SharedCore,
+        generation: u64,
+        limit: u64,
+        day_only: bool,
+    ) -> Result<(), Failure> {
+        let (replies, saved) = {
+            let mut guard = core.lock().await;
+            {
+                let mut link = self.link();
+                if !link.current(generation) {
+                    return Err(Failure::link("the hub connection closed"));
+                }
+                link.day_only = day_only;
+                link.known.clear();
+                link.sent.clear();
+            }
+            let renames = self
+                .grant_renames(&guard)
+                .await
+                .map_err(|error| Failure { error, hub: false })?;
+            let frames = self
+                .full_mirror(&mut guard, generation, limit, &renames.handles)
+                .await
+                .map_err(|error| Failure { error, hub: false })?;
+            let mut replies = Vec::with_capacity(frames.len());
+            for frame in frames {
+                replies.push(self.enqueue(Some(generation), "mirror", frame)?);
+            }
+            let mut link = self.link();
+            if !link.current(generation) {
+                return Ok(());
+            }
+            link.ready = true;
+            (replies, renames.saved)
+        };
+        for reply in replies {
+            self.answer(reply, "mirror", None, Duration::ZERO).await?;
+        }
+        if let Some(saved) = saved {
+            let guard = core.lock().await;
+            if !self.link().current(generation) {
+                return Ok(());
+            }
+            self.ack_renames(&guard, &saved)
+                .await
+                .map_err(|error| Failure { error, hub: false })?;
+        }
         Ok(())
     }
 
@@ -1709,10 +1896,17 @@ impl Bridge {
     }
 
     /// the full mirror: the reachable rows and their parents, plus what the hub may still show reachable so it learns otherwise
-    async fn full_mirror(&self, core: &mut Core) -> Result<Vec<Value>, RpcError> {
+    async fn full_mirror(
+        &self,
+        core: &mut Core,
+        generation: u64,
+        limit: u64,
+        renames: &HashMap<String, String>,
+    ) -> Result<Vec<Value>, RpcError> {
         let world = core.world().await?;
+        let day_only = self.link().day_only;
         let rows: Vec<(Row, Value)> = core
-            .local_rows(false)
+            .mirror_rows(day_only)
             .await?
             .into_iter()
             .filter(|(row, _)| core.mirrored(&self.config.mirror, row))
@@ -1726,7 +1920,10 @@ impl Bridge {
         let now = now_ms();
         let mut all: Vec<(Row, Value)> = Vec::new();
         let mut walked: HashSet<String> = HashSet::new();
-        for (_, view) in rows.iter().filter(|(_, view)| reachable(view, now)) {
+        for (_, view) in rows
+            .iter()
+            .filter(|(_, view)| in_mirror(view, now, day_only))
+        {
             let mut at = view["parent"].as_str().map(str::to_owned);
             while let Some(address) = at.take() {
                 if !walked.insert(address.clone()) {
@@ -1744,7 +1941,8 @@ impl Bridge {
                 }
             }
         }
-        let known = self.link().known.clone();
+        let mut known = self.link().known.clone();
+        known.extend(renames.keys().map(|address| handle_in(address).to_owned()));
         let mut parents: HashMap<&str, usize> = HashMap::new();
         for (i, (_, v)) in all.iter().enumerate() {
             if let Some(address) = v["address"].as_str() {
@@ -1762,7 +1960,7 @@ impl Bridge {
         let mut sent: Vec<(bool, usize)> = Vec::new();
         let mut queued: HashSet<(bool, usize)> = HashSet::new();
         for (i, (_, view)) in rows.iter().enumerate() {
-            if !reachable(view, now) {
+            if !in_mirror(view, now, day_only) {
                 if known.contains(handle_in(view["address"].as_str().unwrap_or("")))
                     && queued.insert((true, i))
                 {
@@ -1822,7 +2020,7 @@ impl Bridge {
         for key in sent {
             let (row, view) = get(key);
             let mut out = core.outward(&world, row, view, self.config.redact).await?;
-            if !kept.contains(&key) || !reachable(view, now) {
+            if !kept.contains(&key) || !in_mirror(view, now, day_only) {
                 retire(&mut out);
             }
             prints.insert(
@@ -1831,10 +2029,26 @@ impl Bridge {
             );
             views.push(out);
         }
+        // a hub keeps accepted parts even when it refuses a later one
+        let count = views.len() as u64;
+        if count > limit {
+            return Err(RpcError::new(
+                ErrorCode::TooLarge,
+                format!("the mirror needs {count} endpoints, over the hub's limit of {limit}"),
+            ));
+        }
+        for view in &mut views {
+            if let Some(was) = view["address"].as_str().and_then(|a| renames.get(a)) {
+                view["was"] = json!(was);
+            }
+        }
         let frames = mirror_frames(views, &crate::messages::new_id("sync", now_ms()))?;
         let mut link = self.link();
-        link.known = known;
-        link.sent.extend(prints);
+        if link.current(generation) {
+            link.known = known;
+            link.sent.extend(prints);
+            link.next_history = tokio::time::Instant::now() + HISTORY_EVERY;
+        }
         Ok(frames)
     }
 
@@ -1849,7 +2063,8 @@ impl Bridge {
         let view = core.view(&row).await?;
         let handle = handle_in(view["address"].as_str().unwrap_or("")).to_owned();
         let now = now_ms();
-        let reach = reachable(&view, now);
+        let day_only = self.link().day_only;
+        let reach = in_mirror(&view, now, day_only);
         {
             let mut link = self.link();
             if reach {
@@ -1888,7 +2103,7 @@ impl Bridge {
         let mut out = Vec::new();
         for (row, view) in &chain {
             let mut wire = core.outward(&world, row, view, self.config.redact).await?;
-            if !reachable(view, now) {
+            if !in_mirror(view, now, day_only) {
                 retire(&mut wire);
             }
             self.link().sent.insert(
@@ -1900,14 +2115,45 @@ impl Bridge {
         Ok(out)
     }
 
-    async fn commands(
-        self: Arc<Self>,
-        core: SharedCore,
-        mut receiver: mpsc::UnboundedReceiver<Command>,
-    ) {
+    /// a queued batch whose timer fired across a relink waits for the new snapshot
+    fn retry_local(&self, link: &mut Link) {
+        if link.ready && !link.local_armed && !link.local_queue.is_empty() {
+            link.local_armed = true;
+            let _ = self.commands.send((link.generation, Command::FlushLocal));
+        }
+    }
+
+    fn flush_local(self: &Arc<Self>, generation: u64) {
+        let batch = {
+            let mut link = self.link();
+            link.local_armed = false;
+            if !link.ready || link.generation != generation {
+                self.retry_local(&mut link);
+                return;
+            }
+            std::mem::take(&mut link.local_queue)
+        };
+        for (i, chunk) in batch.chunks(LOCAL_PER_FRAME).enumerate() {
+            let params = json!({"events": chunk});
+            let Ok(queued) = self.enqueue(Some(generation), "local_events", params) else {
+                let mut link = self.link();
+                if !link.shut_down {
+                    link.local_queue
+                        .extend_from_slice(&batch[i * LOCAL_PER_FRAME..]);
+                    if link.generation != generation {
+                        self.retry_local(&mut link);
+                    }
+                }
+                return;
+            };
+            self.await_reply(queued, "local_events");
+        }
+    }
+
+    async fn commands(self: Arc<Self>, core: SharedCore, mut receiver: Commands) {
         let mut tick = tokio::time::interval(RECONCILE_EVERY);
         loop {
-            let command = tokio::select! {
+            let (generation, command) = tokio::select! {
                 command = receiver.recv() => match command { Some(c) => c, None => return },
                 _ = tick.tick() => {
                     self.reconcile(&core).await;
@@ -1917,15 +2163,22 @@ impl Bridge {
             if self.link().shut_down {
                 return;
             }
-            if !self.ready() && !matches!(command, Command::FlushLocal) {
+            let ready = self.ready_generation() == Some(generation);
+            if !ready && !matches!(command, Command::FlushLocal) {
                 continue;
             }
             match command {
                 Command::Changed(id) => {
                     let guard = core.lock().await;
+                    if !self.link().current(generation) {
+                        continue;
+                    }
                     match self.delta(&guard, &id).await {
-                        Ok(rows) if !rows.is_empty() => self
-                            .fire_and_forget("mirror", json!({"endpoints": rows, "full": false})),
+                        Ok(rows) if !rows.is_empty() => self.fire_and_forget(
+                            generation,
+                            "mirror",
+                            json!({"endpoints": rows, "full": false}),
+                        ),
                         Ok(_) => {}
                         Err(error) => {
                             log(&format!("relay bridge: mirror failed: {}", error.message))
@@ -1934,10 +2187,16 @@ impl Bridge {
                 }
                 Command::Resync => {
                     let mut guard = core.lock().await;
-                    match self.full_mirror(&mut guard).await {
+                    if !self.link().current(generation) {
+                        continue;
+                    }
+                    match self
+                        .full_mirror(&mut guard, generation, SYNC_ENDPOINTS, &HashMap::new())
+                        .await
+                    {
                         Ok(frames) => {
                             for frame in frames {
-                                self.fire_and_forget("mirror", frame);
+                                self.fire_and_forget(generation, "mirror", frame);
                             }
                         }
                         Err(error) => {
@@ -1947,6 +2206,9 @@ impl Bridge {
                 }
                 Command::Renamed(id, was) => {
                     let guard = core.lock().await;
+                    if !self.link().current(generation) {
+                        continue;
+                    }
                     let Ok(Some(row)) = guard.by_id(&id).await else {
                         continue;
                     };
@@ -1965,13 +2227,23 @@ impl Bridge {
                     };
                     {
                         let mut link = self.link();
+                        if !link.current(generation) {
+                            continue;
+                        }
+                        if !in_mirror(&view, now_ms(), link.day_only) {
+                            retire(&mut out);
+                        }
                         link.known.remove(&was);
                         link.known
                             .insert(handle_in(view["address"].as_str().unwrap_or("")).to_owned());
                         link.sent.insert(id, fingerprint(&out));
                     }
                     out["was"] = json!(was);
-                    self.fire_and_forget("mirror", json!({"endpoints": [out], "full": false}));
+                    self.fire_and_forget(
+                        generation,
+                        "mirror",
+                        json!({"endpoints": [out], "full": false}),
+                    );
                 }
                 Command::Activity(id, row) => {
                     let guard = core.lock().await;
@@ -1993,7 +2265,7 @@ impl Bridge {
                     if !self.config.redact && row["summary"].is_string() {
                         event["summary"] = row["summary"].clone();
                     }
-                    self.fire_and_forget("event", event);
+                    self.fire_and_forget(generation, "event", event);
                 }
                 Command::Local(event) => {
                     if self.link().local_queue.len() >= LOCAL_BUFFER {
@@ -2038,49 +2310,55 @@ impl Bridge {
                         });
                     }
                 }
-                Command::FlushLocal => {
-                    let (batch, ready) = {
-                        let mut link = self.link();
-                        link.local_armed = false;
-                        (std::mem::take(&mut link.local_queue), link.ready)
-                    };
-                    if !ready {
-                        continue;
-                    }
-                    for chunk in batch.chunks(LOCAL_PER_FRAME) {
-                        self.fire_and_forget("local_events", json!({"events": chunk}));
-                    }
-                }
+                Command::FlushLocal => self.flush_local(generation),
             }
         }
     }
 
     /// any mirrored row whose view moved since it was last sent goes out as a delta
     async fn reconcile(self: &Arc<Self>, core: &SharedCore) {
-        if !self.ready() {
+        let Some(generation) = self.ready_generation() else {
+            return;
+        };
+        let guard = core.lock().await;
+        if !self.link().current(generation) {
             return;
         }
-        let guard = core.lock().await;
-        let (Ok(rows), Ok(world)) = (guard.local_rows(false).await, guard.world().await) else {
+        let (day_only, recent_only) = {
+            let link = self.link();
+            let recent_only = !link.day_only
+                && guard.extended_history()
+                && tokio::time::Instant::now() < link.next_history;
+            (link.day_only, recent_only)
+        };
+        let (Ok(rows), Ok(world)) = (
+            guard.mirror_rows(day_only || recent_only).await,
+            guard.world().await,
+        ) else {
             return;
         };
         let now = now_ms();
-        let listed: HashSet<String> = rows
-            .iter()
-            .filter_map(|(_, v)| v["address"].as_str().map(|a| handle_in(a).to_owned()))
-            .collect();
-        let left: Vec<String> = self
-            .link()
-            .known
-            .iter()
-            .filter(|h| !listed.contains(h.as_str()))
-            .cloned()
-            .collect();
+        // a per-handle lookup on a short scan would read the entire history again
+        let left: Vec<String> = if recent_only {
+            Vec::new()
+        } else {
+            let listed: HashSet<&str> = rows
+                .iter()
+                .filter_map(|(_, v)| v["address"].as_str().map(handle_in))
+                .collect();
+            let mut link = self.link();
+            link.next_history = tokio::time::Instant::now() + HISTORY_EVERY;
+            link.known
+                .iter()
+                .filter(|h| !listed.contains(h.as_str()))
+                .cloned()
+                .collect()
+        };
         for handle in left {
             let Ok(Some((row, view))) = guard.local_row_at(&format!("local/{handle}")).await else {
                 continue;
             };
-            if !guard.mirrored(&self.config.mirror, &row) || reachable(&view, now) {
+            if !guard.mirrored(&self.config.mirror, &row) || in_mirror(&view, now, day_only) {
                 continue;
             }
             let Ok(mut out) = guard.outward(&world, &row, &view, self.config.redact).await else {
@@ -2095,7 +2373,11 @@ impl Bridge {
                 link.sent.insert(id, print.clone()) != Some(print)
             };
             if resend {
-                self.fire_and_forget("mirror", json!({"endpoints": [out], "full": false}));
+                self.fire_and_forget(
+                    generation,
+                    "mirror",
+                    json!({"endpoints": [out], "full": false}),
+                );
             }
         }
         for (row, view) in rows {
@@ -2108,22 +2390,23 @@ impl Bridge {
             };
             let print = fingerprint(&out);
             let known = handle_in(view["address"].as_str().unwrap_or(""));
+            let reach = in_mirror(&view, now, day_only);
             let moved = {
                 let link = self.link();
                 match link.sent.get(&id) {
-                    Some(sent) => {
-                        *sent != print || reachable(&view, now) != link.known.contains(known)
-                    }
-                    None => reachable(&view, now) || link.known.contains(known),
+                    Some(sent) => *sent != print || reach != link.known.contains(known),
+                    None => reach || link.known.contains(known),
                 }
             };
             if !moved {
                 continue;
             }
             match self.delta(&guard, &id).await {
-                Ok(rows) if !rows.is_empty() => {
-                    self.fire_and_forget("mirror", json!({"endpoints": rows, "full": false}))
-                }
+                Ok(rows) if !rows.is_empty() => self.fire_and_forget(
+                    generation,
+                    "mirror",
+                    json!({"endpoints": rows, "full": false}),
+                ),
                 Ok(_) => {
                     self.link().sent.insert(id, print);
                 }
@@ -2180,12 +2463,12 @@ impl Bridge {
                 }
                 Inbound::Fleet(event) => self.remote_fleet(&guard, event).await,
                 Inbound::ObjChat(generation, params) => {
-                    if self.current(generation) && self.ready() {
+                    if self.link().hello_generation() == Some(generation) {
                         self.obj_chat(&mut guard, params).await;
                     }
                 }
                 Inbound::ObjChatEnd(generation, params) => {
-                    if self.current(generation) && self.ready() {
+                    if self.link().hello_generation() == Some(generation) {
                         self.obj_chat_end(&mut guard, params).await;
                     }
                 }
@@ -2347,6 +2630,8 @@ fn forward_wait(wait_s: &Value) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    mod grants;
+
     use super::*;
 
     #[test]
@@ -2454,6 +2739,7 @@ mod tests {
         let mut asleep = json!({"presence": "hibernated", "wake": "hook:claude-bg"});
         retire(&mut asleep);
         assert_eq!(asleep["presence"], "offline");
+        assert_eq!(asleep["wake"], "hook:claude-bg");
         let mut idle = json!({"presence": "idle"});
         retire(&mut idle);
         assert_eq!(idle["presence"], "idle");
@@ -2704,6 +2990,7 @@ mod tests {
         let mut link = bridge.link();
         link.writer = Some(writer);
         link.connected = true;
+        link.hello_complete = true;
         link.ready = true;
         link.known = known.iter().map(|h| (*h).to_owned()).collect();
         sent
@@ -2792,6 +3079,228 @@ mod tests {
         }
     }
 
+    async fn multipart_bridge() -> (Arc<Bridge>, SharedCore) {
+        let mut core = core().await;
+        let now = now_ms();
+        insert_agent(&core, "first", now, false, None).await;
+        insert_agent(&core, "second", now, false, None).await;
+        let cwd = "x".repeat(MIRROR_FRAME_BYTES / 2);
+        core.store
+            .all(
+                "UPDATE endpoints SET cwd = ? WHERE kind = 'agent'",
+                &[crate::store::SqlValue::Text(cwd)],
+            )
+            .await
+            .unwrap();
+        let bridge = Bridge::attach(
+            BridgeConfig::new("http://localhost:7", "laptop", None),
+            &mut core,
+        );
+        (bridge, Arc::new(tokio::sync::Mutex::new(core)))
+    }
+
+    async fn next_frame(sent: &mut mpsc::UnboundedReceiver<Message>) -> Value {
+        let message = tokio::time::timeout(Duration::from_secs(5), sent.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(message.to_text().unwrap()).unwrap()
+    }
+
+    fn reply(bridge: &Bridge, frame: &Value, result: Value) {
+        bridge.on_frame(
+            &json!({"id":frame["id"], "result":result}).to_string(),
+            &mpsc::unbounded_channel().0,
+            &mpsc::unbounded_channel().0,
+        );
+    }
+
+    async fn start_handshake(
+        bridge: &Arc<Bridge>,
+        core: &SharedCore,
+    ) -> (
+        mpsc::UnboundedReceiver<Message>,
+        tokio::task::JoinHandle<bool>,
+    ) {
+        start_with_cap(bridge, core, None).await
+    }
+
+    async fn start_with_cap(
+        bridge: &Arc<Bridge>,
+        core: &SharedCore,
+        cap: Option<u64>,
+    ) -> (
+        mpsc::UnboundedReceiver<Message>,
+        tokio::task::JoinHandle<bool>,
+    ) {
+        let mut sent = linked(bridge, &[]);
+        let generation = {
+            let mut link = bridge.link();
+            link.hello_complete = false;
+            link.ready = false;
+            link.connected = false;
+            link.generation += 1;
+            link.generation
+        };
+        let task = {
+            let bridge = bridge.clone();
+            let core = core.clone();
+            tokio::spawn(async move { bridge.handshake_steps(&core, generation).await.is_ok() })
+        };
+        let hello = next_frame(&mut sent).await;
+        assert_eq!(hello["method"], "hello");
+        reply(
+            bridge,
+            &hello,
+            json!({"account":"me","endpoints":[],"limits":{"endpoints":cap}}),
+        );
+        (sent, task)
+    }
+
+    async fn finish_handshake(bridge: &Bridge, sent: &mut mpsc::UnboundedReceiver<Message>) {
+        for method in ["watch", "subscribe"] {
+            let frame = next_frame(sent).await;
+            assert_eq!(frame["method"], method);
+            reply(bridge, &frame, json!({}));
+        }
+    }
+
+    async fn disconnect_agent(core: &Core, id: &str) {
+        core.store
+            .all(
+                "UPDATE endpoints SET connections = 0 WHERE id = ?",
+                &[crate::store::SqlValue::Text(id.into())],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_change_while_part_one_is_unanswered_follows_the_last_snapshot_part() {
+        let (bridge, core) = multipart_bridge().await;
+        let (mut sent, task) = start_handshake(&bridge, &core).await;
+        let first = next_frame(&mut sent).await;
+        assert_eq!(first["params"]["sync"]["part"], 1);
+        {
+            let guard = core.lock().await;
+            disconnect_agent(&guard, "second").await;
+        }
+        bridge.reconcile(&core).await;
+        let second = next_frame(&mut sent).await;
+        assert_eq!(second["params"]["sync"]["part"], 2);
+        let before = &second["params"]["endpoints"][0];
+        assert_eq!(before["address"], "local/second");
+        assert_eq!(before["presence"], "online");
+        let delta = next_frame(&mut sent).await;
+        assert!(delta["params"]["sync"].is_null());
+        let after = &delta["params"]["endpoints"][0];
+        assert_eq!(after["address"], "local/second");
+        assert_eq!(after["presence"], "offline");
+        for frame in [&first, &second, &delta] {
+            reply(&bridge, frame, json!({}));
+        }
+        finish_handshake(&bridge, &mut sent).await;
+        assert!(task.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_between_parts_takes_a_fresh_snapshot_without_the_old_tail() {
+        let (bridge, core) = multipart_bridge().await;
+        let (mut sent, old) = start_handshake(&bridge, &core).await;
+        let first = next_frame(&mut sent).await;
+        assert_eq!(first["params"]["sync"]["part"], 1);
+        {
+            let guard = core.lock().await;
+            disconnect_agent(&guard, "second").await;
+            bridge.changed("second");
+        }
+        reply(&bridge, &first, json!({}));
+        bridge.reject_pending("disconnected");
+        let (mut sent, fresh) = start_handshake(&bridge, &core).await;
+        for part in 1..=2 {
+            let frame = next_frame(&mut sent).await;
+            assert_eq!(frame["params"]["sync"]["part"], part);
+            if part == 2 {
+                let row = &frame["params"]["endpoints"][0];
+                assert_eq!(row["address"], "local/second");
+                assert_eq!(row["presence"], "offline");
+            }
+            reply(&bridge, &frame, json!({}));
+        }
+        finish_handshake(&bridge, &mut sent).await;
+        assert!(fresh.await.unwrap());
+        assert!(!old.await.unwrap());
+        bridge.changed("first");
+        let receiver = bridge.receiver.lock().unwrap().take().unwrap();
+        let commands = tokio::spawn(bridge.clone().commands(core, receiver));
+        let delta = next_frame(&mut sent).await;
+        commands.abort();
+        assert_eq!(delta["params"]["endpoints"][0]["address"], "local/first");
+        reply(&bridge, &delta, json!({}));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_deferred_mirror_cannot_overwrite_a_relinked_snapshot() {
+        let mut core = core().await;
+        insert_agent(&core, "quiet", now_ms(), false, None).await;
+        let bridge = Bridge::attach(
+            BridgeConfig::new("http://localhost:7", "laptop", None),
+            &mut core,
+        );
+        let _old = linked(&bridge, &[]);
+        core.bridge_mirror(vec!["quiet".into()]).await;
+        let job = core.hub_job.take().unwrap();
+        disconnect_agent(&core, "quiet").await;
+        let core = Arc::new(tokio::sync::Mutex::new(core));
+        let (mut sent, task) = start_handshake(&bridge, &core).await;
+        let frame = next_frame(&mut sent).await;
+        let rows = frame["params"]["endpoints"].as_array().unwrap();
+        let quiet = rows.iter().find(|v| v["address"] == "local/quiet").unwrap();
+        assert_eq!(quiet["presence"], "offline");
+        reply(&bridge, &frame, json!({}));
+        finish_handshake(&bridge, &mut sent).await;
+        assert!(task.await.unwrap());
+        tokio::select! {
+            result = job.finish(&core, json!({})) => assert_eq!(result.unwrap()["mirrored"], false),
+            frame = next_frame(&mut sent) => panic!("stale mirror: {frame}"),
+        }
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_flush_queued_on_the_previous_link_keeps_its_local_events() {
+        let mut core = core().await;
+        let bridge = Bridge::attach(
+            BridgeConfig::new("http://localhost:7", "laptop", None),
+            &mut core,
+        );
+        let _old = linked(&bridge, &[]);
+        let event = json!({"from":"first","to":["second"],"kind":"message"});
+        {
+            let mut link = bridge.link();
+            link.local_queue.push(event.clone());
+            link.local_armed = true;
+        }
+        bridge.command(Command::FlushLocal);
+        let core = Arc::new(tokio::sync::Mutex::new(core));
+        let (mut sent, task) = start_handshake(&bridge, &core).await;
+        let frame = next_frame(&mut sent).await;
+        reply(&bridge, &frame, json!({}));
+        finish_handshake(&bridge, &mut sent).await;
+        assert!(task.await.unwrap());
+        let receiver = bridge.receiver.lock().unwrap().take().unwrap();
+        let commands = tokio::spawn(bridge.clone().commands(core, receiver));
+        let frame = next_frame(&mut sent).await;
+        commands.abort();
+        assert_eq!(frame["method"], "local_events");
+        assert_eq!(frame["params"]["events"], json!([event]));
+        reply(&bridge, &frame, json!({}));
+        assert!(bridge.link().local_queue.is_empty());
+        assert!(!bridge.link().local_armed);
+        assert!(sent.try_recv().is_err());
+    }
+
     async fn mirrored(sent: &mut mpsc::UnboundedReceiver<Message>) -> Vec<Value> {
         let mut views = Vec::new();
         while let Ok(Some(frame)) =
@@ -2815,6 +3324,144 @@ mod tests {
     const OLD: i64 = 2 * WAKEABLE_MIRROR_MS;
 
     #[tokio::test]
+    async fn full_mirror_and_reconcile_include_inactive_agents_within_long_or_unlimited_history() {
+        for horizon in [Some(48 * 3600), None] {
+            let mut core = core().await;
+            core.limits.0.insert("historicAfterS".into(), horizon);
+            let active = now_ms() - 36 * 3_600_000;
+            insert_agent(&core, "quiet", active, false, None).await;
+            let older = now_ms() - 3 * WAKEABLE_MIRROR_MS;
+            insert_agent(&core, "older", older, true, None).await;
+            disconnect_agent(&core, "quiet").await;
+            let bridge = Bridge::attach(
+                BridgeConfig::new("http://localhost:7", "laptop", None),
+                &mut core,
+            );
+            let mut sent = linked(&bridge, &[]);
+            let frames = bridge
+                .full_mirror(&mut core, 0, SYNC_ENDPOINTS, &HashMap::new())
+                .await
+                .unwrap();
+            let rows = frames[0]["endpoints"].as_array().unwrap();
+            let quiet = rows.iter().find(|v| v["address"] == "local/quiet").unwrap();
+            assert_eq!(quiet["presence"], "offline");
+            assert_eq!(
+                rows.iter().any(|v| v["address"] == "local/older"),
+                horizon.is_none()
+            );
+
+            insert_agent(&core, "later", active, true, None).await;
+            let core = Arc::new(tokio::sync::Mutex::new(core));
+            bridge.reconcile(&core).await;
+            assert!(!bridge.link().known.contains("later"));
+            assert!(sent.try_recv().is_err());
+            bridge.link().next_history = tokio::time::Instant::now();
+            bridge.reconcile(&core).await;
+            assert!(bridge.link().known.contains("later"));
+            let delta = next_frame(&mut sent).await;
+            assert_eq!(delta["params"]["endpoints"][0]["address"], "local/later");
+            reply(&bridge, &delta, json!({}));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_snapshot_skips_old_history_before_queuing_part_one() {
+        let (bridge, core) = multipart_bridge().await;
+        {
+            let mut guard = core.lock().await;
+            guard.limits.0.insert("historicAfterS".into(), None);
+            insert_agent(&guard, "old", now_ms() - OLD, true, None).await;
+            insert_agent(&guard, "older", now_ms() - OLD, true, None).await;
+        }
+        let (mut sent, task) = start_with_cap(&bridge, &core, Some(4)).await;
+        for part in 1..=2 {
+            let frame = next_frame(&mut sent).await;
+            assert_eq!(frame["params"]["sync"]["part"], part);
+            let rows = frame["params"]["endpoints"].as_array().unwrap();
+            assert!(!rows.iter().any(|v| v["address"] == "local/old"));
+            reply(&bridge, &frame, json!({}));
+        }
+        finish_handshake(&bridge, &mut sent).await;
+        assert!(task.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_cap_limits_the_snapshot_and_reconcile_until_the_cap_rises() {
+        let mut core = core().await;
+        core.limits.0.insert("historicAfterS".into(), None);
+        insert_agent(&core, "old", now_ms() - OLD, true, None).await;
+        insert_agent(&core, "live", now_ms(), false, None).await;
+        let bridge = Bridge::attach(
+            BridgeConfig::new("http://localhost:7", "laptop", None),
+            &mut core,
+        );
+        let core = Arc::new(tokio::sync::Mutex::new(core));
+        let (mut sent, task) = start_with_cap(&bridge, &core, Some(4)).await;
+        let first = next_frame(&mut sent).await;
+        assert!(bridge.link().known.contains("old"));
+        let error = json!({
+            "message": "at most 4 endpoints on this relay, and this needs 5",
+            "data": {"code": "too_large"}
+        });
+        bridge.on_frame(
+            &json!({"id":first["id"], "error":error}).to_string(),
+            &mpsc::unbounded_channel().0,
+            &mpsc::unbounded_channel().0,
+        );
+        let retry = next_frame(&mut sent).await;
+        assert_eq!(retry["params"]["full"], true);
+        let rows = retry["params"]["endpoints"].as_array().unwrap();
+        assert!(rows.iter().any(|v| v["address"] == "local/live"));
+        assert!(!rows.iter().any(|v| v["address"] == "local/old"));
+        reply(&bridge, &retry, json!({}));
+        finish_handshake(&bridge, &mut sent).await;
+        assert!(task.await.unwrap());
+        bridge.link().next_history = tokio::time::Instant::now();
+        bridge.reconcile(&core).await;
+        assert!(!bridge.link().known.contains("old"));
+        assert!(sent.try_recv().is_err());
+
+        for (cap, extended) in [(4, false), (3, false), (5, true)] {
+            let (mut sent, task) = start_with_cap(&bridge, &core, Some(cap)).await;
+            let frame = next_frame(&mut sent).await;
+            let rows = frame["params"]["endpoints"].as_array().unwrap();
+            assert!(rows.iter().any(|v| v["address"] == "local/live"));
+            assert_eq!(rows.iter().any(|v| v["address"] == "local/old"), extended);
+            reply(&bridge, &frame, json!({}));
+            finish_handshake(&bridge, &mut sent).await;
+            assert!(task.await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_withdraws_an_aged_broker_wake_only_on_the_wire() {
+        let mut core = core().await;
+        insert_agent(&core, "quiet", now_ms() - OLD, false, None).await;
+        core.store
+            .all(
+                "UPDATE endpoints SET connections = 0, wake = 'codex-queue' WHERE id = 'quiet'",
+                &[],
+            )
+            .await
+            .unwrap();
+        let bridge = Bridge::attach(
+            BridgeConfig::new("http://localhost:7", "laptop", None),
+            &mut core,
+        );
+        let mut sent = linked(&bridge, &["quiet"]);
+        let core = Arc::new(tokio::sync::Mutex::new(core));
+        bridge.reconcile(&core).await;
+        let frame = next_frame(&mut sent).await;
+        let quiet = &frame["params"]["endpoints"][0];
+        assert_eq!(quiet["address"], "local/quiet");
+        assert_eq!(quiet["presence"], "offline");
+        assert_eq!(quiet.get("wake"), Some(&Value::Null));
+        let guard = core.lock().await;
+        let (_, local) = guard.local_row_at("local/quiet").await.unwrap().unwrap();
+        assert_eq!(local["wake"], "codex-queue");
+    }
+
+    #[tokio::test]
     async fn the_hibernate_barrier_sends_a_sleeper_asleep_for_over_a_day_offline_once_and_never_hibernated()
      {
         let mut core = core().await;
@@ -2826,17 +3473,19 @@ mod tests {
         );
         let _sent = linked(&bridge, &["napper"]);
         let views = bridge
-            .mirror_views(&core, vec!["napper".into(), "dozer".into()])
-            .await;
+            .mirror_views(&core, &["napper".into(), "dozer".into()])
+            .await
+            .unwrap()
+            .views;
         assert_eq!(views.len(), 1);
         assert_eq!(views[0]["address"], "local/napper");
         assert_eq!(views[0]["presence"], "offline");
         assert!(!bridge.link().known.contains("napper"));
         assert!(
             bridge
-                .mirror_views(&core, vec!["napper".into()])
+                .mirror_views(&core, &["napper".into()])
                 .await
-                .is_empty()
+                .is_none()
         );
     }
 
@@ -2872,7 +3521,10 @@ mod tests {
             &mut core,
         );
         let _sent = linked(&bridge, &["napper"]);
-        let frames = bridge.full_mirror(&mut core).await.unwrap();
+        let frames = bridge
+            .full_mirror(&mut core, 0, SYNC_ENDPOINTS, &HashMap::new())
+            .await
+            .unwrap();
         let views: Vec<Value> = frames
             .iter()
             .flat_map(|f| f["endpoints"].as_array().cloned().unwrap_or_default())

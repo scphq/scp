@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "obj_reviews",
+  "title": "obj_reviews",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "type": "string",
+          "pattern": "\\S"
+        },
+        "cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "home": {
+          "enum": [
+            "local",
+            "org"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "reviews": {
+          "type": "array",
+          "items": {
+            "$ref": "../types.schema.json#/$defs/ObjReview"
+          }
+        },
+        "cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "principals": {
+          "$ref": "../types.schema.json#/$defs/ObjPrincipals"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "material": {
+          "$ref": "../types.schema.json#/$defs/ObjReviewMaterial"
+        },
+        "latest_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "reviews",
+        "cursor",
+        "principals",
+        "version",
+        "material",
+        "latest_id"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

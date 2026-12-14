@@ -930,10 +930,16 @@ impl Core {
         viewer: Option<&str>,
         unverified: bool,
     ) -> Result<HashMap<String, WakeNote>, RpcError> {
-        use crate::identity::{session_candidate, session_key, session_pair, tool_holder};
+        use crate::identity::{
+            plausible_start, session_candidate, session_key, session_pair, tool_holder,
+        };
+        use scp_mcp::ps::start_key::{self, HOST};
 
         let mut notes = HashMap::new();
         let mut processes = HashMap::<&str, Vec<&Row>>::new();
+        let mut by_pid = HashMap::<u32, Vec<&Row>>::new();
+        let mut bound = HashMap::<u32, Vec<(&str, &str)>>::new();
+        let mut observations = HashMap::new();
         let mut holders = HashMap::<&str, Vec<&str>>::new();
         let mut tools = HashSet::<&str>::new();
         let mut hooks = Vec::new();
@@ -945,6 +951,16 @@ impl Core {
             .unwrap_or_else(|| std::borrow::Cow::Owned(self.state.surface_sessions()));
         for row in world.listed() {
             if let Some(key) = text(row, "session") {
+                if Core::is_local_row(row)
+                    && text(row, "kind") == Some("agent")
+                    && let Some(pid) = start_key::full_pid(key)
+                    && start_key::recognized(HOST, key)
+                {
+                    bound
+                        .entry(pid)
+                        .or_default()
+                        .push((key, text(row, "id").unwrap_or_default()));
+                }
                 holders
                     .entry(key)
                     .or_default()
@@ -955,6 +971,11 @@ impl Core {
             }
             if let Some(p) = text(row, "process").filter(|p| crate::claims::process_key(p, true)) {
                 processes.entry(p).or_default().push(row);
+                if let Some(pid) = start_key::full_pid(p)
+                    && start_key::recognized(HOST, p)
+                {
+                    by_pid.entry(pid).or_default().push(row);
+                }
             }
             if tool_holder(row) {
                 tools.extend(
@@ -962,7 +983,8 @@ impl Core {
                         .into_iter()
                         .flatten(),
                 );
-            } else if integer(row, "hook_seen").is_some()
+            }
+            if integer(row, "hook_seen").is_some()
                 && integer(row, "wakers").unwrap_or(0) == 0
                 && crate::wake::wake_of(row).is_none()
             {
@@ -985,13 +1007,62 @@ impl Core {
                 .flatten()
                 .copied()
                 .filter(|other| *other != id);
-            if cohort.len() <= 1 {
-                if !tools.contains(key) && held.next().is_none() {
+            let pair = if cohort.len() > 1 {
+                session_pair(cohort, &sessions, None, None, &[], None)
+            } else if let Some(p) = text(hook, "process")
+                && let Some(pid) = start_key::full_pid(p).filter(|_| start_key::recognized(HOST, p))
+                && let Some(candidates) = by_pid.get(&pid)
+                && (candidates.len() > 1
+                    || bound
+                        .get(&pid)
+                        .is_some_and(|ids| ids.iter().any(|(_, other)| *other != id)))
+            {
+                let Some(o) = observations
+                    .entry(pid)
+                    .or_insert_with(|| crate::procs::observe(pid))
+                    .as_ref()
+                else {
+                    continue;
+                };
+                let mut possible: Vec<_> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|r| text(r, "process").is_some_and(|p| plausible_start(p, Some(o))))
+                    .collect();
+                let mut occupied = bound
+                    .get(&pid)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(k, other)| *other != id && plausible_start(k, Some(o)));
+                if possible.iter().all(|r| text(r, "id") == Some(id)) {
+                    if !tool_holder(hook)
+                        && !tools.contains(key)
+                        && held.next().is_none()
+                        && occupied.next().is_none()
+                    {
+                        notes.insert(id.to_owned(), WakeNote::NoTool);
+                    }
+                    continue;
+                }
+                // A veto can leave the hook with a separate token. Discount it only for discovery.
+                let mut projected;
+                if tool_holder(hook)
+                    && let Some(slot) = possible.iter_mut().find(|r| text(r, "id") == Some(id))
+                {
+                    projected = hook.clone();
+                    projected.insert("token_hash".into(), SqlValue::Null);
+                    projected.insert("connections".into(), SqlValue::Int(0));
+                    *slot = &projected;
+                }
+                session_pair(&possible, &sessions, None, None, &[], Some(o))
+                    .filter(|pair| occupied.all(|(_, other)| pair.includes(other)))
+            } else {
+                if !tool_holder(hook) && !tools.contains(key) && held.next().is_none() {
                     notes.insert(id.to_owned(), WakeNote::NoTool);
                 }
                 continue;
-            }
-            let Some(pair) = session_pair(cohort, &sessions, None, None, &[]) else {
+            };
+            let Some(pair) = pair else {
                 continue;
             };
             let Some(tool) = world.row(&pair.tool) else {

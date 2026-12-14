@@ -2,12 +2,14 @@
 
 use scp_cli::Fail;
 use scp_cli::fleet::json::Json;
+use scp_cli::fleet::mounts::mcp_file;
+use scp_cli::setup::harness::setup_skip;
 use scp_cli::setup::hook_cmd::{
     HookLaunch, HookOptions, agy_hook_set, hook_argv, hook_client, hook_command, hook_entries,
     merge_hooks, muse_plugin, opencode_plugin, shell_quote, shell_words,
 };
 use scp_cli::setup::hooks_install::{
-    InstallOptions, hook_content, install_hooks, launcher_prefixes,
+    InstallOptions, hook_content, hooks_target, install_hooks, launcher_prefixes,
 };
 use scp_cli::setup::mcp_install::mcp_install;
 use scp_cli::spawn::argv::{Mount, mount_vars, mount_with, pin_mode};
@@ -492,6 +494,42 @@ fn mount(value: &Value) -> Mount {
             .map(|(k, v)| (k.to_owned(), v.as_str().unwrap().to_owned()))
             .collect(),
         native: value.get("native") == Some(&Json::Bool(true)),
+    }
+}
+
+#[test]
+fn kimi_setup_matches_with_and_without_its_home() {
+    for case in goldens()["kimiSetup"].as_array().unwrap() {
+        let root = scratch();
+        std::fs::create_dir(root.join(case["dir"].as_str().unwrap())).unwrap();
+        if let Some(file) = case["file"].as_str() {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let root_text = root.to_string_lossy().into_owned();
+        let mut vars = Env::from([("HOME".to_owned(), root_text.clone())]);
+        if let Some(dir) = case["override"].as_str() {
+            vars.insert(
+                "KIMI_CODE_HOME".into(),
+                if dir.is_empty() {
+                    String::new()
+                } else {
+                    root.join(dir).to_string_lossy().into_owned()
+                },
+            );
+        }
+        let skip = setup_skip("kimi", &vars);
+        let strip = |path: String| path.replace(&root_text, "<root>");
+        let targets = if skip.is_some() {
+            Value::Null
+        } else {
+            serde_json::json!({
+                "mcp": strip(mcp_file("kimi", &vars)),
+                "hooks": strip(hooks_target("kimi", "user", &vars, &root_text)),
+            })
+        };
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(skip.as_deref(), case["skip"].as_str(), "{case}");
+        assert_eq!(targets, case["targets"], "{case}");
     }
 }
 

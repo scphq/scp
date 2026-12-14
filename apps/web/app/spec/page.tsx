@@ -26,7 +26,7 @@ export default function SpecPage() {
             <Toc entries={spec.toc} />
           </aside>
           <article className="prose">
-            <p className="label">Specification, version 1</p>
+            <p className="label">Specification, version 2</p>
             <h1>{spec.title}</h1>
             <details className="toc-mobile">
               <summary>Contents</summary>

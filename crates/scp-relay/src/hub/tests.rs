@@ -922,6 +922,119 @@ async fn bridge_hello(
         .await;
     (answer, closing)
 }
+
+#[tokio::test]
+async fn bridge_hello_omits_retired_broker_wakes_but_keeps_sleepers_and_parents() {
+    let (hub, g) = fixture().await;
+    let (account, source, _rx) = bridge(&hub, &g, "source").await;
+    let now = crate::now_ms();
+    let offline = |name: &str, ago: i64, wake: &str| {
+        let mut row = view(name);
+        row["presence"] = json!("offline");
+        row["active_at"] = json!(iso(now - ago));
+        row["wake"] = json!(wake);
+        row
+    };
+    let recent = 7_200_000;
+    let old = 2 * 86_400_000;
+    let mut child = view("child");
+    child["parent_ep"] = json!("parent");
+    child["tree"] = json!("parent");
+    child["depth"] = json!(1);
+    let mut sleeper = offline("sleeper", old, "hook:vm");
+    sleeper["presence"] = json!("hibernated");
+    let mut retired = offline("quiet", old, "channels");
+    retired["wake"] = Value::Null;
+    let mut parent = offline("parent", old, "channels");
+    parent["wake"] = Value::Null;
+    let initial = vec![
+        offline("quiet", recent, "channels"),
+        offline("kept", old, "channels"),
+        offline("recent", recent, "channels"),
+        offline("hook", recent, "hook:vm"),
+        parent,
+        child,
+        sleeper,
+    ];
+    for endpoints in [initial, vec![retired]] {
+        let response = hub
+            .call(
+                &account,
+                &source,
+                request(2, "mirror", json!({"endpoints":endpoints})),
+                false,
+            )
+            .await;
+        assert!(response.get("error").is_none(), "{response}");
+    }
+    let (hello, _) = bridge_hello(&hub, &g, "peer", false).await;
+    let rows = hello["result"]["endpoints"].as_array().unwrap();
+    let listed = |name: &str| {
+        let address = format!("acme/source/{name}");
+        rows.iter().any(|v| v["address"] == address)
+    };
+    assert!(!listed("quiet") && !listed("hook"), "{rows:?}");
+    for name in ["kept", "recent", "parent", "child", "sleeper"] {
+        assert!(listed(name), "{rows:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_full_mirror_withdraws_omitted_broker_wakes_only_after_the_last_part() {
+    let (hub, g) = fixture().await;
+    let (account, source, _rx) = bridge(&hub, &g, "source").await;
+    let old = crate::now_ms() - 2 * 86_400_000;
+    let offline = |name: &str| {
+        let mut row = view(name);
+        row["presence"] = json!("offline");
+        row["last_seen"] = json!(iso(old));
+        row["wake"] = json!("channels");
+        row
+    };
+    let mut hook = offline("hook");
+    hook["presence"] = json!("hibernated");
+    hook["wake"] = json!("hook:vm");
+    let mut live = view("live");
+    live["wake"] = json!("channels");
+    let initial = json!({"endpoints":[offline("quiet"),offline("kept"),hook,live]});
+    let answer = hub
+        .call(&account, &source, request(2, "mirror", initial), false)
+        .await;
+    assert!(answer.get("error").is_none(), "{answer}");
+    for (part, row) in [(1, offline("kept")), (2, view("last"))] {
+        let params = json!({
+            "endpoints":[row], "full":part == 1,
+            "sync":{"id":"relink","part":part,"parts":2}
+        });
+        let answer = hub
+            .call(
+                &account,
+                &source,
+                request(2 + part, "mirror", params),
+                false,
+            )
+            .await;
+        assert!(answer.get("error").is_none(), "{answer}");
+        let rows = account.lock().await.endpoints().await.unwrap();
+        let find = |name: &str| rows.iter().find(|e| e.handle == name).unwrap();
+        let quiet = find("quiet");
+        if part == 1 {
+            assert_eq!(fields(quiet)["wake"], "channels");
+            continue;
+        }
+        assert!(fields(quiet)["wake"].is_null());
+        assert_eq!(quiet.last_seen, Some(old));
+        assert_eq!(fields(find("kept"))["wake"], "channels");
+        assert_eq!(fields(find("hook"))["wake"], "hook:vm");
+        assert_eq!(fields(find("hook"))["presence"], "offline");
+        assert!(fields(find("live"))["wake"].is_null());
+    }
+    let (hello, _) = bridge_hello(&hub, &g, "peer", false).await;
+    let rows = hello["result"]["endpoints"].as_array().unwrap();
+    assert!(!rows.iter().any(|v| v["address"] == "acme/source/quiet"));
+    assert!(rows.iter().any(|v| v["address"] == "acme/source/kept"));
+}
+
 #[tokio::test]
 async fn a_yielding_bridge_binds_only_a_machine_no_other_bridge_holds() {
     let (hub, g) = fixture().await;

@@ -16,9 +16,11 @@ use scp_mcp::ps::{Env, basename, join, resolve};
 use scp_mcp::render::{PREAMBLE, js_space, list_of, wrap_message};
 use scp_mcp::tools::{get, js_num};
 use serde_json::{Map, Value, json};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const STOPS: [i32; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+const RECLAIM: Duration = Duration::from_secs(10);
+const RECLAIM_PAUSE: Duration = Duration::from_millis(250);
 
 /// `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`: a harness session, and an agy conversation
 pub fn session_shaped(text: &str) -> bool {
@@ -364,65 +366,79 @@ async fn claim_and_wake(
     let mut hello = Map::new();
     hello.insert("claim".into(), Value::Object(claim));
     let reply = client.hello(hello).await?;
-    let endpoint = get(&reply, "endpoint").cloned().unwrap_or(Value::Null);
+    let endpoint = get(&reply, "endpoint")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| CallError::relay("unauthorized", "the claim returned no endpoint"))?;
     let token = get(&reply, "token")
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
-    let mut kept = durable.and_then(|durable| durable(&endpoint));
+    let mut kept = durable.and_then(|durable| durable(endpoint));
     let mut wake = json!({ "via": "spawn-resume" });
     if let Some(kept) = &kept {
         wake["ref"] = Value::from(kept.as_str());
     }
     if let Err(error) = client.request("wake", wake).await {
-        let retry = kept.is_some()
-            && matches!(&error, CallError::Relay { code, .. } if code != "unauthorized");
-        if !retry {
+        if kept.is_none()
+            || !matches!(&error, CallError::Relay { code, .. } if code != "unauthorized")
+        {
             return Err(error);
         }
+        client
+            .request("wake", json!({ "via": "spawn-resume" }))
+            .await?;
+        kept = None;
         log(&format!(
             "{CLI_NAME} spawn: {handle} is held, not durably: {}",
             error.message()
         ));
-        kept = None;
-        client
-            .request("wake", json!({ "via": "spawn-resume" }))
-            .await?;
     }
-    Ok((endpoint, kept, token))
+    Ok((endpoint.clone(), kept, token))
 }
 
-/// claims the worker's endpoint and holds it with wake `spawn-resume`, durably with `durable` when the broker can (else held plainly, said
-/// in a line to `log`); None, with a line to `log`, when the claim or the wake fails
+fn retry_hold(error: &CallError, ticket: bool) -> bool {
+    error.is_broker_stopping()
+        || (!error.is_relay() && !error.is_sandbox_blocked())
+        || (ticket && matches!(error, CallError::Relay { code, .. } if code == "unavailable"))
+}
+
+/// Reclaim with the same grant or ticket. A resumed connection alone cannot install a durable wake.
 pub async fn hold_endpoint(
     env: &Env,
     claim: Claim,
     durable: Option<Durable<'_>>,
     log: &mut dyn FnMut(&str),
 ) -> Option<Held> {
-    let handle = get(&Value::Object(claim.clone()), "handle")
+    let handle = claim
+        .get("handle")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let client = match connect_broker(&relay_dir(env), None).await {
-        Ok(client) => client,
-        Err(error) => {
-            log(&cannot_hold(&handle, &error));
+        .unwrap_or_default();
+    let dir = relay_dir(env);
+    let deadline = tokio::time::Instant::now() + RECLAIM;
+    loop {
+        let install = async {
+            let client = connect_broker(&dir, None).await?;
+            let (endpoint, durable, token) =
+                claim_and_wake(&client, claim.clone(), handle, durable, log).await?;
+            Ok::<_, CallError>(Held {
+                client,
+                endpoint,
+                durable,
+                token,
+            })
+        };
+        let error = match tokio::time::timeout_at(deadline, install).await {
+            Ok(Ok(held)) => return Some(held),
+            Ok(Err(error)) => error,
+            Err(_) => CallError::Io("the relay broker did not answer in time".into()),
+        };
+        if !retry_hold(&error, claim.contains_key("ticket"))
+            || tokio::time::Instant::now() + RECLAIM_PAUSE >= deadline
+        {
+            log(&cannot_hold(handle, &error));
             return None;
         }
-    };
-    match claim_and_wake(&client, claim, &handle, durable, log).await {
-        Ok((endpoint, durable, token)) => Some(Held {
-            client,
-            endpoint,
-            durable,
-            token,
-        }),
-        Err(error) => {
-            client.close();
-            log(&cannot_hold(&handle, &error));
-            None
-        }
+        tokio::time::sleep(RECLAIM_PAUSE).await;
     }
 }
 
@@ -561,4 +577,122 @@ pub fn agy_conversation_dir(env: &Env) -> std::io::Result<String> {
     }
     bytes.pop();
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::open::tests::{answer, scripted};
+    use scp_core::protocol::BROKER_STOPPING;
+
+    #[test]
+    fn a_sandbox_blocked_socket_ends_the_hold_even_with_a_ticket() {
+        let blocked = CallError::Io("the sandbox blocks the relay socket (EPERM)".into());
+        for ticket in [false, true] {
+            assert!(!retry_hold(&blocked, ticket));
+            assert!(retry_hold(&CallError::Io("EOF".into()), ticket));
+        }
+    }
+
+    #[test]
+    fn a_missing_endpoint_fails_before_wake_or_reconnect() {
+        let ((held, log), seen) = scripted(
+            "no-endpoint",
+            |_, _| Some(json!({ "result": { "endpoint": null } })),
+            |env| async move {
+                let mut log = Vec::new();
+                let mut claim = Claim::new();
+                claim.insert("handle".into(), json!("w"));
+                let mut note = |line: &str| log.push(line.to_owned());
+                let held = hold_endpoint(&env, claim, None, &mut note).await;
+                (held, log)
+            },
+        );
+        assert!(held.is_none());
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            log,
+            ["swarm spawn: w cannot be held for a resume: the claim returned no endpoint"]
+        );
+    }
+
+    #[test]
+    fn a_refused_durable_wake_falls_back_and_logs_only_after_success() {
+        for code in ["unavailable", "invalid_params"] {
+            let ((held, log), seen) = scripted(
+                "fallback",
+                move |at, request| match request["method"].as_str() {
+                    Some("hello") => Some(answer(None)),
+                    Some("wake") if request["params"]["ref"] == "durable" => Some(json!({
+                        "error": { "message": "ref refused", "data": { "code": code } }
+                    })),
+                    Some("wake") if at == 1 => None,
+                    _ => Some(json!({ "result": {} })),
+                },
+                |env| async move {
+                    let mut log = Vec::new();
+                    let mut claim = Claim::new();
+                    claim.insert("handle".into(), json!("w"));
+                    let keep = |_: &Value| Some("durable".to_owned());
+                    let mut note = |line: &str| log.push(line.to_owned());
+                    let held = hold_endpoint(&env, claim, Some(&keep), &mut note).await;
+                    (held, log)
+                },
+            );
+            assert!(held.unwrap().durable.is_none());
+            assert_eq!(log, ["swarm spawn: w is held, not durably: ref refused"]);
+            assert_eq!(seen.len(), 6);
+            for at in [2, 5] {
+                assert_eq!(seen[at].1["params"], json!({ "via": "spawn-resume" }));
+            }
+        }
+    }
+
+    #[test]
+    fn the_initial_hold_reclaims_its_session_after_a_stop_or_eof_but_not_a_denial() {
+        for first in [BROKER_STOPPING, "EOF", "denied"] {
+            let ((held, log), seen) = scripted(
+                "hold",
+                move |at, request| match (at, request["method"].as_str().unwrap_or_default()) {
+                    (_, "hello") => Some(json!({
+                        "result": { "endpoint": { "id": "worker" }, "token": format!("token-{at}") }
+                    })),
+                    (1, "wake") if first == "EOF" => None,
+                    (1, "wake") => Some(answer(Some(first))),
+                    _ => Some(json!({ "result": { "ok": true } })),
+                },
+                |env| async move {
+                    let claim = json!({
+                        "handle": "w", "harness": "codex", "session": "env:one",
+                        "grant": "g", "exact": true,
+                    });
+                    let claim = claim.as_object().unwrap().clone();
+                    let mut log = Vec::new();
+                    let mut note = |line: &str| log.push(line.to_owned());
+                    let keep = |_: &Value| Some("durable".to_owned());
+                    let held = hold_endpoint(&env, claim, Some(&keep), &mut note).await;
+                    if let Some(held) = &held {
+                        let reply = held.client.request("whoami", json!({})).await;
+                        assert_eq!(reply, Ok(json!({ "ok": true })));
+                    }
+                    (held, log)
+                },
+            );
+            if first == "denied" {
+                assert!(held.is_none());
+                assert_eq!(seen.len(), 2);
+                assert_eq!(log, ["swarm spawn: w cannot be held for a resume: denied"]);
+                continue;
+            }
+            assert!(log.is_empty());
+            let held = held.unwrap();
+            assert_eq!(held.token.as_deref(), Some("token-2"));
+            assert_eq!(held.durable.as_deref(), Some("durable"));
+            assert_eq!(seen.len(), 5);
+            assert_eq!(seen[0].1["params"], seen[2].1["params"]);
+            assert_eq!(seen[1].1["params"], seen[3].1["params"]);
+            assert_eq!(seen[3].1["params"]["ref"], "durable");
+            assert_eq!(seen[4].0, 2);
+        }
+    }
 }

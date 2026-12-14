@@ -112,6 +112,8 @@ pub(super) struct ReadView {
     host: Arc<RelayHost>,
     pub rows: Arc<Vec<Endpoint>>,
     pub directory: Arc<Directory>,
+    /// A grant holds the relay writer, including the only connection of a memory store.
+    pub objective_machines: Option<HashSet<String>>,
     access: Arc<std::sync::Mutex<ReadAccess>>,
 }
 
@@ -306,6 +308,7 @@ impl RelayHost {
             host: self.clone(),
             rows: Arc::new(rows),
             directory: Arc::new(directory),
+            objective_machines: None,
             access: Arc::default(),
         };
         *locked(&self.rows) = view.rows.clone();
@@ -423,6 +426,16 @@ impl RelayHost {
         let client = |ms: &[scp_relay_store::Machine]| {
             ms.iter().any(|m| m.name == machine && m.kind == "client")
         };
+        if let Some(serves) = self
+            .read_view(|view| {
+                view.objective_machines
+                    .as_ref()
+                    .map(|ms| client(&view.directory.machines) || ms.contains(machine))
+            })
+            .flatten()
+        {
+            return serves;
+        }
         let client = match self.read_view(|view| client(&view.directory.machines)) {
             Some(found) => found,
             None => self

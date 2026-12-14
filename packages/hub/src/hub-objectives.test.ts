@@ -23,10 +23,17 @@ class FakeSocket implements HubSocket {
   }
 }
 
-function setup(limits: Partial<Record<keyof typeof HUB_LIMITS, number>> = {}, objDirectory?: HubDeps["objDirectory"], transactional = true, objectives = true) {
+function setup(
+  limits: Partial<Record<keyof typeof HUB_LIMITS, number>> = {},
+  objDirectory?: HubDeps["objDirectory"],
+  transactional = true,
+  objectives = true,
+  beforeEmit?: (frame: Record<string, unknown>) => void,
+) {
   const db = new Database(":memory:")
   const sql: Sql = { all: <T>(q: string, ...p: SqlValue[]) => db.query(q).all(...p) as T[] }
   const live = new Set<FakeSocket>()
+  const logs: Record<string, unknown>[] = []
   const frames: { frame: Record<string, unknown>; sees: (m: { member: string; role: string | null }) => boolean }[] = []
   const clock = { now: START }
   const hub = new RelayHub({
@@ -37,9 +44,13 @@ function setup(limits: Partial<Record<keyof typeof HUB_LIMITS, number>> = {}, ob
     now: () => clock.now,
     sockets: () => [...live],
     save: () => {},
+    log: (event, fields) => logs.push({ event, ...fields }),
     limits: { ...HUB_LIMITS, machines: 16, endpoints: 512, sockets: 64, ...limits },
     ...(objDirectory ? { objDirectory } : {}),
-    objDashboard: (frame, sees) => frames.push({ frame, sees }),
+    objDashboard: (frame, sees) => {
+      beforeEmit?.(frame)
+      frames.push({ frame, sees })
+    },
   })
   hub.init({ user: "ada" })
   let id = 1
@@ -88,7 +99,7 @@ function setup(limits: Partial<Record<keyof typeof HUB_LIMITS, number>> = {}, ob
       return (e as { code?: string }).code
     }
   }
-  return { hub, ok, rpc, connect, bridge, member, call, code, frames, clock, db, sql }
+  return { hub, ok, rpc, connect, bridge, member, call, code, frames, clock, db, sql, logs }
 }
 
 test("members are principals: an owner creates org spaces, a scoped session only reads, a non-member sees nothing of a private space", async () => {
@@ -192,7 +203,7 @@ test("chat messages without a sequence each reach the dashboard", () => {
 })
 
 test("a dashboard failure retries only failed frames ahead of new callbacks", async () => {
-  const { hub, frames, host, deps, create, chat } = publications()
+  const { hub, frames, host, deps, create, chat, clock } = publications()
   const first = await create("one")
   const second = await create("two")
   const third = await create("three")
@@ -207,6 +218,7 @@ test("a dashboard failure retries only failed frames ahead of new callbacks", as
   hub.objFlush()
   expect(frames.map(({ frame }) => frame.space ?? frame.chat)).toEqual([first.event.space, "left", "right"])
   deps.objDashboard = dashboard
+  clock.now += RelayCore.OBJ_RETRY_MS
   host.emit(third)
   chat("last", { text: "last" })
   hub.objFlush()
@@ -231,39 +243,76 @@ test("the hub alarm retries a dashboard frame without another RPC", async () => 
   }
   chat("waiting", { seq: 1 })
   hub.objFlush()
-  expect(hub.nextAlarm()).toBe(clock.now + 5000)
+  expect(hub.nextAlarm()).toBe(clock.now + RelayCore.OBJ_RETRY_MS)
   deps.objDashboard = dashboard
-  clock.now += 5000
+  clock.now += RelayCore.OBJ_RETRY_MS
   expect(await hub.alarm(async () => true)).toBeNull()
   expect(frames.map(({ frame }) => frame.chat)).toEqual(["waiting"])
 })
 
-test("an unexpected outbox failure leaves the socket response intact", async () => {
-  const { bridge, core, ok } = publications()
+test("one alarm retries a failed chat end and an unnumbered message exactly once", async () => {
+  const { hub, host, deps, chat, frames, clock, bridge, logs } = publications()
   const laptop = await bridge("laptop", true, "tok_l", "ana")
+  const { objDashboard, sockets } = deps
+  const offline = () => {
+    throw new Error("offline")
+  }
+  deps.objDashboard = offline
+  deps.sockets = offline
+  chat("waiting", { text: "once" })
+  host.endChat({ chat: "other", endpoint: "chat-other", machine: "laptop" })
+  hub.objFlush()
+  expect(logs.filter((line) => line.event === "relay_obj_flush_failed").map((line) => line.kind)).toEqual(["chat", "end"])
+  deps.objDashboard = objDashboard!
+  deps.sockets = sockets
+  clock.now += RelayCore.OBJ_RETRY_MS
+  expect(hub.nextAlarm()).toBe(clock.now)
+  await hub.alarm(async () => true)
+  hub.objFlush()
+  expect(frames.map(({ frame }) => frame.message)).toEqual([{ text: "once" }])
+  expect(laptop.pushes("obj_chat_end")).toEqual([{ chat: "other", endpoint: "chat-other" }])
+  expect(hub.nextAlarm() ?? Infinity).toBeGreaterThan(clock.now + RelayCore.OBJ_RETRY_MS)
+})
+
+test("an unexpected outbox failure leaves the socket response intact", async () => {
+  const { bridge, core, ok, chat, hub, frames, clock } = publications()
+  const laptop = await bridge("laptop", true, "tok_l", "ana")
+  chat("waiting", { seq: 1 })
+  const take = core.takeObjOutbox
   core.takeObjOutbox = () => {
+    core.takeObjOutbox = take
     throw new Error("outbox unavailable")
   }
   expect(await ok(laptop, "subscribe")).toHaveProperty("replayed")
+  clock.now += RelayCore.OBJ_RETRY_MS
+  expect(hub.nextAlarm()).toBe(clock.now)
+  await hub.alarm(async () => true)
+  expect(frames.map(({ frame }) => frame.chat)).toEqual(["waiting"])
 })
 
 async function chatPublications() {
   const fixture = publications()
-  const { bridge, core, deps, create, call, owner } = fixture
+  const { bridge, core, create, call, owner, hub, clock, logs } = fixture
   const laptop = await bridge("laptop", true, "tok_l", "ana")
   const event = await create("one")
   await call(owner, "obj_space_member", { space: "one", principal: "ada/laptop/impl", role: "member" })
   await call(owner, "obj_update", { item: "ONE-1", set: { agent: "ada/laptop/impl" } })
   const start = () => core.objCallAs({ principal: owner.member, kind: "member", steward: true }, "obj_chat_start", { item: "ONE-1" })
-  const dropped: unknown[] = []
-  deps.log = (event, fields) => {
-    if (event === "relay_obj_dropped") dropped.push(fields.kind)
+  const exhaust = async (kind: "start" | "chat") => {
+    for (let attempt = 2; attempt <= 20; attempt++) {
+      expect(logs.some((line) => line.dropped)).toBe(false)
+      clock.now += RelayCore.OBJ_RETRY_MS
+      expect(hub.nextAlarm()).toBe(clock.now)
+      await hub.alarm(async () => true)
+    }
+    expect(logs.filter((line) => line.dropped)).toEqual([expect.objectContaining({ event: "relay_obj_flush_failed", kind, attempts: 20 })])
+    expect(hub.nextAlarm() ?? Infinity).toBeGreaterThan(clock.now + RelayCore.OBJ_RETRY_MS)
   }
-  return { ...fixture, laptop, event, start, dropped }
+  return { ...fixture, laptop, event, start, exhaust }
 }
 
 test("a removed chat source cannot break later socket calls or block events and chats", async () => {
-  const { laptop, ok, db, core, host, chat, frames, event, start, dropped } = await chatPublications()
+  const { laptop, ok, db, core, host, chat, frames, event, start, exhaust } = await chatPublications()
   start()
   const source = core.remoteEndpoint("laptop", "impl")
   db.query("DELETE FROM endpoints WHERE id = ?").run(source)
@@ -280,11 +329,12 @@ test("a removed chat source cannot break later socket calls or block events and 
   chat("second", { seq: 1 })
   expect(await ok(laptop, "subscribe")).toHaveProperty("replayed")
   expect(frames.map(({ frame }) => frame.space ?? frame.chat)).toEqual([event.event.space, "second"])
-  expect(dropped).toEqual(["start"])
+  await exhaust("start")
+  expect(laptop.pushes("obj_chat_end")).toHaveLength(1)
 })
 
-test("a dashboard that keeps failing loses the frame after three attempts without delaying chat starts or stops", async () => {
-  const { hub, laptop, ok, host, deps, chat, start, dropped } = await chatPublications()
+test("a dashboard that keeps failing loses the frame after 20 spaced attempts without delaying chat starts or stops", async () => {
+  const { hub, laptop, ok, host, deps, chat, start, exhaust } = await chatPublications()
   let attempts = 0
   deps.objDashboard = (frame) => {
     if (frame.chat !== "stuck") return
@@ -298,22 +348,49 @@ test("a dashboard that keeps failing loses the frame after three attempts withou
   expect(laptop.pushes("obj_chat")).toHaveLength(1)
   expect(laptop.pushes("obj_chat_end")).toHaveLength(1)
   expect(attempts).toBe(1)
-  for (let i = 0; i < 5; i++) hub.objFlush()
-  expect(attempts).toBe(3)
-  expect(dropped).toEqual(["chat"])
+  chat("stuck", { seq: 1 })
+  for (let i = 0; i < 25; i++) hub.objFlush()
+  expect(attempts).toBe(1)
+  await exhaust("chat")
+  hub.objFlush()
+  expect(attempts).toBe(20)
   expect(laptop.pushes("obj_chat")).toHaveLength(1)
   expect(laptop.pushes("obj_chat_end")).toHaveLength(1)
 })
 
-test("a retried ask through the hub returns its first result and sends once", async () => {
-  const { bridge, member, call } = setup()
+async function askFixture(verdict?: "hold" | "redact") {
+  const { hub, bridge, member, call, ok, sql, frames } = setup()
   const laptop = await bridge("laptop", true, "tok_l", "ana")
   const owner = member("ana", "owner")
   await call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
   await call(owner, "obj_space_member", { space: "scp", principal: "ada/laptop/impl", role: "member" })
   const item = await call(owner, "obj_create", { space: "ada/scp", kind: "issue", title: "decide", agent: "ada/laptop/impl" })
-  const first = await call(owner, "obj_ask", { item: item.id, text: "A or B?", client_id: "ask-1" })
-  const again = await call(owner, "obj_ask", { item: item.id, text: "A or B?", client_id: "ask-1" })
+  if (verdict) {
+    const redactions = verdict === "redact" ? [{ quote: "A or B?", kind: "question" }] : []
+    const judge = new FakeJudgeClient([JSON.stringify({ verdict, categories: ["private"], reason: "test", redactions })])
+    hub.configureJudge(
+      {
+        mode: "enforce",
+        fail: "open",
+        timeout_s: 5,
+        model: { id: "openrouter/test/judge", effort: "medium", key_env: "JUDGE_API_KEY" },
+        budget: { per_minute: Infinity, per_hour: Infinity },
+        boundaries: [{ from: "kind:human", to: "kind:agent" }],
+      },
+      { env: { JUDGE_API_KEY: "k" }, client: () => judge },
+    )
+  }
+  const params = { item: item.id, text: "A or B?", client_id: "ask-1" }
+  const ask = () => call(owner, "obj_ask", params)
+  const forward = () => ok(laptop, "obj_forward", { from: "", method: "obj_ask", params })
+  const requests = () => laptop.pushes("deliver").filter((d) => d.message.kind === "request")
+  return { hub, sql, laptop, ok, ask, forward, requests, frames }
+}
+
+test("a retried ask through the hub returns its first result and sends once", async () => {
+  const { ask, laptop } = await askFixture()
+  const first = await ask()
+  const again = await ask()
   expect(first.message).toEqual(expect.any(String))
   expect(again).toEqual(first)
   expect(laptop.pushes("deliver").filter((d) => d.message.body?.text?.includes("A or B?")).length).toBe(1)
@@ -329,6 +406,98 @@ test("objectives alone keep the retention alarm running to expire asks", async (
   expect(await hub.alarm(async () => true)).toBe(clock.now + 86_400_000)
   expect(db.query("SELECT message FROM obj_asks").all()).toEqual([])
   expect(hub.purgeDue()).toBe(false)
+})
+
+for (const path of ["direct", "forwarded", "released", "legacy hold"] as const) {
+  test(`an immediate reply answers the ask exactly once (${path})`, async () => {
+    const held = path === "released" || path === "legacy hold"
+    const { ask, forward, hub, laptop, ok, sql } = await askFixture(held ? "hold" : undefined)
+    const replies: Promise<unknown>[] = []
+    const send = laptop.send.bind(laptop)
+    laptop.send = (text) => {
+      send(text)
+      const { method, params } = laptop.frames.at(-1)
+      const message = params?.message
+      if (method === "deliver" && message.kind === "request") {
+        const reply = { to: message.from.address, kind: "reply", reply_to: message.id, body: "B" }
+        queueMicrotask(() => replies.push(ok(laptop, "forward", { from: "impl", params: reply })))
+      }
+    }
+    const result = await (path === "forwarded" ? forward() : ask())
+    if (held) {
+      expect(result.held).toBe(true)
+      const id = hub.holds()[0]!.id
+      sql.all("UPDATE obj_items SET agent = NULL, last_agent = NULL")
+      if (path === "legacy hold") sql.all("UPDATE judge_holds SET origin = json_remove(origin, '$.obj.comment', '$.obj.to') WHERE id = ?", id)
+      else sql.all("DELETE FROM obj_host_state WHERE key = ?", `hold:${id}`)
+      await hub.holdRelease(id, { by: "ana" })
+    }
+    await Promise.all(replies)
+    expect(replies).toHaveLength(1)
+    expect(sql.all("SELECT body, reply_to FROM obj_comments WHERE kind = 'answer'")).toEqual([{ body: "B", reply_to: result.ask.id }])
+    expect(sql.all("SELECT id FROM obj_events WHERE type = 'answered'")).toHaveLength(1)
+    expect(sql.all("SELECT message FROM obj_asks")).toEqual([])
+  })
+}
+
+function failOnce(sql: Sql, statement: string, event?: string) {
+  const all = sql.all
+  sql.all = (query, ...params) => {
+    if (query.includes(statement) && (!event || params.includes(event))) {
+      sql.all = all
+      throw new Error("storage failure")
+    }
+    return all(query, ...params)
+  }
+}
+
+for (const held of [false, true]) {
+  test(`a failed ask registration rolls back the ${held ? "release" : "send"} and allows a retry`, async () => {
+    const { ask, hub, sql, requests } = await askFixture(held ? "hold" : undefined)
+    if (held) expect((await ask()).held).toBe(true)
+    const id = held ? hub.holds()[0]!.id : null
+    failOnce(sql, "INSERT OR IGNORE INTO obj_asks")
+    if (id) await expect(hub.holdRelease(id, { by: "ana" })).rejects.toThrow()
+    else expect(await ask()).toMatchObject({ message: null, pending: false, error: "unavailable" })
+    expect(sql.all("SELECT id FROM messages WHERE kind = 'request'")).toEqual([])
+    expect(requests()).toHaveLength(0)
+    expect(sql.all("SELECT message FROM obj_asks")).toEqual([])
+    if (id) expect(hub.holdShow(id).state).toBe("held")
+    const message = id ? (await hub.holdRelease(id, { by: "ana" })).id : (await ask()).message
+    expect(message).toBeString()
+    expect(requests().map((d) => d.message.id)).toEqual([message])
+    expect(sql.all("SELECT message FROM obj_asks")).toEqual([{ message }])
+  })
+}
+
+for (const step of ["push", "judge audit", "dashboard"]) {
+  test(`an ask keeps its committed message id on a ${step} failure and replays it on retry`, async () => {
+    const { ask, sql, frames } = await askFixture(step === "judge audit" ? "redact" : undefined)
+    if (step === "push") failOnce(sql, "SELECT m.*, d.seq AS seq, d.endpoint AS recipient")
+    if (step === "judge audit") failOnce(sql, "INSERT INTO audit", "judge_redact")
+    if (step === "dashboard")
+      frames.push = () => {
+        throw new Error("dashboard unavailable")
+      }
+    const result = await ask()
+    expect(result.message).toBeString()
+    expect(await ask()).toEqual(result)
+    expect(sql.all("SELECT id FROM messages WHERE kind = 'request'")).toEqual([{ id: result.message }])
+    expect(sql.all("SELECT message FROM obj_asks")).toEqual([{ message: result.message }])
+  })
+}
+
+test("a failed release notice preserves the committed message and the original held result", async () => {
+  const { ask, hub, sql } = await askFixture("hold")
+  const result = await ask()
+  const id = hub.holds()[0]!.id
+  hub.xnotice = () => {
+    throw new Error("notice unavailable")
+  }
+  const released = await hub.holdRelease(id, { by: "ana" })
+  expect(hub.holdShow(id).state).toBe("released")
+  expect(await ask()).toEqual(result)
+  expect(sql.all("SELECT message FROM obj_asks")).toEqual([{ message: released.id }])
 })
 
 test("an account that keeps objectives is never purged as idle", async () => {
@@ -461,20 +630,144 @@ test("a retry of an ask whose first send is still being judged is told to wait, 
   expect(await call(owner, "obj_ask", ask)).toEqual(sent)
 })
 
-test("a held chat turn whose hold expires unreviewed is taken back, as a refused one is", async () => {
+test("a failed route lookup retries only the unfinished recipients of one delivery", async () => {
+  const { hub, bridge, sql, member, call, ok, clock } = setup()
+  const laptop = await bridge("laptop", true, "tok_l", "ana")
+  const desk = await bridge("desk", true, "tok_d", "bo")
+  const tablet = await bridge("tablet", true, "tok_t", "cat")
+  const owner = member("ana", "owner")
+  await call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
+  for (const machine of ["laptop", "desk", "tablet"]) await call(owner, "obj_space_member", { space: "scp", principal: `ada/${machine}/impl`, role: "member" })
+  const item = await call(owner, "obj_create", { space: "scp", title: "work", kind: "issue" })
+  for (const socket of [laptop, desk, tablet]) await ok(socket, "obj_forward", { from: "impl", method: "obj_subscribe", params: { item: item.id } })
+  const all = sql.all
+  let routes = 0
+  sql.all = <T>(query: string, ...args: SqlValue[]) => {
+    if (query.startsWith("SELECT m.*, d.seq AS seq, d.endpoint AS recipient") && ++routes === 2) throw new Error("lookup failed")
+    return all<T>(query, ...args)
+  }
+  const messages = (socket: FakeSocket) => socket.pushes("deliver").filter((d) => d.message.obj?.item === item.id)
+  await call(owner, "obj_update", { item: item.id, set: { state: "done" } })
+  expect([laptop, desk, tablet].flatMap(messages)).toHaveLength(2)
+  clock.now += RelayCore.OBJ_RETRY_MS
+  hub.objFlush()
+  hub.objFlush()
+  expect(messages(laptop)).toHaveLength(1)
+  expect(messages(desk)).toHaveLength(1)
+  expect(messages(tablet)).toHaveLength(1)
+  expect(messages(desk)[0].message.id).toBe(messages(laptop)[0].message.id)
+  expect(messages(tablet)[0].message.id).toBe(messages(laptop)[0].message.id)
+})
+
+test("a failed dashboard callback retries the middle event and the rest in order", async () => {
+  let middle: number | undefined
+  const { hub, member, call, frames, db, clock } = setup({}, undefined, true, true, (frame) => {
+    if (frame.type === "obj" && frame.seq === middle) {
+      middle = undefined
+      throw new Error("dashboard failed")
+    }
+  })
+  const owner = member("ana", "owner")
+  await call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
+  frames.length = 0
+  const { seq } = db.query("SELECT seq FROM obj_spaces WHERE slug = 'scp'").get() as { seq: number }
+  middle = seq + 2
+  const ops = ["one", "two", "three"].map((title) => ({ method: "obj_create", params: { space: "scp", kind: "issue", title } }))
+  await call(owner, "obj_batch", { ops })
+  const published = () => frames.filter(({ frame }) => frame.type === "obj").map(({ frame }) => frame.seq)
+  expect(published()).toEqual([seq + 1])
+  clock.now += RelayCore.OBJ_RETRY_MS
+  hub.objFlush()
+  hub.objFlush()
+  expect(published()).toEqual([seq + 1, seq + 2, seq + 3])
+})
+
+test("a broken dashboard event leaves socket responses and hub maintenance intact", async () => {
+  const { member, call, code, ok, rpc, connect, hub, clock, db, logs } = setup({}, undefined, true, true, () => {
+    throw new Error("broken dashboard")
+  })
+  const client = connect("tok_c", "ana")
+  await ok(client, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "impl" } })
+  const result = await code(call(member("ana", "owner"), "obj_space_create", { slug: "scp", key: "SCP" }))
+  clock.now += RelayCore.OBJ_RETRY_MS
+  expect(await rpc(client, "whoami")).toMatchObject({ result: { address: "ada/ci/impl" } })
+  clock.now += RelayCore.OBJ_RETRY_MS
+  expect(await rpc(client, "no_such_method")).toMatchObject({ error: { data: { code: "method_not_found" } } })
+  expect(result).toBe("ok")
+  clock.now += 600_000
+  await hub.alarm(async () => true)
+  expect(db.query("SELECT value FROM hub_state WHERE key = 'last_sweep'").get()).toEqual({ value: clock.now })
+  expect(logs.filter((line) => line.event === "relay_obj_flush_failed").length).toBeGreaterThanOrEqual(4)
+})
+
+test("a failed dashboard inbox refresh does not fail a committed batch", async () => {
+  const { member, call, logs } = setup({}, undefined, true, true, (frame) => {
+    if (frame.type === "obj_inbox") throw new Error("broken inbox")
+  })
+  const owner = member("ana", "owner")
+  await call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
+  await call(owner, "obj_batch", { ops: [{ method: "obj_create", params: { space: "scp", kind: "issue", title: "work" } }] })
+  expect((await call(owner, "obj_get", { item: "SCP-1" })).title).toBe("work")
+  expect(logs.at(-1)).toMatchObject({ event: "relay_obj_dashboard_failed", type: "obj_inbox" })
+})
+
+test("requests do not postpone a pending hub retry and recovery clears it", async () => {
+  let broken = true
+  const { hub, member, call, clock, frames } = setup({}, undefined, true, true, () => {
+    if (broken) throw new Error("broken dashboard")
+  })
+  const owner = member("ana", "owner")
+  await call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
+  const due = clock.now + 1000
+  expect(hub.nextAlarm()).toBe(due)
+  clock.now += 999
+  await call(owner, "obj_create", { space: "scp", kind: "issue", title: "work" })
+  expect(hub.nextAlarm()).toBe(due)
+  broken = false
+  clock.now = due
+  await hub.alarm(async () => true)
+  expect(frames.filter(({ frame }) => frame.type === "obj")).toHaveLength(2)
+  expect(hub.nextAlarm() ?? Infinity).toBeGreaterThan(clock.now + 5000)
+})
+
+test("hub alarms count spaced failures without sockets and drop only the event that keeps failing", async () => {
+  let first: unknown
+  const { hub, member, call, clock, frames, logs } = setup({}, undefined, true, true, (frame) => {
+    if (frame.type !== "obj") return
+    first ??= frame.seq
+    if (frame.seq === first) throw new Error("broken event")
+  })
+  const owner = member("ana", "owner")
+  await call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
+  await call(owner, "obj_create", { space: "scp", kind: "issue", title: "work" })
+  const published = () => frames.filter(({ frame }) => frame.type === "obj")
+  for (let i = 0; i < 20; i++) hub.objFlush()
+  for (let attempt = 2; attempt <= 20; attempt++) {
+    expect(published()).toHaveLength(0)
+    clock.now += 1000
+    expect(hub.nextAlarm()).toBe(clock.now)
+    await hub.alarm(async () => true)
+  }
+  expect(logs.at(-1)).toMatchObject({ event: "relay_obj_flush_failed", attempts: 20, dropped: true })
+  expect(published().map(({ frame }) => frame.seq)).toEqual([Number(first) + 1])
+  expect(hub.nextAlarm() ?? Infinity).toBeGreaterThan(clock.now + 5000)
+})
+
+async function chatSetup(held: boolean) {
   const { hub, bridge, member, call, db, clock } = setup()
   const judge = new FakeJudgeClient([JSON.stringify({ verdict: "hold", categories: ["private"], reason: "test", redactions: [] })])
-  hub.configureJudge(
-    {
-      mode: "enforce",
-      fail: "open",
-      timeout_s: 5,
-      model: { id: "openrouter/test/judge", effort: "medium", key_env: "JUDGE_API_KEY" },
-      budget: { per_minute: Infinity, per_hour: Infinity },
-      boundaries: [{ from: "*", to: "*" }],
-    },
-    { env: { JUDGE_API_KEY: "k" }, client: () => judge },
-  )
+  if (held)
+    hub.configureJudge(
+      {
+        mode: "enforce",
+        fail: "open",
+        timeout_s: 5,
+        model: { id: "openrouter/test/judge", effort: "medium", key_env: "JUDGE_API_KEY" },
+        budget: { per_minute: Infinity, per_hour: Infinity },
+        boundaries: [{ from: "*", to: "*" }],
+      },
+      { env: { JUDGE_API_KEY: "k" }, client: () => judge },
+    )
   await bridge("laptop", true, "tok_l", "ana")
   const owner = member("ana", "owner")
   await call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
@@ -483,6 +776,36 @@ test("a held chat turn whose hold expires unreviewed is taken back, as a refused
   db.query("UPDATE endpoints SET harness_session = 's1' WHERE id = ?").run(item.agent)
   const chat = await call(owner, "obj_chat_start", { item: item.id })
   db.query("UPDATE obj_chats SET state = 'ready', endpoint_id = ? WHERE id = ?").run(item.agent, chat.id)
+  return { hub, call, owner, db, clock, chat, item }
+}
+
+for (const held of [false, true]) {
+  test(`a ${held ? "released" : "direct"} chat turn cannot commit without its tag`, async () => {
+    const { hub, call, owner, db, chat, item } = await chatSetup(held)
+    const send = () => call(owner, "obj_chat_send", { chat: chat.id, text: "a turn" })
+    let deliver = send
+    if (held) {
+      await send()
+      const id = hub.holds()[0]!.id
+      deliver = () => hub.holdRelease(id, { by: owner.member })
+    }
+    db.exec(`
+      CREATE TRIGGER fail_insert BEFORE INSERT ON messages WHEN NEW.obj IS NOT NULL AND NEW.thread LIKE 'chat:%'
+      BEGIN SELECT RAISE(ABORT, 'tag failed'); END;
+      CREATE TRIGGER fail_update BEFORE UPDATE OF obj ON messages WHEN NEW.thread LIKE 'chat:%'
+      BEGIN SELECT RAISE(ABORT, 'tag failed'); END;
+    `)
+    const turns = () => db.query("SELECT obj FROM messages WHERE thread = ?").all(`chat:${chat.id}`) as { obj: string }[]
+    await expect(deliver()).rejects.toThrow()
+    expect(turns()).toEqual([])
+    db.exec("DROP TRIGGER fail_insert; DROP TRIGGER fail_update")
+    await deliver()
+    expect(turns().map((row) => JSON.parse(row.obj))).toEqual([expect.objectContaining({ type: "chat", chat: chat.id, item: item.id })])
+  })
+}
+
+test("a held chat turn whose hold expires unreviewed is taken back, as a refused one is", async () => {
+  const { hub, call, owner, db, clock, chat } = await chatSetup(true)
   const sent = await call(owner, "obj_chat_send", { chat: chat.id, text: "internal numbers" })
   const kind = () => (db.query("SELECT from_kind FROM obj_chat_messages WHERE chat = ? AND seq = ?").get(chat.id, sent.seq) as any).from_kind
   const kept = () => (db.query("SELECT value FROM obj_host_state WHERE key LIKE 'hold:%'").all() as any[]).map((r) => r.value).filter(Boolean)
@@ -1025,6 +1348,45 @@ async function chatFixture(sync = true) {
   const states = async (socket: FakeSocket, ...chats: (typeof probe)[]) => (await f.ok(socket, syncMethod, { chats })).states
   return { ...f, link, start, ready, end, states }
 }
+
+function failNextChatBindingLookup(sql: Sql) {
+  const all = sql.all
+  sql.all = <T>(query: string, ...args: SqlValue[]) => {
+    if (query.startsWith("SELECT m.grant_binding, p.binding")) {
+      sql.all = all
+      throw new Error("chat binding lookup failed")
+    }
+    return all<T>(query, ...args)
+  }
+}
+
+test("the alarm retries a chat end after a failed binding lookup and stops the launcher once", async () => {
+  const { hub, link, sql, clock, start, end } = await chatFixture()
+  const entry = await start()
+  failNextChatBindingLookup(sql)
+  await end(entry)
+  expect(link.pushes("obj_chat_end")).toEqual([])
+  clock.now += RelayCore.OBJ_RETRY_MS
+  expect(hub.nextAlarm()).toBe(clock.now)
+  await hub.alarm(async () => true)
+  expect(link.pushes("obj_chat_end")).toEqual([entry])
+  clock.now += RelayCore.OBJ_RETRY_MS
+  await hub.alarm(async () => true)
+  expect(link.pushes("obj_chat_end")).toEqual([entry])
+})
+
+test("the alarm retries a chat start after a failed binding lookup without failing the chat", async () => {
+  const { hub, link, sql, db, clock, start, ready } = await chatFixture()
+  failNextChatBindingLookup(sql)
+  const entry = await start()
+  expect(link.pushes("obj_chat")).toEqual([])
+  expect(db.query("SELECT state FROM obj_chats WHERE id = ?").get(entry.chat)).toEqual({ state: "starting" })
+  clock.now += RelayCore.OBJ_RETRY_MS
+  expect(hub.nextAlarm()).toBe(clock.now)
+  await hub.alarm(async () => true)
+  expect(link.pushes("obj_chat").map((p) => p.chat)).toEqual([entry.chat])
+  await ready(entry)
+})
 
 test("chat sync reads starting and ready in input order without refreshing idle time, scoped to the endpoint and machine", async () => {
   const { link, start, ready, states, bridge, clock, db } = await chatFixture()

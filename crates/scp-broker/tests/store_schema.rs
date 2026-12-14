@@ -21,9 +21,44 @@ const FEDERATED: [(&str, &str); 8] = [
     ("mirrored_active", "INTEGER"),
 ];
 
-fn expected_schema() -> Value {
-    let mut rows: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/ts-schema.json")).expect("schema fixture");
+const TS_ONLY_OBJECTS: &[(&str, &str)] = &[
+    // Until the native objectives engine runs independent review.
+    ("table", "obj_review_policy"),
+    ("index", "sqlite_autoindex_obj_review_policy_1"),
+    ("table", "obj_review_items"),
+    ("index", "sqlite_autoindex_obj_review_items_1"),
+    ("table", "obj_reviews"),
+    ("index", "sqlite_autoindex_obj_reviews_1"),
+    ("index", "sqlite_autoindex_obj_reviews_2"),
+    ("index", "obj_reviews_item"),
+    ("index", "obj_reviews_open"),
+    ("index", "obj_reviews_reviewer"),
+    ("index", "obj_reviews_space"),
+    ("index", "obj_items_last_agent"),
+];
+
+const TS_ONLY_COLUMNS: &[(&str, &str)] = &[
+    // Until the native broker sends with provider operation IDs.
+    ("endpoints", "obj_provider TEXT"),
+    ("grants", "obj_provider TEXT"),
+    ("obj_idem", "op_id TEXT"),
+    ("obj_idem", "send_state TEXT"),
+    // Until the native objectives engine runs independent review.
+    (
+        "obj_items",
+        "review_contributors TEXT NOT NULL DEFAULT '[]'",
+    ),
+    (
+        "obj_items",
+        "child_epoch INTEGER NOT NULL DEFAULT 0 CHECK(child_epoch >= 0)",
+    ),
+];
+
+fn reference_schema() -> Vec<Value> {
+    serde_json::from_str(include_str!("fixtures/ts-schema.json")).expect("schema fixture")
+}
+
+fn expected_schema(mut rows: Vec<Value>) -> Value {
     for (name, sql) in [
         (
             "broker_chat_launches",
@@ -64,6 +99,62 @@ fn expected_schema() -> Value {
             .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
     });
     json!(rows)
+}
+
+fn remove_reference_column(rows: &mut [Value], table: &str, definition: &str) {
+    let row = rows
+        .iter_mut()
+        .find(|row| row["type"] == "table" && row["name"] == table)
+        .unwrap_or_else(|| panic!("missing TypeScript table {table}"));
+    let sql = row["sql"].as_str().expect("table DDL");
+    let mut parts = sql
+        .strip_suffix(')')
+        .expect("closing parenthesis")
+        .split(", ")
+        .collect::<Vec<_>>();
+    let count = parts.len();
+    parts.retain(|part| *part != definition);
+    assert_eq!(
+        count - parts.len(),
+        1,
+        "expected exactly one {definition} in TypeScript table {table}"
+    );
+    row["sql"] = json!(format!("{})", parts.join(", ")));
+}
+
+async fn expected_fresh_schema(temp: &TempStore, native: &Value) -> Value {
+    let mut rows = reference_schema();
+    let native = native.as_array().expect("native schema");
+    for &(kind, name) in TS_ONLY_OBJECTS {
+        let matches = |row: &Value| row["type"] == kind && row["name"] == name;
+        let index = rows
+            .iter()
+            .position(matches)
+            .unwrap_or_else(|| panic!("missing TypeScript {kind} {name}"));
+        rows.remove(index);
+        assert!(
+            !native.iter().any(matches),
+            "native {kind} {name} exists, remove it from TS_ONLY_OBJECTS"
+        );
+    }
+    for &(table, definition) in TS_ONLY_COLUMNS {
+        remove_reference_column(&mut rows, table, definition);
+
+        // Turso omits table DDL from the comparison, so check column names directly.
+        let column = definition.split_once(' ').expect("column definition").0;
+        let name = SqlValue::Text(column.into());
+        let columns = temp
+            .store
+            .all(&format!("PRAGMA table_info({table})"), &[])
+            .await
+            .expect("native columns");
+        assert!(!columns.is_empty(), "missing native table {table}");
+        assert!(
+            !columns.iter().any(|row| row["name"] == name),
+            "native {table}.{column} exists, remove it from TS_ONLY_COLUMNS"
+        );
+    }
+    expected_schema(rows)
 }
 
 /// the schema as the engine under test keeps it: Turso stores its own normalised DDL and sequence tables, so it is compared by object
@@ -151,13 +242,9 @@ fn normalize(mut rows: Value) -> Value {
 async fn fresh_schema_matches_reference_with_judge_tables() {
     let temp = TempStore::new().await;
     migrate(temp.store.as_ref(), NOW).await.expect("migrate");
-    let expected = engine_schema(expected_schema());
-    assert_eq!(
-        engine_schema(json_rows(
-            temp.store.read(MASTER, &[]).await.expect("schema")
-        )),
-        expected
-    );
+    let native = json_rows(temp.store.read(MASTER, &[]).await.expect("schema"));
+    let expected = expected_fresh_schema(&temp, &native).await;
+    assert_eq!(engine_schema(native), engine_schema(expected));
     let builtins = temp
         .store
         .read(
@@ -179,8 +266,7 @@ async fn fresh_schema_matches_reference_with_judge_tables() {
 #[tokio::test]
 async fn reference_database_adds_judge_tables_without_changing_rows() {
     let temp = TempStore::new().await;
-    let schema: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/ts-schema.json")).expect("schema fixture");
+    let schema = reference_schema();
     for kind in ["table", "index", "trigger"] {
         for entry in &schema {
             if entry["type"] == kind
@@ -239,7 +325,7 @@ async fn reference_database_adds_judge_tables_without_changing_rows() {
         Value::Object(result)
     };
     let mut before = snapshot(0).await;
-    before["schema"] = engine_schema(expected_schema());
+    before["schema"] = engine_schema(expected_schema(schema.clone()));
     for row in before["endpoints"].as_array_mut().expect("endpoint rows") {
         for (column, _) in FEDERATED {
             row[column] = Value::Null;
@@ -312,6 +398,57 @@ async fn tree_preset_rewrite_and_audits_match_reference() {
 }
 
 #[tokio::test]
+async fn bridge_grants_upgrade_preserves_objectives_and_leaves_existing_grants_unbound() {
+    let temp = TempStore::new().await;
+    let mut schema = reference_schema();
+    let columns = [("endpoints", "obj_spend"), ("grants", "obj_bridge")];
+    for (table, column) in columns {
+        remove_reference_column(&mut schema, table, "obj_provider TEXT");
+        remove_reference_column(&mut schema, table, &format!("{column} TEXT"));
+        let entry = schema.iter().find(|row| row["name"] == table).unwrap();
+        temp.store
+            .all(entry["sql"].as_str().unwrap(), &[])
+            .await
+            .expect("previous table");
+    }
+    temp.store
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, created_at, objective)
+             VALUES ('w', 'worker', 'agent', 1, '{}')",
+            &[],
+        )
+        .await
+        .unwrap();
+    temp.store
+        .all(
+            "INSERT INTO grants (token_hash, issuer, under, created_at, expires_at, objective)
+             VALUES ('old', 'w', 'w', 1, 2, '{}')",
+            &[],
+        )
+        .await
+        .unwrap();
+    for now in [NOW, NOW + 1] {
+        migrate(temp.store.as_ref(), now).await.expect("upgrade");
+        for (table, column) in columns {
+            let sql =
+                format!("SELECT objective, {column} FROM {table} WHERE objective IS NOT NULL");
+            let rows = temp.store.all(&sql, &[]).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["objective"], SqlValue::Text("{}".into()));
+            assert_eq!(rows[0][column], SqlValue::Null);
+        }
+        assert!(
+            temp.store
+                .all("SELECT * FROM obj_bridge_grants", &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    temp.close().await;
+}
+
+#[tokio::test]
 async fn older_schema_columns_data_and_trigger_upgrade() {
     let temp = TempStore::new().await;
     migrate(temp.store.as_ref(), NOW).await.expect("migrate");
@@ -323,6 +460,7 @@ async fn older_schema_columns_data_and_trigger_upgrade() {
     }
     for (table, column) in [
         ("endpoints", "process"),
+        ("endpoints", "pending_stop"),
         ("messages", "link_parent"),
         ("grants", "bound_process"),
         ("deliveries", "restated_at"),
@@ -348,11 +486,28 @@ async fn older_schema_columns_data_and_trigger_upgrade() {
         .expect("drop trigger");
     temp.store.all("CREATE TRIGGER audit_no_delete BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT, 'old trigger'); END", &[]).await.expect("old trigger");
     migrate(temp.store.as_ref(), NOW).await.expect("upgrade");
+    // Turso's writer can reuse table_info compiled before ALTER TABLE.
+    let columns = temp
+        .store
+        .read("PRAGMA table_info(endpoints)", &[])
+        .await
+        .expect("endpoint columns");
+    let name = SqlValue::Text("pending_stop".into());
+    let mut pending_stop = columns.iter().filter(|row| row["name"] == name);
+    let added = pending_stop.next().expect("pending_stop column");
+    assert!(pending_stop.next().is_none());
+    assert_eq!(added["type"], SqlValue::Text("TEXT".into()));
+    let legacy = temp
+        .store
+        .read(
+            "SELECT process, pending_stop FROM endpoints WHERE id = 'ep_legacy'",
+            &[],
+        )
+        .await
+        .expect("legacy endpoint");
+    assert_eq!(legacy[0]["pending_stop"], SqlValue::Null);
     assert_eq!(
-        temp.store
-            .read("SELECT process FROM endpoints WHERE id = 'ep_legacy'", &[])
-            .await
-            .expect("process")[0]["process"],
+        legacy[0]["process"],
         SqlValue::Text("pid:42:Thu-Oct-9-10:00:00-2026".into())
     );
     let groups = temp
@@ -373,8 +528,7 @@ async fn older_schema_columns_data_and_trigger_upgrade() {
         )
         .await
         .expect("trigger");
-    let schema: Vec<Value> =
-        serde_json::from_str(include_str!("fixtures/ts-schema.json")).expect("fixture");
+    let schema = reference_schema();
     let expected = schema
         .iter()
         .find(|entry| entry["name"] == "audit_no_delete")

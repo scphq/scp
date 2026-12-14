@@ -30,6 +30,7 @@ export interface Hello {
   resume?: string
   session?: string
   process?: string
+  process_key?: string
   /** the human inbox local/; `tty` says whether a terminal is attached, and is recorded on what it sends */
   human?: boolean
   tty?: boolean
@@ -143,7 +144,7 @@ export class RelayClient {
 
   /** whether the connection is closed, by either side */
   get closed(): boolean {
-    return this.closedError !== undefined
+    return this.closedError !== undefined || this.socket?.isFinishing === true
   }
 
   request<T = unknown>(method: string, params: object = {}): Promise<T> {
@@ -166,8 +167,20 @@ export class RelayClient {
     })
   }
 
-  hello(hello: Hello): Promise<HelloResult> {
-    return this.request<HelloResult>("hello", { protocol: PROTOCOL, capabilities: [LOCAL_ADDRESSES], ...hello })
+  async hello(hello: Hello): Promise<HelloResult> {
+    const params = { protocol: PROTOCOL, capabilities: [LOCAL_ADDRESSES], ...hello }
+    try {
+      return await this.request<HelloResult>("hello", params)
+    } catch (error) {
+      if (!(error instanceof RelayError) || error.code !== "invalid_params") throw error
+      if (params.process_key === undefined && params.claim?.process_key === undefined) throw error
+      delete params.process_key
+      if (params.claim) {
+        params.claim = { ...params.claim }
+        delete params.claim.process_key
+      }
+      return this.request<HelloResult>("hello", params)
+    }
   }
 
   rules(endpoint?: string): Promise<ScopeView> {
