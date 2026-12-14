@@ -1501,20 +1501,27 @@ impl Core {
             } else if kind == "session_end" {
                 self.finish_stop(&me, StopSignal::End(session)).await?;
             }
-            let transcript = params
-                .get("transcript_path")
-                .and_then(Value::as_str)
-                .filter(|v| v.starts_with('/'));
-            self.store
-                .all(
-                    "UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?",
-                    &[sv(session), opt(transcript.map(str::to_owned)), sv(id)],
-                )
-                .await?;
-            if text(&me, "harness_session") != Some(session)
-                || text(&me, "harness_transcript") != transcript
+            let session_change = kind == "session_start"
+                && matches!(summary.as_deref(), Some("clear" | "resume" | "compact"));
+            if text(&me, "harness") != Some("claude-code")
+                || text(&me, "harness_session").is_none_or(|id| id.is_empty() || id == session)
+                || session_change
             {
-                self.bridge_source_changed(id);
+                let transcript = params
+                    .get("transcript_path")
+                    .and_then(Value::as_str)
+                    .filter(|v| v.starts_with('/'));
+                self.store
+                    .all(
+                        "UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?",
+                        &[sv(session), opt(transcript.map(str::to_owned)), sv(id)],
+                    )
+                    .await?;
+                if text(&me, "harness_session") != Some(session)
+                    || text(&me, "harness_transcript") != transcript
+                {
+                    self.bridge_source_changed(id);
+                }
             }
         }
         if kind == "session_end" {
