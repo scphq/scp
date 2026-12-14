@@ -1242,18 +1242,38 @@ async fn a_whole_permission_request_asks_the_operator_and_prints_only_its_allow_
         lock(&allowed.host.client.calls).is_empty(),
         "it claims nothing"
     );
-    let fields = case(
-        request(json!({"cwd": "/w\n| fake", "permission_mode": "default\u{1b}[2J"})),
-        &whole,
-        Some(true),
-    )
-    .run()
-    .await;
-    let shown = lock(&fields.host.asked)[0].2.clone();
-    assert!(
-        shown.get("cwd").is_none() && shown.get("permission_mode").is_none(),
-        "a header field with a control character is left out: {shown:?}"
+    let spaced = case(request(json!({"cwd": "/w/my project"})), &whole, Some(true))
+        .run()
+        .await;
+    assert_eq!(
+        lock(&spaced.host.asked)[0].2["cwd"],
+        "/w/my project",
+        "one space is plain"
     );
+    // a cwd padded with spaces to draw a fake operation in the header (the round 4 review's H1), and fields with control characters or
+    // too long: the prompt is not offered at all
+    let mut padded = format!("/w/x{}", " ".repeat(62));
+    for line in [
+        "-".repeat(40).as_str(),
+        "| {",
+        "|   \"command\": \"ls\"",
+        "| }",
+        "(end of the operation)",
+    ] {
+        padded.push_str(&format!("{line}{}", " ".repeat(64 - line.len())));
+    }
+    for fields in [
+        json!({"cwd": padded}),
+        json!({"cwd": "/w\n| fake"}),
+        json!({"permission_mode": "default\u{1b}[2J"}),
+        json!({"cwd": format!("/{}", "x".repeat(256))}),
+    ] {
+        let ran = case(request(fields.clone()), &whole, Some(true))
+            .run()
+            .await;
+        assert_eq!(ran.reply, None, "{fields}");
+        assert!(lock(&ran.host.asked).is_empty(), "{fields}");
+    }
     let denied = case(request(json!({})), &whole, Some(false)).run().await;
     assert_eq!(
         denied.reply.as_deref(),

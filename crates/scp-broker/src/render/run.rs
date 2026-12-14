@@ -402,6 +402,11 @@ const KNOWN_TOOLS: [&str; 11] = [
 ];
 
 /// whether every number in `value` is an integer within ±(2^53 - 1), which every JSON reader reads the same
+/// a header field the operator can be shown on one line: at most 256 bytes, no control character, no run of spaces
+fn plain(value: &str) -> bool {
+    value.len() <= 256 && !value.chars().any(char::is_control) && !value.contains("  ")
+}
+
 /// `mcp__<server>__<tool>`, both names non-empty and free of whitespace and control characters, so none adds a line to the operation's
 /// header
 fn mcp_tool(name: &str) -> bool {
@@ -474,9 +479,13 @@ pub async fn permission_hook(
     let mut fields = Json::new();
     fields.insert("tool_name".into(), json!(tool));
     fields.insert("tool_input".into(), input.clone());
-    // a header field with a control character could draw lines of its own, so it is left out
+    // a header field that is not plain could draw lines of its own, and one left out would hide where the operation runs: the prompt
+    // is not offered at all
     for key in ["cwd", "permission_mode"] {
-        if let Some(value) = text_of(key).filter(|v| !v.chars().any(char::is_control)) {
+        if let Some(value) = text_of(key) {
+            if !plain(value) {
+                return None;
+            }
             fields.insert(key.into(), json!(value));
         }
     }
