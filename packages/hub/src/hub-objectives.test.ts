@@ -358,15 +358,39 @@ test("a dashboard that keeps failing loses the frame after 20 spaced attempts wi
   expect(laptop.pushes("obj_chat_end")).toHaveLength(1)
 })
 
-test("a retried ask through the hub returns its first result and sends once", async () => {
-  const { bridge, member, call } = setup()
+async function askFixture(verdict?: "hold" | "redact") {
+  const { hub, bridge, member, call, ok, sql, frames } = setup()
   const laptop = await bridge("laptop", true, "tok_l", "ana")
   const owner = member("ana", "owner")
   await call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
   await call(owner, "obj_space_member", { space: "scp", principal: "ada/laptop/impl", role: "member" })
   const item = await call(owner, "obj_create", { space: "ada/scp", kind: "issue", title: "decide", agent: "ada/laptop/impl" })
-  const first = await call(owner, "obj_ask", { item: item.id, text: "A or B?", client_id: "ask-1" })
-  const again = await call(owner, "obj_ask", { item: item.id, text: "A or B?", client_id: "ask-1" })
+  if (verdict) {
+    const redactions = verdict === "redact" ? [{ quote: "A or B?", kind: "question" }] : []
+    const judge = new FakeJudgeClient([JSON.stringify({ verdict, categories: ["private"], reason: "test", redactions })])
+    hub.configureJudge(
+      {
+        mode: "enforce",
+        fail: "open",
+        timeout_s: 5,
+        model: { id: "openrouter/test/judge", effort: "medium", key_env: "JUDGE_API_KEY" },
+        budget: { per_minute: Infinity, per_hour: Infinity },
+        boundaries: [{ from: "kind:human", to: "kind:agent" }],
+      },
+      { env: { JUDGE_API_KEY: "k" }, client: () => judge },
+    )
+  }
+  const params = { item: item.id, text: "A or B?", client_id: "ask-1" }
+  const ask = () => call(owner, "obj_ask", params)
+  const forward = () => ok(laptop, "obj_forward", { from: "", method: "obj_ask", params })
+  const requests = () => laptop.pushes("deliver").filter((d) => d.message.kind === "request")
+  return { hub, sql, laptop, ok, ask, forward, requests, frames }
+}
+
+test("a retried ask through the hub returns its first result and sends once", async () => {
+  const { ask, laptop } = await askFixture()
+  const first = await ask()
+  const again = await ask()
   expect(first.message).toEqual(expect.any(String))
   expect(again).toEqual(first)
   expect(laptop.pushes("deliver").filter((d) => d.message.body?.text?.includes("A or B?")).length).toBe(1)
@@ -382,6 +406,98 @@ test("objectives alone keep the retention alarm running to expire asks", async (
   expect(await hub.alarm(async () => true)).toBe(clock.now + 86_400_000)
   expect(db.query("SELECT message FROM obj_asks").all()).toEqual([])
   expect(hub.purgeDue()).toBe(false)
+})
+
+for (const path of ["direct", "forwarded", "released", "legacy hold"] as const) {
+  test(`an immediate reply answers the ask exactly once (${path})`, async () => {
+    const held = path === "released" || path === "legacy hold"
+    const { ask, forward, hub, laptop, ok, sql } = await askFixture(held ? "hold" : undefined)
+    const replies: Promise<unknown>[] = []
+    const send = laptop.send.bind(laptop)
+    laptop.send = (text) => {
+      send(text)
+      const { method, params } = laptop.frames.at(-1)
+      const message = params?.message
+      if (method === "deliver" && message.kind === "request") {
+        const reply = { to: message.from.address, kind: "reply", reply_to: message.id, body: "B" }
+        queueMicrotask(() => replies.push(ok(laptop, "forward", { from: "impl", params: reply })))
+      }
+    }
+    const result = await (path === "forwarded" ? forward() : ask())
+    if (held) {
+      expect(result.held).toBe(true)
+      const id = hub.holds()[0]!.id
+      sql.all("UPDATE obj_items SET agent = NULL, last_agent = NULL")
+      if (path === "legacy hold") sql.all("UPDATE judge_holds SET origin = json_remove(origin, '$.obj.comment', '$.obj.to') WHERE id = ?", id)
+      else sql.all("DELETE FROM obj_host_state WHERE key = ?", `hold:${id}`)
+      await hub.holdRelease(id, { by: "ana" })
+    }
+    await Promise.all(replies)
+    expect(replies).toHaveLength(1)
+    expect(sql.all("SELECT body, reply_to FROM obj_comments WHERE kind = 'answer'")).toEqual([{ body: "B", reply_to: result.ask.id }])
+    expect(sql.all("SELECT id FROM obj_events WHERE type = 'answered'")).toHaveLength(1)
+    expect(sql.all("SELECT message FROM obj_asks")).toEqual([])
+  })
+}
+
+function failOnce(sql: Sql, statement: string, event?: string) {
+  const all = sql.all
+  sql.all = (query, ...params) => {
+    if (query.includes(statement) && (!event || params.includes(event))) {
+      sql.all = all
+      throw new Error("storage failure")
+    }
+    return all(query, ...params)
+  }
+}
+
+for (const held of [false, true]) {
+  test(`a failed ask registration rolls back the ${held ? "release" : "send"} and allows a retry`, async () => {
+    const { ask, hub, sql, requests } = await askFixture(held ? "hold" : undefined)
+    if (held) expect((await ask()).held).toBe(true)
+    const id = held ? hub.holds()[0]!.id : null
+    failOnce(sql, "INSERT OR IGNORE INTO obj_asks")
+    if (id) await expect(hub.holdRelease(id, { by: "ana" })).rejects.toThrow()
+    else expect(await ask()).toMatchObject({ message: null, pending: false, error: "unavailable" })
+    expect(sql.all("SELECT id FROM messages WHERE kind = 'request'")).toEqual([])
+    expect(requests()).toHaveLength(0)
+    expect(sql.all("SELECT message FROM obj_asks")).toEqual([])
+    if (id) expect(hub.holdShow(id).state).toBe("held")
+    const message = id ? (await hub.holdRelease(id, { by: "ana" })).id : (await ask()).message
+    expect(message).toBeString()
+    expect(requests().map((d) => d.message.id)).toEqual([message])
+    expect(sql.all("SELECT message FROM obj_asks")).toEqual([{ message }])
+  })
+}
+
+for (const step of ["push", "judge audit", "dashboard"]) {
+  test(`an ask keeps its committed message id on a ${step} failure and replays it on retry`, async () => {
+    const { ask, sql, frames } = await askFixture(step === "judge audit" ? "redact" : undefined)
+    if (step === "push") failOnce(sql, "SELECT m.*, d.seq AS seq, d.endpoint AS recipient")
+    if (step === "judge audit") failOnce(sql, "INSERT INTO audit", "judge_redact")
+    if (step === "dashboard")
+      frames.push = () => {
+        throw new Error("dashboard unavailable")
+      }
+    const result = await ask()
+    expect(result.message).toBeString()
+    expect(await ask()).toEqual(result)
+    expect(sql.all("SELECT id FROM messages WHERE kind = 'request'")).toEqual([{ id: result.message }])
+    expect(sql.all("SELECT message FROM obj_asks")).toEqual([{ message: result.message }])
+  })
+}
+
+test("a failed release notice preserves the committed message and the original held result", async () => {
+  const { ask, hub, sql } = await askFixture("hold")
+  const result = await ask()
+  const id = hub.holds()[0]!.id
+  hub.xnotice = () => {
+    throw new Error("notice unavailable")
+  }
+  const released = await hub.holdRelease(id, { by: "ana" })
+  expect(hub.holdShow(id).state).toBe("released")
+  expect(await ask()).toEqual(result)
+  expect(sql.all("SELECT message FROM obj_asks")).toEqual([{ message: released.id }])
 })
 
 test("an account that keeps objectives is never purged as idle", async () => {

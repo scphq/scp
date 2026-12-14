@@ -445,6 +445,14 @@ export interface LocalAgent {
 
 const OBJ_FLUSH_ATTEMPTS = 20
 
+/** Trusted Objectives metadata for a chat turn or an ask to its original target. */
+export interface ObjTag {
+  via: string | null
+  obj: unknown
+  comment?: string
+  to?: string
+}
+
 export interface ObjOutbox {
   deliveries: { id: string; from: string; endpoints: string[]; addresses: string[]; seqs: number[]; via: string | null }[]
   events: { space: string; seq: number; event: ObjEvent; item: string | null }[]
@@ -4847,7 +4855,7 @@ export class RelayCore {
   send(
     from: string,
     params: SendParams,
-    origin: { tty?: boolean; unverified?: boolean; link?: "session" | "self"; objectives?: boolean; obj?: { via: string | null; obj: unknown } } = {},
+    origin: { tty?: boolean; unverified?: boolean; link?: "session" | "self"; objectives?: boolean; obj?: ObjTag } = {},
   ): SendResult {
     if ("link" in params) throw new RelayError("invalid_params", "link is set by the relay, not the sender")
     const { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
@@ -4994,6 +5002,7 @@ export class RelayCore {
         origin.obj?.via ?? null,
         origin.obj?.obj ? JSON.stringify(origin.obj.obj) : null,
       )
+      if (origin.obj?.comment) this.objectives.askSent(origin.obj.comment, { message: id, to: origin.obj.to })
       if (parent) this.sql.all(`UPDATE deliveries SET acked_at = ? WHERE message_id = ? AND endpoint = ? AND acked_at IS NULL`, now, parent.id, from)
       if (parent && kind === "reply" && parent.thread.startsWith("obj:")) {
         if (this.objExternal) this.objExternal.answered(parent.id, from, params.body)

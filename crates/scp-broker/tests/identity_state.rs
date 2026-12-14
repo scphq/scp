@@ -2749,8 +2749,9 @@ async fn malformed_bridge_spend_and_host_records_do_not_interrupt_resume() {
     seed_host_job(&core, "obj_idem_store", json!({"caller":"a"})).await;
     for sql in [
         r#"UPDATE obj_host_jobs SET payload = '{"caller":"a"' WHERE kind = 'obj_idem_store'"#,
-        "CREATE TABLE obj_bridge_grants (worker TEXT, spend TEXT)",
-        r#"INSERT INTO obj_bridge_grants VALUES ('worker', '{"granter":"a"')"#,
+        r#"INSERT INTO obj_bridge_grants (op_id, worker, holder, target, spend, next_at, expires_at)
+           VALUES ('g_8000000000000_0123456789abcdef0123456789abcdef', 'worker', 'holder', 'target',
+                   '{"granter":"a"', 8000000000000, 8000086400000)"#,
         "CREATE TABLE obj_host_sends (caller TEXT NOT NULL, key TEXT NOT NULL,
          value TEXT NOT NULL, PRIMARY KEY (caller, key))",
         r#"INSERT INTO obj_host_sends VALUES ('a', 'key', '{"expires":9000000000000')"#,
@@ -2823,50 +2824,63 @@ async fn shared_provider_grant_jobs_bind_workers_and_only_unanswered_granters() 
 async fn shared_provider_and_bridge_bindings_keep_the_pair_split_until_settled() {
     for (setup, pending, settled) in [
         (
-            "ALTER TABLE endpoints ADD COLUMN obj_spend TEXT",
-            "UPDATE endpoints SET obj_spend = 'op_1' WHERE id = 'a'",
+            None,
+            "UPDATE endpoints SET obj_spend = 'g_8000000000000_0123456789abcdef0123456789abcdef' WHERE id = 'a'",
             "UPDATE endpoints SET obj_spend = NULL",
         ),
         (
-            "ALTER TABLE endpoints ADD COLUMN obj_provider TEXT",
+            Some("ALTER TABLE endpoints ADD COLUMN obj_provider TEXT"),
             r#"UPDATE endpoints SET obj_provider = '{"op_id":"op_1"}' WHERE id = 'b'"#,
             "UPDATE endpoints SET obj_provider = NULL",
         ),
         (
-            "ALTER TABLE endpoints ADD COLUMN obj_provider TEXT",
+            Some("ALTER TABLE endpoints ADD COLUMN obj_provider TEXT"),
             r#"UPDATE endpoints SET objective = '{"item":"obj_1","short_id":"W-1","address":"local/work/W-1"}',
                obj_provider = '{"op_id":"op_1","target":"desk","home":"work","holder":"worker"}' WHERE id = 'b'"#,
             "UPDATE endpoints SET objective = NULL",
         ),
         (
-            "ALTER TABLE grants ADD COLUMN obj_provider TEXT",
+            Some("ALTER TABLE grants ADD COLUMN obj_provider TEXT"),
             "INSERT INTO grants (token_hash, issuer, under, created_at, expires_at, obj_provider)
              VALUES ('hash', 'a', 'a', 1, 9000000000000, '{}')",
             "UPDATE grants SET expires_at = 1",
         ),
         (
-            "ALTER TABLE grants ADD COLUMN obj_bridge TEXT",
+            None,
             "INSERT INTO grants (token_hash, issuer, under, created_at, expires_at, obj_bridge)
              VALUES ('hash', 'b', 'b', 1, 9000000000000, '{}')",
             "UPDATE grants SET revoked_at = 1",
         ),
         (
-            "CREATE TABLE obj_bridge_grants (worker TEXT, spend TEXT)",
-            "INSERT INTO obj_bridge_grants VALUES ('b', NULL)",
+            None,
+            r#"INSERT INTO obj_bridge_grants
+               (op_id, worker, holder, target, answer, next_at, expires_at)
+               VALUES ('g_8000000000000_0123456789abcdef0123456789abcdef', 'b', '3e23e8160039594a33894f65',
+                       '["grant_maps:[\"https://hub.example\",\"desk\"]","acme","b_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]',
+                       '{"endpoint":"ep_hub","mapping":{"item":"obj_1","short_id":"W-1","address":"acme/work/W-1"}}',
+                       0, 8000086400000)"#,
             "DELETE FROM obj_bridge_grants",
         ),
         (
-            "CREATE TABLE obj_bridge_grants (worker TEXT, spend TEXT)",
-            r#"INSERT INTO obj_bridge_grants VALUES ('worker', '{"granter":"a"}')"#,
-            "UPDATE obj_bridge_grants SET spend = NULL",
+            None,
+            r#"INSERT INTO obj_bridge_grants
+               (op_id, worker, holder, target, spend, next_at, expires_at)
+               VALUES ('g_8000000000000_0123456789abcdef0123456789abcdef', 'worker', '87eba76e7f3164534045ba92',
+                       '["grant_maps:[\"https://hub.example\",\"desk\"]","acme","b_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]',
+                       '{"granter":"a","objective":{"item":"acme/work/W-1","kind":"issue"},"title":"worker"}',
+                       8000000000000, 8000086400000)"#,
+            r#"UPDATE obj_bridge_grants SET spend = NULL, next_at = 0,
+               answer = '{"endpoint":"ep_hub","mapping":{"item":"obj_1","short_id":"W-1","address":"acme/work/W-1"}}'"#,
         ),
         (
-            "CREATE TABLE IF NOT EXISTS obj_host_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            Some(
+                "CREATE TABLE IF NOT EXISTS obj_host_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            ),
             r#"INSERT INTO obj_host_state VALUES ('renames:grant_maps:desk', '{"handles":{"a":"tool"}}')"#,
             "DELETE FROM obj_host_state",
         ),
     ] {
-        let (mut core, dir) = fixture_with_schema(Some(setup)).await;
+        let (mut core, dir) = fixture_with_schema(setup).await;
         let token = seed_split(&core).await;
         core.store.all(pending, &[]).await.expect("shared binding");
         let tool = assert_host_split(&mut core, &token).await;

@@ -18,6 +18,7 @@ export {
   type LocalAgent,
   type MessageRow,
   type ObjOutbox,
+  type ObjTag,
   type TopicRow,
   type LinkPending,
   type Relinked,
