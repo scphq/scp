@@ -321,7 +321,7 @@ fn opt(value: Option<&str>) -> SqlValue {
 }
 
 /// the host name up to its first dot
-pub(crate) fn short_hostname() -> String {
+pub fn short_hostname() -> String {
     let mut buf = [0u8; 256];
     let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
     let name = if ok {

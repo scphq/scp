@@ -25,6 +25,14 @@ const EVENT = {
   machine: "mini",
 }
 
+const TRAILER = "\n\nAnswer it at the computer; a reply here does not reach it."
+
+/** " on <this host's short name>", or nothing for a host without one, as the native swarm names the machine */
+function onThisHost(): string {
+  const host = hostname().split(".")[0]
+  return host ? ` on ${host}` : ""
+}
+
 type Got = { path: string; body: { chat_id?: string; text?: string } }
 
 /** a Bot API stand-in on loopback that accepts every message */
@@ -75,13 +83,13 @@ async function until(done: () => boolean, ms: number): Promise<boolean> {
 }
 
 describe.skipIf(!swarmBinary)("notify-telegram on the native swarm", () => {
-  test("the router hands it over, and it posts the decision to sendMessage", async () => {
+  test("the router hands it over, and it posts no agent text to sendMessage by default", async () => {
     const telegram = fakeTelegram()
     try {
       expect(await notify(true, telegram.url)).toEqual({ code: 0, stdout: "", stderr: "" })
       expect(telegram.got).toHaveLength(1)
       expect(telegram.got[0]!.path).toBe(`/bot${TOKEN}/sendMessage`)
-      expect(telegram.got[0]!.body).toMatchObject({ chat_id: "42" })
+      expect(telegram.got[0]!.body).toMatchObject({ chat_id: "42", text: `A decision has waited 6 min${onThisHost()}${TRAILER}` })
     } finally {
       telegram.stop()
     }
@@ -142,9 +150,7 @@ describe.skipIf(!swarmBinary)("notify-telegram on the native swarm", () => {
       expect(telegram.got).toHaveLength(1)
       expect(telegram.got[0]!.path).toBe(`/bot${TOKEN}/sendMessage`)
       expect(telegram.got[0]!.body.chat_id).toBe("42")
-      expect(telegram.got[0]!.body.text).toBe(
-        `A decision has waited 10 min on ${hostname().split(".")[0]}\n\nAnswer it at the computer; a reply here does not reach it.`,
-      )
+      expect(telegram.got[0]!.body.text).toBe(`A decision has waited 10 min${onThisHost()}${TRAILER}`)
       expect(notified().map((row) => JSON.parse(row.detail))).toMatchObject([{ notifier: "telegram", decision: "msg_asked", ok: true, code: 0 }])
     } finally {
       telegram.stop()

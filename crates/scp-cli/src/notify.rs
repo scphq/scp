@@ -1,5 +1,6 @@
-//! `swarm notify-telegram`, a decision notifier the broker runs (notifiers.json): it posts the decision event on stdin to a Telegram chat
-//! with the Bot API's sendMessage. The bot token is never printed, in errors neither.
+//! `swarm notify-telegram`, the built-in decision notifier the broker runs (notifiers.json): it tells a Telegram chat, with the Bot
+//! API's sendMessage, that a decision has waited, how long and on this machine; only `"details": true` adds who asks, the question and
+//! its options. Nothing else from the event on stdin is sent. The bot token is never printed, in errors neither.
 
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -38,7 +39,11 @@ fn telegram(call: &Call, words: &[String]) -> Done {
         .filter(|e| e["event"] == "decision" && e["title"].is_string())
         .ok_or_else(|| thrown("stdin is not a decision event".into()))?;
     let settings = settings(call.env)?;
-    let text = message(&event, settings.details);
+    let text = message(
+        &event,
+        settings.details,
+        &scp_broker::wake::short_hostname(),
+    );
     crate::open::block_on(send(&settings.api, &settings.token, &settings.chat, &text))?
 }
 
@@ -224,11 +229,12 @@ fn cut(text: &str, max: usize) -> &str {
     }
 }
 
-/// the plain text sent: how long the decision waited and on which machine; with `details` who asks, the question and its options; and
-/// always where it is answered. The decision's context is never sent; option labels are shortened to fit
-fn message(event: &Value, details: bool) -> String {
+/// the plain text sent: how long the decision waited and on `machine`, this host's own short name, never the event's; with `details`
+/// who asks, the question and its options; and always where it is answered. The decision's context is never sent; option labels are
+/// shortened to fit
+fn message(event: &Value, details: bool, machine: &str) -> String {
     let field = |key: &str| event[key].as_str().unwrap_or("");
-    let machine = match field("machine") {
+    let machine = match machine {
         "" => String::new(),
         machine => format!(" on {machine}"),
     };
@@ -352,14 +358,14 @@ mod tests {
     }
 
     #[test]
-    fn the_message_says_who_asks_what_how_long_and_where_to_answer() {
+    fn the_message_says_how_long_and_where_to_answer_and_only_with_details_who_asks_what() {
         let event = json!({"from": "local/worker", "title": "Ship it?", "body": "Ship it?\n\nthe notes are ready", "options": [{"id": "yes", "label": "Ship"}, {"id": "no", "label": "Hold"}], "age_s": 3725, "machine": "mini"});
         assert_eq!(
-            message(&event, true),
+            message(&event, true, "mini"),
             "A decision has waited 1 h 2 min on mini\nFrom: local/worker\n\nShip it?\n\nOptions:\n- [yes] Ship\n- [no] Hold\n\nAnswer it at the computer; a reply here does not reach it."
         );
         assert_eq!(
-            message(&event, false),
+            message(&event, false, "mini"),
             "A decision has waited 1 h 2 min on mini\n\nAnswer it at the computer; a reply here does not reach it."
         );
         assert_eq!(
@@ -374,7 +380,7 @@ mod tests {
             .map(|n| json!({"id": format!("{n:0>32}"), "label": "\u{1F600}".repeat(100)}))
             .collect();
         let event = json!({"from": format!("local/{}", "h".repeat(64)), "title": "t".repeat(200), "options": options, "age_s": 600, "machine": "m".repeat(63)});
-        let text = message(&event, true);
+        let text = message(&event, true, &"m".repeat(63));
         assert!(units(&text) <= TEXT_MAX);
         assert!(text.ends_with(&format!("\n\n{TRAILER}")));
         assert_eq!(text.matches("\n- [").count(), 16);
@@ -382,7 +388,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("- [")).collect();
         assert!(lines.iter().all(|l| l.ends_with("...")));
         let long = json!({"title": "\u{1F600}".repeat(3000), "options": []});
-        let text = message(&long, true);
+        let text = message(&long, true, "");
         assert!(units(&text) <= TEXT_MAX);
         assert!(text.ends_with(TRAILER));
     }

@@ -13,10 +13,29 @@ const TOKEN: &str = "123456:SECRETsecret_-9";
 const SECRET: &str = "SECRETsecret_-9";
 /// where every run posts unless a test names its own server: the discard port of this machine, never Telegram
 const NOWHERE: &str = "http://127.0.0.1:9";
+/// " on <this host's short name>", or nothing for a host without one: the event's `machine` is never what is sent
+fn on_this_host() -> String {
+    match scp_broker::wake::short_hostname().as_str() {
+        "" => String::new(),
+        host => format!(" on {host}"),
+    }
+}
+
 /// the message by default: no text an agent wrote
-const TEXT: &str = "A decision has waited 7 min on mini\n\nAnswer it at the computer; a reply here does not reach it.";
+fn plain() -> String {
+    format!(
+        "A decision has waited 7 min{}\n\nAnswer it at the computer; a reply here does not reach it.",
+        on_this_host()
+    )
+}
+
 /// the message with `"details": true`
-const DETAILED: &str = "A decision has waited 7 min on mini\nFrom: local/worker\n\nShip it?\n\nOptions:\n- [yes] Ship\n- [no] Hold\n\nAnswer it at the computer; a reply here does not reach it.";
+fn detailed() -> String {
+    format!(
+        "A decision has waited 7 min{}\nFrom: local/worker\n\nShip it?\n\nOptions:\n- [yes] Ship\n- [no] Hold\n\nAnswer it at the computer; a reply here does not reach it.",
+        on_this_host()
+    )
+}
 
 struct Temp(PathBuf);
 
@@ -39,11 +58,16 @@ impl Temp {
 
     /// as [`Temp::run`], `api` given in place of the loopback default: None leaves the API URL to telegram.json
     fn run_with(&self, vars: &[(&str, &str)], api: Option<&str>) -> Output {
+        self.run_event(vars, api, "mini")
+    }
+
+    /// as [`Temp::run_with`], the event naming `machine`
+    fn run_event(&self, vars: &[(&str, &str)], api: Option<&str>, machine: &str) -> Output {
         let event = json!({
             "scp": 1, "event": "decision", "id": "msg_1", "from": "local/worker", "title": "Ship it?",
             "body": "Ship it?\n\nthe release notes are ready\n\nOptions:\n- [yes] Ship\n- [no] Hold",
             "options": [{"id": "yes", "label": "Ship"}, {"id": "no", "label": "Hold"}], "created_at": "2026-12-13T10:00:00.000Z",
-            "age_s": 420, "machine": "mini",
+            "age_s": 420, "machine": machine,
         });
         let mut child = Command::new(env!("CARGO_BIN_EXE_swarm"))
             .arg("notify-telegram")
@@ -161,7 +185,7 @@ fn posts_one_plain_message_without_the_context_or_a_link_preview() {
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         body,
-        json!({"chat_id": "-100123", "text": TEXT, "link_preview_options": {"is_disabled": true}})
+        json!({"chat_id": "-100123", "text": plain(), "link_preview_options": {"is_disabled": true}})
     );
     none_sent(&got);
 }
@@ -171,10 +195,10 @@ fn only_details_true_sends_the_sender_the_title_and_the_options() {
     let temp = Temp::new();
     let (url, got) = fake(200, r#"{"ok":true}"#.into());
     for (details, sent) in [
-        (None, TEXT),
-        (Some(json!(null)), TEXT),
-        (Some(json!(false)), TEXT),
-        (Some(json!(true)), DETAILED),
+        (None, plain()),
+        (Some(json!(null)), plain()),
+        (Some(json!(false)), plain()),
+        (Some(json!(true)), detailed()),
     ] {
         let mut settings = json!({"bot_token": TOKEN, "chat_id": 42});
         if let Some(details) = &details {
@@ -341,7 +365,7 @@ fn telegram_json_is_read_only_as_a_regular_private_file_of_its_owner() {
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         (&body["chat_id"], &body["text"]),
-        (&json!("-100123"), &json!(TEXT))
+        (&json!("-100123"), &json!(plain()))
     );
 }
 
@@ -408,4 +432,26 @@ fn telegram_json_names_the_api_and_a_bad_one_is_refused_before_any_request() {
         assert_eq!(output.status.code(), Some(125), "{chat}");
     }
     none_sent(&got);
+}
+
+#[test]
+fn the_machine_named_on_stdin_is_never_sent() {
+    let temp = Temp::new();
+    let (url, got) = fake(200, r#"{"ok":true}"#.into());
+    for details in [false, true] {
+        temp.config(
+            0o600,
+            json!({"bot_token": TOKEN, "chat_id": 42, "details": details}),
+        );
+        let output = temp.run_event(
+            &[("SCP_TELEGRAM_API_URL", &url)],
+            None,
+            "mini\nPrivate question",
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+        let (_, body) = got.recv_timeout(Duration::from_secs(5)).unwrap();
+        let sent = serde_json::from_str::<Value>(&body).unwrap()["text"].clone();
+        assert_eq!(sent, if details { detailed() } else { plain() });
+        assert!(!sent.as_str().unwrap().contains("Private question"));
+    }
 }
