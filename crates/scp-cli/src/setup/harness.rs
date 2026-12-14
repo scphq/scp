@@ -248,7 +248,7 @@ pub fn tools() -> Vec<(String, String)> {
         .collect()
 }
 
-pub use crate::spawn::text::{agy_rules, stray_agy_rules, stray_text};
+pub use crate::spawn::text::{agy_rules, spawn_rules, spawn_warning, stray_agy_rules};
 
 /// a word as the plan prints it: `/^[A-Za-z0-9._/=@:<>-]+$/` plain, else quoted
 pub fn shell_word(word: &str) -> String {

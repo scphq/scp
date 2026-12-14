@@ -1008,6 +1008,48 @@ describe("relay setup on a lived-in HOME", () => {
     expect(readJson(f.files.agySettings).permissions.allow).toContain(SPAWN)
   })
 
+  test("agy notes extra user rules once and keeps the clean summary", () => {
+    const f = fixture()
+    expect(setup(f, { write: true }).code).toBe(0)
+    const rules = ["mcp(scp/relay_peek)", "mcp(scp/relay_rules)", "mcp(*/relay_*peek)"]
+    const allow = [...agyRules(), ...rules, rules[0]]
+    writeFileSync(f.files.agySettings, JSON.stringify({ permissions: { allow } }))
+    for (const options of [{}, { write: true }, UP_SETUP]) {
+      const { code, text, errors } = setup(f, options)
+      expect(code).toBe(0)
+      expect(errors).toEqual([])
+      expect(text.split("\n").filter((line) => rules.some((rule) => line.includes(rule)))).toEqual([
+        `  permissions: keeps ${rules.join(" ")} in ~/.gemini/antigravity-cli/settings.json`,
+      ])
+      expect(text).toContain("everything is in place; nothing to do")
+      expect(text).not.toContain("!")
+    }
+    expect(readJson(f.files.agySettings).permissions.allow).toEqual(allow)
+    expect(owned(f)).toEqual(agyRules())
+  })
+
+  test("swarm up stops warning about a user peek copy after setup removes its own", () => {
+    const f = fixture()
+    expect(setup(f, { write: true }).code).toBe(0)
+    const peek = "mcp(scp/relay_peek)"
+    const rules = [...agyRules(), peek]
+    own(f, rules)
+    writeFileSync(f.files.agySettings, JSON.stringify({ permissions: { allow: [...rules, peek] } }))
+    expect(setup(f, UP_SETUP).errors[0]).toContain(peek)
+    const write = setup(f, { write: true })
+    expect(write.code).toBe(0)
+    expect(write.text).toContain(`permissions: keeps ${peek} in ~/.gemini/antigravity-cli/settings.json`)
+    expect(write.text).toContain(`! agy permissions: removed ${peek}`)
+    expect(write.text).not.toContain("still allows")
+    const retry = setup(f, UP_SETUP)
+    expect(retry.code).toBe(0)
+    expect(retry.errors).toEqual([])
+    expect(retry.text).not.toContain("!")
+    expect(retry.text).not.toContain("still allow")
+    expect(readJson(f.files.agySettings).permissions.allow).toEqual(rules)
+    expect(owned(f)).toEqual(agyRules())
+  })
+
   test("an old install setup has no record of keeps every rule, and plan and verify name what lets agy run commands", () => {
     const f = fixture()
     const old = TOOLS.map((tool) => `mcp(${SERVER}/${tool.name})`)
@@ -1017,15 +1059,16 @@ describe("relay setup on a lived-in HOME", () => {
     const { code, text } = setup(f, UP_SETUP)
     expect(code).toBe(0)
     expect(text).not.toContain("will remove")
-    const stray = old.filter((rule) => !agyRules().includes(rule)).join(" ")
-    expect(text).toContain(`  ! permissions: ~/.gemini/antigravity-cli/settings.json allows ${stray} ${STRAY}${SPAWNS}\n`)
+    const extra = old.filter((rule) => rule !== SPAWN && !agyRules().includes(rule)).join(" ")
+    expect(text).toContain(`  permissions: keeps ${extra} in ~/.gemini/antigravity-cli/settings.json\n`)
+    expect(text).toContain(`  ! permissions: ~/.gemini/antigravity-cli/settings.json allows ${SPAWN} ${STRAY}${SPAWNS}\n`)
     expect(text).toContain(`  agy permissions: ${RULES} of ${RULES} relay tool rules`)
-    expect(text).toContain(`  ! agy permissions: ~/.gemini/antigravity-cli/settings.json still allows ${stray} outside setup's allow list${SPAWNS}`)
+    expect(text).toContain(`  ! agy permissions: ~/.gemini/antigravity-cli/settings.json still allows ${SPAWN} outside setup's allow list${SPAWNS}`)
     expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...old])
     expect(setup(f).text).toContain("nothing to change; the rules marked ! stay until you remove them")
     const undo = setup(f, { undo: true, write: true })
     expect(undo.code).toBe(0)
-    expect(undo.text).toContain(`! permissions: ~/.gemini/antigravity-cli/settings.json allows ${stray} ${STRAY}${SPAWNS}`)
+    expect(undo.text).toContain(`! permissions: ~/.gemini/antigravity-cli/settings.json allows ${SPAWN} ${STRAY}${SPAWNS}`)
     expect(readJson(f.files.agySettings).permissions.allow).toEqual(["command(swarm)", ...old])
   })
 

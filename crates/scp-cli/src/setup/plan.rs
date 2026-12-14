@@ -10,7 +10,7 @@ use super::harness::{
     agy_settings_file, entry_enabled, entry_right, entry_vars, env_key, forget, is_object,
     item_file, item_harness, item_kind, last_line, local_type, mounted_entry, muse_installed_file,
     native_vars, owning, read_manifest, redacted, remember, run_command, same_item, shell_words,
-    shown, stray_agy_rules, stray_text, without_remote, write_manifest,
+    shown, spawn_rules, spawn_warning, stray_agy_rules, without_remote, write_manifest,
 };
 use super::hook_cmd::{AGY_HOOK_SET, BLOCK_STOP, HookLaunch, has_our_hooks, merge_hooks};
 use super::hooks_install::{
@@ -915,13 +915,21 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
             ),
         );
     }
-    if !stray.is_empty() {
+    let spawn = spawn_rules(stray.iter().map(String::as_str));
+    let extra: Vec<_> = stray.into_iter().filter(|r| !spawn.contains(r)).collect();
+    if !extra.is_empty() {
+        plan.note(
+            "agy",
+            format!("permissions: keeps {} in {file}", extra.join(" ")),
+        );
+    }
+    if !spawn.is_empty() {
         plan.warn(
             "agy",
             format!(
                 "permissions: {file} allows {}",
-                stray_text(
-                    &stray,
+                spawn_warning(
+                    &spawn,
                     ", which setup has no record of adding: remove what you did not add yourself"
                 )
             ),

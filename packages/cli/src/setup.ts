@@ -441,8 +441,8 @@ export const spawnRules = (rules: string[]): string[] => [...new Set(rules.filte
 
 export const allowsAgyTools = (rules: string[]) => AGY_TOOLS.every((tool) => rules.some((rule) => covers(rule, tool)))
 
-export const strayText = (rules: string[], tail = ""): string =>
-  `${rules.join(" ")} outside setup's allow list${tail}${spawnRules(rules).length ? " (relay_spawn lets agy run any command without a prompt)" : ""}`
+const spawnWarning = (rules: string[], tail = ""): string =>
+  `${rules.join(" ")} outside setup's allow list${tail} (relay_spawn lets agy run any command without a prompt)`
 
 function shellWord(word: string): string {
   return /^[A-Za-z0-9._/=@:<>-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
@@ -1072,8 +1072,11 @@ export function planAgyRules(plan: Plan, ctx: Pick<Ctx, "env" | "now" | "added">
   }
   if (planned.keepFile) note(plan, "agy", `permissions: keeps ${file} because it changed after setup created it`)
   if (kept) note(plan, "agy", `permissions: keeps ${kept} relay tool rule${kept === 1 ? "" : "s"} in ${file} that setup did not add`)
-  if (stray.length)
-    warn(plan, "agy", `permissions: ${file} allows ${strayText(stray, ", which setup has no record of adding: remove what you did not add yourself")}`)
+  const spawn = spawnRules(stray)
+  const extra = stray.filter((rule) => !spawn.includes(rule))
+  if (extra.length) note(plan, "agy", `permissions: keeps ${extra.join(" ")} in ${file}`)
+  if (spawn.length)
+    warn(plan, "agy", `permissions: ${file} allows ${spawnWarning(spawn, ", which setup has no record of adding: remove what you did not add yourself")}`)
   if (deferredAgyRules(plan)) return
   if (content === undefined && mode === "write") note(plan, "agy", `permissions: ${agyRules().length} relay tool rules already in ${file}`)
   if (content === undefined && !gone) return
@@ -1863,8 +1866,8 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }
-  const stray = strayAgyRules(allow)
-  if (stray.length) out(`  ! agy permissions: ${agySettingsFile(env)} still allows ${strayText(stray)}`)
+  const spawn = spawnRules(allow)
+  if (spawn.length) out(`  ! agy permissions: ${agySettingsFile(env)} still allows ${spawnWarning(spawn)}`)
   if (plan.steps.some((step) => step.label === "hooks" && applied.has(step))) {
     out("")
     out("restart sessions started before setup: harnesses read hooks only at session start")

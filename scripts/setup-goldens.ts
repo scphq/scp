@@ -544,7 +544,7 @@ type AgyCase = {
   installed?: boolean;
   settings?: string | Buffer;
   record?: { rules: string[]; created?: string; retained?: string[] };
-  modes?: ("up" | "write" | "undo")[];
+  modes?: ("plan" | "up" | "write" | "undo")[];
 };
 
 function agySetup(name: string, { installed, settings, record, modes = ["write", "undo"] }: AgyCase) {
@@ -571,7 +571,8 @@ function agySetup(name: string, { installed, settings, record, modes = ["write",
       writeFileSync(manifest, json({ version: 1, added: [{ harness: "agy", kind: "rules", file, ...record }] }));
     }
     const before = files();
-    if (modes.includes("up")) {
+    const command = modes.includes("plan") || modes.includes("up");
+    if (command) {
       writeFileSync(join(root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o755 });
       if (installed) {
         writeFileSync(join(root, "agy"), '#!/bin/sh\necho "scp: $HOME/swarm mcp --harness agy"\n', { mode: 0o755 });
@@ -582,10 +583,10 @@ function agySetup(name: string, { installed, settings, record, modes = ["write",
       }
     }
     const runs = modes.map((mode) => {
-      if (mode === "up" || (mode === "write" && modes.includes("up"))) {
+      if (mode === "plan" || mode === "up" || (mode === "write" && command)) {
         let stdout = "";
         let stderr = "";
-        const code = relaySetup(mode === "up" ? UP_SETUP : { write: true }, {
+        const code = relaySetup(mode === "up" ? UP_SETUP : { write: mode === "write" }, {
           env,
           now,
           cwd: root,
@@ -642,10 +643,23 @@ const RELEASED_RULES = [
 
 function agyCases() {
   const spawn = "mcp(scp/relay_spawn)";
+  const peek = "mcp(scp/relay_peek)";
   const rules = TOOLS.map(({ name }) => `mcp(scp/${name})`);
   const created = { rules: agyRules(), created: "file" };
   return [
     agySetup("fresh install", {}),
+    agySetup("current install with user peek rule", {
+      installed: true,
+      settings: json({ permissions: { allow: [...agyRules(), peek] } }),
+      record: { rules: agyRules() },
+      modes: ["plan", "write"],
+    }),
+    agySetup("upgrade with user peek copy", {
+      installed: true,
+      settings: json({ permissions: { allow: [...RELEASED_RULES, peek] } }),
+      record: { rules: RELEASED_RULES },
+      modes: ["up", "write", "up"],
+    }),
     agySetup("upgrade from 2.0.1", {
       installed: true,
       settings: json({ permissions: { allow: RELEASED_RULES } }),

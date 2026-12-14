@@ -5,7 +5,7 @@ use super::desktop::{claude_desktop_setup, parse_claude_desktop_args};
 use super::files::{exists, fs_error, make_temp_dir, read_json, read_text, rewritable_text};
 use super::harness::{
     SETUP_HARNESSES, agy_rules, agy_settings_file, detect_harnesses, detect_t3, manifest_file,
-    read_manifest, run_command, setup_mount, setup_skip, shell_words, stray_agy_rules, stray_text,
+    read_manifest, run_command, setup_mount, setup_skip, shell_words, spawn_rules, spawn_warning,
     tilde, write_manifest,
 };
 use super::hook_cmd::BLOCK_STOP;
@@ -714,11 +714,11 @@ pub fn relay_setup_with_output(
     verified.map_err(io)?;
     if wanted.contains(&"agy") {
         let file = agy_settings_file(&env);
-        let stray = stray_agy_rules(allow.iter().map(String::as_str));
-        if !stray.is_empty() {
+        let spawn = spawn_rules(allow.iter().map(String::as_str));
+        if !spawn.is_empty() {
             out(&format!(
                 "  ! agy permissions: {file} still allows {}",
-                stray_text(&stray, "")
+                spawn_warning(&spawn, "")
             ));
         }
     }

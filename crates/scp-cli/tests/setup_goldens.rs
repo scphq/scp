@@ -381,7 +381,7 @@ fn agy_binaries(env: &Env, home: &str, installed: bool) {
 
 fn agy_command(env: &Env, home: &str, now_s: i64, name: &Value, case: &Value) {
     let options = SetupOptions {
-        write: true,
+        write: case["mode"] != "plan",
         from_up: case["mode"] == "up",
         ..SetupOptions::default()
     };
@@ -469,7 +469,7 @@ fn agy_setup_plans_settings_and_manifests_match() {
             }
         }
         let runs = spec["runs"].as_array().unwrap();
-        if runs.iter().any(|case| case["mode"] == "up") {
+        if runs.iter().any(|case| case.get("stdout").is_some()) {
             agy_binaries(&env, home, spec["installed"].as_bool() == Some(true));
         }
         for case in runs {

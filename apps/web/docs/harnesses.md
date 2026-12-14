@@ -144,9 +144,9 @@ Setup no longer pre-approves `relay_join`, `relay_link_accept`, `relay_leave`, `
 
 On upgrade, `swarm setup` marks pending removals with `!`. Each `swarm up` leaves all agy rules in place, lists pending removals on stderr and continues setup. Run `swarm setup --write` to clear the notice. It removes only obsolete rules setup added and names each one. It keeps your own rules, including extra copies and wildcards.
 
-Without a rule for a tool, interactive agy prompts before running it and headless `agy -p` refuses it. To allow one after upgrading, add `mcp(scp/<tool>)` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`. For example, `mcp(scp/relay_peek)` lets agy request another agent's recent turns.
+Without a rule for a tool, interactive agy prompts before running it and headless `agy -p` refuses it. To allow one after upgrading, add `mcp(scp/<tool>)` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`. For example, `mcp(scp/relay_peek)` lets agy request another agent's recent turns. Setup keeps the rule and notes it in the plan.
 
-Allowing `mcp(scp/relay_spawn)` lets agy run any command without a prompt. Setup, `swarm agy` and `swarm spawn -- agy -p` warn if a rule allows it, even through a wildcard. Both launchers also warn if any of the 14 tools lack permission.
+Allowing `mcp(scp/relay_spawn)` lets agy run any command without a prompt. Setup, `swarm agy` and `swarm spawn -- agy -p` warn about a rule you added only if it allows `relay_spawn`, even through a wildcard. Both launchers also warn if any of the 14 tools lack permission.
 
 ## Any other harness
 

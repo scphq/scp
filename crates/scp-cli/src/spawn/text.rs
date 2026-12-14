@@ -245,16 +245,10 @@ pub fn spawn_rules<'a>(rules: impl IntoIterator<Item = &'a str>) -> Vec<String> 
     spawn
 }
 
-pub fn stray_text(rules: &[String], tail: &str) -> String {
-    let spawn = !spawn_rules(rules.iter().map(String::as_str)).is_empty();
+pub fn spawn_warning(rules: &[String], tail: &str) -> String {
     format!(
-        "{} outside setup's allow list{tail}{}",
-        rules.join(" "),
-        if spawn {
-            " (relay_spawn lets agy run any command without a prompt)"
-        } else {
-            ""
-        }
+        "{} outside setup's allow list{tail} (relay_spawn lets agy run any command without a prompt)",
+        rules.join(" ")
     )
 }
 
