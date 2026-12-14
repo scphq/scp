@@ -1693,7 +1693,14 @@ function zone() {
     }
     return { a, b, repair, note, token, control }
   }
-  return { ...state, live, host, open, pair, contact, joinOnly }
+  const history = () => ({
+    bindings: sql.all(
+      "SELECT id, handle, process, session, session_key, process_key, harness_session, surface, token_hash FROM endpoints WHERE kind = 'agent' ORDER BY id",
+    ),
+    aliases: state.aliases(),
+    audit: sql.all("SELECT * FROM audit ORDER BY id"),
+  })
+  return { ...state, live, host, open, pair, contact, joinOnly, history }
 }
 
 function resumedPair(spelling = west) {
@@ -1714,6 +1721,92 @@ function resumedPair(spelling = west) {
     )
   return { ...state, ...pair, resume }
 }
+
+for (const [offset, spelling] of [
+  [-1, "pid:42:Mon-Jan-1-00:59:59-2024"],
+  [0, west],
+  [1, drift],
+] as const) {
+  test(`zone singleton checks stored ids before joining at ${offset}s drift`, () => {
+    for (const [stored, surface, caller, allowed] of [
+      ["one", null, "other", false],
+      [null, "one", "other", false],
+      ["one", null, "one", true],
+      [null, "one", "one", true],
+      ["one", null, undefined, offset === 0],
+      [null, "one", undefined, offset === 0],
+      [null, null, "one", offset === 0],
+      [null, null, undefined, offset === 0],
+    ] as const) {
+      const { open, sql, history, joinOnly, row } = zone()
+      const { a } = open()
+      sql.all("UPDATE endpoints SET process_key = NULL, harness_session = ?, surface = ? WHERE id = ?", stored, surface, a)
+      const before = history()
+      if (!allowed) {
+        expect(refusal(() => joinOnly(spelling, caller))).toBe("not_found")
+        expect(history()).toEqual(before)
+      } else {
+        expect(joinOnly(spelling, caller).endpoint.id).toBe(a)
+        expect(row(a)).toMatchObject({ process: east, session: east, session_key: east, process_key: instant.key })
+      }
+    }
+  })
+
+  test(`zone third spelling checks both rows before selecting a pair at ${offset}s drift`, () => {
+    for (const caller of ["one", undefined]) {
+      const { pair, joinOnly, history, sql } = zone()
+      const { a, b } = pair(spelling)
+      const before = history()
+      expect(refusal(() => joinOnly(third, "other"))).toBe("not_found")
+      expect(history()).toEqual(before)
+      sql.all("UPDATE endpoints SET harness_session = NULL WHERE id = ?", b)
+      const missing = history()
+      expect(refusal(() => joinOnly(third, "one"))).toBe("not_found")
+      expect(history()).toEqual(missing)
+      sql.all("UPDATE endpoints SET harness_session = 'one' WHERE id = ?", b)
+      expect(joinOnly(third, caller).merge).toMatchObject({ retired: a, survivor: b })
+    }
+  })
+}
+
+test("zone shifted resume authenticates without restoring a conflicting binding", () => {
+  for (const split of [false, true]) {
+    const { open, pair, core, live, sql, history } = zone()
+    const { a, token } = split ? pair() : open("one")
+    sql.all("UPDATE endpoints SET session = NULL, process_key = NULL WHERE id = ?", a)
+    const before = history()
+    const result = core.sessionOperation(
+      () => live,
+      (probe) => {
+        const endpoint = core.resume(token, shifted(third, "other"), probe)
+        expect(probe.admitted).toBeUndefined()
+        expect(probe.attempt).toBeUndefined()
+        return { endpoint }
+      },
+    )
+    expect(result.endpoint.id).toBe(a)
+    expect(result.merge).toBeUndefined()
+    expect(history()).toEqual({ ...before, audit: [...before.audit, expect.objectContaining({ event: "resume", endpoint: a })] })
+  }
+})
+
+test("zone shifted resume rechecks both stored ids at commit", () => {
+  for (const column of ["surface", "harness_session"]) {
+    const { core, live, pair, history, sql } = zone()
+    const { a, b, token } = pair()
+    const result = core.sessionOperation(
+      () => live,
+      (probe) => {
+        const endpoint = core.resume(token, shifted(third, "one"), probe)
+        expect(probe.admitted?.id).toBe(a)
+        sql.all(`UPDATE endpoints SET ${column} = 'other' WHERE id = ?`, b)
+        return { endpoint, beforeCommit: history() }
+      },
+    )
+    expect(result.merge).toBeUndefined()
+    expect(history()).toEqual(result.beforeCommit)
+  }
+})
 
 test("zone singleton keeps one literal binding and wake with or without a harness session", () => {
   for (const id of ["one", undefined]) {
@@ -2215,10 +2308,10 @@ test("zone liveness keeps a cached MCP key until a confirmed off-grid mismatch",
 })
 
 test("zone singleton rechecks a pipelined hook's original evidence before recording the event", () => {
-  const { core, open, contact, live, row } = zone()
+  const { core, open, contact, live, row, sql, history } = zone()
   const { a } = open("one")
   expect(contact(west, "one").endpoint.id).toBe(a)
-  const stop = (session_id: string) =>
+  const stop = (session_id?: string) =>
     core.sessionOperation(
       () => live,
       (probe) => {
@@ -2226,10 +2319,18 @@ test("zone singleton rechecks a pipelined hook's original evidence before record
         return { endpoint: core.whoami(a) }
       },
     )
+  sql.all("UPDATE endpoints SET process_key = NULL WHERE id = ?", a)
+  const before = history()
   stop("other")
-  expect(row(a).harness_session).toBeNull()
+  expect(history()).toEqual(before)
+  live.get(a)!.sessions = []
+  sql.all("UPDATE endpoints SET harness_session = 'other', surface = NULL WHERE id = ?", a)
+  const changed = history()
+  stop()
+  expect(history()).toEqual(changed)
+  sql.all("UPDATE endpoints SET harness_session = NULL WHERE id = ?", a)
   stop("one")
-  expect(row(a).harness_session).toBe("one")
+  expect(row(a)).toMatchObject({ harness_session: "one", process_key: instant.key })
 })
 
 test("zone singleton supersession keeps a held surface but replaces an ordinary derived binding as a unit", () => {

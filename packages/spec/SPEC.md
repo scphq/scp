@@ -390,6 +390,8 @@ Processing rules:
 
 A local broker checks for a split session on a successful connecting claim or token resume (with or without `instance`), a claim or join by the holding harness instance's hook, or its event for the session itself. A releasing `session_end`, a subagent, an exact claim, a wake ticket, an observer or a lineage binding never triggers repair. The ordinary rules for supersession, grants, returns and hand-offs apply first.
 
+Before using a different process spelling to join, restore or update a single endpoint or repair a pair, the broker MUST refuse that spelling if a nonempty harness session id reported by the call differs from any nonempty `harness_session` or tool `surface` stored on either endpoint.
+
 When process spellings differ, any connecting claim without a session key skips repair and follows the ordinary claim rules. A direct claim on the hook endpoint also follows those rules if repair is vetoed. It does not take the tool endpoint's token, supersede its connections or create an alias. If the hook endpoint receives its own token, the names stay separate while both hold tokens, even after the veto clears. Discovery can still report `wake_note: "split"` while the wake remains on the tool endpoint (section 11.3). Restarting the session's MCP server reconnects it to the hook's name.
 
 - Exactly two eligible local `claude-code` agents, including the caller's, MUST identify the same harness instance by full keys (Appendix E.3). Count candidates before checking their roles or harness session ids. Exclude retired, hibernated, ticketed or durably held endpoints, subagents and released rows with no live or remembered key, token or connection.

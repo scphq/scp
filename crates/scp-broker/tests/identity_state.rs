@@ -3572,7 +3572,7 @@ async fn aliases_only_route_mail() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod zone {
     use super::*;
-    use scp_broker::{core::text, procs::with_observer};
+    use scp_broker::{core::text, procs::with_observer, store::Row};
     use scp_core::protocol::ErrorCode;
     use scp_mcp::ps::start_key::{Observation, linux_key};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3637,6 +3637,161 @@ mod zone {
         token
     }
 
+    async fn bindings(core: &Core) -> Vec<Row> {
+        core.store
+            .all(
+                "SELECT id, handle, process, session, session_key, process_key,
+                 harness_session, surface, token_hash FROM endpoints WHERE kind = 'agent' ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn history(core: &Core) -> (Vec<Row>, Vec<Row>) {
+        assert_no_merge(core, "shifted spelling").await;
+        let audit = core
+            .store
+            .all("SELECT * FROM audit ORDER BY id", &[])
+            .await
+            .unwrap();
+        (bindings(core).await, audit)
+    }
+
+    async fn refused_join(core: &mut Core, request: Value) {
+        let before = history(core).await;
+        assert_eq!(refuse_hello(core, request).await, ErrorCode::NotFound);
+        assert_eq!(history(core).await, before);
+    }
+
+    #[tokio::test]
+    async fn shifted_singleton_checks_each_stored_id_before_joining() {
+        for time in ["00:59:59", "01:00:00", "01:00:01"] {
+            let shifted = start(time);
+            let grid = time == "01:00:00";
+            let (mut core, dir) = fixture().await;
+            let old = start("02:00:00");
+            let claim = json!({"instance":"first","claim":{"handle":"tool",
+                "harness":"claude-code","process":old,"session":old}});
+            let (_, first) = with_observer(|_| None, hello(&mut core, claim)).await;
+            let id = first["endpoint"]["id"].as_str().unwrap();
+            with_observer(observe, async {
+                for (stored, surface) in [(true, false), (false, true), (false, false)] {
+                    core.store
+                        .all(
+                            "UPDATE endpoints SET process_key = NULL,
+                             harness_session = CASE WHEN ? THEN 'same' END,
+                             surface = CASE WHEN ? THEN 'same' END WHERE id = ?",
+                            &[
+                                SqlValue::Int(i64::from(stored)),
+                                SqlValue::Int(i64::from(surface)),
+                                SqlValue::Text(id.into()),
+                            ],
+                        )
+                        .await
+                        .unwrap();
+                    if stored || surface {
+                        let mut wrong = hook(&shifted);
+                        wrong["claim"]["harness_session"] = json!("other");
+                        refused_join(&mut core, wrong).await;
+                    }
+                    for (request, allowed) in [
+                        (hook(&shifted), grid),
+                        (reported_hook(&shifted), grid || stored || surface),
+                    ] {
+                        if allowed {
+                            let (_, joined) = hello(&mut core, request).await;
+                            assert_eq!(joined["endpoint"]["id"], id);
+                            let row = core.must_endpoint(id).await.unwrap();
+                            assert_eq!(text(&row, "process"), Some(old.as_str()));
+                            assert_eq!(
+                                text(&row, "process_key"),
+                                Some(key(std::process::id(), 0).as_str())
+                            );
+                        } else {
+                            refused_join(&mut core, request).await;
+                        }
+                    }
+                }
+            })
+            .await;
+            drop(core);
+            tokio::fs::remove_dir_all(dir).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn third_spelling_checks_both_rows_before_selecting_a_recent_pair() {
+        for time in ["05:44:59", "05:45:00", "05:45:01"] {
+            let third = start(time);
+            for join in [hook, reported_hook] {
+                let (mut core, dir) = fixture().await;
+                let token = pair(&core).await;
+                with_observer(observe, async {
+                    let mut wrong = hook(&third);
+                    wrong["claim"]["harness_session"] = json!("other");
+                    refused_join(&mut core, wrong).await;
+                    core.store
+                        .all(
+                            "UPDATE endpoints SET harness_session = NULL WHERE id = 'a'",
+                            &[],
+                        )
+                        .await
+                        .unwrap();
+                    refused_join(&mut core, reported_hook(&third)).await;
+                    core.store
+                        .all(
+                            "UPDATE endpoints SET harness_session = 'same' WHERE id = 'a'",
+                            &[],
+                        )
+                        .await
+                        .unwrap();
+                    let (_, result) = hello(&mut core, join(&third)).await;
+                    assert_eq!(result["endpoint"]["id"], "b");
+                    assert_eq!(
+                        text(&core.must_endpoint("b").await.unwrap(), "token_hash"),
+                        Some(scp_broker::claims::hash(&token).as_str())
+                    );
+                })
+                .await;
+                drop(core);
+                tokio::fs::remove_dir_all(dir).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shifted_resume_authenticates_without_restoring_a_conflicting_binding() {
+        for split in [false, true] {
+            let (mut core, dir) = fixture().await;
+            let token = pair(&core).await;
+            if !split {
+                core.store
+                    .all("DELETE FROM endpoints WHERE id = 'b'", &[])
+                    .await
+                    .unwrap();
+            }
+            core.store
+                .all("UPDATE endpoints SET session = NULL WHERE id = 'a'", &[])
+                .await
+                .unwrap();
+            let shifted = start("05:45:00");
+            let request = json!({"resume":token,"process":shifted,"session":shifted,
+                "harness_session":"other"});
+            let (before, audit) = history(&core).await;
+            let (_, result) = with_observer(observe, hello(&mut core, request)).await;
+            assert_eq!(result["endpoint"]["id"], "a");
+            let (after, mut events) = history(&core).await;
+            assert_eq!(after, before);
+            let resume = events.pop().unwrap();
+            assert_eq!(text(&resume, "event"), Some("resume"));
+            assert_eq!(text(&resume, "endpoint"), Some("a"));
+            assert_eq!(events, audit);
+            drop(core);
+            tokio::fs::remove_dir_all(dir).await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn singleton_keeps_its_literal_bindings_and_checks_each_event() {
         let (mut core, dir) = fixture().await;
@@ -3693,6 +3848,20 @@ mod zone {
             ),
         )
         .await;
+        let (reported, joined) = with_observer(observe, hello(&mut core, reported_hook(&new))).await;
+        assert_eq!(joined["endpoint"]["id"], id);
+        let before = history(&core).await;
+        with_observer(
+            observe,
+            call(
+                &mut core,
+                reported,
+                "event",
+                json!({"kind":"stop","session_id":"other"}),
+            ),
+        )
+        .await;
+        assert_eq!(history(&core).await, before);
         with_observer(
             observe,
             call(
@@ -3731,6 +3900,21 @@ mod zone {
             text(&core.must_endpoint(id).await.unwrap(), "session"),
             Some(old.as_str())
         );
+        core.store
+            .all(
+                "UPDATE endpoints SET harness_session = 'other', surface = NULL,
+                 process_key = NULL WHERE id = ?",
+                &[SqlValue::Text(id.into())],
+            )
+            .await
+            .unwrap();
+        let changed = history(&core).await;
+        with_observer(
+            observe,
+            call(&mut core, reported, "event", json!({"kind":"stop"})),
+        )
+        .await;
+        assert_eq!(history(&core).await, changed);
         drop(core);
         tokio::fs::remove_dir_all(dir).await.unwrap();
     }
@@ -4180,12 +4364,18 @@ mod zone {
         for change in [
             "last_seen = NULL",
             "harness_session = 'other'",
+            "surface = 'other'",
             "harness_session = NULL",
             "session_key = 'custom'",
             stale.as_str(),
         ] {
             let (mut core, dir) = fixture().await;
-            let token = resumed_pair(&core).await;
+            let shifted = change == "surface = 'other'";
+            let token = if shifted {
+                pair(&core).await
+            } else {
+                resumed_pair(&core).await
+            };
             let trigger = format!(
                 "CREATE TEMP TRIGGER late_change AFTER INSERT ON audit
                  WHEN NEW.event = 'resume' BEGIN
@@ -4193,7 +4383,12 @@ mod zone {
                  END"
             );
             core.store.all(&trigger, &[]).await.unwrap();
-            let request = json!({"resume":token});
+            let request = if shifted {
+                let third = start("05:45:00");
+                json!({"resume":token,"process":third,"session":third,"harness_session":"same"})
+            } else {
+                json!({"resume":token})
+            };
             let (_, result) = with_observer(observe, hello(&mut core, request)).await;
             if change == "last_seen = NULL" {
                 assert_eq!(result["endpoint"]["id"], "b");

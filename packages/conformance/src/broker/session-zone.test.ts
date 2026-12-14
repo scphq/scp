@@ -64,6 +64,18 @@ function history(db: Database, survivor?: string) {
   expect(db.query("SELECT handle, endpoint FROM aliases").all()).toEqual(survivor ? [{ handle: "tool", endpoint: survivor }] : []);
 }
 
+function identities(db: Database) {
+  history(db);
+  return {
+    rows: db
+      .query<{ id: string }, []>(
+        "SELECT id, handle, process, session, session_key, process_key, harness_session, surface, token_hash FROM endpoints WHERE kind = 'agent' ORDER BY id",
+      )
+      .all(),
+    audit: db.query("SELECT * FROM audit ORDER BY id").all(),
+  };
+}
+
 function claim(process: string, id: string | null, key?: string) {
   return { process, session: process, ...(id && { harness_session: id }), ...(key && { process_key: key }) };
 }
@@ -200,7 +212,7 @@ type Seed = {
   hookRules?: boolean;
 };
 
-async function seed(start: Start, options: Seed = {}) {
+async function seedStopped(start: Start, options: Seed) {
   const obs = observation();
   const { a = obs.a, b = obs.b, toolId = harness, hookId = harness, session = a } = options;
   const { toolSurface = toolId, hookSurface = null } = options;
@@ -234,8 +246,13 @@ async function seed(start: Start, options: Seed = {}) {
     expect(stored(db, agent.id)).toMatchObject({ process: a, session_key: session, token_hash: expect.any(String), harness_session: toolId });
     expect(stored(db, survivor)).toMatchObject({ ...literal(b), token_hash: null, connections: 0, wakers: 0, harness_session: hookId });
   });
-  await broker.target.start();
   return { broker, id: agent.id, token, survivor, a, b, session, key: obs.key, third };
+}
+
+async function seed(start: Start, options: Seed = {}) {
+  const pair = await seedStopped(start, options);
+  await pair.broker.target.start();
+  return pair;
 }
 
 async function held(start: Start, options: Seed = {}) {
@@ -393,6 +410,113 @@ async function draining(start: Start) {
 }
 
 brokerSuite("broker session zone", (start) => {
+  test("a shifted singleton checks its stored id and surface before joining or accepting an owning event", async () => {
+    const { a, legacy, key } = observation();
+    for (const [storedId, surface] of [
+      [harness, null],
+      [null, harness],
+      [null, null],
+    ] as const) {
+      const broker = await start();
+      const { id } = await broker.agent("tool", "claude-code", { instance }, claim(a, null));
+      await broker.closeWires();
+      await broker.target.stop();
+      const before = database(broker, (db) => {
+        db.query("UPDATE endpoints SET session = ?, hook_seen = ?, process_key = NULL, harness_session = ?, surface = ? WHERE id = ?").run(
+          a,
+          Date.now(),
+          storedId,
+          surface,
+          id,
+        );
+        return identities(db);
+      });
+      const join = (offset: number, caller: string | null) => broker.hook({ handle: "coordinator", ...claim(legacy(3600 + offset), caller), join_only: true });
+      await broker.target.start();
+      for (const offset of [-1, 0, 1]) {
+        if (storedId || surface) expect(await refusal(join(offset, "other"))).toBe("not_found");
+        if (offset !== 0) {
+          expect(await refusal(join(offset, null))).toBe("not_found");
+          if (!storedId && !surface) expect(await refusal(join(offset, harness))).toBe("not_found");
+        }
+      }
+      await broker.target.stop();
+      expect(database(broker, identities)).toEqual(before);
+      await broker.closeWires();
+      await broker.target.start();
+      const silent = await join(0, null);
+      expect(silent.hello.endpoint?.id).toBe(id);
+      await silent.close();
+      for (const offset of storedId || surface ? [-1, 0, 1] : [0]) {
+        const owner = await join(offset, harness);
+        expect(owner.hello.endpoint?.id).toBe(id);
+        if (storedId || surface) await owner.request("event", { kind: "stop", session_id: "other" });
+        await owner.close();
+      }
+      await broker.target.stop();
+      database(broker, (db) => {
+        expect(identities(db)).toEqual({ ...before, rows: before.rows.map((row) => ({ ...row, process_key: key })) });
+      });
+    }
+  }, 60_000);
+
+  test("a third spelling cannot join or restore a recent pair with a different caller id", async () => {
+    const { legacy } = observation();
+    const { broker, id, token } = await seedStopped(start, {});
+    const before = database(broker, identities);
+    await broker.target.start();
+    for (const offset of [-1, 0, 1]) {
+      const join = broker.hook({ handle: "coordinator", ...claim(legacy(offset), "other"), join_only: true });
+      expect(await refusal(join)).toBe("not_found");
+    }
+    expect((await resume(broker, token, claim(legacy(0), "other"))).endpoint.id).toBe(id);
+    await broker.target.stop();
+    expect(database(broker, identities)).toEqual({ ...before, audit: [...before.audit, expect.objectContaining({ event: "resume", endpoint: id })] });
+  });
+
+  test("a shifted resume rechecks the hook surface at commit", async () => {
+    const { legacy } = observation();
+    const { broker, id, survivor, token } = await seedStopped(start, {});
+    const before = database(broker, (db) => {
+      db.exec(`CREATE TRIGGER late_surface AFTER INSERT ON audit WHEN NEW.event = 'resume' BEGIN
+        UPDATE endpoints SET surface = 'other' WHERE handle = 'coordinator';
+      END`);
+      return identities(db);
+    });
+    await broker.target.start();
+    expect((await resume(broker, token, claim(legacy(0), harness))).endpoint.id).toBe(id);
+    await broker.target.stop();
+    expect(database(broker, identities)).toEqual({
+      rows: before.rows.map((row) => (row.id === survivor ? { ...row, surface: "other" } : row)),
+      audit: [...before.audit, expect.objectContaining({ event: "resume", endpoint: id })],
+    });
+  });
+
+  test("a third spelling needs both stored ids and may omit the caller id on a recent pair", async () => {
+    const { legacy } = observation();
+    const missing = await seedStopped(start, { toolId: null, toolSurface: harness });
+    const before = database(missing.broker, identities);
+    await missing.broker.target.start();
+    for (const offset of [-1, 0, 1]) {
+      const join = missing.broker.hook({ handle: "coordinator", ...claim(legacy(offset), harness), join_only: true });
+      expect(await refusal(join)).toBe("not_found");
+    }
+    await missing.broker.target.stop();
+    expect(database(missing.broker, identities)).toEqual(before);
+    for (const offset of [-1, 0, 1]) {
+      for (const caller of [harness, null]) {
+        const { broker, survivor, b, key } = await seed(start);
+        const owner = await broker.hook({ handle: "coordinator", ...claim(legacy(offset), caller), join_only: true });
+        expect(owner.hello.endpoint?.id).toBe(survivor);
+        await broker.target.stop();
+        database(broker, (db) => {
+          history(db, survivor);
+          expect(stored(db, survivor)).toMatchObject({ ...literal(b), process_key: key, token_hash: expect.any(String) });
+        });
+      }
+    }
+  }, 60_000);
+
   test("a connecting claim on the tool without a session key skips repair", async () => {
     const { broker, id, survivor, a, b } = await held(start, { liveId: harness });
     const next = await broker.agent("tool", "claude-code", { instance: "next" }, { process: a, harness_session: harness });
