@@ -451,7 +451,10 @@ impl Core {
             )
             .await?;
         if rows.is_empty() {
-            return Err(RpcError::new(ErrorCode::Unavailable, "group member changed"));
+            return Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "group member changed",
+            ));
         }
         Ok(())
     }
@@ -652,7 +655,8 @@ impl Core {
         let tx = self.obj_directory();
         tx.run(async {
             self.leave_group(&group.name, id).await?;
-            self.audit_membership(&target, detail, cached.is_some()).await?;
+            self.audit_membership(&target, detail, cached.is_some())
+                .await?;
             Ok(json!({"name": group.name, "endpoint": address(&target), "member": false}))
         })
         .await
