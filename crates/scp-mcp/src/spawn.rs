@@ -10,7 +10,7 @@ use scp_core::protocol::CLI_NAME;
 use serde_json::{Value, json};
 use std::fs;
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -383,18 +383,10 @@ pub fn walk_now(env: &Env, pid: i64, table: Table) -> Value {
     walk
 }
 
-fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    for fd in fds {
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok((read, write))
+/// both ends close-on-exec, atomically on Linux
+pub(crate) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (read, write) = io::pipe()?;
+    Ok((read.into(), write.into()))
 }
 
 /// the first line the runner writes on its handshake fd, or what it wrote before it closed it; empty when it could not start
@@ -698,6 +690,49 @@ mod tests {
     fn walks_mark_a_failed_read() {
         let walk = walk_now(&Env::new(), 123, None);
         assert_eq!(walk, json!({ "keys": [], "self": [], "unread": true }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_children_do_not_inherit_pipes() {
+        use std::collections::HashSet;
+        use std::os::unix::fs::MetadataExt;
+
+        let children = std::thread::spawn(|| {
+            let mut seen = HashSet::new();
+            for _ in 0..128 {
+                // cat waits on stdin after exec until wait closes the parent's writer.
+                let mut child = std::process::Command::new("cat")
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let dir = format!("/proc/{}/fd", child.id());
+                for entry in fs::read_dir(dir).unwrap() {
+                    match fs::metadata(entry.unwrap().path()) {
+                        Ok(meta) => {
+                            seen.insert((meta.dev(), meta.ino()));
+                        }
+                        // The loader may already have closed this fd.
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                assert!(child.wait().unwrap().success());
+            }
+            seen
+        });
+
+        // Both ends share an inode. Descriptor numbers can be reused by other tests.
+        let mut pipes = Vec::new();
+        while !children.is_finished() && pipes.len() < 1_000_000 {
+            let (read, _write) = pipe().unwrap();
+            let meta = fs::File::from(read).metadata().unwrap();
+            pipes.push((meta.dev(), meta.ino()));
+        }
+        let seen = children.join().unwrap();
+        for id in pipes {
+            assert!(!seen.contains(&id), "child inherited pipe {id:?}");
+        }
     }
 
     #[test]

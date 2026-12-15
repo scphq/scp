@@ -108,6 +108,25 @@ pub(in crate::hub) async fn bridge(
     g: &Grant,
     machine: &str,
 ) -> (Arc<Mutex<AccountHub>>, String, mpsc::Receiver<String>) {
+    bridge_with_topics(hub, g, machine, false).await
+}
+async fn bridge_with_topics(
+    hub: &Hub,
+    g: &Grant,
+    machine: &str,
+    topics: bool,
+) -> (Arc<Mutex<AccountHub>>, String, mpsc::Receiver<String>) {
+    let mut params = json!({"protocol":"scp/1","bridge":true,"machine":machine});
+    if topics {
+        params["topics"] = json!(true);
+    }
+    session(hub, g, params).await
+}
+async fn session(
+    hub: &Hub,
+    g: &Grant,
+    hello: Value,
+) -> (Arc<Mutex<AccountHub>>, String, mpsc::Receiver<String>) {
     let account = hub.account(g).await;
     let id = crate::random("socket_");
     let (texts, rx) = mpsc::channel(1024);
@@ -121,16 +140,7 @@ pub(in crate::hub) async fn bridge(
         },
     );
     let result = hub
-        .call(
-            &account,
-            &id,
-            request(
-                1,
-                "hello",
-                json!({"protocol":"scp/1","bridge":true,"machine":machine}),
-            ),
-            false,
-        )
+        .call(&account, &id, request(1, "hello", hello), false)
         .await;
     assert!(result.get("error").is_none(), "{result}");
     (account, id, rx)
@@ -553,6 +563,251 @@ async fn subscribe_pages_and_acknowledgements_share_a_durable_cursor() {
 }
 
 #[tokio::test]
+async fn objectives_claim_member_survives_join_resume_and_leave() {
+    let (hub, g) = fixture().await;
+    let claim = json!({"protocol":"scp/1","machine":"desk","claim":{"handle":"lead","exact":true}});
+    let issued = hub.rpc(g.clone(), request(1, "hello", claim.clone())).await;
+    let view = &issued["result"]["endpoint"];
+    let id = view["id"].as_str().unwrap();
+    assert!(!view.to_string().contains(&g.actor_id));
+    let next = Grant {
+        actor_id: "another".into(),
+        ..g.clone()
+    };
+    let resume = json!({"protocol":"scp/1","machine":"desk","resume":issued["result"]["token"]});
+    let (account, resumed, _rx) = session(&hub, &next, resume).await;
+    let (_, joined, _joined_rx) = session(&hub, &next, claim.clone()).await;
+    account.lock().await.closed(&joined, false).await;
+    let left = hub
+        .execute(&account, &resumed, "leave", &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(left["id"], id);
+    assert_eq!(
+        hub.store.claim_member(&g.user_id, id).await.unwrap(),
+        Some(g.actor_id)
+    );
+    let fresh = hub.rpc(next.clone(), request(2, "hello", claim)).await;
+    assert_eq!(fresh["result"]["endpoint"]["id"], id);
+    assert!(fresh["result"]["token"].is_string());
+    assert_eq!(
+        hub.store.claim_member(&g.user_id, id).await.unwrap(),
+        Some(next.actor_id)
+    );
+}
+
+#[tokio::test]
+async fn objectives_adoption_on_hello() {
+    check_adoption("hello").await;
+}
+
+#[tokio::test]
+async fn objectives_adoption_on_disconnect() {
+    check_adoption("disconnect").await;
+}
+
+#[tokio::test]
+async fn objectives_adoption_on_first_mirror_after_leave() {
+    check_adoption("leave").await;
+}
+
+async fn check_adoption(path: &str) {
+    for controller in ["changed", "same", "legacy", "unknown"] {
+        let (hub, g) = fixture().await;
+        let (account, direct, _rx) = session(
+            &hub,
+            &g,
+            json!({"protocol":"scp/1","machine":"desk","claim":{"handle":"lead"}}),
+        )
+        .await;
+        let store = &hub.store;
+        let a = &g.user_id;
+        let endpoint = store.endpoints(a, Some("desk")).await.unwrap().remove(0);
+        assert_eq!(
+            store.claim_member(a, &endpoint.id).await.unwrap().as_ref(),
+            Some(&g.actor_id)
+        );
+        assert!(!endpoint.fields.contains(&g.actor_id));
+        if controller == "legacy" {
+            // A row inserted without a claim member models a pre-upgrade claim.
+            store.remove_endpoint(a, &endpoint.id).await.unwrap();
+            store.put_endpoint(a, endpoint.clone()).await.unwrap();
+        }
+        let now = crate::now_ms();
+        for (id, kind) in [
+            ("assigned", "status"),
+            ("asked", "request"),
+            ("plain", "message"),
+        ] {
+            let mut envelope = json!({"id":id,"kind":kind,"to":"desk/lead"});
+            if id != "plain" {
+                envelope["obj"] = json!({"item":"item","space":"work","type":id});
+            }
+            store
+                .store_message(
+                    a,
+                    scp_relay_store::Message {
+                        id: id.into(),
+                        thread: "obj:item".into(),
+                        reply_to: None,
+                        kind: kind.into(),
+                        from_ep: "sender".into(),
+                        to_addr: "desk/lead".into(),
+                        created_at: now,
+                        expires_at: now + 60000,
+                        envelope: envelope.to_string(),
+                    },
+                    vec![scp_relay_store::NewDelivery {
+                        endpoint: endpoint.id.clone(),
+                        expires_at: now + 60000,
+                        state: "{}".into(),
+                    }],
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let inbox = hub
+            .execute(&account, &direct, "inbox", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(inbox["messages"][0]["id"], "assigned");
+        assert_eq!(inbox["messages"][1]["id"], "asked");
+        if path == "leave" {
+            hub.execute(&account, &direct, "leave", &json!({}))
+                .await
+                .unwrap();
+        }
+        if path != "disconnect" {
+            account.lock().await.closed(&direct, false).await;
+        }
+
+        // Change the credential independently of the direct claim and its queue.
+        let name = if matches!(controller, "changed" | "legacy") {
+            "other"
+        } else {
+            "member"
+        };
+        let (org, member) = crate::admin::member(store.as_ref(), &g.account, name, None, None)
+            .await
+            .unwrap();
+        let (_, credential) = crate::admin::credential(&org, &member, true, "bridge".into(), None);
+        store.create_credential(credential.clone()).await.unwrap();
+        let mut binder = Grant {
+            actor_id: member.id,
+            token_id: credential.id,
+            role: member.role,
+            ..g.clone()
+        };
+        if controller == "unknown" {
+            binder.actor_id.clear();
+        }
+        let mut machine = store.machines(a).await.unwrap().remove(0);
+        machine.token_id.clone_from(&binder.token_id);
+        machine.actor_id.clone_from(&binder.actor_id);
+        machine.binding = None;
+        store.put_machine(a, machine).await.unwrap();
+        let hello = json!({"protocol":"scp/1","machine":"desk","bridge":true,"objectives":true});
+        let subscribe = json!({"after":0});
+        if path == "disconnect" {
+            let (_, bridge, _rx) = session(&hub, &binder, hello.clone()).await;
+            let first = hub
+                .execute(&account, &bridge, "subscribe", &subscribe)
+                .await
+                .unwrap();
+            assert_eq!(first["replayed"], 0);
+            let queued = store.deliveries(a, &endpoint.id, 0).await.unwrap();
+            account.lock().await.closed(&direct, false).await;
+            // The old client's binding cannot adopt for the replacement bridge.
+            let held = store.endpoints(a, Some("desk")).await.unwrap().remove(0);
+            assert_eq!(held.token_hash, endpoint.token_hash);
+            assert_eq!(store.deliveries(a, &endpoint.id, 0).await.unwrap(), queued);
+            let after = hub
+                .execute(&account, &bridge, "subscribe", &subscribe)
+                .await
+                .unwrap();
+            assert_eq!(after["replayed"], 0);
+        }
+        let (_, bridge, mut rx) = session(&hub, &binder, hello).await;
+        let keep = controller != "changed";
+        if path == "leave" {
+            let first = hub
+                .execute(&account, &bridge, "subscribe", &subscribe)
+                .await
+                .unwrap();
+            assert_eq!(first["replayed"], if keep { 3 } else { 1 });
+        }
+        let before_mirror = store.deliveries(a, &endpoint.id, 0).await.unwrap();
+        let mut agent = view("lead");
+        if path == "leave" {
+            agent = view("renamed");
+            agent["was"] = json!("lead");
+        }
+        hub.execute(
+            &account,
+            &bridge,
+            "mirror",
+            &json!({"endpoints":[agent],"full":true}),
+        )
+        .await
+        .unwrap();
+        if path != "leave" {
+            hub.execute(&account, &bridge, "subscribe", &subscribe)
+                .await
+                .unwrap();
+        }
+        let mut ids = Vec::new();
+        let mut seqs = Vec::new();
+        while let Ok(batch) = rx.try_recv() {
+            for frame in batch.lines() {
+                let v: Value = serde_json::from_str(frame).unwrap();
+                if v["method"] == "deliver" {
+                    ids.push(v["params"]["message"]["id"].clone());
+                    seqs.push(v["params"]["seq"].as_i64().unwrap());
+                }
+            }
+        }
+        let expected = if keep {
+            json!(["assigned", "asked", "plain"])
+        } else {
+            json!(["plain"])
+        };
+        assert_eq!(json!(ids), expected, "{path} {controller}");
+        assert_eq!(
+            before_mirror.len(),
+            if keep || path == "leave" { 3 } else { 1 }
+        );
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+        let ack = hub
+            .execute(&account, &bridge, "ack", &json!({"seqs":seqs}))
+            .await
+            .unwrap();
+        assert_eq!(ack["acked"], seqs.len());
+        let again = hub
+            .execute(&account, &bridge, "subscribe", &subscribe)
+            .await
+            .unwrap();
+        assert_eq!(again["replayed"], 0);
+        let drops: Vec<_> = store
+            .events(a, scp_relay_store::EventLog::Audit, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "objectives_mail_dropped")
+            .collect();
+        assert_eq!(drops.len(), usize::from(!keep));
+        if let Some(drop) = drops.first() {
+            assert_eq!(drop.endpoint.as_ref(), Some(&endpoint.id));
+            assert_eq!(drop.reference, None);
+            assert_eq!(
+                serde_json::from_str::<Value>(&drop.detail).unwrap(),
+                json!({"deliveries":2,"reason":"adoption"})
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn null_incarnation_keeps_caps_and_a_new_holder_discards_delivery_rows() {
     let (hub, g) = fixture().await;
     let (account, source, _) = bridge(&hub, &g, "source").await;
@@ -921,6 +1176,155 @@ async fn bridge_hello(
         .call(&account, &id, request(1, "hello", params), false)
         .await;
     (answer, closing)
+}
+
+async fn bridge_mail(topics: bool) -> (Arc<Hub>, Grant, String) {
+    let (hub, g) = fixture().await;
+    let (account, id, _rx) = bridge_with_topics(&hub, &g, "desk", topics).await;
+    let mirror = request(2, "mirror", json!({"endpoints":[view("reader")]}));
+    let result = hub.call(&account, &id, mirror, false).await;
+    assert_eq!(result["result"]["changed"], 1, "{result}");
+    let rows = hub.store.endpoints(&g.user_id, Some("desk")).await.unwrap();
+    let endpoint = rows[0].id.clone();
+    if topics {
+        let topic = format!("{}/#news", g.account);
+        let create = request(
+            3,
+            "topic_forward",
+            json!({"from":"reader","method":"topic_create","params":{"topic":topic}}),
+        );
+        let result = hub.call(&account, &id, create, false).await;
+        assert!(result.get("error").is_none(), "{result}");
+    }
+    queue_topic_mail(&hub, &g, &endpoint).await;
+    (hub, g, endpoint)
+}
+
+async fn queue_topic_mail(hub: &Hub, g: &Grant, endpoint: &str) {
+    let now = crate::now_ms();
+    let topic = format!("{}/#news", g.account);
+    let item = format!("{}/#obj.work.1", g.account);
+    let assignment = json!({"via":item,"obj":{"type":"assigned"}});
+    let ask = json!({"via":item,"obj":{"type":"asked"}});
+    for (id, kind, envelope) in [
+        ("publish", "message", json!({"via":topic})),
+        ("assignment", "status", assignment),
+        ("ask", "request", ask),
+    ] {
+        hub.store
+            .store_message(
+                &g.user_id,
+                scp_relay_store::Message {
+                    id: id.into(),
+                    thread: id.into(),
+                    reply_to: None,
+                    kind: kind.into(),
+                    from_ep: "sender".into(),
+                    to_addr: string(&envelope, "via").into(),
+                    created_at: now,
+                    expires_at: now + 60_000,
+                    envelope: envelope.to_string(),
+                },
+                vec![scp_relay_store::NewDelivery {
+                    endpoint: endpoint.into(),
+                    expires_at: now + 60_000,
+                    state: "{}".into(),
+                }],
+                None,
+            )
+            .await
+            .unwrap();
+    }
+}
+
+async fn topic_drops(hub: &Hub, g: &Grant) -> Vec<Value> {
+    let log = observer(hub, g, "log", json!({})).await;
+    log["result"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["event"] == "topic_mail_dropped")
+        .map(|row| row["detail"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn bridge_hello_without_prior_topics_keeps_mail_on_ten_reconnects() {
+    let (hub, g, endpoint) = bridge_mail(false).await;
+    let queued = hub
+        .store
+        .deliveries(&g.user_id, &endpoint, 0)
+        .await
+        .unwrap();
+    assert_eq!(queued.len(), 3);
+    for _ in 0..10 {
+        bridge(&hub, &g, "desk").await;
+        assert_eq!(
+            hub.store
+                .deliveries(&g.user_id, &endpoint, 0)
+                .await
+                .unwrap(),
+            queued
+        );
+    }
+    assert!(topic_drops(&hub, &g).await.is_empty());
+}
+
+#[tokio::test]
+async fn bridge_hello_drops_direct_client_topic_mail_once_while_adoption_keeps_objectives_mail() {
+    let (hub, g) = fixture().await;
+    let topic = format!("{}/#news", g.account);
+    let claimed = hub
+        .rpc(
+            g.clone(),
+            json!([
+                request(
+                    1,
+                    "hello",
+                    json!({"protocol":"scp/1","machine":"desk","claim":{"handle":"reader"}})
+                ),
+                request(2, "topic_create", json!({"topic":topic}))
+            ]),
+        )
+        .await;
+    assert!(claimed[1].get("error").is_none(), "{claimed}");
+    let endpoint = claimed[0]["result"]["endpoint"]["id"].as_str().unwrap();
+    queue_topic_mail(&hub, &g, endpoint).await;
+    check_reconnects_without_topics(&hub, &g, endpoint).await;
+}
+
+#[tokio::test]
+async fn bridge_hello_drops_topic_mail_once_when_topics_stop() {
+    let (hub, g, endpoint) = bridge_mail(true).await;
+    bridge_with_topics(&hub, &g, "desk", true).await;
+    check_reconnects_without_topics(&hub, &g, &endpoint).await;
+}
+
+async fn check_reconnects_without_topics(hub: &Hub, g: &Grant, endpoint: &str) {
+    let a = &g.user_id;
+    let topic = hub.store.topic(a, "news").await.unwrap().unwrap();
+    assert_eq!(hub.store.deliveries(a, endpoint, 0).await.unwrap().len(), 3);
+    assert_eq!(hub.store.topic_subs(a, &topic.id).await.unwrap().len(), 1);
+    assert!(topic_drops(hub, g).await.is_empty());
+    for _ in 0..=10 {
+        bridge(hub, g, "desk").await;
+        check_topic_drop(hub, g, &topic.id).await;
+        let left = hub.store.deliveries(a, endpoint, 0).await.unwrap();
+        assert_eq!(left.len(), 2);
+        assert_eq!(left[0].message_id, "assignment");
+        assert_eq!(left[1].message_id, "ask");
+    }
+}
+
+async fn check_topic_drop(hub: &Hub, g: &Grant, topic: &str) {
+    let a = &g.user_id;
+    let published = hub.store.message_deliveries(a, "publish").await.unwrap();
+    assert!(published.is_empty());
+    assert!(hub.store.topic_subs(a, topic).await.unwrap().is_empty());
+    assert_eq!(
+        topic_drops(hub, g).await,
+        [json!({"machine":"desk","deliveries":1,"subscriptions":1})]
+    );
 }
 
 #[tokio::test]

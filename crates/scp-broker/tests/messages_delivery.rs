@@ -142,6 +142,223 @@ async fn inbox_pages_deduplicated_recipients() {
 }
 
 #[tokio::test]
+async fn subagent_offer_shares_one_hold_and_records_hops_per_recipient() {
+    use scp_broker::core::integer;
+    use scp_broker::messages::Origin;
+    use scp_broker::store::Storage;
+
+    let (mut test, root) = idle_subagent().await;
+    for (from, to, body) in [
+        ("sender", "tree:children", "first"),
+        ("recipient", "sender", "second"),
+        ("sender", "recipient", "third"),
+    ] {
+        let send = params(json!({"to":to,"body":body}));
+        test.core
+            .send_message(from, &send, Origin::default())
+            .await
+            .expect("send");
+    }
+    test.store
+        .all(
+            "UPDATE messages SET hop = CASE body
+             WHEN 'first' THEN 3 WHEN 'second' THEN 5 ELSE 7 END",
+            &[],
+        )
+        .await
+        .expect("distinct hops");
+    test.store
+        .all(
+            "INSERT INTO grants
+             (token_hash, issuer, under, used_by, created_at, expires_at, spawn, steer)
+             VALUES ('spent', 'sender', 'sender', 'recipient', 1, 2, 1, 'key')",
+            &[],
+        )
+        .await
+        .expect("steer key");
+    let offer = params(json!({"offer":true,"limit":2,"after":999}));
+    let page = test
+        .core
+        .dispatch(root, "inbox", &offer)
+        .await
+        .expect("offer");
+    let messages = page["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["body"]["text"], "first");
+    assert_eq!(messages[0]["to"], "local/recipient");
+    assert_eq!(
+        messages[0]["for"],
+        json!({"address":"local/recipient","subagent":"worker"})
+    );
+    assert!(messages[0].get("relation").is_none());
+    assert!(messages[0].get("parent_key").is_none());
+    assert_eq!(messages[1]["body"]["text"], "second");
+    assert_eq!(messages[1]["relation"], "child");
+    assert!(messages[1].get("for").is_none());
+    assert_eq!(page["next"], messages[1]["seq"]);
+    assert!(page["hold"].is_string());
+    let owner = test.core.must_endpoint("sender").await.expect("root");
+    let child = test.core.must_endpoint("recipient").await.expect("child");
+    assert_eq!(integer(&owner, "last_received_hop"), Some(5));
+    assert_eq!(integer(&child, "last_received_hop"), Some(3));
+    assert_eq!(child["last_received_at"], owner["last_received_at"]);
+
+    let next = test
+        .core
+        .dispatch(root, "inbox", &params(json!({"offer":true})))
+        .await
+        .expect("next page");
+    assert_eq!(next["messages"].as_array().expect("messages").len(), 1);
+    assert_eq!(next["messages"][0]["body"]["text"], "third");
+    let owner = test.core.must_endpoint("sender").await.expect("root");
+    assert_eq!(integer(&owner, "last_received_hop"), Some(7));
+    let seqs = json!([messages[0]["seq"], messages[1]["seq"]]);
+    assert_eq!(
+        test.core
+            .injected("sender", Some(&seqs), page.get("hold"), Some(&seqs), false)
+            .await
+            .expect("confirm both"),
+        2
+    );
+    let inbox = test
+        .core
+        .inbox("recipient", &params(json!({})))
+        .await
+        .expect("unread");
+    let original = &inbox["messages"][0];
+    assert_eq!(original["seq"], messages[0]["seq"]);
+    assert_eq!(original["relation"], "parent");
+    assert_eq!(original["parent_key"], "key");
+    assert!(original.get("for").is_none());
+    assert_eq!(
+        test.core.ack("recipient", &seqs).await.expect("child ack"),
+        json!({"acked":1})
+    );
+    test.close().await;
+}
+
+async fn idle_subagent() -> (TestCore, u64) {
+    use scp_broker::state::Mode;
+    use scp_broker::store::Storage;
+
+    let mut test = TestCore::new().await;
+    test.store
+        .all(
+            "UPDATE endpoints SET parent_ep = 'sender', tree = 'sender', depth = 1,
+             session = 'sub:worker:sender', status_state = 'done' WHERE id = 'recipient'",
+            &[],
+        )
+        .await
+        .expect("subagent");
+    let root = test.core.state.connect();
+    test.core
+        .state
+        .bind(root, Some("sender".into()), Mode::Agent);
+    test.core
+        .dispatch(root, "wake", &params(json!({"via":"channels"})))
+        .await
+        .expect("waker");
+    (test, root)
+}
+
+#[tokio::test]
+async fn subagent_offer_excludes_remote_stale_and_independently_waking_children() {
+    use scp_broker::messages::Origin;
+    use scp_broker::store::Storage;
+
+    let (mut test, root) = idle_subagent().await;
+    test.core
+        .send_message(
+            "sender",
+            &params(json!({"to":"recipient","body":"queued"})),
+            Origin::default(),
+        )
+        .await
+        .expect("send");
+    let offer = params(json!({"offer":true}));
+    for sql in [
+        "UPDATE endpoints SET remote = 'other/worker' WHERE id = 'recipient'",
+        "UPDATE endpoints SET remote = NULL, session = 'sub:worker:old' WHERE id = 'recipient'",
+        "UPDATE endpoints SET session = 'sub:worker:sender', wake = 'channels', wakers = 1
+         WHERE id = 'recipient'",
+    ] {
+        test.store.all(sql, &[]).await.expect("ineligible child");
+        assert_eq!(test.core.wakes_root("recipient").await.expect("wake"), None);
+        let page = test
+            .core
+            .dispatch(root, "inbox", &offer)
+            .await
+            .expect("offer");
+        assert_eq!(page["messages"], json!([]));
+    }
+    test.store
+        .all(
+            "UPDATE endpoints SET wakers = 0, handle = 'renamed' WHERE id = 'recipient'",
+            &[],
+        )
+        .await
+        .expect("eligible child");
+    let page = test
+        .core
+        .dispatch(root, "inbox", &offer)
+        .await
+        .expect("offer");
+    assert_eq!(page["messages"][0]["for"]["address"], "local/renamed");
+    test.close().await;
+}
+
+#[tokio::test]
+async fn ticketed_offer_holds_root_mail_for_three_minutes() {
+    use scp_broker::claims::{hash, token};
+    use scp_broker::core::integer;
+    use scp_broker::messages::Origin;
+    use scp_broker::store::{SqlValue, Storage};
+
+    let mut test = TestCore::new().await;
+    let ticket = token("kwt");
+    test.store
+        .all(
+            "UPDATE endpoints SET wake_ticket = ? WHERE id = 'recipient'",
+            &[SqlValue::Text(hash(&ticket))],
+        )
+        .await
+        .expect("ticket");
+    let conn = test.core.state.connect();
+    test.core
+        .dispatch(
+            conn,
+            "hello",
+            &params(json!({"protocol":"scp/1","observe":true,"ticket":ticket})),
+        )
+        .await
+        .expect("ticketed connection");
+    test.core
+        .send_message(
+            "sender",
+            &params(json!({"to":"recipient","body":"queued"})),
+            Origin::default(),
+        )
+        .await
+        .expect("send");
+    let page = test
+        .core
+        .dispatch(conn, "inbox", &params(json!({"offer":true})))
+        .await
+        .expect("offer");
+    let held = test
+        .store
+        .all(
+            "SELECT d.offered_until - e.last_received_at AS duration
+             FROM deliveries d JOIN endpoints e ON e.id = d.endpoint WHERE d.offered_hold = ?",
+            &[SqlValue::Text(page["hold"].as_str().expect("hold").into())],
+        )
+        .await
+        .expect("hold duration");
+    assert_eq!(integer(&held[0], "duration"), Some(180_000));
+    test.close().await;
+}
+
+#[tokio::test]
 async fn merge_unions_deliveries_and_threads() {
     use scp_broker::core::{integer, now_ms, text};
     use scp_broker::messages::Origin;
@@ -232,7 +449,7 @@ async fn merge_unions_deliveries_and_threads() {
         .expect("shown");
     let offer = test
         .core
-        .offer("sender", &params(json!({})))
+        .offer("sender", &params(json!({})), false, None)
         .await
         .expect("offer");
     test.store.all("UPDATE deliveries SET offered_hold = 'other',offered_until = ? WHERE endpoint = 'recipient' AND message_id != ?",&[

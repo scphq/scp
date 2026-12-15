@@ -26,10 +26,12 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import agyTools from "../../spec/schema/cli/agy-tools.json" with { type: "json" }
 import { RelayUsage } from "./common"
+import { codexCommands, codexHooksUnchanged, mergeCodexHooks } from "./codex-hooks"
 import {
   AGY_HOOK_SET,
   agyHookSet,
   BLOCK_STOP,
+  checkSurrogates,
   claudeVersionFile,
   hasOurHooks,
   type HookLaunch,
@@ -38,6 +40,7 @@ import {
   mergeHooks,
   musePlugin,
   opencodePlugin,
+  readSettingsText,
   shellQuote,
 } from "./hooks"
 import { goneClientLine, goneClients, hooksTarget } from "./install"
@@ -369,21 +372,14 @@ function agySettings(file: string) {
   let text: string | undefined
   let config: Json = {}
   if (existsSync(file)) {
-    const bytes = readFileSync(file)
-    try {
-      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)
-    } catch {
-      throw new Error("it is not valid UTF-8, which reading it as text would change")
-    }
+    text = readSettingsText(file)
     let parsed: unknown
     try {
       parsed = text.trim() ? JSON.parse(text) : {}
     } catch {
       throw new Error("it is not valid JSON")
     }
-    // Skip escaped backslashes and complete pairs, including in keys shadowed by later keys.
-    for (const [unit] of text.matchAll(/\\\\|\\ud[89ab][\da-f]{2}\\ud[c-f][\da-f]{2}|\\ud[89a-f][\da-f]{2}/gi))
-      if (unit.length === 6) throw new Error("it has a lone surrogate escape, which rewriting it here would change")
+    checkSurrogates(text)
     if (!isObject(parsed)) throw new Error("not a JSON object")
     if (parsed.permissions !== undefined) {
       const raw = uniqueField(text, "permissions")
@@ -658,6 +654,7 @@ interface Step {
   label: string
   file: string
   plan: string[]
+  afterWrite?: string[]
   apply: () => string | undefined
   manifest?: ((added: Added[]) => Added[]) | undefined
   /** after a failed apply: what of the step is on disk anyway, which the manifest then records */
@@ -676,8 +673,7 @@ interface Plan {
   steps: Step[]
   lines: { harness: SetupHarness; text?: string; step?: Step }[]
   problems: number
-  /** rules setup names but leaves alone */
-  warnings: number
+  warnings: Set<SetupHarness>
   fromUp?: boolean
   agyRemovals?: string[]
   hooks: Map<SetupHarness, HookTarget>
@@ -707,9 +703,8 @@ function problem(plan: Plan, harness: SetupHarness, text: string) {
   note(plan, harness, `! ${text}`)
 }
 
-/** a note for something setup leaves to the user: the run still exits zero */
 function warn(plan: Plan, harness: SetupHarness, text: string) {
-  plan.warnings++
+  plan.warnings.add(harness)
   note(plan, harness, `! ${text}`)
 }
 
@@ -1119,6 +1114,7 @@ export function hookContent(kind: Hooked, existing: string | undefined, blockSto
   if (kind === "opencode") return opencodePlugin(options)
   if (kind === "muse") return `${JSON.stringify(musePlugin(options), null, 2)}\n`
   if (kind === "kimi") return kimiHooksToml(existing, kimiHookRules(options), launcherPrefixes(launch)).text
+  if (kind === "codex") return mergeCodexHooks(existing, hookEntries(kind, options), launcherPrefixes(launch)).content!
   const settings = existing === undefined ? {} : (JSON.parse(existing) as unknown)
   if (kind === "agy") {
     if (!isObject(settings)) throw new Error("not a JSON object")
@@ -1136,7 +1132,7 @@ function desiredHooks(kind: Hooked, target: string, blockStop: boolean, launch: 
 }
 
 /** whether a hooks file holds stops while messages are unread */
-function holdsStops(kind: Hooked, target: string): boolean {
+function holdsStops(kind: Hooked, target: string, launch: HookLaunch): boolean {
   try {
     const file = resolved(target)
     if (!existsSync(file)) return false
@@ -1147,6 +1143,7 @@ function holdsStops(kind: Hooked, target: string): boolean {
     if (!isObject(config)) return false
     if (kind === "muse") return JSON.stringify(config).includes(BLOCK_STOP)
     if (kind === "agy") return JSON.stringify(config[AGY_HOOK_SET] ?? null).includes(BLOCK_STOP)
+    if (kind === "codex") return codexCommands(config.hooks, launcherPrefixes(launch)).some((command) => command.includes(` hook codex ${BLOCK_STOP}`))
     return JSON.stringify(config.hooks ?? null).includes(` hook ${kind} ${BLOCK_STOP}`)
   } catch {
     return false
@@ -1160,6 +1157,7 @@ function hasHooks(kind: Hooked, target: string, launch: HookLaunch): boolean {
     if (!existsSync(file)) return false
     if (kind === "opencode" || kind === "muse") return true
     if (kind === "kimi") return kimiHooks(readFileSync(file, "utf8")).some((rule) => kimiOurs(rule, launcherPrefixes(launch)))
+    if (kind === "codex") return codexCommands(readJson(file)?.hooks, launcherPrefixes(launch)).length > 0
     if (kind !== "agy") return hasOurHooks(file, launcherPrefixes(launch))
     return AGY_HOOK_SET in (readJson(file) ?? {})
   } catch {
@@ -1213,6 +1211,56 @@ function pluginDir(manifest: string): string {
 /** the launch the Claude Code and codex hooks of this setup run */
 const ctxLaunch = (ctx: Ctx): HookLaunch => ({ ...(ctx.hookLaunch ? { launcher: ctx.hookLaunch } : {}), ...(ctx.native ? { native: ctx.native } : {}) })
 
+function readCodexHooks(file: string, launch: HookLaunch, blockStop: boolean | undefined) {
+  const target = resolved(file)
+  const original = existsSync(target) ? readSettingsText(target) : undefined
+  const entries = blockStop === undefined ? {} : hookEntries("codex", { ...launch, blockStop })
+  return { target, ...mergeCodexHooks(original, entries, launcherPrefixes(launch)) }
+}
+
+function planCodexHooks(plan: Plan, file: string, ctx: Ctx, action: { blockStop: boolean; held: string } | { forget: NonNullable<Step["manifest"]> }) {
+  const harness = "codex"
+  const launch = ctxLaunch(ctx)
+  const undo = "forget" in action
+  try {
+    const { target, original, content, lines, manual, review } = readCodexHooks(file, launch, undo ? undefined : action.blockStop)
+    const details: string[] = []
+    for (const line of lines) {
+      if (line.manual) warn(plan, harness, `hooks: ${file}: ${line.text}`)
+      else details.push(line.text)
+    }
+    const edit = content !== original
+    if (!edit && (!undo || manual)) {
+      if (!undo && !manual) note(plan, harness, `hooks: up to date in ${file}${action.held}`)
+      return
+    }
+    let head: string
+    let manifest: Step["manifest"]
+    if (undo) {
+      if (edit) head = `remove the ${CLI_NAME} hooks from ${file}`
+      else head = original === undefined ? `forget ${file}, which is gone` : `forget ${file}, which has no ${CLI_NAME} hooks left`
+      if (!manual) manifest = action.forget
+    } else {
+      head = `merge the ${CLI_NAME} hooks into ${file}${action.held}`
+      if (!hasHooks(harness, file, launch)) manifest = remember({ harness, kind: "hooks", file })
+    }
+    addStep(plan, {
+      harness,
+      label: "hooks",
+      file,
+      plan: [head, ...details, ...review],
+      afterWrite: review,
+      apply: () => {
+        if (resolved(file) !== target || !codexHooksUnchanged(target, original)) throw new Error(`${file} changed after planning. Rerun ${CLI_NAME} setup`)
+        return edit ? writeFile(file, content!, ctx.now, { mode: 0o644 }) : undefined
+      },
+      manifest,
+    })
+  } catch (error) {
+    problem(plan, harness, `hooks: skipped, ${file} is unreadable (${message(error)})`)
+  }
+}
+
 function planHooks(plan: Plan, harness: SetupHarness, ctx: Ctx) {
   const { env, cwd, now, run } = ctx
   let kind: Hooked
@@ -1225,18 +1273,18 @@ function planHooks(plan: Plan, harness: SetupHarness, ctx: Ctx) {
   } else if (HOOKED.has(harness)) kind = harness as Hooked
   else return
   const file = hooksTarget(kind, "user", env, cwd)
-  const had = holdsStops(kind, file)
-  const blockStop = ctx.blockStop || had
   const launch: HookLaunch = {
     ...((kind === "claude" || kind === "codex") && ctx.hookLaunch ? { launcher: ctx.hookLaunch } : {}),
     ...(ctx.native ? { native: ctx.native } : {}),
   }
+  const had = holdsStops(kind, file, launch)
+  const blockStop = ctx.blockStop || had
   plan.hooks.set(harness, { kind, file, blockStop, launch })
   if (kind === "claude" || kind === "codex") {
     const others =
       kind === "claude" ? [hooksTarget("claude", "local", env, cwd), hooksTarget("claude", "project", env, cwd)] : [hooksTarget("codex", "project", env, cwd)]
     for (const other of new Set(others))
-      if (other !== file && hasOurHooks(other, launcherPrefixes(launch)))
+      if (other !== file && hasHooks(kind, other, launch))
         note(plan, harness, `hooks: warning, ${other} already runs the ${CLI_NAME} hooks: in that project every event reports twice; remove them there`)
   }
   const blocked = linkProblem(file, false)
@@ -1245,6 +1293,8 @@ function planHooks(plan: Plan, harness: SetupHarness, ctx: Ctx) {
     return
   }
   for (const client of goneClients(kind, resolved(file))) note(plan, harness, `hooks: ${goneClientLine(client)}`)
+  const held = had && !ctx.blockStop ? ` (it keeps ${BLOCK_STOP}, which the file has)` : ctx.blockStop && !had ? `, with ${BLOCK_STOP}` : ""
+  if (kind === "codex") return planCodexHooks(plan, file, ctx, { blockStop, held })
   let content: string | undefined
   try {
     content = desiredHooks(kind, file, blockStop, launch)
@@ -1252,7 +1302,6 @@ function planHooks(plan: Plan, harness: SetupHarness, ctx: Ctx) {
     problem(plan, harness, `hooks: skipped, ${file} is unreadable (${message(error)})`)
     return
   }
-  const held = had && !ctx.blockStop ? ` (it keeps ${BLOCK_STOP}, which the file has)` : ctx.blockStop && !had ? `, with ${BLOCK_STOP}` : ""
   const manifest = hasHooks(kind, file, ctxLaunch(ctx)) ? undefined : remember({ harness, kind: "hooks", file })
   if (kind === "muse") {
     const dir = pluginDir(file)
@@ -1301,12 +1350,7 @@ function planHooks(plan: Plan, harness: SetupHarness, ctx: Ctx) {
     return
   }
   const what = kind === "opencode" ? `write the ${CLI_NAME} plugin ${file}` : `merge the ${CLI_NAME} hooks into ${file}`
-  const why =
-    harness === "grok"
-      ? " (Grok runs the Claude Code hooks; claude is not installed)"
-      : kind === "codex"
-        ? " (Codex runs them after you review them in /hooks)"
-        : ""
+  const why = harness === "grok" ? " (Grok runs the Claude Code hooks; claude is not installed)" : ""
   addStep(plan, {
     harness,
     label: "hooks",
@@ -1359,6 +1403,7 @@ function planUnhook(plan: Plan, harness: SetupHarness, kind: Hooked, file: strin
     return
   }
   const forgotten = (added: Added[]) => added.filter((other) => !items.some((item) => sameItem(item, other)))
+  if (kind === "codex") return planCodexHooks(plan, file, ctx, { forget: forgotten })
   const gone: Step = { harness, label: "hooks", file, plan: [`forget ${file}, which is gone`], apply: () => undefined, manifest: forgotten }
   if (kind === "muse") {
     const cli = ctx.found.get("muse")
@@ -1728,7 +1773,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       `T3 Code (${t3}): its codex and Claude Code sessions use those harnesses' mounts and hooks below, so it needs no setup of its own; ${CLI_NAME} t3code --thread <id> wakes a thread`,
     )
 
-  const plan: Plan = { fromUp: options.fromUp === true, steps: [], lines: [], problems: 0, warnings: 0, hooks: new Map() }
+  const plan: Plan = { fromUp: options.fromUp === true, steps: [], lines: [], problems: 0, warnings: new Set(), hooks: new Map() }
   const selected = detected.filter((harness) => {
     const skip = options.undo ? undefined : setupSkip(harness, env)
     if (skip) note(plan, harness, skip)
@@ -1782,11 +1827,13 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
         ? "nothing to remove"
         : deferred
           ? "no other changes planned"
-          : plan.warnings
-            ? "nothing to change; the rules marked ! stay until you remove them"
-            : !selected.length && detected.length
-              ? "no changes planned"
-              : "everything is in place; nothing to do",
+          : plan.warnings.has("codex")
+            ? "nothing to change automatically. Review the items marked !"
+            : plan.warnings.size
+              ? "nothing to change; the rules marked ! stay until you remove them"
+              : !selected.length && detected.length
+                ? "no changes planned"
+                : "everything is in place; nothing to do",
     )
   else if (!options.write) out(`${plan.steps.length} change${plan.steps.length === 1 ? "" : "s"} planned; rerun with --write to apply`)
   if (unresolved) out(`${unresolved} item${unresolved === 1 ? "" : "s"} marked ! ${options.write ? "need" : "will need"} a fix by hand or a rerun`)
@@ -1813,6 +1860,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       }
       out(`${step.harness} ${step.label}: FAILED, ${message(error)}${kept ? `; ${kept} is recorded, so --undo removes it` : ""}`)
     }
+    if (applied.has(step)) for (const line of step.afterWrite ?? []) out(line)
   }
   out("")
   out("verify:")
@@ -1854,10 +1902,15 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       const target = plan.hooks.get(harness)
       if (!target) continue
       let inPlace = false
+      let needsReview = false
       try {
-        inPlace = desiredHooks(target.kind, target.file, target.blockStop, target.launch) === undefined
+        if (target.kind === "codex") {
+          const { original, content, manual } = readCodexHooks(target.file, target.launch, target.blockStop)
+          needsReview = manual
+          inPlace = !manual && original === content
+        } else inPlace = desiredHooks(target.kind, target.file, target.blockStop, target.launch) === undefined
       } catch {}
-      check(inPlace, `${harness} hooks: ${inPlace ? "in place" : "missing"} in ${target.file}`)
+      check(inPlace, `${harness} hooks: ${inPlace ? "in place" : needsReview ? "needs review" : "missing"} in ${target.file}`)
       if (harness === "claude" && inPlace) cacheClaudeVersion(cli, env, runNeutral)
       if (target.kind === "muse" && inPlace) {
         const plugin = verifyMusePlugin(cli, pluginDir(target.file), runNeutral, readFileSync(resolved(target.file), "utf8"))

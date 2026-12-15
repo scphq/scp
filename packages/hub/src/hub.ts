@@ -68,7 +68,7 @@ import {
 } from "@scp-dev/core"
 import { endpointParts, PART_BYTES, renameGroup, PART_VIEWS, SYNC_ENDPOINTS, SYNC_PARTS, SyncTracker, syncPart } from "./parts"
 import { type AccountMember, FederatedCore, MACHINE_NAME, MEMBER_ENDED, type MirrorChange, prefixRange, type RemoteView, type XEndpoint } from "./federation"
-import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits, notifyAfterSend, type Origin } from "./judge-gate"
+import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits, type Origin } from "./judge-gate"
 import { countLocal, type HubStats, hubStatsSql, migrateStats } from "./stats"
 
 export interface McpRequest {
@@ -220,7 +220,7 @@ export interface HubDeps {
   sql: Sql
   /** synchronous sha256 hex */
   hash: (value: string) => string
-  /** runs fn in one synchronous storage transaction */
+  /** runs fn in one synchronous storage transaction, required to release holds */
   transaction?: <T>(fn: () => T) => T
   now?: () => number
   /** every live socket of this account (rebuilt from persisted state when the host restarts) */
@@ -582,12 +582,14 @@ export class RelayHub {
   /** frames a bridge gets right after its hello's response: the machines that hello named in `follow`, then any announcement made meanwhile */
   private readonly followUps = new Map<HubSocket, string[]>()
   private stored: number | null = null
+  private retryAt: number | null = null
   private denied: Map<string, number> | null = null
   private xcounters: XCounters | null = null
   private xkey: string | null = null
   private readonly limits: Readonly<HubLimits>
   private judgeConfig: { policy: JudgePolicy; options: HubJudgeOptions } | null = null
-  private gate: JudgeGate | null = null
+  /** undefined until checked, null when the store has no holds table */
+  private gate: JudgeGate | null | undefined
   private readonly wakeOptions: Readonly<HubWakeOptions>
   /** machine waker calls and queued-mail scans still running, whose waking deadline or retry storage does not hold yet */
   private wakeCalls = 0
@@ -623,12 +625,13 @@ export class RelayHub {
     if (this.core && this.account === account.user) return
     if (this.deps.reviews === false) this.deps.log?.("relay_obj_review_guards_unavailable", { account: account.user })
     const core = this.buildCore(account.user, this.deps.reviews !== false)
+    if (!this.core) JudgeGate.recover(this.deps.sql)
     this.chatLinks.clear()
     for (const { conn } of this.deps.sockets()) if (conn.chatSources) this.chatLinks.set(conn.id, conn)
     this.core = core
     this.beforeReviews = null
     this.objRetryAt = null
-    this.gate = null
+    this.gate = undefined
     this.account = account.user
     if (this.deps.crossAccount) {
       this.xkey = core.xstate("key", () => randomHex(32))
@@ -650,7 +653,7 @@ export class RelayHub {
       user,
       limits: this.limits,
       ...(this.deps.hostWriteFails ? { hostWriteFails: this.deps.hostWriteFails } : {}),
-      now: this.now,
+      now: () => this.retryAt ?? this.now(),
       hash: this.deps.hash,
       ...(this.deps.transaction ? { transaction: this.deps.transaction } : {}),
       auth: "account",
@@ -731,7 +734,7 @@ export class RelayHub {
     this.denied = null
     this.xcounters = null
     this.xkey = null
-    this.gate = null
+    this.gate = undefined
     this.buckets.clear()
     this.gone.clear()
     this.chatLinks.clear()
@@ -739,11 +742,11 @@ export class RelayHub {
 
   /**
    * judges this account's own sends (client send and ask, bridge forward) before delivery; sends to other accounts are left to the
-   * cross-account gate. Without a policy, or with mode off, the hub holds no judge and creates no judge tables
+   * cross-account gate. Turning off judging leaves stored holds available for review
    */
   configureJudge(policy: JudgePolicy | undefined, options: HubJudgeOptions = { env: {} }): void {
-    this.gate = null
     this.judgeConfig = policy && policy.mode !== "off" ? { policy, options } : null
+    if (this.judgeConfig || this.gate) this.gate = undefined
   }
 
   /** the held messages, newest first, without bodies */
@@ -759,17 +762,31 @@ export class RelayHub {
   /** delivers a held message as its sender, every send check run again */
   async holdRelease(id: string, options: { redacted?: boolean; by: string }): Promise<SendResult> {
     const gate = this.judged()
+    if (!this.deps.transaction) throw new RelayError("unavailable", "this host cannot release holds atomically")
     const core = this.relay
     const kept = core.objState(`hold:${id}`)
     const saved = kept ? (JSON.parse(kept) as ObjTag | { chat: string; seq: number }) : null
     const released = await gate.release(id, options, (from, send, origin) => {
       if (saved && "comment" in saved && !origin.obj?.comment) origin.obj = saved
-      return this.deliverJudged(from, send, origin)
+      if (!saved || !("chat" in saved) || !origin.release) return this.deliverJudged(from, send, origin)
+      const { resolve } = origin.release
+      let settling = false
+      origin.release.resolve = () => {
+        resolve()
+        settling = true
+        core.objectives.chatSent(saved.chat, saved.seq)
+        core.objState(`hold:${id}`, "")
+        settling = false
+      }
+      // Only a failed turn write inside the rolled-back send can retry under this claim.
+      return this.deliverJudged(from, send, origin).catch((error) => {
+        if (!settling) throw error
+        return this.deliverJudged(from, send, origin)
+      })
     })
     if (saved && typeof released.id === "string") {
-      core.objState(`hold:${id}`, "")
-      if ("chat" in saved) core.objectives.chatSent(saved.chat, saved.seq)
-      notifyAfterSend("comment" in saved, this.logAskError, () => this.objFlush())
+      if (!("chat" in saved)) this.afterCommit("holdRelease", () => core.objState(`hold:${id}`, ""), id)
+      this.afterCommit("holdRelease", () => this.objFlush(), id)
     }
     return released
   }
@@ -823,7 +840,7 @@ export class RelayHub {
       return
     }
     const response = await this.handle(socket, request as Request)
-    this.surface()
+    this.afterCommit("surface", () => this.surface())
     const follow = this.followUps.get(socket)
     this.followUps.delete(socket)
     if (response) this.write(socket, response)
@@ -1210,7 +1227,7 @@ export class RelayHub {
       this.xcounters?.prune()
       this.deps.sql.all(`DELETE FROM wake_limits WHERE since <= ?`, now - WAKE_HOUR_MS)
       this.deps.sql.all(`DELETE FROM machine_wakes WHERE machine NOT IN (SELECT name FROM machines)`)
-      this.judgeGate()?.sweep()
+      this.reviewGate()?.sweep()
       this.setState("last_sweep", now)
     } else if (retry) {
       this.objFlush()
@@ -1335,8 +1352,8 @@ export class RelayHub {
       if (code === "internal") this.deps.log?.("relay_internal_error", { account: this.account, method, error: error instanceof Error ? error.name : "error" })
       return request.id === undefined ? null : { jsonrpc: "2.0", id, error: rpcError(error) }
     } finally {
-      if (this.core && this.deps.objectives !== false) this.objFlush()
-      this.deps.log?.("relay_action", { account: this.account, machine: socket.conn.machine, method, code })
+      if (this.core && this.deps.objectives !== false) this.afterCommit(method, () => this.objFlush())
+      this.afterCommit(method, () => this.deps.log?.("relay_action", { account: this.account, machine: socket.conn.machine, method, code }))
     }
   }
 
@@ -1500,10 +1517,28 @@ export class RelayHub {
         this.turnAway(socket, this.handshakeNotice())
         throw new RelayError("unavailable", "the hub is busy linking other bridges; wait for the rollout notice")
       }
-      core.identityTransaction(() => {
+      const chats = params.objectives === true && info.capabilities.includes("objectives.chat")
+      const chatSources = chats && params.chat_sources === true
+      const binding = core.identityTransaction(() => {
+        const droppingTopics = params.topics !== true && this.topicMachine(machine)
         this.bind(machine, conn.grant, "bridge", held)
         if (!held) this.recordBinding(machine, "bridge")
         core.adoptClaimed(machine)
+        core.record("bridge", null, machine, { machine })
+        this.deps.sql.all(`DELETE FROM hub_chat_sources WHERE machine = ?`, machine)
+        const current = one<{ grant_binding: string }>(
+          this.deps.sql,
+          `UPDATE machines SET topics = ?, objectives = ?, chat_sources = ? WHERE name = ? RETURNING grant_binding`,
+          params.topics === true ? 1 : 0,
+          params.objectives === true ? 1 : 0,
+          chatSources ? conn.id : null,
+          machine,
+        )!
+        if (droppingTopics) {
+          const { deliveries, subscriptions } = core.dropTopicMail(machine)
+          if (deliveries || subscriptions) core.record("topic_mail_dropped", null, machine, { machine, deliveries, subscriptions })
+        }
+        return current.grant_binding
       })
       conn.role = "bridge"
       conn.machine = machine
@@ -1513,23 +1548,11 @@ export class RelayHub {
         other.close(4000, "replaced by a newer bridge for this machine")
         this.release(other, true)
       }
-      core.record("bridge", null, machine, { machine })
-      const chats = params.objectives === true && info.capabilities.includes("objectives.chat")
       conn.chatSync = chats && params.chat_sync === true
-      conn.chatSources = chats && params.chat_sources === true
+      conn.chatSources = chatSources
       this.syncs.forget(machine)
-      this.deps.sql.all(`DELETE FROM hub_chat_sources WHERE machine = ?`, machine)
-      this.deps.sql.all(
-        `UPDATE machines SET topics = ?, objectives = ?, chat_sources = ? WHERE name = ?`,
-        params.topics === true ? 1 : 0,
-        params.objectives === true ? 1 : 0,
-        conn.chatSources ? conn.id : null,
-        machine,
-      )
-      if (params.topics !== true) core.dropTopicMail(machine)
       conn.parts = params.parts === true
-      if (params.objectives === true && this.deps.objectives !== false)
-        conn.grantBinding = one<{ grant_binding: string }>(this.deps.sql, `SELECT grant_binding FROM machines WHERE name = ?`, machine)!.grant_binding
+      if (params.objectives === true && this.deps.objectives !== false) conn.grantBinding = binding
       this.save(socket)
       if (conn.chatSources) this.chatLinks.set(conn.id, conn)
       const views = core.remoteViews({ except: machine, reachable: true })
@@ -1730,7 +1753,7 @@ export class RelayHub {
         delete (send as Params).wait_s
         if (method === "ask") send.kind = "request"
         const origin = conn.tty === undefined ? {} : { tty: conn.tty }
-        const gate = this.judgeGate()
+        const gate = this.judgeGate(send.client_id)
         const result = gate
           ? await gate.send(me, send, { ...origin, machine: conn.machine }, this.deliverJudged)
           : this.deliverOn(conn.machine, me, send, origin)
@@ -1856,7 +1879,7 @@ export class RelayHub {
         delete send.attachments
         const floor = Math.min(asked as number, core.rates.hopMax + 1)
         if (floor > 0) core.markReceived(sender, floor - 1)
-        const gate = this.judgeGate()
+        const gate = this.judgeGate(send.client_id)
         const origin = { tty: params.tty === true }
         if (gate) return gate.send(sender, send as unknown as SendParams, { ...origin, machine }, this.deliverJudged)
         return this.deliverOn(machine, sender, send as unknown as SendParams, origin)
@@ -2079,7 +2102,11 @@ export class RelayHub {
       if (!(error instanceof RelayError) || error.code === "unavailable") refund()
       throw error
     }
-    this.fleet({ type: "message", machine: me.machine, id: delivered.id, thread, kind, from: from.address, to: [address], hop })
+    this.afterCommit(
+      "xsend",
+      () => this.fleet({ type: "message", machine: me.machine, id: delivered.id, thread, kind, from: from.address, to: [address], hop }),
+      origin.id,
+    )
     return {
       id: delivered.id,
       thread,
@@ -2096,7 +2123,7 @@ export class RelayHub {
    * account's allowlist, its scope (or the reply grant), shape, a retry's earlier answer, the scrubber, the ingress gate, then one xinbox
    * row pushed to the target's bridge. Anything unresolvable is not_found, as for a missing endpoint.
    */
-  async xreceive(fromAccountId: string, raw: unknown, judged = false): Promise<XDelivered> {
+  async xreceive(fromAccountId: string, raw: unknown, judged = false, hold?: string): Promise<XDelivered> {
     const core = this.relay
     const link = this.deps.crossAccount
     const msg = parseXMessage(raw)
@@ -2184,32 +2211,44 @@ export class RelayHub {
       at: this.now(),
     })
     if (seq === null) return raced()!
-    core.observe(target.id)
-    this.surface()
-    this.stash(stored)
-    let pushed = false
-    for (const socket of this.deps.sockets()) {
-      if (socket.conn.role !== "bridge" || !socket.conn.subscribed || socket.conn.machine !== target.machine || this.gone.has(socket.conn.id)) continue
-      this.write(socket, { jsonrpc: "2.0", method: "deliver", params: { seq, endpoint: target.remote, message: envelope } })
-      pushed = true
-    }
-    if (!pushed && this.wakeOptions.crossAccount) {
-      const call = this.wakeCall(target.machine)
-      this.machineWake(target.machine, target.id, envelope, fromAccountId)
-      if (this.wakeCall(target.machine) !== call) this.wakeCounted(fromAccountId, seq, this.now())
-    }
-    this.wake(target.id)
-    this.fleet({
-      type: "message",
-      machine: msg.from.machine ?? null,
-      id: msg.id,
-      thread: msg.thread,
-      kind: msg.kind,
-      from: msg.from.address,
-      to: [address],
-      hop: msg.hop,
-    })
+    const after = (notify: () => void) => this.afterCommit("xreceive", notify, hold)
+    after(() => this.stash(stored))
+    after(() => core.observe(target.id))
+    after(() => this.surface())
+    const pushed = this.pushContact(after, fromAccountId, target, seq, envelope)
+    after(() =>
+      this.fleet({
+        type: "message",
+        machine: msg.from.machine ?? null,
+        id: msg.id,
+        thread: msg.thread,
+        kind: msg.kind,
+        from: msg.from.address,
+        to: [address],
+        hop: msg.hop,
+      }),
+    )
     return { id: msg.id, state: pushed ? "delivered" : "queued" }
+  }
+
+  private pushContact(after: (notify: () => void) => void, fromAccountId: string, target: XEndpoint, seq: number, envelope: Envelope): boolean {
+    let pushed = false
+    after(() => {
+      for (const socket of this.deps.sockets()) {
+        if (socket.conn.role !== "bridge" || !socket.conn.subscribed || socket.conn.machine !== target.machine || this.gone.has(socket.conn.id)) continue
+        this.write(socket, { jsonrpc: "2.0", method: "deliver", params: { seq, endpoint: target.remote, message: envelope } })
+        pushed = true
+      }
+    })
+    if (!pushed && this.wakeOptions.crossAccount) {
+      after(() => {
+        const call = this.wakeCall(target.machine)
+        this.machineWake(target.machine, target.id, envelope, fromAccountId)
+        if (this.wakeCall(target.machine) !== call) this.wakeCounted(fromAccountId, seq, this.now())
+      })
+    }
+    after(() => this.wake(target.id))
+    return pushed
   }
 
   /** a subscription call on a topic of a contact account: checked here, then run by that account's hub as this endpoint */
@@ -2259,96 +2298,109 @@ export class RelayHub {
   }
 
   /** a publish's contact subscribers, one call per contact account through the link, folded into the publish's counts */
-  private async publishContacts(from: string, result: Published, send: SendParams): Promise<Published> {
+  private async publishContacts(from: string, result: Published, send: SendParams, hold?: string): Promise<Published> {
     if (!result.contacts?.length || result.duplicate) return result
     const core = this.relay
-    const link = this.deps.crossAccount
-    const counts = { reached: result.reached, queued: result.queued, refused: result.refused }
-    const sender = core.xsender(from)
-    const now = this.now()
-    for (const { account, endpoints, muted } of result.contacts) {
-      const refuse = () => (counts.refused += endpoints.length)
-      const contact = link?.deliverTopic ? await link.contactByHandle(account) : null
-      if (!link?.deliverTopic || !contact || contact.dir === "in" || !sender || !this.xcounters || !this.xkey) {
-        refuse()
+    const done = { ...result }
+    const context = this.afterCommit("publish", () => ({ sender: core.xsender(from), now: this.now() }), hold)
+    const sender = context?.sender
+    for (const group of result.contacts) {
+      const delivered = sender && (await this.afterCommit("publish", () => this.publishContact(sender, context.now, result, send, group), hold))
+      if (!delivered) {
+        done.refused += group.endpoints.length
         continue
       }
-      const bytes = new TextEncoder().encode(send.body).length
-      if (
-        !allowlisted(contact.allow, sender.machine, sender.handle, sender.depth) ||
-        bytes > XLIMITS.bodyBytes ||
-        send.data_class === "private" ||
-        result.hop > this.limits.hopMax
-      ) {
-        refuse()
-        continue
-      }
-      const own = `${link.self.handle}/${sender.machine}/${sender.handle || "me"}`
-      const expiresAt = now + (send.ttl_s ?? LIMITS.ttlDefaultS) * 1000
-      const bucket = `${account}|${result.topic}`
-      try {
-        this.xcounters.check(contact, sender.remote, bucket, result.thread)
-      } catch {
-        refuse()
-        continue
-      }
-      const declared = declaredLimits(contact.limits)
-      let message: XTopicDelivery["message"] = {
-        id: result.id,
-        from: {
-          account: link.self.handle,
-          address: own,
-          human: false,
-          auth: "contact",
-          rel: `contact:${link.self.handle}`,
-          machine: sender.machine,
-          harness: sender.harness,
-        },
-        body: send.body ?? "",
-        kind: send.kind ?? "message",
-        thread: result.thread,
-        hop: result.hop,
-        client_id: this.deps.hash(`${own}|${result.topic}|${result.id}|${contact.peerId}`),
-        created_at: now,
-        expires_at: expiresAt,
-        grant: replyGrant(this.deps.hash, this.xkey, result.id, from, contact.peerId, expiresAt),
-        ...(declared ? { limits: declared } : {}),
-      }
-      const verdict = await link.gate.egress(
-        { ...message, to: "topic/", reply_to: null },
-        { side: "egress", account: link.self.handle, peer: contact.peerHandle, peer_id: contact.peerId, sender: from, topic: true },
-      )
-      if (verdict.verdict === "redact") message = { ...message, body: verdict.body }
-      else if (verdict.verdict !== "pass") {
-        refuse()
-        continue
-      }
-      try {
-        this.xcounters.check(contact, sender.remote, bucket, result.thread)
-      } catch {
-        refuse()
-        continue
-      }
-      const refund = this.xcounters.sent(contact, sender.remote, bucket, result.thread)
-      try {
-        const delivered = await link.deliverTopic(contact, { topic: result.topic, endpoints, ...(muted?.length ? { probe: muted } : {}), message })
-        counts.reached += delivered.reached
-        counts.queued += delivered.queued
-        counts.refused += delivered.refused
-        if (Array.isArray(delivered.gone))
-          core.dropContactSubscribers(
-            result.topic,
-            account,
-            delivered.gone.filter((id) => endpoints.includes(id) || muted?.includes(id)),
-          )
-      } catch (error) {
-        if (!(error instanceof RelayError) || error.code === "unavailable") refund()
-        refuse()
+      done.reached += delivered.reached
+      done.queued += delivered.queued
+      done.refused += delivered.refused
+      const { gone } = delivered
+      if (Array.isArray(gone)) {
+        this.afterCommit(
+          "publish",
+          () =>
+            core.dropContactSubscribers(
+              result.topic,
+              group.account,
+              gone.filter((id) => group.endpoints.includes(id) || group.muted?.includes(id)),
+            ),
+          hold,
+        )
       }
     }
-    const done = { ...result, ...counts }
-    if (typeof send.client_id === "string") core.settlePublish(from, send.client_id, done)
+    const key = send.client_id
+    if (typeof key === "string") this.afterCommit("publish", () => core.settlePublish(from, key, done), hold)
     return done
+  }
+
+  private async publishContact(
+    sender: XEndpoint,
+    now: number,
+    result: Published,
+    send: SendParams,
+    { account, endpoints, muted }: NonNullable<Published["contacts"]>[number],
+  ): Promise<XTopicDelivered | undefined> {
+    const link = this.deps.crossAccount
+    if (!link?.deliverTopic) return
+    const contact = await link.contactByHandle(account)
+    if (!contact || contact.dir === "in" || !this.xcounters || !this.xkey) return
+    const bytes = new TextEncoder().encode(send.body).length
+    if (
+      !allowlisted(contact.allow, sender.machine, sender.handle, sender.depth) ||
+      bytes > XLIMITS.bodyBytes ||
+      send.data_class === "private" ||
+      result.hop > this.limits.hopMax
+    )
+      return
+    const own = `${link.self.handle}/${sender.machine}/${sender.handle || "me"}`
+    const expiresAt = now + (send.ttl_s ?? LIMITS.ttlDefaultS) * 1000
+    const bucket = `${account}|${result.topic}`
+    try {
+      this.xcounters.check(contact, sender.remote, bucket, result.thread)
+    } catch (error) {
+      if (!(error instanceof RelayError)) throw error
+      return
+    }
+    const declared = declaredLimits(contact.limits)
+    let message: XTopicDelivery["message"] = {
+      id: result.id,
+      from: {
+        account: link.self.handle,
+        address: own,
+        human: false,
+        auth: "contact",
+        rel: `contact:${link.self.handle}`,
+        machine: sender.machine,
+        harness: sender.harness,
+      },
+      body: send.body ?? "",
+      kind: send.kind ?? "message",
+      thread: result.thread,
+      hop: result.hop,
+      client_id: this.deps.hash(`${own}|${result.topic}|${result.id}|${contact.peerId}`),
+      created_at: now,
+      expires_at: expiresAt,
+      grant: replyGrant(this.deps.hash, this.xkey, result.id, sender.id, contact.peerId, expiresAt),
+      ...(declared ? { limits: declared } : {}),
+    }
+    const verdict = await link.gate.egress(
+      { ...message, to: "topic/", reply_to: null },
+      { side: "egress", account: link.self.handle, peer: contact.peerHandle, peer_id: contact.peerId, sender: sender.id, topic: true },
+    )
+    if (verdict.verdict === "redact") message = { ...message, body: verdict.body }
+    else if (verdict.verdict !== "pass") return
+    try {
+      this.xcounters.check(contact, sender.remote, bucket, result.thread)
+    } catch (error) {
+      if (!(error instanceof RelayError)) throw error
+      return
+    }
+    const refund = this.xcounters.sent(contact, sender.remote, bucket, result.thread)
+    try {
+      return await link.deliverTopic(contact, { topic: result.topic, endpoints, ...(muted?.length ? { probe: muted } : {}), message })
+    } catch (error) {
+      if (!(error instanceof RelayError) || error.code === "unavailable") refund()
+      throw error
+    }
   }
 
   /** one publish from a contact's topic to subscribers of this account (the host's internal route, never a client) */
@@ -2460,24 +2512,12 @@ export class RelayHub {
         counts.reached++
         continue
       }
-      core.observe(id)
-      this.stash(stored)
-      let pushed = false
-      for (const socket of this.deps.sockets()) {
-        if (socket.conn.role !== "bridge" || !socket.conn.subscribed || socket.conn.machine !== ok.target.machine || this.gone.has(socket.conn.id)) continue
-        this.write(socket, { jsonrpc: "2.0", method: "deliver", params: { seq, endpoint: ok.target.remote, message: envelope } })
-        pushed = true
-      }
-      if (!pushed && this.wakeOptions.crossAccount) {
-        const call = this.wakeCall(ok.target.machine)
-        this.machineWake(ok.target.machine, id, envelope, fromAccountId)
-        if (this.wakeCall(ok.target.machine) !== call) this.wakeCounted(fromAccountId, seq, this.now())
-      }
-      this.wake(id)
-      if (pushed) counts.reached++
+      this.afterCommit("xtopicDeliver", () => this.stash(stored))
+      this.afterCommit("xtopicDeliver", () => core.observe(id))
+      if (this.pushContact((notify) => this.afterCommit("xtopicDeliver", notify), fromAccountId, ok.target, seq, envelope)) counts.reached++
       else counts.queued++
     }
-    this.surface()
+    this.afterCommit("xtopicDeliver", () => this.surface())
     return { ...counts, ...(gone.length ? { gone } : {}) }
   }
 
@@ -2563,79 +2603,67 @@ export class RelayHub {
 
   // judge
 
-  /** the judge, made on first use once configured; null when it is not */
-  private judgeGate(): JudgeGate | null {
-    if (!this.judgeConfig) return null
-    if (this.gate) return this.gate
+  private judgeGate(clientId?: unknown): JudgeGate | null {
+    return this.judgeConfig || typeof clientId === "string" ? this.reviewGate() : null
+  }
+
+  private reviewGate(): JudgeGate | null {
+    if (this.gate !== undefined) return this.gate
+    if (!this.judgeConfig && !one(this.deps.sql, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'judge_holds'")) {
+      this.gate = null
+      return null
+    }
     const hub = this
-    const { policy, options } = this.judgeConfig
+    const options = this.judgeConfig?.options
     const gate = new JudgeGate({
       sql: this.deps.sql,
       get core() {
         return hub.relay
       },
       now: this.now,
-      env: options.env,
-      client: options.client,
+      env: options?.env ?? {},
+      client: options?.client,
       limits: {
         endpointPerMinute: this.limits.pairPerMinute,
         endpointPerHour: this.limits.pairPerHour,
         treePerMinute: this.limits.treePerMinute,
         treePerHour: this.limits.treePerHour,
-        ...options.limits,
+        ...options?.limits,
       },
       log: (line) => this.deps.log?.("relay_judge", { account: this.account, line }),
       wake: (endpoint) => this.wake(endpoint),
-      notice: (endpoint, text) => this.xnotice(endpoint, text),
+      notice: (endpoint, text, hold) => this.xnotice(endpoint, text, hold),
+      afterRelease: (notify, hold) => this.afterCommit("holdRelease", notify, hold),
       within: (origin, fn) => this.relay.within(origin.machine ?? null, fn),
       expired: (id) => this.objHoldDropped(id),
     })
-    gate.configure(policy)
+    gate.configure(this.judgeConfig?.policy)
     this.gate = gate
     return gate
   }
 
   private judged(): JudgeGate {
-    const gate = this.judgeGate()
+    const gate = this.reviewGate()
     if (!gate) throw new RelayError("not_found", "this relay has no judge")
     return gate
   }
 
-  /** a send of this account as it runs unjudged: room for the body, the core send on the sender's machine, then push */
   private deliverOn(machine: string | null, from: string, send: SendParams, origin: Origin): SendResult {
     const core = this.relay
-    const bytes = this.room(from, send.body)
-    const result = core.within(machine, () => core.send(from, send, origin.obj ? { ...origin, objectives: true } : origin))
-    if (!result.duplicate) {
-      this.stash(bytes)
-      notifyAfterSend(!!origin.obj?.comment, this.logAskError, () => this.delivered(from, result, send.kind ?? "message"))
-    }
-    return result
+    return this.storeMessage(from, send, origin.obj?.comment ? "obj_ask" : "send", origin.release?.id, () =>
+      core.within(machine, () => core.send(from, send, origin.obj ? { ...origin, objectives: true } : origin)),
+    )
   }
-
-  private readonly logAskError = (error: string) => this.deps.log?.("relay_internal_error", { account: this.account, method: "obj_ask", error })
 
   private readonly deliverJudged: Deliver = async (from, send, { machine, ...origin }) =>
     isTopicAddress(send.to)
-      ? ((await this.publishContacts(from, this.publishOn(machine ?? null, from, send, origin), send)) as unknown as SendResult)
+      ? ((await this.publishContacts(from, this.publishOn(machine ?? null, from, send, origin), send, origin.release?.id)) as unknown as SendResult)
       : this.deliverOn(machine ?? null, from, send, origin)
 
   /** a publish to a topic of this account: one stored message, a delivery to each subscriber routed to its machine */
-  private publishOn(
-    machine: string | null,
-    from: string,
-    send: SendParams,
-    origin: { tty?: boolean; unverified?: boolean },
-    admit?: (to: string) => boolean,
-  ): Published {
+  private publishOn(machine: string | null, from: string, send: SendParams, origin: Origin, admit?: (to: string) => boolean): Published {
     const core = this.relay
-    const bytes = this.room(from, send.body)
-    const result = core.within(machine, () => core.publish(from, send, origin, admit))
-    if (!result.duplicate) {
-      this.stash(bytes)
-      this.delivered(from, result as unknown as SendResult, send.kind ?? "message")
-    }
-    return result
+    return this.storeMessage(from, send, "publish", origin.release?.id, () => core.within(machine, () => core.publish(from, send, origin, admit)))
   }
 
   /** an account member as an objectives caller (SPEC 21.1): owners and admins are stewards; a scoped session only reads */
@@ -2736,7 +2764,8 @@ export class RelayHub {
         core.objectives.idemStore(caller.principal, params.client_id, method === "obj_ask" && result.error === "unavailable" ? null : result)
       }
     }
-    notifyAfterSend(method === "obj_ask" && typeof result.message === "string", this.logAskError, () => this.objFlush())
+    if (method === "obj_ask" && typeof result.message === "string") this.afterCommit(method, () => this.objFlush())
+    else this.objFlush()
     if (caller.kind === "member" && (method === "obj_inbox_mark" || method === "obj_batch")) {
       try {
         this.deps.objDashboard?.(
@@ -3411,7 +3440,7 @@ export class RelayHub {
         const { topic, ...rest } = params
         const send = { ...(rest as unknown as Omit<SendParams, "to">), to: String(topic) } as SendParams
         const at = { ...origin, ...(row.kind === "human" && origin.tty !== true ? { unverified: true } : {}) }
-        const gate = this.judgeGate()
+        const gate = this.judgeGate(send.client_id)
         if (!gate) return publishWire(await this.publishContacts(me, this.publishOn(machine, me, send, at), send), String(topic))
         const audience = core.within(machine, () => core.topicAudience(me, topic, at.unverified === true))
         const judged: Deliver = async (from, sent, at) =>
@@ -3428,7 +3457,7 @@ export class RelayHub {
 
   // push and wait
 
-  private delivered(from: string, result: SendResult, kind: string): void {
+  private delivered(from: string, result: SendResult | Published, kind: string): void {
     const core = this.relay
     core.observe(from)
     for (const delivery of result.deliveries) core.observe(delivery.endpoint)
@@ -3492,11 +3521,25 @@ export class RelayHub {
     return recorded
   }
 
-  /** the body's bytes when the account can hold them; refuses a send past the `storedBytes` limit */
-  private room(sender: string, body: unknown): number {
-    if (typeof body !== "string") return 0
-    const bytes = new TextEncoder().encode(body).length
+  private storeMessage<T extends SendResult | Published>(sender: string, send: SendParams, method: string, hold: string | undefined, commit: () => T): T {
+    const bytes = typeof send.body === "string" ? new TextEncoder().encode(send.body).length : 0
     const cap = this.limits.storedBytes
+    if (send.client_id && (this.stored === null || this.stored + bytes > cap)) {
+      const key = cleanText(send.client_id, "client_id", 128)
+      const now = this.now()
+      // Core checks the payload and resolves duplicate releases. Use one instant so the key cannot expire between checks.
+      if (
+        key &&
+        one(this.deps.sql, "SELECT 1 FROM idempotency WHERE from_ep = ? AND client_id = ? AND created_at >= ?", sender, key, now - LIMITS.idempotencyS * 1000)
+      ) {
+        this.retryAt = now
+        try {
+          return commit()
+        } finally {
+          this.retryAt = null
+        }
+      }
+    }
     if (this.storedNow() + bytes > cap) {
       this.relay.record("refuse", sender, null, { code: "too_large" })
       throw new RelayError(
@@ -3504,7 +3547,34 @@ export class RelayHub {
         `the account relay holds its cap of ${cap} bytes of message bodies; ack or let messages expire, or release a machine with ${CLI_NAME} machines rm`,
       )
     }
-    return bytes
+    const result = commit()
+    if (!result.duplicate) {
+      this.afterCommit(method, () => this.stash(bytes), hold)
+      this.afterCommit(method, () => this.delivered(sender, result, send.kind ?? "message"), hold)
+    }
+    return result
+  }
+
+  private afterCommit<T>(method: string, notify: () => Promise<T>, hold?: string): Promise<T | undefined> | undefined
+  private afterCommit<T>(method: string, notify: () => T, hold?: string): T | undefined
+  private afterCommit<T>(method: string, notify: () => T | Promise<T>, hold?: string): T | Promise<T | undefined> | undefined {
+    try {
+      const result = notify()
+      return result instanceof Promise ? result.catch((error) => this.logAfterCommit(method, error, hold)) : result
+    } catch (error) {
+      return this.logAfterCommit(method, error, hold)
+    }
+  }
+
+  private logAfterCommit(method: string, error: unknown, hold?: string): undefined {
+    try {
+      this.deps.log?.("relay_after_commit_error", {
+        account: this.account,
+        method,
+        ...(hold ? { hold } : {}),
+        error: error instanceof Error ? error.name : "error",
+      })
+    } catch {}
   }
 
   /** bytes of message bodies held, and of the messages from other accounts */
@@ -4433,7 +4503,7 @@ export class RelayHub {
    * duplicate. Ingress runs xreceive again
    */
   async xrelease(hold: XRelease): Promise<SendResult | XDelivered> {
-    if (hold.side === "ingress") return this.xreceive(hold.from_account, hold.message, true)
+    if (hold.side === "ingress") return this.xreceive(hold.from_account, hold.message, true, hold.hold_id)
     const msg = hold.message
     const left = Math.ceil((msg.expires_at - this.now()) / 1000)
     if (left < 1) throw new RelayError("invalid_params", "the held message expired")
@@ -4446,13 +4516,14 @@ export class RelayHub {
       ttl_s: Math.min(left, LIMITS.ttlMaxS),
     }
     const result = await this.xsend(hold.sender, send, { tty: msg.from.human, hop: msg.hop, judged: true, clientId: msg.client_id, id: hold.hold_id })
-    this.surface()
+    this.afterCommit("xsend", () => this.surface(), hold.hold_id)
     return result
   }
 
   /** a status message from the relay to one of this account's endpoints (a held message's sender), pushed to its bridge */
-  xnotice(endpoint: string, text: string): void {
-    this.route(this.relay.judgeNoticeTo(endpoint, text), endpoint)
+  xnotice(endpoint: string, text: string, hold?: string): void {
+    const seq = this.relay.judgeNoticeTo(endpoint, text)
+    this.afterCommit("judge_notice", () => this.route(seq, endpoint), hold)
   }
 }
 

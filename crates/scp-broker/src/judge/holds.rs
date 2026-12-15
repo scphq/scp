@@ -1,6 +1,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::core::{Core, integer, now_ms, text, timestamp};
+use crate::objectives::ProviderAsk;
 use crate::proto::RpcError;
 use crate::scrub::strip_control;
 use crate::state::ConnectionId;
@@ -129,28 +130,52 @@ impl Core {
             redactions = Some(json!({"n":applied.n,"kinds":applied.kinds}));
         }
         let origin = stored(row, "origin")?;
+        let mut reviewer = None;
         let delivery = async {
-            let kept = if origin["objectives"] == true {
+            let external = self.obj.external.clone();
+            let kept = if origin["objectives"] != true {
+                None
+            } else if external.is_some() && origin["obj"]["comment"].is_string() {
+                Some(origin["obj"].clone())
+            } else {
                 Some(self.obj_held(id).await?)
+            };
+            let ask = if let (Some(provider), Some(tag)) = (&external, &kept)
+                && sent.get("kind").and_then(Value::as_str) == Some("request")
+                && !tag["chat"].is_string()
+            {
+                let by = self
+                    .address_of(self.connection(conn)?.endpoint.as_deref().unwrap_or(""))
+                    .await?;
+                Some(ProviderAsk::release(
+                    provider,
+                    tag,
+                    row,
+                    reviewer.insert(by),
+                ))
             } else {
                 None
             };
-            self.send_message(
-                from,
-                &sent,
-                crate::messages::Origin {
-                    tty: origin["tty"].as_bool(),
-                    unverified: origin["unverified"] == true,
-                    link: origin["link"].as_str().map(|_| "session"),
-                    objectives: kept.is_some(),
-                    obj_tag: kept.as_ref().map(|k| (k["via"].as_str(), &k["obj"])),
-                    ..crate::messages::Origin::default()
-                },
-            )
-            .await
+            let result = self
+                .send_message(
+                    from,
+                    &sent,
+                    crate::messages::Origin {
+                        tty: origin["tty"].as_bool(),
+                        unverified: origin["unverified"] == true,
+                        link: origin["link"].as_str().map(|_| "session"),
+                        objectives: kept.is_some(),
+                        obj_tag: kept.as_ref().map(|k| (k["via"].as_str(), &k["obj"])),
+                        provider_ask: ask.as_ref(),
+                        ..crate::messages::Origin::default()
+                    },
+                )
+                .await?;
+            let registered = ask.is_some_and(|ask| ask.registered());
+            Ok::<_, RpcError>((result, registered, kept))
         }
         .await;
-        let mut result = match delivery {
+        let (mut result, registered, kept) = match delivery {
             Ok(result) => result,
             Err(error) => {
                 self.store
@@ -165,30 +190,54 @@ impl Core {
         if let Some(redactions) = &redactions {
             result["redacted"] = redactions.clone();
         }
-        self.judge_remember(
-            from,
-            &original,
-            &result,
-            &crate::messages::Origin::default(),
-        )
-        .await?;
-        let by = self
-            .address_of(self.connection(conn)?.endpoint.as_deref().unwrap_or(""))
-            .await?;
-        let mut detail = stored_detail(row)?;
-        detail["by"] = json!(by);
-        detail["action"] = json!(if redactions.is_some() {
-            "release_redacted"
-        } else {
-            "release"
-        });
-        if let Some(redactions) = redactions {
-            detail["redacted"] = redactions;
+        let bookkeeping = async {
+            self.judge_remember(from, &original, &result, &crate::messages::Origin::default())
+                .await?;
+            let by = match reviewer {
+                Some(by) => by,
+                None => {
+                    self.address_of(self.connection(conn)?.endpoint.as_deref().unwrap_or(""))
+                        .await?
+                }
+            };
+            let mut detail = stored_detail(row)?;
+            detail["by"] = json!(by);
+            detail["action"] = json!(if redactions.is_some() {
+                "release_redacted"
+            } else {
+                "release"
+            });
+            if let Some(redactions) = redactions {
+                detail["redacted"] = redactions;
+            }
+            if !registered {
+                self.resolve_hold(row, "released", Some(&by)).await?;
+            }
+            self.audit("judge_override", Some(from), Some(id), detail)
+                .await?;
+            let how = if redacted { " with redactions" } else { "" };
+            let message = result["id"].as_str().unwrap_or("");
+            self.judge_notice(
+                from,
+                &format!("relay: your message held for review as {id} was released by your human{how} and delivered as {message}"),
+            )
+            .await
         }
-        self.resolve_hold(row, "released", Some(&by)).await?;
-        self.audit("judge_override", Some(from), Some(id), detail)
-            .await?;
-        self.judge_notice(from,&format!("relay: your message held for review as {id} was released by your human{} and delivered as {}",if redacted {" with redactions"} else {""},result["id"].as_str().unwrap_or(""))).await?;
+        .await;
+        if registered {
+            if let Err(error) = bookkeeping {
+                tracing::warn!(%error, "objectives: released ask bookkeeping failed");
+            }
+            if let Some(external) = &self.obj.external {
+                external.wake_jobs(self.obj.core());
+            }
+            Box::pin(self.obj_flush()).await;
+        } else {
+            bookkeeping?;
+            if let Some(tag) = kept {
+                Box::pin(self.obj_hold_released(id, &tag, &result)).await?;
+            }
+        }
         Ok(result)
     }
 
@@ -209,7 +258,12 @@ impl Core {
         )
     }
 
-    async fn resolve_hold(&self, row: &Row, state: &str, by: Option<&str>) -> Result<(), RpcError> {
+    pub(crate) async fn resolve_hold(
+        &self,
+        row: &Row,
+        state: &str,
+        by: Option<&str>,
+    ) -> Result<(), RpcError> {
         let mut params = stored(row, "params")?;
         let body = params
             .as_object_mut()

@@ -3,16 +3,15 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { dirname, join } from "node:path"
 import pkg from "../package.json" with { type: "json" }
 import { TOOLS } from "@scp-dev/mcp"
-import { agyRules } from "./setup"
+import { agyRules, SETUP_HARNESSES, whichOnPath } from "./setup"
 import { OTHER_RULES, SPAWN_RULES, UNREADABLE } from "./testing/agy"
-import { swarmBinary } from "./test-setup"
+import { harnessPath, swarmBinary } from "./test-setup"
 
 setDefaultTimeout(180_000)
 
 const entry = join(import.meta.dir, "cli.ts")
 const fake = join(import.meta.dir, "setup-fake-harness.ts")
 const MARKERS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_|OPENCODE|GROK_|MUSE_|KIMI_|CODEX_|SCP_)/
-const HARNESSES = ["claude", "codex", "opencode", "grok", "muse", "agy", "kimi"]
 const root = mkdtempSync(join(process.env.HOME!, "setup-native-"))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 
@@ -33,7 +32,7 @@ const HELP = '#!/bin/sh\nprintf "  swarm mcp [--as NAME]\\n  swarm hook <harness
 
 let homes = 0
 /** a scratch home with `installed` harness stand-ins, a `swarm` on its PATH and a work directory */
-function home(installed: string[] = HARNESSES, cli: string | undefined = HELP) {
+function home(installed: readonly string[] = SETUP_HARNESSES, cli: string | undefined = HELP) {
   const dir = join(root, `home-${homes++}`)
   mkdirSync(join(dir, "work", ".git"), { recursive: true })
   for (const name of installed) stub(dir, name)
@@ -41,6 +40,18 @@ function home(installed: string[] = HARNESSES, cli: string | undefined = HELP) {
   if (cli !== undefined) put(join(dir, "bin", "swarm"), cli, 0o755)
   return dir
 }
+
+test("setup and up find only the harnesses installed in the scratch bin", () => {
+  const dir = home([])
+  const bin = join(dir, "bin")
+  const env = { PATH: harnessPath(bin) }
+  for (const name of [...SETUP_HARNESSES, "t3", "pi"]) {
+    const found = whichOnPath(name, env)
+    if (found) throw new Error(`Unexpected ${name} on the test PATH: ${found}`)
+    stub(dir, name)
+    expect(whichOnPath(name, env)).toBe(join(bin, name))
+  }
+})
 
 /** `swarm <args>` on the TypeScript CLI or on the native binary, in identical environments */
 function swarm(engine: Engine, dir: string, args: string[], vars: Vars = {}) {
@@ -57,7 +68,7 @@ function swarm(engine: Engine, dir: string, args: string[], vars: Vars = {}) {
     SCP_DIR: join(dir, ".scp"),
     SCP_HOOK_BIN: join(dir, "no-such-hook"),
     SCP_NATIVE: "0",
-    PATH: `${join(dir, "bin")}:/usr/bin:/bin`,
+    PATH: harnessPath(join(dir, "bin")),
     ...vars,
   })
   for (const [key, value] of Object.entries(vars)) if (value === "<unset>") delete env[key]
@@ -109,7 +120,7 @@ type Step = string[] | { args: string[]; vars?: Vars; engine?: Engine }
 const plain = (text: string) =>
   text
     .replace(/added, is unreadable \((?!it has|it is not|its added).*\); fix/g, "added, is unreadable (<parse error>); fix")
-    .replace(/is unreadable \((?!its hooks|it has|it is not)[\s\S]*?\)(; fix it or rerun after|$)/gm, "is unreadable (<parse error>)$1")
+    .replace(/is unreadable \((?!its hooks|it has|it is not|duplicate key )[\s\S]*?\)(; fix it or rerun after|$)/gm, "is unreadable (<parse error>)$1")
     .replace(/(\.mcp\.json|settings\.json|config\.toml): [^\n]*JSON[^\n]*/g, "$1: <parse error>")
 
 /** the same steps on both engines from the same start: output, exit codes and files after each step are equal */
@@ -233,7 +244,7 @@ describe.skipIf(noBinary)("setup, TypeScript against native", () => {
   })
 
   test("each harness alone, and the flags of a run", () => {
-    for (const harness of HARNESSES)
+    for (const harness of SETUP_HARNESSES)
       same(lived, [
         ["setup", "--harness", harness, "--write"],
         ["setup", "--harness", harness, "--undo", "--write"],
@@ -344,7 +355,7 @@ describe.skipIf(noBinary)("setup, TypeScript against native", () => {
     }
     same(script, [{ args: ["setup"] }, { args: ["setup", "--write", "--no-hooks"] }])
     const runs = (["ts", "native"] as const).map((engine) => {
-      const dir = home(HARNESSES, undefined)
+      const dir = home(SETUP_HARNESSES, undefined)
       const bin = join(dir, "bin", "swarm-alt")
       put(bin, HELP, 0o755)
       return [
@@ -435,7 +446,7 @@ describe.skipIf(noBinary)("setup across engines", () => {
       expect(swarm(first, dir, ["setup", "--write"]).code).toBe(0)
       const manifest = JSON.parse(readFileSync(join(dir, ".config", "scp", "setup.json"), "utf8")) as { added: { kind: string }[] }
       expect(manifest.added.map((item) => item.kind)).toContain("rules")
-      for (const harness of HARNESSES) expect(swarm(second, dir, ["setup", "--undo", "--write", "--harness", harness]).code).toBe(0)
+      for (const harness of SETUP_HARNESSES) expect(swarm(second, dir, ["setup", "--undo", "--write", "--harness", harness]).code).toBe(0)
       expect(existsSync(join(dir, ".config", "scp", "setup.json"))).toBe(false)
     }
   })
@@ -502,6 +513,22 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
       return result
     })
     expect(runs[1]).toEqual(runs[0]!)
+  })
+
+  test("Codex keeps unknown events through setup and undo", () => {
+    const original = `${JSON.stringify({ hooks: { ["__proto__"]: { a: 1 } } }, null, 2)}\n`
+    const steps = same(
+      (dir) => put(join(dir, SETTINGS.codex), original),
+      [
+        ["setup", "--harness", "codex", "--write"],
+        ["setup", "--harness", "codex", "--undo", "--write"],
+      ],
+    )
+    for (const step of steps) {
+      expect(step.code).toBe(0)
+      expect(step.files[SETTINGS.codex]).toContain('"__proto__": {')
+    }
+    expect(steps[1]!.files[SETTINGS.codex]).toEndWith(original)
   })
 
   test("what JSON.parse refuses is left alone with the same line", () => {
@@ -581,7 +608,7 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
     ])
       same(agyHome(allow, owned), agySteps)
     same(agyHome(["mcp(scp/relay_send)", spawn, "mcp(scp/relay_group)"]), agySteps)
-    const noAgy = { installed: HARNESSES.filter((harness) => harness !== "agy") }
+    const noAgy = { installed: SETUP_HARNESSES.filter((harness) => harness !== "agy") }
     same(agyHome(["mcp(scp/relay_send)", spawn], owned), agySteps, noAgy)
     same(agyHome(["mcp(scp/relay_send)", spawn]), agySteps, noAgy)
     for (const bytes of [Buffer.from("{x"), ...Object.values(UNREADABLE)])
@@ -799,8 +826,8 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
     ])
     same(nothing, [
       ["setup", "--write"],
-      { args: ["setup", "--undo"], vars: { PATH: "/usr/bin:/bin" } },
-      { args: ["setup", "--undo", "--write"], vars: { PATH: "/usr/bin:/bin" } },
+      { args: ["setup", "--undo"], vars: { PATH: harnessPath() } },
+      { args: ["setup", "--undo", "--write"], vars: { PATH: harnessPath() } },
     ])
   })
 
@@ -873,6 +900,29 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
     same(shadowed, [["setup"]])
   })
 
+  test("both engines refuse lossy Codex hook edits in setup and install", () => {
+    const install = ["hooks", "install", "--harness", "codex", "--scope", "user"]
+    const setup = ["setup", "--harness", "codex"]
+    for (const [text, reason] of [
+      ['{"keep":"\\uD800"}', "lone surrogate"],
+      ['{"keep":"\xff"}', "not valid UTF-8"],
+    ] as const) {
+      const steps = same(
+        (dir) => put(join(dir, SETTINGS.codex), Buffer.from(text, "latin1")),
+        [install, [...install, "--write"], setup, [...setup, "--write"]],
+        { installed: ["codex"] },
+      )
+      expect(steps.map((step) => step.code)).toEqual([0, 125, 0, 1])
+      expect(steps[0]!.stdout).not.toContain("# --write:")
+      expect(steps[1]!.stderr).toContain(reason)
+      for (const step of steps.slice(2)) expect(step.stdout).toContain(reason)
+      for (const step of steps) {
+        expect(step.files[SETTINGS.codex]).toBe(`644 ${text}`)
+        expect(Object.keys(step.files).some((file) => file.startsWith(`${SETTINGS.codex}.bak`))).toBe(false)
+      }
+    }
+  })
+
   test("what would not survive a rewrite is refused by the native engine, and the file stays as it was", () => {
     const refused = (file: string, text: string | Buffer, harness: string, word: string) => {
       const dir = home()
@@ -890,7 +940,6 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
     const lone = '{"keep": "\\ud800"}'
     for (const [harness, file] of [
       ["claude", SETTINGS.claude],
-      ["codex", SETTINGS.codex],
       ["agy", SETTINGS.agy],
       ["agy", SETTINGS.rules],
       ["muse", SETTINGS.muse],
@@ -941,7 +990,6 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
       expect(readFileSync(join(registered, ".fake-calls"), "utf8")).not.toContain('"plugins","remove"')
     }
     refused(SETTINGS.claude, '{"hooks": {"__proto__": [{"hooks": [{"command": "mine"}]}]}}', "claude", "__proto__")
-    refused(SETTINGS.codex, '{"hooks": {"__proto__": {"a": 1}}}', "codex", "__proto__")
     refused(".claude.json", '{"mcpServers": {"scp": {"command": "x", "env": {"A": "\\ud800"}}}}', "claude", "lone surrogate")
     refused(".gemini/config/mcp_config.json", '{"mcpServers": {"scp": {"command": "x", "env": {"A": "\\ud800"}}}}', "agy", "lone surrogate")
     const elsewhere = same(
@@ -1038,7 +1086,7 @@ describe.skipIf(noBinary)("setup claude-desktop and --cowork, TypeScript against
       return [steps, files(dir)]
     })
     expect(direct[1]).toEqual(direct[0]!)
-    const noCli = (["ts", "native"] as const).map((engine) => swarm(engine, home(HARNESSES, undefined), ["setup", "claude-desktop"]))
+    const noCli = (["ts", "native"] as const).map((engine) => swarm(engine, home(SETUP_HARNESSES, undefined), ["setup", "claude-desktop"]))
     expect(noCli[1]).toEqual(noCli[0]!)
   })
 
@@ -1087,7 +1135,7 @@ describe.skipIf(noBinary)("setup through the router", () => {
         XDG_CONFIG_HOME: join(dir, ".config"),
         SCP_DIR: join(dir, ".scp"),
         CODEX_HOME: join(dir, ".codex"),
-        PATH: `${join(dir, "bin")}:/usr/bin:/bin`,
+        PATH: harnessPath(join(dir, "bin")),
         SCP_HOOK_BIN: join(dir, "none"),
         ...env,
       })

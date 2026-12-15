@@ -193,7 +193,7 @@ describe("a subagent's shell", () => {
     const context = JSON.parse(intro.out).hookSpecificOutput.additionalContext as string
     expect(context).toContain("you are a subagent with your own relay address local/orch-gp-a266;")
     expect(context).toContain(
-      "Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait for one, keep running with swarm --as orch-gp-a266 inbox --wait <seconds>.",
+      "Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait here, run swarm --as orch-gp-a266 inbox --wait 50 (max 50 seconds per call). If it returns empty and you still need to wait, run it again.",
     )
     const { out, code } = await session.shell(`${quoted(SELF)} --as orch-gp-a266 spawn --name sub-sol -- sh -c 'echo the-result'`)
     expect(code).toBe(0)

@@ -5,29 +5,17 @@ use scp_broker::{
     core::Core,
     paths::Paths,
     proto::Limits,
-    store::{SqlValue, Storage, schema::migrate, sqlite::SqliteStore},
+    store::{SqlValue, sqlite::SqliteStore},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 async fn fixture() -> (Core, std::path::PathBuf) {
-    fixture_with_schema(None).await
-}
-
-async fn fixture_with_schema(setup: Option<&str>) -> (Core, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("scp-identity-{:032x}", rand::random::<u128>()));
     tokio::fs::create_dir(&dir)
         .await
         .expect("temporary directory");
     let paths = Paths::new(dir.clone());
-    if let Some(setup) = setup {
-        let store = SqliteStore::open(&paths.database).expect("seed store");
-        migrate(&store, scp_broker::core::now_ms())
-            .await
-            .expect("base schema");
-        store.all(setup, &[]).await.expect("shared schema");
-        store.close().await.expect("close seed store");
-    }
     let core = Core::new(
         Arc::new(SqliteStore::open(&paths.database).expect("store")),
         Limits::default(),
@@ -1229,6 +1217,85 @@ async fn subagent_claim_clears_only_duplicate_live_bindings() {
     assert_eq!(text(&child, "session_key"), None);
     assert_eq!(text(&other, "session"), None);
     assert_eq!(text(&other, "session_key"), Some("sub:child:root-key"));
+    drop(core);
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn subagent_offer_requires_done_and_a_waker_of_the_current_root() {
+    let (mut core, dir) = fixture().await;
+    let mut claim = json!({
+        "handle":"root", "harness":"codex", "session":"λ".repeat(124), "process":process()
+    });
+    let (root, owner) = hello(&mut core, json!({"claim":claim})).await;
+    let (other, same) = hello(
+        &mut core,
+        json!({"claim":{"handle":"root","exact":true,"lineage":[process()]},"self":[process()]}),
+    )
+    .await;
+    assert_eq!(owner["endpoint"]["id"], same["endpoint"]["id"]);
+    let (peer, _) = hello(&mut core, json!({"claim":{"handle":"peer"}})).await;
+    for conn in [root, peer] {
+        call(&mut core, conn, "wake", json!({"via":"channels"})).await;
+    }
+    claim["subagent"] = json!({"id":"child-1234"});
+    let (hook, child) = hello(&mut core, json!({"transient":true,"claim":claim})).await;
+    let address = &child["endpoint"]["address"];
+    call(&mut core, hook, "status", json!({"state":"working"})).await;
+    let sent = call(
+        &mut core,
+        root,
+        "send",
+        json!({"to":address,"body":"follow up"}),
+    )
+    .await;
+    let offer = json!({"offer":true});
+    assert_eq!(
+        call(&mut core, root, "inbox", offer.clone()).await["messages"],
+        json!([])
+    );
+    call(&mut core, hook, "status", json!({"state":"done"})).await;
+    for conn in [other, peer] {
+        assert_eq!(
+            call(&mut core, conn, "inbox", offer.clone()).await["messages"],
+            json!([])
+        );
+    }
+    assert_eq!(
+        call(&mut core, root, "inbox", json!({})).await["messages"],
+        json!([])
+    );
+    let page = call(&mut core, root, "inbox", offer.clone()).await;
+    let message = &page["messages"][0];
+    assert_eq!(message["id"], sent["id"]);
+    assert_eq!(
+        message["for"],
+        json!({"address":address,"subagent":"child-1234"})
+    );
+    assert!(message.get("relation").is_none());
+    let seqs = json!([message["seq"]]);
+    let shown = call(
+        &mut core,
+        root,
+        "injected",
+        json!({"seqs":seqs,"hold":page["hold"]}),
+    )
+    .await;
+    assert_eq!(shown["injected"], 1);
+    core.store
+        .all("UPDATE deliveries SET offered_until = 0", &[])
+        .await
+        .expect("expire hold");
+    let again = call(&mut core, root, "inbox", offer).await;
+    assert_eq!(again["messages"], json!([]));
+    assert_eq!(again["hold"], Value::Null);
+    assert_eq!(
+        call(&mut core, root, "ack", json!({"seqs":seqs})).await["acked"],
+        0
+    );
+    let resumed = call(&mut core, hook, "inject", json!({})).await;
+    assert_eq!(resumed["unread"], 1);
+    assert_eq!(resumed["messages"], json!([]));
     drop(core);
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
 }
@@ -3022,18 +3089,18 @@ async fn shared_provider_and_bridge_bindings_keep_the_pair_split_until_settled()
             "UPDATE endpoints SET obj_spend = NULL",
         ),
         (
-            Some("ALTER TABLE endpoints ADD COLUMN obj_provider TEXT"),
+            None,
             r#"UPDATE endpoints SET obj_provider = '{"op_id":"op_1"}' WHERE id = 'b'"#,
             "UPDATE endpoints SET obj_provider = NULL",
         ),
         (
-            Some("ALTER TABLE endpoints ADD COLUMN obj_provider TEXT"),
+            None,
             r#"UPDATE endpoints SET objective = '{"item":"obj_1","short_id":"W-1","address":"local/work/W-1"}',
                obj_provider = '{"op_id":"op_1","target":"desk","home":"work","holder":"worker"}' WHERE id = 'b'"#,
             "UPDATE endpoints SET objective = NULL",
         ),
         (
-            Some("ALTER TABLE grants ADD COLUMN obj_provider TEXT"),
+            None,
             "INSERT INTO grants (token_hash, issuer, under, created_at, expires_at, obj_provider)
              VALUES ('hash', 'a', 'a', 1, 9000000000000, '{}')",
             "UPDATE grants SET expires_at = 1",
@@ -3073,7 +3140,10 @@ async fn shared_provider_and_bridge_bindings_keep_the_pair_split_until_settled()
             "DELETE FROM obj_host_state",
         ),
     ] {
-        let (mut core, dir) = fixture_with_schema(setup).await;
+        let (mut core, dir) = fixture().await;
+        if let Some(setup) = setup {
+            core.store.all(setup, &[]).await.expect("shared schema");
+        }
         let token = seed_split(&core).await;
         core.store.all(pending, &[]).await.expect("shared binding");
         let tool = assert_host_split(&mut core, &token).await;
@@ -3126,6 +3196,13 @@ async fn a_legacy_mapping_keeps_its_granter_split_before_the_first_retry() {
         json!({"name":"worker","objective":{"item":"local/work/W-1","kind":"issue"}}),
     )
     .await;
+    core.store
+        .all(
+            "UPDATE grants SET obj_provider = NULL WHERE issuer = 'a'",
+            &[],
+        )
+        .await
+        .expect("pre-upgrade grant");
     hello(
         &mut core,
         json!({"claim":{"handle":"worker","harness":"codex","grant":grant["token"]}}),

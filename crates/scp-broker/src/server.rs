@@ -236,7 +236,14 @@ impl Broker {
             bridge.stop();
         }
         match tokio::time::timeout(SHUTDOWN_WAIT / 3, self.core.lock()).await {
-            Ok(mut core) => core.state.closing = true,
+            Ok(mut core) => {
+                core.state.closing = true;
+                if let Some(external) = &core.obj.external {
+                    external
+                        .closing
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
             Err(_) => eprintln!(
                 "relay broker: the core stayed busy at shutdown ({}); stopping without it",
                 crate::core::last_taken()

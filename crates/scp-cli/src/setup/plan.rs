@@ -1,5 +1,6 @@
 //! What `swarm setup` would change: one step per mount, rule list and hooks file, each applied later against the file as it is then.
 
+use super::codex_hooks;
 use super::files::{
     Apply, Edit, WriteOptions, agy_settings, backup, edit_field, edit_parts, exists, file_mode,
     fs_error, json_edit, link_problem, read_json, read_text, remove_with_backup, unreadable_agy,
@@ -27,7 +28,7 @@ use scp_mcp::ps::{Env, basename, dirname, join};
 use scp_mcp::render::js_space;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 type Found = HashMap<&'static str, String>;
@@ -40,6 +41,7 @@ pub struct Step {
     pub label: &'static str,
     pub file: String,
     pub plan: Vec<String>,
+    pub after_write: Vec<String>,
     pub apply: Apply,
     pub manifest: Option<Change>,
     pub landed: Option<Landed>,
@@ -63,8 +65,7 @@ pub struct Plan {
     pub steps: Vec<Step>,
     pub lines: Vec<(&'static str, Line)>,
     pub problems: usize,
-    /// rules setup names but leaves alone
-    pub warnings: usize,
+    pub warnings: HashSet<&'static str>,
     pub from_up: bool,
     pub agy_removals: Vec<String>,
     pub hooks: HashMap<&'static str, HookTarget>,
@@ -85,9 +86,8 @@ impl Plan {
         self.note(harness, format!("! {}", text.as_ref()));
     }
 
-    /// a note for something setup leaves to the user: the run still exits zero
     fn warn(&mut self, harness: &'static str, text: impl AsRef<str>) {
-        self.warnings += 1;
+        self.warnings.insert(harness);
         self.note(harness, format!("! {}", text.as_ref()));
     }
 
@@ -355,6 +355,7 @@ pub fn plan_mount(
             label: "mcp",
             file: file.clone(),
             plan: lines,
+            after_write: Vec::new(),
             apply: Box::new(move || run_editing(&target, now_s, &env, &commands, &rollback)),
             manifest: manifest.clone(),
             landed: Some(Box::new(move || {
@@ -619,6 +620,7 @@ fn plan_json_mount(plan: &mut Plan, harness: &'static str, mount: &Mount, parts:
         label: "mcp",
         file: file.to_owned(),
         plan: vec![format!("{verb} in {file}"), detail],
+        after_write: Vec::new(),
         apply,
         manifest,
         landed: None,
@@ -1019,6 +1021,7 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
         label: "permissions",
         file,
         plan: lines,
+        after_write: Vec::new(),
         apply,
         manifest: Some(manifest),
         landed: None,
@@ -1026,7 +1029,7 @@ pub fn plan_agy_rules(plan: &mut Plan, ctx: &Ctx, mode: AgyRules) {
 }
 
 /// whether a hooks file holds stops while messages are unread
-fn holds_stops(kind: &str, target: &str) -> bool {
+fn holds_stops(kind: &str, target: &str, launch: &HookLaunch) -> bool {
     let held = || -> Option<bool> {
         let file = resolved(target).ok()?;
         if !exists(&file) {
@@ -1046,6 +1049,10 @@ fn holds_stops(kind: &str, target: &str) -> bool {
         }
         let config = Json::parse(text.as_bytes()).filter(is_object)?;
         Some(match kind {
+            "codex" => codex_hooks::commands(&config, &launcher_prefixes(launch))
+                .ok()?
+                .iter()
+                .any(|command| command.contains(&format!(" hook codex {BLOCK_STOP}"))),
             "muse" => config.compact().contains(BLOCK_STOP),
             "agy" => config
                 .get(AGY_HOOK_SET)
@@ -1080,6 +1087,11 @@ fn has_hooks(kind: &str, target: &str, launch: &HookLaunch) -> bool {
             "agy" => read_json(&file)
                 .ok()?
                 .is_some_and(|c| c.get(AGY_HOOK_SET).is_some()),
+            "codex" => {
+                let config = read_json(&file).ok().flatten()?;
+                let commands = codex_hooks::commands(&config, &launcher_prefixes(launch)).ok()?;
+                !commands.is_empty()
+            }
             _ => has_our_hooks(&file, &launcher_prefixes(launch)),
         })
     };
@@ -1153,6 +1165,86 @@ fn hooked(harness: &str) -> Option<&'static str> {
     HOOKED.iter().find(|kind| **kind == harness).copied()
 }
 
+enum CodexAction {
+    Install { block_stop: bool, held: String },
+    Undo(Change),
+}
+
+fn plan_codex_hooks(plan: &mut Plan, file: &str, ctx: &Ctx, action: CodexAction) {
+    let harness = "codex";
+    let block_stop = match &action {
+        CodexAction::Install { block_stop, .. } => Some(*block_stop),
+        CodexAction::Undo(_) => None,
+    };
+    let (snapshot, report) = match codex_hooks::read_setup(file, block_stop, &ctx.launch()) {
+        Ok(result) => result,
+        Err(error) => {
+            plan.problem(
+                harness,
+                format!("hooks: skipped, {file} is unreadable ({})", error.message()),
+            );
+            return;
+        }
+    };
+    let manual = report.manual();
+    let mut details = Vec::new();
+    for line in report.lines {
+        if line.manual {
+            plan.warn(harness, format!("hooks: {file}: {}", line.text));
+        } else {
+            details.push(line.text);
+        }
+    }
+    let (head, manifest) = match action {
+        CodexAction::Install { held, .. } => {
+            if report.replacement.is_none() {
+                if !manual {
+                    plan.note(harness, format!("hooks: up to date in {file}{held}"));
+                }
+                return;
+            }
+            let record = (!report.had_hooks).then(|| remember(added_item(harness, "hooks", file)));
+            (
+                format!("merge the {CLI_NAME} hooks into {file}{held}"),
+                record,
+            )
+        }
+        CodexAction::Undo(forget) => {
+            let head = if report.replacement.is_some() {
+                format!("remove the {CLI_NAME} hooks from {file}")
+            } else if manual {
+                return;
+            } else if snapshot.original.is_none() {
+                format!("forget {file}, which is gone")
+            } else {
+                format!("forget {file}, which has no {CLI_NAME} hooks left")
+            };
+            (head, (!manual).then_some(forget))
+        }
+    };
+    let mut lines = vec![head];
+    lines.extend(details);
+    lines.extend(report.review.iter().cloned());
+    let file = file.to_owned();
+    let now_s = ctx.now_s;
+    plan.add(Step {
+        harness,
+        label: "hooks",
+        file: file.clone(),
+        plan: lines,
+        after_write: report.review,
+        apply: Box::new(move || {
+            snapshot.check(&file, &resolved(&file)?, "setup")?;
+            match &report.replacement {
+                Some(next) => write_file(&file, next, now_s, hook_write()),
+                None => Ok(None),
+            }
+        }),
+        manifest,
+        landed: None,
+    });
+}
+
 pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(), String> {
     let (env, cwd, now_s) = (&ctx.env, ctx.cwd.as_str(), ctx.now_s);
     let kind = if harness == "grok" {
@@ -1171,8 +1263,6 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
         }
     };
     let file = hooks_target(kind, "user", env, cwd);
-    let had = holds_stops(kind, &file);
-    let block_stop = ctx.block_stop || had;
     let launch = HookLaunch {
         launcher: ctx
             .hook_launch
@@ -1180,6 +1270,8 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
             .filter(|_| kind == "claude" || kind == "codex"),
         native: ctx.native.clone(),
     };
+    let had = holds_stops(kind, &file, &launch);
+    let block_stop = ctx.block_stop || had;
     plan.hooks.insert(
         harness,
         HookTarget {
@@ -1199,10 +1291,7 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
             vec![hooks_target("codex", "project", env, cwd)]
         };
         for (at, other) in others.iter().enumerate() {
-            if !others[..at].contains(other)
-                && *other != file
-                && has_our_hooks(other, &launcher_prefixes(&launch))
-            {
+            if !others[..at].contains(other) && *other != file && has_hooks(kind, other, &launch) {
                 plan.note(
                     harness,
                     format!(
@@ -1219,6 +1308,17 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
     for client in gone_clients(kind, &resolved(&file)?) {
         plan.note(harness, format!("hooks: {}", gone_client_line(&client)));
     }
+    let held = if had && !ctx.block_stop {
+        format!(" (it keeps {BLOCK_STOP}, which the file has)")
+    } else if ctx.block_stop && !had {
+        format!(", with {BLOCK_STOP}")
+    } else {
+        String::new()
+    };
+    if kind == "codex" {
+        plan_codex_hooks(plan, &file, ctx, CodexAction::Install { block_stop, held });
+        return Ok(());
+    }
     let content = match desired_hooks(kind, &file, block_stop, &launch) {
         Ok(content) => content,
         Err(error) => {
@@ -1228,13 +1328,6 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
             );
             return Ok(());
         }
-    };
-    let held = if had && !ctx.block_stop {
-        format!(" (it keeps {BLOCK_STOP}, which the file has)")
-    } else if ctx.block_stop && !had {
-        format!(", with {BLOCK_STOP}")
-    } else {
-        String::new()
     };
     let manifest: Option<Change> = (!has_hooks(kind, &file, &ctx.launch()))
         .then(|| remember(added_item(harness, "hooks", &file)));
@@ -1319,6 +1412,7 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
             label: "hooks",
             file: file.clone(),
             plan: lines,
+            after_write: Vec::new(),
             apply: Box::new(move || {
                 let next = if install {
                     desired_hooks(kind, &target, block_stop, &launch)
@@ -1363,8 +1457,6 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
     };
     let why = if harness == "grok" {
         " (Grok runs the Claude Code hooks; claude is not installed)"
-    } else if kind == "codex" {
-        " (Codex runs them after you review them in /hooks)"
     } else {
         ""
     };
@@ -1374,6 +1466,7 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
         label: "hooks",
         file,
         plan: vec![format!("{what}{why}{held}")],
+        after_write: Vec::new(),
         apply: Box::new(move || {
             match desired_hooks(kind, &target, block_stop, &launch)
                 .map_err(|error| hook_message(&error))?
@@ -1481,11 +1574,16 @@ fn plan_unhook(
             .filter(|other| !items.iter().any(|item| same_item(item, other)))
             .collect()
     });
+    if kind == "codex" {
+        plan_codex_hooks(plan, file, ctx, CodexAction::Undo(forgotten));
+        return Ok(());
+    }
     let gone = |lines: Vec<String>, forgotten: &Change| Step {
         harness,
         label: "hooks",
         file: file.to_owned(),
         plan: lines,
+        after_write: Vec::new(),
         apply: no_action(),
         manifest: Some(forgotten.clone()),
         landed: None,
@@ -1542,6 +1640,7 @@ fn plan_unhook(
             label: "hooks",
             file: file.to_owned(),
             plan: lines,
+            after_write: Vec::new(),
             apply: Box::new(move || {
                 if let Some(argv) = &remove {
                     let result = run_command(argv, &env, None);
@@ -1594,6 +1693,7 @@ fn plan_unhook(
             label: "hooks",
             file: file.to_owned(),
             plan: vec![format!("remove the plugin file {file}")],
+            after_write: Vec::new(),
             apply: remove_file(&target),
             manifest: Some(forgotten),
             landed: None,
@@ -1629,6 +1729,7 @@ fn plan_unhook(
             label: "hooks",
             file: file.to_owned(),
             plan: vec![format!("remove the {CLI_NAME} hooks from {file}")],
+            after_write: Vec::new(),
             apply: Box::new(move || write_file(&path, &cut()?.0, now_s, WriteOptions::default())),
             manifest: Some(forgotten),
             landed: None,
@@ -1675,6 +1776,7 @@ fn plan_unhook(
             label: "hooks",
             file: file.to_owned(),
             plan: vec![format!("remove the {CLI_NAME} hooks from {file}")],
+            after_write: Vec::new(),
             apply,
             manifest: Some(forgotten),
             landed: None,
@@ -1724,6 +1826,7 @@ pub fn plan_unmount(plan: &mut Plan, harness: &'static str, ctx: &Ctx) {
             label: "mcp",
             file: file.clone(),
             plan: vec![format!("forget {SERVER} in {file}, which is gone")],
+            after_write: Vec::new(),
             apply: no_action(),
             manifest: Some(forget(item)),
             landed: None,
@@ -1753,6 +1856,7 @@ pub fn plan_unmount(plan: &mut Plan, harness: &'static str, ctx: &Ctx) {
             label: "mcp",
             file,
             plan: lines,
+            after_write: Vec::new(),
             apply: Box::new(move || {
                 run_editing(&target, now_s, &env, std::slice::from_ref(&command), &[])
             }),
@@ -1785,6 +1889,7 @@ pub fn plan_unmount(plan: &mut Plan, harness: &'static str, ctx: &Ctx) {
             label: "mcp",
             file: file.clone(),
             plan: vec![format!("remove {key}.{SERVER} from {file}")],
+            after_write: Vec::new(),
             apply,
             manifest: Some(forget(item)),
             landed: None,

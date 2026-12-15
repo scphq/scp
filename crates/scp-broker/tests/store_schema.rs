@@ -30,9 +30,7 @@ const FEDERATED: [(&str, &str); 8] = [
 const TS_ONLY_OBJECTS: &[(&str, &str)] = &[];
 
 const TS_ONLY_COLUMNS: &[(&str, &str)] = &[
-    // Until the native broker sends with provider operation IDs.
-    ("endpoints", "obj_provider TEXT"),
-    ("grants", "obj_provider TEXT"),
+    // The embedded engine still uses the legacy idempotency schema.
     ("obj_idem", "op_id TEXT"),
     ("obj_idem", "send_state TEXT"),
 ];
@@ -456,10 +454,16 @@ async fn tree_preset_rewrite_and_audits_match_reference() {
 async fn bridge_grants_upgrade_preserves_objectives_and_leaves_existing_grants_unbound() {
     let temp = TempStore::new().await;
     let mut schema = reference_schema();
-    let columns = [("endpoints", "obj_spend"), ("grants", "obj_bridge")];
+    let columns = [
+        ("endpoints", "obj_spend"),
+        ("endpoints", "obj_provider"),
+        ("grants", "obj_bridge"),
+        ("grants", "obj_provider"),
+    ];
     for (table, column) in columns {
-        remove_reference_column(&mut schema, table, "obj_provider TEXT");
         remove_reference_column(&mut schema, table, &format!("{column} TEXT"));
+    }
+    for table in ["endpoints", "grants"] {
         let entry = schema.iter().find(|row| row["name"] == table).unwrap();
         temp.store
             .all(entry["sql"].as_str().unwrap(), &[])

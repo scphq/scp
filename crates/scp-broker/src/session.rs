@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use scp_core::protocol::{ErrorCode, PendingStop};
 use serde_json::{Map, Value, json};
@@ -131,7 +131,13 @@ impl Core {
             params.get("state").and_then(Value::as_str).map_or(SqlValue::Null, |v| SqlValue::Text(v.into())),
             note.as_ref().map_or(SqlValue::Null, |v| SqlValue::Text(v.clone())), SqlValue::Int(now_ms()), SqlValue::Int(i64::from(note.is_some())), SqlValue::Text(endpoint.into()),
         ]).await?;
-        let view = self.view(&self.must_endpoint(endpoint).await?).await?;
+        let row = self.must_endpoint(endpoint).await?;
+        let view = self.view(&row).await?;
+        if params.get("state").and_then(Value::as_str) == Some("done")
+            && let Some(wake) = self.root_wake(&row, now_ms()).await?
+        {
+            self.wake_delivery(endpoint, Some(wake.root));
+        }
         self.notify_watchers(
             json!({"type":"status","endpoint":view["address"],"status":view["status"]}),
         )
@@ -640,13 +646,13 @@ impl Core {
     }
 
     /// reading counts as receiving for the causal hop
-    pub(crate) async fn received(
+    pub(crate) async fn received<'a>(
         &self,
         endpoint: &str,
-        rows: &[Row],
+        rows: impl IntoIterator<Item = &'a Row>,
         now: i64,
     ) -> Result<(), RpcError> {
-        let Some(hop) = rows.iter().filter_map(|row| integer(row, "hop")).max() else {
+        let Some(hop) = rows.into_iter().filter_map(|row| integer(row, "hop")).max() else {
             return Ok(());
         };
         self.store.all("UPDATE endpoints SET last_received_at = ?, last_received_hop = MAX(?, CASE WHEN last_received_at >= ? THEN COALESCE(last_received_hop, 0) ELSE 0 END) WHERE id = ?", &[SqlValue::Int(now), SqlValue::Int(hop), SqlValue::Int(now - self.cap("causalWindowS", 120) * 1000), sv(endpoint)]).await?;
@@ -1024,11 +1030,36 @@ impl Core {
         Ok(out)
     }
 
-    /// a channel push's page: the oldest unacked deliveries no hook showed or holds, held under `hold` until confirmed
+    async fn idle_subagents(
+        &self,
+        root: &str,
+        now: i64,
+    ) -> Result<HashMap<String, Value>, RpcError> {
+        let mut tags = HashMap::new();
+        let children = self
+            .rows_by_id(
+                "SELECT id FROM endpoints WHERE parent_ep = ? AND kind = 'agent'
+                 AND status_state = 'done' AND substr(session, 1, 4) = 'sub:'",
+                &[sv(root)],
+            )
+            .await?;
+        for row in children {
+            if let Some(wake) = self.root_wake(&row, now).await? {
+                let id = text(&row, "id").ok_or_else(RpcError::internal)?;
+                let tag = json!({"address":crate::views::address(&row),"subagent":wake.subagent});
+                tags.insert(id.to_owned(), tag);
+            }
+        }
+        Ok(tags)
+    }
+
+    /// One channel push page and hold across the endpoint and any idle subagents its waker serves.
     pub async fn offer(
         &mut self,
         endpoint: &str,
         params: &Map<String, Value>,
+        subagents: bool,
+        hold_s: Option<i64>,
     ) -> Result<Value, RpcError> {
         let now = now_ms();
         let page = self.cap("inboxPage", 100);
@@ -1038,13 +1069,50 @@ impl Core {
             .unwrap_or(page as f64)
             .floor()
             .clamp(1.0, page as f64) as i64;
-        let rows = self.store.all("SELECT m.*, d.seq AS seq FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.endpoint = ? AND d.acked_at IS NULL AND d.expires_at > ? AND d.injected_at IS NULL AND (d.offered_until IS NULL OR d.offered_until <= ?) ORDER BY d.seq LIMIT ?", &[sv(endpoint), SqlValue::Int(now), SqlValue::Int(now), SqlValue::Int(limit)]).await?;
+        let tags = if subagents {
+            self.idle_subagents(endpoint, now).await?
+        } else {
+            HashMap::new()
+        };
+        let mut ids = vec![endpoint];
+        ids.extend(tags.keys().map(String::as_str));
+        let rows = self
+            .store
+            .all(
+                "SELECT m.*, d.seq AS seq, d.endpoint AS delivered_to
+                 FROM deliveries d JOIN messages m ON m.id = d.message_id
+                 WHERE d.endpoint IN (SELECT value FROM json_each(?))
+                 AND d.acked_at IS NULL AND d.expires_at > ? AND d.injected_at IS NULL
+                 AND (d.offered_until IS NULL OR d.offered_until <= ?)
+                 ORDER BY d.seq LIMIT ?",
+                &[
+                    sv(json!(ids).to_string()),
+                    SqlValue::Int(now),
+                    SqlValue::Int(now),
+                    SqlValue::Int(limit),
+                ],
+            )
+            .await?;
         let seqs: Vec<i64> = rows.iter().filter_map(|row| integer(row, "seq")).collect();
-        let hold = self.hold_seqs(&seqs, now, None).await?;
+        let hold = self.hold_seqs(&seqs, now, hold_s).await?;
         self.received(endpoint, &rows, now).await?;
-        let mut messages = Vec::new();
+        for id in tags.keys() {
+            let own = rows
+                .iter()
+                .filter(|row| text(row, "delivered_to") == Some(id.as_str()));
+            self.received(id, own, now).await?;
+        }
+        let mut messages = Vec::with_capacity(rows.len());
         for row in &rows {
-            messages.push(self.message_envelope(row, endpoint).await?);
+            let recipient = text(row, "delivered_to").ok_or_else(RpcError::internal)?;
+            let mut message = self.message_envelope(row, recipient).await?;
+            if let Some(tag) = tags.get(recipient) {
+                let object = message.as_object_mut().ok_or_else(RpcError::internal)?;
+                object.remove("relation");
+                object.remove("parent_key");
+                object.insert("for".into(), tag.clone());
+            }
+            messages.push(message);
         }
         let after = params
             .get("after")

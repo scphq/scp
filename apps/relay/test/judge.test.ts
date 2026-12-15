@@ -179,6 +179,69 @@ describe("relay judge", () => {
     expect(provider.calls.length - before).toBe(3);
   });
 
+  test("the dashboard orders both lists by creation time and uses the later held result for a repeated ID", async () => {
+    const { judgeSection } = await import(join(import.meta.dir, "../src/judge.ts"));
+    const row = (id: string, hour: number, state: string) => ({
+      id,
+      from: id,
+      to: ["runner/bot"],
+      state,
+      created_at: new Date(Date.UTC(2026, 1, 1, hour)).toISOString(),
+      expires_at: "2026-02-08T00:00:00.000Z",
+      categories: [],
+      reason: "review",
+    });
+    const reads: string[] = [];
+    const hub = {
+      async fetch(url: string) {
+        const state = new URL(url).searchParams.get("state")!;
+        reads.push(state);
+        const holds = state === "releasing" ? [row("newest", 3, state), row("returned", 2, state)] : [row("returned", 2, state), row("oldest", 1, state)];
+        await Promise.resolve();
+        reads.push(`${state} done`);
+        return Response.json({ holds });
+      },
+    };
+    const env = {
+      DB: { prepare: () => ({ bind: () => ({ first: async () => ({ judge_enabled: 0 }) }) }) },
+      HUB: { idFromName: (id: string) => id, get: () => hub },
+    };
+    const page: string = (await judgeSection({ env, csrf: "token" }, { org: { id: "org", handle: "org", name: "Org" }, role: "admin" })).value;
+    expect([...page.matchAll(/<tr><td class="mono">([^<]+)<\/td>/g)].map((m) => m[1])).toEqual(["newest", "returned", "oldest"]);
+    expect(page).toContain("/holds/returned/release");
+    expect(page).toContain("/holds/returned/refuse");
+    expect(page).not.toContain("/holds/newest/");
+    expect(reads).toEqual(["releasing", "releasing done", "held", "held done"]);
+  });
+
+  test("the dashboard shows unconfirmed delivery and expiry without review actions", async () => {
+    const instance = await startRelay({
+      entry: join(import.meta.dir, "worker/judge-entry.ts"),
+      bindings: { JUDGE_MODEL: "test/judge", JUDGE_API_KEY: "test-key" },
+      outbound: provider.outbound,
+    });
+    relays.push(instance);
+    const { owner, send } = await org(instance, "pendingco", true);
+    const pending = (await send(`${MARKER} private draft`)).held!.hold_id;
+    const held = (await send(`${MARKER} revised draft`)).held!.hold_id;
+    const db = await instance.mf.getD1Database("DB");
+    const id = await db.prepare("SELECT id FROM orgs WHERE handle = 'pendingco'").first<string>("id");
+    const ns = await instance.mf.getDurableObjectNamespace("HUB");
+    const hub = ns.get(ns.idFromName(`hub:${id}`));
+    const expiry = await hub.fetch("https://hub.internal/test/unconfirmed", { method: "POST", body: pending });
+    expect(expiry.ok).toBe(true);
+    expect((await owner.post("/orgs/pendingco/judge", { enabled: "0" })).status).toBe(303);
+    const page = await (await owner.get("/orgs/pendingco/members")).text();
+    const row = page.match(/<tr>[\s\S]*?<\/tr>/g)?.find((tr) => tr.includes("Delivery unconfirmed"));
+    expect(row).toBeDefined();
+    expect(row).toContain((await expiry.text()).slice(0, 16).replace("T", " "));
+    expect(row).not.toContain("<form");
+    expect(page).not.toContain(`/holds/${pending}/`);
+    expect(page).not.toContain("private draft");
+    expect(page).toContain(`/holds/${held}/release`);
+    expect(page).toContain(`/holds/${held}/refuse`);
+  });
+
   test("an org that never turned the judge on asks no model and delivers everything", async () => {
     const before = provider.calls.length;
     const { send, received } = await org(relay, "plainco", false);

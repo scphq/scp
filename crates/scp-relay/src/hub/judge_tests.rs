@@ -447,6 +447,31 @@ async fn the_model_is_asked_with_the_account_free() {
 }
 
 #[tokio::test]
+async fn a_hold_never_stores_a_decision_or_a_choice() {
+    let model = Model::default();
+    model
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(answer("hold", &["private"], &[])));
+    let j = judged(model, true).await;
+    let held = j
+        .send(json!({"to":"direct/agent","body":"plain","decision":{"title":"Pick","options":[{"id":"x","label":"X"}]},"choice":"x"}))
+        .await;
+    let hold_id = held["result"]["held"]["hold_id"].as_str().unwrap();
+    let stored = j
+        .hub
+        .store
+        .hold(&j.account_ref().id, hold_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let params: Value = serde_json::from_str(&stored.params).unwrap();
+    assert_eq!(params["body"], "plain");
+    assert!(params.get("decision").is_none() && params.get("choice").is_none());
+}
+
+#[tokio::test]
 async fn an_ask_held_for_review_returns_at_once() {
     let model = Model::default();
     model

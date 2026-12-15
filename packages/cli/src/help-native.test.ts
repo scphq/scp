@@ -2,7 +2,7 @@ import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { VERBS } from "./main"
-import { swarmBinary } from "./test-setup"
+import { harnessPath, swarmBinary } from "./test-setup"
 
 setDefaultTimeout(240_000)
 
@@ -107,7 +107,7 @@ async function swarm(engine: "ts" | "native", args: string[], dir: string) {
   Object.assign(env, {
     SCP_DIR: dir,
     SCP_HARNESS_DETECT: "0",
-    PATH: "/usr/bin:/bin",
+    PATH: harnessPath(),
     ...(engine === "native" ? { SCP_NATIVE: "1", SCP_SWARM_BIN: swarmBinary!, SCP_ROUTE_LOG: log } : { SCP_NATIVE: "0" }),
   })
   const child = Bun.spawn([process.execPath, "--no-env-file", entry, ...args], { env, cwd: root, stdin: "ignore", stdout: "pipe", stderr: "pipe" })

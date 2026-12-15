@@ -1,5 +1,6 @@
 //! Setup, hooks install and mcp install.
 
+mod codex_hooks;
 pub mod command;
 pub mod cowork;
 pub mod desktop;

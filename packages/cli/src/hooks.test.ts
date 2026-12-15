@@ -77,6 +77,12 @@ test("other harness markers take precedence over an inherited Kimi session", () 
   }
 })
 
+test("the subagent intro gives the inbox wait cap and when to repeat the command", () => {
+  expect(subagentIntro("local/x-1")).toContain(
+    `swarm --as x-1 inbox --wait ${LIMITS.waitMaxS} (max ${LIMITS.waitMaxS} seconds per call). If it returns empty and you still need to wait, run it again.`,
+  )
+})
+
 for (const mode of hookModes)
   describe(mode, () => {
     const runHook: typeof import("./hooks").runHook = (args, options) => testHook(mode, args, options)

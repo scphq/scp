@@ -8,6 +8,7 @@ import { deadPid } from "@scp-dev/broker/testing"
 import type { LocalAgent } from "@scp-dev/core"
 import { bgDir } from "./claude"
 import { SELF } from "./term"
+import { harnessPath } from "./test-setup"
 import {
   type BgState,
   type ClaudeEntry,
@@ -155,7 +156,7 @@ function fixture() {
     HOME: home,
     SCP_DIR: join(home, "state"),
     XDG_CONFIG_HOME: join(home, "config"),
-    PATH: `${bin}:/usr/bin:/bin`,
+    PATH: harnessPath(bin),
     SCP_CLAUDE_BG_REMOVE: "historic",
   }
   mkdirSync(bgDir(env), { recursive: true })

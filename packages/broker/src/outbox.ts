@@ -78,8 +78,9 @@ export class Outbox {
     const held = one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n FROM outbox WHERE from_ep = ?`, item.from)?.n ?? 0
     if (held >= this.perSender)
       throw new RelayError("rate_limited", `the hub is updating and ${held} messages from this endpoint already wait to be sent; try again once it is back`, 30)
-    this.sql.all(
-      `INSERT INTO outbox (hub, account, machine, from_ep, client_id, params, tty, thread, hop, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    const row = one<{ seq: number }>(
+      this.sql,
+      `INSERT INTO outbox (hub, account, machine, from_ep, client_id, params, tty, thread, hop, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq`,
       item.hub,
       item.account,
       item.machine,
@@ -92,7 +93,7 @@ export class Outbox {
       item.createdAt,
       item.expiresAt,
     )
-    return this.find(item.from, item.clientId)!
+    return { ...item, seq: row!.seq, sentTtl: null }
   }
 
   /** the oldest entry still within its ttl */
