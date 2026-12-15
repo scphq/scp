@@ -148,12 +148,6 @@ usage:
                                                  HH:MM:SS (a background hook handed it over; it reaches the model with its next
                                                  request), shown by a hook at HH:MM:SS (in its context, not yet marked read), or unread
   ${CLI_NAME} watch                              a live tail of the fleet: presence, messages, status, activity
-  ${CLI_NAME} meta [<agent>] [--start claude]    a terminal for working with one orchestrator agent as the human: its
-                                                 messages to you, a line per message it trades with other agents (who,
-                                                 which way, the kind; never the body), the requests waiting for your
-                                                 answer and its tree; what you type goes to it. Without an agent you
-                                                 pick one; --start claude starts it first with claude --bg, named
-                                                 <agent> or lead, told that you are its user. Native swarm only
   ${CLI_NAME} set-status <state> [note]          your status line: working, waiting, blocked or done
   ${CLI_NAME} set-title <text>                   what you work on, shown in list, peers and whoami ("" clears it)
   ${CLI_NAME} set-now <text>                     what you are doing right now, one line: your status note, keeping the state
@@ -521,8 +515,7 @@ export function verbHelp(verb: string): string | undefined {
     const defined = /^ {2}An? (<[^>]+>) is /.exec(item.lines[0] ?? "")?.[1]
     if (!item.verb && defined && used.includes(defined) && !used.includes(item.lines[0]!)) out.push(...item.lines)
   }
-  const json = verb === "meta" ? `${CLI_NAME} meta is a terminal screen and takes no --json.` : "Every command takes --json."
-  return [...out, "", `${json} Full reference: ${CLI_NAME} help --all.`].join("\n")
+  return [...out, "", `Every command takes --json. Full reference: ${CLI_NAME} help --all.`].join("\n")
 }
 
 /** flags that mean something else for one verb: log --scope is a switch, admin --tree names a root */
@@ -855,15 +848,6 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
   if (verb === "mesh") return (await import("./mesh")).meshCommand(rest)
   if (verb === "obj-chat") return (await import("./obj-chat")).objChatCommand()
   if (verb === "dashboard") return (await import("./dashboard")).dashboardCommand(rest)
-  if (verb === "meta") {
-    const own = rest.includes("--") ? rest.slice(0, rest.indexOf("--")) : rest
-    if (own.includes("--help") || own.includes("-h")) {
-      out(own.includes("--all") ? RELAY_HELP : verbHelp("meta")!)
-      return 0
-    }
-    note(`${CLI_NAME} meta runs on the native ${CLI_NAME} only: install @scp-dev/cli with the native package of this platform, and leave SCP_NATIVE unset`)
-    return FAILED
-  }
   if (verb === "spawn-wake") return (await import("./hold")).spawnWakeCommand(rest)
   if (verb === "codex-wake") return (await import("./codex-queue")).codexWakeCommand()
   if (verb === "claude-wake") return (await import("./claude-bg")).claudeWakeCommand()

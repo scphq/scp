@@ -39,8 +39,6 @@ pub struct Host {
     pub beside: fn(&Env) -> Option<Vec<String>>,
     /// `[launcher...] hook <args>` as the native binary runs it, for the given parent process
     pub hook: fn(&[String], i64) -> i32,
-    /// `swarm meta <args>`, the terminal for one orchestrator agent
-    pub meta: fn(&[String]) -> i32,
 }
 
 /// a verb's failure, printed as the TypeScript CLI prints it
@@ -88,23 +86,8 @@ pub struct Verb {
     pub run: Run,
 }
 
-const META: &[Verb] = &[Verb {
-    name: "meta",
-    run: Run::Words(meta),
-}];
-
-fn meta(call: &Call, words: &[String]) -> Done {
-    // the words after `--` are the started claude's
-    let own: Vec<&String> = words.iter().take_while(|word| *word != "--").collect();
-    if own.iter().any(|word| *word == "--help" || *word == "-h") {
-        return help::show("meta", own.iter().any(|word| *word == "--all"));
-    }
-    Ok((call.host.meta)(words))
-}
-
-const AREAS: [&[Verb]; 14] = [
+const AREAS: [&[Verb]; 13] = [
     own::VERBS,
-    META,
     daemon::VERBS,
     messages::VERBS,
     fleet::VERBS,

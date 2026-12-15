@@ -23,7 +23,6 @@ scp-cli = { path = "../scp-cli" }
 scp-core = { package = "scp-dev-core", path = "../scp-core" }
 scp-hook = { path = "../scp-hook" }
 scp-mcp = { path = "../scp-mcp" }
-scp-meta = { path = "../scp-meta" }
 tokio.workspace = true
 tracing-subscriber.workspace = true
 

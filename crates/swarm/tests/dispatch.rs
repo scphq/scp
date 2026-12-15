@@ -159,38 +159,6 @@ fn mcp_serves_stdio_in_process() {
 }
 
 #[test]
-fn meta_help_routes_to_its_entry_and_meta_needs_a_terminal() {
-    let temp = Temp::new();
-    let out = output(temp.swarm(&["meta", "--help"]));
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let help = text(&out.stdout);
-    assert!(
-        help.starts_with("  swarm meta [<agent>] [--start claude]"),
-        "{help}"
-    );
-    assert!(
-        help.ends_with("swarm meta is a terminal screen and takes no --json. Full reference: swarm help --all.\n"),
-        "{help}"
-    );
-    let bare = output(temp.swarm(&["meta"]));
-    assert!(!bare.status.success());
-    let stderr = text(&bare.stderr);
-    assert!(stderr.contains("swarm meta needs a terminal"), "{stderr}");
-    assert!(!stderr.contains("for usage"), "{stderr}");
-    let stray = output(temp.swarm(&["meta", "lead", "--", "--model", "x"]));
-    assert!(text(&stray.stderr).contains("passes no words to the claude it starts"));
-    for claudes in [
-        &["meta", "--start", "claude", "--", "--help"][..],
-        &["meta", "--start", "claude", "--", "-h"],
-    ] {
-        let passed = output(temp.swarm(claudes));
-        assert!(!passed.status.success(), "{claudes:?} is not meta's help");
-        assert!(text(&passed.stdout).is_empty(), "{claudes:?}");
-        assert!(text(&passed.stderr).contains("passes no words to the claude it starts"));
-    }
-}
-
-#[test]
 fn mcp_help_and_install_run_here_never_in_the_shim() {
     let temp = Temp::new();
     let out = output(temp.swarm(&["mcp", "--help"]));

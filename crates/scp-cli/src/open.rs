@@ -1023,7 +1023,6 @@ pub(crate) mod tests {
                         daemon: |_| unreachable!(),
                         beside: |_| unreachable!(),
                         hook: |_, _| unreachable!(),
-                        meta: |_| unreachable!(),
                     };
                     let target = if verb == "reply" { "msg_1" } else { "y" };
                     let call = Call {

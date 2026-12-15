@@ -198,12 +198,7 @@ pub fn verb_help(verb: &str) -> Option<String> {
             text.extend(&item.lines);
         }
     }
-    let json = if verb == "meta" {
-        format!("{CLI_NAME} meta is a terminal screen and takes no --json.")
-    } else {
-        "Every command takes --json.".to_owned()
-    };
-    let footer = format!("{json} Full reference: {CLI_NAME} help --all.");
+    let footer = format!("Every command takes --json. Full reference: {CLI_NAME} help --all.");
     text.extend(["", footer.as_str()]);
     Some(text.join("\n"))
 }
@@ -222,11 +217,6 @@ mod tests {
         );
         assert!(verb_help("frobnicate").is_none());
         assert_eq!(verb_help("spawn").as_deref(), Some(SPAWN));
-        let meta = verb_help("meta").unwrap();
-        assert!(
-            meta.ends_with("\n\nswarm meta is a terminal screen and takes no --json. Full reference: swarm help --all."),
-            "{meta}"
-        );
     }
 
     #[test]
