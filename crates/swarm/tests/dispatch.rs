@@ -220,7 +220,10 @@ fn codex_trust_is_on_user_install_stdout_and_status_stderr() {
     let install = run(&[&user[..], &["--write"]].concat());
     assert!(install.stderr.is_empty());
     let stdout = text(&install.stdout);
-    let action = stdout.lines().find_map(|s| s.strip_prefix("# Run ")).unwrap();
+    let action = stdout
+        .lines()
+        .find_map(|s| s.strip_prefix("# Run "))
+        .unwrap();
     assert_eq!(stdout.matches("Run `codex` interactively").count(), 1);
     let warning = &stdout[stdout.find("! Codex has disabled").unwrap()..];
     assert!(
