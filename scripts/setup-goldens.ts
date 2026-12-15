@@ -830,7 +830,7 @@ async function codexSetup() {
   }
 }
 
-async function codexTrust() {
+async function codexTrust(hooks: boolean) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "codex-goldens-")));
   const env = { HOME: root, PATH: root, SCP_ENGINE: "ts", SCP_NATIVE: "0" };
   try {
@@ -838,7 +838,7 @@ async function codexTrust() {
     writeFileSync(join(root, "codex"), readFileSync(join(dirname(FILE), "codex-trust.sh")), { mode: 0o755 });
     const config = mcpFile("codex", env);
     mkdirSync(dirname(config), { recursive: true });
-    writeFileSync(config, `[features]\nhooks = false\n[mcp_servers.scp]\ncommand = "${root}/swarm"\nargs = ["mcp", "--harness", "codex"]\n`);
+    writeFileSync(config, `[features]\nhooks = ${hooks}\n[mcp_servers.scp]\ncommand = "${root}/swarm"\nargs = ["mcp", "--harness", "codex"]\n`);
     const runs = [];
     for (const mode of ["write", "plan", "up", "unsupported"]) {
       writeFileSync(join(root, "mode"), mode === "unsupported" ? "unsupported\n" : "setup\n");
@@ -875,7 +875,8 @@ async function goldens(): Promise<string> {
     entries,
     agy,
     agySetup: agyCases(),
-    codexTrust: await codexTrust(),
+    codexTrust: await codexTrust(false),
+    codexTrustEnabled: await codexTrust(true),
     muse,
     opencode,
     handlers: HANDLERS,

@@ -3,7 +3,7 @@ import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { CLI_NAME, LIMITS, validHandle } from "@scp-dev/core"
 import { RelayUsage } from "./common"
-import { codexHooksUnchanged, mergeCodexHooks } from "./codex-hooks"
+import { codexHookConfig, codexHooksUnchanged, mergeCodexHooks } from "./codex-hooks"
 import {
   AGY_HOOK_SET,
   AGY_UNVERIFIED,
@@ -222,6 +222,7 @@ function applyHooks(options: InstallOptions): boolean {
       const file = writeTarget(target)
       const original = existsSync(file) ? readSettingsText(file) : undefined
       codex = { ...mergeCodexHooks(original, hooks), file }
+      if (codex.review.length && codexHookConfig(hooksTarget("codex", "user", options.env, options.cwd)).disabled) codex.review = []
     } catch (error) {
       if (options.write) {
         const reason = error instanceof SyntaxError ? `is not valid JSON (${error.message})` : error instanceof Error ? error.message : String(error)

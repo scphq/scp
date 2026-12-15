@@ -26,6 +26,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const FAILED: &str = "could not check hooks.json";
+const CONFIG_ERROR: &str = "could not parse config.toml";
+const TURNED_OFF: &str = "Codex hooks are turned off in Codex's config (features.hooks = false), \
+                          so SCP's hooks will not run.";
 const AMBIGUOUS: &str = "ambiguous hooks.json path";
 const INVALID: &str = "invalid hooks.state in config.toml";
 const MALFORMED: &str = "malformed hooks/list reply";
@@ -490,6 +493,36 @@ struct Report {
     age: Option<i64>,
 }
 
+struct HookConfig {
+    bytes: Probe<Option<Vec<u8>>>,
+    parsed: Probe<Json>,
+    disabled: bool,
+}
+
+fn hook_config(file: &str) -> HookConfig {
+    let bytes = match fs::read(join(&[&dirname(file), "config.toml"])) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(CONFIG_ERROR),
+    };
+    let parsed = match &bytes {
+        Ok(Some(data)) => parse_toml(&String::from_utf8_lossy(data)).map_err(|_| CONFIG_ERROR),
+        _ => Ok(Json::Null),
+    };
+    let disabled = parsed.as_ref().is_ok_and(|config| {
+        config.get("features").and_then(|f| f.get("hooks")) == Some(&Json::Bool(false))
+    });
+    HookConfig {
+        bytes,
+        parsed,
+        disabled,
+    }
+}
+
+pub(super) fn hooks_disabled(file: &str) -> bool {
+    hook_config(file).disabled
+}
+
 fn check(
     env: &Env,
     file: &str,
@@ -500,6 +533,11 @@ fn check(
     report: &mut Report,
 ) -> Probe<Vec<Hook>> {
     let deadline = Instant::now() + Duration::from_secs(5);
+    let config = hook_config(file);
+    if config.disabled {
+        report.disabled = true;
+        return Ok(Vec::new());
+    }
     let contents = match fs::read(file) {
         Ok(contents) => contents,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -527,11 +565,7 @@ fn check(
     } else {
         None
     };
-    let bytes = match fs::read(join(&[&dir, "config.toml"])) {
-        Ok(data) => Some(data),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => return Err("could not parse config.toml"),
-    };
+    let bytes = config.bytes?;
     let key = |stamp: &BinaryStamp, version: &str| {
         cache_key(&file, &contents, bytes.as_deref(), &binary, stamp, version)
     };
@@ -542,15 +576,7 @@ fn check(
         report.age = Some((now - saved["checkedAt"].as_i64().ok_or(MISS)?) / 60);
         return Ok(hooks);
     }
-    let config = match &bytes {
-        None => Json::Null,
-        Some(data) => {
-            parse_toml(&String::from_utf8_lossy(data)).map_err(|_| "could not parse config.toml")?
-        }
-    };
-    report.disabled =
-        config.get("features").and_then(|f| f.get("hooks")) == Some(&Json::Bool(false));
-
+    let config = config.parsed?;
     let base = join(&[&std::env::temp_dir().to_string_lossy(), "scp-codex-trust-"]);
     let mut root = Scratch(make_temp_dir(&base).map_err(|_| FAILED)?);
     let home = real(&root.0)?;
@@ -621,11 +647,7 @@ fn lines(
     let mut lines = Vec::new();
     if report.disabled {
         if mode == Mode::Write {
-            lines.push(
-                "Codex hooks are turned off in Codex's config (features.hooks = false), \
-                 so SCP's hooks will not run."
-                    .into(),
-            );
+            lines.push(TURNED_OFF.into());
         }
         return lines;
     }
@@ -699,6 +721,9 @@ pub(super) fn setup(
     out: &dyn Fn(&str),
 ) {
     let Some(bin) = which_on_path("codex", env) else {
+        if mode == Mode::Write && hooks_disabled(&target.file) {
+            out(TURNED_OFF);
+        }
         return;
     };
     let prefixes = launcher_prefixes(&target.launch);
@@ -711,6 +736,9 @@ pub(crate) fn installed_lines(env: &Env, cwd: &str, mode: Mode, review_shown: bo
     let file = hooks_target("codex", "user", env, cwd);
     let which = |name: &str| which_on_path(name, env);
     let Some(bin) = which("codex") else {
+        if mode == Mode::Write && hooks_disabled(&file) {
+            return vec![TURNED_OFF.into()];
+        }
         return Vec::new();
     };
     let launch = HookLaunch {

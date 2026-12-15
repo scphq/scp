@@ -126,6 +126,23 @@ for (const engine of ["ts", "native"] as const) {
       }
     })
 
+    test("turning off hooks in Codex omits review and reports the setting only on a user write", () => {
+      const { dir, ran } = owned()
+      writeFileSync(join(dir, ".codex", "config.toml"), "[features]\nhooks = false\n")
+      const turnedOff = "Codex hooks are turned off in Codex's config (features.hooks = false), so SCP's hooks will not run."
+      for (const scope of ["project", "user"]) {
+        for (const write of [false, true]) {
+          const args = ["hooks", "install", "--harness", "codex", "--scope", scope]
+          const result = swarm(engine, dir, write ? [...args, "--write"] : args)
+          expect(result.code, result.stderr).toBe(0)
+          expect(result.stdout).toContain("SessionStart: new -> 0:0")
+          expect(result.stdout).not.toMatch(/Codex will skip|Run `codex` interactively|Cannot tell whether Codex/)
+          expect(result.stdout.split(turnedOff)).toHaveLength(write && scope === "user" ? 2 : 1)
+          expect(existsSync(ran)).toBe(false)
+        }
+      }
+    })
+
     test("one app-server per write, including a no-op, and none on a subsequent print", () => {
       const { dir, ran } = owned()
       for (let count = 1; count <= 2; count++) {

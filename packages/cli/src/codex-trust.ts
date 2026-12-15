@@ -6,8 +6,8 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { privateDir, readOwnedFile, relayDir } from "@scp-dev/broker"
 import { CLI_NAME } from "@scp-dev/core"
-import { parse, stringify } from "smol-toml"
-import { CODEX_ACTION } from "./codex-hooks"
+import { stringify } from "smol-toml"
+import { CODEX_ACTION, codexHookConfig } from "./codex-hooks"
 import { ours } from "./hooks"
 import { hooksTarget } from "./install"
 import { launcher } from "./launcher"
@@ -30,6 +30,7 @@ type Trust = { hooks: Hook[]; disabled: boolean; age?: number } | { reason: stri
 
 const object = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value)
 const malformed = "malformed hooks/list reply"
+const turnedOff = "Codex hooks are turned off in Codex's config (features.hooks = false), so SCP's hooks will not run."
 class ProbeError extends Error {}
 
 function installed(text: string, prefixes: string[]): Installed[] {
@@ -280,7 +281,8 @@ function saveCache(cache: string, key: string, version: string, checkedAt: numbe
 export async function codexHookTrust({ env, file, bin, prefixes = [], cached, now }: Options & { cached?: boolean }): Promise<Trust> {
   const deadline = Date.now() + 5000
   const seconds = () => Math.floor((now?.getTime() ?? Date.now()) / 1000)
-  let disabled = false
+  const { bytes, config, disabled } = codexHookConfig(file)
+  if (disabled) return { hooks: [], disabled }
   try {
     if (!statSync(file, { throwIfNoEntry: false })) return { hooks: [], disabled }
     const contents = readFileSync(file)
@@ -301,15 +303,7 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached, no
     const path = resolve(relayDir(env), "codex-trust.json")
     if (cached && (!stamp || !outsideCodexHome(dirname(path), codexHome))) throw new ProbeError("invalid cache")
     const entry = cached ? readCache(path, seconds()) : undefined
-    const configPath = join(codexHome, "config.toml")
-    let bytes: Buffer | undefined
-    let config: Json
-    try {
-      if (statSync(configPath, { throwIfNoEntry: false })) bytes = readFileSync(configPath)
-      config = !cached && bytes ? parse(bytes.toString("utf8")) : {}
-    } catch {
-      throw new ProbeError("could not parse config.toml")
-    }
+    if (!config && !bytes) throw new ProbeError("could not parse config.toml")
     const key = (version: string) => stamp && codexTrustKey(file, contents, bytes, binary, stamp, version)
     if (entry) {
       const { saved, version, disabled, age } = entry
@@ -317,7 +311,7 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached, no
       if (!hooks || saved.key !== key(version)) throw new ProbeError("invalid cache")
       return { hooks, disabled, age }
     }
-    disabled = object(config.features) && config.features.hooks === false
+    if (!config) throw new ProbeError("could not parse config.toml")
     const root = mkdtempSync(join(tmpdir(), "scp-codex-trust-"))
     let hooks: Hook[]
     let version: string | undefined
@@ -354,10 +348,7 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached, no
 
 export async function codexTrustLines(options: LineOptions, reviewShown = false): Promise<string[]> {
   const result = await codexHookTrust({ ...options, cached: options.mode !== "write" })
-  if (result.disabled) {
-    if (options.mode !== "write") return []
-    return ["Codex hooks are turned off in Codex's config (features.hooks = false), so SCP's hooks will not run."]
-  }
+  if (result.disabled) return options.mode === "write" ? [turnedOff] : []
   const lines: string[] = []
   const warning = options.mode === "warning"
   if (warning && "reason" in result) return []
@@ -414,7 +405,7 @@ export async function installedCodexTrust(env: NodeJS.ProcessEnv, cwd: string, m
   const file = hooksTarget("codex", "user", env, cwd)
   const which = (name: string) => whichOnPath(name, env)
   const bin = which("codex")
-  if (!bin) return []
+  if (!bin) return mode === "write" && codexHookConfig(file).disabled ? [turnedOff] : []
   const swarm = which(CLI_NAME)
   const prefixes = swarm ? launcherPrefixes({ launcher: launcher(swarm, env, which).argv }) : []
   return codexTrustLines({ env, file, bin, mode, prefixes, now }, reviewShown)

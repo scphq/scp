@@ -1,5 +1,7 @@
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, statSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { CLI_NAME } from "@scp-dev/core"
+import { parse } from "smol-toml"
 import { checkSurrogates, hookClient, type hookEntries, ours, shellWords } from "./hooks"
 
 type Json = Record<string, unknown>
@@ -10,6 +12,18 @@ const object = (value: unknown): value is Json => typeof value === "object" && v
 
 export const CODEX_ACTION = `Run \`codex\` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the ${CLI_NAME} hooks in /hooks).`
 const REVIEW = [`Codex will skip new or changed ${CLI_NAME} hooks until reviewed.`, CODEX_ACTION]
+
+export function codexHookConfig(userHooks: string) {
+  const file = join(dirname(userHooks), "config.toml")
+  let bytes: Buffer | undefined
+  try {
+    if (statSync(file, { throwIfNoEntry: false })) bytes = readFileSync(file)
+    const config: Json = bytes ? parse(bytes.toString("utf8")) : {}
+    return { bytes, config, disabled: object(config.features) && config.features.hooks === false }
+  } catch {
+    return { bytes, config: undefined, disabled: false }
+  }
+}
 
 const MATCHERS = new Set([
   "PreToolUse",

@@ -2,7 +2,7 @@
 //! files setup brings up to date.
 
 use super::codex_hooks::{self, Snapshot};
-use super::codex_trust::{Mode, installed_lines};
+use super::codex_trust::{Mode, hooks_disabled, installed_lines};
 use super::files::{read_bytes, read_text};
 use super::hook_cmd::{
     AGY_HOOK_SET, AGY_UNVERIFIED, BLOCK_STOP, HookLaunch, HookOptions, PUSH_WAIT,
@@ -543,7 +543,12 @@ fn apply_hooks(
             let entries = hook_entries(harness, &hook_options);
             let preview = || -> Result<_, HookError> {
                 let snapshot = Snapshot::read(write_target(&target)?)?;
-                let report = codex_hooks::merge(snapshot.original.as_deref(), &entries, &[])?;
+                let mut report = codex_hooks::merge(snapshot.original.as_deref(), &entries, &[])?;
+                if !report.review.is_empty()
+                    && hooks_disabled(&hooks_target(harness, "user", env, cwd))
+                {
+                    report.review.clear();
+                }
                 Ok((snapshot, report))
             };
             match preview() {

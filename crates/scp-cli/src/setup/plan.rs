@@ -1,6 +1,7 @@
 //! What `swarm setup` would change: one step per mount, rule list and hooks file, each applied later against the file as it is then.
 
 use super::codex_hooks;
+use super::codex_trust::hooks_disabled;
 use super::files::{
     Apply, Edit, WriteOptions, agy_settings, backup, edit_field, edit_parts, exists, file_mode,
     fs_error, json_edit, link_problem, read_json, read_text, remove_with_backup, unreadable_agy,
@@ -1215,7 +1216,7 @@ fn plan_codex_hooks(plan: &mut Plan, file: &str, ctx: &Ctx, action: CodexAction)
         CodexAction::Install { block_stop, .. } => Some(*block_stop),
         CodexAction::Undo(_) => None,
     };
-    let (snapshot, report) = match codex_hooks::read_setup(file, block_stop, &ctx.launch()) {
+    let (snapshot, mut report) = match codex_hooks::read_setup(file, block_stop, &ctx.launch()) {
         Ok(result) => result,
         Err(error) => {
             plan.problem(
@@ -1263,6 +1264,9 @@ fn plan_codex_hooks(plan: &mut Plan, file: &str, ctx: &Ctx, action: CodexAction)
     };
     let mut lines = vec![head];
     lines.extend(details);
+    if !report.review.is_empty() && hooks_disabled(file) {
+        report.review.clear();
+    }
     lines.extend(report.review.iter().cloned());
     plan.codex_review = !report.review.is_empty();
     let file = file.to_owned();

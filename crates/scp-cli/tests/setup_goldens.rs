@@ -423,6 +423,12 @@ fn setup_command(
 fn codex_trust_matches_on_write_plan_up_and_no_op_write() {
     let g = goldens();
     let now_s = g["now"].as_i64().unwrap() / 1000;
+    for (name, enabled) in [("codexTrust", false), ("codexTrustEnabled", true)] {
+        codex_trust_runs(name, enabled, now_s, g[name].as_array().unwrap());
+    }
+}
+
+fn codex_trust_runs(name: &str, enabled: bool, now_s: i64, cases: &[Value]) {
     let root = scratch();
     let home = root.to_str().unwrap();
     let env = setup_env(home);
@@ -432,11 +438,12 @@ fn codex_trust_matches_on_write_plan_up_and_no_op_write() {
     std::fs::write(
         mcp_file("codex", &env),
         format!(
-            "[features]\nhooks = false\n[mcp_servers.scp]\ncommand = \"{home}/swarm\"\nargs = [\"mcp\", \"--harness\", \"codex\"]\n"
+            "[features]\nhooks = {enabled}\n[mcp_servers.scp]\ncommand = \"{home}/swarm\"\n\
+             args = [\"mcp\", \"--harness\", \"codex\"]\n"
         ),
     )
     .unwrap();
-    for case in g["codexTrust"].as_array().unwrap() {
+    for case in cases {
         let mode = if case["mode"] == "unsupported" {
             "unsupported\n"
         } else {
@@ -451,10 +458,10 @@ fn codex_trust_matches_on_write_plan_up_and_no_op_write() {
         };
         let calls = || std::fs::read_to_string(root.join("calls")).unwrap_or_default();
         let before = calls();
-        setup_command(&env, home, now_s, "codex trust", case, options);
+        setup_command(&env, home, now_s, name, case, options);
         if case["mode"] == "plan" {
             assert_eq!(calls(), before);
-        } else if case["mode"] == "up" {
+        } else if !enabled || case["mode"] == "up" {
             assert_eq!(calls(), format!("{before}mcp list\n"));
         } else {
             assert_eq!(calls(), format!("{before}mcp list\napp-server\n"));

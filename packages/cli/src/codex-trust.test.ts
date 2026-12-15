@@ -25,6 +25,7 @@ import { codexHookTrust, codexTrustKey, codexTrustLines, installedCodexTrust, se
 const unchecked =
   "Codex hook trust not checked. `swarm hooks install --harness codex --scope user --write` installs or updates SCP's Codex hooks, then checks trust."
 const absent = "SCP's Codex hooks are not installed."
+const turnedOff = "Codex hooks are turned off in Codex's config (features.hooks = false), so SCP's hooks will not run."
 const trusted = "Codex hook trust (cached less than a minute ago). All swarm hooks are trusted or managed."
 const roots: string[] = []
 afterEach(() => {
@@ -220,13 +221,36 @@ test("trusted and managed hooks show only the cached plan summary", async () => 
   expect(f.starts()).toHaveLength(1)
 })
 
-test("turning off hooks in Codex suppresses untrusted hook warnings and review actions", async () => {
+test("turning off hooks in Codex skips the trust probe", async () => {
   const f = fixture("mixed")
   writeFileSync(f.config, "[features]\nhooks = false\n")
-  expect(await codexTrustLines(f)).toEqual(["Codex hooks are turned off in Codex's config (features.hooks = false), so SCP's hooks will not run."])
+  expect(await codexTrustLines(f)).toEqual([turnedOff])
   expect(await codexTrustLines({ ...f, mode: "warning" })).toEqual([])
   expect(await codexTrustLines({ ...f, mode: "plan" })).toEqual([])
-  expect(f.starts()).toHaveLength(1)
+  expect(f.calls()).toEqual([])
+})
+
+test("turning off hooks in Codex leaves a plan quiet without a cache", async () => {
+  const f = fixture()
+  writeFileSync(f.config, "features.hooks = false\n")
+  expect(await codexTrustLines({ ...f, mode: "plan" })).toEqual([])
+  expect(f.calls()).toEqual([])
+})
+
+test("turning off hooks in Codex is reported on write even without Codex on PATH", async () => {
+  const f = fixture()
+  writeFileSync(f.config, "[features]\nhooks = false\n")
+  expect(await installedCodexTrust({ ...f.env, PATH: "" }, f.root, "write")).toEqual([turnedOff])
+})
+
+test("turning off hooks in Codex takes precedence over an ambiguous hooks.json path", async () => {
+  const f = fixture()
+  writeFileSync(f.config, "[features]\nhooks = false\n")
+  const target = join(f.root, "elsewhere.json")
+  renameSync(f.file, target)
+  symlinkSync(target, f.file)
+  expect(await codexTrustLines(f)).toEqual([turnedOff])
+  expect(f.calls()).toEqual([])
 })
 
 test("no binary, invalid config, ambiguous paths and absent hooks never start a server", async () => {

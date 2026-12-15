@@ -26,7 +26,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import agyTools from "../../spec/schema/cli/agy-tools.json" with { type: "json" }
 import { RelayUsage } from "./common"
-import { codexCommands, codexHooksUnchanged, mergeCodexHooks } from "./codex-hooks"
+import { codexCommands, codexHookConfig, codexHooksUnchanged, mergeCodexHooks } from "./codex-hooks"
 import {
   AGY_HOOK_SET,
   agyHookSet,
@@ -1253,7 +1253,7 @@ function planCodexHooks(plan: Plan, file: string, ctx: Ctx, action: { blockStop:
   const launch = ctxLaunch(ctx)
   const undo = "forget" in action
   try {
-    const { target, original, content, lines, manual, review } = readCodexHooks(file, launch, undo ? undefined : action.blockStop)
+    const { target, original, content, lines, manual, review: notice } = readCodexHooks(file, launch, undo ? undefined : action.blockStop)
     const details: string[] = []
     for (const line of lines) {
       if (line.manual) warn(plan, harness, `hooks: ${file}: ${line.text}`)
@@ -1274,6 +1274,7 @@ function planCodexHooks(plan: Plan, file: string, ctx: Ctx, action: { blockStop:
       head = `merge the ${CLI_NAME} hooks into ${file}${action.held}`
       if (!hasHooks(harness, file, launch)) manifest = remember({ harness, kind: "hooks", file })
     }
+    const review = notice.length && codexHookConfig(file).disabled ? [] : notice
     plan.codexReview = review.length > 0
     addStep(plan, {
       harness,
@@ -1954,7 +1955,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
         } else inPlace = desiredHooks(target.kind, target.file, target.blockStop, target.launch) === undefined
       } catch {}
       check(inPlace, `${harness} hooks: ${inPlace ? "in place" : needsReview ? "needs review" : "missing"} in ${target.file}`)
-      if (harness === "codex" && which("codex")) deps.checkCodex?.(cli, target, !!plan.codexReview)
+      if (harness === "codex" && (which("codex") || codexHookConfig(target.file).disabled)) deps.checkCodex?.(cli, target, !!plan.codexReview)
       if (harness === "claude" && inPlace) cacheClaudeVersion(cli, env, runNeutral)
       if (target.kind === "muse" && inPlace) {
         const plugin = verifyMusePlugin(cli, pluginDir(target.file), runNeutral, readFileSync(resolved(target.file), "utf8"))

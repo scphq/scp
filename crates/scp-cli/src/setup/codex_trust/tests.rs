@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const UNCHECKED: &str = "Codex hook trust not checked. `swarm hooks install --harness codex --scope user --write` installs or updates SCP's Codex hooks, then checks trust.";
 const TRUSTED: &str =
     "Codex hook trust (cached less than a minute ago). All swarm hooks are trusted or managed.";
+const OFF: &str = "Codex hooks are turned off in Codex's config (features.hooks = false), \
+                   so SCP's hooks will not run.";
 const SERVER: &str = include_str!("../../../tests/fixtures/codex-trust.sh");
 const HOOKS: &str = r#"{"hooks":{
     "Stop":[{"hooks":[{"command":"echo swarm hook codex"}]},
@@ -252,17 +254,40 @@ fn trusted_and_managed_hooks_show_only_the_cached_plan_summary() {
 }
 
 #[test]
-fn turning_off_hooks_in_codex_suppresses_untrusted_hook_warnings_and_review_actions() {
+fn turning_off_hooks_in_codex_skips_the_trust_probe() {
     let f = fixture("mixed");
     fs::write(&f.config, "[features]\nhooks = false\n").unwrap();
-    assert_eq!(
-        f.lines(false),
-        ["Codex hooks are turned off in Codex's config (features.hooks = false), \
-          so SCP's hooks will not run."]
-    );
+    assert_eq!(f.lines(false), [OFF]);
     assert!(f.warnings().is_empty());
     assert!(f.lines(true).is_empty());
-    assert_eq!(f.starts(), 1);
+    assert!(!exists(&f.path("calls")));
+}
+
+#[test]
+fn turning_off_hooks_in_codex_leaves_a_plan_quiet_without_a_cache() {
+    let f = fixture("trusted");
+    fs::write(&f.config, "features.hooks = false\n").unwrap();
+    assert!(f.lines(true).is_empty());
+    assert!(!exists(&f.path("calls")));
+}
+
+#[test]
+fn turning_off_hooks_in_codex_is_reported_on_write_even_without_codex_on_path() {
+    let f = fixture("trusted");
+    fs::write(&f.config, "[features]\nhooks = false\n").unwrap();
+    fs::remove_file(&f.bin).unwrap();
+    assert_eq!(f.lines(false), [OFF]);
+}
+
+#[test]
+fn turning_off_hooks_in_codex_takes_precedence_over_an_ambiguous_hooks_path() {
+    let f = fixture("trusted");
+    fs::write(&f.config, "[features]\nhooks = false\n").unwrap();
+    let target = f.path("elsewhere.json");
+    fs::rename(&f.file, &target).unwrap();
+    symlink(target, &f.file).unwrap();
+    assert_eq!(f.lines(false), [OFF]);
+    assert!(!exists(&f.path("calls")));
 }
 
 #[test]
@@ -641,6 +666,49 @@ fn status_shares_the_js_cache_format_and_invalidates_each_key_input() {
     assert_eq!(f.lines(false), live);
     assert!(exists(&f.path("broker/codex-trust.json")));
     assert_eq!(f.starts(), 3);
+}
+
+#[test]
+fn turning_off_hooks_in_codex_omits_review_from_the_plan_and_completed_write() {
+    let f = fixture("setup");
+    executable(&f.path("swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
+    fs::remove_file(&f.file).unwrap();
+    fs::write(
+        &f.config,
+        format!(
+            "[features]\nhooks = false\n[mcp_servers.scp]\ncommand = \"{}/swarm\"\n\
+             args = [\"mcp\", \"--harness\", \"codex\"]\n",
+            f.root.0
+        ),
+    )
+    .unwrap();
+    for write in [false, true] {
+        let options = SetupOptions {
+            harness: Some("codex".into()),
+            write,
+            ..SetupOptions::default()
+        };
+        let output = std::cell::RefCell::new(Vec::new());
+        let code = relay_setup_with_output(
+            &options,
+            f.env.clone(),
+            &f.root.0,
+            now_s(),
+            &|line| output.borrow_mut().push(line.to_owned()),
+            &|_| {},
+        );
+        assert_eq!(code, Ok(0));
+        let text = output.into_inner().join("\n");
+        assert!(text.contains("SessionStart: new -> 0:0"));
+        assert!(!text.contains("Codex will skip"));
+        assert!(!text.contains("Run `codex` interactively"));
+        assert!(!text.contains("Codex hook trust"));
+        assert_eq!(text.matches(OFF).count(), usize::from(write));
+        if write {
+            assert!(text.contains("codex hooks: done"));
+        }
+    }
+    assert_eq!(f.read("calls"), "mcp list\n");
 }
 
 #[test]

@@ -1697,6 +1697,19 @@ describe("Codex hook slots", () => {
   const action = 'Run `codex` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the swarm hooks in /hooks).'
   const other = { type: "command", command: "notify" }
 
+  test("turning off hooks in Codex omits review from the plan and completed write", () => {
+    const f = fixture()
+    writeFileSync(f.files.codex, "[features]\nhooks = false\n")
+    for (const write of [false, true]) {
+      const { text, code } = setup(f, { ...options, write })
+      expect(code).toBe(0)
+      expect(text).toContain("SessionStart: new -> 0:0")
+      expect(text).not.toContain(warning)
+      expect(text).not.toContain(action)
+      if (write) expect(text).toContain("codex hooks: done")
+    }
+  })
+
   test("a fresh plan and the completed write both name the hooks to review", () => {
     const f = fixture()
     const dry = setup(f, { harness: "codex" }).text
