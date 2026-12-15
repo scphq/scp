@@ -54,10 +54,14 @@ impl ObjBackend {
     }
 }
 
+type HomeCell = tokio::sync::OnceCell<Arc<ObjHome>>;
+
 /// The backend and, for PostgreSQL, the pool that creates each account's schema.
 pub(super) struct ObjStores {
     backend: ObjBackend,
     admin: tokio::sync::OnceCell<sqlx::PgPool>,
+    /// Homes opened by shared mail checks until the account takes ownership.
+    opening: std::sync::Mutex<HashMap<String, Arc<HomeCell>>>,
 }
 
 /// The name an account's store goes by: its id when that is a plain name, else a digest of it.
@@ -84,6 +88,7 @@ impl ObjStores {
         Self {
             backend,
             admin: tokio::sync::OnceCell::new(),
+            opening: std::sync::Mutex::default(),
         }
     }
 
@@ -1104,13 +1109,22 @@ impl AccountHub {
         self.obj_stores.served()
     }
 
+    fn home_cell(&self) -> Arc<HomeCell> {
+        obj_host::locked(&self.obj_stores.opening)
+            .entry(self.account_id.clone())
+            .or_default()
+            .clone()
+    }
+
     /// The account's engine, opened and migrated on first use.
     pub(super) async fn obj_home(&mut self) -> Result<Arc<ObjHome>> {
         if let Some(home) = &self.obj {
             return Ok(home.clone());
         }
-        let home = self.open_obj_home().await?;
+        let cell = self.home_cell();
+        let home = cell.get_or_try_init(|| self.open_obj_home()).await?.clone();
         self.obj = Some(home.clone());
+        obj_host::locked(&self.obj_stores.opening).remove(&self.account_id);
         Ok(home)
     }
 
@@ -1312,19 +1326,23 @@ impl AccountHub {
     }
 
     /// Replay and wake scans can precede the first objectives call after a restart.
-    async fn mail_context(&self) -> Result<Option<(Arc<ObjHome>, ReadView)>> {
+    pub(super) async fn mail_context(&self) -> Result<Option<(Arc<ObjHome>, ReadView)>> {
         let home = if let Some(home) = &self.obj {
             home.clone()
         } else {
-            if !self
-                .obj_stores
-                .exists(&self.account_id)
-                .await
-                .map_err(relay_error)?
+            let cell = self.home_cell();
+            if !cell.initialized()
+                && !self
+                    .obj_stores
+                    .exists(&self.account_id)
+                    .await
+                    .map_err(relay_error)?
             {
                 return Ok(None);
             }
-            Box::pin(self.open_obj_home()).await?
+            Box::pin(cell.get_or_try_init(|| self.open_obj_home()))
+                .await?
+                .clone()
         };
         let view = self.obj_view(&home, self.all_endpoints().await?).await?;
         Ok(Some((home, view)))

@@ -24,6 +24,13 @@ async function mailDrops(socket: Session["socket"]) {
   return rows.filter((row) => row.event === "objectives_mail_dropped").map(({ endpoint, detail }) => ({ endpoint, detail }));
 }
 
+async function waitForRevocation(socket: Session["socket"]) {
+  await waitFor(async () => {
+    const { machines } = result(await socket.call("machines")) as { machines: { name: string; kind: string }[] };
+    return machines.some((m) => m.name === "desk" && m.kind === "revoked");
+  }, "desk revocation");
+}
+
 async function adoption(world: ReviewWorld, path: (typeof paths)[number], mode: "same" | "changed" | "unknown" | "removed") {
   const change = mode === "changed";
   const native = world.target!.name.startsWith("rust-");
@@ -100,7 +107,7 @@ for (const name of targetNames) {
     const worldForTest = () => new ReviewWorld(name === "hosted" ? "hosted" : "hub", target);
     beforeAll(() => target.start({}, {}, [], { SCP_TEST_HOOKS: "1", SCP_TEST_HOST_WRITE_FAILS: marker }), 20000);
     afterAll(() => target.stop());
-    // The container has no access to the claim and binding fixtures.
+    // The container cannot seed a missing claim member or replace a binding directly.
     for (const path of name === "docker" ? [] : paths) {
       for (const [mode, drop, outcome] of [
         ["same", false, "delivers the assignment and ask once for the same controller"],
@@ -139,10 +146,9 @@ for (const name of targetNames) {
         expect(result(await sender.call("snapshot"))).toMatchObject({ unread: { [address]: 3 } });
         await world.revoke(member);
         const { socket: observer } = await world.session(owner, { observe: true });
-        await waitFor(async () => {
-          const { machines } = result(await observer.call("machines")) as { machines: { name: string; kind: string }[] };
-          return machines.some((m) => m.name === "desk" && m.kind === "revoked");
-        }, "desk revocation");
+        await waitForRevocation(observer);
+        const drops = await mailDrops(observer);
+        expect(drops).toEqual([{ endpoint: address, detail: { deliveries: 2, reason: "reclaim" } }]);
 
         const next = await world.session(owner, claim);
         expect(result(await next.socket.call("whoami"))).toMatchObject({ id });
@@ -154,7 +160,56 @@ for (const name of targetNames) {
         result(await bridge.call("subscribe", { after: 0 }));
         const replay = bridge.frames.filter((frame) => frame.method === "deliver").map((frame) => (frame.params as Delivery).message.id);
         expect({ direct: messages.map((m) => m.id), bridge: replay }).toEqual({ direct: [plain.id], bridge: [plain.id] });
-        expect(await mailDrops(observer)).toEqual([{ endpoint: address, detail: { deliveries: 2, reason: "reclaim" } }]);
+        expect(await mailDrops(observer)).toEqual(drops);
+      } finally {
+        await world.close();
+      }
+    }, 20000);
+
+    test("a replacement bridge receives only ordinary mail for a revoked machine's mirrored agent", async () => {
+      const world = worldForTest();
+      try {
+        const owner = await world.device("m");
+        const member = await world.device("n");
+        const { socket: original } = await world.session(member, hello);
+        const mirror = { endpoints: [agent("lead")], full: true };
+        result(await original.call("mirror", mirror));
+        const { client, socket: sender } = await world.session(owner, { machine: "source", human: true, tty: true });
+        const { address } = await assignAndAsk(world, client);
+        const plain = result(await sender.call("send", { to: "desk/lead", body: "ordinary" })) as { id: string };
+        expect(result(await sender.call("snapshot"))).toMatchObject({ unread: { [address]: 3 } });
+        await world.revoke(member);
+        await waitForRevocation(sender);
+        const drops = await mailDrops(sender);
+        const { socket: bridge } = await world.session(owner, hello);
+        result(await bridge.call("mirror", mirror));
+        expect(result(await bridge.call("subscribe", { after: 0 }))).toMatchObject({ replayed: 1 });
+        const replay = bridge.frames.filter((frame) => frame.method === "deliver").map((frame) => frame.params as Delivery);
+        expect(replay.map((d) => [d.endpoint, d.message.id])).toEqual([["desk/lead", plain.id]]);
+        expect(drops).toEqual([{ endpoint: address, detail: { deliveries: 2, reason: "reclaim" } }]);
+        expect(await mailDrops(sender)).toEqual(drops);
+      } finally {
+        await world.close();
+      }
+    }, 20000);
+
+    test("ask_wait withholds an item thread reply until the agent regains access", async () => {
+      const world = worldForTest();
+      try {
+        const device = await world.device("m");
+        const { socket: asker } = await world.session(device, claim);
+        const { socket: peer } = await world.session(device, { machine: "other", claim: { handle: "peer" } });
+        const { client } = await world.session(device, { machine: "source", human: true, tty: true });
+        const { space, address, item } = await assignAndAsk(world, client);
+        const thread = `obj:${item.id}`;
+        const request = result(await asker.call("ask", { to: "other/peer", thread, body: "Ready?", wait_s: 0 })) as { id: string };
+        const reply = result(await peer.call("send", { to: "desk/lead", kind: "reply", reply_to: request.id, body: "Ready" })) as { id: string };
+        const wait = () => asker.call("ask_wait", { id: request.id, wait_s: 0 }).then(result);
+        await client.spaceMember({ space: space.id, principal: address, remove: true });
+        expect(await wait()).toEqual({ id: request.id, pending: true });
+        expect(result(await peer.call("receipts", { id: reply.id }))).toMatchObject({ recipients: [{ read_at: null }] });
+        await client.spaceMember({ space: space.id, principal: address, role: "member" });
+        expect(await wait()).toMatchObject({ id: request.id, reply: { id: reply.id, thread } });
       } finally {
         await world.close();
       }

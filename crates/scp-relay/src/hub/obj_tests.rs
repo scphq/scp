@@ -2066,6 +2066,34 @@ async fn a_purged_side_chat_takes_its_messages_and_deliveries_with_it() {
 }
 
 #[tokio::test]
+async fn concurrent_mail_checks_and_objectives_calls_share_one_home_after_restart() {
+    let dir = std::env::temp_dir().join(crate::random("scp-obj-mail-"));
+    let backend = ObjBackend::Sqlite(dir.clone());
+    let (hub, g) = fixture().await;
+    let restart = || {
+        Hub::new(hub.store.clone(), crate::http::Limits::default()).with_objectives(backend.clone())
+    };
+    {
+        let first = restart();
+        let local = first.account(&g).await;
+        let mut account = local.lock().await;
+        assert!(account.mail_context().await.unwrap().is_none());
+        account.obj_home().await.unwrap();
+    }
+    {
+        let next = restart();
+        let local = next.account(&g).await;
+        let mut account = local.lock().await;
+        let (a, b) = tokio::join!(account.mail_context(), account.mail_context());
+        let (a, _) = a.unwrap().unwrap();
+        let (b, _) = b.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &account.obj_home().await.unwrap()));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn after_a_restart_maintenance_opens_the_objectives_of_every_account_that_keeps_them() {
     let dir = std::env::temp_dir().join(&crate::random("scp-obj-restart-")[..40]);
     std::fs::create_dir_all(&dir).unwrap();

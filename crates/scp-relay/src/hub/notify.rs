@@ -661,6 +661,7 @@ pub(super) async fn revoke_tokens(
         let release = HubWrite {
             require_machines: vec![(m.name.clone(), Some(m.token_id.clone()))],
             remove_machines: vec![m.name.clone()],
+            drop_machine_objective_mail: vec![(m.name.clone(), now)],
             tombstones: vec![tombstone],
             events: vec![super::audit(
                 "machine_unbind",

@@ -337,8 +337,8 @@ pub struct HubWrite {
     pub denied_before: Option<i64>,
     /// Endpoint rows to upsert after removals.
     pub endpoints: Vec<Endpoint>,
-    /// Endpoint and member ids for newly issued direct claims only.
-    pub claim_members: Vec<(String, String)>,
+    /// Newly issued direct claims only (endpoint id, member id, write time in ms).
+    pub claim_members: Vec<(String, String, i64)>,
     /// Endpoint ids to delete together with all their deliveries.
     pub remove_endpoints: Vec<String>,
     /// Delete every delivery for these endpoints without deleting their rows.
@@ -354,6 +354,8 @@ pub struct HubWrite {
     pub machines: Vec<Machine>,
     /// Bindings to delete together with their tombstones and wake state.
     pub remove_machines: Vec<String>,
+    /// Drop objectives mail for every endpoint of a revoked machine (name, now).
+    pub drop_machine_objective_mail: Vec<(String, i64)>,
     /// Tombstones to upsert after binding changes.
     pub tombstones: Vec<Tombstone>,
     /// Delivery states to update, preserving their identity.

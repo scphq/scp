@@ -1117,7 +1117,7 @@ async fn adoption_suite(s: &dyn RelayStore, base: &Endpoint) {
             ..HubWrite::default()
         };
         if let Some(member) = actor {
-            claim.claim_members.push((e.id.clone(), member.into()));
+            claim.claim_members.push((e.id.clone(), member.into(), 1));
         }
         s.hub_write(a, claim).await.unwrap();
         e.fields = r#"{"auth":"account","presence":"offline"}"#.into();
@@ -1220,13 +1220,16 @@ async fn reclaim_suite(s: &dyn RelayStore, base: &Endpoint) {
             id: id.into(),
             handle: id.into(),
             token_hash: Some(format!("token-{now}")),
-            last_seen: Some(now),
+            last_seen: Some(now - 1),
             ..base.clone()
         }],
-        claim_members: vec![(id.into(), member.into())],
+        claim_members: vec![(id.into(), member.into(), now)],
         ..HubWrite::default()
     };
-    s.hub_write(a, claim("first", 100)).await.unwrap();
+    s.put_endpoint(a, claim("first", 100).endpoints.remove(0))
+        .await
+        .unwrap();
+    assert_eq!(s.claim_member(a, id).await.unwrap(), None);
     for (name, envelope) in [
         ("reclaim-assignment", r#"{"obj":{"type":"assigned"}}"#),
         ("reclaim-ask", r#"{"obj":{"type":"asked"}}"#),
@@ -1243,18 +1246,28 @@ async fn reclaim_suite(s: &dyn RelayStore, base: &Endpoint) {
             .await
             .unwrap();
     }
-    s.hub_write(a, claim("first", 200)).await.unwrap();
-    let mut stale = claim("second", 250);
+    let queued = s.deliveries(a, id, 0).await.unwrap();
+    s.hub_write(a, claim("second", 150)).await.unwrap();
+    assert_eq!(s.deliveries(a, id, 0).await.unwrap(), queued);
+    assert!(
+        !s.events(a, EventLog::Audit, 0)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == "objectives_mail_dropped" && e.endpoint.as_deref() == Some(id))
+    );
+    s.hub_write(a, claim("second", 200)).await.unwrap();
+    let mut stale = claim("third", 250);
     stale
         .claim_members
-        .push(("missing".into(), "second".into()));
+        .push(("missing".into(), "third".into(), 250));
     assert!(matches!(
         s.hub_write(a, stale).await,
         Err(StoreError::NotFound)
     ));
     assert_eq!(s.deliveries(a, id, 0).await.unwrap().len(), 3);
-    s.hub_write(a, claim("second", 300)).await.unwrap();
-    s.hub_write(a, claim("third", 400)).await.unwrap();
+    s.hub_write(a, claim("third", 300)).await.unwrap();
+    s.hub_write(a, claim("fourth", 400)).await.unwrap();
     let kept = s.deliveries(a, id, 0).await.unwrap();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].message_id, "reclaim-plain");
@@ -1272,6 +1285,110 @@ async fn reclaim_suite(s: &dyn RelayStore, base: &Endpoint) {
         serde_json::from_str::<serde_json::Value>(&rows[0].detail).unwrap(),
         serde_json::json!({"deliveries":2,"reason":"reclaim"})
     );
+}
+
+async fn revocation_suite(s: &dyn RelayStore, base: &Endpoint) {
+    let a = "hub";
+    let machine = Machine {
+        name: "desk".into(),
+        kind: "bridge".into(),
+        token_id: "desk-token".into(),
+        binding: None,
+        ..s.machines(a).await.unwrap().remove(0)
+    };
+    let mut setup = HubWrite {
+        machines: vec![machine.clone()],
+        ..HubWrite::default()
+    };
+    for id in ["mirrored", "human", "direct", "untagged", "other"] {
+        setup.endpoints.push(Endpoint {
+            id: id.into(),
+            handle: id.into(),
+            machine: if id == "other" { "host" } else { "desk" }.into(),
+            kind: if id == "human" { "human" } else { "agent" }.into(),
+            token_hash: (id == "direct").then(|| "direct-token".into()),
+            fields: if id == "direct" {
+                r#"{"auth":"account"}"#
+            } else {
+                r#"{"auth":"account+bridge"}"#
+            }
+            .into(),
+            ..base.clone()
+        });
+    }
+    s.hub_write(a, setup).await.unwrap();
+    let to = |id: &str| NewDelivery {
+        endpoint: id.into(),
+        expires_at: 1000,
+        state: "{}".into(),
+    };
+    for (name, tag) in [("desk-assignment", "assigned"), ("desk-ask", "asked")] {
+        let mut mail = message(name);
+        mail.envelope = serde_json::json!({"obj":{"type":tag}}).to_string();
+        s.store_message(
+            a,
+            mail,
+            vec![to("mirrored"), to("human"), to("direct"), to("other")],
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let plain = s
+        .store_message(
+            a,
+            message("desk-plain"),
+            vec![to("mirrored"), to("untagged")],
+            None,
+        )
+        .await
+        .unwrap();
+    let tomb = Tombstone {
+        name: machine.name.clone(),
+        actor_id: Some(machine.actor_id.clone()),
+        user_id: Some(machine.user_id.clone()),
+        at: 500,
+    };
+    let release = HubWrite {
+        require_machines: vec![(machine.name.clone(), Some(machine.token_id.clone()))],
+        remove_machines: vec![machine.name.clone()],
+        drop_machine_objective_mail: vec![(machine.name.clone(), tomb.at)],
+        tombstones: vec![tomb.clone()],
+        ..HubWrite::default()
+    };
+    let before = s.events(a, EventLog::Audit, 0).await.unwrap();
+    let mut invalid = release.clone();
+    invalid.adopt_claims.push(("missing".into(), None, 500));
+    assert!(matches!(
+        s.hub_write(a, invalid).await,
+        Err(StoreError::Conflict)
+    ));
+    assert!(s.machines(a).await.unwrap().contains(&machine));
+    assert_eq!(s.deliveries(a, "mirrored", 0).await.unwrap().len(), 3);
+    assert_eq!(s.events(a, EventLog::Audit, 0).await.unwrap(), before);
+
+    s.hub_write(a, release).await.unwrap();
+    assert!(!s.machines(a).await.unwrap().contains(&machine));
+    assert_eq!(s.tombstones(a).await.unwrap(), vec![tomb]);
+    assert_eq!(s.deliveries(a, "mirrored", 0).await.unwrap(), plain[..1]);
+    assert_eq!(s.deliveries(a, "untagged", 0).await.unwrap(), plain[1..]);
+    assert_eq!(s.deliveries(a, "other", 0).await.unwrap().len(), 2);
+    let events = s.events(a, EventLog::Audit, 0).await.unwrap();
+    let drops = &events[before.len()..];
+    assert_eq!(drops.len(), 3);
+    for id in ["mirrored", "human", "direct"] {
+        let row = drops
+            .iter()
+            .find(|e| e.endpoint.as_deref() == Some(id))
+            .unwrap();
+        assert_eq!(row.kind, "objectives_mail_dropped");
+        assert_eq!(row.at, 500);
+        assert_eq!(row.reference, None);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&row.detail).unwrap(),
+            serde_json::json!({"deliveries":2,"reason":"reclaim"})
+        );
+    }
 }
 
 async fn hub_suite(s: Arc<dyn RelayStore>) {
@@ -1751,6 +1868,7 @@ async fn hub_suite(s: Arc<dyn RelayStore>) {
     assert!(s.messages("hub", None, 0, 100).await.unwrap().is_empty());
     adoption_suite(s.as_ref(), &endpoint).await;
     reclaim_suite(s.as_ref(), &endpoint).await;
+    revocation_suite(s.as_ref(), &endpoint).await;
     s.hub_write(
         "hub",
         HubWrite {

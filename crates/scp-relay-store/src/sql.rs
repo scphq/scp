@@ -767,6 +767,20 @@ impl Transaction {
             )
             .await?;
         }
+        for (machine, now) in changes.drop_machine_objective_mail {
+            let endpoints = self
+                .texts(
+                    "SELECT e.id FROM endpoints e WHERE e.account_id=$1 AND e.machine=$2
+                     AND EXISTS (SELECT 1 FROM deliveries d WHERE d.account_id=e.account_id AND d.endpoint=e.id)",
+                    args![a, &machine],
+                    "id",
+                )
+                .await?;
+            for endpoint in endpoints {
+                self.drop_objective_mail(a, &endpoint, now, "reclaim")
+                    .await?;
+            }
+        }
         for name in changes.remove_machines {
             self.execute(
                 "DELETE FROM machines WHERE account_id=$1 AND name=$2",
@@ -828,17 +842,16 @@ impl Transaction {
             valid(&e.fields)?;
             self.execute("INSERT INTO endpoints(account_id,id,machine,handle,kind,token_hash,created_at,last_seen,payload,fields) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(account_id,id) DO UPDATE SET machine=excluded.machine,handle=excluded.handle,kind=excluded.kind,token_hash=excluded.token_hash,created_at=excluded.created_at,last_seen=excluded.last_seen,payload=excluded.payload,fields=excluded.fields",args![a,&e.id,&e.machine,&e.handle,&e.kind,&e.token_hash,e.created_at,e.last_seen,&json(&e)?,&e.fields]).await?;
         }
-        for (endpoint, member) in changes.claim_members {
+        for (endpoint, member, now) in changes.claim_members {
             let rows = self
                 .rows(
-                    "SELECT claim_member,COALESCE(last_seen,created_at) AS at
-                     FROM endpoints WHERE account_id=$1 AND id=$2",
+                    "SELECT claim_member FROM endpoints WHERE account_id=$1 AND id=$2",
                     args![a, &endpoint],
                 )
                 .await?;
             let row = rows.first().ok_or(StoreError::NotFound)?;
             if claim_changed(row.optional_text("claim_member")?.as_deref(), Some(&member)) {
-                self.drop_objective_mail(a, &endpoint, row.int("at")?, "reclaim")
+                self.drop_objective_mail(a, &endpoint, now, "reclaim")
                     .await?;
             }
             self.execute(

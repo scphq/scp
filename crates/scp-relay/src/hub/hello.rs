@@ -450,7 +450,7 @@ impl AccountHub {
             if token.is_some() {
                 changes
                     .claim_members
-                    .push((endpoint.id.clone(), g.actor_id.clone()));
+                    .push((endpoint.id.clone(), g.actor_id.clone(), now));
             }
         }
         endpoint.last_seen = Some(now);
