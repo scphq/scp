@@ -11,10 +11,13 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use crate::paths::Paths;
 use crate::procs::Procs;
 use crate::proto::{Limits, PREAMBLE, RpcError};
-use crate::state::{ConnectionId, Mode, State};
+use crate::state::{ConnectionId, MailWait, Mode, State};
 use crate::store::{Row, SqlValue, Storage};
 
 pub type SharedCore = Arc<Mutex<Core>>;
+
+/// A ticketed wake run needs time for its harness to queue the offer.
+const TICKET_HOLD_S: i64 = 180;
 
 pub struct Core {
     pub store: Arc<dyn Storage>,
@@ -248,6 +251,7 @@ impl Core {
     ) -> Result<Value, RpcError> {
         let endpoint = connection.endpoint.clone().unwrap_or_default();
         match method {
+            "first_tool_call" => self.first_tool_call(&connection, params).await,
             "whoami" => {
                 let row = self.must_endpoint(&endpoint).await?;
                 let mut view = self.view(&row).await?;
@@ -315,7 +319,11 @@ impl Core {
                 self.topic_change(conn, method, params).await
             }
             "ask_wait" => self.ask_wait(&endpoint, params).await,
-            "inbox" if crate::session::flag(params, "offer") => self.offer(&endpoint, params).await,
+            "inbox" if crate::session::flag(params, "offer") => {
+                let subagents = connection.waker.as_deref() == Some(endpoint.as_str());
+                let hold_s = connection.ticket.is_some().then_some(TICKET_HOLD_S);
+                self.offer(&endpoint, params, subagents, hold_s).await
+            }
             "inbox" => self.inbox(&endpoint, params).await,
             "ack" => {
                 self.ack(&endpoint, params.get("seqs").unwrap_or(&Value::Null))
@@ -360,11 +368,6 @@ impl Core {
             "hibernate" => self.hibernate_rpc(conn, params).await,
             "holds" | "hold_show" | "hold_release" | "hold_refuse" => {
                 let result = self.review_hold(conn, method, params).await?;
-                if method == "hold_release"
-                    && let Some(id) = params.get("id").and_then(Value::as_str)
-                {
-                    Box::pin(self.obj_hold_released(id, &result)).await?;
-                }
                 if method == "hold_refuse"
                     && let Some(id) = params.get("id").and_then(Value::as_str)
                 {
@@ -722,7 +725,13 @@ impl Core {
                 .clone()
                 .ok_or_else(|| RpcError::new(ErrorCode::Unauthorized, "call hello first"))?;
             let closed = connection.closed.clone();
-            let waiter = guard.state.waiter(&endpoint);
+            let (waiter, _poll) = guard.state.mail_waiter(
+                &endpoint,
+                conn,
+                MailWait::Inject {
+                    prompt_only: crate::session::flag(&params, "prompt_only"),
+                },
+            );
             let notified = waiter.notified();
             let disconnected = closed.notified();
             tokio::pin!(notified, disconnected);

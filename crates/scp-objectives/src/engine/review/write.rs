@@ -1,5 +1,5 @@
 //! Changes to rounds and the completion they authorize.
-use super::facts::ContributionChange;
+use super::facts::{ContributionChange, UNKNOWN_CONTROLLER, contribution_controller};
 use super::*;
 use crate::types::{ObjKind, ObjReviewDecision, ObjReviewDismissal};
 
@@ -27,6 +27,33 @@ fn send_back_patch(kind: ObjKind, states: &[ObjState]) -> Option<Params> {
         ("status", "in_progress")
     };
     Some([(field.to_owned(), value.into())].into_iter().collect())
+}
+
+enum RequestRefusal {
+    Reviewer,
+    Requester,
+    Contributor,
+}
+
+impl RequestRefusal {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Reviewer => "Reviewer is ineligible",
+            Self::Requester => {
+                "The requester could not be identified, so this request cannot be made."
+            }
+            Self::Contributor => {
+                "A contributor to this item could not be identified, so it cannot be approved. Open a new item for this work."
+            }
+        }
+    }
+
+    fn notice(self) -> &'static str {
+        match self {
+            Self::Contributor => self.message(),
+            Self::Reviewer | Self::Requester => "A reviewer must be named.",
+        }
+    }
 }
 
 enum Mutation<'a> {
@@ -164,7 +191,7 @@ impl Objectives {
                     note.as_deref(),
                 ))
                 .await?
-                .ok_or_else(|| refused("review_ineligible", "Reviewer is ineligible"))?
+                .map_err(|why| refused("review_ineligible", why.message()))?
             }
             Mutation::Decide { id, decision } => {
                 let round = Box::pin(self.decide_review(
@@ -214,16 +241,25 @@ impl Objectives {
         previous: Option<&ReviewRow>,
         material: &str,
         note: Option<&str>,
-    ) -> Res<Option<ReviewRow>> {
+    ) -> Res<Result<ReviewRow, RequestRefusal>> {
+        if item.review_contributors.contains(UNKNOWN_CONTROLLER) {
+            return Ok(Err(RequestRefusal::Contributor));
+        }
         let requester = ctx.caller.principal.clone();
-        let ids = self
-            .add_contributors(item, ContributionChange::Requester(&requester))
+        let Some(requester_controller) =
+            contribution_controller(self.review_facts()?, &requester).await?
+        else {
+            return Ok(Err(RequestRefusal::Requester));
+        };
+        let mut ids = self
+            .add_contributors(item, ContributionChange::Request)
             .await?;
+        ids.insert(requester_controller);
         let Some(controller) = self
             .eligible_controller(write, space, item, reviewer, &ids)
             .await?
         else {
-            return Ok(None);
+            return Ok(Err(RequestRefusal::Reviewer));
         };
         if let Some(prior) = previous.filter(|r| r.outstanding()) {
             self.dismiss(write, ctx, space, item, prior, ObjReviewDismissal::Replaced)
@@ -280,7 +316,7 @@ impl Objectives {
                 &sql_args![&item.id, &id],
             )
             .await?;
-        Ok(Some(round))
+        Ok(Ok(round))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -567,13 +603,12 @@ fn handback_reviewer<'a>(space: &'a Space, from: &str) -> Option<&'a str> {
     default_reviewer.as_deref()
 }
 
-fn handback_notice(body: &str) -> String {
-    const SUFFIX: &str = "\n\nA reviewer must be named.";
-    let mut end = body.len().min(BODY_BYTES - SUFFIX.len());
+fn handback_notice(body: &str, notice: &str) -> String {
+    let mut end = body.len().min(BODY_BYTES - 2 - notice.len());
     while !body.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}{SUFFIX}", &body[..end])
+    format!("{}\n\n{notice}", &body[..end])
 }
 
 impl Objectives {
@@ -598,7 +633,7 @@ impl Objectives {
             return Ok(());
         }
         let caller = &ctx.caller.principal;
-        if caller != "system"
+        let refusal = if caller != "system"
             && self
                 .review_facts()?
                 .principal_facts(caller)
@@ -608,7 +643,7 @@ impl Objectives {
         {
             let previous = self.latest_review(&item).await?;
             let material = self.material(&item).await?;
-            if self
+            match self
                 .request_review(
                     write,
                     ctx,
@@ -620,16 +655,19 @@ impl Objectives {
                     None,
                 )
                 .await?
-                .is_some()
             {
-                return Ok(());
+                Ok(_) => return Ok(()),
+                Err(why) => why,
             }
-        }
+        } else {
+            RequestRefusal::Reviewer
+        };
         let comment = &mut results[handback.comment];
         let body = handback_notice(
             comment["body"]
                 .as_str()
                 .ok_or_else(|| sql::storage("missing handback body"))?,
+            refusal.notice(),
         );
         let id = comment["id"]
             .as_str()

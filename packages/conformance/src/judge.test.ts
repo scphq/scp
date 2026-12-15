@@ -72,6 +72,20 @@ describe.each(targetNames.filter((name) => name !== "docker"))("%s relay judge c
     test.skip("requires SCP_RELAY_BIN");
     return;
   }
+  if (name === "ts" || name === "hosted")
+    test("the dashboard still lists and releases a hold with judging off", async () => {
+      await judged(name, async ({ target, alpha, beta }) => {
+        expect(await target.holds("acme", "held")).toEqual([]);
+        await target.judge("acme", true);
+        const held = (await send(alpha, "check STUB-HOLD")).result as SendResult;
+        const id = held.held!.hold_id;
+        await target.judge("acme", false);
+        expect(await target.holds("acme", "held")).toMatchObject([{ id, state: "held" }]);
+        expect((await target.review("acme", "release", id)).status).toBe(200);
+        await waitFor(() => bodies(beta).includes("check STUB-HOLD"), "the released message");
+        expect(await target.holds("acme", "held")).toEqual([]);
+      });
+    }, 60000);
   test("an owner turns the judge on; a held message waits for review, and a release delivers it and tells the sender", async () => {
     await judged(name, async ({ target, connect, model, alpha, beta }) => {
       const before = await send(alpha, "plain work STUB-HOLD");
@@ -236,6 +250,61 @@ describe.each(targetNames.filter((name) => name !== "docker"))("%s relay judge c
       expect((sent.result as SendResult).held).toBeUndefined();
       expect(Date.now() - started).toBeGreaterThanOrEqual(11000);
       await waitFor(() => bodies(beta).includes("waiting STUB-SLOW"), "the message delivered after the timeout");
+    });
+  }, 60000);
+});
+
+describe.each(targetNames.filter((name) => name === "rust-sqlite" || name === "rust-pg"))("%s relay judge recovery", (name) => {
+  if (!enabled(name)) {
+    test.skip("requires SCP_RELAY_BIN");
+    return;
+  }
+  test("with judging off a keyed retry stays held until the dashboard releases it", async () => {
+    await judged(name, async ({ target, alpha, beta, model }) => {
+      expect(await target.holds("acme", "held")).toEqual([]);
+      await target.judge("acme", true);
+      const key = { client_id: "held-off" };
+      const body = "check STUB-HOLD";
+      const held = (await send(alpha, body, key)).result as SendResult;
+      const id = held.held!.hold_id;
+      await target.judge("acme", false);
+      expect((await send(alpha, body, key)).result).toEqual(held);
+      expect((await send(alpha, "changed", key)).error?.data.code).toBe("invalid_params");
+      expect(await target.holds("acme", "held")).toMatchObject([{ id, state: "held" }]);
+      expect(bodies(beta)).toEqual([]);
+      expect((await target.review("acme", "release", id)).status).toBe(200);
+      await waitFor(() => bodies(beta).includes(body), "the released message");
+      expect(await target.holds("acme", "held")).toEqual([]);
+      expect(bodies(beta)).toEqual([body]);
+      expect(model.seen).toHaveLength(1);
+    });
+  }, 60000);
+  test("a legacy release stays unconfirmed across restart and rejects both reviews", async () => {
+    await judged(name, async ({ target, alpha, bridge, model }) => {
+      await target.judge("acme", true);
+      const key = { client_id: "legacy" };
+      const body = "interrupted STUB-HOLD";
+      const held = (await send(alpha, body, key)).result as SendResult;
+      const id = held.held!.hold_id;
+      const expiry = (await target.holds("acme", "held"))[0]!.expires_at;
+      await target.judge("acme", false);
+      await target.halt();
+      await target.seedUnconfirmedHold(id);
+      await target.resume();
+      expect(await target.holds("acme")).toMatchObject([{ id, state: "releasing", expires_at: expiry }]);
+      const sender = await bridge("acme", "alpha", [view("sender")]);
+      const recipient = await bridge("acme", "beta", [view("rcpt")]);
+      expect((await send(sender, body, key)).result).toEqual(held);
+      expect((await send(sender, "changed", key)).error?.data.code).toBe("invalid_params");
+      for (const action of ["release", "refuse"] as const) {
+        expect(await target.review("acme", action, id, "no")).toMatchObject({
+          status: 404,
+          body: { error: "not_found", message: `delivery of ${id} is unconfirmed (expires at ${expiry})` },
+        });
+      }
+      expect(await target.holds("acme")).toMatchObject([{ id, state: "releasing" }]);
+      expect(model.seen).toHaveLength(1);
+      expect(bodies(recipient)).toEqual([]);
     });
   }, 60000);
 });

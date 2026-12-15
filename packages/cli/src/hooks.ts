@@ -1013,7 +1013,8 @@ function subagentOf(payload: Json): { id: string; type?: string } | undefined {
 /** what a subagent hears once, with its first tool event: its own address, that a shell of its acts as its parent without --as, and where what reaches it after it stops goes */
 export function subagentIntro(address: string): string {
   const handle = address.replace(/^(?:local|me)\//, "")
-  return `${CLI_NAME}: you are a subagent with your own relay address ${address}; messages to it reach you after your tool calls. Your shell is your parent session's: pass --as ${handle} to every ${CLI_NAME} command (${CLI_NAME} --as ${handle} inbox), or it acts as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait for one, keep running with ${CLI_NAME} --as ${handle} inbox --wait <seconds>.`
+  const cap = LIMITS.waitMaxS
+  return `${CLI_NAME}: you are a subagent with your own relay address ${address}; messages to it reach you after your tool calls. Your shell is your parent session's: pass --as ${handle} to every ${CLI_NAME} command (${CLI_NAME} --as ${handle} inbox), or it acts as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait here, run ${CLI_NAME} --as ${handle} inbox --wait ${cap} (max ${cap} seconds per call). If it returns empty and you still need to wait, run it again.`
 }
 
 /** Claims a child endpoint for tool (and Codex prompt) events and resumes it when needed; a stop or session end only marks an existing child done. */
@@ -1347,6 +1348,21 @@ export const ours = (handler: unknown, prefixes: readonly string[]) => {
   const full = String((handler as Json).command ?? "")
   const command = full.replace(GUARDED, "")
   return OURS.test(command) || prefixes.some((prefix) => command.startsWith(`${prefix} hook `))
+}
+
+export function readSettingsText(file: string): string {
+  const bytes = readFileSync(file)
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)
+  } catch {
+    throw new Error("it is not valid UTF-8, which reading it as text would change")
+  }
+}
+
+export function checkSurrogates(text: string) {
+  // Skip escaped backslashes and complete pairs, including in keys shadowed by later keys.
+  for (const [unit] of text.matchAll(/\\\\|\\ud[89ab][\da-f]{2}\\ud[c-f][\da-f]{2}|\\ud[89a-f][\da-f]{2}/gi))
+    if (unit.length === 6) throw new Error("it has a lone surrogate escape, which rewriting it here would change")
 }
 
 /** whether a Claude Code or Codex settings file already runs our hooks; false when it is missing or unreadable */

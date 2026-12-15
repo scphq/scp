@@ -1,5 +1,5 @@
 use super::*;
-use scp_relay_store::{GrantStore, Machine};
+use scp_relay_store::{GrantStore, Machine, TopicMailDrop};
 
 /// A bridge link counts against `bridgeHandshakes` this long without finishing its first full mirror.
 const HANDSHAKE_MS: i64 = 60_000;
@@ -223,27 +223,26 @@ impl AccountHub {
                     && e.token_hash.is_some()
                     && !self.connections.values().any(|c| c.endpoint == e.id)
                 {
-                    e.token_hash = None;
                     changes
-                        .renew_deliveries
-                        .push((e.id.clone(), crate::now_ms()));
+                        .adopt_claims
+                        .push((e.id.clone(), e.token_hash.take(), crate::now_ms()));
                     changes.endpoints.push(e.clone());
                 }
             }
-            changes
-                .states
-                .push(Self::topic_machine_change(machine, p["topics"] == true));
+            let (state_key, topics) = Self::topic_machine_change(machine, p["topics"] == true);
+            if topics.is_some() {
+                changes.states.push((state_key, topics));
+            } else {
+                // The binding check sees a prior client under the same lock as the topics flag.
+                changes.drop_topic_unread = Some(TopicMailDrop {
+                    state_key,
+                    machine: machine.into(),
+                    event: super::audit("topic_mail_dropped", None, Some(machine), Value::Null),
+                });
+            }
             changes
                 .states
                 .push(Self::obj_machine_change(machine, p["objectives"] == true));
-            if p["topics"] != true {
-                changes.drop_topic_unread.extend(
-                    endpoints
-                        .iter()
-                        .filter(|e| e.machine == machine)
-                        .map(|e| e.id.clone()),
-                );
-            }
             changes.events.extend(bind);
             changes.events.push(super::audit(
                 "bridge",
@@ -448,6 +447,11 @@ impl AccountHub {
                 created_at: selected.map_or(now, |e| e.created_at),
                 fields: f.to_string(),
             };
+            if token.is_some() {
+                changes
+                    .claim_members
+                    .push((endpoint.id.clone(), g.actor_id.clone()));
+            }
         }
         endpoint.last_seen = Some(now);
         changes.endpoints.push(endpoint.clone());

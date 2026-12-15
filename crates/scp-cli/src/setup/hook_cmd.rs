@@ -552,7 +552,7 @@ fn strip_guard(command: &str) -> String {
 }
 
 /// `String(value)` on a parsed JSON value: an object with its own `toString` key has no string form, and throws
-fn js_to_string(value: &Json) -> Result<String, String> {
+pub(super) fn js_to_string(value: &Json) -> Result<String, String> {
     match value {
         Json::Obj(_) if value.get("toString").is_some() => {
             Err("Cannot convert object to primitive value".into())
@@ -578,11 +578,15 @@ pub fn ours(handler: &Json, prefixes: &[String]) -> Result<bool, String> {
         None | Some(Json::Null) => String::new(),
         Some(command) => js_to_string(command)?,
     };
-    let command = strip_guard(&full);
-    Ok(runs_our_hook(&command)
+    Ok(our_command(&full, prefixes))
+}
+
+pub(super) fn our_command(full: &str, prefixes: &[String]) -> bool {
+    let command = strip_guard(full);
+    runs_our_hook(&command)
         || prefixes
             .iter()
-            .any(|prefix| command.starts_with(&format!("{prefix} hook "))))
+            .any(|prefix| command.starts_with(&format!("{prefix} hook ")))
 }
 
 /// whether a Claude Code or Codex settings file already runs our hooks; false when it is missing or unreadable

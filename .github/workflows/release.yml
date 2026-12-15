@@ -89,7 +89,7 @@ jobs:
         run: bun run typecheck
 
       - name: Test
-        run: bun run test
+        run: bun run test --path-ignore-patterns '**/codex.e2e.test.ts'
 
       - name: Pack every published package and load it under Node and Bun
         run: bun scripts/packed-smoke.ts

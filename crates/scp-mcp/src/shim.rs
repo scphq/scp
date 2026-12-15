@@ -9,7 +9,7 @@ use crate::ps::{
     launcher_pid, ps_parent, read_ps_table,
 };
 use crate::server::{Options, SpawnRequest};
-use crate::spawn::{spawn_detached, spawn_words, start_daemon};
+use crate::spawn::{pipe, spawn_detached, spawn_words, start_daemon};
 use crate::{Claim, Membership};
 use scp_core::address::valid_handle;
 use scp_core::protocol::CLI_NAME;
@@ -677,25 +677,16 @@ const SIGNALS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
 
 /// the read end of a pipe each of [`SIGNALS`] writes its number to
 fn watch_signals() -> Option<tokio::net::unix::pipe::Receiver> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+
+    let (read, write) = pipe().ok()?;
+    // SAFETY: sets the flags of the fresh write end before publishing it to the handler
+    if unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
         return None;
     }
-    for fd in fds {
-        unsafe {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-    }
-    unsafe {
-        libc::fcntl(
-            fds[1],
-            libc::F_SETFL,
-            libc::fcntl(fds[1], libc::F_GETFL) | libc::O_NONBLOCK,
-        );
-    }
-    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    SIGNAL_FD.store(fds[1], Ordering::Relaxed);
+    let receiver = tokio::net::unix::pipe::Receiver::from_owned_fd(read).ok()?;
+    // The handler needs the write end for the life of the process.
+    SIGNAL_FD.store(write.into_raw_fd(), Ordering::Relaxed);
     for signal in SIGNALS {
         unsafe {
             let mut action = std::mem::zeroed::<libc::sigaction>();
@@ -705,7 +696,7 @@ fn watch_signals() -> Option<tokio::net::unix::pipe::Receiver> {
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
     }
-    tokio::net::unix::pipe::Receiver::from_owned_fd(read).ok()
+    Some(receiver)
 }
 
 /// die of `signal` as a process without a handler would

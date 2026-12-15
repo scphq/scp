@@ -426,8 +426,17 @@ fn pointers_nudges_and_intros() {
     assert!(intro_text("local/orch", None).contains("(relation=\"parent\")"));
     assert_eq!(
         subagent_intro("local/x-1"),
-        "swarm: you are a subagent with your own relay address local/x-1; messages to it reach you after your tool calls. Your shell is your parent session's: pass --as x-1 to every swarm command (swarm --as x-1 inbox), or it acts as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait for one, keep running with swarm --as x-1 inbox --wait <seconds>."
+        "swarm: you are a subagent with your own relay address local/x-1; messages to it reach you after your tool calls. Your shell is your parent session's: pass --as x-1 to every swarm command (swarm --as x-1 inbox), or it acts as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait here, run swarm --as x-1 inbox --wait 50 (max 50 seconds per call). If it returns empty and you still need to wait, run it again."
     );
+}
+
+#[test]
+fn subagent_intro_gives_the_inbox_wait_cap_and_when_to_repeat_the_command() {
+    let intro = subagent_intro("me/worker");
+    let cap = LIMITS.wait_max_s;
+    let wait = format!("swarm --as worker inbox --wait {cap} (max {cap} seconds per call)");
+    assert!(intro.contains(&wait));
+    assert!(intro.contains("If it returns empty and you still need to wait, run it again."));
 }
 
 #[test]

@@ -31,6 +31,7 @@ import {
   type EndpointView,
   isTopicAddress,
   LIMITS,
+  type MailWait,
   matches,
   parseTopic,
   type Published,
@@ -202,6 +203,7 @@ interface Connection {
   hookDeadline?: number
   harnessSession?: string
   sessionHook?: boolean
+  reportEpoch?: number | null
   /** a one-shot CLI command's connection: its comings and goings are not fleet presence events */
   brief?: boolean
   /** the endpoint whose wake this connection set: it counts as its waker until it closes or sets none */
@@ -398,8 +400,16 @@ function wakeable(view: EndpointView): boolean {
   return view.presence === "hibernated" || BROKER_WAKES.includes(view.wake as Wake)
 }
 
-function hookOf(s: Conn<Connection>): { transient: boolean; process?: string } {
-  return { transient: s.data.transient === true, ...(s.data.process ? { process: s.data.process } : {}) }
+function hookOf(s: Conn<Connection>) {
+  return {
+    transient: s.data.transient === true,
+    ...(s.data.process ? { process: s.data.process } : {}),
+    ...(s.data.harnessSession ? { harnessSession: s.data.harnessSession } : {}),
+    ...(s.data.reportEpoch !== undefined ? { reportEpoch: s.data.reportEpoch } : {}),
+    onTakeover(epoch: number) {
+      s.data.reportEpoch = epoch
+    },
+  }
 }
 
 export async function startBroker(options: BrokerOptions): Promise<Broker> {
@@ -407,7 +417,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const lock = takeBrokerLock(join(dir, "broker.lock"))
   const socket = socketPath(dir)
   const connections = new Set<Conn<Connection>>()
-  const waiters = new Map<string, Set<() => void>>()
+  const waiters = new Map<string, Map<() => void, MailWait>>()
   const policyFile = options.policyPath ?? defaultPolicyPath()
   if (!options.policyPath && !accountHomeVerified())
     (options.log ?? console.error)(`relay broker: the user database has no home for this account; the policy path ${policyFile} comes from HOME`)
@@ -485,6 +495,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const sql: Sql = db
     const machine = options.machine ?? options.bridge?.machine
     core = new FederatedCore(sql, {
+      mailWaits: (id) => waiters.get(id)?.values(),
       ...compact({ user: options.user, machine, now: options.now }),
       hostname: shortHostname(),
       hash: (value) => createHash("sha256").update(value).digest("hex"),
@@ -504,6 +515,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         return supplied ? (supplied.get(pid) ?? undefined) : (options.startOf ?? startedAt)(pid, expected)
       },
     })
+    if (testHook(options.env ?? process.env, "SCP_TEST_ASK_REGISTER_FAULT") === "crash") {
+      const add = core.objJobAdd.bind(core)
+      core.objJobAdd = (kind, payload, delay) => {
+        if (kind === "obj_ask_sent" && typeof (payload as { message?: unknown })?.message === "string") process.exit(86)
+        return add(kind, payload, delay)
+      }
+    }
     core.migrate()
     launches = new ChatLaunches(
       db,
@@ -537,6 +555,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     core.sweep()
     objFlush()
     core.hibernateHeld()
+    JudgeGate.recover(sql)
     judge = new JudgeGate({
       sql,
       core,
@@ -552,6 +571,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       },
       log,
       wake,
+      afterRelease: (notify, hold) => {
+        try {
+          notify()
+        } catch (error) {
+          try {
+            log(`relay_after_commit_error holdRelease ${hold} (${error instanceof Error ? error.name : "error"})`)
+          } catch {}
+        }
+      },
       holdAsk: (id, tag, insert) =>
         db.transaction(() => {
           insert()
@@ -950,7 +978,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   function release(endpoint: string) {
     const waiting = waiters.get(endpoint)
     waiters.delete(endpoint)
-    for (const fn of waiting ?? []) fn()
+    for (const fn of waiting?.keys() ?? []) fn()
   }
 
   function setWaker(s: Conn<Connection>, endpoint: string | undefined) {
@@ -1072,12 +1100,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
     if (binding.aligned) align(binding.aligned.id, binding.aligned.from, binding.aligned.to)
     if (result.merge) {
-      const { retired, from, survivor, session } = result.merge
+      const { retired, retiredEpoch, from, survivor, session } = result.merge
+      const survivorEpoch = core.reportEpoch(survivor)
       const prior = binding.attempt?.before.find((row) => row.id === retired)?.process
       const accepted = core.processOf(survivor)
       if (prior && accepted && prior !== accepted) align(retired, prior, accepted)
       for (const { data } of connections) {
-        if (data.endpoint === retired) data.endpoint = survivor
+        if (data.endpoint === retired) {
+          data.endpoint = survivor
+          data.reportEpoch = data.reportEpoch === retiredEpoch ? survivorEpoch : null
+        }
         if (data.lineage === retired) data.lineage = survivor
         if (data.waker === retired) data.waker = survivor
       }
@@ -1243,7 +1275,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       const set = id ? waiters.get(id) : undefined
       if (!set) continue
       waiters.delete(id!)
-      for (const fn of set) fn()
+      for (const fn of set.keys()) fn()
     }
     wakers?.kick(endpoint)
   }
@@ -1257,7 +1289,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
 
   /** A deadline cut short by EOF, close or a delivery to the optional endpoint. */
-  function waiter(s: Conn<Connection>, ms: number, endpoint?: string) {
+  function waiter(s: Conn<Connection>, ms: number, mail?: MailWait) {
+    const endpoint = mail && s.data.endpoint
     const { promise, resolve } = Promise.withResolvers<void>()
     const done = () => {
       clearTimeout(timer)
@@ -1266,13 +1299,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       resolve()
     }
     const timer = setTimeout(done, ms)
-    if (endpoint) {
+    if (endpoint && mail) {
       let set = waiters.get(endpoint)
       if (!set) {
-        set = new Set()
+        set = new Map()
         waiters.set(endpoint, set)
       }
-      set.add(done)
+      set.set(done, mail)
     }
     s.data.closeWaiters ??= new Set()
     s.data.closeWaiters.add(done)
@@ -1295,7 +1328,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     let quiet = Date.now() + LIMITS.pushQuietS * 1000
     let results = workerResults(result)
     while (gathering(result) && Date.now() < Math.min(quiet, cap)) {
-      await waiter(s, Math.min(quiet, cap) - Date.now(), s.data.endpoint!).promise
+      await waiter(s, Math.min(quiet, cap) - Date.now(), { kind: "stop", ...hookOf(s) }).promise
       if (inputEnded(s)) break
       if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
       result = core.stopWait(s.data.endpoint!, peek)
@@ -1635,6 +1668,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           s.data.process = admitted ?? key
         }
         if (typeof claim.session === "string") s.data.callerSession = claim.session
+        s.data.reportEpoch = subagent || inputEnded(s) ? null : core.reportEpoch(endpoint.id, claim, admitted, true)
         if (typeof claim.process_key === "string") s.data.processKey = claim.process_key
         if (typeof claim.harness_session === "string") s.data.harnessSession = claim.harness_session
         const was = before.get(endpoint.id)?.address
@@ -1710,6 +1744,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const token = params.resume
         const resumed = sessionOperation((probe) => ({ endpoint: core.resume(token, params, probe) }))
         endpoint = resumed.endpoint
+        s.data.reportEpoch = core.reportEpoch(endpoint.id, params, resumed.admitted)
         if (typeof params.harness_session === "string") s.data.harnessSession = params.harness_session
         if (instance !== undefined && endpoint.kind === "agent")
           surface = {
@@ -1734,6 +1769,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         s.data.holder = typeof claim.ticket === "string" || (typeof claim.grant === "string" && core.spentBy(claim.grant, claimed.endpoint.id))
         endpoint = claimed.endpoint
         token = claimed.token
+        s.data.reportEpoch = core.reportEpoch(endpoint.id, claim, claimed.admitted)
         handedOff = claimed.handedOff
         tookOver = claimed.superseded === true
         if (instance !== undefined && claim.exact !== true && claim.subagent === undefined && endpoint.kind === "agent")
@@ -1801,6 +1837,18 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (OBSERVER_METHODS.has(method)) return observe(s, method, params)
     if (SCOPE_METHODS.has(method)) return scope(s, method, params)
     switch (method) {
+      case "first_tool_call": {
+        if (
+          s.data.lineage ||
+          s.data.human ||
+          s.data.brief ||
+          inputEnded(s) ||
+          s.data.reportEpoch == null ||
+          (s.data.surface && superseded.has(s.data.surface.instance))
+        )
+          throw new RelayError("unauthorized", "only the current agent session reports its tool calls")
+        return core.firstToolCall(me, s.data.reportEpoch, s.data.harnessSession, params)
+      }
       case "whoami":
         return s.data.transient ? core.whoami(me) : { ...core.whoami(me), ...core.peekState(me), ...core.linkPendingOf(me) }
       case "peek_turn":
@@ -1938,7 +1986,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const deadline = Date.now() + waitMs
         let page = read()
         while (!page.messages.length && Date.now() < deadline) {
-          await waiter(s, deadline - Date.now(), s.data.endpoint!).promise
+          await waiter(s, deadline - Date.now(), { kind: "inbox", after: params.offer === true ? 0 : (query.after ?? 0) }).promise
           if (inputEnded(s)) break
           if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
           page = read()
@@ -2086,7 +2134,6 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
                 ...(s.data.caller ? { caller: s.data.caller } : {}),
                 ...(s.data.callerSession ? { callerSession: s.data.callerSession } : {}),
                 ...(s.data.processKey ? { processKey: s.data.processKey } : {}),
-                ...(s.data.harnessSession ? { harnessSession: s.data.harnessSession } : {}),
               }),
               endpoint: core.whoami(me),
             })).row
@@ -2118,7 +2165,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const deadline = Date.now() + (options.wake ? waitMs : 0)
         let result = core.inject(s.data.endpoint!, options)
         while (!result.offered.length && Date.now() < deadline) {
-          await waiter(s, deadline - Date.now(), s.data.endpoint!).promise
+          await waiter(s, deadline - Date.now(), { kind: "inject", promptOnly: options.promptOnly, ...hookOf(s) }).promise
           if (inputEnded(s)) break
           if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
           result = core.inject(s.data.endpoint!, options)
@@ -2135,7 +2182,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const idle = (r: StopWaitResult) =>
           !r.messages.length && !r.more && r.workers.length + r.starting > 0 && r.pushes_left > 0 && !r.prompted && !r.wakeable
         while (idle(result) && Date.now() < deadline) {
-          await waiter(s, Math.min(STOP_RECHECK_MS, deadline - Date.now()), s.data.endpoint!).promise
+          await waiter(s, Math.min(STOP_RECHECK_MS, deadline - Date.now()), { kind: "stop", ...hookOf(s) }).promise
           if (inputEnded(s)) break
           if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
           result = core.stopWait(s.data.endpoint!, peek)
@@ -2148,6 +2195,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       case "prompted": {
         const prompted = core.prompted(me, {
           ...hookOf(s),
+          ...(typeof params.session_id === "string" ? { sessionId: params.session_id } : {}),
           ...(params.steer === true && typeof params.session_id === "string" ? { steerSession: params.session_id } : {}),
         })
         if (prompted) wake(me)
@@ -2177,13 +2225,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const deliver: Deliver = async (from, send, at) => {
     const { tty, unverified, machine, obj } = at
     const origin = compact({ tty, unverified, machine })
-    if (isTopicAddress(send.to)) return publishNow(from, send, origin) as unknown as SendResult
+    if (isTopicAddress(send.to)) return publishNow(from, send, at) as unknown as SendResult
     let result: SendResult
     const remote = remoteSend(core, send.to)
     if (remote) {
       if (!bridge)
         throw new RelayError("not_found", `no endpoint ${[send.to].flat().join(", ")}: this broker is not linked to a hub (${CLI_NAME} cloud enable)`)
-      result = await bridge.forward(from, send, origin)
+      result = await bridge.forward(from, send, origin, at.release?.forwarding)
+      at.release?.resolve()
     } else {
       try {
         result = core.send(from, send, at)
@@ -2195,6 +2244,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (obj && send.kind === "request" && !result.held) {
       const { comment, to } = obj
       const existing = remote || result.duplicate
+      let queued = !existing
       // The bridge has already sent the request even if local registration fails.
       if (remote && comment) at.recordedAsk = result.id
       // A forward or an older broker can leave an existing request without its tag or ask.
@@ -2207,17 +2257,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
             result.id,
           )
           if (!comment) return
-          if (objProvider) core.objDropAskErrors(comment)
+          if (objProvider) queued = core.objQueueDeliveredAsk(comment, result.id, to)
           else core.objectives.askSent(comment, { message: result.id, to })
         })
       if (!remote && comment) at.recordedAsk = result.id
       if (objProvider && comment) {
-        // A held report still in flight must not put its retry back after release.
-        for (const attempt of objAttempts) {
-          if (attempt.method === "obj_ask_sent" && attempt.payload.comment === comment && attempt.payload.error) objAttempts.delete(attempt)
-        }
-        if (!existing) dispatchAsk(result.id)
-        else if (!core.objAskRegistering(result.id)) await registerAsk(result.id, () => objSink().askSent(comment, { message: result.id, to }))
+        cancelAskErrorRetries(comment)
+        if (queued) dispatchAsk(result.id)
       }
     }
     if (!result.duplicate && !remote)
@@ -2249,7 +2295,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   /** a publish to a local topic: the core fans it out, then each subscriber is woken and the watchers told */
   /** `audience`, the subscribers the judge saw: another one across a boundary it enforces is refused, as it was never judged for */
-  function publishNow(from: string, send: SendParams, origin: { tty?: boolean; unverified?: boolean }, audience?: Set<string>): Published {
+  function publishNow(from: string, send: SendParams, origin: JudgeOrigin, audience?: Set<string>): Published {
     const result = core.publish(from, send, origin, audience ? (to) => audience.has(to) || !judge.crosses(from, to) : undefined)
     if (!result.duplicate) {
       for (const delivery of result.deliveries) wake(delivery.endpoint)
@@ -2326,7 +2372,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         idemStore: (caller, clientId, result) => core.objectives.idemStore(caller, clientId, result),
       }
     return {
-      askSent: (comment, r) => providerJob("obj_ask_sent", { comment, ...r }),
+      askSent: (comment, r) => {
+        if ("message" in r) {
+          const queued = core.objQueueDeliveredAsk(comment, r.message, r.to)
+          cancelAskErrorRetries(comment)
+          if (queued) dispatchAsk(r.message)
+          return registrationWaiters.get(r.message)?.promise
+        }
+        return providerJob("obj_ask_sent", { comment, ...r })
+      },
       chatUnsend: (chat, seq) => providerJob("obj_chat_unsend", { chat, seq }),
       chatSent: (chat, seq) => providerJob("obj_chat_sent", { chat, seq }),
       idemStore: (caller, clientId, result) => {
@@ -2340,6 +2394,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         core.objJobDrop("obj_idem_store", caller, clientId)
         void providerJob("obj_idem_store", { caller, key: clientId, result, gen: idemGen(caller, clientId, true) })
       },
+    }
+  }
+
+  // A held report still in flight must not put its retry back after release.
+  function cancelAskErrorRetries(comment: string): void {
+    for (const attempt of objAttempts) {
+      if (attempt.method === "obj_ask_sent" && attempt.payload.comment === comment && attempt.payload.error) objAttempts.delete(attempt)
     }
   }
 
@@ -2395,6 +2456,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (method === "obj_chat_send") {
       try {
         if (!spec.address) throw new RelayError("not_found", "the chat's endpoint is gone")
+        if (core.route(spec.address) !== null || (spec.to && core.machineOf(spec.to) !== null))
+          throw new RelayError("not_found", "a broker-local chat cannot be delivered to another machine")
         const sent = await send({ to: spec.address, body: spec.text, thread: spec.thread })
         const seq = (out as { seq: number }).seq
         if (sent.held) core.objState(`hold:${sent.held.hold_id}`, JSON.stringify({ chat: String(params.chat), seq }))
@@ -2557,7 +2620,6 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     void providerJobs()
   }
 
-  /** Forwarded and duplicate sends have no new local transaction to queue the registration. */
   const asksRegistering = new Map<string, Promise<unknown>>()
 
   /** registers an ask's message; a reply that arrives meanwhile is reported once the registration is done */
@@ -3655,16 +3717,19 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
       case "snapshot":
         return {
-          ...core.snapshot({
-            all: params.all === true,
-            historic: params.historic === true,
-            activity: typeof params.activity === "number" ? params.activity : undefined,
-            viewer,
-          }),
+          ...core.snapshot(
+            {
+              all: params.all === true,
+              historic: params.historic === true,
+              activity: typeof params.activity === "number" ? params.activity : undefined,
+              viewer,
+            },
+            sessionPresence(),
+          ),
           broker: brokerInfo(),
         }
       case "watch": {
-        const snapshot = core.snapshot({ activity: 20, viewer })
+        const snapshot = core.snapshot({ activity: 20, viewer }, sessionPresence())
         s.data.watching = true
         return { ...snapshot, broker: brokerInfo() }
       }
@@ -3864,7 +3929,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const ended = core.requestEnded(me, request, present)
         if (ended) return { ...sent, id: request, pending: true, ended }
         if (Date.now() >= deadline) return { ...sent, id: request, pending: true }
-        await waiter(s, Math.min(ASK_RECHECK_MS, deadline - Date.now()), me).promise
+        await waiter(s, Math.min(ASK_RECHECK_MS, deadline - Date.now()), { kind: "reply", request }).promise
       }
     } finally {
       untrack?.()
@@ -3898,7 +3963,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           logStopFailure(`relay broker: the link did not stop: ${thrownText(error)}`),
         )
         if (idleTimer) clearTimeout(idleTimer)
-        for (const set of [...waiters.values()]) for (const fn of [...set]) fn()
+        for (const set of [...waiters.values()]) for (const fn of [...set.keys()]) fn()
         const deadline = Date.now() + PENDING_GRACE_MS
         while (pending > 0 && Date.now() < deadline) await sleep(5)
         await Promise.race([Promise.all([judge.settled(), unlinked]), sleep(Math.max(0, deadline - Date.now()))])

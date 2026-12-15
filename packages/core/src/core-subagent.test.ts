@@ -457,6 +457,31 @@ describe("a subagent woken through its root", () => {
     expect(core.send(peer.id, { to: sub.address, body: "later" }).deliveries[0]).toMatchObject({ state: "ended" })
   })
 
+  test("a working subagent relies on its own recent tool claim until it stops", () => {
+    const { core, clock, peer, hook, sub } = woken()
+    hook(9, { subagent: { id: AGENT, type: "Explore" } })
+    const send = () => core.send(peer.id, { to: sub.address, body: "check" }).deliveries[0]!
+    expect(send()).not.toHaveProperty("reach")
+    const start = clock.now
+    clock.now += LIMITS.hookOnlineS * 1000 + 1
+    expect(send()).not.toHaveProperty("reach")
+    clock.now = start + LIMITS.hookIdleS * 1000 + 1
+    expect(send()).toMatchObject({ state: "running", reach: "prompt", idle: true, wake: "channels" })
+    core.status(sub.id, "done", undefined)
+    const stopped = send()
+    expect(stopped).toMatchObject({ state: "running", idle: true, wake: "channels" })
+    expect(stopped).not.toHaveProperty("reach")
+  })
+
+  test("restart grace alone does not advertise a wake for an ended subagent", () => {
+    const { core, root, sub, peer } = woken()
+    core.waker(root.id, false, { grace: true })
+    expect(core.wakesRoot(sub.id)).toBe(root.id)
+    const delivery = core.send(peer.id, { to: sub.address, body: "later" }).deliveries[0]
+    expect(delivery).toMatchObject({ state: "ended" })
+    expect(delivery).not.toHaveProperty("wake")
+  })
+
   test("the root's waker is offered the subagent's messages tagged for it, once: they stay unread for the subagent and no hook shows them again", () => {
     const { core, root, sub, peer } = woken()
     const sent = core.send(peer.id, { to: sub.address, body: "check the tests", kind: "request" })

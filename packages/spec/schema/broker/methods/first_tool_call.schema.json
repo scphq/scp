@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "first_tool_call",
+  "title": "first_tool_call",
+  "$defs": {
+    "Params": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "Result": {
+      "type": "object",
+      "properties": {
+        "hook_note": {
+          "$ref": "../types.schema.json#/$defs/EndpointView/properties/hook_note"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

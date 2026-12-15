@@ -243,6 +243,13 @@ fn waking(row: &Row, now: i64, grace_ms: i64) -> bool {
             || integer(row, "waker_left").unwrap_or(0) >= now - grace_ms)
 }
 
+pub struct RootWake<'a> {
+    pub root: &'a str,
+    pub subagent: &'a str,
+    pub wake: String,
+    pub connected: bool,
+}
+
 fn sv(value: impl Into<String>) -> SqlValue {
     SqlValue::Text(value.into())
 }
@@ -571,11 +578,17 @@ pub async fn wake_delivered(core: &Arc<Mutex<Core>>, endpoint: &str) {
 impl Core {
     /// what [`wake_delivered`] does, for a caller that holds the core
     pub async fn delivered(&mut self, endpoint: &str) {
+        let root = self.wakes_root(endpoint).await.unwrap_or_else(|error| {
+            tracing::error!(%error, "wake root lookup failed");
+            None
+        });
+        self.wake_delivery(endpoint, root.as_deref());
+    }
+
+    pub(crate) fn wake_delivery(&self, endpoint: &str, root: Option<&str>) {
         self.state.wake(endpoint);
-        match self.wakes_root(endpoint).await {
-            Ok(Some(root)) => self.state.wake(&root),
-            Ok(None) => {}
-            Err(error) => tracing::error!(%error, "wake root lookup failed"),
+        if let Some(root) = root {
+            self.state.wake(root);
         }
         self.wakers.kick(endpoint);
     }
@@ -795,9 +808,13 @@ impl Core {
             .iter().filter_map(|r| text(r, "id").map(str::to_owned)).collect())
     }
 
-    /// the wake of the root a message to the in-process subagent `row` reaches, with the root: while the subagent belongs to the root's
-    /// current session, has no live wake of its own, and the root has a wake with a live waker and is not hibernated
-    pub async fn root_wake(&self, row: &Row, now: i64) -> Result<Option<(Row, String)>, RpcError> {
+    /// The wake a local subagent inherits while it belongs to the root's current session
+    /// and has no live wake of its own.
+    pub async fn root_wake<'a>(
+        &self,
+        row: &'a Row,
+        now: i64,
+    ) -> Result<Option<RootWake<'a>>, RpcError> {
         let grace = self.cap("restartGraceS", 60) * 1000;
         let Some(session) = text(row, "session").filter(|s| s.starts_with("sub:")) else {
             return Ok(None);
@@ -805,30 +822,26 @@ impl Core {
         let Some(parent) = text(row, "parent_ep") else {
             return Ok(None);
         };
-        if text(row, "kind") != Some("agent") || waking(row, now, grace) {
+        if text(row, "kind") != Some("agent") || !self.local_row(row) || waking(row, now, grace) {
             return Ok(None);
         }
-        let Some(colon) = session[4..].find(':') else {
+        let Some((id, _)) = session[4..].split_once(':') else {
             return Ok(None);
         };
-        let id = &session[4..4 + colon];
-        let Some(root) = self.by_id(parent).await? else {
+        let Some(root) = self.endpoint(parent).await? else {
             return Ok(None);
         };
-        let key = text(&root, "session").or(text(&root, "id")).unwrap_or("");
-        let mut expected = format!("sub:{id}:{key}");
-        if expected.len() > 128 {
-            let mut cut = 128;
-            while !expected.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            expected.truncate(cut);
-        }
+        let key = text(&root, "session").unwrap_or(parent);
+        let expected: String = format!("sub:{id}:{key}").chars().take(128).collect();
         if text(&root, "hibernate").is_some() || !waking(&root, now, grace) || session != expected {
             return Ok(None);
         }
-        let wake = wake_of(&root).unwrap_or("").to_owned();
-        Ok(Some((root, wake)))
+        Ok(Some(RootWake {
+            root: parent,
+            subagent: id,
+            wake: wake_of(&root).unwrap_or("").to_owned(),
+            connected: integer(&root, "wakers").unwrap_or(0) > 0,
+        }))
     }
 
     /// the root whose waker a delivery to the idle (`done`) in-process subagent `endpoint` reaches
@@ -842,7 +855,7 @@ impl Core {
         Ok(self
             .root_wake(&row, now_ms())
             .await?
-            .and_then(|(root, _)| text(&root, "id").map(str::to_owned)))
+            .map(|wake| wake.root.to_owned()))
     }
 
     /// the endpoints whose waker the periodic pass kicks: hibernated, or with a broker wake, and with unread mail or a revived session to

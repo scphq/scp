@@ -26,6 +26,20 @@ function seeded() {
   return { w, space }
 }
 
+test("an unbound outgoing holder adds no marker on release with review disabled", () => {
+  const { w } = seeded()
+  const worker = w.agent("ep_worker")
+  w.call(w.human, "obj_space_member", { space: "scp", principal: worker.principal, role: "member" })
+  w.host.controller = () => w.human.principal
+  const created = w.call(w.human, "obj_create", { space: "scp", kind: "issue", title: "Work", agent: worker.principal })
+  w.host.controller = (id) => (id === worker.principal ? null : id)
+  expect(w.call(w.human, "obj_release", { agent: worker.principal, to: "none" })).toMatchObject({ moved: 1 })
+  const done = w.call(w.human, "obj_update", { item: created.id, set: { state: "done" } })
+  expect(done.state).toBe("done")
+  expect(done).not.toHaveProperty("review_contributors")
+  expect(w.db.query("SELECT review_contributors FROM obj_items").get()).toEqual({ review_contributors: JSON.stringify([w.human.principal]) })
+})
+
 test("spaces get keys and items get short ids and addresses", () => {
   const { w, space } = seeded()
   expect(space).toMatchObject({ address: "local/scp", key: "SCP", role: "admin", access: "private" })
@@ -2079,7 +2093,7 @@ test("any record read or edit by id can be the day's first access and runs the u
   expect(checked()).toBe(day())
 })
 
-test("a chat's next stays below its lowest pending turn, so polling from it still reads that turn once sent", () => {
+test("a chat shows later replies but keeps next below the pending turn until it is sent", () => {
   const { w, item } = lane()
   const bob = { principal: "ep_bob", kind: "human" as const, steward: false }
   w.call(w.human, "obj_space_member", { space: "scp", principal: "ep_bob", role: "member" })
@@ -2088,11 +2102,19 @@ test("a chat's next stays below its lowest pending turn, so polling from it stil
   w.endpoints.set(`ep_${chat.endpoint}`, ep())
   w.call(launcher, "obj_chat_state", { chat: chat.id, state: "ready", token: w.chatsStarted.at(-1)!.token })
   const turn = w.call(bob, "obj_chat_send", { chat: chat.id, text: "pending" })
-  w.call(launcher, "obj_chat_reply", { chat: chat.id, text: "reply" })
+  w.call(launcher, "obj_chat_reply", { chat: chat.id, text: "first reply" })
+  w.call(launcher, "obj_chat_reply", { chat: chat.id, text: "second reply" })
+  const replies = [
+    { seq: 2, text: "first reply" },
+    { seq: 3, text: "second reply" },
+  ]
   const first = w.call(bob, "obj_chat_messages", { chat: chat.id })
-  expect(first.next).toBe(0)
+  expect(first).toMatchObject({ messages: replies, next: 0 })
   w.obj.chatSent(chat.id, turn.seq)
-  expect(w.call(bob, "obj_chat_messages", { chat: chat.id, after: first.next }).messages.map((m: { text: string }) => m.text)).toEqual(["pending", "reply"])
+  expect(w.call(bob, "obj_chat_messages", { chat: chat.id, after: first.next })).toMatchObject({
+    messages: [{ seq: 1, text: "pending" }, ...replies],
+    next: 3,
+  })
 })
 
 test("removing a record names it", () => {

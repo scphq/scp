@@ -33,6 +33,8 @@ pub enum StoreError {
 /// A store operation's result.
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+const OPEN_HOLD_KEYS_UNAVAILABLE: &str = "open hold keys unavailable";
+
 /// An account, addressed by its globally unique handle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -197,6 +199,14 @@ pub struct Endpoint {
     pub created_at: i64,
     pub fields: String,
 }
+/// Only two known members can establish a change of controller.
+pub fn claim_changed(claim: Option<&str>, bridge: Option<&str>) -> bool {
+    let known = |id: &&str| !id.is_empty() && *id != "0";
+    claim
+        .filter(known)
+        .zip(bridge.filter(known))
+        .is_some_and(|(before, after)| before != after)
+}
 /// A stored message. `envelope` is complete JSON text including body/attachments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -282,6 +292,24 @@ pub struct Hold {
     pub review: Option<String>,
 }
 
+/// A purged hold and its retry result, including any pending contact deliveries.
+#[derive(Debug, Clone)]
+pub struct HoldRelease {
+    pub hold: Hold,
+    pub fingerprint: String,
+    pub result: serde_json::Value,
+}
+
+/// Clear a bridge's topics flag. Drop unread topic mail and subscriptions if
+/// the flag was true or the binding checked in `require_bindings` was a client.
+/// Append the event with the machine and counts only if any rows were dropped.
+#[derive(Debug, Clone)]
+pub struct TopicMailDrop {
+    pub state_key: String,
+    pub machine: String,
+    pub event: (EventLog, Event),
+}
+
 /// One atomic account-state update. Endpoint removals also discard their deliveries.
 #[derive(Debug, Clone, Default)]
 pub struct HubWrite {
@@ -309,6 +337,8 @@ pub struct HubWrite {
     pub denied_before: Option<i64>,
     /// Endpoint rows to upsert after removals.
     pub endpoints: Vec<Endpoint>,
+    /// Endpoint and member ids for newly issued direct claims only.
+    pub claim_members: Vec<(String, String)>,
     /// Endpoint ids to delete together with all their deliveries.
     pub remove_endpoints: Vec<String>,
     /// Delete every delivery for these endpoints without deleting their rows.
@@ -328,6 +358,10 @@ pub struct HubWrite {
     pub tombstones: Vec<Tombstone>,
     /// Delivery states to update, preserving their identity.
     pub deliveries: Vec<Delivery>,
+    /// Direct claims a bridge adopts (endpoint, expected token hash, now). Compare the
+    /// old claim with the new binding before replacing the endpoint. A token still
+    /// held also renews the remaining deliveries.
+    pub adopt_claims: Vec<(String, Option<String>, i64)>,
     /// Renew unacknowledged, unexpired deliveries of these endpoints with fresh
     /// sequences, preserving message order. Each tuple supplies endpoint and now.
     pub renew_deliveries: Vec<(String, i64)>,
@@ -354,12 +388,19 @@ pub struct HubWrite {
     pub topic_retained: Vec<(String, i64, String)>,
     /// Retained references to drop at or below each topic's sequence floor.
     pub topic_retain_floor: Vec<(String, i64)>,
-    /// Delete the topic subscriptions of these endpoints and the unacknowledged deliveries of topic messages to them.
-    pub drop_topic_unread: Vec<String>,
+    /// A bridge hello without topics, applied under the account's write lock.
+    pub drop_topic_unread: Option<TopicMailDrop>,
     /// Move every unmuted contact subscription of these topics to this sequence.
     pub topic_xcursors: Vec<(String, i64)>,
-    /// Replace the stored result of a send keyed by sender and client id, as a publish settles its contact deliveries.
+    /// Publish results to settle as (sender, client id, result JSON). Each result must have
+    /// a string `id` or the write fails with `Conflict`. Only replace an idempotency result
+    /// matching all three of sender, client id and message id. On a match, also replace the
+    /// `judge_sent` result if it matches the same three values.
     pub idempotency_results: Vec<(String, String, String)>,
+    /// Original input fingerprint for the keyed result written by route_message.
+    pub judge_fingerprint: Option<String>,
+    /// Release only a still held, unexpired message, or roll back the entire write.
+    pub release: Option<Box<HoldRelease>>,
 }
 
 /// The relay rows used to authorize one bridge grant, including cross-machine ancestors.
@@ -582,6 +623,8 @@ pub trait RelayStore: Send + Sync + 'static {
     async fn remove_tombstone(&self, account_id: &str, name: &str) -> Result<bool>;
     /// Upsert one endpoint, enforcing unique machine/handle and token digest.
     async fn put_endpoint(&self, account_id: &str, endpoint: Endpoint) -> Result<()>;
+    /// The original direct claim's member, if recorded, independent of the current binding.
+    async fn claim_member(&self, account_id: &str, endpoint: &str) -> Result<Option<String>>;
     /// List endpoints, optionally for one machine, ordered by machine/handle/id.
     async fn endpoints(&self, account_id: &str, machine: Option<&str>) -> Result<Vec<Endpoint>>;
     /// The endpoints, optionally of one machine, whose fields text holds a numeric `waking_until` at any
@@ -606,6 +649,8 @@ pub trait RelayStore: Send + Sync + 'static {
     /// Missing removals are no-ops. Invalid JSON or a conflict rolls back all
     /// changes. Machine removal clears its wake state and tombstone. Delivery
     /// updates retain identity and fail with NotFound when absent.
+    /// [`HubWrite::idempotency_results`] settles matching idempotency and `judge_sent`
+    /// records by message id. A result without a string `id` fails with `Conflict`.
     async fn hub_write(&self, account_id: &str, changes: HubWrite) -> Result<()>;
     // Hub messaging.
     /// Insert a message, all deliveries and optional idempotency row in ONE
@@ -828,24 +873,53 @@ pub trait RelayStore: Send + Sync + 'static {
     ) -> Result<()>;
     /// Whether a credential ever connected to the account's hub.
     async fn hub_credential(&self, account_id: &str, credential_id: &str) -> Result<bool>;
+    /// Whether route_message saves HubWrite::judge_fingerprint and its result atomically
+    /// for judge_sent. By default the relay refuses new keyed sends that need judging.
+    fn atomic_judge_fingerprint(&self) -> bool {
+        false
+    }
+    /// Whether route_message and hub_write commit HubWrite::release with the retry result
+    /// and any deliveries. By default the relay refuses releases before delivery.
+    fn atomic_hold_release(&self) -> bool {
+        false
+    }
     /// Insert a hold; a repeated id is a conflict.
     async fn put_hold(&self, account_id: &str, hold: Hold) -> Result<()>;
     async fn hold(&self, account_id: &str, id: &str) -> Result<Option<Hold>>;
     /// Holds newest first, optionally in one state.
     async fn holds(&self, account_id: &str, state: Option<&str>, limit: i64) -> Result<Vec<Hold>>;
-    /// The sender's held or releasing hold under a client id.
+    /// The sender's newest `held` or `releasing` hold under a client id. For equal
+    /// `created_at` timestamps, return the hold with the highest `id`.
     async fn waiting_hold(
         &self,
         account_id: &str,
         from_ep: &str,
         client_id: &str,
     ) -> Result<Option<Hold>>;
-    /// Held holds that expired by `now` or carry a review request, oldest first.
+    /// Return true when overriding `waiting_hold_keys` to list all open keys for a sender.
+    /// The relay then relies on `due_holds` alone to find expired releases.
+    fn lists_waiting_hold_keys(&self) -> bool {
+        false
+    }
+    /// All raw held or releasing keys for the sender, newest first. Override
+    /// `lists_waiting_hold_keys` alongside this method. The default fails while any
+    /// hold is open in the account because a partial list could miss a retry.
+    async fn waiting_hold_keys(&self, account_id: &str, _from_ep: &str) -> Result<Vec<String>> {
+        for state in ["held", "releasing"] {
+            if !self.holds(account_id, Some(state), 1).await?.is_empty() {
+                return Err(StoreError::Backend(OPEN_HOLD_KEYS_UNAVAILABLE.into()));
+            }
+        }
+        Ok(Vec::new())
+    }
+    /// Return `held` and `releasing` holds with `expires_at <= now`, plus `held` holds
+    /// with a review request, oldest first. The relay leaves unconfirmed releases in
+    /// `releasing` across restarts until they expire.
     async fn due_holds(&self, account_id: &str, now: i64) -> Result<Vec<Hold>>;
     /// Replace a hold's mutable fields while it is in state `expect`; false when it is not.
     async fn update_hold(&self, account_id: &str, hold: Hold, expect: &str) -> Result<bool>;
-    /// Accounts with a hold a sweep has work for: a review request, an expiry by `now`, or a release
-    /// claimed when the relay stopped.
+    /// Only accounts with work for [`RelayStore::due_holds`] at `now`. A `releasing`
+    /// hold qualifies only once it expires, even if it has a review request.
     async fn hold_accounts(&self, now: i64) -> Result<Vec<Account>>;
     /// Drop resolved holds at or before one boundary and judged-send records at or before another.
     async fn purge_holds(

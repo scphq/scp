@@ -253,8 +253,68 @@ export class ProcessTarget implements Target {
   async membership(account: string, member: string, role: HubRole | null) {
     await this.tsAdmin({ action: "membership", account, member, role });
   }
-  async seedReview(account: string, fixture: ReviewFixture) {
+  async seedReview(account: string, fixture: ReviewFixture | { kind: "unknown-claim"; endpoint: string }) {
+    if (fixture.kind === "unknown-claim") {
+      if (this.env.SCP_TEST_HOOKS !== "1" || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(account)) throw new Error("Invalid claim fixture");
+      // The hosted fixture persists one SQLite file per account under an opaque name.
+      const stores = this.adminRoute
+        ? Array.from(
+            new Bun.Glob(this.name === "hosted" ? "do/**/*.sqlite" : `${account}.db`).scanSync({ cwd: this.root, absolute: true }),
+            (f) => `sqlite://${f}`,
+          )
+        : [this.store];
+      for (const store of stores) {
+        const db = new Bun.SQL(store);
+        try {
+          if (this.name !== "rust-pg") await db`PRAGMA busy_timeout = 5000`;
+          if (this.name === "hosted") {
+            if (!(await db`SELECT 1 FROM sqlite_schema WHERE name = 'machines'`).length) continue;
+            if (!(await db`SELECT 1 FROM machines WHERE user_id = ${`org_${account}`}`).length) continue;
+          }
+          const rows = this.adminRoute
+            ? await db`UPDATE endpoints SET obj_controller = NULL WHERE id = ${fixture.endpoint} AND auth = 'account' AND obj_controller IS NOT NULL RETURNING id`
+            : await db`UPDATE endpoints SET claim_member = NULL WHERE account_id = (SELECT id FROM accounts WHERE handle = ${account})
+                AND id = ${fixture.endpoint} AND claim_member IS NOT NULL RETURNING id`;
+          if (rows.length === 1) return;
+        } finally {
+          await db.close();
+        }
+      }
+      throw new Error("Missing direct claim");
+    }
+    if (fixture.kind === "adoption" && this.env.SCP_TEST_HOOKS === "1" && (this.name === "rust-sqlite" || this.name === "rust-pg")) {
+      // Only the disposable target store. The native relay reads the machine name from both the key and its JSON payload.
+      const db = new Bun.SQL(this.store);
+      try {
+        if (this.name === "rust-sqlite") await db`PRAGMA busy_timeout = 5000`;
+        await db.begin(async (sql) => {
+          const [original] = await sql<{ account_id: string }[]>`
+            DELETE FROM machines WHERE account_id = (SELECT id FROM accounts WHERE handle = ${account})
+            AND name = ${fixture.machine} AND kind = 'client' RETURNING account_id`;
+          if (!original) throw new Error("Missing direct machine");
+          const [replacement] = await sql<{ payload: string }[]>`
+            SELECT payload FROM machines WHERE account_id = ${original.account_id} AND name = ${fixture.replacement} AND kind = 'client'`;
+          if (!replacement) throw new Error("Missing replacement machine");
+          const payload = JSON.stringify({ ...JSON.parse(replacement.payload), name: fixture.machine });
+          await sql`UPDATE machines SET name = ${fixture.machine}, payload = ${payload}
+            WHERE account_id = ${original.account_id} AND name = ${fixture.replacement}`;
+        });
+      } finally {
+        await db.close();
+      }
+      return;
+    }
     await this.tsAdmin({ action: "seed-review", account, fixture });
+  }
+  async seedUnconfirmedHold(id: string) {
+    if (this.name !== "rust-sqlite" && this.name !== "rust-pg") throw new Error("requires a native relay store");
+    const db = new Bun.SQL(this.store);
+    try {
+      const rows = await db`UPDATE judge_holds SET state='releasing' WHERE id=${id} AND state='held' RETURNING id`;
+      if (rows.length !== 1) throw new Error("expected one held message");
+    } finally {
+      await db.close();
+    }
   }
   async unauthenticatedSeedStatus(): Promise<number> {
     if (this.name !== "hosted" || !this.adminUrl) throw new Error("hosted admin unavailable");

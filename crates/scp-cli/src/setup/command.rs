@@ -1,5 +1,7 @@
 //! `swarm setup`: the plan, and with `--write` its application and a check per harness.
 
+use super::codex_hooks;
+use super::codex_trust::{self, Mode};
 use super::cowork::cowork_setup;
 use super::desktop::{claude_desktop_setup, parse_claude_desktop_args};
 use super::files::{exists, fs_error, make_temp_dir, read_json, read_text, rewritable_text};
@@ -161,7 +163,7 @@ fn set_join_mode(env: &Env, mode: &str) -> Result<(), Fail> {
     write_private_json(&path, &config)
 }
 
-fn now_s() -> i64 {
+pub(super) fn now_s() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -546,6 +548,12 @@ pub fn relay_setup_with_output(
                 }
             }
         }
+        if !options.write
+            && *harness == "codex"
+            && let Some(target) = plan.hooks.get(harness)
+        {
+            codex_trust::setup(&env, target, Mode::Plan, plan.codex_review, now, print);
+        }
         if options.undo && mine.is_empty() {
             out("  nothing setup added");
         }
@@ -566,7 +574,9 @@ pub fn relay_setup_with_output(
             "nothing to remove"
         } else if deferred {
             "no other changes planned"
-        } else if plan.warnings > 0 {
+        } else if plan.warnings.contains("codex") {
+            "nothing to change automatically. Review the items marked !"
+        } else if !plan.warnings.is_empty() {
             "nothing to change; the rules marked ! stay until you remove them"
         } else if selected.is_empty() && !shown_found.is_empty() {
             "no changes planned"
@@ -623,6 +633,11 @@ pub fn relay_setup_with_output(
                     "{} {}: FAILED, {error}{tail}",
                     step.harness, step.label
                 ));
+            }
+        }
+        if applied[at] {
+            for line in &step.after_write {
+                out(line);
             }
         }
     }
@@ -686,18 +701,33 @@ pub fn relay_setup_with_output(
             let Some(target) = plan.hooks.get(harness) else {
                 continue;
             };
-            let in_place = matches!(
+            let (in_place, status) = if target.kind == "codex" {
+                let block_stop = Some(target.block_stop);
+                match codex_hooks::read_setup(&target.file, block_stop, &target.launch) {
+                    Ok((_, report)) if report.manual() => (false, "needs review"),
+                    Ok((_, report)) if report.replacement.is_none() => (true, "in place"),
+                    _ => (false, "missing"),
+                }
+            } else if matches!(
                 desired_hooks(target.kind, &target.file, target.block_stop, &target.launch),
                 Ok(None)
-            );
+            ) {
+                (true, "in place")
+            } else {
+                (false, "missing")
+            };
             check(
                 in_place,
-                &format!(
-                    "{harness} hooks: {} in {}",
-                    if in_place { "in place" } else { "missing" },
-                    target.file
-                ),
+                &format!("{harness} hooks: {status} in {}", target.file),
             );
+            if *harness == "codex" {
+                let mode = if options.from_up {
+                    Mode::Warning
+                } else {
+                    Mode::Write
+                };
+                codex_trust::setup(&env, target, mode, plan.codex_review, now, print);
+            }
             if *harness == "claude" && in_place {
                 cache_claude_version(cli, &env, &run_neutral);
             }

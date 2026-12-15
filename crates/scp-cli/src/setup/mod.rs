@@ -1,5 +1,7 @@
 //! Setup, hooks install and mcp install.
 
+mod codex_hooks;
+pub(crate) mod codex_trust;
 pub mod command;
 pub mod cowork;
 pub mod desktop;

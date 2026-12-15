@@ -1,7 +1,7 @@
 {
   "endpoints": [
     {
-      "id": "ep_0loyw3v286b3db09f198fb0b8",
+      "id": "ep_0loyw3v28992b2015ee4b4ceb",
       "handle": "_relay",
       "kind": "system",
       "harness": "relay",
@@ -27,6 +27,11 @@
       "parent_addr": null,
       "link_under": null,
       "surface": null,
+      "tool_reported": 0,
+      "hook_reported": 0,
+      "report_key": null,
+      "report_session": null,
+      "report_epoch": 0,
       "depth": null,
       "rules": null,
       "caps": null,
@@ -70,10 +75,11 @@
       "obj_spend": null,
       "obj_provider": null,
       "session_key": null,
-      "process_key": null
+      "process_key": null,
+      "hook_turn": null
     },
     {
-      "id": "ep_0loyw3v28238d019314bf19b7",
+      "id": "ep_0loyw3v2885569432a39ee5b3",
       "handle": "_human",
       "kind": "human",
       "harness": "human",
@@ -99,6 +105,11 @@
       "parent_addr": null,
       "link_under": null,
       "surface": null,
+      "tool_reported": 0,
+      "hook_reported": 0,
+      "report_key": null,
+      "report_session": null,
+      "report_epoch": 0,
       "depth": null,
       "rules": null,
       "caps": null,
@@ -142,7 +153,8 @@
       "obj_spend": null,
       "obj_provider": null,
       "session_key": null,
-      "process_key": null
+      "process_key": null,
+      "hook_turn": null
     }
   ],
   "relay_migrations": [

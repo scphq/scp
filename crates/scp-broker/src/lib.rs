@@ -23,6 +23,7 @@ pub mod procs;
 pub mod prompts;
 pub mod proto;
 pub mod render;
+mod reports;
 pub mod rules;
 pub mod runners;
 pub mod scrub;

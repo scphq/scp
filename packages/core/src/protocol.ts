@@ -5,7 +5,7 @@ export const CLI_NAME = "swarm"
 
 export const CAPABILITIES = ["inbox.wait", "ask", "scopes", "groups"] as const
 /** the local broker serves the peek, judge and hold review methods the hosted hub does not */
-export const BROKER_CAPABILITIES = [...CAPABILITIES, "peek", "judge", "holds", "topics"] as const
+export const BROKER_CAPABILITIES = [...CAPABILITIES, "peek", "judge", "holds", "topics", "first_tool_call"] as const
 
 export const LIMITS = {
   bodyBytes: 64 * 1024,
@@ -620,6 +620,7 @@ export interface RunnerView {
 }
 
 export interface EndpointView {
+  hook_note?: "no_hook_reported"
   wake_note?: "split" | "no_tool_surface"
   wake_on?: string
   runner?: RunnerView
@@ -877,7 +878,7 @@ export interface JudgeRedacted {
 }
 
 /**
- * when an agent recipient sees a message, as its sender may know it: `running` at its next turn boundary (its next tool call or stop),
+ * when an agent recipient sees a message, as its sender may know it: `running` at its next tool call or stop unless refined by `reach` or `idle`,
  * `ended` never unless it is started again (it is done: a `swarm spawn` run that exited, a finished subagent), `offline` never unless it
  * comes back, `starting` once it joins (the sender's own `swarm spawn` of it has not joined yet)
  */
@@ -944,7 +945,7 @@ export interface SendResult {
   /**
    * `queued`: the recipient is not connected now; `offline`: it has been gone past a short grace, so a client polling between waits is not
    * offline; `state`: an agent recipient's {@link Reach} on this machine (an older broker leaves it out); `wake`: how it is woken, only when
-   * it can be, `declined` when its provider declined the last wake; `idle`: its presence is idle; `hibernated`: it is hibernated and
+   * it can be, `declined` when its provider declined the last wake; `idle`: idle for delivery or being resumed; `hibernated`: it is hibernated and
    * queued, its provider's wake hook resumes it; `wake_eta_s`: how long its provider said a wake takes
    */
   deliveries: {
@@ -955,6 +956,8 @@ export interface SendResult {
     queued?: boolean
     last_seen: string | null
     state?: Reach
+    /** A running recipient without a delivery path in this turn sees it at its next prompt. */
+    reach?: "prompt"
     wake?: Wake | "declined"
     idle?: true
     hibernated?: true
@@ -983,6 +986,7 @@ export interface AdoptResult {
 export interface MessageReceipts {
   id: string
   thread: string
+  age_s?: number
   recipients: { address: string; read_at: string | null; delivered_at?: string | null; shown_at: string | null }[]
 }
 

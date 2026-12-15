@@ -3,6 +3,7 @@ import { chmodSync } from "node:fs"
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { AGY_UNVERIFIED, agyHookSet, BLOCK_STOP, musePlugin, PUSH_WAIT, mergeHooks, hookEntries, opencodePlugin, SUBAGENT } from "./hooks"
+import { codexHookChanges, mergeCodexHooks } from "./codex-hooks"
 import { installHooks, mcpInstall } from "./install"
 
 const entry = join(import.meta.dir, "cli.ts")
@@ -217,6 +218,315 @@ describe("swarm hooks install", () => {
     expect(source).toContain("const BLOCK_STOP = true")
     expect(() => new Bun.Transpiler({ loader: "ts" }).transformSync(source)).not.toThrow()
     expect(lines.join("\n")).toContain("OpenCode has no stop hook")
+  })
+
+  describe("Codex hook slots", () => {
+    const options = { harness: "codex", write: true }
+    const warning = "# Codex will skip new or changed swarm hooks until reviewed."
+    const other = { type: "command", command: "notify" }
+    const codex = (hooks: unknown) => {
+      const f = setup()
+      const file = join(f.project, ".codex", "hooks.json")
+      mkdirSync(dirname(file))
+      const before = JSON.stringify({ keep: true, hooks })
+      writeFileSync(file, before)
+      return { ...f, file, before, read: () => readFileSync(file, "utf8") }
+    }
+
+    test("an unchanged install is silent about review even in print mode", () => {
+      const { lines, install } = setup()
+      install(options)
+      lines.length = 0
+      install(options)
+      install({ harness: "codex" })
+      expect(lines.join("\n")).not.toContain("review")
+      expect(lines).not.toContain(warning)
+    })
+
+    test("a no-op preserves CRLF bytes without a backup", () => {
+      const { install, file } = codex({})
+      const before = Buffer.from(`${JSON.stringify({ hooks: hookEntries("codex") }, null, 2)}\n`.replaceAll("\n", "\r\n"))
+      writeFileSync(file, before)
+      expect(install(options)).toBe(0)
+      expect(readFileSync(file)).toEqual(before)
+      expect(readdirSync(dirname(file))).toEqual(["hooks.json"])
+    })
+
+    test("install refuses invalid bytes that decode to the planned replacement character", () => {
+      const { project, env, file } = codex({})
+      const changed = Buffer.from('{"keep":"\xff"}', "latin1")
+      writeFileSync(file, changed.toString("utf8"))
+      const out = (line: string) => {
+        if (line === warning) writeFileSync(file, changed)
+      }
+      expect(() => installHooks({ ...options, env, cwd: project, out })).toThrow("hooks.json changed after planning")
+      expect(readFileSync(file)).toEqual(changed)
+      expect(readdirSync(dirname(file))).toEqual(["hooks.json"])
+    })
+
+    test("install aborts if the hook file changes while showing the plan", () => {
+      const { project, env, file, read } = codex({})
+      const out = (line: string) => {
+        if (line === warning) writeFileSync(file, '{"changed":true}')
+      }
+      expect(() => installHooks({ ...options, env, cwd: project, out })).toThrow("hooks.json changed after planning")
+      expect(read()).toBe('{"changed":true}')
+      expect(readdirSync(dirname(file))).toEqual(["hooks.json"])
+    })
+
+    test("an unchanged declaration moving between slots still needs review", () => {
+      const fields = { event: "Stop", type: "command", command: "swarm hook codex" }
+      expect(codexHookChanges([{ group: 2, index: 1, fields }], [{ group: 1, index: 0, fields: { ...fields } }], [])).toEqual({
+        breaking: true,
+        details: ["2:1 -> 1:0"],
+      })
+    })
+
+    test("moving a declaration to its required event needs a new key", () => {
+      const { UserPromptSubmit, ...hooks } = hookEntries("codex")
+      const { install, lines } = codex({ ...hooks, PreToolUse: UserPromptSubmit })
+      install(options)
+      expect(lines).toContain("# PreToolUse: removed 0:0")
+      expect(lines).toContain("# UserPromptSubmit: new -> 0:0")
+      expect(lines).toContain(warning)
+    })
+
+    test("print mode describes the target merge separately from the standalone snippet", () => {
+      const { install, lines, read, before } = codex({ Stop: [{ hooks: [other] }] })
+      expect(install({ harness: "codex" })).toBe(0)
+      expect(JSON.parse(lines[1]!)).toEqual({ hooks: hookEntries("codex") })
+      expect(lines).toContain("# --write: Stop: new -> 1:0")
+      expect(lines).toContain("# --write: Codex will skip new or changed swarm hooks until reviewed.")
+      expect(read()).toBe(before)
+    })
+
+    for (const [name, text] of Object.entries({
+      invalid: "{",
+      ambiguous: JSON.stringify({ hooks: { Stop: [{ hooks: [{ ...other, command: "swarm hook codex && notify" }] }] } }),
+    })) {
+      test(`print mode still prints the snippet for an ${name} target`, () => {
+        const { install, lines, file, read } = codex({})
+        writeFileSync(file, text)
+        expect(install({ harness: "codex" })).toBe(0)
+        expect(JSON.parse(lines[1]!)).toEqual({ hooks: hookEntries("codex") })
+        expect(lines.join("\n")).not.toMatch(/->|review|# --write:/)
+        expect(() => install(options)).toThrow(name === "invalid" ? "not valid JSON" : "ambiguous swarm hook ownership")
+        expect(read()).toBe(text)
+      })
+    }
+
+    for (const [name, text, key] of [
+      ["top level", '{"hooks":{},"hooks":{}}', "hooks"],
+      ["event", '{"hooks":{"Stop":[],"Stop":[]}}', "Stop"],
+      ["handler", '{"hooks":{"Stop":[{"hooks":[{"command":"one","command":"two"}]}]}}', "command"],
+      ["escaped key", '{"other":[{"a":1,"\\u0061" :2}]}', "a"],
+      ["comment", "{/* comment */}"],
+      ["trailing comma", '{"hooks":{},}'],
+      ["BOM", "\ufeff{}"],
+    ] as const) {
+      test(`refuse a ${name} error without writing and still print a plain snippet`, () => {
+        const { install, lines, file, read } = codex({})
+        writeFileSync(file, text)
+        expect(install({ harness: "codex" })).toBe(0)
+        expect(JSON.parse(lines[1]!)).toEqual({ hooks: hookEntries("codex") })
+        expect(lines.join("\n")).not.toContain("# --write:")
+        expect(() => install(options)).toThrow(key ? `${file}: duplicate key "${key}"; fix it or add the hooks by hand` : "not valid JSON")
+        expect(read()).toBe(text)
+        expect(readdirSync(dirname(file))).toEqual(["hooks.json"])
+      })
+    }
+
+    for (const [name, before, reason] of [
+      ["invalid UTF-8", Buffer.from('{"keep":"\xff"}', "latin1"), "it is not valid UTF-8, which reading it as text would change"],
+      ["a lone surrogate", Buffer.from('{"keep":"\\uD800"}'), "it has a lone surrogate escape, which rewriting it here would change"],
+    ] as const) {
+      test(`install prints a plain snippet and refuses ${name} without a backup`, () => {
+        const { install, file, lines } = codex({})
+        writeFileSync(file, before)
+        expect(install({ harness: "codex" })).toBe(0)
+        expect(JSON.parse(lines[1]!)).toEqual({ hooks: hookEntries("codex") })
+        expect(lines.join("\n")).not.toContain("# --write:")
+        expect(() => install(options)).toThrow(`${file}: ${reason}; fix it or add the hooks by hand`)
+        expect(readFileSync(file)).toEqual(before)
+        expect(readdirSync(dirname(file))).toEqual(["hooks.json"])
+      })
+    }
+
+    test("escaped backslashes and complete surrogate pairs survive an edit", () => {
+      const { install, file, read } = codex({})
+      const before = '{"keep":["\\\\uD800","\\uD83D\\uDE00"]}'
+      writeFileSync(file, before)
+      expect(install(options)).toBe(0)
+      expect(JSON.parse(read()).keep).toEqual(JSON.parse(before).keep)
+    })
+
+    test("keys in separate objects and braces inside strings do not collide", () => {
+      const { install, file, read } = codex({})
+      const other = [{ a: '"a": } {' }, { a: 2 }]
+      writeFileSync(file, JSON.stringify({ other }))
+      expect(install(options)).toBe(0)
+      expect(JSON.parse(read()).other).toEqual(other)
+    })
+
+    test("unknown events are opaque even when they contain familiar commands", () => {
+      const extra = { Other: "opaque", Future: [{ hooks: [{ ...other, command: "swarm hook codex" }] }] }
+      const { install, read } = codex(extra)
+      install(options)
+      expect(read()).toBe(`${JSON.stringify({ keep: true, hooks: { ...extra, ...hookEntries("codex") } }, null, 2)}\n`)
+    })
+
+    test("only command handlers can belong to swarm", () => {
+      const foreign = [{ type: "prompt", command: "swarm hook codex" }, { command: "swarm hook codex" }]
+      const { install, lines, read } = codex({ Stop: [{ hooks: foreign }] })
+      install(options)
+      expect(JSON.parse(read()).hooks.Stop).toEqual([{ hooks: foreign }, ...hookEntries("codex").Stop!])
+      expect(lines).toContain("# Stop: new -> 1:0")
+    })
+
+    for (const siblings of [[], [other]]) {
+      test(`prefer a duplicate ${siblings.length ? "last" : "alone"} in its group over a shared matcher`, () => {
+        const hooks = hookEntries("codex")
+        const old = { ...hooks.PostToolUse![0]!.hooks[0], command: "/old/swarm hook codex" }
+        const shared = { matcher: "Bash", hooks: [other, old] }
+        const { install, lines, read } = codex({ ...hooks, PostToolUse: [shared, { hooks: [...siblings, old] }] })
+        install(options)
+        expect(JSON.parse(read()).hooks.PostToolUse).toEqual([{ ...shared, hooks: [other] }, { hooks: [...siblings, ...hooks.PostToolUse![0]!.hooks] }])
+        expect(lines).toContain(`# PostToolUse: 1:${siblings.length} -> 1:${siblings.length} (command); removed 0:1`)
+        expect(lines).toContain(warning)
+      })
+    }
+
+    test("prefer a trailing duplicate when the first is followed by a foreign command", () => {
+      const hooks = hookEntries("codex")
+      const old = hookEntries("codex", { pushWait: 15 }).Stop![0]!
+      const shared = { hooks: [...old.hooks, other] }
+      const { install, lines, read } = codex({ ...hooks, Stop: [shared, old] })
+      install(options)
+      expect(JSON.parse(read()).hooks.Stop).toEqual([shared, ...hooks.Stop!])
+      expect(lines.join("\n")).toContain("Stop: 1:0 -> 1:0 (command, timeout); manual review needed for group 0")
+    })
+
+    test("ambiguous ownership identifies the command that blocked the edit", () => {
+      const command = "swarm hook codex && notify"
+      const { install, read, before } = codex({ Stop: [{ hooks: [other, { ...other, command }] }] })
+      expect(() => install(options)).toThrow(`ambiguous swarm hook ownership at Stop 0:1: ${command}`)
+      expect(read()).toBe(before)
+    })
+
+    test("Interrupt clamps five seconds to three, so changing to two needs review", () => {
+      const entries = (timeout: number) => ({ Interrupt: [{ hooks: [{ type: "command" as const, command: "swarm hook codex", timeout }] }] })
+      const before = JSON.stringify({ hooks: entries(5) })
+      expect(mergeCodexHooks(before, entries(3)).content).toBe(before)
+      const report = mergeCodexHooks(before, entries(2))
+      expect(JSON.parse(report.content!).hooks).toEqual(entries(2))
+      expect(report.lines[0]!.text).toBe("Interrupt: 0:0 -> 0:0 (timeout)")
+      expect(report.review).toHaveLength(2)
+    })
+
+    test("SessionEnd clamps five seconds to three, so changing to two needs review", () => {
+      const hooks = hookEntries("codex")
+      hooks.SessionEnd![0]!.hooks[0]!.timeout = 5
+      const { install, lines, read, before } = codex(hooks)
+      const capped = hookEntries("codex")
+      capped.SessionEnd![0]!.hooks[0]!.timeout = 3
+      expect(mergeCodexHooks(before, capped).content).toBe(before)
+      install(options)
+      expect(JSON.parse(read()).hooks.SessionEnd[0].hooks[0].timeout).toBe(2)
+      expect(lines).toContain("# SessionEnd: 0:0 -> 0:0 (timeout)")
+      expect(lines).toContain(warning)
+    })
+
+    test("two trailing swarm groups are trimmed back to the last foreign group", () => {
+      const hooks = hookEntries("codex")
+      const Stop = [...hooks.Stop!, { hooks: [other] }]
+      const { install, read, lines } = codex({ ...hooks, Stop: [...Stop, ...hooks.Stop!, ...hooks.Stop!] })
+      expect(install(options)).toBe(0)
+      expect(JSON.parse(read()).hooks).toEqual({ ...hooks, Stop })
+      expect(lines).toContain("# Stop: removed 2:0, 3:0")
+      expect(lines).not.toContain(warning)
+    })
+
+    test("a foreign group after ours and unrelated empty groups stay put", () => {
+      const hooks = hookEntries("codex")
+      const { install, read, before, lines } = codex({ ...hooks, Stop: [...hooks.Stop!, { hooks: [other] }, { hooks: [] }, {}], Extra: [] })
+      install(options)
+      expect(read()).toBe(before)
+      expect(lines[0]).toContain("already has")
+      expect(lines).not.toContain(warning)
+    })
+
+    test("push wait changes only the stop in its mixed slot and names the fields", () => {
+      const hooks = hookEntries("codex")
+      const { install, read, lines } = codex({ ...hooks, Stop: [{ hooks: [] }, { hooks: [other, ...hooks.Stop![0]!.hooks, other] }] })
+      install({ ...options, pushWait: 15 })
+      expect(lines).toContain("# Stop: 1:1 -> 1:1 (command, timeout)")
+      expect(lines).toContain(warning)
+      const Stop = [{ hooks: [] }, { hooks: [other, ...hookEntries("codex", { pushWait: 15 }).Stop![0]!.hooks, other] }]
+      expect(read()).toBe(`${JSON.stringify({ keep: true, hooks: { ...hooks, Stop } }, null, 2)}\n`)
+    })
+
+    test("a duplicate ahead of a foreign handler and a shared matcher need manual review", () => {
+      const hooks = hookEntries("codex")
+      const { install, lines, before, read, file } = codex({
+        ...hooks,
+        Stop: [...hooks.Stop!, { hooks: [...hooks.Stop![0]!.hooks, other] }],
+        PostToolUse: [{ matcher: "Bash", hooks: [other, ...hooks.PostToolUse![0]!.hooks] }],
+      })
+      expect(install(options)).toBe(0)
+      expect(lines.join("\n")).toContain("# ! Stop: manual review")
+      expect(lines.join("\n")).toContain("# ! PostToolUse: manual review")
+      expect(lines).toContain(`${file}: swarm hooks need manual review (see the lines marked !)`)
+      expect(lines.join("\n")).not.toContain("already has")
+      expect(read()).toBe(before)
+      expect(lines).not.toContain(warning)
+    })
+
+    test("ambiguous commands and invalid slots refuse the whole edit", () => {
+      for (const group of [
+        { hooks: [{ ...other, command: "swarm hook codex && notify" }] },
+        { hooks: [{ ...other, command: "swarm hook codex", commandWindows: "notify" }] },
+        { hooks: [{ ...other, command: "[ -x /old/scp-hook ] && exec /old/scp-hook swarm hook codex || exec notify" }] },
+        null,
+        { hooks: "bad" },
+      ]) {
+        const { install, before, read } = codex({ Stop: [group] })
+        expect(() => install(options)).toThrow(/ambiguous|invalid/)
+        expect(read()).toBe(before)
+      }
+    })
+
+    for (const [field, value] of Object.entries({
+      matcher: "Bash",
+      command: "/old/swarm hook codex",
+      timeout: 1,
+      async: false,
+      statusMessage: "busy",
+      onFailure: "block",
+      additionalContextLimit: 80,
+    })) {
+      test(`a changed ${field} requires review`, () => {
+        const hooks = hookEntries("codex")
+        const group = hooks.PostToolUse![0]!
+        Object.assign(field === "matcher" ? group : group.hooks[0]!, { [field]: value })
+        const { install, lines } = codex(hooks)
+        install(options)
+        expect(lines).toContain(`# PostToolUse: 0:0 -> 0:0 (${field})`)
+        expect(lines).toContain(warning)
+      })
+    }
+
+    test("Codex defaults and ignored fields preserve the original bytes", () => {
+      const hooks = hookEntries("codex", { pushWait: 570 })
+      const stop = hooks.Stop![0]!
+      expect(stop.hooks[0]!.timeout).toBe(600)
+      Object.assign(stop, { matcher: "ignored" })
+      Object.assign(stop.hooks[0]!, { timeout: undefined, async: false, additionalContextLimit: 1 })
+      Object.assign(hooks.SessionStart![0]!.hooks[0]!, { additionalContextLimit: 2500 })
+      const { install, read, before, lines } = codex(hooks)
+      install({ ...options, pushWait: 570 })
+      expect(read()).toBe(before)
+      expect(lines).not.toContain(warning)
+    })
   })
 
   test("codex goes to CODEX_HOME at user scope, opencode gets its plugin file, grok is refused", () => {

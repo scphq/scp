@@ -2,13 +2,15 @@ export type ReviewFixture =
   | { kind: "legacy"; item: string; prior: string }
   | { kind: "tree"; admin: string; worker: string }
   | { kind: "group"; admin: string; worker: string }
+  | { kind: "adoption"; machine: string; replacement: string }
+  | { kind: "unproven" | "purged" | "uncached"; worker: string }
   | { kind: "unbound"; machine: string };
 
 export const reviewSeedUrl = "https://hub.internal/test/seed-review";
 
 export function parseReviewSeed(value: unknown): ReviewFixture | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const { kind, item, prior, admin, worker, machine } = value as Record<string, unknown>;
+  const { kind, item, prior, admin, worker, machine, replacement } = value as Record<string, unknown>;
   const size = Object.keys(value).length;
   const valid = (field: unknown): field is string => typeof field === "string" && field.trim().length > 0;
   switch (kind) {
@@ -17,8 +19,14 @@ export function parseReviewSeed(value: unknown): ReviewFixture | null {
     case "tree":
     case "group":
       return size === 3 && valid(admin) && valid(worker) ? { kind, admin, worker } : null;
+    case "uncached":
+    case "unproven":
+    case "purged":
+      return size === 2 && valid(worker) ? { kind, worker } : null;
     case "unbound":
       return size === 2 && valid(machine) ? { kind, machine } : null;
+    case "adoption":
+      return size === 3 && valid(machine) && valid(replacement) ? { kind, machine, replacement } : null;
     default:
       return null;
   }
@@ -56,8 +64,17 @@ export function applyReviewSeed(
         insert("INSERT INTO group_members (name, endpoint, added_by, at) VALUES ('workers', ?, ?, ?)", worker, admin, now);
         return insert("INSERT INTO admins (subject, scope_kind, scope, scope_id, granted_at) VALUES (?, 'group', 'workers', ?, ?)", admin, id, now);
       }
+      case "uncached":
+        return execute("UPDATE endpoints SET obj_controller = NULL WHERE id = ? AND kind = 'agent'", fixture.worker);
+      case "unproven":
+        return execute("UPDATE endpoints SET remote = NULL, obj_controller = NULL WHERE id = ? AND kind = 'agent'", fixture.worker);
+      case "purged":
+        return execute("DELETE FROM endpoints WHERE id = ? AND kind = 'agent'", fixture.worker);
       case "unbound":
         return execute("DELETE FROM machines WHERE name = ?", fixture.machine);
+      case "adoption":
+        // Model a new binder with the original direct claim and its queue still in place.
+        return execute("UPDATE OR REPLACE machines SET name = ? WHERE name = ? AND kind = 'client'", fixture.machine, fixture.replacement);
     }
   });
 }

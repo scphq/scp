@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
@@ -36,6 +36,7 @@ pub struct Connection {
     pub lineage_keys: Vec<String>,
     pub self_keys: Vec<String>,
     pub harness_session: Option<String>,
+    pub(crate) report_epoch: Option<i64>,
     pub brief: bool,
     pub(crate) session_hook: bool,
     pub own: bool,
@@ -119,6 +120,19 @@ impl Addresses {
     }
 }
 
+pub(crate) enum MailWait {
+    Inbox(i64),
+    Reply(String),
+    Stop,
+    Inject { prompt_only: bool },
+}
+
+#[derive(Default)]
+pub struct Waiters {
+    notify: Arc<Notify>,
+    polls: Vec<Weak<(ConnectionId, MailWait)>>,
+}
+
 #[derive(Default)]
 pub struct State {
     pub connections: HashMap<ConnectionId, Connection>,
@@ -127,7 +141,7 @@ pub struct State {
     pub(crate) frozen_sessions: Option<SurfaceSessions>,
     pub presence: HashMap<String, usize>,
     pub addresses: Addresses,
-    pub waiters: HashMap<String, Arc<Notify>>,
+    pub waiters: HashMap<String, Waiters>,
     ask_recipients: Vec<tokio::sync::watch::Sender<Vec<String>>>,
     pub closing: bool,
     pub stopping: Arc<Notify>,
@@ -171,12 +185,45 @@ impl State {
     }
 
     pub fn waiter(&mut self, endpoint: &str) -> Arc<Notify> {
-        self.waiters.entry(endpoint.to_owned()).or_default().clone()
+        self.waiters
+            .entry(endpoint.to_owned())
+            .or_default()
+            .notify
+            .clone()
+    }
+
+    /// The waiting task owns the registration, including on cancellation before it retakes the lock.
+    pub(crate) fn mail_waiter(
+        &mut self,
+        endpoint: &str,
+        conn: ConnectionId,
+        wait: MailWait,
+    ) -> (Arc<Notify>, Arc<(ConnectionId, MailWait)>) {
+        let waits = self.waiters.entry(endpoint.to_owned()).or_default();
+        waits.polls.retain(|p| p.strong_count() > 0);
+        let poll = Arc::new((conn, wait));
+        waits.polls.push(Arc::downgrade(&poll));
+        (waits.notify.clone(), poll)
+    }
+
+    pub(crate) fn mail_waits(
+        &self,
+        endpoint: &str,
+    ) -> impl Iterator<Item = Arc<(ConnectionId, MailWait)>> {
+        self.waiters
+            .get(endpoint)
+            .into_iter()
+            .flat_map(|w| w.polls.iter().filter_map(Weak::upgrade))
+            .filter(move |p| {
+                self.connections
+                    .get(&p.0)
+                    .is_some_and(|c| !c.ended && c.endpoint.as_deref() == Some(endpoint))
+            })
     }
 
     pub fn wake(&self, endpoint: &str) {
         if let Some(waiter) = self.waiters.get(endpoint) {
-            waiter.notify_waiters();
+            waiter.notify.notify_waiters();
         }
     }
 
@@ -314,7 +361,14 @@ impl State {
         }
     }
 
-    pub(crate) fn rebind(&mut self, old: &str, id: &str, address: String) {
+    pub(crate) fn rebind(
+        &mut self,
+        old: &str,
+        id: &str,
+        address: String,
+        old_epoch: Option<i64>,
+        new_epoch: Option<i64>,
+    ) {
         self.ask_recipients.retain(|ask| !ask.is_closed());
         for ask in &self.ask_recipients {
             ask.send_modify(|recipients| {
@@ -329,6 +383,10 @@ impl State {
         for c in self.connections.values_mut() {
             if c.lineage.as_deref().or(c.endpoint.as_deref()) == Some(old) {
                 c.previous_senders.push(old.to_owned());
+            }
+            if c.endpoint.as_deref() == Some(old) {
+                c.report_epoch =
+                    new_epoch.filter(|_| old_epoch.is_some() && c.report_epoch == old_epoch);
             }
             for binding in [&mut c.endpoint, &mut c.lineage, &mut c.waker] {
                 if binding.as_deref() == Some(old) {
@@ -353,7 +411,7 @@ impl State {
         self.known.remove(old);
         self.known.remove(id);
         if let Some(waiter) = self.waiters.remove(old) {
-            waiter.notify_waiters();
+            waiter.notify.notify_waiters();
         }
         self.wake(id);
     }

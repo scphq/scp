@@ -607,7 +607,7 @@ for (const step of ["push", "judge audit", "dashboard"]) {
 }
 
 test("a failed release notice preserves the committed message and the original held result", async () => {
-  const { ask, hub, sql } = await askFixture("hold")
+  const { ask, hub, sql, logs } = await askFixture("hold")
   const result = await ask()
   const id = hub.holds()[0]!.id
   hub.xnotice = () => {
@@ -615,6 +615,7 @@ test("a failed release notice preserves the committed message and the original h
   }
   const released = await hub.holdRelease(id, { by: "ana" })
   expect(hub.holdShow(id).state).toBe("released")
+  expect(logs).toContainEqual({ event: "relay_after_commit_error", account: "ada", method: "holdRelease", hold: id, error: "Error" })
   expect(await ask()).toEqual(result)
   expect(sql.all("SELECT message FROM obj_asks")).toEqual([{ message: released.id }])
 })
@@ -873,7 +874,7 @@ test("hub alarms count spaced failures without sockets and drop only the event t
 })
 
 async function chatSetup(held: boolean) {
-  const { hub, bridge, member, call, db, clock } = setup()
+  const { hub, bridge, member, call, db, clock, sql, frames } = setup()
   const judge = new FakeJudgeClient([JSON.stringify({ verdict: "hold", categories: ["private"], reason: "test", redactions: [] })])
   if (held)
     hub.configureJudge(
@@ -887,7 +888,7 @@ async function chatSetup(held: boolean) {
       },
       { env: { JUDGE_API_KEY: "k" }, client: () => judge },
     )
-  await bridge("laptop", true, "tok_l", "ana")
+  const link = await bridge("laptop", true, "tok_l", "ana")
   const owner = member("ana", "owner")
   await call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
   await call(owner, "obj_space_member", { space: "scp", principal: "ada/laptop/impl", role: "member" })
@@ -895,7 +896,94 @@ async function chatSetup(held: boolean) {
   db.query("UPDATE endpoints SET harness_session = 's1' WHERE id = ?").run(item.agent)
   const chat = await call(owner, "obj_chat_start", { item: item.id })
   db.query("UPDATE obj_chats SET state = 'ready', endpoint_id = ? WHERE id = ?").run(item.agent, chat.id)
-  return { hub, call, owner, db, clock, chat, item }
+  const send = () => call(owner, "obj_chat_send", { chat: chat.id, text: "a turn", client_id: "turn" })
+  const turns = () => sql.all("SELECT seq, from_kind, text FROM obj_chat_messages WHERE chat = ? ORDER BY seq", chat.id)
+  const deliveries = () =>
+    link
+      .pushes("deliver")
+      .filter((d) => d.message.thread === `chat:${chat.id}`)
+      .map((d) => d.message.id)
+  const record = (id: string) => sql.all<{ value: string }>("SELECT value FROM obj_host_state WHERE key = ?", `hold:${id}`)[0]?.value
+  return { hub, call, owner, db, clock, chat, item, sql, frames, send, turns, deliveries, record }
+}
+
+for (const state of ["unsent", "pending"]) {
+  const failure = state === "pending" ? "the link write and take-back fail" : "the link write fails"
+  for (const decision of ["released", "refused", "expired"] as const) {
+    const title =
+      decision === "released"
+        ? `after ${failure}, the hub delivers on release but the chat turn stays ${state}`
+        : `after ${failure}, the chat turn stays ${state} when the hold is ${decision}`
+    test(title, async () => {
+      const { hub, owner, clock, db, sql, send, turns, deliveries, record } = await chatSetup(true)
+      failOnce(sql, "INSERT OR REPLACE INTO obj_host_state")
+      if (state === "pending") {
+        db.exec("CREATE TRIGGER no_unsend BEFORE UPDATE ON obj_chat_messages WHEN NEW.from_kind = 'unsent' BEGIN SELECT RAISE(FAIL, 'unsend failed'); END")
+      }
+      await expect(send()).rejects.toMatchObject({ code: "unavailable", message: "internal error" })
+      db.exec("DROP TRIGGER IF EXISTS no_unsend")
+      const id = hub.holds()[0]!.id
+      expect(hub.holdShow(id).state).toBe("held")
+      expect(record(id)).toBeUndefined()
+      const expected = [{ seq: 1, from_kind: state, text: state === "pending" ? "a turn" : "" }]
+      expect(turns()).toEqual(expected)
+      expect(deliveries()).toEqual([])
+      if (decision === "released") {
+        const released = await hub.holdRelease(id, { by: owner.member })
+        expect(deliveries()).toEqual([released.id])
+      } else if (decision === "refused") hub.holdRefuse(id, "declined", owner.member)
+      else {
+        clock.now += 8 * 86_400_000
+        await hub.alarm(async () => true)
+      }
+      expect(hub.holdShow(id).state).toBe(decision)
+      if (decision !== "released") expect(deliveries()).toEqual([])
+      expect(turns()).toEqual(expected)
+    })
+  }
+}
+
+test("a failed chatSent marks a delivered turn unsent and a retry with the same client_id delivers again", async () => {
+  const { sql, send, turns, deliveries } = await chatSetup(false)
+  failOnce(sql, "UPDATE obj_chat_messages SET from_kind = 'human'")
+  await expect(send()).rejects.toMatchObject({ code: "unavailable", message: "internal error" })
+  const first = deliveries()
+  expect(first).toHaveLength(1)
+  const unsent = { seq: 1, from_kind: "unsent", text: "" }
+  expect(turns()).toEqual([unsent])
+  expect(sql.all("SELECT client_id FROM obj_idem WHERE client_id = 'turn'")).toEqual([])
+  const retry = await send()
+  expect(retry.seq).toBe(2)
+  expect(retry.id).not.toBe(first[0])
+  expect(deliveries()).toEqual([...first, retry.id])
+  expect(turns()).toEqual([unsent, { seq: 2, from_kind: "human", text: "a turn" }])
+})
+
+for (const decision of ["released", "refused", "expired"] as const) {
+  const release = decision === "released"
+  const title = release
+    ? "the hub marks a released turn sent before clearing its hold link"
+    : `a ${decision} hold clears its link before chatUnsend fails and leaves the turn pending`
+  test(title, async () => {
+    const { hub, owner, clock, db, chat, send, turns, deliveries, record } = await chatSetup(true)
+    const { id, seq } = await send()
+    expect(JSON.parse(record(id)!)).toEqual({ chat: chat.id, seq })
+    db.exec(`
+      CREATE TRIGGER no_report BEFORE UPDATE ON obj_chat_messages
+      WHEN NEW.from_kind = '${release ? "human" : "unsent"}' AND EXISTS (SELECT 1 FROM obj_host_state WHERE key LIKE 'hold:%' AND value = '')
+      BEGIN SELECT RAISE(FAIL, 'storage failure'); END
+    `)
+    if (release) await expect(hub.holdRelease(id, { by: owner.member })).resolves.toMatchObject({ id: expect.any(String) })
+    else if (decision === "refused") expect(() => hub.holdRefuse(id, "declined", owner.member)).toThrow("storage failure")
+    else {
+      clock.now += 8 * 86_400_000
+      await expect(hub.alarm(async () => true)).rejects.toThrow("storage failure")
+    }
+    expect(hub.holdShow(id).state).toBe(decision)
+    expect(deliveries()).toHaveLength(release ? 1 : 0)
+    expect(record(id)).toBe("")
+    expect(turns()).toEqual([{ seq, from_kind: release ? "human" : "pending", text: "a turn" }])
+  })
 }
 
 for (const held of [false, true]) {
@@ -922,6 +1010,53 @@ for (const held of [false, true]) {
     expect(turns().map((row) => JSON.parse(row.obj))).toEqual([expect.objectContaining({ type: "chat", chat: chat.id, item: item.id })])
   })
 }
+
+test("releasing a held chat turn after disabling the judge makes it visible once", async () => {
+  const { hub, call, owner, chat } = await chatSetup(true)
+  const sent = await call(owner, "obj_chat_send", { chat: chat.id, text: "internal numbers" })
+  const messages = () => call(owner, "obj_chat_messages", { chat: chat.id })
+  const id = hub.holds()[0]!.id
+  hub.configureJudge(undefined)
+  expect((await messages()).messages).toEqual([])
+  await hub.holdRelease(id, { by: owner.member })
+  await expect(hub.holdRelease(id, { by: owner.member })).rejects.toMatchObject({ code: "not_found" })
+  expect((await messages()).messages).toMatchObject([{ seq: sent.seq, from: "human", text: "internal numbers" }])
+})
+
+test("a failed chatSent write retries the release without a second delivery", async () => {
+  const { hub, call, owner, chat, sql, frames } = await chatSetup(true)
+  const turn = await call(owner, "obj_chat_send", { chat: chat.id, text: "one turn" })
+  const id = hub.holds()[0]!.id
+  const all = sql.all
+  failOnce(sql, "UPDATE obj_chat_messages SET from_kind = 'human'")
+  const released = await hub.holdRelease(id, { by: owner.member })
+  expect(sql.all).toBe(all)
+  expect(hub.holdShow(id).state).toBe("released")
+  expect(await call(owner, "obj_chat_messages", { chat: chat.id })).toMatchObject({
+    messages: [{ seq: turn.seq, from: "human", text: "one turn" }],
+    next: turn.seq,
+  })
+  expect(sql.all("SELECT value FROM obj_host_state WHERE key = ? AND value != ''", `hold:${id}`)).toEqual([])
+  expect(sql.all("SELECT id FROM messages WHERE thread = ?", `chat:${chat.id}`)).toEqual([{ id: released.id }])
+  expect(frames.filter(({ frame }) => frame.type === "obj_chat")).toHaveLength(1)
+})
+
+test("a failed chat link clear rolls back the release and its watcher notification", async () => {
+  const { hub, call, owner, chat, sql, frames } = await chatSetup(true)
+  await call(owner, "obj_chat_send", { chat: chat.id, text: "one turn" })
+  const id = hub.holds()[0]!.id
+  sql.all("CREATE TRIGGER keep_link BEFORE INSERT ON obj_host_state WHEN NEW.value = '' BEGIN SELECT RAISE(ABORT, 'link unavailable'); END")
+  await expect(hub.holdRelease(id, { by: owner.member })).rejects.toThrow("link unavailable")
+  hub.objFlush()
+  expect(hub.holdShow(id).state).toBe("held")
+  expect(sql.all("SELECT from_kind FROM obj_chat_messages WHERE chat = ?", chat.id)).toEqual([{ from_kind: "pending" }])
+  expect(sql.all("SELECT value FROM obj_host_state WHERE key = ? AND value != ''", `hold:${id}`)).toHaveLength(1)
+  expect(sql.all("SELECT id FROM messages WHERE thread = ?", `chat:${chat.id}`)).toEqual([])
+  expect(frames.filter(({ frame }) => frame.type === "obj_chat")).toHaveLength(0)
+  sql.all("DROP TRIGGER keep_link")
+  await hub.holdRelease(id, { by: owner.member })
+  expect(frames.filter(({ frame }) => frame.type === "obj_chat")).toHaveLength(1)
+})
 
 test("a held chat turn whose hold expires unreviewed is taken back, as a refused one is", async () => {
   const { hub, call, owner, db, clock, chat } = await chatSetup(true)
@@ -2664,6 +2799,334 @@ for (const removed of ["space", "org"]) {
     expect(wakes).toBe(0)
   })
 }
+
+const adoptionHello = { protocol: PROTOCOL, machine: "desk", bridge: true, topics: true, objectives: true }
+const adoptionPaths = ["hello", "disconnect", "first mirror after leave", "hello after restart"] as const
+
+function objectiveMailDrops(sql: Sql) {
+  return sql
+    .all<{ endpoint: string; detail: string }>("SELECT endpoint, detail FROM audit WHERE event = 'objectives_mail_dropped'")
+    .map(({ endpoint, detail }) => ({ endpoint, ...JSON.parse(detail) }))
+}
+
+async function queuedObjectiveMail() {
+  const f = await reviewHub("private")
+  const { connect, ok, asM, create, n, call, code } = f
+  const direct = connect("grant", "m", { role: "owner" })
+  const { endpoint } = await ok(direct, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
+  const agent = "ada/desk/lead"
+  await asM("obj_space_member", { space: "work", principal: agent, role: "member" })
+  const item = await create({ agent, title: "Private assignment" })
+  const ask = await asM("obj_ask", { item: item.id, text: "Private question" })
+  expect(ask.message).toBeString()
+  const { messages } = await ok(direct, "inbox")
+  expect(messages).toMatchObject([
+    { kind: "status", obj: { type: "assigned", item: item.id } },
+    { kind: "request", id: ask.message, obj: { type: "asked", item: item.id } },
+  ])
+  expect(await code(call(n, "obj_get", { item: item.id }))).toBe("not_found")
+  return { ...f, direct, endpoint: endpoint.id, agent, item, messages }
+}
+
+test("objectives adoption after grant revocation starts with no queued objectives mail", async () => {
+  const { hub, direct, ok, rpc, connect, sql, endpoint } = await queuedObjectiveMail()
+  direct.close()
+  hub.closed(direct)
+  const next = connect("next", "n", { role: "member" })
+  expect((await rpc(next, "hello", adoptionHello)).error.data.code).toBe("unauthorized")
+  const queued = () => sql.all("SELECT seq FROM deliveries WHERE endpoint = ?", endpoint)
+  expect(queued()).toHaveLength(2)
+  hub.revoke({ tokenId: "grant" })
+  expect(queued()).toEqual([])
+  expect((await rpc(next, "hello", adoptionHello)).error.data.code).toBe("unauthorized")
+  const replacement = connect("fresh", "m", { role: "owner" })
+  await ok(replacement, "hello", adoptionHello)
+  expect((await ok(replacement, "subscribe")).replayed).toBe(0)
+})
+
+async function adoptObjectiveMail(path: (typeof adoptionPaths)[number], controller: "m" | "n", removeAgent = false) {
+  const f = await queuedObjectiveMail()
+  const { hub, direct, connect, ok, sql, asM, agent, endpoint } = f
+  const disconnect = () => {
+    direct.close()
+    hub.closed(direct)
+  }
+  if (path === "first mirror after leave") await ok(direct, "leave")
+  if (path !== "disconnect") disconnect()
+  if (removeAgent) await asM("obj_space_member", { space: "work", principal: agent, remove: true })
+  // Isolate adoption with mail still queued. A normal binding change purges it first.
+  if (controller === "n") sql.all("UPDATE machines SET actor_id = 'n', token_id = 'next' WHERE name = 'desk'")
+  if (path === "hello after restart") {
+    hub.reset()
+    hub.init({ user: "ada" })
+  }
+  const bridge = controller === "m" ? connect("grant", "m", { role: "owner" }) : connect("next", "n", { role: "member" })
+  await ok(bridge, "hello", adoptionHello)
+  if (path === "disconnect") {
+    expect((await ok(bridge, "subscribe")).replayed).toBe(0)
+    disconnect()
+  }
+  await ok(bridge, "mirror", { endpoints: [{ ...rootView("lead"), presence: "hibernated", wake: "hook:cli" }] })
+  expect(sql.all("SELECT id, obj_controller, auth FROM endpoints WHERE remote = 'desk/lead'")).toEqual([
+    { id: endpoint, obj_controller: `mb_${controller}`, auth: "account+bridge" },
+  ])
+  if (path !== "disconnect") await ok(bridge, "subscribe", { after: 0 })
+  return { ...f, bridge }
+}
+
+for (const path of adoptionPaths) {
+  test(`objectives adoption on ${path} delivers the assignment and ask once for the same controller`, async () => {
+    const { bridge, ok, messages, sql } = await adoptObjectiveMail(path, "m")
+    const delivered = bridge.pushes("deliver")
+    expect(delivered.map((d) => [d.endpoint, d.message.id])).toEqual(messages.map((m: any) => ["desk/lead", m.id]))
+    if (path !== "first mirror after leave") expect(delivered[0].seq).toBeGreaterThan(messages.at(-1).seq)
+    expect(await ok(bridge, "ack", { seqs: delivered.map((d) => d.seq) })).toEqual({ acked: 2 })
+    expect((await ok(bridge, "subscribe", { after: 0 })).replayed).toBe(0)
+    expect(bridge.pushes("deliver")).toHaveLength(2)
+    expect(objectiveMailDrops(sql)).toEqual([])
+  })
+
+  test(`objectives adoption on ${path} with a different controller withholds private mail and wake`, async () => {
+    const { bridge, ok, rpc, connect, hub, deps, frames, n, m, item, sql, clock, messages, endpoint, call } = await adoptObjectiveMail(path, "n")
+    const events = frames.filter((f) => (f.frame.event as any)?.item === item.id)
+    expect(events.some((f) => f.sees(m))).toBe(true)
+    expect(events.some((f) => f.sees(n))).toBe(false)
+    expect(await call(n, "obj_inbox")).toMatchObject({ notifications: [], unread: 0 })
+    for (const method of ["inbox", "message"]) expect((await rpc(bridge, method, { id: messages[0].id })).error.data.code).toBe("method_not_found")
+
+    // Exercise the client read filters in isolation. A bridged machine refuses new direct claims.
+    const reader = connect("next", "n", { role: "member" })
+    Object.assign(reader.conn, { role: "client", machine: "desk", endpoint, grantBinding: bridge.conn.grantBinding })
+    const inbox = (await ok(reader, "inbox")).messages
+    const reads = await Promise.all(messages.map(async ({ id }: any) => (await ok(reader, "message", { id })).message?.kind ?? null))
+    const wakes: string[] = []
+    deps.machineWake = async (event) => {
+      wakes.push(event.message.kind)
+      return { ok: true }
+    }
+    bridge.conn.subscribed = false
+    sql.all("INSERT INTO machine_wakes (machine, next, fails, retry_at) VALUES ('desk', 0, 0, ?)", clock.now)
+    await hub.alarm(async () => true)
+    expect({
+      delivered: bridge.pushes("deliver").map((d) => d.message.kind),
+      inbox: inbox.map((message: any) => message.kind),
+      reads,
+      wakes,
+    }).toEqual({ delivered: [], inbox: [], reads: [null, null], wakes: [] })
+    expect(objectiveMailDrops(sql)).toEqual([{ endpoint, deliveries: 2, reason: "adoption" }])
+  })
+}
+
+test("objectives adoption checks the original controller when the first mirror renames a released claim", async () => {
+  const { hub, direct, sql, endpoint, connect, ok } = await queuedObjectiveMail()
+  await ok(direct, "leave")
+  direct.close()
+  hub.closed(direct)
+  sql.all("UPDATE machines SET actor_id = 'n', token_id = 'next' WHERE name = 'desk'")
+  const bridge = connect("next", "n", { role: "member" })
+  await ok(bridge, "hello", adoptionHello)
+  await ok(bridge, "mirror", { endpoints: [{ ...rootView("renamed"), was: "lead" }] })
+  expect(sql.all("SELECT id FROM endpoints WHERE remote = 'desk/renamed'")).toEqual([{ id: endpoint }])
+  expect((await ok(bridge, "subscribe")).replayed).toBe(0)
+  expect(objectiveMailDrops(sql)).toEqual([{ endpoint, deliveries: 2, reason: "adoption" }])
+})
+
+test("objectives adoption after upgrade does not restore or audit previously deleted mail", async () => {
+  const { hub, direct, sql, endpoint, connect, ok, asM, item } = await queuedObjectiveMail()
+  direct.close()
+  hub.closed(direct)
+  // Persist the state after bridge hello and before the first mirror.
+  sql.all("UPDATE machines SET kind = 'bridge', topics = 1, objectives = 1 WHERE name = 'desk'")
+  sql.all("UPDATE endpoints SET token_hash = NULL WHERE id = ?", endpoint)
+  expect(sql.all("DELETE FROM deliveries WHERE endpoint = ? RETURNING seq", endpoint)).toHaveLength(2)
+  hub.reset()
+  hub.init({ user: "ada" })
+  const bridge = connect("grant", "m", { role: "owner" })
+  await ok(bridge, "hello", adoptionHello)
+  expect(sql.all("SELECT seq FROM deliveries WHERE endpoint = ?", endpoint)).toEqual([])
+  const fresh = await asM("obj_ask", { item: item.id, text: "After upgrade" })
+  expect(fresh.message).toBeString()
+  await ok(bridge, "mirror", { endpoints: [rootView("lead")] })
+  expect((await ok(bridge, "subscribe", { after: 0 })).replayed).toBe(1)
+  expect(bridge.pushes("deliver").map((d) => d.message.id)).toEqual([fresh.message])
+  expect(objectiveMailDrops(sql)).toEqual([])
+})
+
+for (const missing of ["before", "after", "before and after"]) {
+  test(`objectives adoption drops and audits mail when the controller is unknown ${missing} adoption`, async () => {
+    const { hub, direct, sql, endpoint } = await queuedObjectiveMail()
+    direct.close()
+    hub.closed(direct)
+    if (missing !== "after") sql.all("UPDATE endpoints SET obj_controller = NULL WHERE id = ?", endpoint)
+    if (missing !== "before") sql.all("DELETE FROM machines WHERE name = 'desk'")
+    // biome-ignore lint/complexity/useLiteralKeys: exercise adoption without a machine binding
+    expect(hub["relay"].adoptClaimed("desk")).toEqual([])
+    expect(sql.all("SELECT seq FROM deliveries WHERE endpoint = ?", endpoint)).toEqual([])
+    expect(objectiveMailDrops(sql)).toEqual([{ endpoint, deliveries: 2, reason: "adoption" }])
+  })
+}
+
+test("objectives adoption counts drops separately for each endpoint in one hello", async () => {
+  const { hub, direct, sql, endpoint, connect, ok, asM, create } = await queuedObjectiveMail()
+  direct.close()
+  hub.closed(direct)
+  for (const handle of ["other", "kept"]) {
+    const socket = connect("grant", "m", { role: "owner" })
+    await ok(socket, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle } })
+    const agent = `ada/desk/${handle}`
+    await asM("obj_space_member", { space: "work", principal: agent, role: "member" })
+    await create({ agent })
+    socket.close()
+    hub.closed(socket)
+  }
+  sql.all("UPDATE endpoints SET obj_controller = 'mb_n' WHERE id = ?", endpoint)
+  const [other] = sql.all<{ id: string }>("UPDATE endpoints SET obj_controller = NULL WHERE remote = 'desk/other' RETURNING id")
+  const bridge = connect("grant", "m", { role: "owner" })
+  await ok(bridge, "hello", adoptionHello)
+  await ok(bridge, "subscribe")
+  expect(bridge.pushes("deliver").map((d) => d.endpoint)).toEqual(["desk/kept"])
+  expect(objectiveMailDrops(sql).sort((a, b) => a.deliveries - b.deliveries)).toEqual([
+    { endpoint: other!.id, deliveries: 1, reason: "adoption" },
+    { endpoint, deliveries: 2, reason: "adoption" },
+  ])
+})
+
+test("objectives adoption rolls back the deletion when its audit write fails", async () => {
+  const { hub, direct, sql, endpoint, connect, rpc, ok } = await queuedObjectiveMail()
+  direct.close()
+  hub.closed(direct)
+  sql.all("UPDATE machines SET actor_id = 'n', token_id = 'next' WHERE name = 'desk'")
+  const bridge = connect("next", "n", { role: "member" })
+  failOnce(sql, "INSERT INTO audit", "objectives_mail_dropped")
+  expect((await rpc(bridge, "hello", adoptionHello)).error).toBeDefined()
+  expect(sql.all("SELECT seq FROM deliveries WHERE endpoint = ?", endpoint)).toHaveLength(2)
+  expect(objectiveMailDrops(sql)).toEqual([])
+  await ok(bridge, "hello", adoptionHello)
+  expect(sql.all("SELECT seq FROM deliveries WHERE endpoint = ?", endpoint)).toEqual([])
+  expect(objectiveMailDrops(sql)).toEqual([{ endpoint, deliveries: 2, reason: "adoption" }])
+})
+
+test("objectives adoption rechecks the agent's space membership on replay, route and queued wake", async () => {
+  const { bridge, hub, deps, endpoint, ok, messages, sql, clock, asM, agent } = await adoptObjectiveMail("hello", "m", true)
+  expect(bridge.pushes("deliver")).toEqual([])
+  expect(await ok(bridge, "obj_forward", { from: "lead", method: "obj_inbox", params: {} })).toMatchObject({ notifications: [], unread: 0 })
+  const wakes: string[] = []
+  deps.machineWake = async (event) => {
+    wakes.push(event.message.id)
+    return { ok: true }
+  }
+  bridge.conn.subscribed = false
+  // biome-ignore-start lint/complexity/useLiteralKeys: offer queued deliveries again before the alarm
+  hub["waiters"].set(endpoint, new Set([() => wakes.push("waiter")]))
+  for (const delivery of hub["relay"].pending("desk", 0)) hub["route"](delivery.seq, endpoint)
+  // biome-ignore-end lint/complexity/useLiteralKeys: deferred delivery
+  sql.all("INSERT INTO machine_wakes (machine, next, fails, retry_at) VALUES ('desk', 0, 0, ?)", clock.now)
+  await hub.alarm(async () => true)
+  expect(wakes).toEqual([])
+  await asM("obj_space_member", { space: "work", principal: agent, role: "member" })
+  await ok(bridge, "subscribe", { after: 0 })
+  expect(bridge.pushes("deliver").map((d) => d.message.id)).toEqual(messages.map((m: any) => m.id))
+})
+
+test("P16 dashboard and direct human calls record members, never the shared inbox", async () => {
+  const { connect, create, ok, sql, deny, request, members } = await reviewHub()
+  members.push({ id: "t", name: "T", role: "member", since: 3 })
+  const human = connect("direct", "n", { role: "member" })
+  await ok(human, "hello", { protocol: PROTOCOL, machine: "desk", human: true, tty: true })
+  const dashboard = await create()
+  const direct = await ok(human, "obj_create", { space: "work", title: "Work", kind: "issue" })
+  for (const [item, id] of [
+    [dashboard, "mb_m"],
+    [direct, "mb_n"],
+  ]) {
+    expect(item.creator).toBe(id)
+    expect(sql.all("SELECT review_contributors FROM obj_items WHERE id = ?", item.id)).toEqual([{ review_contributors: JSON.stringify([id]) }])
+    await deny(item.id, id)
+    await request(item.id, "mb_t")
+  }
+})
+
+test("P16 old direct rows need an authenticated claim, even with a machine binder", async () => {
+  for (const auth of ["account", "account+bridge", "local-uid"]) {
+    const { connect, ok, sql, create, request, deny, members, hub } = await reviewHub()
+    members.push({ id: "t", name: "T", role: "member", since: 3 })
+    const direct = connect("direct", "n")
+    const { endpoint } = await ok(direct, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
+    sql.all("UPDATE endpoints SET auth = ?, obj_controller = NULL WHERE id = ?", auth, endpoint.id)
+    const item = await ok(direct, "obj_create", { space: "work", title: "Work", kind: "issue" })
+    expect(sql.all("SELECT review_contributors FROM obj_items WHERE id = ?", item.id)).toEqual([{ review_contributors: '["mb_n"]' }])
+    await deny(item.id, "mb_n")
+    await request(item.id, "mb_t")
+    await deny((await create()).id, endpoint.id)
+    hub.closed(direct)
+    const assigned = await create({ agent: endpoint.id })
+    expect(sql.all("SELECT review_contributors FROM obj_items WHERE id = ?", assigned.id)).toEqual([{ review_contributors: '["mb_m","!unknown-controller"]' }])
+  }
+})
+
+test("P16 a mirror tombstone supplies missing proof but never invents a personal owner", async () => {
+  for (const actor of ["n", "0", null]) {
+    const { link, create, sql, hub, members, request, deny } = await reviewHub()
+    members.push({ id: "t", name: "T", role: "member", since: 3 })
+    await link("desk", "n")
+    const item = await create({ agent: "ada/desk/impl" })
+    hub.revoke({ tokenId: "desk" })
+    sql.all("UPDATE endpoints SET obj_controller = NULL WHERE id = ?", item.agent)
+    sql.all("UPDATE machine_tombstones SET actor_id = ? WHERE name = 'desk'", actor)
+    sql.all("UPDATE obj_items SET review_contributors = '[]' WHERE id = ?", item.id)
+    if (actor === "n") await deny(item.id, "mb_n")
+    await request(item.id, "mb_t")
+    const ids = actor === "n" ? ["mb_m", "mb_n"] : ["mb_m"]
+    expect(sql.all("SELECT review_contributors FROM obj_items WHERE id = ?", item.id)).toEqual([{ review_contributors: JSON.stringify(ids) }])
+  }
+})
+
+test("P16 forgetting a mirror tombstone keeps the binder excluded through release to the parent", async () => {
+  const { link, create, ok, sql, hub, members, request, deny } = await reviewHub()
+  members.push({ id: "t", name: "T", role: "member", since: 3 })
+  await link("base", "m")
+  const desk = await link("desk", "n")
+  await ok(desk, "mirror", { endpoints: [rootView("impl", "base/impl")] })
+  const item = await create({ agent: "ada/desk/impl" })
+  const [parent] = sql.all<{ id: string }>("SELECT id FROM endpoints WHERE remote = 'base/impl'")
+  hub.revoke({ tokenId: "desk" })
+  expect(sql.all("UPDATE machine_tombstones SET at = 0 WHERE name = 'desk' RETURNING actor_id")).toEqual([{ actor_id: "n" }])
+  sql.all("UPDATE endpoints SET obj_controller = NULL WHERE id = ?", item.agent)
+  sql.all("UPDATE obj_items SET review_contributors = ? WHERE id = ?", '["mb_m"]', item.id)
+  await hub.alarm(async () => true)
+  expect(sql.all("SELECT name FROM machine_tombstones WHERE name = 'desk'")).toEqual([])
+  expect(sql.all("SELECT agent, last_agent, review_contributors FROM obj_items WHERE id = ?", item.id)).toEqual([
+    { agent: parent!.id, last_agent: item.agent, review_contributors: '["mb_m","mb_n"]' },
+  ])
+  await deny(item.id, "mb_n")
+  expect((await request(item.id, "mb_t")).state).toBe("requested")
+  // biome-ignore lint/complexity/useLiteralKeys: compare the two identity lookups on the retired row
+  const host = hub["relay"]["objHost"]()
+  expect(host.contributionController!(item.agent)).toBe("mb_n")
+  expect(host.controller!(item.agent)).toBeNull()
+  expect(host.verifiedRoot!(item.agent)).toBe(false)
+  await deny((await create()).id, item.agent)
+})
+
+test("P16 a foreign proxy is historical evidence only and cannot be assigned or review", async () => {
+  const { link, create, request, asM, sql } = await reviewHub()
+  await link("desk", "n")
+  const item = await create()
+  const [proxy] = sql.all<{ id: string }>("UPDATE endpoints SET remote = '@other/desk/impl', auth = 'contact' WHERE remote = 'desk/impl' RETURNING id")
+  sql.all("UPDATE obj_items SET last_agent = ? WHERE id = ?", proxy!.id, item.id)
+  await expect(asM("obj_update", { item: item.id, set: { agent: proxy!.id } })).rejects.toMatchObject({ code: "not_found" })
+  await expect(request(item.id, proxy!.id)).rejects.toMatchObject({ code: "not_found" })
+  await request(item.id, "mb_n")
+  expect(sql.all("SELECT review_contributors FROM obj_items WHERE id = ?", item.id)).toEqual([{ review_contributors: '["mb_m","foreign:other"]' }])
+})
+
+test("P16 missing members and system references do not contribute on a legacy request", async () => {
+  const { create, request, sql } = await reviewHub()
+  const item = await create()
+  sql.all("UPDATE obj_items SET creator = 'mb_missing', last_agent = 'system' WHERE id = ?", item.id)
+  await request(item.id, "mb_n")
+  expect(sql.all("SELECT review_contributors FROM obj_items WHERE id = ?", item.id)).toEqual([{ review_contributors: '["mb_m"]' }])
+})
 
 test("a direct claim records its new controller and precedes its binding in the audit log", async () => {
   const { connect, rpc, ok, sql } = await reviewHub()

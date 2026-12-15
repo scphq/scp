@@ -3,6 +3,7 @@ import {
   type ObjCaller,
   type ObjEndpointState,
   type ObjLimits,
+  type ObjHost,
   type ObjPrincipalView,
   type Admission,
   ACCOUNT_HANDLE,
@@ -123,6 +124,8 @@ export interface FederatedOptions extends CoreOptions {
   reviews?: boolean
   /** on an objectives hub: the member who bound a machine (`actor` null for a personal account's owner), undefined for no binding */
   objBinder?: (machine: string) => { actor: string | null } | undefined
+  objTombstone?: (machine: string) => { actor: string | null } | undefined
+  objDirectClaim?: (machine: string, endpoint: string) => { actor: string | null } | undefined
   objChatLinked?: (machine: string, binding: string, link: string) => boolean
   /** on an objectives hub: its objectives limits over the defaults */
   objLimits?: Partial<ObjLimits>
@@ -398,6 +401,8 @@ export class FederatedCore extends RelayCore {
     this.reviewGuards = options.reviews !== false
     this.reviewReady = !!options.transaction && !!options.objBinder && this.reviewGuards
     this.objBinder = options.objBinder ?? (() => undefined)
+    this.objTombstone = options.objTombstone
+    this.objDirectClaim = options.objDirectClaim
     this.objChatLinked = options.objChatLinked
     this.objLimitsSet = options.objLimits ?? {}
   }
@@ -413,6 +418,8 @@ export class FederatedCore extends RelayCore {
   private readonly reviewReady: boolean
   private readonly authoritativeDirectory: boolean
   private readonly objBinder: (machine: string) => { actor: string | null } | undefined
+  private readonly objTombstone: FederatedOptions["objTombstone"]
+  private readonly objDirectClaim: FederatedOptions["objDirectClaim"]
   private readonly objChatLinked: FederatedOptions["objChatLinked"]
 
   protected override objHome(): string {
@@ -442,7 +449,10 @@ export class FederatedCore extends RelayCore {
   }
 
   private binder(machine: string): string | null {
-    const bound = this.objBinder(machine)
+    return this.boundMember(this.objBinder(machine))
+  }
+
+  private boundMember(bound: { actor: string | null } | undefined): string | null {
     if (!bound) return null
     if (bound.actor !== null) return bound.actor === "0" ? null : `mb_${bound.actor}`
     return this.memberRole("mb_0") === "owner" ? "mb_0" : null
@@ -452,12 +462,36 @@ export class FederatedCore extends RelayCore {
     if (!this.objHub) return super.objController(id)
     if (id.startsWith("mb_")) return this.memberRow(id) ? id : null
     const row = this.byId(id) as FederatedRow | undefined
-    if (!row || row.kind === "system") return null
-    if (!row.remote) return row.handle.startsWith(GONE_PREFIX) ? (row.obj_controller ?? null) : null
-    if (isForeign(row.remote)) return null
+    if (!row?.remote || row.kind === "system" || isForeign(row.remote)) return null
     const binder = this.binder(machinePart(row.remote))
     if (row.auth === "account+bridge" && row.token_hash === null) return binder
     return row.token_hash && row.auth === "account" && row.obj_controller === binder ? binder : null
+  }
+
+  protected override objHost(): ObjHost {
+    const host = super.objHost()
+    if (this.objHub) host.contributionController = (id) => this.contributionController(id)
+    return host
+  }
+
+  private contributionController(id: string): string | null {
+    const live = this.objController(id)
+    if (live || id.startsWith("mb_")) return live
+    const row = this.byId(id) as FederatedRow | undefined
+    if (!row || row.kind === "system") return null
+    if (!row.remote && row.handle.startsWith(GONE_PREFIX)) return row.obj_controller ?? null
+    if (row.remote && isForeign(row.remote)) {
+      const account = foreignOf(row.remote)
+      if (row.auth !== "contact" || !ACCOUNT_HANDLE.test(account) || this.isLocalUser(account)) return null
+      const proxy = row.kind === "human" ? row.remote === `@${account}/me` : this.foreignAccount(row.remote.slice(1))
+      return proxy ? `foreign:${account}` : null
+    }
+    if (row.kind !== "agent") return null
+    if (row.obj_controller) return row.obj_controller
+    if (!row.remote) return null
+    const machine = machinePart(row.remote)
+    if (row.auth === "account+bridge" && row.token_hash === null) return this.boundMember(this.objTombstone?.(machine))
+    return this.boundMember(this.objDirectClaim?.(machine, id))
   }
 
   private replacing: Set<string> | null = null
@@ -566,13 +600,25 @@ export class FederatedCore extends RelayCore {
     this.changed(ids, before)
   }
 
-  private dropObjectiveMail(ids: string[]): void {
+  private dropObjectiveMail(ids: string[], adopting?: string): void {
     if (!ids.length) return
-    this.sql.all(
-      `DELETE FROM deliveries WHERE endpoint IN (SELECT value FROM json_each(?))
-      AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL)`,
+    const drop = `DELETE FROM deliveries WHERE endpoint IN (SELECT value FROM json_each(?))
+      AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL)`
+    if (!adopting) {
+      this.sql.all(drop, JSON.stringify(ids))
+      return
+    }
+    // A released claim still records its controller even though its token is gone.
+    const dropped = this.sql.all<{ endpoint: string }>(
+      `${drop} AND NOT EXISTS (
+        SELECT 1 FROM endpoints WHERE id = deliveries.endpoint AND auth = 'account' AND obj_controller = ?
+      ) RETURNING endpoint`,
       JSON.stringify(ids),
+      this.binder(adopting),
     )
+    const counts = new Map<string, number>()
+    for (const { endpoint } of dropped) counts.set(endpoint, (counts.get(endpoint) ?? 0) + 1)
+    for (const [endpoint, deliveries] of counts) this.audit("objectives_mail_dropped", endpoint, null, { deliveries, reason: "adoption" })
   }
 
   private changeMembers(updates: MemberRow[]): void {
@@ -893,25 +939,34 @@ export class FederatedCore extends RelayCore {
     return super.topicScopeRefusal(sender, row, unverified)
   }
 
-  /** a machine whose broker stopped serving topics: its endpoints' unread topic mail goes, and so do their subscriptions */
-  dropTopicMail(machine: string): void {
+  /** drops a machine's unread topic deliveries (xinbox too) and topic subscriptions, keeps objectives mail and returns both counts */
+  dropTopicMail(machine: string): { deliveries: number; subscriptions: number } {
     const [from, to] = prefixRange(`${machine}/`)
+    const endpoints = `SELECT id FROM endpoints WHERE remote >= ? AND remote < ?`
+    const deleted = () => one<{ n: number }>(this.sql, `SELECT changes() AS n`)!.n
+    // a virtual item topic in via marks objectives mail even without an obj tag
     this.sql.all(
-      `DELETE FROM deliveries WHERE acked_at IS NULL AND message_id IN (SELECT id FROM messages WHERE via IS NOT NULL)
-       AND endpoint IN (SELECT id FROM endpoints WHERE remote >= ? AND remote < ?)`,
+      `DELETE FROM deliveries WHERE acked_at IS NULL AND endpoint IN (${endpoints})
+       AND EXISTS (SELECT 1 FROM messages WHERE id = deliveries.message_id
+         AND obj IS NULL AND instr(via, '/#') > 1 AND instr(via, '/#obj.') = 0)`,
       from,
       to,
     )
+    let deliveries = deleted()
     if (this.xinbox) {
       this.xfloor()
       this.sql.all(
-        `DELETE FROM xinbox WHERE json_extract(message, '$.via') IS NOT NULL AND endpoint IN (SELECT id FROM endpoints WHERE remote >= ? AND remote < ?)
+        `DELETE FROM xinbox WHERE endpoint IN (${endpoints})
+         AND json_type(message, '$.obj') IS NULL AND json_type(message, '$.via') = 'text'
+         AND instr(json_extract(message, '$.via'), '/#') > 1 AND instr(json_extract(message, '$.via'), '/#obj.') = 0
          AND seq > COALESCE((SELECT acked_seq FROM xcursor WHERE xcursor.endpoint = xinbox.endpoint), 0)`,
         from,
         to,
       )
+      deliveries += deleted()
     }
-    this.pruneTopics()
+    this.sql.all(`DELETE FROM topic_subs WHERE endpoint IN (${endpoints})`, from, to)
+    return { deliveries, subscriptions: deleted() }
   }
 
   /** the topmost row above `row`, following parents on its machine and a link across machines */
@@ -1544,12 +1599,15 @@ export class FederatedCore extends RelayCore {
         ).length
         if (added) this.checkCap(added)
         const renames = this.renames(machine, parsed)
+        const leaving = new Set([...renames.values()].map((row) => row.remote))
+        const beforeMove = (view: ParsedView) => {
+          const remote = `${machine}/${view.handle}`
+          return renames.get(view.handle) ?? (leaving.has(remote) ? undefined : this.byRemote(remote))
+        }
         if (options.chatSources) {
-          const leaving = new Set([...renames.values()].map((row) => row.remote))
           for (const view of all) {
             if (!view.chatSource || view.scope.incarnation !== undefined) continue
-            const remote = `${machine}/${view.handle}`
-            const before = renames.get(view.handle) ?? (leaving.has(remote) ? undefined : this.byRemote(remote))
+            const before = beforeMove(view)
             if (!before?.incarnation || before.incarnation.indexOf(".") < 1) throw new RelayError("invalid_params", "missing chat source holder")
           }
         }
@@ -1560,11 +1618,11 @@ export class FederatedCore extends RelayCore {
         }
         if (this.objHub) {
           const ids = parsed.flatMap((view) => {
-            const row = this.byRemote(`${machine}/${view.handle}`)
+            const row = beforeMove(view)
             return row && auth && row.auth !== auth && row.token_hash === null && row.kind === "agent" ? [row.id] : []
           })
           previous = this.changing(ids)
-          this.dropObjectiveMail(ids)
+          this.dropObjectiveMail(ids, auth === "account+bridge" ? machine : undefined)
           if (affected.size) previous.push(...this.objDescendants([...affected]))
         }
         for (const { row } of moves) this.sql.all(`UPDATE endpoints SET remote = NULL WHERE id = ?`, row.id)
@@ -2054,13 +2112,13 @@ export class FederatedCore extends RelayCore {
             .map((r) => r.id)
         : []
       const prior = this.changing(ids)
+      this.dropObjectiveMail(ids, machine)
       const rows = this.sql.all<{ id: string }>(
         `UPDATE endpoints SET token_hash = NULL, depth = CASE WHEN parent_ep IS NULL THEN COALESCE(depth, 0) ELSE depth END
          WHERE remote >= ? AND remote < ? AND token_hash IS NOT NULL AND connections = 0 ${endpoint ? "AND id = ?" : ""} RETURNING id`,
         ...[...prefixRange(`${machine}/`), ...(endpoint ? [endpoint] : [])],
       )
       this.changed(ids, prior)
-      this.dropObjectiveMail(ids)
       const adopted: { seq: number; endpoint: string }[] = []
       for (const { id } of rows) {
         const unread = this.sql.all<{ seq: number; message_id: string; expires_at: number }>(
@@ -3030,7 +3088,7 @@ export class FederatedCore extends RelayCore {
   }
 
   private rememberController(id: string): void {
-    const controller = this.objController(id)
+    const controller = this.contributionController(id)
     if (controller) this.sql.all("UPDATE endpoints SET obj_controller = ? WHERE id = ?", controller, id)
   }
 

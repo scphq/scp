@@ -2,6 +2,7 @@ use crate::core::{Core, integer, now_ms, text};
 use crate::identity::{SessionCall, SessionInput, SessionProof};
 use crate::objectives::Impact;
 use crate::proto::RpcError;
+use crate::reports::{RESET_REPORTS, admitted_epoch, bare_pid};
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
 use crate::views::{address, opt, session_presence as presence};
@@ -231,6 +232,7 @@ pub(crate) struct Scope {
 pub(crate) struct Subagent {
     pub(crate) kind: Option<String>,
     pub(crate) root: String,
+    stop: bool,
 }
 pub(crate) struct Placement {
     pub parent: Option<Row>,
@@ -330,7 +332,7 @@ impl Core {
                 }
             };
             if !running {
-                self.store.all("UPDATE endpoints SET hook_seen = NULL, hook_ended = ?, session = NULL WHERE kind = 'agent' AND connections = 0 AND hook_seen IS NOT NULL AND process = ?", &[SqlValue::Int(now_ms()),opt(Some(&process))]).await?;
+                self.store.all(&format!("UPDATE endpoints SET {RESET_REPORTS}, hook_seen = NULL, hook_ended = ?, session = NULL WHERE kind = 'agent' AND connections = 0 AND hook_seen IS NOT NULL AND process = ?"), &[SqlValue::Int(now_ms()),opt(Some(&process))]).await?;
             }
         }
         Ok(())
@@ -800,7 +802,7 @@ impl Core {
         Box::pin(self.obj_before_binding(id)).await?;
         self.store
             .all(
-                "UPDATE endpoints SET handle = ?, session = NULL, session_key = NULL, process_key = NULL, peek = NULL WHERE id = ?",
+                &format!("UPDATE endpoints SET {RESET_REPORTS}, handle = ?, session = NULL, session_key = NULL, process_key = NULL, peek = NULL WHERE id = ?"),
                 &[
                     opt(Some(&format!("{}{id}", crate::world::GONE))),
                     opt(Some(id)),
@@ -1023,7 +1025,27 @@ impl Core {
         let mut row = if surfaced.is_some() {
             surfaced.clone()
         } else if let Some(session) = fields.session.as_ref().filter(|_| ticketed.is_none()) {
-            self.store.all("SELECT * FROM endpoints WHERE kind = 'agent' AND (harness = ? OR harness IN ('cli','hook','mcp','shell')) AND session = ? AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_' ORDER BY COALESCE(last_seen,created_at) DESC LIMIT 1",&[opt(Some(harness)),opt(Some(session))]).await?.into_iter().next()
+            // Bound the pid:N: prefix so ordinary claims still use the session index.
+            let bare = transient && bare_pid(session);
+            let lower = bare.then(|| format!("{session}:"));
+            let upper = bare.then(|| format!("{session};"));
+            self.store
+                .all(
+                    "SELECT * FROM endpoints WHERE kind = 'agent' AND (harness = ? OR harness IN ('cli','hook','mcp','shell'))
+                     AND (session = ? OR (session >= ? AND session < ? AND (connections = 0 OR hook_seen >= ?)))
+                     AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_'
+                     ORDER BY COALESCE(last_seen,created_at) DESC LIMIT 1",
+                    &[
+                        opt(Some(harness)),
+                        opt(Some(session)),
+                        opt(lower.as_deref()),
+                        opt(upper.as_deref()),
+                        SqlValue::Int(now_ms() - scp_core::protocol::LIMITS.hook_online_s as i64 * 1000),
+                    ],
+                )
+                .await?
+                .into_iter()
+                .next()
         } else {
             None
         };
@@ -1479,12 +1501,13 @@ impl Core {
             }
         }
         let mut moved = Vec::new();
-        if let Some(hooks) = moved_hooks {
+        let receipt_from = moved_hooks.as_ref();
+        if let Some(hooks) = receipt_from {
             moved = self
                 .store
                 .all(
                     "SELECT seq FROM deliveries WHERE endpoint = ? AND acked_at IS NULL",
-                    &[opt(text(&hooks, "id"))],
+                    &[opt(text(hooks, "id"))],
                 )
                 .await?
                 .iter()
@@ -1493,23 +1516,23 @@ impl Core {
             self.store
                 .all(
                     "UPDATE deliveries SET endpoint = ? WHERE endpoint = ? AND acked_at IS NULL",
-                    &[opt(Some(id)), opt(text(&hooks, "id"))],
+                    &[opt(Some(id)), opt(text(hooks, "id"))],
                 )
                 .await?;
             self.store
                 .all(
-                    "UPDATE endpoints SET session = NULL,session_key = NULL,hook_seen = NULL,harness_session = NULL,harness_transcript = NULL,harness_origin = NULL,process = NULL,process_key = NULL WHERE id = ?",
-                    &[opt(text(&hooks, "id"))],
+                    &format!("UPDATE endpoints SET {RESET_REPORTS}, session = NULL,session_key = NULL,hook_seen = NULL,harness_session = NULL,harness_transcript = NULL,harness_origin = NULL,process = NULL,process_key = NULL WHERE id = ?"),
+                    &[opt(text(hooks, "id"))],
                 )
                 .await?;
-            if let Some(hook) = text(&hooks, "id") {
+            if let Some(hook) = text(hooks, "id") {
                 self.bridge_source_changed(hook);
             }
             self.store
                 .all(
                     "UPDATE endpoints SET stop_blocks = ? WHERE id = ?",
                     &[
-                        SqlValue::Int(integer(&hooks, "stop_blocks").unwrap_or(0)),
+                        SqlValue::Int(integer(hooks, "stop_blocks").unwrap_or(0)),
                         opt(Some(id)),
                     ],
                 )
@@ -1562,6 +1585,23 @@ impl Core {
         if align && session.is_some() {
             session = original.session.clone();
         }
+        if !foreign_hook {
+            let previous = text(&row, "session").or_else(|| text(&row, "session_key"));
+            let process = text(&row, "process")
+                .filter(|_| keep)
+                .or(written.process.as_deref());
+            let rebound = text(&row, "process") != process || previous != session.as_deref();
+            let changed = !created && (fresh.is_some() || (!align && rebound));
+            self.bind_reports(
+                &row,
+                process,
+                session.as_deref(),
+                fields.harness_session.as_deref().filter(|_| !transient),
+                changed,
+                receipt_from,
+            )
+            .await?;
+        }
         let kept_harness = if generic(Some(harness)) && !generic(text(&row, "harness")) {
             text(&row, "harness").unwrap_or(harness)
         } else {
@@ -1592,7 +1632,9 @@ impl Core {
             fresh.is_some() && self.obj.external.is_none() && self.obj.engine.reviews_enabled();
         let restore = if replace { ",handle = ?" } else { "" };
         let query = format!(
-            "UPDATE endpoints SET harness = ?,model = {},cwd = {},parent = {},labels = {},session = ?,harness_origin = {},process = {},process_key = ?,token_hash = {},connections = connections + ?,last_seen = ?,hook_seen = CASE WHEN ? IS NOT NULL AND (hook_ended IS NULL OR hook_ended < ?) THEN ? ELSE hook_seen END,surface = CASE WHEN ? = 1 THEN ? ELSE surface END{restore} WHERE id = ?",
+            "UPDATE endpoints SET harness = ?,model = {},cwd = {},parent = {},labels = {},session = ?,harness_origin = {},process = {},process_key = ?,token_hash = {},connections = connections + ?,last_seen = ?,hook_seen = CASE WHEN ? IS NOT NULL AND (hook_ended IS NULL OR hook_ended < ?) THEN ? ELSE hook_seen END,
+             hook_turn = CASE WHEN ? THEN ? WHEN ? OR hook_seen IS NULL OR (? IS NOT NULL AND session IS NOT ?) OR hook_turn <= reset_at THEN NULL ELSE hook_turn END,
+             surface = CASE WHEN ? = 1 THEN ? ELSE surface END{restore} WHERE id = ?",
             field("model"),
             field("cwd"),
             field("parent"),
@@ -1635,6 +1677,15 @@ impl Core {
             },
             SqlValue::Int(now_ms() - 30_000),
             SqlValue::Int(now_ms()),
+            SqlValue::Int(i64::from(scope.subagent.is_some())),
+            if scope.subagent.as_ref().is_some_and(|sub| sub.stop) {
+                SqlValue::Null
+            } else {
+                SqlValue::Int(now_ms())
+            },
+            SqlValue::Int(i64::from(fresh.is_some())),
+            opt(session.as_deref()),
+            opt(session.as_deref()),
             SqlValue::Int(i64::from(
                 !transient && !scope.exact && scope.subagent.is_none(),
             )),
@@ -1706,7 +1757,7 @@ impl Core {
         {
             self.store
                 .all(
-                    "UPDATE endpoints SET session = NULL WHERE session = ? AND harness = ? AND remote IS NULL AND id != ? AND id IS NOT ?",
+                    &format!("UPDATE endpoints SET {RESET_REPORTS}, session = NULL WHERE session = ? AND harness = ? AND remote IS NULL AND id != ? AND id IS NOT ?"),
                     &[opt(Some(key)), opt(Some(kept_harness)), opt(Some(id)), opt(hook_id)],
                 )
                 .await?;
@@ -2102,6 +2153,7 @@ impl Core {
         scope.subagent = Some(Subagent {
             kind,
             root: root_id.clone(),
+            stop,
         });
         let claimed = self.claim_row(harness, &fields, &scope, true).await?;
         let endpoint = text(&claimed.row, "id")
@@ -2158,22 +2210,13 @@ impl Core {
             .get("title")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::invalid_params("title must be a string"))?;
-        let c = self.connection(conn)?;
+        let (_, hook) = self.hook_of(conn)?;
         let row = self.actor_row(conn).await?;
         let title = crate::session::hook_title(title);
         let Some(title) = title.filter(|_| text(&row, "kind") == Some("agent")) else {
             return Ok(json!({"changed": false}));
         };
-        if !self
-            .holds(
-                &row,
-                &crate::session::HookOf {
-                    transient: c.mode == Mode::Transient,
-                    process: c.process.clone(),
-                },
-            )
-            .await?
-        {
+        if !self.holds(&row, &hook).await? {
             return Ok(json!({"changed": false}));
         }
         let root = text(&row, "id").ok_or_else(RpcError::internal)?.to_owned();
@@ -2864,6 +2907,9 @@ pub async fn hello_claim(
         c.caller_process = field("process");
         c.caller_key = field("process_key");
         c.caller_session = field("session");
+        if !claimed.subagent && !c.ended {
+            c.report_epoch = admitted_epoch(&row, c, accepted);
+        }
         c.process_owner = c
             .process
             .as_deref()
@@ -2914,7 +2960,7 @@ impl Core {
     ) -> Result<(), RpcError> {
         self.store
             .all(
-                "UPDATE endpoints SET session_key = NULL WHERE session_key = ? AND harness = ? AND remote IS NULL AND id != ? AND id IS NOT ?",
+                &format!("UPDATE endpoints SET {RESET_REPORTS}, session_key = NULL WHERE session_key = ? AND harness = ? AND remote IS NULL AND id != ? AND id IS NOT ?"),
                 &[opt(Some(key)), opt(harness), opt(Some(id)), opt(hook_id)],
             )
             .await?;
@@ -2991,10 +3037,11 @@ impl Core {
         } else {
             session.as_deref()
         };
+        let current = text(row, "session").or_else(|| text(row, "session_key"));
+        let key = supplied.or_else(|| text(row, "session_key"));
+        let mut bound = current;
         if text(row, "session").is_none()
-            && let Some(key) = supplied
-                .or_else(|| text(row, "session_key"))
-                .filter(|s| !s.is_empty())
+            && let Some(key) = key.filter(|s| !s.is_empty())
             && !(Some(key) == stored && proof.as_ref().is_some_and(|p| p.occupied))
         {
             let id = text(row, "id").ok_or_else(RpcError::internal)?;
@@ -3007,6 +3054,7 @@ impl Core {
                 )
                 .await?;
             if !restored.is_empty() {
+                bound = Some(key);
                 let hook_id = proof
                     .as_ref()
                     .and_then(|attempt| attempt.hook_for_transfer(id, key));
@@ -3014,6 +3062,11 @@ impl Core {
                     .await?;
             }
         }
+        let thread = reported
+            .as_deref()
+            .filter(|_| integer(row, "connections") == Some(0) && key == bound);
+        self.bind_reports(row, stored, bound, thread, bound != current, None)
+            .await?;
         Ok(proof)
     }
 }

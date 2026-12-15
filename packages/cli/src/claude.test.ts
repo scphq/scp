@@ -7,6 +7,7 @@ import { setJoinMode } from "./relay"
 import { CHANNELS_ENV } from "./common"
 import { launchedWithChannels } from "./mcp"
 import { SELF } from "./term"
+import { harnessPath } from "./test-setup"
 import pkg from "../package.json" with { type: "json" }
 
 function fixture(mount?: string[]) {
@@ -29,7 +30,7 @@ function fixture(mount?: string[]) {
     { mode: 0o755 },
   )
   if (mount) writeFileSync(join(home, ".claude.json"), JSON.stringify({ mcpServers: { scp: { type: "stdio", command: "swarm", args: mount } } }))
-  const env = { HOME: home, PATH: `${bin}:/usr/bin:/bin` }
+  const env = { HOME: home, PATH: harnessPath(bin) }
   return {
     home,
     env,

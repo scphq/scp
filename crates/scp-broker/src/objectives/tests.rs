@@ -16,6 +16,8 @@ use crate::state::{ConnectionId, Mode};
 use crate::store::sqlite::SqliteStore;
 use crate::store::{Engine, SqlValue, Storage};
 
+mod provider_ops;
+
 fn temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("scp-obj-{:032x}", rand::random::<u128>()));
     std::fs::create_dir(&dir).expect("directory");
@@ -57,17 +59,22 @@ async fn nested_rollback(store: Arc<dyn Storage>) {
     let (sql, outbox) = engine_sql(store.clone());
     let sql = &sql;
     let outbox = &outbox;
+    let notice = |seq| {
+        let mut frame = item_frame("updated", json!({}));
+        frame.seq = seq;
+        super::ChatOut::Provider(super::external::Notice::Event(Box::new(frame)))
+    };
     crate::store::transaction(store.clone(), async {
         store.all("INSERT INTO t (v) VALUES ('outer')", &[]).await?;
+        super::locked(outbox).chats.push(notice(1));
         let failed = sql
             .transaction(Box::pin(async {
                 sql.all("INSERT INTO t (v) VALUES ('failed')", &[]).await?;
+                super::locked(outbox).chats.push(notice(2));
                 super::locked(outbox).deliveries.push(Delivery {
                     id: "msg_x".into(),
-                    from: "local/".into(),
                     endpoints: vec![],
-                    addresses: vec![],
-                    via: None,
+                    event: Value::Null,
                 });
                 Err::<Value, _>(scp_core::protocol::RelayError::new(
                     scp_core::protocol::ErrorCode::InvalidParams,
@@ -77,6 +84,10 @@ async fn nested_rollback(store: Arc<dyn Storage>) {
             .await;
         assert!(failed.is_err());
         assert!(super::locked(outbox).deliveries.is_empty());
+        assert!(matches!(
+            super::locked(outbox).chats.as_slice(),
+            [super::ChatOut::Provider(super::external::Notice::Event(frame))] if frame.seq == 1
+        ));
         sql.transaction(Box::pin(async {
             sql.all(
                 "INSERT INTO t (v) VALUES (?)",
@@ -1052,10 +1063,8 @@ async fn a_flush_drops_what_a_rolled_back_change_queued() {
     let (_dir, mut core) = core().await;
     super::locked(&core.obj.outbox).deliveries.push(Delivery {
         id: "msg_never_written".into(),
-        from: "local/".into(),
         endpoints: vec!["ep_none".into()],
-        addresses: vec!["local/none".into()],
-        via: Some("local/#obj.scp.1".into()),
+        event: Value::Null,
     });
     core.obj_flush().await;
     assert!(super::locked(&core.obj.outbox).deliveries.is_empty());
@@ -1626,15 +1635,47 @@ struct Fault {
     host: Option<Shared<Outbox>>,
 }
 
+type BeforeStatement = Box<dyn Fn(&str, &[SqlValue]) -> Option<Arc<tokio::sync::Notify>> + Send>;
+
 struct Failing {
     inner: Arc<dyn Storage>,
     fault: std::sync::Mutex<Option<Fault>>,
     once: std::sync::Mutex<Option<(&'static str, SqlValue)>>,
     builtin: bool,
     hits: std::sync::atomic::AtomicUsize,
+    on_failure: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    before: std::sync::Mutex<Option<BeforeStatement>>,
 }
 
 impl Failing {
+    fn wrap(inner: Arc<dyn Storage>, builtin: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fault: Default::default(),
+            once: Default::default(),
+            builtin,
+            hits: Default::default(),
+            on_failure: Default::default(),
+            before: Default::default(),
+        })
+    }
+
+    fn failure(&self) -> crate::store::StoreError {
+        if let Some(check) = super::locked(&self.on_failure).take() {
+            check();
+        }
+        crate::store::StoreError::Database("armed failure".into())
+    }
+
+    async fn observe(&self, statement: &str, params: &[SqlValue]) {
+        let pause = super::locked(&self.before)
+            .as_ref()
+            .and_then(|before| before(statement, params));
+        if let Some(resume) = pause {
+            resume.notified().await;
+        }
+    }
+
     fn arm(&self, prefix: Option<&str>) {
         *self.fault.lock().unwrap() = prefix.map(|prefix| Fault {
             prefix: prefix.into(),
@@ -1658,7 +1699,7 @@ impl Failing {
                 // The writer checks host failures after the engine stages its outbox.
                 super::locked(queue).failed = Some("armed host failure".into());
             } else {
-                return Err(crate::store::StoreError::Database("armed failure".into()));
+                return Err(self.failure());
             }
         }
         Ok(())
@@ -1680,12 +1721,13 @@ impl Storage for Failing {
         statement: &str,
         params: &[SqlValue],
     ) -> crate::store::StoreResult<Vec<crate::store::Row>> {
+        self.observe(statement, params).await;
         let once = super::locked(&self.once).take_if(|(prefix, value)| {
             statement.trim_start().starts_with(*prefix) && params.contains(value)
         });
         if once.is_some() {
             self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            return Err(crate::store::StoreError::Database("armed failure".into()));
+            return Err(self.failure());
         }
         self.check(statement, false)?;
         let rows = if let Some(transaction) = crate::store::active(self) {
@@ -1702,6 +1744,7 @@ impl Storage for Failing {
         statement: &str,
         params: &[SqlValue],
     ) -> crate::store::StoreResult<Vec<crate::store::Row>> {
+        self.observe(statement, params).await;
         self.inner.read(statement, params).await
     }
 
@@ -1717,13 +1760,10 @@ async fn failing_core() -> (PathBuf, Arc<Failing>, Core) {
 async fn failing_core_with_origin(builtin: bool) -> (PathBuf, Arc<Failing>, Core) {
     let dir = temp_dir();
     let paths = Paths::new(dir.clone());
-    let failing = Arc::new(Failing {
-        inner: Arc::new(SqliteStore::open(&paths.database).expect("store")),
-        fault: Default::default(),
-        once: Default::default(),
+    let failing = Failing::wrap(
+        Arc::new(SqliteStore::open(&paths.database).expect("store")),
         builtin,
-        hits: Default::default(),
-    });
+    );
     let core = Core::new(
         failing.clone(),
         Limits::default(),
@@ -2151,15 +2191,12 @@ mod review_native {
 
         const SCAN: &str = "SELECT r.*, p.latest_id FROM obj_reviews r";
         let dir = temp_dir();
-        let store = Arc::new(Failing {
-            inner: Engine::Sqlite
+        let store = Failing::wrap(
+            Engine::Sqlite
                 .open(&Paths::new(dir.clone()).database)
                 .unwrap(),
-            fault: Default::default(),
-            once: Default::default(),
-            builtin: true,
-            hits: Default::default(),
-        });
+            true,
+        );
         let core = review_open(&dir, store.clone()).await;
         crate::endpoints::tests::seed(&core).await.unwrap();
         let client = ReviewClient::ready(core).await;
@@ -2501,15 +2538,12 @@ mod review_native {
             (REPLAY, true),
         ] {
             let dir = temp_dir();
-            let store = Arc::new(Failing {
-                inner: Engine::Sqlite
+            let store = Failing::wrap(
+                Engine::Sqlite
                     .open(&Paths::new(dir.clone()).database)
                     .unwrap(),
-                fault: Default::default(),
-                once: Default::default(),
-                builtin: true,
-                hits: Default::default(),
-            });
+                true,
+            );
             let core = review_open(&dir, store.clone()).await;
             let queue = core.obj.outbox.clone();
             let client = ReviewClient::ready(core).await;
@@ -2579,13 +2613,7 @@ async fn review_fence(engine: Engine, custom: bool) {
     let open = || -> Arc<dyn Storage> {
         let store = engine.open(&path).unwrap();
         if custom {
-            Arc::new(Failing {
-                inner: store,
-                fault: Default::default(),
-                once: Default::default(),
-                builtin: false,
-                hits: Default::default(),
-            })
+            Failing::wrap(store, false)
         } else {
             store
         }
@@ -2871,15 +2899,12 @@ async fn review_failed_probe_preserves_base_service_and_rollback_preserves_old_g
     use std::sync::atomic::Ordering;
 
     let dir = temp_dir();
-    let store = Arc::new(Failing {
-        inner: Engine::Sqlite
+    let store = Failing::wrap(
+        Engine::Sqlite
             .open(&Paths::new(dir.clone()).database)
             .unwrap(),
-        fault: Default::default(),
-        once: Default::default(),
-        builtin: true,
-        hits: Default::default(),
-    });
+        true,
+    );
     store.arm(Some("CREATE TRIGGER obj_review_guard_v1_insert"));
     let core = review_open(&dir, store.clone()).await;
     assert_eq!(store.hits.load(Ordering::SeqCst), 1);
@@ -5444,6 +5469,10 @@ async fn a_held_chat_turn_whose_hold_expires_unreviewed_is_taken_back() {
         .await
         .expect("hold");
     core.judge_sweep().await.expect("sweep");
+    let external = core.obj.external.clone().unwrap();
+    let shared = Arc::new(tokio::sync::Mutex::new(core));
+    external.jobs(&shared).await;
+    let core = shared.lock().await;
     let calls = provider.calls.lock().expect("calls").clone();
     assert_eq!(
         calls,

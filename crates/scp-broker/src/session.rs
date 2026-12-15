@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use scp_core::protocol::{ErrorCode, PendingStop};
 use serde_json::{Map, Value, json};
@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::claims::same_harness;
 use crate::core::{Core, integer, now_ms, text};
 use crate::proto::RpcError;
+use crate::reports::RESET_REPORTS;
 use crate::scrub::{find_secret, redact_secrets, strip_control};
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
@@ -131,7 +132,13 @@ impl Core {
             params.get("state").and_then(Value::as_str).map_or(SqlValue::Null, |v| SqlValue::Text(v.into())),
             note.as_ref().map_or(SqlValue::Null, |v| SqlValue::Text(v.clone())), SqlValue::Int(now_ms()), SqlValue::Int(i64::from(note.is_some())), SqlValue::Text(endpoint.into()),
         ]).await?;
-        let view = self.view(&self.must_endpoint(endpoint).await?).await?;
+        let row = self.must_endpoint(endpoint).await?;
+        let view = self.view(&row).await?;
+        if params.get("state").and_then(Value::as_str) == Some("done")
+            && let Some(wake) = self.root_wake(&row, now_ms()).await?
+        {
+            self.wake_delivery(endpoint, Some(wake.root));
+        }
         self.notify_watchers(
             json!({"type":"status","endpoint":view["address"],"status":view["status"]}),
         )
@@ -277,13 +284,13 @@ impl Core {
         params: &Map<String, Value>,
         hook: &HookOf,
     ) -> Result<Value, RpcError> {
-        let me = self.must_endpoint(endpoint).await?;
-        if !self.holds(&me, hook).await? {
+        let (me, own) = self.hook_holder(endpoint, hook).await?;
+        if !own {
             return Ok(json!({"prompted":false}));
         }
-        let signal = params
-            .get("session_id")
-            .and_then(Value::as_str)
+        let session = params.get("session_id").and_then(Value::as_str);
+        self.report_hook(&me, hook, session, false).await?;
+        let signal = session
             .filter(|_| flag(params, "steer"))
             .map_or(StopSignal::Release, StopSignal::Steer);
         self.finish_stop(&me, signal).await?;
@@ -293,7 +300,8 @@ impl Core {
                 &[SqlValue::Text(endpoint.into())],
             )
             .await?;
-        self.turn_runs(endpoint).await?;
+        self.turn_runs(endpoint, hook.transient.then(now_ms))
+            .await?;
         self.settle(endpoint).await?;
         self.state.wake(endpoint);
         let row = self.must_endpoint(endpoint).await?;
@@ -334,6 +342,14 @@ const GONE_PREFIX: &str = "_gone_";
 pub struct HookOf {
     pub transient: bool,
     pub process: Option<String>,
+    pub harness_session: Option<String>,
+    pub connection: Option<ConnectionId>,
+}
+
+enum HolderCheck<'a> {
+    Allowed,
+    Denied,
+    Takeover(&'a str, &'a str),
 }
 
 fn sv(value: impl Into<String>) -> SqlValue {
@@ -556,6 +572,8 @@ impl Core {
             HookOf {
                 transient: connection.mode == Mode::Transient,
                 process: connection.process.clone(),
+                harness_session: connection.harness_session.clone(),
+                connection: Some(conn),
             },
         ))
     }
@@ -570,16 +588,15 @@ impl Core {
             .unwrap_or(0))
     }
 
-    /// whether a caller acts for the harness process holding the endpoint; a hook of a dead holder's successor takes it over
-    pub async fn holds(&self, row: &Row, hook: &HookOf) -> Result<bool, RpcError> {
+    async fn check_holder<'a>(&self, row: &'a Row, hook: &'a HookOf) -> HolderCheck<'a> {
         let Some(held) = text(row, "process").filter(|_| hook.transient) else {
-            return Ok(true);
+            return HolderCheck::Allowed;
         };
         let Some(process) = hook.process.as_deref() else {
-            return Ok(false);
+            return HolderCheck::Denied;
         };
         if same_harness(held, process) {
-            return Ok(true);
+            return HolderCheck::Allowed;
         }
         let Some(pid) = held
             .strip_prefix("pid:")
@@ -587,20 +604,59 @@ impl Core {
             .and_then(|pid| pid.parse::<u32>().ok())
             .filter(|pid| *pid > 0)
         else {
-            return Ok(false);
+            return HolderCheck::Denied;
         };
         if self.procs.alive(&format!("pid:{pid}")).await {
-            return Ok(false);
+            return HolderCheck::Denied;
         }
-        self.state
-            .unmember(&[text(row, "id").unwrap_or("")], "process");
-        self.store
+        HolderCheck::Takeover(held, process)
+    }
+
+    pub(crate) async fn would_hold(&self, row: &Row, hook: &HookOf) -> bool {
+        !matches!(self.check_holder(row, hook).await, HolderCheck::Denied)
+    }
+
+    /// whether a caller acts for the harness process holding the endpoint; a hook of a dead holder's successor takes it over
+    pub async fn holds(&mut self, row: &Row, hook: &HookOf) -> Result<bool, RpcError> {
+        let (held, process) = match self.check_holder(row, hook).await {
+            HolderCheck::Allowed => return Ok(true),
+            HolderCheck::Denied => return Ok(false),
+            HolderCheck::Takeover(held, process) => (held, process),
+        };
+        let id = text(row, "id").ok_or_else(RpcError::internal)?;
+        let epoch = integer(row, "report_epoch").ok_or_else(RpcError::internal)?;
+        let taken = self
+            .store
             .all(
-                "UPDATE endpoints SET process = ?,process_key = NULL WHERE id = ? AND process = ?",
-                &[sv(process), sv(text(row, "id").unwrap_or("")), sv(held)],
+                &format!("UPDATE endpoints SET {RESET_REPORTS}, process = ?, process_key = NULL WHERE id = ? AND process = ? AND report_epoch = ? RETURNING report_epoch"),
+                &[sv(process), sv(id), sv(held), SqlValue::Int(epoch)],
             )
             .await?;
+        let Some(taken) = taken.first() else {
+            return Ok(false);
+        };
+        self.state.unmember(&[id], "process");
+        if let Some(conn) = hook.connection
+            && let Some(c) = self.state.connections.get_mut(&conn)
+            && c.report_epoch == Some(epoch)
+        {
+            c.report_epoch = integer(taken, "report_epoch");
+        }
         Ok(true)
+    }
+
+    async fn hook_holder(&mut self, id: &str, hook: &HookOf) -> Result<(Row, bool), RpcError> {
+        let mut row = self.must_endpoint(id).await?;
+        let own = self.holds(&row, hook).await?;
+        // A takeover advances the epoch before the taking hook can report.
+        if own
+            && hook.transient
+            && text(&row, "process").is_some()
+            && !self.hook_owns(&row, hook.process.as_deref())
+        {
+            row = self.must_endpoint(id).await?;
+        }
+        Ok((row, own))
     }
 
     pub fn hook_owns(&self, row: &Row, process: Option<&str>) -> bool {
@@ -633,13 +689,13 @@ impl Core {
     }
 
     /// reading counts as receiving for the causal hop
-    pub(crate) async fn received(
+    pub(crate) async fn received<'a>(
         &self,
         endpoint: &str,
-        rows: &[Row],
+        rows: impl IntoIterator<Item = &'a Row>,
         now: i64,
     ) -> Result<(), RpcError> {
-        let Some(hop) = rows.iter().filter_map(|row| integer(row, "hop")).max() else {
+        let Some(hop) = rows.into_iter().filter_map(|row| integer(row, "hop")).max() else {
             return Ok(());
         };
         self.store.all("UPDATE endpoints SET last_received_at = ?, last_received_hop = MAX(?, CASE WHEN last_received_at >= ? THEN COALESCE(last_received_hop, 0) ELSE 0 END) WHERE id = ?", &[SqlValue::Int(now), SqlValue::Int(hop), SqlValue::Int(now - self.cap("causalWindowS", 120) * 1000), sv(endpoint)]).await?;
@@ -924,7 +980,7 @@ impl Core {
             for row in self.store.all(&format!("SELECT d.seq AS seq, m.id AS id, m.from_ep AS from_ep, d.acked_at AS acked_at {asked} ORDER BY d.seq LIMIT ?"), &[id(), SqlValue::Int(now), SqlValue::Int(self.cap("injectMessages", 5))]).await? {
                 nudge.push(json!({"seq":integer(&row,"seq"),"from":self.address_of(text(&row,"from_ep").unwrap_or("")).await?,"id":text(&row,"id"),"unread":integer(&row,"acked_at").is_none()}));
             }
-            let workers = self.live_workers(&me, now, false).await?;
+            let workers = self.live_workers(&me, now).await?;
             let workers = workers.workers.len() as i64 + workers.starting;
             let from_workers = self.worker_unread(&me, now, true).await?;
             let late = if flag(params, "directives")
@@ -951,6 +1007,15 @@ impl Core {
                         push["more"].as_i64().unwrap_or(0) + push["others"].as_i64().unwrap_or(0)
                     );
                 }
+            }
+            let pushed = out["messages"].as_array().is_some_and(|v| !v.is_empty());
+            if hook.transient && (block || pushed) {
+                self.store
+                    .all(
+                        "UPDATE endpoints SET hook_turn = ? WHERE id = ?",
+                        &[SqlValue::Int(now), id()],
+                    )
+                    .await?;
             }
             let object = out.as_object_mut().ok_or_else(RpcError::internal)?;
             if total > nudge.len() as i64 {
@@ -995,19 +1060,7 @@ impl Core {
                 &[id(), SqlValue::Int(now), SqlValue::Int(now)],
             )
             .await?;
-        let rows = self.store.all(&format!("SELECT m.*, d.seq AS seq FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE {fresh} ORDER BY d.seq LIMIT ?"), &[id(), SqlValue::Int(now), SqlValue::Int(now), SqlValue::Int(self.cap("inboxPage", 100))]).await?;
-        let (shown, envelopes, offered) = self
-            .budget(
-                &rows,
-                endpoint,
-                if prompt_only {
-                    self.cap("pushBytes", 20480)
-                } else {
-                    self.cap("injectBytes", 7168)
-                },
-                (!wake && !prompt_only).then_some((&me, now)),
-            )
-            .await?;
+        let (shown, envelopes, offered) = self.injection_page(&me, now, prompt_only, wake).await?;
         let hold = self.hold_seqs(&offered, now, None).await?;
         self.received(endpoint, &shown, now).await?;
         let mut out = json!({"messages":envelopes,"offered":offered,"hold":hold,"more":waiting - shown.len() as i64,"unread":unread,"block":false});
@@ -1017,11 +1070,58 @@ impl Core {
         Ok(out)
     }
 
-    /// a channel push's page: the oldest unacked deliveries no hook showed or holds, held under `hold` until confirmed
+    pub(crate) async fn injection_page(
+        &self,
+        me: &Row,
+        now: i64,
+        prompt_only: bool,
+        wake: bool,
+    ) -> Result<(Vec<Row>, Vec<Value>, Vec<i64>), RpcError> {
+        let endpoint = text(me, "id").ok_or_else(RpcError::internal)?;
+        let rows = self.store.all("SELECT m.*, d.seq AS seq FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.endpoint = ? AND d.acked_at IS NULL AND d.expires_at > ? AND d.injected_at IS NULL AND (d.offered_until IS NULL OR d.offered_until <= ?) ORDER BY d.seq LIMIT ?", &[sv(endpoint), SqlValue::Int(now), SqlValue::Int(now), SqlValue::Int(self.cap("inboxPage", 100))]).await?;
+        self.budget(
+            &rows,
+            endpoint,
+            if prompt_only {
+                self.cap("pushBytes", 20480)
+            } else {
+                self.cap("injectBytes", 7168)
+            },
+            (!wake && !prompt_only).then_some((me, now)),
+        )
+        .await
+    }
+
+    async fn idle_subagents(
+        &self,
+        root: &str,
+        now: i64,
+    ) -> Result<HashMap<String, Value>, RpcError> {
+        let mut tags = HashMap::new();
+        let children = self
+            .rows_by_id(
+                "SELECT id FROM endpoints WHERE parent_ep = ? AND kind = 'agent'
+                 AND status_state = 'done' AND substr(session, 1, 4) = 'sub:'",
+                &[sv(root)],
+            )
+            .await?;
+        for row in children {
+            if let Some(wake) = self.root_wake(&row, now).await? {
+                let id = text(&row, "id").ok_or_else(RpcError::internal)?;
+                let tag = json!({"address":crate::views::address(&row),"subagent":wake.subagent});
+                tags.insert(id.to_owned(), tag);
+            }
+        }
+        Ok(tags)
+    }
+
+    /// One channel push page and hold across the endpoint and any idle subagents its waker serves.
     pub async fn offer(
         &mut self,
         endpoint: &str,
         params: &Map<String, Value>,
+        subagents: bool,
+        hold_s: Option<i64>,
     ) -> Result<Value, RpcError> {
         let now = now_ms();
         let page = self.cap("inboxPage", 100);
@@ -1031,13 +1131,50 @@ impl Core {
             .unwrap_or(page as f64)
             .floor()
             .clamp(1.0, page as f64) as i64;
-        let rows = self.store.all("SELECT m.*, d.seq AS seq FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.endpoint = ? AND d.acked_at IS NULL AND d.expires_at > ? AND d.injected_at IS NULL AND (d.offered_until IS NULL OR d.offered_until <= ?) ORDER BY d.seq LIMIT ?", &[sv(endpoint), SqlValue::Int(now), SqlValue::Int(now), SqlValue::Int(limit)]).await?;
+        let tags = if subagents {
+            self.idle_subagents(endpoint, now).await?
+        } else {
+            HashMap::new()
+        };
+        let mut ids = vec![endpoint];
+        ids.extend(tags.keys().map(String::as_str));
+        let rows = self
+            .store
+            .all(
+                "SELECT m.*, d.seq AS seq, d.endpoint AS delivered_to
+                 FROM deliveries d JOIN messages m ON m.id = d.message_id
+                 WHERE d.endpoint IN (SELECT value FROM json_each(?))
+                 AND d.acked_at IS NULL AND d.expires_at > ? AND d.injected_at IS NULL
+                 AND (d.offered_until IS NULL OR d.offered_until <= ?)
+                 ORDER BY d.seq LIMIT ?",
+                &[
+                    sv(json!(ids).to_string()),
+                    SqlValue::Int(now),
+                    SqlValue::Int(now),
+                    SqlValue::Int(limit),
+                ],
+            )
+            .await?;
         let seqs: Vec<i64> = rows.iter().filter_map(|row| integer(row, "seq")).collect();
-        let hold = self.hold_seqs(&seqs, now, None).await?;
+        let hold = self.hold_seqs(&seqs, now, hold_s).await?;
         self.received(endpoint, &rows, now).await?;
-        let mut messages = Vec::new();
+        for id in tags.keys() {
+            let own = rows
+                .iter()
+                .filter(|row| text(row, "delivered_to") == Some(id.as_str()));
+            self.received(id, own, now).await?;
+        }
+        let mut messages = Vec::with_capacity(rows.len());
         for row in &rows {
-            messages.push(self.message_envelope(row, endpoint).await?);
+            let recipient = text(row, "delivered_to").ok_or_else(RpcError::internal)?;
+            let mut message = self.message_envelope(row, recipient).await?;
+            if let Some(tag) = tags.get(recipient) {
+                let object = message.as_object_mut().ok_or_else(RpcError::internal)?;
+                object.remove("relation");
+                object.remove("parent_key");
+                object.insert("for".into(), tag.clone());
+            }
+            messages.push(message);
         }
         let after = params
             .get("after")
@@ -1253,7 +1390,7 @@ impl Core {
 
     /// a hook printed a stop's nudges: those deliveries are never nudged about again
     async fn nudged(
-        &self,
+        &mut self,
         endpoint: &str,
         seqs: Option<&Value>,
         hook: &HookOf,
@@ -1274,7 +1411,7 @@ impl Core {
     }
 
     /// a hook printed a held stop: it counts toward the session's stopBlocks
-    async fn stop_held(&self, endpoint: &str, hook: &HookOf) -> Result<bool, RpcError> {
+    async fn stop_held(&mut self, endpoint: &str, hook: &HookOf) -> Result<bool, RpcError> {
         if !self
             .holds(&self.must_endpoint(endpoint).await?, hook)
             .await?
@@ -1286,7 +1423,7 @@ impl Core {
 
     /// a hook printed a stop restating late parent directives: none is restated again, those `read` are acked
     async fn restated(
-        &self,
+        &mut self,
         endpoint: &str,
         seqs: Option<&Value>,
         read: Option<&Value>,
@@ -1330,7 +1467,7 @@ impl Core {
 
     /// a hook printed the preamble or the intro: later hooks of the session skip it
     async fn mark_session(
-        &self,
+        &mut self,
         endpoint: &str,
         column: &str,
         hook: &HookOf,
@@ -1362,8 +1499,8 @@ impl Core {
     }
 
     /// a turn runs, so its hooks deliver: a broker wake clears until its stop sets it again
-    pub(crate) async fn turn_runs(&self, endpoint: &str) -> Result<(), RpcError> {
-        self.store.all("UPDATE endpoints SET wake = NULL WHERE id = ? AND hibernate IS NULL AND COALESCE(wake IN ('codex-queue'), 0)", &[sv(endpoint)]).await?;
+    async fn turn_runs(&self, endpoint: &str, hook: Option<i64>) -> Result<(), RpcError> {
+        self.store.all("UPDATE endpoints SET hook_turn = COALESCE(?, hook_turn), wake = CASE WHEN hibernate IS NULL AND COALESCE(wake IN ('codex-queue'), 0) THEN NULL ELSE wake END WHERE id = ?", &[hook.map_or(SqlValue::Null, SqlValue::Int), sv(endpoint)]).await?;
         Ok(())
     }
 
@@ -1448,8 +1585,7 @@ impl Core {
                 &[SqlValue::Int(activity - self.cap("activityKeep", 5000))],
             )
             .await?;
-        let me = self.must_endpoint(id).await?;
-        let mut own = self.holds(&me, &hook).await?;
+        let (me, mut own) = self.hook_holder(id, &hook).await?;
         let reported = params
             .get("session_id")
             .and_then(Value::as_str)
@@ -1493,9 +1629,21 @@ impl Core {
         } else {
             None
         };
+        if own && agent.is_none() {
+            self.report_hook(&me, &hook, reported, kind == "session_end")
+                .await?;
+        }
         if own && agent.is_none() && kind == "tool" {
             self.settle(id).await?;
-            self.turn_runs(id).await?;
+            self.turn_runs(id, hook.transient.then_some(now)).await?;
+        }
+        if own && agent.is_none() && kind == "stop" {
+            self.store
+                .all(
+                    "UPDATE endpoints SET hook_turn = NULL WHERE id = ?",
+                    &[sv(id)],
+                )
+                .await?;
         }
         if own
             && agent.is_none()
@@ -1531,7 +1679,7 @@ impl Core {
         }
         if kind == "session_end" {
             if own {
-                self.store.all("UPDATE endpoints SET hook_seen = NULL, hook_ended = ?, session = CASE WHEN connections = 0 THEN NULL ELSE session END, wake = CASE WHEN wakers = 0 AND NOT COALESCE(wake IN ('codex-queue'), 0) THEN NULL ELSE wake END WHERE id = ?", &[SqlValue::Int(now), sv(id)]).await?;
+                self.store.all("UPDATE endpoints SET hook_seen = NULL, hook_turn = NULL, hook_ended = ?, session = CASE WHEN connections = 0 THEN NULL ELSE session END, wake = CASE WHEN wakers = 0 AND NOT COALESCE(wake IN ('codex-queue'), 0) THEN NULL ELSE wake END WHERE id = ?", &[SqlValue::Int(now), sv(id)]).await?;
             }
         } else if kind == "session_start" {
             if self.awaits_ticket(&self.must_endpoint(id).await?) {
@@ -1545,14 +1693,14 @@ impl Core {
                 self.wake_done(id, "session_start").await?;
             }
             if own {
-                self.turn_runs(id).await?;
+                self.turn_runs(id, None).await?;
             }
             let fresh = own && !matches!(summary.as_deref(), Some("compact" | "resume"));
             let own = SqlValue::Int(i64::from(own));
             let fresh = SqlValue::Int(i64::from(fresh));
-            self.store.all("UPDATE endpoints SET hook_seen = COALESCE(?, hook_seen), hook_ended = NULL, stop_blocks = CASE WHEN ? THEN 0 ELSE stop_blocks END, pushes = CASE WHEN ? THEN 0 ELSE pushes END, briefed = CASE WHEN ? THEN NULL ELSE briefed END, introduced = CASE WHEN ? THEN NULL ELSE introduced END, directive_holds = CASE WHEN ? THEN NULL ELSE directive_holds END, title = CASE WHEN ? AND title = title_auto THEN NULL ELSE title END, title_auto = CASE WHEN ? THEN NULL ELSE title_auto END WHERE id = ?", &[
+            self.store.all("UPDATE endpoints SET hook_seen = COALESCE(?, hook_seen), hook_turn = CASE WHEN ? THEN NULL ELSE hook_turn END, hook_ended = NULL, stop_blocks = CASE WHEN ? THEN 0 ELSE stop_blocks END, pushes = CASE WHEN ? THEN 0 ELSE pushes END, briefed = CASE WHEN ? THEN NULL ELSE briefed END, introduced = CASE WHEN ? THEN NULL ELSE introduced END, directive_holds = CASE WHEN ? THEN NULL ELSE directive_holds END, title = CASE WHEN ? AND title = title_auto THEN NULL ELSE title END, title_auto = CASE WHEN ? THEN NULL ELSE title_auto END WHERE id = ?", &[
                 if hook.transient { SqlValue::Int(now) } else { SqlValue::Null },
-                own.clone(), own.clone(), own.clone(), own.clone(), own, fresh.clone(), fresh, sv(id),
+                fresh.clone(), own.clone(), own.clone(), own.clone(), own.clone(), own, fresh.clone(), fresh, sv(id),
             ]).await?;
         } else if hook.transient {
             self.store.all("UPDATE endpoints SET hook_seen = ? WHERE id = ? AND (hook_ended IS NULL OR hook_ended < ?)", &[SqlValue::Int(now), sv(id), SqlValue::Int(now - self.cap("hookEndedGraceS", 30) * 1000)]).await?;

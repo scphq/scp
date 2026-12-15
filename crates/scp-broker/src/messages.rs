@@ -12,9 +12,10 @@ use crate::limits::SendGuard;
 use crate::proto::RpcError;
 use crate::scrub::find_secret;
 use crate::session::clean_text;
-use crate::state::{ConnectionId, Mode};
+use crate::state::{ConnectionId, MailWait, Mode};
 use crate::store::{Row, SqlValue};
 use crate::views::{address, presence};
+use crate::wake::{broker_wake, wake_of};
 
 /// how long a recipient that dropped off counts as still there for an ask
 const ASK_ENDED_GRACE_MS: i64 = 10_000;
@@ -121,6 +122,7 @@ pub struct Origin<'a> {
     pub objectives: bool,
     /// the item topic and event supplied by the host
     pub obj_tag: Option<(Option<&'a str>, &'a Value)>,
+    pub provider_ask: Option<&'a crate::objectives::ProviderAsk<'a>>,
 }
 
 /// a send's or publish's own fields, checked
@@ -215,11 +217,11 @@ impl Core {
 
     /// a watcher event, with its time, to every connection that called watch
     pub async fn notify_watchers(&self, event: Value) {
-        let _ = self.notify_fleet(event, false).await;
+        let _ = self.notify_fleet(&event, false).await;
     }
 
     /// a retryable event passes every viewer lookup before any watcher receives it
-    pub(crate) async fn notify_fleet(&self, event: Value, retry: bool) -> Result<(), RpcError> {
+    pub(crate) async fn notify_fleet(&self, event: &Value, retry: bool) -> Result<(), RpcError> {
         let at = timestamp(now_ms());
         let mut views = HashMap::new();
         let mut frames = Vec::new();
@@ -232,7 +234,7 @@ impl Core {
                 let Some(Some(seen)) = views.get(&viewer) else {
                     continue;
                 };
-                let Some(mut shown) = filter_event(&event, seen) else {
+                let Some(mut shown) = filter_event(event, seen) else {
                     continue;
                 };
                 if let Some(via) = event["via"].as_str() {
@@ -370,13 +372,24 @@ impl Core {
 
     /// a status message from the relay itself, into the human inbox unless `to` names another endpoint
     pub async fn notice(&self, body: &str, to: Option<&Row>) -> Result<(), RpcError> {
+        if let Some(endpoint) = self.insert_notice(body, to).await? {
+            self.state.wake(&endpoint);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn insert_notice(
+        &self,
+        body: &str,
+        to: Option<&Row>,
+    ) -> Result<Option<String>, RpcError> {
         let system = self.by_handle("_relay").await?;
         let target = match to {
             Some(row) => Some(row.clone()),
             None => self.by_handle("_human").await?,
         };
         let (Some(system), Some(target)) = (system, target) else {
-            return Ok(());
+            return Ok(None);
         };
         let now = now_ms();
         let id = new_id("msg", now);
@@ -386,8 +399,7 @@ impl Core {
         ]).await?;
         let to = text(&target, "id").unwrap_or("").to_owned();
         self.insert_delivery(&id, &to, expires).await?;
-        self.state.wake(&to);
-        Ok(())
+        Ok(Some(to))
     }
 
     /// the newest spawn grant `sender` issued for `handle` that no harness joined yet, while it may still be: unspent, unrevoked, unexpired
@@ -454,22 +466,88 @@ impl Core {
     }
 
     /// a local agent recipient's reach for a send
-    fn reach(recipient: &Row, offline: bool) -> Option<&'static str> {
-        if text(recipient, "kind") != Some("agent") {
-            return None;
+    async fn reach(
+        &self,
+        sender: &Row,
+        recipient: &Row,
+        presence: &str,
+        offline: bool,
+        declined: bool,
+        now: i64,
+    ) -> Result<Option<&'static str>, RpcError> {
+        if text(recipient, "kind") != Some("agent") || !Self::is_local_row(recipient) {
+            return Ok(None);
         }
-        if text(recipient, "status_state") == Some("done") {
+        let done = text(recipient, "status_state") == Some("done");
+        if (done || presence == "offline")
+            && let Some(handle) = text(recipient, "handle")
+            && self.unjoined_spawn(sender, handle, now).await?.is_some()
+        {
+            return Ok(Some("starting"));
+        }
+        if done {
             let resumes = if text(recipient, "hibernate").is_some() {
-                recipient
-                    .get("wake_declined")
-                    .is_none_or(|v| *v == SqlValue::Null)
+                !declined
             } else {
                 text(recipient, "wake") == Some("spawn-resume")
                     && optional_ms(recipient, "wakers") > 0
             };
-            return Some(if resumes { "running" } else { "ended" });
+            let woken = resumes
+                || self
+                    .root_wake(recipient, now)
+                    .await?
+                    .is_some_and(|wake| wake.connected);
+            return Ok(Some(if woken { "running" } else { "ended" }));
         }
-        Some(if offline { "offline" } else { "running" })
+        Ok(Some(if offline { "offline" } else { "running" }))
+    }
+
+    fn has_push(row: &Row, declined: bool) -> bool {
+        (optional_ms(row, "wakers") > 0 && wake_of(row).is_some())
+            || (!declined
+                && (text(row, "hibernate").is_some()
+                    || (broker_wake(row)
+                        && text(row, "harness_session").is_some_and(|s| !s.is_empty()))))
+    }
+
+    fn mid_turn(row: &Row, now: i64) -> bool {
+        integer(row, "hook_seen").is_some()
+            && integer(row, "hook_turn")
+                .is_some_and(|at| at >= now - LIMITS.hook_idle_s as i64 * 1000)
+    }
+
+    /// A delivery wakes every poll on the endpoint, but only some polls return that delivery.
+    async fn wait_shows(&self, row: &Row, seq: i64, now: i64) -> Result<bool, RpcError> {
+        let endpoint = text(row, "id").ok_or_else(RpcError::internal)?;
+        for poll in self.state.mail_waits(endpoint) {
+            let (conn, wait) = poll.as_ref();
+            let shows = match wait {
+                MailWait::Inbox(after) => seq > *after,
+                MailWait::Reply(request) => {
+                    let reply = self.first_reply(endpoint, request, now).await?;
+                    reply.first().and_then(|r| integer(r, "seq")) == Some(seq)
+                }
+                MailWait::Stop | MailWait::Inject { .. } => {
+                    let (_, hook) = self.hook_of(*conn)?;
+                    if !self.would_hold(row, &hook).await {
+                        continue;
+                    }
+                    if let MailWait::Inject { prompt_only } = wait {
+                        self.injection_page(row, now, *prompt_only, true)
+                            .await?
+                            .0
+                            .iter()
+                            .any(|r| integer(r, "seq") == Some(seq))
+                    } else {
+                        self.stop_shows(row, seq, now).await?
+                    }
+                }
+            };
+            if shows {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `send` and `ask` from a connection: checks the policy and attachments, then sends as its endpoint
@@ -992,7 +1070,8 @@ impl Core {
         .to_string();
         let (via, obj) = origin.obj_tag.unzip();
         let obj = obj.filter(|o| !o.is_null()).map(Value::to_string);
-        let result = crate::store::transaction(self.store.clone(), async {
+        let mut notice = None;
+        let (result, registration) = crate::store::transaction(self.store.clone(), async {
             self.store.all("INSERT INTO messages (id,thread,reply_to,kind,from_ep,to_addr,body,mime,data_class,attachments,hop,created_at,expires_at,sender_tty,require_reply,link_parent,via,obj) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", &[
                 string(&id), string(&thread), parent.as_ref().and_then(|p| text(p,"id")).map_or(SqlValue::Null, string), string(kind), string(from), string(&to), string(body), string(&mime), string(data_class), string(&attachments_json), SqlValue::Int(hop), SqlValue::Int(now), SqlValue::Int(expires),
                 sender_tty.map_or(SqlValue::Null, SqlValue::Int),
@@ -1021,8 +1100,13 @@ impl Core {
                 let queued = state == "offline" || hibernated;
                 let offline = state == "offline"
                     && now - optional_ms(recipient, "last_seen").max(optional_ms(recipient, "hook_seen")) >= ASK_ENDED_GRACE_MS;
-                let reach = Self::reach(recipient, offline);
+                let declined = text(recipient, "wake_declined").is_some() && text(recipient, "declined_from") == Some(from);
+                let reach = self.reach(&sender, recipient, state, offline, declined, now).await?;
                 let woken = reach == Some("running") && text(recipient, "status_state") == Some("done");
+                let needs_hook = reach == Some("running") && !woken && !Self::has_push(recipient, declined);
+                let mid_turn = needs_hook && Self::mid_turn(recipient, now);
+                let waiting = needs_hook && !mid_turn && self.wait_shows(recipient, seq, now).await?;
+                let wake = if reach == Some("ended") && !hibernated { wake_of(recipient) } else { view["wake"].as_str() };
                 let mut delivery = json!({"endpoint": endpoint, "address": view["address"], "seq": seq, "offline": offline});
                 if queued {
                     delivery["queued"] = json!(true);
@@ -1031,12 +1115,15 @@ impl Core {
                 if let Some(reach) = reach {
                     delivery["state"] = json!(reach);
                 }
+                if needs_hook && !mid_turn && !waiting {
+                    delivery["reach"] = json!("prompt");
+                }
                 if hibernated && text(recipient, "wake_declined").is_some() {
                     delivery["wake"] = json!("declined");
-                } else if let Some(wake) = view["wake"].as_str().filter(|w| *w != "none") {
+                } else if let Some(wake) = wake.filter(|w| *w != "none") {
                     delivery["wake"] = json!(wake);
                 }
-                if state == "idle" || woken {
+                if (state == "idle" && !mid_turn && !waiting) || woken {
                     delivery["idle"] = json!(true);
                 }
                 if hibernated {
@@ -1065,18 +1152,47 @@ impl Core {
             if let Some(auth) = origin.link {
                 self.audit("adopt_request", Some(from), Some(&id), json!({"by": address(&sender), "auth": auth, "target": addressed[0], "parent": address(&sender)})).await?;
             }
+            let registration = match origin.provider_ask {
+                Some(ask) => Some((ask, ask.queue(self, &id).await?)),
+                None => None,
+            };
             for recipient in &recipients {
-                self.detect_ping_pong(&sender, recipient, now).await?;
+                if registration.is_some() {
+                    if let Some(human) = self.ping_pong_notice(&sender, recipient, now).await? {
+                        notice = Some(human);
+                    }
+                } else {
+                    self.detect_ping_pong(&sender, recipient, now).await?;
+                }
             }
-            Ok::<_, RpcError>(sent)
+            Ok::<_, RpcError>((sent, registration))
         })
-        .await?;
-        for recipient in &recipients {
-            if let Some(id) = text(recipient, "id") {
-                self.delivered(id).await;
-            }
+        .await
+        .map_err(|error| origin.provider_ask.map_or(error, |ask| ask.rolled_back()))?;
+        if let Some((ask, job)) = registration {
+            ask.committed(id.clone(), job);
         }
-        self.notify_watchers(json!({"type": "message", "id": result["id"], "thread": result["thread"], "kind": kind, "from": address(&sender), "to": addressed, "hop": hop})).await;
+        if let Some(human) = notice {
+            self.state.wake(&human);
+        }
+        let event = json!({
+            "type": "message", "id": result["id"], "thread": result["thread"], "kind": kind,
+            "from": address(&sender), "to": addressed, "hop": hop
+        });
+        if origin.objectives && self.obj.external.is_some() {
+            let endpoints = recipients
+                .iter()
+                .filter_map(|row| text(row, "id").map(str::to_owned))
+                .collect();
+            Box::pin(self.obj_provider_delivery(id, endpoints, event)).await;
+        } else {
+            for recipient in &recipients {
+                if let Some(id) = text(recipient, "id") {
+                    self.delivered(id).await;
+                }
+            }
+            self.notify_watchers(event).await;
+        }
         self.report_local(from, kind, &result);
         Ok(result)
     }
@@ -1353,7 +1469,7 @@ impl Core {
             .and_then(Value::as_str)
             .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| RpcError::invalid_params("id is a message id"))?;
-        let sent = "SELECT id, thread FROM messages WHERE from_ep = ?";
+        let sent = "SELECT id, thread, created_at FROM messages WHERE from_ep = ?";
         let mut rows = if id == "last" {
             self.store
                 .all(
@@ -1405,7 +1521,13 @@ impl Core {
             entry["shown_at"] = iso(integer(delivery, "injected_at"));
             recipients.push(entry);
         }
-        Ok(json!({"id": message_id, "thread": text(&message, "thread"), "recipients": recipients}))
+        let age_s = (now_ms() - optional_ms(&message, "created_at")).max(0) / 1000;
+        Ok(json!({
+            "id": message_id,
+            "thread": text(&message, "thread"),
+            "age_s": age_s,
+            "recipients": recipients,
+        }))
     }
 
     async fn own_request(&self, endpoint: &str, request: &str) -> Result<Row, RpcError> {
@@ -1423,11 +1545,20 @@ impl Core {
             })
     }
 
+    async fn first_reply(
+        &self,
+        endpoint: &str,
+        request: &str,
+        now: i64,
+    ) -> Result<Vec<Row>, RpcError> {
+        Ok(self.store.all("SELECT m.*, d.seq AS seq FROM messages m JOIN deliveries d ON d.message_id = m.id WHERE m.reply_to = ? AND m.kind = 'reply' AND d.endpoint = ? AND d.expires_at > ? AND (m.from_ep IN (SELECT a.endpoint FROM deliveries a WHERE a.message_id = m.reply_to) OR NOT EXISTS (SELECT 1 FROM deliveries a WHERE a.message_id = m.reply_to)) ORDER BY d.seq LIMIT 1", &[string(request), string(endpoint), SqlValue::Int(now)]).await?)
+    }
+
     /// the first reply to a request this endpoint sent, from one of the request's recipients; reading it counts as receiving
     async fn reply_to(&self, endpoint: &str, request: &str) -> Result<Option<Value>, RpcError> {
         self.own_request(endpoint, request).await?;
         let now = now_ms();
-        let rows = self.store.all("SELECT m.*, d.seq AS seq FROM messages m JOIN deliveries d ON d.message_id = m.id WHERE m.reply_to = ? AND m.kind = 'reply' AND d.endpoint = ? AND d.expires_at > ? AND (m.from_ep IN (SELECT a.endpoint FROM deliveries a WHERE a.message_id = m.reply_to) OR NOT EXISTS (SELECT 1 FROM deliveries a WHERE a.message_id = m.reply_to)) ORDER BY d.seq LIMIT 1", &[string(request), string(endpoint), SqlValue::Int(now)]).await?;
+        let rows = self.first_reply(endpoint, request, now).await?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
@@ -1589,7 +1720,17 @@ impl Core {
                 .ok_or_else(|| RpcError::new(ErrorCode::Unauthorized, "call hello first"))?;
             let closed = connection.closed.clone();
             let stopping = guard.state.stopping.clone();
-            let waiter = guard.state.waiter(&endpoint);
+            let wait = if method == "inbox" {
+                let after = if crate::session::flag(params, "offer") {
+                    0
+                } else {
+                    result["next"].as_i64().unwrap_or(0)
+                };
+                MailWait::Inbox(after)
+            } else {
+                MailWait::Reply(request.clone())
+            };
+            let (waiter, _poll) = guard.state.mail_waiter(&endpoint, conn, wait);
             let notified = waiter.notified();
             let disconnected = closed.notified();
             let stopped = stopping.notified();
@@ -1846,6 +1987,22 @@ mod tests {
         validate_send(params.as_object().unwrap(), limits)
             .err()
             .and_then(|e| e.data.map(|d| d.code))
+    }
+
+    #[test]
+    fn a_long_tool_call_keeps_the_turn_until_the_hook_idle_limit() {
+        let at = 1_800_000_000_000;
+        let row = Row::from([
+            ("hook_seen".into(), SqlValue::Int(at)),
+            ("hook_turn".into(), SqlValue::Int(at)),
+        ]);
+        let until = at + LIMITS.hook_idle_s as i64 * 1000;
+        assert!(Core::mid_turn(
+            &row,
+            at + LIMITS.hook_online_s as i64 * 1000 + 1
+        ));
+        assert!(Core::mid_turn(&row, until));
+        assert!(!Core::mid_turn(&row, until + 1));
     }
 
     #[test]

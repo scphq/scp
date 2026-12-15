@@ -3,6 +3,7 @@ use crate::claims::{busy_since, harness_fits, revivable, same_provider, valid_ha
 use crate::core::{Core, integer, now_ms, text};
 use crate::objectives::Impact;
 use crate::proto::RpcError;
+use crate::reports::RESET_REPORTS;
 use crate::rules::{cap_id, caps_json};
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
@@ -484,7 +485,7 @@ impl Core {
                 &[opt(Some(retired))],
             )
             .await?;
-        self.store.all("UPDATE endpoints SET handle = ?,session = NULL,session_key = NULL,process_key = NULL,token_hash = NULL,peek = NULL WHERE id = ?",&[opt(Some(&format!("{}{retired}", crate::world::GONE))),opt(Some(retired))]).await?;
+        self.store.all(&format!("UPDATE endpoints SET {RESET_REPORTS}, handle = ?,session = NULL,session_key = NULL,process_key = NULL,token_hash = NULL,peek = NULL WHERE id = ?"),&[opt(Some(&format!("{}{retired}", crate::world::GONE))),opt(Some(retired))]).await?;
         Box::pin(self.obj_retire_in_tx(retired)).await?;
         Box::pin(self.obj_changed(&[id.into()], Impact::All)).await?;
         self.wake_done(retired, "retired").await?;
@@ -618,8 +619,8 @@ impl Core {
             }
             self.store
                 .all(
-                    "UPDATE endpoints SET session = NULL,session_key = NULL,process_key = NULL,token_hash = NULL,
-                     hook_seen = NULL,hook_ended = ?,wake = NULL,hold_ref = NULL WHERE id = ?",
+                    &format!("UPDATE endpoints SET {RESET_REPORTS}, session = NULL,session_key = NULL,process_key = NULL,token_hash = NULL,
+                     hook_seen = NULL,hook_ended = ?,wake = NULL,hold_ref = NULL WHERE id = ?"),
                     &[SqlValue::Int(now_ms()), opt(Some(id))],
                 )
                 .await?;
@@ -638,6 +639,7 @@ impl Core {
             if connection.endpoint.as_deref() == Some(id) {
                 connection.session_hook = false;
                 connection.process_owner = false;
+                connection.report_epoch = None;
             }
         }
         let left = self.must_endpoint(id).await?;
@@ -1492,6 +1494,7 @@ pub(crate) fn session_pair(
 pub(crate) struct SessionMerge {
     pair: SessionPair,
     tool_process: Option<String>,
+    tool_epoch: Option<i64>,
     offline: Vec<(ConnectionId, String)>,
     pub row: Row,
 }
@@ -1943,6 +1946,7 @@ impl Core {
         Ok(Some(SessionMerge {
             pair,
             tool_process,
+            tool_epoch: integer(&a, "report_epoch"),
             offline,
             row,
         }))
@@ -1956,8 +1960,13 @@ impl Core {
         {
             self.state.align_process(&pair.tool, from, process);
         }
-        self.state
-            .rebind(&pair.tool, &pair.hook, address(&merged.row));
+        self.state.rebind(
+            &pair.tool,
+            &pair.hook,
+            address(&merged.row),
+            merged.tool_epoch,
+            integer(&merged.row, "report_epoch"),
+        );
         for (conn, from) in &merged.offline {
             let event = json!({"type":"presence","endpoint":from,"presence":"offline"});
             self.state
@@ -2403,11 +2412,12 @@ impl Core {
                 &[opt(Some(&graph.root)), opt(Some(old))],
             )
             .await?;
-        self.store.all("UPDATE endpoints SET handle = ?,token_hash = NULL,session = NULL,session_key = NULL,process = NULL,process_key = NULL,
+        self.store.all(&format!("UPDATE endpoints SET {RESET_REPORTS}, handle = ?,token_hash = NULL,session = NULL,session_key = NULL,process = NULL,process_key = NULL,
             surface = NULL,hook_seen = NULL,wake = NULL,waker_left = NULL,peek = NULL,connections = 0,wakers = 0,
-            parent_ep = NULL,parent_addr = NULL,linked = NULL,link_under = NULL,tree = NULL,depth = 0 WHERE id = ?",
+            parent_ep = NULL,parent_addr = NULL,linked = NULL,link_under = NULL,tree = NULL,depth = 0 WHERE id = ?"),
             &[opt(Some(&format!("{}{old}",crate::world::GONE))), opt(Some(old))]
         ).await?;
+        self.merge_reports(b, a, &pair.key).await?;
         self.store
             .all(
                 "UPDATE endpoints SET token_hash = ?,surface = ?,session = ?,session_key = ?,process_key = ?,
@@ -2854,5 +2864,118 @@ pub(crate) mod review_identity {
         dismissed(&core, "ep_review").await;
         dismissed(&core, "ep_other").await;
         let _ = std::fs::remove_dir_all(&core.paths.dir);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod repair_tests {
+    use super::*;
+
+    pub(crate) struct Split {
+        pub(crate) conn: ConnectionId,
+        tool: String,
+        hook: String,
+        process: String,
+    }
+
+    impl Split {
+        /// Reuse a writer's endpoint without changing its id, incarnation or objective state.
+        pub(crate) async fn new(core: &mut Core, tool: &str, hook: &str) -> Self {
+            let process = format!("pid:{}:fixture", std::process::id());
+            let now = SqlValue::Int(now_ms());
+            for id in [tool, hook] {
+                core.store
+                    .all(
+                        "INSERT OR IGNORE INTO endpoints (id, handle, kind, created_at)
+                         VALUES (?, ?, 'agent', ?)",
+                        &[opt(Some(id)), opt(Some(id)), now.clone()],
+                    )
+                    .await
+                    .unwrap();
+            }
+            core.store
+                .all(
+                    "UPDATE endpoints SET harness = 'claude-code', process = ?, connections = 1
+                     WHERE id = ?",
+                    &[opt(Some(&process)), opt(Some(tool))],
+                )
+                .await
+                .unwrap();
+            core.store
+                .all(
+                    "UPDATE endpoints SET harness = 'claude-code', process = ?, connections = 0,
+                     session = 'env:team', session_key = 'env:team', token_hash = NULL,
+                     hook_seen = ?, named = ? WHERE id = ?",
+                    &[opt(Some(&process)), now.clone(), now, opt(Some(hook))],
+                )
+                .await
+                .unwrap();
+            let conn = core.state.connect();
+            core.state.bind(conn, Some(tool.into()), Mode::Agent);
+            let wake = json!({"via": "claude-inbox"});
+            core.dispatch(conn, "wake", wake.as_object().unwrap())
+                .await
+                .unwrap();
+            Self {
+                conn,
+                tool: tool.into(),
+                hook: hook.into(),
+                process,
+            }
+        }
+
+        async fn attempt(&self, core: &mut Core) {
+            let conn = core.state.connect();
+            let hello = json!({
+                "protocol": "scp/1", "transient": true,
+                "claim": {"harness": "claude-code", "process": self.process, "session": "env:team"}
+            });
+            let result = core
+                .dispatch(conn, "hello", hello.as_object().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(result["endpoint"]["id"], self.hook);
+        }
+
+        pub(crate) async fn refused(&self, core: &mut Core) {
+            self.attempt(core).await;
+            let row = core.must_endpoint(&self.tool).await.unwrap();
+            assert!(!crate::world::is_gone(&row));
+            for sql in [
+                "SELECT handle FROM aliases",
+                "SELECT id FROM audit WHERE event = 'merge'",
+            ] {
+                assert!(core.store.all(sql, &[]).await.unwrap().is_empty(), "{sql}");
+            }
+            let human = core.state.connect();
+            let hello = json!({"protocol": "scp/1", "human": true, "tty": true});
+            core.dispatch(human, "hello", hello.as_object().unwrap())
+                .await
+                .unwrap();
+            let list = core.dispatch(human, "list", &Map::new()).await.unwrap();
+            let hook = list["endpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == self.hook)
+                .expect("hook in list");
+            assert_eq!(hook["wake_note"], "split");
+            assert_eq!(hook["wake_on"], address(&row));
+        }
+
+        pub(crate) async fn repaired(&self, core: &mut Core) {
+            let row = core.must_endpoint(&self.tool).await.unwrap();
+            let handle = text(&row, "handle").unwrap();
+            self.attempt(core).await;
+            let retired = core.must_endpoint(&self.tool).await.unwrap();
+            assert!(crate::world::is_gone(&retired));
+            let alias = core.alias_target(handle).await.unwrap();
+            assert_eq!(alias.as_ref(), Some(&self.hook));
+            let who = core
+                .dispatch(self.conn, "whoami", &Map::new())
+                .await
+                .unwrap();
+            assert_eq!(who["id"], self.hook);
+        }
     }
 }

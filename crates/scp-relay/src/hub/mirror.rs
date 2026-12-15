@@ -173,6 +173,9 @@ impl AccountHub {
             }
             if let Some(old) = &old {
                 let before = fields(old);
+                if old.kind == "agent" && before["auth"] != "account+bridge" {
+                    changes.adopt_claims.push((old.id.clone(), None, now));
+                }
                 if f["incarnation"].is_null() {
                     f["incarnation"] = before["incarnation"].clone();
                 }

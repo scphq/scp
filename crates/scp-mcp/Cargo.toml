@@ -22,6 +22,6 @@ hex.workspace = true
 scp-core = { package = "scp-dev-core", path = "../scp-core", version = "=2.1.1" }
 scp-objectives = { path = "../scp-objectives", default-features = false }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
 tokio = { version = "=1.47.1", features = ["rt", "net", "io-util", "io-std", "time", "macros", "sync", "process"] }

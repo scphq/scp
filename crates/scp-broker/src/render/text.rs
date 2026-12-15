@@ -1141,8 +1141,9 @@ pub fn record_kimi_session(payload: &Json, env: &Env, allow_write: &dyn Fn(&str)
 /// what a subagent hears with its first tool event: its own address, that its shell acts as its parent without --as, and where what reaches it after it stops goes
 pub fn subagent_intro(address: &str) -> String {
     let handle = scp_core::address::without_local(address);
+    let cap = LIMITS.wait_max_s;
     format!(
-        "{CLI_NAME}: you are a subagent with your own relay address {address}; messages to it reach you after your tool calls. Your shell is your parent session's: pass --as {handle} to every {CLI_NAME} command ({CLI_NAME} --as {handle} inbox), or it acts as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait for one, keep running with {CLI_NAME} --as {handle} inbox --wait <seconds>."
+        "{CLI_NAME}: you are a subagent with your own relay address {address}; messages to it reach you after your tool calls. Your shell is your parent session's: pass --as {handle} to every {CLI_NAME} command ({CLI_NAME} --as {handle} inbox), or it acts as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait here, run {CLI_NAME} --as {handle} inbox --wait {cap} (max {cap} seconds per call). If it returns empty and you still need to wait, run it again."
     )
 }
 

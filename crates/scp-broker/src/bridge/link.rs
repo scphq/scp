@@ -125,6 +125,15 @@ pub fn backoff(min: Duration, max: Duration, attempt: u32, random: f64) -> Durat
     Duration::from_secs_f64(base / 2.0 + random * (base / 2.0))
 }
 
+fn retry_later(backoff: Duration, hint: Duration, floor: f64, spread: f64) -> Duration {
+    let wait = backoff.max(Duration::from_secs(30) + jitter(30.0, floor));
+    if hint > wait {
+        hint.saturating_add(jitter(5.0, spread))
+    } else {
+        wait
+    }
+}
+
 /// how long after its last activity a historic agent that a message can still wake is mirrored
 pub const WAKEABLE_MIRROR_MS: i64 = 86_400_000;
 
@@ -1267,13 +1276,14 @@ impl Bridge {
                 }
                 continue;
             }
-            self.connect(
-                &core,
-                token.unwrap_or_default(),
-                &inbound_tx,
-                &deliveries_tx,
-            )
-            .await;
+            let later = self
+                .connect(
+                    &core,
+                    token.unwrap_or_default(),
+                    &inbound_tx,
+                    &deliveries_tx,
+                )
+                .await;
             let again = {
                 let mut link = self.link();
                 let again = std::mem::take(&mut link.relinked);
@@ -1308,12 +1318,7 @@ impl Bridge {
             let wait = if parked {
                 self.config.parked
             } else {
-                backoff(
-                    self.config.backoff_min,
-                    self.config.backoff_max,
-                    attempt,
-                    rand::random(),
-                )
+                later.unwrap_or_else(|| self.reconnect_backoff(attempt))
             };
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
@@ -1321,6 +1326,15 @@ impl Bridge {
             }
             self.reread_credential();
         }
+    }
+
+    fn reconnect_backoff(&self, attempt: u32) -> Duration {
+        backoff(
+            self.config.backoff_min,
+            self.config.backoff_max,
+            attempt,
+            rand::random(),
+        )
     }
 
     fn reread_credential(&self) {
@@ -1357,7 +1371,7 @@ impl Bridge {
         token: String,
         inbound: &mpsc::UnboundedSender<Inbound>,
         deliveries: &mpsc::UnboundedSender<(i64, Value, Value)>,
-    ) {
+    ) -> Option<Duration> {
         let request = relay_socket_url(&self.config.url).and_then(|url| {
             let mut request = url.into_client_request().map_err(|e| e.to_string())?;
             let header = format!("Bearer {token}")
@@ -1370,7 +1384,7 @@ impl Bridge {
             Ok(request) => request,
             Err(error) => {
                 self.down(format!("cannot open the hub socket ({error})"), false);
-                return;
+                return None;
             }
         };
         let socket = match tokio::time::timeout(
@@ -1385,11 +1399,11 @@ impl Bridge {
                 let mut link = self.link();
                 if link.updating.is_some() {
                     link.recheck = Some(message);
-                    return;
+                    return None;
                 }
                 drop(link);
                 self.down(message, false);
-                return;
+                return None;
             }
         };
         let (mut sink, mut stream) = socket.split();
@@ -1416,6 +1430,8 @@ impl Bridge {
             }
         });
         tokio::spawn(self.clone().handshake(core.clone(), generation));
+        let opened = tokio::time::Instant::now();
+        let mut retry_at = Duration::ZERO;
         let mut close: Option<(u16, String)> = None;
         loop {
             let message = tokio::select! {
@@ -1427,7 +1443,11 @@ impl Bridge {
             };
             let Some(message) = message else { break };
             match message {
-                Ok(Message::Text(text)) => self.on_frame(text.as_str(), inbound, deliveries),
+                Ok(Message::Text(text)) => {
+                    if let Some(hint) = self.on_frame(text.as_str(), inbound, deliveries) {
+                        retry_at = retry_at.max(opened.elapsed().saturating_add(hint));
+                    }
+                }
                 Ok(Message::Close(frame)) => {
                     close = Some(frame.map_or((1005, String::new()), |f| {
                         (u16::from(f.code), f.reason.to_string())
@@ -1467,7 +1487,7 @@ impl Bridge {
         self.up.send_replace(false);
         self.reject_pending("the hub connection closed");
         if self.link().shut_down {
-            return;
+            return None;
         }
         let (code, reason) = close.unwrap_or((1006, String::new()));
         let told = {
@@ -1479,7 +1499,7 @@ impl Bridge {
         };
         if (told.is_some() || code == ROLLOUT_CLOSE) && !self.link().parked {
             self.enter_updating(told.unwrap_or_default());
-            return;
+            return None;
         }
         let hung_up = reason == "the hub stopped answering";
         let why = if reason.is_empty() {
@@ -1487,7 +1507,7 @@ impl Bridge {
         } else {
             format!("{code} {reason}")
         };
-        let (message, park) = match code {
+        let (mut message, park) = match code {
             1008 => {
                 let shown = revoked.unwrap_or_else(|| {
                     if reason.is_empty() {
@@ -1526,37 +1546,56 @@ impl Bridge {
             }),
         };
         let terminal = park || matches!(code, 1008 | 4000 | 4001);
+        let later = if code == 1013 && !terminal {
+            let link = self.link();
+            (!link.parked && !link.relinked).then(|| {
+                retry_later(
+                    self.reconnect_backoff(link.attempt),
+                    retry_at.saturating_sub(opened.elapsed()),
+                    rand::random(),
+                    rand::random(),
+                )
+            })
+        } else {
+            None
+        };
+        if let Some(wait) = later {
+            message = format!(
+                "the hub asked to retry later (1013), next attempt in {:.3}s",
+                wait.as_secs_f64()
+            );
+        }
         let rollout_like = !terminal
             && (hung_up
                 || (was_up && ABNORMAL_CLOSES.contains(&code))
                 || self.link().updating.is_some());
         if rollout_like {
             self.link().recheck = Some(message);
-            return;
+            return later;
         }
         if terminal {
             self.link().updating = None;
         }
         self.down(message, park);
+        later
     }
 
+    /// Returns any retry hint on a matching RPC refusal to the socket that received it.
     fn on_frame(
         &self,
         text: &str,
         inbound: &mpsc::UnboundedSender<Inbound>,
         deliveries: &mpsc::UnboundedSender<(i64, Value, Value)>,
-    ) {
+    ) -> Option<Duration> {
         let Ok(frame) = serde_json::from_str::<Value>(text) else {
             log("relay bridge: the hub sent a frame that is not JSON");
-            return;
+            return None;
         };
         if let Some(method) = frame["method"].as_str() {
             let params = frame["params"].as_object().cloned().unwrap_or_default();
             match method {
                 "deliver" => {
-                    let Some(seq) = params.get("seq").and_then(Value::as_i64) else {
-                        return;
-                    };
+                    let seq = params.get("seq").and_then(Value::as_i64)?;
                     self.link().inflight.insert(seq);
                     let _ = deliveries.send((
                         seq,
@@ -1590,22 +1629,31 @@ impl Bridge {
                 }
                 _ => {}
             }
-            return;
+            return None;
         }
-        let Some(id) = frame["id"].as_u64() else {
-            return;
-        };
-        let Some(waiter) = self.pending.lock().ok().and_then(|mut p| p.remove(&id)) else {
-            return;
-        };
+        let id = frame["id"].as_u64()?;
+        let waiter = self.pending.lock().ok()?.remove(&id)?;
+        let mut hint = None;
         let result = match frame.get("error") {
-            Some(error) if !error.is_null() => Err(Failure {
-                error: hub_error(error),
-                hub: true,
-            }),
+            Some(error) if !error.is_null() => {
+                let refusal = hub_error(error);
+                if matches!(
+                    error["data"]["code"].as_str(),
+                    Some("rate_limited" | "unavailable")
+                ) {
+                    hint = retry_after(&refusal)
+                        .filter(|s| s.is_finite() && *s > 0.0)
+                        .map(|s| Duration::try_from_secs_f64(s).unwrap_or(Duration::MAX));
+                }
+                Err(Failure {
+                    error: refusal,
+                    hub: true,
+                })
+            }
             _ => Ok(frame.get("result").cloned().unwrap_or(Value::Null)),
         };
         let _ = waiter.send(result);
+        hint
     }
 
     async fn handshake(self: Arc<Self>, core: SharedCore, generation: u64) {
@@ -2727,6 +2775,129 @@ mod tests {
         assert_eq!(backoff(min, max, 3, 1.0), Duration::from_secs(8));
         assert_eq!(backoff(min, max, 30, 1.0), Duration::from_secs(60));
         assert_eq!(backoff(min, max, 30, 0.0), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn retry_later_preserves_the_backoff_and_spreads_only_a_longer_hint() {
+        let s = Duration::from_secs;
+        let first = backoff(s(1), s(60), 0, 0.0);
+        assert_eq!(retry_later(first, s(0), 0.0, 1.0), s(30));
+        assert_eq!(retry_later(first, s(45), 1.0, 1.0), s(60));
+        assert_eq!(retry_later(s(90), s(80), 0.0, 1.0), s(90));
+        assert_eq!(retry_later(first, s(120), 1.0, 0.0), s(120));
+        assert_eq!(retry_later(first, s(120), 0.0, 1.0), s(125));
+    }
+
+    #[tokio::test]
+    async fn retry_later_waits_on_the_current_socket_only_until_relink_or_stop() {
+        use tokio::net::TcpListener;
+        use tokio::time::{advance, pause, resume, timeout};
+
+        enum Stage {
+            WithHint,
+            Linked,
+            Hello,
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut core = core().await;
+        let config = BridgeConfig::new(&url, "laptop", Some("token".into()));
+        let bridge = Bridge::attach(config, &mut core);
+        let run = tokio::spawn(bridge.clone().run(Arc::new(tokio::sync::Mutex::new(core))));
+        let limit = Duration::from_secs(5);
+        for (stage, code) in [
+            (Stage::WithHint, 1013u16),
+            (Stage::Linked, 1013),
+            (Stage::Linked, 1008),
+            (Stage::Linked, 4000),
+            (Stage::Hello, 1013),
+        ] {
+            let hinted = matches!(stage, Stage::WithHint);
+            let hello = matches!(stage, Stage::Hello);
+            timeout(limit, async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut hub = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let mut up = bridge.up.subscribe();
+                loop {
+                    let request = hub.next().await.unwrap().unwrap();
+                    let frame: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+                    let method = frame["method"].as_str().unwrap();
+                    if hello {
+                        assert_eq!(method, "hello");
+                        break;
+                    }
+                    let mut reply = json!({"id": frame["id"], "result": {}});
+                    if method == "hello" {
+                        assert!(frame["params"].get("yield").is_none());
+                        reply["result"] = json!({"account":"me","endpoints":[]});
+                    }
+                    hub.send(Message::text(reply.to_string())).await.unwrap();
+                    if method == "subscribe" {
+                        up.wait_for(|linked| *linked).await.unwrap();
+                        break;
+                    }
+                }
+                if hinted {
+                    let pending = bridge.enqueue(None, "event", json!({})).ok().unwrap();
+                    let event = hub.next().await.unwrap().unwrap();
+                    let frame: Value = serde_json::from_str(event.to_text().unwrap()).unwrap();
+                    let refusal = json!({
+                        "id": frame["id"],
+                        "error": {"message":"busy","data":{"code":"rate_limited","retry_after":240}}
+                    });
+                    hub.send(Message::text(refusal.to_string())).await.unwrap();
+                    let answer = bridge.answer(pending, "event", None, Duration::ZERO).await;
+                    assert!(answer.is_err());
+                }
+                let reason = if hello { "wait 900" } else { "" };
+                hub.send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::from(code),
+                    reason: reason.into(),
+                })))
+                .await
+                .unwrap();
+                drop(hub);
+                up.changed().await.unwrap();
+            })
+            .await
+            .expect("bridge handshake and close");
+
+            let status = bridge.status();
+            let before = if code == 1013 {
+                assert_eq!(status["state"], "connecting");
+                let seconds: f64 = status["last_error"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("the hub asked to retry later (1013), next attempt in ")
+                    .unwrap()
+                    .trim_end_matches('s')
+                    .parse()
+                    .unwrap();
+                if hinted {
+                    assert!((239.0..=245.0).contains(&seconds), "{status}");
+                    120
+                } else {
+                    assert!((30.0..=60.0).contains(&seconds), "{status}");
+                    29
+                }
+            } else {
+                assert_eq!(status["state"], "parked");
+                assert_eq!(bridge.link().yielding, code == 4000);
+                299
+            };
+            pause();
+            let early = timeout(Duration::from_secs(before), listener.accept()).await;
+            assert!(early.is_err());
+            if code == 1013 && !hinted && !hello {
+                advance(Duration::from_secs(32)).await;
+            } else if !hello {
+                bridge.relink();
+            }
+            resume();
+        }
+        bridge.stop();
+        timeout(limit, run).await.unwrap().unwrap();
     }
 
     #[test]

@@ -636,7 +636,8 @@ mod tests {
     fn a_session_repair_takes_the_merged_rows_out() {
         let mut f = fixture();
         let (_, waiting) = f.state.open_prompt(ask("s1")).unwrap();
-        f.state.rebind("ep_lead", "ep_hook", "local/lead".into());
+        f.state
+            .rebind("ep_lead", "ep_hook", "local/lead".into(), None, None);
         assert_eq!(f.state.approvals().member_of("ep_lead"), None);
         assert_eq!(f.state.approvals().member_of("ep_hook"), None);
         assert!(waiting.blocking_recv().is_err());

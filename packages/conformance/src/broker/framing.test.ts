@@ -32,7 +32,7 @@ brokerSuite("broker framing and hello", (start) => {
           ),
         ),
       ].sort(),
-    ).toEqual(["inbox.wait", "ask", "scopes", "groups", "peek", "judge", "holds"].sort());
+    ).toEqual(["inbox.wait", "ask", "scopes", "groups", "peek", "judge", "holds", "first_tool_call"].sort());
     if (hello.capabilities.includes("approvals")) expect(hello.capabilities).toContain("hook");
     expect(Math.abs(Date.parse(hello.server_time) - Date.now())).toBeLessThan(60_000);
     expect(hello.limits).toMatchObject({

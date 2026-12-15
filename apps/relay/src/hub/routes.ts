@@ -160,10 +160,10 @@ export async function hubJudge(env: Env, orgId: string, enabled: boolean): Promi
   }
 }
 
-/** the org hub's waiting held messages, without bodies; null when the hub does not answer */
-export async function hubHolds(env: Env, orgId: string): Promise<HoldView[] | null> {
+/** the org hub's open holds, without bodies; null when the hub does not answer */
+export async function hubHolds(env: Env, orgId: string, state: "held" | "releasing" = "held"): Promise<HoldView[] | null> {
   try {
-    const res = await hubStub(env, orgId).fetch(`${INTERNAL}/holds?state=held`);
+    const res = await hubStub(env, orgId).fetch(`${INTERNAL}/holds?state=${state}`);
     if (!res.ok) {
       await res.body?.cancel();
       return null;
