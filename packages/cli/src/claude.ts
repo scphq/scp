@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from "node:child_process"
+import { spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { existsSync, lstatSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
@@ -196,11 +196,33 @@ const SHORT_ID = /^[0-9a-f]{8}$/
 /** the short id `claude --bg` prints for the session it backgrounded */
 export const BACKGROUNDED = /backgrounded\s*\S\s*([0-9a-f]{8})/
 
+/**
+ * `claude agents <args>` without blocking the process, stdin closed and stderr dropped, ended after 15 s or once it printed 1 MiB: what it printed,
+ * and whether it exited successfully
+ */
+function agentsListing(bin: string, args: string[], env: Env): Promise<{ ok: boolean; out: string }> {
+  return new Promise((done) => {
+    const child = spawn(bin, ["agents", ...args], { env, stdio: ["ignore", "pipe", "ignore"] })
+    let out = ""
+    const timer = setTimeout(() => child.kill("SIGTERM"), 15_000)
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      out += chunk
+      if (out.length > 1 << 20) child.kill("SIGTERM")
+    })
+    const end = (ok: boolean) => {
+      clearTimeout(timer)
+      done({ ok, out })
+    }
+    child.once("error", () => end(false))
+    child.once("close", (code) => end(code === 0))
+  })
+}
+
 /** claude's live background sessions, from `claude agents --json` */
-function liveAgents(bin: string, env: Env): Agent[] {
-  const run = spawnSync(bin, ["agents", "--json"], { env, encoding: "utf8", timeout: 15_000 })
+async function liveAgents(bin: string, env: Env): Promise<Agent[]> {
+  const run = await agentsListing(bin, ["--json"], env)
   try {
-    const listed = JSON.parse(run.stdout) as unknown
+    const listed = JSON.parse(run.out) as unknown
     return Array.isArray(listed) ? (listed as Agent[]).filter((agent) => typeof agent?.id === "string" && agent.state !== "failed") : []
   } catch {
     return []
@@ -216,12 +238,12 @@ type Mount = Record<"SCP_NAME" | "SCP_GRANT" | "SCP_UNDER" | "SCP_ROOT", string>
  * is nothing to protect and no listing is read. Throws when the listing leaves out a full id whose first characters name a recorded mount, which may
  * be that session's
  */
-function priorMount(args: string[], env: Env, bin: string): Mount | undefined {
+async function priorMount(args: string[], env: Env, bin: string): Promise<Mount | undefined> {
   const target = resumeTarget(args) ?? ""
   const session = resumedSession(args)
   if (SHORT_ID.test(target)) return recordedMount(env, target)
   if (session === undefined || !anyRecord(env)) return undefined
-  const short = listedShort(bin, env, session)
+  const short = await listedShort(bin, env, session)
   if (short) return recordedMount(env, short)
   const prefix = session.slice(0, 8)
   if (!recordedMount(env, prefix)) return undefined
@@ -321,12 +343,12 @@ function resumeName(args: string[]): string | undefined {
  * the short id Claude Code lists the background session `session` under, from `claude agents --json --all` run without the launcher's identity, so that
  * the caller's grant and root mark never reach it; throws when that listing did not exit successfully or printed no JSON list
  */
-function listedShort(bin: string, env: Env, session: string): string | undefined {
+async function listedShort(bin: string, env: Env, session: string): Promise<string | undefined> {
   const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !LAUNCHER_IDENTITY.includes(key)))
-  const run = spawnSync(bin, ["agents", "--json", "--all"], { env: clean, encoding: "utf8", timeout: 15_000 })
+  const run = await agentsListing(bin, ["--json", "--all"], clean)
   let listed: unknown
   try {
-    listed = run.status === 0 ? (JSON.parse(run.stdout) as unknown) : undefined
+    listed = run.ok ? (JSON.parse(run.out) as unknown) : undefined
   } catch {
     listed = undefined
   }
@@ -475,7 +497,7 @@ async function attachCommand(argv: string[], env: Env, err: (line: string) => vo
  */
 async function renameBackground(target: string, to: string, env: Env, err: (line: string) => void, bin: string, deps: ClaudeDeps): Promise<void> {
   const key = idCase(target)
-  const agent = SHORT_ID.test(target) ? undefined : liveAgents(bin, env).find((a) => a.name === target || a.sessionId === key)
+  const agent = SHORT_ID.test(target) ? undefined : (await liveAgents(bin, env)).find((a) => a.name === target || a.sessionId === key)
   const short = SHORT_ID.test(key) && agent?.name !== target
   const id = agent?.id ?? (short ? key : undefined)
   const link = id ? join(bgDir(env), `${id}.json`) : undefined
@@ -527,12 +549,12 @@ export async function claudeCommand(
   if (bg) {
     const objective = spawnObjective({}, undefined, "project", env)
     const attribution = await attribute("claude", { name, root, under, resume: resumes(args), objective }, env, cwd, err, deps.attribute)
-    const prior = attribution || root ? undefined : priorMount(args, env, bin)
+    const prior = attribution || root ? undefined : await priorMount(args, env, bin)
     if (prior) return backgroundCommand(name ?? (prior.SCP_NAME || undefined), args, { ...env, ...prior }, cwd, bin, out, err)
     return backgroundCommand(name, args, attributed(env, attribution), cwd, bin, out, err, attribution)
   }
   const resume = resumeTarget(args)
-  const live = resume === undefined ? undefined : liveAgents(bin, env).find((agent) => agent.id === resume || agent.sessionId === resume)
+  const live = resume === undefined ? undefined : (await liveAgents(bin, env)).find((agent) => agent.id === resume || agent.sessionId === resume)
   if (live) {
     err(`${CLI_NAME} claude: ${resume} is a live background session, already woken through claude-inbox; attaching to it (claude attach ${live.id})`)
     return runClaude(bin, ["attach", live.id], env, cwd)
