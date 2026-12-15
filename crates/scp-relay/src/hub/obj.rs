@@ -1975,19 +1975,17 @@ impl AccountHub {
             && let Some(row) = row.filter(|e| e.id == endpoint)
         {
             let machines = self.store.machines(&self.account_id).await?;
-            let current = MailHolder::read(
-                Some(self.store.as_ref()),
-                &self.account_id,
-                row,
-                &machines,
-            )
-            .await?;
+            let current =
+                MailHolder::read(Some(self.store.as_ref()), &self.account_id, row, &machines)
+                    .await?;
             if prior.map_or(!releasing, |before| before.matches(&current)) {
                 return Ok(Some(current));
             }
         }
         let (log, event) = carry_drop(endpoint);
-        self.store.append_event(&self.account_id, log, event).await?;
+        self.store
+            .append_event(&self.account_id, log, event)
+            .await?;
         Ok(None)
     }
 
@@ -2346,9 +2344,11 @@ impl AccountHub {
             return Ok(None);
         }
         let prior = serde_json::from_value::<MailHolder>(payload["holders"][&row.id].clone());
-        let current = MailHolder::read(Some(self.store.as_ref()), &self.account_id, row, machines)
-            .await?;
-        Ok(prior.is_ok_and(|h| h.can_queue(&current)).then_some(current))
+        let current =
+            MailHolder::read(Some(self.store.as_ref()), &self.account_id, row, machines).await?;
+        Ok(prior
+            .is_ok_and(|h| h.can_queue(&current))
+            .then_some(current))
     }
 
     /// Ordered drain retries the head until unstage succeeds. A drop has no message id on disk.

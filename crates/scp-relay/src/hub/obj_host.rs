@@ -433,8 +433,8 @@ impl RelayHost {
         let unavailable = || RelayError::new(ErrorCode::Unavailable, "recipient unavailable");
         let view = self.read_view(|v| (v.directory.clone(), v.objective_machines.is_some()));
         // A grant already holds the relay writer. Only its snapshot is available.
-        let store = (!view.as_ref().is_some_and(|(_, grant)| *grant))
-            .then_some(self.store.as_ref());
+        let store =
+            (!view.as_ref().is_some_and(|(_, grant)| *grant)).then_some(self.store.as_ref());
         let machines;
         let bindings = match &view {
             Some((directory, _)) => &directory.machines,
@@ -992,7 +992,8 @@ impl ObjHost for RelayHost {
     async fn deliver(&self, delivery: ObjDelivery) -> std::result::Result<(), RelayError> {
         let stage = async {
             let holders = self.mail_holders(&delivery.to).await?;
-            let payload = json!({"id":validation::new_id("msg_"),"delivery":delivery,"holders":holders});
+            let payload =
+                json!({"id":validation::new_id("msg_"),"delivery":delivery,"holders":holders});
             self.stage("deliver", &payload).await
         };
         stage.await.inspect_err(|_| {
@@ -1043,7 +1044,8 @@ impl ObjHost for RelayHost {
     async fn request(&self, request: ObjRequest) -> std::result::Result<String, RelayError> {
         let queued = self.check_request(&request).await?;
         let holders = if queued.request.obj.is_some() {
-            self.mail_holders(std::slice::from_ref(&queued.to.id)).await?
+            self.mail_holders(std::slice::from_ref(&queued.to.id))
+                .await?
         } else {
             HashMap::new()
         };
