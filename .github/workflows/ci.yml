@@ -259,7 +259,6 @@ jobs:
           bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/native.xml" \
             packages/conformance/src/broker \
             packages/conformance/src/objectives/{portable,native-send,review}.test.ts
-          bun test packages/conformance/src/objectives/provider-broker.test.ts -t 'side record without target'
 
       - name: Native provider conformance
         run: |
@@ -297,8 +296,8 @@ jobs:
           # A PR that adds or removes native provider cases must update
           # the pinned counts for the affected files and engines.
           PROVIDER_CASES = {
-              "provider-host.test.ts": {"rust": 16, "rust-turso": 16},
-              "provider-broker.test.ts": {"rust": 0, "rust-turso": 0},
+              "provider-host.test.ts": {"rust": 19, "rust-turso": 19},
+              "provider-broker.test.ts": {"rust": 1, "rust-turso": 1},
           }
           provider_cases = ET.parse(sys.argv[2]).findall(".//testcase")
           for engine in engines:
