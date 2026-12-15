@@ -4,11 +4,13 @@ use crate::engine::*;
 use crate::types::{ObjAccess, ObjCategory, ObjReviewDismissal, ObjReviewPolicy, ObjReviewerClass};
 use std::collections::HashMap;
 
+pub(super) const UNKNOWN_CONTROLLER: &str = "!unknown-controller";
+
 #[allow(dead_code)]
 pub(in crate::engine) enum ContributionChange<'a> {
     Create,
     Before(&'a ItemRow),
-    Requester(&'a str),
+    Request,
     Rebind,
 }
 
@@ -37,6 +39,22 @@ struct ReviewPage {
 
 pub(in crate::engine) fn lookup_error(_: RelayError) -> RelayError {
     err(ErrorCode::Unavailable, "review identities unavailable")
+}
+
+pub(super) async fn contribution_controller(
+    host: &dyn ReviewHost,
+    principal: &str,
+) -> Res<Option<String>> {
+    let controller = host
+        .contribution_controller(principal)
+        .await
+        .map_err(lookup_error)?;
+    if let Some(id) = &controller
+        && (js_trim(id).is_empty() || id.contains('\0'))
+    {
+        return Err(err(ErrorCode::Unavailable, "invalid review controller"));
+    }
+    Ok(controller)
 }
 
 fn verified_root(p: &ReviewPlacement) -> bool {
@@ -153,7 +171,7 @@ impl ReviewPage {
         item: &ItemRow,
         ids: &IndexSet<String>,
     ) -> Res<bool> {
-        if ids.contains(&candidate.controller) {
+        if ids.contains(UNKNOWN_CONTROLLER) || ids.contains(&candidate.controller) {
             return Ok(false);
         }
         if !candidate.agent {
@@ -325,31 +343,33 @@ impl Objectives {
             }
             return Ok(ids);
         };
-        let mut holders: Vec<Option<&str>> = Vec::new();
+        let mut holders = Vec::new();
         match change {
             ContributionChange::Before(before) => {
                 for (old, new) in [(&before.owner, &item.owner), (&before.agent, &item.agent)] {
                     if old != new {
-                        holders.extend([old.as_deref(), new.as_deref()]);
+                        holders.extend([(old.as_deref(), false), (new.as_deref(), true)]);
                     }
                 }
             }
             other => {
-                holders.extend([item.owner.as_deref(), item.agent.as_deref()]);
+                let create = matches!(other, ContributionChange::Create);
+                holders.push((item.owner.as_deref(), create));
+                holders.push((item.agent.as_deref(), create));
                 if !matches!(other, ContributionChange::Rebind) {
-                    holders.push(Some(&item.creator));
+                    holders.push((Some(item.creator.as_str()), create));
                 }
-                if let ContributionChange::Requester(requester) = other {
-                    holders.extend([item.last_agent.as_deref(), Some(requester)]);
+                if matches!(other, ContributionChange::Request) {
+                    holders.push((item.last_agent.as_deref(), false));
                 }
             }
         }
-        for principal in holders.into_iter().flatten() {
-            if let Some(controller) = host.controller(principal).await.map_err(lookup_error)? {
-                if js_trim(&controller).is_empty() || controller.contains('\0') {
-                    return Err(err(ErrorCode::Unavailable, "invalid review controller"));
-                }
+        for (principal, incoming) in holders {
+            let Some(principal) = principal else { continue };
+            if let Some(controller) = contribution_controller(host, principal).await? {
                 ids.insert(controller);
+            } else if incoming {
+                ids.insert(UNKNOWN_CONTROLLER.into());
             }
         }
         Ok(ids)

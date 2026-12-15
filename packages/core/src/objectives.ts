@@ -42,6 +42,7 @@ import {
   independentReviewer,
   type MaterialLink,
   NO_REVIEW,
+  UNKNOWN_CONTROLLER,
   requireApproval,
   reviewCandidate,
   reviewMaterial,
@@ -107,6 +108,7 @@ export interface ObjHost {
   resolve(input: string, caller?: ObjCaller): string | null
   /** Absent on hosts that do not serve independent review. */
   controller?(principal: string): string | null
+  contributionController?(principal: string): string | null
   verifiedRoot?(endpoint: string): boolean
   /** Changes with placement, retirement, authority or controller bindings. */
   identityRevision?(): number
@@ -669,8 +671,14 @@ function staleReview(): never {
   throw new RelayError("scope_refused", "Refresh the review before retrying", undefined, { reason: "review_stale" })
 }
 
-function ineligible(): never {
-  throw new RelayError("scope_refused", "Reviewer is ineligible", undefined, { reason: "review_ineligible" })
+const reviewRefusals = {
+  contributor: "A contributor to this item could not be identified, so it cannot be approved. Open a new item for this work.",
+  requester: "The requester could not be identified, so this request cannot be made.",
+  reviewer: "Reviewer is ineligible",
+}
+
+function ineligible(cause: keyof typeof reviewRefusals = "reviewer"): never {
+  throw new RelayError("scope_refused", reviewRefusals[cause], undefined, { reason: "review_ineligible" })
 }
 
 interface RecordRow {
@@ -2240,7 +2248,8 @@ export class Objectives {
       const latest = this.latestReview(item.id)
       const material = this.material(item)
       if ((latest?.id ?? null) !== p.if_review || material !== p.if_material) staleReview()
-      round = this.requestReview(ctx, space, item, this.reviewerInput(ctx, p.reviewer as string), latest, material, text) ?? ineligible()
+      const result = this.requestReview(ctx, space, item, this.reviewerInput(ctx, p.reviewer as string), latest, material, text)
+      round = typeof result === "string" ? ineligible(result) : result
     } else {
       const target = one<ReviewRow>(this.sql, "SELECT * FROM obj_reviews WHERE id = ? AND item = ?", p.review as string, item.id)
       if (!target) throw new RelayError("not_found", "no such review")
@@ -2278,11 +2287,15 @@ export class Objectives {
     latest: ReviewRow | undefined,
     material: string,
     note: string | null,
-  ): ReviewRow | null {
+  ): ReviewRow | keyof typeof reviewRefusals {
+    const prior = json<string[]>(item.review_contributors, [])
+    if (prior.includes(UNKNOWN_CONTROLLER)) return "contributor"
     const requester = ctx.caller.principal
-    const ids = addContributors(this.host, json(item.review_contributors, []), item, { requester })
+    const requesterController = (this.host.contributionController ?? this.host.controller)?.call(this.host, requester)
+    if (!requesterController) return "requester"
+    const ids = addContributors(this.host, prior, item, { requesterController })
     const controller = this.eligibleController(space, item, reviewer, ids)
-    if (!controller) return null
+    if (!controller) return "reviewer"
     if (outstanding(latest)) this.dismiss(ctx, space, item, latest, "replaced")
     this.saveContributors(item, ids)
     const now = this.host.now()
@@ -6518,9 +6531,10 @@ export class Objectives {
     const space = this.spaceById(item.space)!
     const reviewer = handbackReviewer(space.set.review, space.archived_at !== null, space.st, handback.from)
     if (!reviewer) return
-    if (!this.systemCaller(ctx) && this.requestReview(ctx, space, item, reviewer, this.latestReview(item.id), this.material(item), null)) return
+    const result = this.systemCaller(ctx) ? "reviewer" : this.requestReview(ctx, space, item, reviewer, this.latestReview(item.id), this.material(item), null)
+    if (typeof result !== "string") return
     const { comment, clientId } = handback
-    const body = handbackNotice(comment.body as string, BODY_BYTES)
+    const body = handbackNotice(comment.body as string, BODY_BYTES, result === "contributor" ? reviewRefusals.contributor : "A reviewer must be named.")
     this.sql.all("UPDATE obj_comments SET body = ? WHERE id = ?", body, comment.id as string)
     comment.body = body
     if (typeof clientId === "string")

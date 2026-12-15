@@ -686,6 +686,14 @@ export class RelayHub {
         )
       },
       objLimits: Object.fromEntries(Object.keys(OBJ_LIMITS).map((key) => [key, this.limits[key as keyof ObjLimits]])) as Partial<ObjLimits>,
+      objTombstone: (machine) => one<{ actor: string | null }>(this.deps.sql, "SELECT actor_id AS actor FROM machine_tombstones WHERE name = ?", machine),
+      objDirectClaim: (machine, endpoint) => {
+        for (const { conn } of [...this.deps.sockets(), ...this.transient]) {
+          if (conn.role !== "client" || conn.endpoint !== endpoint || conn.machine !== machine || this.gone.has(conn.id)) continue
+          if (conn.grant.expiresAt > this.now() && this.currentBinding(conn)) return { actor: conn.grant.actorId }
+        }
+        return undefined
+      },
       objBinder: (machine) => {
         const bound = this.boundBy(machine)
         return bound && { actor: bound.actor_id ?? null }
@@ -2679,28 +2687,27 @@ export class RelayHub {
     return { principal, kind: "member", steward: effective === "owner" || effective === "admin", ...(readOnly ? { readOnly: true } : {}) }
   }
 
+  private currentBinding({ grant, role, machine, grantBinding }: HubConn): boolean {
+    return !!one(
+      this.deps.sql,
+      `SELECT 1 FROM machines WHERE name = ? AND token_id = ? AND actor_id IS ? AND user_id IS ?
+      AND (? IS NULL OR grant_binding = ?) AND (? <> 'bridge' OR kind = 'bridge')`,
+      machine,
+      grant.tokenId,
+      grant.actorId,
+      grant.userId,
+      grantBinding ?? null,
+      grantBinding ?? null,
+      role,
+    )
+  }
+
   private checkBinding(socket: HubSocket, expiry = true): void {
-    const { id, grant, role, machine, grantBinding } = socket.conn
-    const { tokenId, actorId, userId, expiresAt } = grant
+    const { id, grant, role } = socket.conn
     if (this.gone.has(id) || role === "new") throw new RelayError("unauthorized", "connection ended")
     if (role === "bridge" && !this.deps.sockets().some((s) => s.conn.id === id)) throw new RelayError("unauthorized", "the bridge was replaced")
-    if (
-      this.boundMachine(socket.conn) &&
-      !one(
-        this.deps.sql,
-        `SELECT 1 FROM machines WHERE name = ? AND token_id = ? AND actor_id IS ? AND user_id IS ?
-      AND (? IS NULL OR grant_binding = ?) AND (? <> 'bridge' OR kind = 'bridge')`,
-        machine,
-        tokenId,
-        actorId,
-        userId,
-        grantBinding ?? null,
-        grantBinding ?? null,
-        role,
-      )
-    )
-      throw new RelayError("unauthorized", "the machine binding changed")
-    if (expiry && expiresAt <= this.now()) {
+    if (this.boundMachine(socket.conn) && !this.currentBinding(socket.conn)) throw new RelayError("unauthorized", "the machine binding changed")
+    if (expiry && grant.expiresAt <= this.now()) {
       this.kick(socket, GRANT_EXPIRED, 4001)
       throw new RelayError("unavailable", GRANT_EXPIRED)
     }
@@ -4454,15 +4461,17 @@ export class RelayHub {
   /** drops the tombstones past their age with nothing queued for their machine, and retires the rows and xinbox of each name still unbound */
   private forgetTombstones(now: number): void {
     const forgotten = this.relay.identityTransaction(() => {
-      const names = this.deps.sql.all<{ name: string }>(
-        `DELETE FROM machine_tombstones WHERE at <= ? AND NOT EXISTS (SELECT 1 FROM deliveries d JOIN endpoints e ON e.id = d.endpoint
-         WHERE e.remote >= machine_tombstones.name || '/' AND e.remote < machine_tombstones.name || '0' AND d.acked_at IS NULL AND d.expires_at > ?)
-         RETURNING name`,
-        now - (LIMITS.ttlMaxS + LIMITS.purgeAfterS) * 1000,
-        now,
-      )
-      const unbound = names.map((row) => row.name).filter((name) => !one(this.deps.sql, `SELECT 1 FROM machines WHERE name = ?`, name))
+      const names = this.deps.sql
+        .all<{ name: string }>(
+          `SELECT name FROM machine_tombstones WHERE at <= ? AND NOT EXISTS (SELECT 1 FROM deliveries d JOIN endpoints e ON e.id = d.endpoint
+           WHERE e.remote >= machine_tombstones.name || '/' AND e.remote < machine_tombstones.name || '0' AND d.acked_at IS NULL AND d.expires_at > ?)`,
+          now - (LIMITS.ttlMaxS + LIMITS.purgeAfterS) * 1000,
+          now,
+        )
+        .map((row) => row.name)
+      const unbound = names.filter((name) => !one(this.deps.sql, `SELECT 1 FROM machines WHERE name = ?`, name))
       for (const name of unbound) this.relay.record("machine_forget", null, name, { machine: name, endpoints: this.relay.dropMachine(name, { queue: true }) })
+      if (names.length) this.deps.sql.all("DELETE FROM machine_tombstones WHERE name IN (SELECT value FROM json_each(?))", JSON.stringify(names))
       return unbound
     })
     for (const name of forgotten) this.toBridges(name, { machine: name, endpoints: [], full: true, released: true })

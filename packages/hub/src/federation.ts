@@ -3,6 +3,7 @@ import {
   type ObjCaller,
   type ObjEndpointState,
   type ObjLimits,
+  type ObjHost,
   type ObjPrincipalView,
   type Admission,
   ACCOUNT_HANDLE,
@@ -123,6 +124,8 @@ export interface FederatedOptions extends CoreOptions {
   reviews?: boolean
   /** on an objectives hub: the member who bound a machine (`actor` null for a personal account's owner), undefined for no binding */
   objBinder?: (machine: string) => { actor: string | null } | undefined
+  objTombstone?: (machine: string) => { actor: string | null } | undefined
+  objDirectClaim?: (machine: string, endpoint: string) => { actor: string | null } | undefined
   objChatLinked?: (machine: string, binding: string, link: string) => boolean
   /** on an objectives hub: its objectives limits over the defaults */
   objLimits?: Partial<ObjLimits>
@@ -398,6 +401,8 @@ export class FederatedCore extends RelayCore {
     this.reviewGuards = options.reviews !== false
     this.reviewReady = !!options.transaction && !!options.objBinder && this.reviewGuards
     this.objBinder = options.objBinder ?? (() => undefined)
+    this.objTombstone = options.objTombstone
+    this.objDirectClaim = options.objDirectClaim
     this.objChatLinked = options.objChatLinked
     this.objLimitsSet = options.objLimits ?? {}
   }
@@ -413,6 +418,8 @@ export class FederatedCore extends RelayCore {
   private readonly reviewReady: boolean
   private readonly authoritativeDirectory: boolean
   private readonly objBinder: (machine: string) => { actor: string | null } | undefined
+  private readonly objTombstone: FederatedOptions["objTombstone"]
+  private readonly objDirectClaim: FederatedOptions["objDirectClaim"]
   private readonly objChatLinked: FederatedOptions["objChatLinked"]
 
   protected override objHome(): string {
@@ -442,7 +449,10 @@ export class FederatedCore extends RelayCore {
   }
 
   private binder(machine: string): string | null {
-    const bound = this.objBinder(machine)
+    return this.boundMember(this.objBinder(machine))
+  }
+
+  private boundMember(bound: { actor: string | null } | undefined): string | null {
     if (!bound) return null
     if (bound.actor !== null) return bound.actor === "0" ? null : `mb_${bound.actor}`
     return this.memberRole("mb_0") === "owner" ? "mb_0" : null
@@ -452,12 +462,36 @@ export class FederatedCore extends RelayCore {
     if (!this.objHub) return super.objController(id)
     if (id.startsWith("mb_")) return this.memberRow(id) ? id : null
     const row = this.byId(id) as FederatedRow | undefined
-    if (!row || row.kind === "system") return null
-    if (!row.remote) return row.handle.startsWith(GONE_PREFIX) ? (row.obj_controller ?? null) : null
-    if (isForeign(row.remote)) return null
+    if (!row?.remote || row.kind === "system" || isForeign(row.remote)) return null
     const binder = this.binder(machinePart(row.remote))
     if (row.auth === "account+bridge" && row.token_hash === null) return binder
     return row.token_hash && row.auth === "account" && row.obj_controller === binder ? binder : null
+  }
+
+  protected override objHost(): ObjHost {
+    const host = super.objHost()
+    if (this.objHub) host.contributionController = (id) => this.contributionController(id)
+    return host
+  }
+
+  private contributionController(id: string): string | null {
+    const live = this.objController(id)
+    if (live || id.startsWith("mb_")) return live
+    const row = this.byId(id) as FederatedRow | undefined
+    if (!row || row.kind === "system") return null
+    if (!row.remote && row.handle.startsWith(GONE_PREFIX)) return row.obj_controller ?? null
+    if (row.remote && isForeign(row.remote)) {
+      const account = foreignOf(row.remote)
+      if (row.auth !== "contact" || !ACCOUNT_HANDLE.test(account) || this.isLocalUser(account)) return null
+      const proxy = row.kind === "human" ? row.remote === `@${account}/me` : this.foreignAccount(row.remote.slice(1))
+      return proxy ? `foreign:${account}` : null
+    }
+    if (row.kind !== "agent") return null
+    if (row.obj_controller) return row.obj_controller
+    if (!row.remote) return null
+    const machine = machinePart(row.remote)
+    if (row.auth === "account+bridge" && row.token_hash === null) return this.boundMember(this.objTombstone?.(machine))
+    return this.boundMember(this.objDirectClaim?.(machine, id))
   }
 
   private replacing: Set<string> | null = null
@@ -3054,7 +3088,7 @@ export class FederatedCore extends RelayCore {
   }
 
   private rememberController(id: string): void {
-    const controller = this.objController(id)
+    const controller = this.contributionController(id)
     if (controller) this.sql.all("UPDATE endpoints SET obj_controller = ? WHERE id = ?", controller, id)
   }
 

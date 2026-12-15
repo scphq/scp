@@ -6,7 +6,7 @@ mod support;
 use count::Counting;
 use scp_objectives::{
     engine::{Dialect, ObjSql, Row, new_id, schema, sql},
-    store::SqliteObjStore,
+    store::{PostgresObjStore, SqliteObjStore},
 };
 use serde_json::{Value, json};
 use std::{
@@ -165,6 +165,77 @@ async fn approve(w: &World, round: &Value) {
         )
         .await;
     assert_eq!(result["review"]["state"], "approved");
+}
+
+#[tokio::test]
+async fn p16_retained_after_reopen() {
+    let fixture = Fixture::new(&[]);
+    let pool = support::pg_pool().await;
+    let open = || async {
+        match &pool {
+            Some(pool) => Arc::new(PostgresObjStore::from_pool(pool.clone())) as Arc<dyn ObjSql>,
+            None => fixture.open().await,
+        }
+    };
+    let first = World::with_reviews(open().await, true).await;
+    first.member("mb_worker");
+    first.agent("ep_worker");
+    first
+        .state
+        .lock()
+        .unwrap()
+        .controllers
+        .insert("ep_worker".into(), Some("mb_worker".into()));
+    space(&first, "scp", true).await;
+    let item = issue(&first, "scp").await;
+    let assign = |item: &str| json!({"item":item,"set":{"agent":"ep_worker"}});
+    ok(&first, "obj_update", assign(&item)).await;
+    approve(&first, &request(&first, &item).await).await;
+    rows(
+        first.obj.sql(),
+        "CREATE TABLE test_claimants (agent TEXT PRIMARY KEY, claimant TEXT NOT NULL)",
+    )
+    .await;
+    rows(
+        first.obj.sql(),
+        "INSERT INTO test_claimants VALUES ('ep_worker', 'mb_worker')",
+    )
+    .await;
+    drop(first);
+
+    let w = World::with_reviews(open().await, true).await;
+    let sql = w.obj.sql();
+    let proof = one(sql, "SELECT agent, claimant FROM test_claimants").await;
+    let worker = proof.str("agent").unwrap();
+    let claimant = proof.str("claimant").unwrap();
+    w.agent(&worker);
+    w.member(&claimant);
+    w.member("mb_peer");
+    w.state.lock().unwrap().retained.insert(worker, claimant);
+    assert_eq!(
+        one(sql, "SELECT review_contributors FROM obj_items")
+            .await
+            .str("review_contributors")
+            .unwrap(),
+        r#"["ep_human","mb_worker"]"#
+    );
+    let done = ok(
+        &w,
+        "obj_update",
+        json!({"item":item,"set":{"state":"done"}}),
+    )
+    .await;
+    assert_eq!(done["state"], "done");
+
+    let fresh = issue(&w, "scp").await;
+    ok(&w, "obj_update", assign(&fresh)).await;
+    let params = pins(&w, &fresh, "mb_worker").await;
+    let err = w
+        .call(&human(), "obj_review_request", params)
+        .await
+        .unwrap_err();
+    assert_eq!(err.message, "Reviewer is ineligible");
+    approve(&w, &request(&w, &fresh).await).await;
 }
 
 async fn fenced(w: &World, method: &str, params: Value) {
