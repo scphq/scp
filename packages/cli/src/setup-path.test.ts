@@ -39,7 +39,6 @@ test.skipIf(process.platform !== "win32")("finds a Windows executable without it
 
     const found = whichOnPath("claude", {
       PATH: root,
-      PATHEXT: ".EXE",
     })
 
     expect(found?.toLowerCase()).toBe(target.toLowerCase())
@@ -47,6 +46,7 @@ test.skipIf(process.platform !== "win32")("finds a Windows executable without it
     rmSync(root, { recursive: true, force: true })
   }
 })
+
 test("returns undefined when PATH is missing or empty", () => {
   expect(whichOnPath("claude", {})).toBeUndefined()
   expect(whichOnPath("claude", { PATH: "" })).toBeUndefined()
