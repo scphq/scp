@@ -259,6 +259,7 @@ jobs:
           bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/native.xml" \
             packages/conformance/src/broker \
             packages/conformance/src/objectives/{portable,native-send,review}.test.ts
+          bun test packages/conformance/src/objectives/provider-broker.test.ts -t 'side record without target'
 
       - name: Native provider conformance
         run: |

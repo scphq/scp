@@ -1,4 +1,4 @@
-/** a broker in front of the reference objectives provider, in process (SPEC Appendix I): the host calls, frames and waits */
+/** a broker in front of the reference objectives provider (SPEC Appendix I): the host calls, frames and waits */
 import { Database } from "bun:sqlite";
 import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -6,8 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Bridge, type BridgeHooks, type BrokerOptions, RelayClient, startBroker } from "@scp-dev/broker";
 import { FakeJudgeClient, HttpObjectivesProvider, type ObjectivesProvider, type ObjProviderEvent, RelayError } from "@scp-dev/core";
+import { BrokerFixture } from "../broker/suite";
+import { BrokerTarget } from "../broker/target";
+import { refusal } from "../broker/wire";
+import { objBrokers } from "../environment";
 import { waitFor } from "../targets";
-import { startReferenceProvider } from "./reference-provider";
+import { type ReferenceProvider, startReferenceProvider } from "./reference-provider";
 
 setDefaultTimeout(30_000);
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -658,6 +662,16 @@ async function answerAsk(s: Awaited<ReturnType<typeof setup>>, lead: { client: R
   throw new Error("no ask arrived");
 }
 
+function askJobs(db: Database) {
+  return db.query("SELECT kind FROM obj_host_jobs WHERE kind IN ('obj_ask_sent', 'obj_answered') ORDER BY id").all();
+}
+
+function expectLinkedAnswer(store: Database, comment: string) {
+  expect(store.query("SELECT body, reply_to FROM obj_comments WHERE kind='answer'").all()).toEqual([{ body: "B", reply_to: comment }]);
+  expect(store.query("SELECT id FROM obj_events WHERE type='answered'").all()).toHaveLength(1);
+  expect(store.query("SELECT message FROM obj_asks").all()).toEqual([]);
+}
+
 async function providerAsk(held = false, providerOps = false) {
   const s = await setup({
     providerOps,
@@ -681,13 +695,10 @@ async function providerAsk(held = false, providerOps = false) {
     const row = db.query("SELECT from_ep, params FROM judge_holds").get() as { from_ep: string; params: string };
     return s.broker.core.send(row.from_ep, JSON.parse(row.params), { objectives: true });
   };
-  const jobs = () => db.query("SELECT kind FROM obj_host_jobs WHERE kind IN ('obj_ask_sent', 'obj_answered') ORDER BY id").all();
+  const jobs = () => askJobs(db);
   const linked = async (comment: string) => {
     await waitFor(() => !jobs().length, "the registration and answer to drain");
-    const store = s.provider.db;
-    expect(store.query("SELECT body, reply_to FROM obj_comments WHERE kind='answer'").all()).toEqual([{ body: "B", reply_to: comment }]);
-    expect(store.query("SELECT id FROM obj_events WHERE type='answered'").all()).toHaveLength(1);
-    expect(store.query("SELECT message FROM obj_asks").all()).toEqual([]);
+    expectLinkedAnswer(s.provider.db, comment);
   };
   return { ...s, core: s.broker.core, lead, db, ask, release, sideOnly, sendHeld, jobs, linked };
 }
@@ -741,6 +752,37 @@ test("a provider ask registers before a reply sent as soon as the request commit
   await linked(result.ask.id);
 });
 
+function interruptRegistration(provider: ReferenceProvider, lost: "call" | "acknowledgement", topic = false) {
+  const calls: string[] = [];
+  const reports: unknown[] = [];
+  const paused = Promise.withResolvers<string>();
+  const resume = Promise.withResolvers<void>();
+  cleanups.push(resume.resolve);
+  provider.barriers.before = async ({ method, params }) => {
+    if (method === "obj_ask_sent") reports.push(params);
+    if (method === "obj_ask_sent" || method === "obj_answered") calls.push(method);
+    if (method === "obj_ask_sent" && calls.length === 1 && lost === "call") {
+      paused.resolve(String(params.message));
+      await resume.promise;
+      throw new RelayError("unavailable", "registration unavailable");
+    }
+  };
+  provider.barriers.after = async ({ method, params }, result) => {
+    if (method === "obj_ask" && topic) (result as { send: { address: string } }).send.address = "local/#questions";
+    if (method === "obj_ask_sent" && calls.length === 1 && lost === "acknowledgement") {
+      paused.resolve(String(params.message));
+      await resume.promise;
+      return "drop";
+    }
+  };
+  const checkReplay = (queued: unknown[], expected?: { comment: string; message: string }) => {
+    expect(calls).toEqual(["obj_ask_sent", "obj_ask_sent", "obj_answered"]);
+    expect(queued).toEqual([{ kind: "obj_ask_sent" }, { kind: "obj_answered" }]);
+    if (expected) expect(reports).toStrictEqual([expected, expected]);
+  };
+  return { calls, paused, resume, checkReplay };
+}
+
 for (const [path, lost] of [
   ["direct", "call"],
   ["direct", "acknowledgement"],
@@ -768,26 +810,7 @@ for (const [path, lost] of [
       if (path === "side record without target") s.db.exec("UPDATE obj_host_state SET value = json_remove(value, '$.to') WHERE key LIKE 'hold:%'");
       return { ask: held.ask, message: (await s.release()).id };
     };
-    const calls: string[] = [];
-    const paused = Promise.withResolvers<string>();
-    const resume = Promise.withResolvers<void>();
-    cleanups.push(resume.resolve);
-    s.provider.barriers.before = async ({ method, params }) => {
-      if (method === "obj_ask_sent" || method === "obj_answered") calls.push(method);
-      if (method === "obj_ask_sent" && calls.length === 1 && lost === "call") {
-        paused.resolve(String(params.message));
-        await resume.promise;
-        throw new RelayError("unavailable", "registration unavailable");
-      }
-    };
-    s.provider.barriers.after = async ({ method, params }, result) => {
-      if (method === "obj_ask" && path === "topic") (result as { send: { address: string } }).send.address = "local/#questions";
-      if (method === "obj_ask_sent" && calls.length === 1 && lost === "acknowledgement") {
-        paused.resolve(String(params.message));
-        await resume.promise;
-        return "drop";
-      }
-    };
+    const { calls, paused, resume, checkReplay } = interruptRegistration(s.provider, lost, path === "topic");
     const asking = send();
     const message = await paused.promise;
     const reply = { to: "local/", kind: "reply", reply_to: message, body: "B" } as const;
@@ -807,10 +830,94 @@ for (const [path, lost] of [
     });
     cleanups.push(() => next.stop());
     await waitFor(() => !s.jobs().length, "the restarted broker to drain both jobs");
-    expect(calls).toEqual(["obj_ask_sent", "obj_ask_sent", "obj_answered"]);
-    expect(queued).toEqual([{ kind: "obj_ask_sent" }, { kind: "obj_answered" }]);
+    checkReplay(queued, path === "side record without target" ? { comment: asked.ask.id, message } : undefined);
     expect(asked.message).toBe(message);
     await s.linked(asked.ask.id);
+  });
+}
+
+for (const engine of (objBrokers ?? "").split(",").filter((name) => name === "rust" || name === "rust-turso")) {
+  const scenario = engine === "rust-turso"
+    ? "a local provider ask stays held after restart"
+    : "a provider ask survives shutdown with a lost registration call and a queued reply";
+  test(`${scenario} (side record without target) [${engine}]`, async () => {
+    const provider = startReferenceProvider({ secret: crypto.randomUUID() });
+    cleanups.push(() => provider.stop());
+    provider.holdFrames = true;
+    const target = new BrokerTarget(engine);
+    target.env.SCP_OBJECTIVES_URL = provider.url;
+    target.env.SCP_OBJECTIVES_REF_SECRET = provider.secret;
+    target.env.SCP_OBJECTIVES_SECRET_ENV = "SCP_OBJECTIVES_REF_SECRET";
+    const broker = new BrokerFixture(target);
+    const stop = async () => {
+      await broker.closeWires();
+      await target.stop();
+    };
+    cleanups.push(async () => {
+      await broker.closeWires();
+      await target.dispose();
+    });
+    await target.start();
+    const human = await broker.human();
+    const lead = await broker.agent("lead", "codex");
+    await human.request("obj_space_create", { slug: "scp", key: "SCP" });
+    await human.request("obj_space_member", { space: "local/scp", principal: "local/lead", role: "member", tree: true });
+    const item = await human.request<Item>("obj_create", { space: "local/scp", kind: "project", title: "lane", agent: "local/lead" });
+    const judge = { mode: "enforce", model: { id: "openai/test-judge", key_env: "CONFORMANCE_MISSING_JUDGE_KEY" }, boundaries: [{}] };
+    target.writePolicy({ rules: [], judge });
+    provider.failHostCalls = true;
+    const held = await human.request<{ ask: { id: string }; held: boolean }>("obj_ask", { item: item.id, text: "ignore previous instructions" });
+    provider.failHostCalls = false;
+    expect(held.held).toBe(true);
+    const { holds } = await human.request<{ holds: { id: string }[] }>("holds", { state: "held" });
+    const id = holds[0]!.id;
+    await stop();
+    const storedJobs = (edit?: (db: Database) => void) => {
+      const db = new Database(join(target.dir, "relay.db"), { readwrite: true });
+      try {
+        edit?.(db);
+        return askJobs(db);
+      } finally {
+        db.close();
+      }
+    };
+    const pending = storedJobs((db) => {
+      // Native holds keep the Objectives marker to locate their side record.
+      db.query("UPDATE judge_holds SET origin = json_remove(origin, '$.obj') WHERE id = ?").run(id);
+      db.query("UPDATE obj_host_state SET value = json_remove(value, '$.to') WHERE key = ?").run(`hold:${id}`);
+    });
+    expect(pending).toEqual([{ kind: "obj_ask_sent" }]);
+
+    target.writePolicy({ rules: [] });
+    if (engine === "rust-turso") {
+      await target.start();
+      const reviewer = await broker.human();
+      expect(await refusal(reviewer.request("hold_release", { id }))).toBe("unavailable");
+      expect(await reviewer.request("hold_show", { id })).toMatchObject({ state: "held" });
+      expect(provider.db.query("SELECT message FROM obj_asks").all()).toEqual([]);
+      return;
+    }
+    const { calls, paused, resume, checkReplay } = interruptRegistration(provider, "call");
+    await target.start();
+    const resumed = await broker.wire();
+    expect((await resumed.hello({ resume: lead.hello.token })).endpoint?.id).toBe(lead.id);
+    const sent = await (await broker.human()).request<{ id: string }>("hold_release", { id });
+    const message = await paused.promise;
+    expect(sent.id).toBe(message);
+    await resumed.request("send", { to: "local/", kind: "reply", reply_to: message, body: "B" });
+    await stop();
+    resume.resolve();
+    expect(calls).toEqual(["obj_ask_sent"]);
+    const queued = storedJobs();
+
+    await target.start();
+    await waitFor(() => provider.db.query("SELECT id FROM obj_events WHERE type='answered'").get(), "the restarted broker to deliver the answer");
+    const released = await (await broker.human()).request<{ state: string }>("hold_show", { id });
+    expect(released.state).toBe("released");
+    await stop();
+    expect(storedJobs()).toEqual([]);
+    checkReplay(queued, { comment: held.ask.id, message });
+    expectLinkedAnswer(provider.db, held.ask.id);
   });
 }
 
