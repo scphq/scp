@@ -980,7 +980,7 @@ mod tests {
     fn summary_reports_missed_hook_replies() {
         let snapshot =
             Json::from(&serde_json::json!({"broker": {"hooks": {"late": 3, "abandoned": 1}}}));
-        let (lines, _) = summary(&snapshot, &Value::Null, false);
+        let (lines, _) = summary(&snapshot, &Value::Null, false, HookAdvice::Review);
         assert_eq!(lines[0], "hooks: 3 answered late, 1 abandoned since start");
     }
 

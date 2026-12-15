@@ -276,6 +276,7 @@ function fleetGoldens(): string {
       { snapshot: { endpoints: FLEET, activity: [] }, me: ME, all: true },
       { snapshot: { endpoints: [human], activity: [] }, me: human, all: false },
       { snapshot: { endpoints: HOOKS, activity: [] }, me: null, all: false },
+      { snapshot: { endpoints: HOOKS, activity: [], broker: { hooks: { late: 3, abandoned: 1 } } }, me: null, all: false },
       { snapshot: { endpoints: FLEET, activity: [] }, me: { ...ME, title: 'say "hi"', harness: null }, all: false },
       { snapshot: { endpoints: [], activity: [], broker: { hooks: { late: 3, abandoned: 1 } } }, me: null, all: false },
       { snapshot: { endpoints: [], activity: [], broker: { hooks: { late: 0, abandoned: 0 } } }, me: null, all: false },
