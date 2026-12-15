@@ -8,6 +8,7 @@ import { type BrokerWire, refusal, type View } from "./wire";
 
 type Message = { id: string; seq: number; thread: string; hop: number; body: { text: string }; from: { address: string; claims: Record<string, unknown> } };
 type Page = { messages: Message[]; next: number };
+type Push = { messages: Message[]; offered: number[]; hold: string };
 type Sent = { id: string; thread: string; hop: number; deliveries: { address: string; seq: number }[] };
 
 async function poll<T>(peer: BrokerWire, recipient: BrokerWire, address: string, method: string, params = {}) {
@@ -63,7 +64,7 @@ brokerSuite("broker delivery", (start) => {
     expect(ended.deliveries[0]).not.toHaveProperty("wake");
   });
 
-  test("a held stop can show a worker result, but unrelated mail alone cannot release it", async () => {
+  async function stopSetup() {
     const broker = await start();
     const claim = { process: `pid:${process.pid}:conformance`, session: "main" };
     const root = await broker.agent("root", "claude-code", {}, claim);
@@ -73,19 +74,45 @@ brokerSuite("broker delivery", (start) => {
       return broker.agent(name, "codex", {}, { grant: token, session: name });
     };
     const worker = await spawn("worker");
-    const second = await spawn("second");
     const peer = await broker.agent("peer");
+    return { root, hook, worker, spawn, peer };
+  }
+
+  test("a held stop can show other mail with the next worker result", async () => {
+    const { root, hook, worker, spawn, peer } = await stopSetup();
+    const second = await spawn("second");
     await hook.request("event", { kind: "stop" });
     const { result } = await poll<Page>(peer, hook, root.address, "stop_wait");
-    expect(await peer.request("send", { to: "root", body: "other" })).toMatchObject({ deliveries: [{ reach: "prompt" }] });
+    const other = await peer.request<Sent>("send", { to: "root", body: "other" });
+    const large = await peer.request<Sent>("send", { to: "root", body: "x".repeat(20480) });
     const sent = await worker.request<Sent>("send", { to: "root", body: "result" });
     const gathered = await peer.request<Sent>("send", { to: "root", body: "during gathering" });
     await second.request("send", { to: "root", body: "second" });
     expect((await result).messages.map((m) => m.body.text)).toEqual(["result", "second", "other", "during gathering"]);
+    expect(other.deliveries[0]).not.toHaveProperty("reach");
+    expect(large.deliveries[0]).toMatchObject({ reach: "prompt" });
     expect(sent.deliveries[0]).not.toHaveProperty("reach");
     expect(gathered.deliveries[0]).not.toHaveProperty("reach");
     expect(await worker.request("send", { to: "root", body: "later" })).toMatchObject({ deliveries: [{ reach: "prompt" }] });
   });
+
+  for (const method of ["stop_wait", "push_now"]) {
+    test(`a ${method} push continues the hook turn until the next stop`, async () => {
+      const { root, hook, worker, peer } = await stopSetup();
+      await hook.request("event", { kind: "stop" });
+      const waiting = method === "stop_wait" ? await poll<Push>(peer, hook, root.address, "stop_wait") : undefined;
+      const sent = await worker.request<Sent>("send", { to: "root", body: "result" });
+      const push = waiting ? await waiting.result : await hook.request<Push>("inject", { stop: true, push_now: true });
+      expect(push.messages[0]?.id).toBe(sent.id);
+      if (waiting) {
+        expect(await hook.request("injected", { seqs: push.offered, read: push.offered, hold: push.hold, push: true })).toMatchObject({ pushed: true });
+      }
+      const next = await peer.request<Sent>("send", { to: "root", body: "continued" });
+      expect(next.deliveries[0]).not.toHaveProperty("reach");
+      await hook.request("event", { kind: "stop" });
+      expect(await peer.request("send", { to: "root", body: "later" })).toMatchObject({ deliveries: [{ reach: "prompt" }] });
+    });
+  }
 
   test("a waiting inject shows mail before the next prompt", async () => {
     const broker = await start();
@@ -520,21 +547,28 @@ brokerSuite("broker delivery", (start) => {
 brokerSuite(
   "broker delivery with a reference waker",
   (start) => {
-    test("hibernation can wake unless the provider declined this sender", async () => {
-      const command = ["sh", "-c", `cat >/dev/null; printf '{"declined":"budget"}'; exit 77`];
-      const broker = await start({ files: { "config/scp/wakers.json": JSON.stringify({ vm: { command, timeout_s: 2 } }) } });
-      const lane = await broker.agent("lane");
-      const peer = await broker.agent("peer");
-      const other = await broker.agent("other");
-      await lane.request("hibernate", { wake: "vm" });
-      const send = async (from: BrokerWire) => (await from.request<Sent>("send", { to: "lane", body: "check" })).deliveries[0];
-      const first = await send(peer);
-      expect(first).toMatchObject({ state: "running", hibernated: true, wake: "hook:vm" });
-      expect(first).not.toHaveProperty("reach");
-      await waitFor(async () => (await lane.request("whoami")).wake_declined, "provider declined");
-      expect(await send(peer)).toMatchObject({ state: "running", wake: "declined", reach: "prompt" });
-      expect(await send(other)).not.toHaveProperty("reach");
-    });
+    for (const state of ["working", "done"]) {
+      test(`a hibernated ${state} recipient can wake unless the provider declined this sender`, async () => {
+        const command = ["sh", "-c", `cat >/dev/null; printf '{"declined":"budget"}'; exit 77`];
+        const broker = await start({ files: { "config/scp/wakers.json": JSON.stringify({ vm: { command, timeout_s: 2 } }) } });
+        const lane = await broker.agent("lane");
+        const peer = await broker.agent("peer");
+        const other = await broker.agent("other");
+        await lane.request("status", { state });
+        await lane.request("hibernate", { wake: "vm" });
+        const send = async (from: BrokerWire) => (await from.request<Sent>("send", { to: "lane", body: "check" })).deliveries[0];
+        const first = await send(peer);
+        expect(first).toMatchObject({ state: "running", hibernated: true, wake: "hook:vm" });
+        expect(first).not.toHaveProperty("reach");
+        await waitFor(async () => (await lane.request("whoami")).wake_declined, "provider declined");
+        const declined = state === "done" ? { state: "ended" } : { state: "running", reach: "prompt" };
+        expect(await send(peer)).toMatchObject({ ...declined, wake: "declined" });
+        const retry = await send(other);
+        expect(retry).toMatchObject({ state: "running", wake: "declined" });
+        if (state === "done") expect(retry).toHaveProperty("idle", true);
+        expect(retry).not.toHaveProperty("reach");
+      });
+    }
   },
   { referenceWakers: true },
 );

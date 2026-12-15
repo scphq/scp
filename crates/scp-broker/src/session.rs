@@ -579,6 +579,15 @@ impl Core {
 
     /// whether a caller acts for the harness process holding the endpoint; a hook of a dead holder's successor takes it over
     pub async fn holds(&self, row: &Row, hook: &HookOf) -> Result<bool, RpcError> {
+        self.check_holder(row, hook, false).await
+    }
+
+    pub(crate) async fn check_holder(
+        &self,
+        row: &Row,
+        hook: &HookOf,
+        preview: bool,
+    ) -> Result<bool, RpcError> {
         let Some(held) = text(row, "process").filter(|_| hook.transient) else {
             return Ok(true);
         };
@@ -598,6 +607,9 @@ impl Core {
         };
         if self.procs.alive(&format!("pid:{pid}")).await {
             return Ok(false);
+        }
+        if preview {
+            return Ok(true);
         }
         self.store
             .all(
@@ -945,14 +957,6 @@ impl Core {
             let hold = self.hold_seqs(&offered, now, None).await?;
             self.received(endpoint, &shown, now).await?;
             let block = forced || !nudge.is_empty() || !late.is_empty();
-            if block && hook.transient {
-                self.store
-                    .all(
-                        "UPDATE endpoints SET hook_turn = ? WHERE id = ?",
-                        &[SqlValue::Int(now), id()],
-                    )
-                    .await?;
-            }
             let mut out = json!({"messages":[],"offered":offered,"hold":hold,"more":0,"unread":unread,"block":block,"forced":forced});
             if flag(params, "push_now") && !block && from_workers > 0 {
                 let push = self.stop_wait(conn, &Map::new(), false).await?;
@@ -964,6 +968,15 @@ impl Core {
                         push["more"].as_i64().unwrap_or(0) + push["others"].as_i64().unwrap_or(0)
                     );
                 }
+            }
+            let pushed = out["messages"].as_array().is_some_and(|v| !v.is_empty());
+            if hook.transient && (block || pushed) {
+                self.store
+                    .all(
+                        "UPDATE endpoints SET hook_turn = ? WHERE id = ?",
+                        &[SqlValue::Int(now), id()],
+                    )
+                    .await?;
             }
             let object = out.as_object_mut().ok_or_else(RpcError::internal)?;
             if total > nudge.len() as i64 {

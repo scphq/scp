@@ -294,7 +294,7 @@ export interface EndpointRow {
   session_key: string | null
   process_key: string | null
   hook_seen: number | null
-  /** Last prompt or tool hook in the current turn. A transient claim alone refreshes hook_seen. */
+  /** Last hook signal that the turn is active. A transient session claim alone refreshes hook_seen. */
   hook_turn: number | null
   hook_ended: number | null
   process: string | null
@@ -5105,9 +5105,9 @@ export class RelayCore {
         const hibernated = view.presence === "hibernated"
         const queued = view.presence === "offline" || hibernated
         const offline = view.presence === "offline" && now - Math.max(recipient.last_seen ?? 0, recipient.hook_seen ?? 0) >= ASK_ENDED_GRACE_MS
-        const state = this.reach(sender, recipient, offline, now)
-        const woken = state === "running" && recipient.status_state === "done"
         const declined = recipient.wake_declined !== null && recipient.declined_from === from
+        const state = this.reach(sender, recipient, offline, declined, now)
+        const woken = state === "running" && recipient.status_state === "done"
         const needsHook = state === "running" && !woken && !hasPush(recipient, declined)
         const midTurn = needsHook && recipient.hook_seen !== null && recipient.hook_turn !== null && recipient.hook_turn >= now - LIMITS.hookIdleS * 1000
         const waiting = needsHook && !midTurn && this.waitShows(recipient, seq, now)
@@ -5169,11 +5169,9 @@ export class RelayCore {
       } else if (wait.kind === "reply") {
         if (this.firstReply(row.id, wait.request, now)?.seq === seq) return true
       } else {
-        if (wait.transient && row.process && (!wait.process || !sameHarness(row.process, wait.process))) continue
+        if (!this.holds(row, wait, true)) continue
         if (wait.kind === "stop") {
-          const { paced } = this.liveWorkers(row, now, "paced")
-          const { shown, others } = this.pushPage(row, now, paced)
-          if (shown.some((m) => m.seq === seq) || others.some((m) => m.seq === seq)) return true
+          if (this.stopShows(row, seq, now)) return true
         } else if (this.injectionPage(row, now, wait.promptOnly, true).shown.some((m) => m.seq === seq)) return true
       }
     }
@@ -5181,11 +5179,11 @@ export class RelayCore {
   }
 
   /** a local agent recipient's {@link Reach} for a send from `sender`; none for a human, the relay or another machine's row */
-  private reach(sender: EndpointRow, recipient: EndpointRow, offline: boolean, now: number): Reach | undefined {
+  private reach(sender: EndpointRow, recipient: EndpointRow, offline: boolean, declined: boolean, now: number): Reach | undefined {
     if (recipient.kind !== "agent" || !this.localRow(recipient)) return undefined
     const done = recipient.status_state === "done"
     if ((done || this.presence(recipient, now) === "offline") && this.unjoinedSpawn(sender, recipient.handle, now)) return "starting"
-    if (done) return resumes(recipient) || this.rootWake(recipient, now)?.root.wakers ? "running" : "ended"
+    if (done) return resumes(recipient, declined) || this.rootWake(recipient, now)?.root.wakers ? "running" : "ended"
     return offline ? "offline" : "running"
   }
 
@@ -5424,8 +5422,8 @@ export class RelayCore {
       const fromWorkers = this.workerUnread(me, now, true)
       const late = options.directives === true && (me.directive_holds ?? 0) < LIMITS.directiveHolds ? this.lateDirectives(me, now, options.promptOnly) : []
       const block = forced || nudge.length > 0 || late.length > 0
-      if (block && options.transient) this.sql.all(`UPDATE endpoints SET hook_turn = ? WHERE id = ?`, now, endpoint)
       const push = options.pushNow && !block && fromWorkers ? this.stopWait(endpoint, options) : undefined
+      if (options.transient && (block || push?.messages.length)) this.sql.all(`UPDATE endpoints SET hook_turn = ? WHERE id = ?`, now, endpoint)
       const { shown, offered } = this.budget(late, LIMITS.pushBytes)
       const hold = this.hold(offered, now)
       this.received(endpoint, shown, now)
@@ -5518,7 +5516,7 @@ export class RelayCore {
     rows: (MessageRow & { seq: number })[],
     bytes: number,
     pushable?: () => Set<number>,
-  ): { shown: (MessageRow & { seq: number })[]; offered: number[] } {
+  ): { shown: (MessageRow & { seq: number })[]; offered: number[]; used: number } {
     const shown: (MessageRow & { seq: number })[] = []
     const offered: number[] = []
     let used = 0
@@ -5538,7 +5536,7 @@ export class RelayCore {
       offered.push(row.seq)
       used += size
     }
-    return { shown, offered }
+    return { shown, offered, used }
   }
 
   /**
@@ -5584,13 +5582,37 @@ export class RelayCore {
     }
   }
 
+  private pushRows(where: string, params: SqlValue[]) {
+    return this.sql.all<MessageRow & { seq: number }>(`SELECT m.*, d.seq AS seq ${where} ORDER BY d.seq LIMIT ?`, ...params, LIMITS.inboxPage)
+  }
+
+  private stopShows(me: EndpointRow, seq: number, now: number): boolean {
+    if (!this.pushesLeft(me)) return false
+    const { workers, starting, paced } = this.liveWorkers(me, now, "preview")
+    const page = this.workerMessages(me, now, true, paced)
+    const rows = this.pushRows(page.where, page.params)
+    if (!rows.length && !workers.length && !starting) return false
+    const { shown, used } = this.budget(rows, LIMITS.pushBytes)
+    if (shown.some((row) => row.seq === seq)) return true
+
+    // Other mail is newest first and excludes even paced workers.
+    const { where, params } = paced.length ? this.workerMessages(me, now, true) : page
+    const other = one<MessageRow>(
+      this.sql,
+      `SELECT msg.* FROM deliveries sent JOIN messages msg ON msg.id = sent.message_id
+       WHERE sent.seq = ? AND NOT EXISTS (SELECT 1 ${where} AND d.seq = sent.seq)`,
+      seq,
+      ...params,
+    )
+    return !!other && utf8Bytes(wrapMessage(this.envelope(other, seq))) <= LIMITS.pushBytes - used
+  }
+
   private pushPage(me: EndpointRow, now: number, paced: string[]) {
     const left = this.pushesLeft(me)
     const { where, params } = this.workerMessages(me, now, true, paced)
-    const rows = left ? this.sql.all<MessageRow & { seq: number }>(`SELECT m.*, d.seq AS seq ${where} ORDER BY d.seq LIMIT ?`, ...params, LIMITS.inboxPage) : []
+    const rows = left ? this.pushRows(where, params) : []
     const waiting = left ? one<{ n: number }>(this.sql, `SELECT COUNT(*) AS n ${where}`, ...params)!.n : 0
-    const { shown, offered } = this.budget(rows, LIMITS.pushBytes)
-    const used = shown.reduce((sum, row) => sum + utf8Bytes(wrapMessage(this.envelope(row, row.seq))), 0)
+    const { shown, offered, used } = this.budget(rows, LIMITS.pushBytes)
     const others = rows.length ? this.pushOthers(me, now, LIMITS.pushBytes - used) : []
     return { left, waiting, shown, offered, others }
   }
@@ -5634,10 +5656,14 @@ export class RelayCore {
   pushed(endpoint: string, read: unknown, options: { transient?: boolean; process?: string } = {}): boolean {
     const me = this.mustEndpoint(endpoint)
     if (!this.holds(me, options)) return false
-    const counted =
-      this.sql.all(`UPDATE endpoints SET pushes = COALESCE(pushes, 0) + 1 WHERE id = ? AND COALESCE(pushes, 0) < ? RETURNING id`, endpoint, LIMITS.pushes)
-        .length > 0
     const now = this.now()
+    const counted =
+      this.sql.all(
+        `UPDATE endpoints SET pushes = COALESCE(pushes, 0) + 1, hook_turn = COALESCE(?, hook_turn) WHERE id = ? AND COALESCE(pushes, 0) < ? RETURNING id`,
+        options.transient ? now : null,
+        endpoint,
+        LIMITS.pushes,
+      ).length > 0
     for (const seq of seqList(read)) {
       this.sql.all(
         `UPDATE grants SET pushed_at = ? WHERE issuer = ? AND spawn = 1 AND used_by = (SELECT m.from_ep FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.seq = ? AND d.endpoint = ?)`,
@@ -5697,9 +5723,9 @@ export class RelayCore {
    * those a push showed a message from in the last ${LIMITS.pushGapS} s. A process runs while its pid does and, where its start time reads,
    * it started when its key says ({@link running}). spawn_exit marks a spender done and revokes an unspent grant, so a worker goes when its
    * harness exits, else when its presence lapses or its grant expires; an unspent grant whose `swarm spawn` pid is gone (killed before it
-   * could report the exit) is revoked here.
+   * could report the exit) is revoked here except during a send preview.
    */
-  private liveWorkers(me: EndpointRow, now: number, mode: "foreground" | "background" | "paced" = "foreground") {
+  private liveWorkers(me: EndpointRow, now: number, mode: "foreground" | "background" | "preview" = "foreground") {
     const noPush = mode === "background"
     const grants = this.sql.all<Pick<GrantRow, "token_hash" | "used_by" | "bound_process" | "pushed_at" | "handback" | "name">>(
       `SELECT token_hash, used_by, bound_process, pushed_at, handback, name FROM grants WHERE issuer = ? AND spawn = 1 AND no_push IS ${noPush ? "NOT NULL" : "NULL"} AND revoked_at IS NULL AND created_at >= ? AND (used_by IS NOT NULL OR expires_at > ?) ORDER BY created_at`,
@@ -5713,10 +5739,10 @@ export class RelayCore {
     for (const grant of grants) {
       const pid = Number(/^pid:(\d+):/.exec(grant.bound_process ?? "")?.[1])
       if (grant.used_by === null) {
-        if (mode === "paced") continue
-        if (pid && !this.alive(pid))
+        if (pid && !this.alive(pid)) {
+          if (mode === "preview") continue
           this.sql.all(`UPDATE grants SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL AND used_by IS NULL`, now, grant.token_hash)
-        else if (!pid || this.running(grant.bound_process!)) unjoined.push(grant.name ?? "")
+        } else if (!pid || this.running(grant.bound_process!)) unjoined.push(grant.name ?? "")
         continue
       }
       const row = this.byId(grant.used_by)
@@ -5937,12 +5963,13 @@ export class RelayCore {
    * full key of one pid), or any hook when no process holds it. A hook of another process takes the endpoint over once the holder is gone (a
    * harness restarted under the same session key); while it runs, that hook is a child that inherited the key and acts for nothing.
    */
-  private holds(row: EndpointRow, options: { transient?: boolean; process?: string }): boolean {
+  private holds(row: EndpointRow, options: { transient?: boolean; process?: string }, preview = false): boolean {
     if (!options.transient || row.process === null) return true
     if (options.process === undefined) return false
     if (sameHarness(row.process, options.process)) return true
     const pid = Number(/^pid:(\d+)/.exec(row.process)?.[1])
     if (!pid || this.alive(pid)) return false
+    if (preview) return true
     this.sql.all(`UPDATE endpoints SET process_key = NULL, process = ? WHERE id = ? AND process = ?`, options.process, row.id, row.process)
     row.process_key = null
     row.process = options.process
@@ -11611,9 +11638,9 @@ function waking(row: EndpointRow, now: number): boolean {
   return wakeOf(row) !== null && (row.wakers > 0 || (row.waker_left ?? 0) >= now - LIMITS.restartGraceS * 1000)
 }
 
-/** a done row a message still resumes: held by its spawn, or hibernated by a provider that has not declined */
-function resumes(row: EndpointRow): boolean {
-  return row.hibernate !== null ? row.wake_declined === null : row.wake === "spawn-resume" && row.wakers > 0
+/** a done row a message still resumes: held by its spawn, or hibernated by a provider that has not declined this sender */
+function resumes(row: EndpointRow, declined: boolean): boolean {
+  return row.hibernate !== null ? !declined : row.wake === "spawn-resume" && row.wakers > 0
 }
 
 /** whether the broker itself wakes the row, which is not hibernated, through its waker named after the row's wake */

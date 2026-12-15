@@ -472,6 +472,7 @@ impl Core {
         recipient: &Row,
         presence: &str,
         offline: bool,
+        declined: bool,
         now: i64,
     ) -> Result<Option<&'static str>, RpcError> {
         if text(recipient, "kind") != Some("agent") || !Self::is_local_row(recipient) {
@@ -486,9 +487,7 @@ impl Core {
         }
         if done {
             let resumes = if text(recipient, "hibernate").is_some() {
-                recipient
-                    .get("wake_declined")
-                    .is_none_or(|v| *v == SqlValue::Null)
+                !declined
             } else {
                 text(recipient, "wake") == Some("spawn-resume")
                     && optional_ms(recipient, "wakers") > 0
@@ -530,10 +529,7 @@ impl Core {
                 }
                 MailWait::Stop | MailWait::Inject { .. } => {
                     let (_, hook) = self.hook_of(*conn)?;
-                    if hook.transient
-                        && text(row, "process").is_some()
-                        && !self.hook_owns(row, hook.process.as_deref())
-                    {
+                    if !self.check_holder(row, &hook, true).await? {
                         continue;
                     }
                     if let MailWait::Inject { prompt_only } = wait {
@@ -1104,9 +1100,9 @@ impl Core {
                 let queued = state == "offline" || hibernated;
                 let offline = state == "offline"
                     && now - optional_ms(recipient, "last_seen").max(optional_ms(recipient, "hook_seen")) >= ASK_ENDED_GRACE_MS;
-                let reach = self.reach(&sender, recipient, state, offline, now).await?;
-                let woken = reach == Some("running") && text(recipient, "status_state") == Some("done");
                 let declined = text(recipient, "wake_declined").is_some() && text(recipient, "declined_from") == Some(from);
+                let reach = self.reach(&sender, recipient, state, offline, declined, now).await?;
+                let woken = reach == Some("running") && text(recipient, "status_state") == Some("done");
                 let needs_hook = reach == Some("running") && !woken && !Self::has_push(recipient, declined);
                 let mid_turn = needs_hook && Self::mid_turn(recipient, now);
                 let waiting = needs_hook && !mid_turn && self.wait_shows(recipient, seq, now).await?;
