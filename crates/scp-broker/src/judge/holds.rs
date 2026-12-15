@@ -238,7 +238,11 @@ impl Core {
             .address_of(self.connection(conn)?.endpoint.as_deref().unwrap_or(""))
             .await?;
         detail["by"] = json!(by);
-        detail["action"] = json!(if redacted { "release_redacted" } else { "release" });
+        detail["action"] = json!(if redacted {
+            "release_redacted"
+        } else {
+            "release"
+        });
         if redacted {
             let verdict = stored(&row, "verdict")?;
             let spans =
@@ -275,7 +279,10 @@ impl Core {
             });
         if remote
             && let Some(bridge) = self.bridge()
-            && matches!(bridge.forward_mode(), crate::bridge::link::ForwardMode::Down)
+            && matches!(
+                bridge.forward_mode(),
+                crate::bridge::link::ForwardMode::Down
+            )
             && self.forwarded(from, &sent).await?.is_none()
             && self.outbox_kept(from, &client_id).await?.is_none()
         {

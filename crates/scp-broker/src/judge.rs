@@ -564,15 +564,16 @@ mod tests {
         let mut core = fixture().await.unwrap();
         seed_hold(&core, "parent", "worker", "held").await;
         let human = terminal(&mut core);
-        core.load_policy().await.unwrap();
-        core.store.all("PRAGMA query_only = ON", &[]).await.unwrap();
+        let mut replica = core.replica(human).await.unwrap().expect("pinned reader");
         let review = json!({"id":"h"});
-        let error = core
+        let error = replica
             .review_hold(human, "hold_release", review.as_object().unwrap())
             .await
             .unwrap_err();
-        assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable);
-        assert_eq!(text(&only_hold(&core).await, "state"), Some("held"));
+        assert_eq!(error.data.map(|d| d.code), Some(ErrorCode::Unavailable));
+        let row = only_hold(&core).await;
+        assert_eq!(text(&row, "state"), Some("held"));
+        assert_eq!(row["claim"], SqlValue::Null);
         std::fs::remove_dir_all(&core.paths.dir).unwrap();
     }
 
