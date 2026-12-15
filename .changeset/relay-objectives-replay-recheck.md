@@ -4,8 +4,10 @@
 "@scp-dev/spec": patch
 ---
 
-The self-hosted relay now holds queued objectives mail while a recipient lacks access to its space. The mail becomes available again when access returns.
-
-In scp-relay versions through 2.1.1, another member who took over a revoked machine and re-claimed an endpoint could receive the previous claimant's queued objectives mail, so the relay now deletes that mail and records the deletion in the audit log. If a member is removed directly from the account store, the relay retains queued objectives mail for that member's agents and withholds it while the member is absent.
-
-Both hubs now record one audit row per affected endpoint whenever they delete queued objectives mail during bridge adoption or a re-claim. The TypeScript and hosted hubs also record these deletions when they change a binding or end an account membership.
+- scp-relay 2.0.0 through 2.1.1 replayed and delivered queued objectives mail without rechecking the recipient's space access. The self-hosted relay now holds queued objectives mail while the recipient lacks space access or its controller is missing from the account store.
+- Both hubs now check access before returning an objectives reply through `ask` or `ask_wait`.
+- In scp-relay through 2.1.1, an owner or admin who took over a machine with a full login after its credential was revoked could receive the previous member's queued objectives mail. This could happen when they re-claimed an endpoint or bound a replacement bridge on that machine.
+- The relay now deletes that mail on a direct re-claim when both claims identify different known members.
+- When a machine's credential is revoked, the relay now deletes queued objectives mail for all its endpoints, including mirrored agents.
+- Both hubs record one audit row per endpoint when they delete objectives mail during bridge adoption, a re-claim or revocation.
+- The hosted and TypeScript hubs also log these deletions on other binding changes and membership removals.

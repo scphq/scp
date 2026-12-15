@@ -4170,7 +4170,7 @@ export class RelayHub {
     const deadline = Date.now() + ms
     for (;;) {
       const reply = core.replyTo(me, request)
-      if (reply) {
+      if (reply && core.canReceiveObjective(me, reply)) {
         core.ack(me, [reply.seq])
         return { ...sent, id: request, reply }
       }

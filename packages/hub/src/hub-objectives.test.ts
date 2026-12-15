@@ -2428,6 +2428,27 @@ test("item replies reach a machine human through its member until that member lo
   expect(delivered()).toEqual([])
 })
 
+test("ask_wait leaves an item reply unread until the agent regains space access", async () => {
+  const { link, connect, ok, asM, create, sql } = await reviewHub("private")
+  const server = await link("server", "m")
+  const client = connect("client", "n")
+  await ok(client, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
+  const membership = { space: "work", principal: "ada/desk/lead" }
+  await asM("obj_space_member", { ...membership, role: "member" })
+  await asM("obj_space_member", { space: "work", principal: "ada/server/impl", role: "member" })
+  const item = await create()
+  const thread = `obj:${item.id}`
+  const { id } = await ok(client, "ask", { to: "server/impl", body: "Ready?", thread })
+  const reply = await ok(server, "forward", { from: "impl", params: { to: "desk/lead", kind: "reply", reply_to: id, body: "Yes" } })
+  const unread = () => sql.all("SELECT seq FROM deliveries WHERE message_id = ? AND acked_at IS NULL", reply.id)
+  await asM("obj_space_member", { ...membership, remove: true })
+  expect(await ok(client, "ask_wait", { id })).toEqual({ id, pending: true })
+  expect(unread()).toHaveLength(1)
+  await asM("obj_space_member", { ...membership, role: "member" })
+  expect(await ok(client, "ask_wait", { id })).toMatchObject({ id, reply: { id: reply.id, thread } })
+  expect(unread()).toHaveLength(0)
+})
+
 test("an obj-prefixed thread without an item remains ordinary agent mail", async () => {
   const { link, ok, connect } = await reviewHub()
   const x = await link("x", "m")
