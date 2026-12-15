@@ -30,20 +30,31 @@ fn executable(path: &str, script: &str) {
 }
 
 fn fixture(mode: &str) -> Fixture {
+    fixture_with_home(mode, false)
+}
+
+fn fixture_with_home(mode: &str, linked: bool) -> Fixture {
     let base = join(&[&std::env::temp_dir().to_string_lossy(), "probe-"]);
     let root = Scratch(real(&make_temp_dir(&base).unwrap()).unwrap());
-    let home = join(&[&root.0, "codex-home"]);
-    fs::create_dir(&home).unwrap();
-    let env = Env::from([
+    let name = if linked { ".codex" } else { "codex-home" };
+    let home = join(&[&root.0, name]);
+    let mut env = Env::from([
         ("HOME".into(), root.0.clone()),
         ("PATH".into(), root.0.clone()),
-        ("CODEX_HOME".into(), home.clone()),
         ("XDG_STATE_HOME".into(), join(&[&root.0, "state"])),
         ("SCP_NATIVE".into(), "0".into()),
         ("SCP_ENGINE".into(), "ts".into()),
         ("CODEX_THREAD_ID".into(), "omitted".into()),
         ("OPENAI_API_KEY".into(), "omitted".into()),
     ]);
+    if linked {
+        let target = join(&[&root.0, "dot/codex"]);
+        fs::create_dir_all(&target).unwrap();
+        symlink(target, &home).unwrap();
+    } else {
+        fs::create_dir(&home).unwrap();
+        env.insert("CODEX_HOME".into(), home.clone());
+    }
     let file = join(&[&home, "hooks.json"]);
     let config = join(&[&home, "config.toml"]);
     let bin = join(&[&root.0, "codex"]);
@@ -305,7 +316,7 @@ fn turning_off_hooks_in_codex_is_reported_on_write_even_without_codex_on_path() 
 }
 
 #[test]
-fn turning_off_hooks_in_codex_takes_precedence_over_an_ambiguous_hooks_path() {
+fn turning_off_hooks_in_codex_skips_a_symlinked_hooks_file() {
     let f = fixture("trusted");
     fs::write(&f.config, "[features]\nhooks = false\n").unwrap();
     let target = f.path("elsewhere.json");
@@ -313,6 +324,137 @@ fn turning_off_hooks_in_codex_takes_precedence_over_an_ambiguous_hooks_path() {
     symlink(target, &f.file).unwrap();
     assert_eq!(f.lines(false), [OFF]);
     assert!(!exists(&f.path("calls")));
+}
+
+#[test]
+fn symlinked_hooks_file_uses_the_plain_home_and_original_keys() {
+    let f = fixture("state");
+    let target = f.path("elsewhere.json");
+    fs::rename(&f.file, &target).unwrap();
+    symlink(target, &f.file).unwrap();
+    assert!(f.lines(false).is_empty());
+    let dirs = f.read("dirs");
+    let dirs: Vec<_> = dirs.lines().collect();
+    assert_eq!(dirs[2], format!("{}/.codex", dirname(dirs[1])));
+    assert_eq!(f.lines(true), [TRUSTED]);
+}
+
+fn skipped(file: &str) -> [String; 2] {
+    [
+        format!(
+            "! Codex is skipping the swarm hooks for Stop, UserPromptSubmit in {file}: they are not trusted."
+        ),
+        crate::setup::codex_hooks::review_action(),
+    ]
+}
+
+fn assert_scratch_state(f: &Fixture, subdir: &str) {
+    let base = dirname(f.read("dirs").lines().nth(1).unwrap());
+    let file = format!("{base}/{subdir}/.codex/hooks.json");
+    let config = read_toml(&f.path("config")).unwrap().unwrap().to_value();
+    assert_eq!(
+        config,
+        json!({"hooks":{"state":{
+            (format!("{file}:stop:1:1")): {"enabled":true, "trusted_hash":"saved"},
+            (format!("{file}:user_prompt_submit:0:0")): {"trusted_hash":"prompt"}
+        }}})
+    );
+    assert!(!Path::new(&base).exists());
+}
+
+#[test]
+fn linked_default_home_reports_untrusted_hooks_at_the_original_path() {
+    let f = fixture_with_home("state", true);
+    fs::remove_file(&f.config).unwrap();
+    assert_eq!(f.lines(false), skipped(&f.file));
+    let dirs = f.read("dirs");
+    let dirs: Vec<_> = dirs.lines().collect();
+    assert_eq!(dirs[2], "unset");
+    assert_eq!(dirs[0], format!("{}/link", dirname(dirs[1])));
+}
+
+#[test]
+fn linked_default_home_copies_trusted_state_to_the_scratch_link() {
+    let f = fixture_with_home("state", true);
+    assert!(f.lines(false).is_empty());
+    assert_scratch_state(&f, "link");
+}
+
+#[test]
+fn trust_saved_only_for_the_resolved_home_does_not_trust_the_link() {
+    let f = fixture_with_home("state", true);
+    let config = fs::read_to_string(&f.config).unwrap();
+    let resolved = real(&f.file).unwrap();
+    fs::write(&f.config, config.replace(&f.file, &resolved)).unwrap();
+    assert_eq!(f.lines(false), skipped(&f.file));
+    assert_scratch_state(&f, "home");
+}
+
+#[test]
+fn changing_the_link_target_invalidates_cached_trust_even_with_identical_files() {
+    let f = fixture_with_home("state", true);
+    assert!(f.lines(false).is_empty());
+    assert_eq!(f.lines(true), [TRUSTED]);
+    fs::create_dir(f.path("next")).unwrap();
+    fs::copy(&f.file, f.path("next/hooks.json")).unwrap();
+    fs::copy(&f.config, f.path("next/config.toml")).unwrap();
+    fs::remove_file(&f.home).unwrap();
+    symlink(f.path("next"), &f.home).unwrap();
+    assert_eq!(f.lines(true), [UNCHECKED]);
+    assert!(f.lines(false).is_empty());
+    assert_eq!(f.lines(true), [TRUSTED]);
+    assert_eq!(f.starts(), 2);
+}
+
+#[test]
+fn setting_codex_home_to_the_same_link_changes_the_scratch_env_and_cache_key() {
+    let mut f = fixture_with_home("state", true);
+    assert!(f.lines(false).is_empty());
+    f.env.insert("CODEX_HOME".into(), String::new());
+    assert_eq!(f.lines(true), [TRUSTED]);
+    f.env.insert("CODEX_HOME".into(), f.home.clone());
+    assert_eq!(f.lines(true), [UNCHECKED]);
+    assert!(f.lines(false).is_empty());
+    let dirs = f.read("dirs");
+    let dirs: Vec<_> = dirs.lines().collect();
+    assert_eq!(dirs[0], format!("{}/link", dirname(dirs[1])));
+    assert_eq!(dirs[2], format!("{}/.codex", dirs[0]));
+    assert_eq!(f.lines(true), [TRUSTED]);
+}
+
+#[test]
+fn codex_can_use_resolved_state_independently_of_link_state() {
+    let mut f = fixture_with_home("resolved", true);
+    f.env.insert("CODEX_HOME".into(), f.home.clone());
+    let file = &f.file;
+    let resolved = real(file).unwrap();
+    fs::write(
+        &f.config,
+        format!(
+            r#"[hooks.state."{resolved}:stop:1:1"]
+trusted_hash = "saved"
+[hooks.state."{file}:stop:1:1"]
+trusted_hash = "old"
+[hooks.state."{file}:user_prompt_submit:0:0"]
+trusted_hash = "prompt"
+"#
+        ),
+    )
+    .unwrap();
+    let warning = format!(
+        "! Codex is skipping the swarm hooks for UserPromptSubmit in {file}: they are not trusted."
+    );
+    assert_eq!(
+        f.lines(false),
+        [warning.clone(), crate::setup::codex_hooks::review_action()]
+    );
+    assert_eq!(f.warnings(), [warning]);
+}
+
+#[test]
+fn linked_home_rejects_an_inventory_split_across_both_paths() {
+    let f = fixture_with_home("split", true);
+    assert_eq!(f.probe().err(), Some(MISMATCH));
 }
 
 #[test]
@@ -375,14 +517,14 @@ fn missing_binary_bad_config_ambiguous_paths_and_foreign_hooks_never_start_codex
 }
 
 #[test]
-fn live_checks_resolve_the_hooks_path_before_codex_and_codex_before_config() {
+fn live_checks_resolve_codex_before_config_in_plain_and_linked_homes() {
     let mut f = fixture("trusted");
     symlink(&f.home, f.path("alias")).unwrap();
     fs::remove_file(&f.bin).unwrap();
     fs::write(&f.config, "[").unwrap();
     assert_eq!(f.probe().err(), Some("codex not found"));
     f.file = f.path("alias/hooks.json");
-    assert_eq!(f.probe().err(), Some(AMBIGUOUS));
+    assert_eq!(f.probe().err(), Some("codex not found"));
     assert!(!exists(&f.path("calls")));
 }
 
@@ -490,15 +632,18 @@ fn status_never_retries_failures_or_caches_in_the_codex_home() {
 
 #[test]
 fn symlink_into_codex_home_above_scp_dir_prevents_cache_writes_and_reads() {
-    let mut f = fixture("trusted");
-    symlink(&f.home, f.path("alias")).unwrap();
-    assert!(f.lines(false).is_empty());
-    f.env.insert("SCP_DIR".into(), f.path("alias/scp"));
-    assert!(f.lines(false).is_empty());
-    assert!(!exists(&f.path("codex-home/scp")));
-    fs::rename(f.path("state/scp"), f.path("codex-home/scp")).unwrap();
-    assert_eq!(f.lines(true), [UNCHECKED]);
-    assert_eq!(f.starts(), 2);
+    for linked in [false, true] {
+        let mut f = fixture_with_home("trusted", linked);
+        symlink(&f.home, f.path("alias")).unwrap();
+        assert!(f.lines(false).is_empty());
+        f.env.insert("SCP_DIR".into(), f.path("alias/scp"));
+        assert!(f.lines(false).is_empty());
+        let inside = join(&[&f.home, "scp"]);
+        assert!(!exists(&inside));
+        fs::rename(f.path("state/scp"), inside).unwrap();
+        assert_eq!(f.lines(true), [UNCHECKED]);
+        assert_eq!(f.starts(), 2);
+    }
 }
 
 fn set_time(path: &str, time: SystemTime) {
@@ -554,6 +699,7 @@ fn shims_ignore_matching_cache_entries_and_never_save() {
             &binary,
             &binary_stamp(&binary).unwrap(),
             "0.177.1",
+            None,
         ));
         fs::write(&cache, saved.to_string()).unwrap();
         f.env.insert("PATH".into(), dirname(&bin));
@@ -608,8 +754,7 @@ fn changing_only_package_json_above_the_bin_directory_invalidates_cached_trust()
     assert_eq!(f.read("pkg/bin/starts").lines().count(), 1);
 }
 
-#[test]
-fn codex_trust_key_matches_typescript() {
+fn example_key(linked: Option<(&str, bool)>) -> String {
     let stamp = BinaryStamp {
         size: 1234,
         mtime_ns: 1_700_000_000_123_456_789,
@@ -617,17 +762,30 @@ fn codex_trust_key_matches_typescript() {
         ctime_ns: 1_700_000_000_987_654_321,
         package_hash: Some(sha256(br#"{"version":"0.177.1"}"#)),
     };
-    let key = cache_key(
+    cache_key(
         "/home/test/.codex/hooks.json",
         b"{}",
         Some(b"model = \"test\"\n"),
         "/pkg/bin/codex.js",
         &stamp,
         "0.177.1",
-    );
+        linked,
+    )
+}
+
+#[test]
+fn codex_trust_key_matches_typescript() {
     assert_eq!(
-        key,
+        example_key(None),
         "1e671b0381a660d8b25f2f92a980bc55a2a9e7e9cb63beb824fc84d386e874e1"
+    );
+}
+
+#[test]
+fn linked_codex_trust_key_matches_typescript() {
+    assert_eq!(
+        example_key(Some(("/home/test/dot/codex", false))),
+        "f871ea1183d3b90b2b02432d5f040b224d987aacc48fd8e837a4ab3adf0ef2a3"
     );
 }
 
