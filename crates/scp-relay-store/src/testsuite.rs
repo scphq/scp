@@ -3984,11 +3984,8 @@ mod tests {
         ))
         .await;
     }
-    #[tokio::test]
-    async fn stale_claim_after_downgrade_drops_only_objectives_mail() {
-        let file = std::env::temp_dir().join(format!("store-test-{}.db", rand::random::<u64>()));
-        let url = format!("sqlite://{}", file.display());
-        let s = SqliteStore::connect(&url).await.unwrap();
+    async fn claimed_store(url: &str) -> (SqliteStore, Machine, Endpoint) {
+        let s = SqliteStore::connect(url).await.unwrap();
         let a = "hub";
         s.create_account(Account {
             id: a.into(),
@@ -3997,7 +3994,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let mut m = Machine {
+        let m = Machine {
             name: "desk".into(),
             token_id: "first".into(),
             actor_id: "m1".into(),
@@ -4007,7 +4004,7 @@ mod tests {
             created_at: 10,
             last_seen: Some(10),
         };
-        let mut e = Endpoint {
+        let e = Endpoint {
             id: "agent".into(),
             machine: m.name.clone(),
             handle: "agent".into(),
@@ -4028,6 +4025,58 @@ mod tests {
         )
         .await
         .unwrap();
+        (s, m, e)
+    }
+    #[tokio::test]
+    async fn first_upgrade_keeps_objectives_mail_on_unchanged_binding() {
+        let file = std::env::temp_dir().join(format!("store-test-{}.db", rand::random::<u64>()));
+        let url = format!("sqlite://{}", file.display());
+        let (s, _, e) = claimed_store(&url).await;
+        let a = "hub";
+        for (tag, kind) in [("assigned", "status"), ("asked", "request")] {
+            let mut mail = message(tag);
+            mail.kind = kind.into();
+            mail.thread = "obj:work".into();
+            mail.to_addr = "hub/desk/agent".into();
+            mail.envelope = serde_json::json!({"obj":{"item":"work","type":tag}}).to_string();
+            let to = NewDelivery {
+                endpoint: e.id.clone(),
+                expires_at: mail.expires_at,
+                state: "{}".into(),
+            };
+            s.store_message(a, mail, vec![to], None).await.unwrap();
+        }
+        let queued = s.deliveries(a, &e.id, 0).await.unwrap();
+        assert_eq!(queued.len(), 2);
+        drop(s);
+
+        // Restore schema 0009 and remove the binding metadata absent from older stores.
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        for statement in [
+            "ALTER TABLE endpoints DROP COLUMN claim_member",
+            "DELETE FROM relay_migrations WHERE name='0010_claim_member'",
+            "DELETE FROM hub_state WHERE account_id='hub' AND key IN
+             ('obj_bound:desk','obj_binding:desk')",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+
+        let s = SqliteStore::connect(&url).await.unwrap();
+        assert_eq!(s.claim_member(a, &e.id).await.unwrap(), None);
+        assert_eq!(s.state(a, "obj_bound:desk").await.unwrap(), None);
+        assert_eq!(s.state(a, "obj_binding:desk").await.unwrap(), None);
+        assert_eq!(s.deliveries(a, &e.id, 0).await.unwrap(), queued);
+        assert!(s.events(a, EventLog::Audit, 0).await.unwrap().is_empty());
+        drop(s);
+        let _ = tokio::fs::remove_file(file).await;
+    }
+    #[tokio::test]
+    async fn stale_claim_after_downgrade_drops_only_objectives_mail() {
+        let file = std::env::temp_dir().join(format!("store-test-{}.db", rand::random::<u64>()));
+        let url = format!("sqlite://{}", file.display());
+        let (s, mut m, mut e) = claimed_store(&url).await;
+        let a = "hub";
         drop(s);
         let s = SqliteStore::connect(&url).await.unwrap();
         assert_eq!(s.claim_member(a, &e.id).await.unwrap(), Some("m1".into()));
