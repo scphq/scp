@@ -700,12 +700,7 @@ pub(super) fn setup(
     }
 }
 
-pub(crate) fn installed_lines(
-    env: &Env,
-    cwd: &str,
-    mode: Mode,
-    review_shown: bool,
-) -> Vec<String> {
+pub(crate) fn installed_lines(env: &Env, cwd: &str, mode: Mode, review_shown: bool) -> Vec<String> {
     let file = hooks_target("codex", "user", env, cwd);
     let which = |name: &str| which_on_path(name, env);
     let Some(bin) = which("codex") else {
