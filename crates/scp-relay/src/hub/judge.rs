@@ -839,7 +839,10 @@ impl AccountHub {
                 let notice = format!(
                     "relay: your message held for review as {id} was not delivered because the objectives recipient changed"
                 );
-                if let Err(error) = self.post_notice(Some(sender), false, &notice, changes).await {
+                if let Err(error) = self
+                    .post_notice(Some(sender), false, &notice, changes)
+                    .await
+                {
                     self.reviewable(id).await?;
                     return Err(error);
                 }

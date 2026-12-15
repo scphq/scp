@@ -2698,7 +2698,10 @@ async fn legacy_hold_drops_after_a_store_rebind_with_an_empty_inbox() {
     let (sender, to, machine, _) = held_ask(&hub, &g, true).await;
     rebind_ask(&hub, &g, machine).await;
 
-    let error = hub.judge_release(&a, "h1", false, "owner").await.unwrap_err();
+    let error = hub
+        .judge_release(&a, "h1", false, "owner")
+        .await
+        .unwrap_err();
     assert_eq!(error, obj::recipient_changed().wire());
     let hold = hub.store.hold(&a.id, "h1").await.unwrap().unwrap();
     assert_eq!(hold.state, "refused");

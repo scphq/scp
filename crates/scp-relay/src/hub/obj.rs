@@ -2050,11 +2050,8 @@ impl AccountHub {
         if expected.address != location {
             return Err(Error::new("unavailable", "objectives recipient moved"));
         }
-        let current = MailHolder::from_binding(
-            endpoint,
-            expected.binding.as_ref(),
-            expected.member.clone(),
-        );
+        let current =
+            MailHolder::from_binding(endpoint, expected.binding.as_ref(), expected.member.clone());
         let unchanged = row.is_some_and(|e| e.id == endpoint && !retired(e))
             && match &prior {
                 Some(before) => before.matches(&current),
@@ -2120,12 +2117,8 @@ impl AccountHub {
             .unwrap_or_default();
         let chat_turn = method == "obj_chat_send";
         let holder = if address.is_some() {
-            self.obj_recipient(
-                &send["to"],
-                spec["to"].as_str(),
-                origin.obj_holder.as_ref(),
-            )
-            .await?
+            self.obj_recipient(&send["to"], spec["to"].as_str(), origin.obj_holder.as_ref())
+                .await?
         } else {
             None
         };
