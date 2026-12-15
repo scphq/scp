@@ -1640,11 +1640,7 @@ async fn holder_suite(s: &dyn RelayStore, base: &Endpoint, machine: &Machine) {
             let (reset, rest) = drops.split_last().unwrap();
             assert_eq!(reset.kind, "mirror_reset");
             assert_eq!(reset.endpoint.as_ref(), Some(&id));
-            let count = if case == "reset-adopt" {
-                0
-            } else {
-                mail.len()
-            };
+            let count = if case == "reset-adopt" { 0 } else { mail.len() };
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&reset.detail).unwrap(),
                 serde_json::json!({"target":format!("{id}/{id}"),"xinbox":0,"deliveries":count})
