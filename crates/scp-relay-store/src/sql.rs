@@ -913,16 +913,32 @@ impl Transaction {
             .await?;
         }
         for (from, client, result) in changes.idempotency_results {
-            valid(&result)?;
-            let held = self.rows("SELECT payload FROM idempotency WHERE account_id=$1 AND from_ep=$2 AND client_id=$3", args![a, &from, &client]).await?;
+            let settled: serde_json::Value =
+                serde_json::from_str(&result).map_err(|_| StoreError::Conflict)?;
+            let id = settled["id"].as_str().ok_or(StoreError::Conflict)?;
+            let message_id = match self {
+                Self::Sqlite(_) => "json_extract(result,'$.id')",
+                Self::Postgres(_) => "result::json->>'id'",
+            };
+            let held = self
+                .rows(
+                    &format!(
+                        "SELECT payload FROM idempotency WHERE account_id=$1
+                         AND from_ep=$2 AND client_id=$3 AND {message_id}=$4"
+                    ),
+                    args![a, &from, &client, id],
+                )
+                .await?;
             if let Some(row) = held.first() {
                 let mut stored: Idempotency = row.payload()?;
                 stored.result = result.clone();
                 self.execute("UPDATE idempotency SET result=$4,payload=$5 WHERE account_id=$1 AND from_ep=$2 AND client_id=$3", args![a, &from, &client, &result, &json(&stored)?]).await?;
                 self.execute(
-                    "UPDATE judge_sent SET result=$4
-                     WHERE account_id=$1 AND from_ep=$2 AND client_id=$3",
-                    args![a, &from, &client, &result],
+                    &format!(
+                        "UPDATE judge_sent SET result=$4 WHERE account_id=$1
+                         AND from_ep=$2 AND client_id=$3 AND {message_id}=$5"
+                    ),
+                    args![a, &from, &client, &result, id],
                 )
                 .await?;
             }
@@ -2422,7 +2438,19 @@ impl<T: Backend> RelayStore for T {
         self.db().rows(&format!("SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND ($2 IS NULL OR state=$2) ORDER BY created_at DESC,id DESC LIMIT $3"),args![a,&state.map(str::to_owned),limit]).await?.iter().map(hold).collect()
     }
     async fn waiting_hold(&self, a: &str, from: &str, client_id: &str) -> Result<Option<Hold>> {
-        Ok(self.db().rows(&format!("SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND from_ep=$2 AND client_id=$3 AND state IN ('held','releasing') ORDER BY created_at DESC LIMIT 1"),args![a,from,client_id]).await?.first().map(hold).transpose()?)
+        self.db()
+            .rows(
+                &format!(
+                    "SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND from_ep=$2
+                     AND client_id=$3 AND state IN ('held','releasing')
+                     ORDER BY created_at DESC,id DESC LIMIT 1"
+                ),
+                args![a, from, client_id],
+            )
+            .await?
+            .first()
+            .map(hold)
+            .transpose()
     }
     async fn waiting_hold_keys(&self, a: &str, from: &str) -> Result<Vec<String>> {
         self.db()

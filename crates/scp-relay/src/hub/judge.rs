@@ -400,13 +400,13 @@ impl AccountHub {
             .await?;
         Ok(())
     }
-    async fn hold_audit(&self, kind: &str, endpoint: &str, id: &str, detail: Value) {
+    async fn try_judge_audit(&self, kind: &str, endpoint: &str, id: &str, detail: Value) {
         if self
             .judge_audit(kind, endpoint, Some(id), detail)
             .await
             .is_err()
         {
-            tracing::warn!(kind = kind, "hold audit unavailable");
+            tracing::warn!(kind = kind, "judge audit unavailable");
         }
     }
 
@@ -515,13 +515,10 @@ impl AccountHub {
         if let Some(result) = seen {
             return result;
         }
-        let prior = self.prior_send(from, client_id.as_deref(), None).await?;
-        if let Some(record) = &prior
-            && let Some(result) = self
-                .send_with_prior(c, from, p, floor, false, Some(record.clone()))
-                .await?
-        {
-            return Ok(result);
+        if let Some(record) = self.prior_send(from, client_id.as_deref(), None).await? {
+            return self
+                .send_with_prior(c, from, p, floor, false, Some(record))
+                .await;
         }
         if recipients.is_empty() {
             return self.send_message(c, from, p, floor, false).await;
@@ -557,11 +554,6 @@ impl AccountHub {
                 "unavailable",
                 "the relay judge answers once the account is released",
             ));
-        }
-        if let Some(record) = &prior
-            && verdict.verdict != "redact"
-        {
-            return Err(reused(&record.client_id));
         }
         let mut detail = detail(&verdict, body, &to);
         if let Some(topic) = topic_of(p) {
@@ -599,14 +591,6 @@ impl AccountHub {
                 } else {
                     p
                 };
-                if let Some(record) = prior {
-                    let mut result = self
-                        .send_with_prior(c, from, params, floor, false, Some(record))
-                        .await?
-                        .ok_or_else(|| reused(client_id.as_deref().unwrap_or_default()))?;
-                    result["redacted"] = detail["redacted"].clone();
-                    return Ok(result);
-                }
                 let mut conn = c.clone();
                 conn.judged = Some(Box::new(JudgedSend {
                     fingerprint: client_id.map(|_| fingerprint(p)),
@@ -621,8 +605,8 @@ impl AccountHub {
                     } else {
                         "judge_redact"
                     };
-                    self.judge_audit(kind, from, result["id"].as_str(), detail)
-                        .await?;
+                    self.try_judge_audit(kind, from, string(&result, "id"), detail)
+                        .await;
                 }
                 Ok(result)
             }
@@ -671,7 +655,7 @@ impl AccountHub {
         if c.obj_tag.is_some() {
             self.pause_ask(obj_tests::AskPoint::Held).await;
         }
-        self.hold_audit("judge_hold", from, &id, detail).await;
+        self.try_judge_audit("judge_hold", from, &id, detail).await;
         Ok(held_result(&id, p))
     }
 
@@ -844,7 +828,7 @@ impl AccountHub {
         detail["by"] = json!(by);
         detail["action"] = json!("refuse");
         detail["reason"] = json!(reason);
-        self.hold_audit("judge_override", &resolved.from_ep, id, detail)
+        self.try_judge_audit("judge_override", &resolved.from_ep, id, detail)
             .await;
         let notice = format!(
             "relay: your message held for review as {id} was refused by your human: {reason}"
@@ -895,7 +879,7 @@ impl AccountHub {
                 continue;
             }
             self.obj_hold_refused(&hold.id).await;
-            self.hold_audit("judge_expire", &hold.from_ep, &hold.id, detail)
+            self.try_judge_audit("judge_expire", &hold.from_ep, &hold.id, detail)
                 .await;
             let outcome = if hold.state == "releasing" {
                 "with delivery unconfirmed"

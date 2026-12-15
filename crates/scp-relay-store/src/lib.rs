@@ -390,7 +390,7 @@ pub struct HubWrite {
     pub drop_topic_unread: Option<TopicMailDrop>,
     /// Move every unmuted contact subscription of these topics to this sequence.
     pub topic_xcursors: Vec<(String, i64)>,
-    /// Settle both retry records for a publish keyed by sender and client id.
+    /// Settle retry records matching the sender, client id and message id in the publish result.
     pub idempotency_results: Vec<(String, String, String)>,
     /// Original input fingerprint for the keyed result written by route_message.
     pub judge_fingerprint: Option<String>,
@@ -875,7 +875,7 @@ pub trait RelayStore: Send + Sync + 'static {
     async fn hold(&self, account_id: &str, id: &str) -> Result<Option<Hold>>;
     /// Holds newest first, optionally in one state.
     async fn holds(&self, account_id: &str, state: Option<&str>, limit: i64) -> Result<Vec<Hold>>;
-    /// The sender's held or releasing hold under a client id.
+    /// The sender's newest held or releasing hold under a client id, highest id first on ties.
     async fn waiting_hold(
         &self,
         account_id: &str,

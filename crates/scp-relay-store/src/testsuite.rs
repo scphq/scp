@@ -2482,6 +2482,13 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
         Err(StoreError::NotFound)
     ));
     assert!(s.message("a", "again").await.unwrap().is_none());
+    for id in ["tie1", "tie3", "tie2"] {
+        let mut h = held(id, 30);
+        h.client_id = Some("tie".into());
+        s.put_hold("a", h).await.unwrap();
+    }
+    let newest = s.waiting_hold("a", "ep1", "tie").await.unwrap().unwrap();
+    assert_eq!(newest.id, "tie3");
     s.hub_write(
         "a",
         HubWrite {
@@ -2562,12 +2569,22 @@ async fn topics_suite(s: Arc<dyn RelayStore>) {
         expires_at: i64::MAX / 2,
         state: "{}".into(),
     };
+    let previous = r#"{"id":"previous"}"#;
+    s.put_judge_sent(a, "p", "post", "old", previous, 1)
+        .await
+        .unwrap();
     let out = s
         .route_message(
             a,
             message("m1"),
             vec![to("s3"), to("s1"), to("s2")],
-            None,
+            Some(Idempotency {
+                from_ep: "p".into(),
+                client_id: "post".into(),
+                payload_hash: "current".into(),
+                result: r#"{"id":"m1","pending_contacts":1}"#.into(),
+                created_at: 2,
+            }),
             HubWrite {
                 pairs: ["s3", "s1", "s2"]
                     .iter()
@@ -2591,6 +2608,27 @@ async fn topics_suite(s: Arc<dyn RelayStore>) {
     assert_eq!(
         out.iter().map(|d| d.endpoint.as_str()).collect::<Vec<_>>(),
         ["s3", "s1", "s2"]
+    );
+    let settle = |result: &str| HubWrite {
+        idempotency_results: vec![("p".into(), "post".into(), result.into())],
+        ..HubWrite::default()
+    };
+    let current = r#"{"id":"m1","reached":4}"#;
+    s.hub_write(a, settle(current)).await.unwrap();
+    assert_eq!(
+        s.judge_sent(a, "p", "post", 0).await.unwrap(),
+        Some(("old".into(), previous.into()))
+    );
+    s.hub_write(a, settle(previous)).await.unwrap();
+    let sent = s.idempotency(a, "p", "post").await.unwrap().unwrap();
+    assert_eq!(sent.result, current);
+    s.put_judge_sent(a, "p", "post", "digest", r#"{"id":"m1"}"#, 2)
+        .await
+        .unwrap();
+    s.hub_write(a, settle(current)).await.unwrap();
+    assert_eq!(
+        s.judge_sent(a, "p", "post", 0).await.unwrap(),
+        Some(("digest".into(), current.into()))
     );
     let mut seqs: Vec<_> = out.iter().map(|d| d.seq).collect();
     seqs.sort_unstable();

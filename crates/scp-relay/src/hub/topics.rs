@@ -31,6 +31,7 @@ pub(super) struct Topic {
     pub subs: BTreeMap<String, TopicSub>,
     /// how many contact subscriptions the topic holds
     pub contacts: usize,
+    unmuted_contacts: usize,
 }
 
 impl Topic {
@@ -87,16 +88,13 @@ impl AccountHub {
             .into_iter()
             .map(|s| (s.endpoint.clone(), s))
             .collect();
-        let contacts = self
-            .store
-            .topic_xsubs(&self.account_id, &row.id)
-            .await?
-            .len();
+        let contacts = self.store.topic_xsubs(&self.account_id, &row.id).await?;
         Ok(Some(Topic {
             row,
             members,
             subs,
-            contacts,
+            contacts: contacts.len(),
+            unmuted_contacts: contacts.iter().filter(|x| !x.muted).count(),
         }))
     }
 
@@ -775,6 +773,7 @@ impl AccountHub {
             members: BTreeMap::new(),
             subs: BTreeMap::new(),
             contacts: 0,
+            unmuted_contacts: 0,
         };
         let mut changes = audit_change(
             "topic_create",
@@ -926,7 +925,7 @@ impl AccountHub {
         p: &Value,
         floor: u64,
         prior: Option<Idempotency>,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Value> {
         server_fields(p)?;
         for k in ["reply_to", "require_reply", "live"] {
             if p.get(k).is_some() {
@@ -1192,15 +1191,17 @@ impl AccountHub {
             Some(&id),
             json!({"topic":address,"kind":kind,"hop":hop,"thread":thread,"bytes":body.len(),"data_class":data_class,"reached":accepted.len()-queued,"queued":queued,"refused":refusals.len(),"codes":codes}),
         ));
-        let waiting = if t.row.access == "all" && client_id.is_some() {
+        let waiting = if t.row.access != "all" {
+            0
+        } else if client_id.is_none() {
+            t.unmuted_contacts
+        } else {
             self.store
                 .topic_xsubs(&self.account_id, &t.row.id)
                 .await?
                 .iter()
                 .filter(|x| !x.muted)
                 .count()
-        } else {
-            0
         };
         c.stage_judgment(&mut changes, &mut result)?;
         let idem = client_id.as_ref().map(|client_id| {
@@ -1261,14 +1262,13 @@ impl AccountHub {
         {
             Ok(None) if waiting > 0 => client_id.map(|key| xacct::Fanout::empty(from, key)),
             Ok(fanout) => fanout,
-            Err(_) if c.release.is_some() => {
-                tracing::warn!("contact subscriptions unavailable after hold release");
+            Err(_) => {
+                tracing::warn!("contact subscriptions unavailable after publish");
                 result["refused"] = json!(refusals.len() + waiting);
                 client_id.map(|key| xacct::Fanout::empty(from, key))
             }
-            Err(error) => return Err(error),
         };
-        Ok(Some(result))
+        Ok(result)
     }
 
     /// A call on a contact account's topic: the sender this connection acts as, checked here, then the step that reaches that account.

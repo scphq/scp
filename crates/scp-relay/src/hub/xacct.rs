@@ -2090,12 +2090,18 @@ impl Hub {
         let mut changes = HubWrite::default();
         for (topic, peer_account, peers) in drops {
             let name = topic.rsplit_once("/#").map_or("", |(_, n)| n).to_owned();
-            if let Some(row) = hub.store.topic(&hub.account_id, &name).await? {
-                for peer in peers {
-                    changes
-                        .topic_xsubs
-                        .push((row.id.clone(), peer_account.clone(), peer, None));
+            let row = match hub.store.topic(&own, &name).await {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(_) => {
+                    tracing::warn!("contact subscription cleanup unavailable after publish");
+                    continue;
                 }
+            };
+            for peer in peers {
+                changes
+                    .topic_xsubs
+                    .push((row.id.clone(), peer_account.clone(), peer, None));
             }
         }
         if let Some(client_id) = client_id {
@@ -2103,7 +2109,9 @@ impl Hub {
                 .idempotency_results
                 .push((from, client_id, result.to_string()));
         }
-        hub.store.hub_write(&hub.account_id, changes).await?;
+        if hub.store.hub_write(&own, changes).await.is_err() {
+            tracing::warn!("could not save contact delivery results after publish");
+        }
         Ok(result)
     }
 }

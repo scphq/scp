@@ -330,7 +330,7 @@ async fn enabling_the_judge_does_not_hold_an_earlier_delivery() {
     params["body"] = json!("new plan");
     let changed = j.send(params).await;
     assert_eq!(changed["error"]["data"]["code"], "invalid_params");
-    assert_eq!(j.model.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(j.model.calls.load(Ordering::SeqCst), 0);
     let holds = j.hub.store.holds(&j.grant.user_id, None, 1).await.unwrap();
     assert!(holds.is_empty());
     assert!(j.audit().await.is_empty());
@@ -338,9 +338,9 @@ async fn enabling_the_judge_does_not_hold_an_earlier_delivery() {
 }
 
 #[tokio::test]
-async fn a_legacy_redacted_delivery_replays_only_after_the_redacted_hash_matches() {
+async fn redacting_a_different_body_cannot_make_it_a_duplicate() {
     let j = judged(Model::default(), false).await;
-    let mut params = json!({"to":"direct/agent","body":"[redacted private]","client_id":"c1"});
+    let params = json!({"to":"direct/agent","body":"[redacted private]","client_id":"c1"});
     let first = j.send(params.clone()).await;
     assert!(first["result"]["id"].is_string(), "{first}");
     j.hub
@@ -348,16 +348,33 @@ async fn a_legacy_redacted_delivery_replays_only_after_the_redacted_hash_matches
         .set_judge_enabled(&j.grant.user_id, true, crate::now_ms())
         .await
         .unwrap();
-    params["body"] = json!("plan");
     j.redact();
-    let mut expected = first["result"].clone();
-    expected["redacted"] = json!({"n":1,"kinds":["private"]});
-    j.retry(params.clone(), expected).await;
+    let mut changed = params.clone();
+    changed["body"] = json!("plan");
+    let conflict = j.send(changed).await;
+    assert_eq!(conflict["error"]["data"]["code"], "invalid_params");
+    j.retry(params, first["result"].clone()).await;
+    assert_eq!(j.model.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(j.inbox().await.len(), 1);
+    assert!(j.audit().await.is_empty());
+}
+
+#[tokio::test]
+async fn reusing_a_publish_key_for_a_different_body_never_calls_the_model() {
+    let j = judged(Model::default(), false).await;
+    j.topic().await;
+    let mut params = json!({"topic":"acme/#news","body":"plan","client_id":"post"});
+    let first = j.send(params.clone()).await;
+    assert!(first["result"]["id"].is_string(), "{first}");
+    j.hub
+        .store
+        .set_judge_enabled(&j.grant.user_id, true, crate::now_ms())
+        .await
+        .unwrap();
     params["body"] = json!("another plan");
-    j.redact();
     let changed = j.send(params).await;
     assert_eq!(changed["error"]["data"]["code"], "invalid_params");
-    assert_eq!(j.model.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(j.model.calls.load(Ordering::SeqCst), 0);
     assert_eq!(j.inbox().await.len(), 1);
     assert!(j.audit().await.is_empty());
 }
@@ -410,7 +427,8 @@ async fn a_judged_publish_replays_before_and_after_contact_fanout() {
 async fn a_redacted_send_replays_even_when_the_post_commit_audit_fails() {
     let (j, db, dir) = judged_db().await;
     sqlx::query(
-        "CREATE TRIGGER reject_audit BEFORE INSERT ON audit WHEN NEW.kind='judge_redact'
+        "CREATE TRIGGER reject_audit BEFORE INSERT ON audit
+         WHEN NEW.kind IN ('judge_redact','judge_skipped')
          BEGIN SELECT RAISE(ABORT, 'no audit'); END",
     )
     .execute(&db)
@@ -419,16 +437,24 @@ async fn a_redacted_send_replays_even_when_the_post_commit_audit_fails() {
     let params = json!({"to":"direct/agent","body":"plan","client_id":"c1"});
     j.redact();
     let first = j.send(params.clone()).await;
-    assert_eq!(first["error"]["data"]["code"], "unavailable", "{first}");
-    let retry = j.send(params).await;
+    assert!(first.get("error").is_none(), "{first}");
+    j.retry(params, first["result"].clone()).await;
     let inbox = j.inbox().await;
     assert_eq!(inbox.len(), 1);
     assert_eq!(inbox[0]["body"]["text"], "[redacted private]");
-    assert_eq!(retry["result"]["duplicate"], true, "{retry}");
-    assert_eq!(retry["result"]["id"], inbox[0]["id"]);
-    assert_eq!(retry["result"]["deliveries"][0]["seq"], inbox[0]["seq"]);
-    assert_eq!(retry["result"]["redacted"]["n"], 1);
+    assert_eq!(first["result"]["id"], inbox[0]["id"]);
+    assert_eq!(first["result"]["deliveries"][0]["seq"], inbox[0]["seq"]);
+    assert_eq!(first["result"]["redacted"]["n"], 1);
     assert_eq!(j.model.calls.load(Ordering::SeqCst), 1);
+    j.model
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(Err(ProviderError::Outage));
+    let sent = j.send(json!({"to":"direct/agent","body":"work"})).await;
+    assert!(sent["result"]["id"].is_string(), "{sent}");
+    assert_eq!(j.inbox().await.len(), 2);
+    assert!(j.audit().await.is_empty());
     db.close().await;
     drop(j);
     let _ = std::fs::remove_dir_all(dir);
@@ -554,8 +580,11 @@ async fn a_failed_fanout_write_leaves_both_retry_records_pending() {
     .execute(&db)
     .await
     .unwrap();
-    let error = j.hub.fanout(&j.account, fanout).await.unwrap_err();
-    assert_eq!(error.code, "unavailable");
+    let settled = j.hub.fanout(&j.account, fanout).await.unwrap();
+    assert_eq!(settled["id"], pending.0["id"]);
+    assert_eq!(settled["refused"], 0);
+    let reached = settled["reached"].as_u64().unwrap();
+    assert_eq!(reached + settled["queued"].as_u64().unwrap(), 2);
     assert_eq!(j.retry_records(&hold.from_ep, "post").await, pending);
     assert_eq!(j.hub.store.xinbox(&peer).await.unwrap().len(), 1);
     let retry = j.send(params).await;
@@ -598,6 +627,29 @@ async fn the_last_contact_leaving_at_commit_settles_only_local_counts() {
     db.close().await;
     drop(j);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn failed_contact_lookup_after_publish_keeps_the_local_delivery() {
+    let j = judged(Model::default(), true).await;
+    j.topic().await;
+    let peer = j.contact_subscriber().await;
+    j.hub
+        .store
+        .put_state(&j.grant.user_id, "xstate:key", Some("{}"))
+        .await
+        .unwrap();
+    let params = json!({"topic":"acme/#news","body":"plan","client_id":"post"});
+    j.redact();
+    let sent = j.send(params.clone()).await;
+    assert_eq!(sent["result"]["refused"], 1, "{sent}");
+    assert_eq!(sent["result"]["redacted"]["n"], 1);
+    j.retry(params, sent["result"].clone()).await;
+    let unkeyed = j.send(json!({"topic":"acme/#news","body":"work"})).await;
+    assert!(unkeyed["result"]["id"].is_string(), "{unkeyed}");
+    assert_eq!(unkeyed["result"]["refused"], 1);
+    assert_eq!(j.inbox().await.len(), 2);
+    assert!(j.hub.store.xinbox(&peer).await.unwrap().is_empty());
 }
 
 #[tokio::test]

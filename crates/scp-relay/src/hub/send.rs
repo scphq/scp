@@ -34,13 +34,15 @@ pub(super) fn duplicate(mut result: Value, client_id: &str, now: i64) -> Result<
     Ok(result)
 }
 
-pub(super) fn replay(seen: Idempotency, payload: &str, now: i64) -> Result<Option<Value>> {
+pub(super) fn replay(seen: Idempotency, payload: &str, now: i64) -> Result<Value> {
     if seen.payload_hash != payload {
-        return Ok(None);
+        return Err(invalid(
+            "client_id was already used for a different message",
+        ));
     }
     let result = serde_json::from_str(&seen.result)
         .map_err(|_| Error::new("unavailable", "invalid stored result"))?;
-    duplicate(result, &seen.client_id, now).map(Some)
+    duplicate(result, &seen.client_id, now)
 }
 
 impl AccountHub {
@@ -80,12 +82,9 @@ impl AccountHub {
                 .await;
             return Err(error);
         }
-        self.send_with_prior(c, from, p, floor, notice, None)
-            .await?
-            .ok_or_else(|| invalid("client_id was already used for a different message"))
+        self.send_with_prior(c, from, p, floor, notice, None).await
     }
 
-    /// A hash mismatch returns None so the judge can try the redacted body.
     pub(super) async fn send_with_prior(
         &mut self,
         c: &Connection,
@@ -94,7 +93,7 @@ impl AccountHub {
         floor: u64,
         notice: bool,
         prior: Option<Idempotency>,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Value> {
         if !notice && p["to"].as_str().is_some_and(scp_core::topic::is_topic) {
             return self.publish(c, from, p, floor, prior).await;
         }
@@ -212,7 +211,7 @@ impl AccountHub {
         floor: u64,
         notice: bool,
         prior: Option<Idempotency>,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Value> {
         if !notice {
             server_fields(p)?;
         }
@@ -559,7 +558,7 @@ impl AccountHub {
             )?;
         }
         self.fleet(json!({"type":"message","id":id,"thread":thread,"kind":kind,"from":self.address(sender),"to":recipients.iter().map(|e|self.address(e)).collect::<Vec<_>>()}));
-        Ok(Some(result))
+        Ok(result)
     }
     pub(super) async fn inbox(&self, c: &Connection, p: &Value) -> Result<Value> {
         let after = cursor(p)?;
