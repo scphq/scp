@@ -2,7 +2,7 @@ use super::*;
 use crate::core::now_ms;
 use crate::endpoints::tests::fixture;
 use crate::state::ConnectionId;
-use crate::store::schema::migrate;
+use crate::store::Engine;
 
 fn process() -> String {
     format!("pid:{}:fixture", std::process::id())
@@ -79,8 +79,8 @@ async fn listed(core: &mut Core, id: &str) -> bool {
 
 async fn restart(core: Core) -> Core {
     let paths = core.paths.clone();
-    let store = core.store.clone();
     drop(core);
+    let store = Engine::Sqlite.open(&paths.database).unwrap();
     let policy = paths.dir.join("policy.json");
     Core::new(store, Default::default(), paths, policy)
         .await
@@ -505,7 +505,10 @@ async fn migration_infers_nothing_from_hook_presence_or_harness_session() {
     let start = json!({"kind":"session_start","session_id":"one"});
     call(&mut core, client, "event", start).await;
     assert_eq!(report(&mut core, tool).await, json!({}));
-    assert_eq!(receipts(&core.must_endpoint(id).await.unwrap()), (1, 1));
+    let before = core.must_endpoint(id).await.unwrap();
+    assert!(integer(&before, "hook_seen").is_some());
+    assert_eq!(text(&before, "harness_session"), Some("one"));
+    assert_eq!(receipts(&before), (1, 1));
     for field in [
         "tool_reported",
         "hook_reported",
@@ -518,7 +521,6 @@ async fn migration_infers_nothing_from_hook_presence_or_harness_session() {
             .await
             .unwrap();
     }
-    migrate(core.store.as_ref(), now_ms()).await.unwrap();
     let mut core = restart(core).await;
     let row = core.must_endpoint(id).await.unwrap();
     assert!(integer(&row, "hook_seen").is_some());
@@ -529,7 +531,6 @@ async fn migration_infers_nothing_from_hook_presence_or_harness_session() {
     assert_eq!(row["report_session"], SqlValue::Null);
     let (shim, _) = hello(&mut core, json!({"resume":result["token"]})).await;
     assert_eq!(report(&mut core, shim).await, marked());
-    migrate(core.store.as_ref(), now_ms()).await.unwrap();
     let core = restart(core).await;
     assert_eq!(receipts(&core.must_endpoint(id).await.unwrap()), (1, 0));
     let _ = std::fs::remove_dir_all(&core.paths.dir);
