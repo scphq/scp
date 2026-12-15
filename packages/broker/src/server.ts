@@ -406,6 +406,9 @@ function hookOf(s: Conn<Connection>) {
     ...(s.data.process ? { process: s.data.process } : {}),
     ...(s.data.harnessSession ? { harnessSession: s.data.harnessSession } : {}),
     ...(s.data.reportEpoch !== undefined ? { reportEpoch: s.data.reportEpoch } : {}),
+    onTakeover(epoch: number) {
+      s.data.reportEpoch = epoch
+    },
   }
 }
 
@@ -1097,14 +1100,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
     if (binding.aligned) align(binding.aligned.id, binding.aligned.from, binding.aligned.to)
     if (result.merge) {
-      const { retired, from, survivor, session } = result.merge
+      const { retired, retiredEpoch, from, survivor, session } = result.merge
+      const survivorEpoch = core.reportEpoch(survivor)
       const prior = binding.attempt?.before.find((row) => row.id === retired)?.process
       const accepted = core.processOf(survivor)
       if (prior && accepted && prior !== accepted) align(retired, prior, accepted)
       for (const { data } of connections) {
         if (data.endpoint === retired) {
           data.endpoint = survivor
-          if (data.reportEpoch != null) data.reportEpoch = core.reportEpoch(survivor)
+          data.reportEpoch = data.reportEpoch === retiredEpoch ? survivorEpoch : null
         }
         if (data.lineage === retired) data.lineage = survivor
         if (data.waker === retired) data.waker = survivor

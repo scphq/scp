@@ -109,6 +109,7 @@ interface HookReport {
   process?: string
   harnessSession?: string
   reportEpoch?: number | null
+  onTakeover?: (epoch: number) => void
 }
 
 export const HUMAN_HANDLE = "_human"
@@ -792,6 +793,7 @@ type BeforeMerge = (visibleTo: (viewer: string) => boolean) => void
 
 export interface SessionMerge {
   retired: string
+  retiredEpoch: number
   from: string
   survivor: string
   survivorWas?: string
@@ -2262,7 +2264,8 @@ export class RelayCore {
 
   /**
    * a session's hook endpoint left for `to`: its unread mail moves there and it lets go of the session, the harness session it reported and
-   * the harness process, so nothing takes it for that session's endpoint again and no lineage lands on it. Keep the prior row for receipt handover.
+   * the harness process, so nothing takes it for that session's endpoint again and no lineage lands on it.
+   * Returns the moved seqs, the stop budget and the prior row for receipt handover.
    */
   private leaveHooks(hooks: EndpointRow, to: string, probe?: SessionProbe): { moved: number[]; stopBlocks: number; receiptFrom: EndpointRow } {
     const moved = this.sql
@@ -3090,21 +3093,21 @@ export class RelayCore {
     this.objectives.transferSession(() => this.transferIdentity(hook, tool))
     this.sql.all(
       `UPDATE endpoints SET parent_ep = NULL, parent_addr = NULL, link_under = NULL, linked = NULL, tree = NULL, depth = 0,
-       ${RESET_REPORTS}, process_key = NULL, process = NULL, surface = NULL, hook_seen = NULL, wake = NULL, waker_left = NULL, peek = NULL, connections = 0, wakers = 0 WHERE id = ?`,
+       process = NULL, surface = NULL, hook_seen = NULL, wake = NULL, waker_left = NULL, peek = NULL, connections = 0, wakers = 0 WHERE id = ?`,
       tool.id,
     )
     const stale = staleReports(hook)
     if (stale) this.sql.all(`UPDATE endpoints SET ${RESET_REPORTS} WHERE id = ?`, hook.id)
     const compatible = !staleReports(tool) && (stale || !hook.report_session || !tool.report_session || hook.report_session === tool.report_session)
     this.sql.all(
-      `UPDATE endpoints SET tool_reported = MAX(tool_reported, ?), hook_reported = MAX(hook_reported, ?), report_key = ?, report_session = COALESCE(report_session, ?),
+      `UPDATE endpoints SET tool_reported = MAX(tool_reported, ?), hook_reported = MAX(hook_reported, ?), report_key = ?, report_session = ?,
        token_hash = ?, surface = ?, session = ?, session_key = ?, process_key = ?, wake = ?, waker_left = ?, connections = ?, wakers = ?,
        rules = COALESCE(rules, ?), title = COALESCE(title, ?), title_auto = CASE WHEN title IS NULL THEN ? ELSE title_auto END, peek = COALESCE(peek, ?),
        status_note = CASE WHEN status_state IS NULL THEN ? ELSE status_note END, status_state = COALESCE(status_state, ?) WHERE id = ?`,
       compatible ? tool.tool_reported : 0,
       compatible ? tool.hook_reported : 0,
       reportKey(hook.process, key),
-      compatible ? tool.report_session : null,
+      reportThread(stale ? undefined : hook, compatible ? tool : undefined),
       mode === "claim" ? token : tool.token_hash,
       mode === "claim" ? surface : tool.surface,
       key,
@@ -3128,7 +3131,14 @@ export class RelayCore {
     }
     this.audit("merge", hook.id, null, { from, to, reason: "session" })
     const was = attempt.before.find((row) => row.id === hook.id)?.handle
-    return { retired: tool.id, from, survivor: hook.id, session: key, ...(was && was !== hook.handle ? { survivorWas: was } : {}) }
+    return {
+      retired: tool.id,
+      retiredEpoch: tool.report_epoch,
+      from,
+      survivor: hook.id,
+      session: key,
+      ...(was && was !== hook.handle ? { survivorWas: was } : {}),
+    }
   }
 
   private sessionObjectiveBound({ tool, hook }: SessionPair): boolean {
@@ -5730,8 +5740,7 @@ export class RelayCore {
     const carry = from?.hook_reported && from.report_key === key && !staleReports(from) ? from : undefined
     const changed = reset || staleReports(row)
     const current = changed ? null : row.report_session
-    const confirmed = row.hook_reported ? current : null
-    const next = confirmed ?? carry?.report_session ?? thread ?? current
+    const next = reportThread(changed ? undefined : row, carry, thread)
     if (changed || (current && current !== next)) this.sql.all(`UPDATE endpoints SET ${RESET_REPORTS} WHERE id = ?`, row.id)
     if (carry || current !== next || (!changed && row.report_key && row.report_key !== key))
       this.sql.all(
@@ -5759,7 +5768,7 @@ export class RelayCore {
 
   firstToolCall(endpoint: string, epoch?: number | null, harnessSession?: string, params: object = {}): Pick<EndpointView, "hook_note"> {
     const row = this.mustEndpoint(endpoint)
-    if (!localAgent(row) || !row.connections || !row.token_hash || subSession(row) || (epoch !== undefined && epoch !== row.report_epoch))
+    if (!localAgent(row) || !row.connections || !row.token_hash || subSession(row) || (epoch !== undefined && epoch !== row.report_epoch) || staleReports(row))
       throw new RelayError("unauthorized", "only the current agent session reports its tool calls")
     if (Object.keys(params).length) throw new RelayError("invalid_params", "first_tool_call takes no parameters")
     if (bareBinding(row)) return {}
@@ -5768,7 +5777,7 @@ export class RelayCore {
       this.sql.all(
         "UPDATE endpoints SET tool_reported = 1, report_key = ?, report_session = COALESCE(report_session, ?) WHERE id = ?",
         row.report_key,
-        harnessSession ?? null,
+        row.hook_reported ? null : (harnessSession ?? null),
         endpoint,
       )
       row.tool_reported = 1
@@ -5779,15 +5788,15 @@ export class RelayCore {
   private reportHook(row: EndpointRow, options: HookReport, session: string | null, end = false): void {
     if (!options.transient || !localAgent(row) || subSession(row)) return
     if (options.reportEpoch !== undefined && options.reportEpoch !== row.report_epoch) return
-    if (bareBinding(row)) return
+    if (bareBinding(row) || staleReports(row)) return
     if (row.process === null ? options.process !== undefined : !options.process || !sameHarness(row.process, options.process)) return
     if (session && (!HARNESS_SESSION.test(session) || (options.harnessSession && session !== options.harnessSession))) return
     const thread = session ?? options.harnessSession ?? null
-    if (thread && row.report_session && thread !== row.report_session) return
+    if (row.hook_reported && thread && row.report_session && thread !== row.report_session) return
     if (end) this.sql.all(`UPDATE endpoints SET ${RESET_REPORTS} WHERE id = ?`, row.id)
     else if (!row.hook_reported || (thread && !row.report_session))
       this.sql.all(
-        "UPDATE endpoints SET hook_reported = 1, report_key = ?, report_session = COALESCE(report_session, ?) WHERE id = ?",
+        "UPDATE endpoints SET hook_reported = 1, report_key = ?, report_session = ? WHERE id = ?",
         reportKey(row.process, row.session ?? row.session_key),
         thread,
         row.id,
@@ -6082,19 +6091,31 @@ export class RelayCore {
    * full key of one pid), or any hook when no process holds it. A hook of another process takes the endpoint over once the holder is gone (a
    * harness restarted under the same session key); while it runs, that hook is a child that inherited the key and acts for nothing.
    */
-  private holds(row: EndpointRow, options: { transient?: boolean; process?: string }, preview = false): boolean {
+  private holds(row: EndpointRow, options: HookReport, preview = false): boolean {
     if (!options.transient || row.process === null) return true
     if (options.process === undefined) return false
     if (sameHarness(row.process, options.process)) return true
     const pid = Number(/^pid:(\d+)/.exec(row.process)?.[1])
     if (!pid || this.alive(pid)) return false
     if (preview) return true
-    this.sql.all(`UPDATE endpoints SET ${RESET_REPORTS}, process_key = NULL, process = ? WHERE id = ? AND process = ?`, options.process, row.id, row.process)
+    const taken = one<{ report_epoch: number }>(
+      this.sql,
+      `UPDATE endpoints SET ${RESET_REPORTS}, process_key = NULL, process = ? WHERE id = ? AND process = ? AND report_epoch = ? RETURNING report_epoch`,
+      options.process,
+      row.id,
+      row.process,
+      row.report_epoch,
+    )
+    if (!taken) return false
+    if (options.reportEpoch === row.report_epoch) {
+      options.reportEpoch = taken.report_epoch
+      options.onTakeover?.(taken.report_epoch)
+    }
     row.process_key = null
     row.hook_reported = row.tool_reported = 0
     row.report_key = null
     row.report_session = null
-    row.report_epoch++
+    row.report_epoch = taken.report_epoch
     row.process = options.process
     return true
   }
@@ -11575,6 +11596,13 @@ function bareBinding(row: EndpointRow): boolean {
 
 function reportKey(process: string | null, session: string | null): string {
   return JSON.stringify([process, session])
+}
+
+function reportThread(row?: EndpointRow, from?: EndpointRow, launch?: string | null): string | null {
+  const current = row?.hook_reported ? row : undefined
+  const carried = from?.hook_reported ? from : undefined
+  if (current || carried) return current?.report_session ?? carried?.report_session ?? null
+  return launch ?? row?.report_session ?? from?.report_session ?? null
 }
 
 function staleReports(row: EndpointRow): boolean {

@@ -142,6 +142,64 @@ async fn bare_hook_can_report_for_a_full_binding_with_the_same_pid() {
 }
 
 #[tokio::test]
+async fn the_first_owning_hook_replaces_the_shim_launch_thread() {
+    let mut core = fixture().await.unwrap();
+    let mut identity = claim();
+    identity["harness_session"] = json!("launch");
+    let (tool, result) = hello(&mut core, json!({"claim":identity})).await;
+    let id = result["endpoint"]["id"].as_str().unwrap();
+    assert_eq!(report(&mut core, tool).await, marked());
+    let before = core.must_endpoint(id).await.unwrap();
+    assert_eq!(text(&before, "report_session"), Some("launch"));
+    let launch = hook(&mut core, &identity, id).await;
+    identity["harness_session"] = json!("current");
+    let current = hook(&mut core, &identity, id).await;
+    call(&mut core, current, "prompted", json!({})).await;
+    let row = core.must_endpoint(id).await.unwrap();
+    assert_eq!(epoch(&row), epoch(&before));
+    assert_eq!(receipts(&row), (1, 1));
+    assert_eq!(text(&row, "report_session"), Some("current"));
+    let end = json!({"kind":"session_end","session_id":"launch"});
+    call(&mut core, launch, "event", end).await;
+    assert_eq!(report(&mut core, tool).await, json!({}));
+    let end = json!({"kind":"session_end","session_id":"current"});
+    call(&mut core, current, "event", end).await;
+    refused(&mut core, tool, ErrorCode::Unauthorized).await;
+    let _ = std::fs::remove_dir_all(&core.paths.dir);
+}
+
+#[tokio::test]
+async fn a_threadless_hook_does_not_confirm_the_shim_launch_thread() {
+    let mut core = fixture().await.unwrap();
+    let mut launch = claim();
+    launch["harness_session"] = json!("launch");
+    let (tool, result) = hello(&mut core, json!({"claim":launch})).await;
+    let id = result["endpoint"]["id"].as_str().unwrap();
+    let hint = core.must_endpoint(id).await.unwrap();
+    let client = hook(&mut core, &claim(), id).await;
+    call(&mut core, client, "prompted", json!({})).await;
+    assert_eq!(report(&mut core, tool).await, json!({}));
+    let row = core.must_endpoint(id).await.unwrap();
+    assert_eq!(text(&row, "report_session"), None);
+    assert_eq!(report_thread(Some(&row), Some(&hint), None), None);
+    core.disconnect(tool).await;
+    let params = json!({"resume":result["token"],"session":"env:subject",
+        "process":process(),"harness_session":"launch"});
+    let (shim, _) = hello(&mut core, params).await;
+    let row = core.must_endpoint(id).await.unwrap();
+    assert_eq!(receipts(&row), (1, 1));
+    assert_eq!(text(&row, "report_session"), None);
+    let event = json!({"kind":"tool","session_id":"current"});
+    call(&mut core, client, "event", event).await;
+    let row = core.must_endpoint(id).await.unwrap();
+    assert_eq!(text(&row, "report_session"), Some("current"));
+    let end = json!({"kind":"session_end","session_id":"current"});
+    call(&mut core, client, "event", end).await;
+    refused(&mut core, shim, ErrorCode::Unauthorized).await;
+    let _ = std::fs::remove_dir_all(&core.paths.dir);
+}
+
+#[tokio::test]
 async fn confirmed_thread_outlives_restart_and_a_stale_claim_or_resume() {
     for resume in [false, true] {
         let mut core = fixture().await.unwrap();
@@ -293,7 +351,68 @@ async fn a_new_session_or_process_drops_both_receipts_before_the_next_hook() {
 }
 
 #[tokio::test]
-async fn taking_hook_cannot_report_with_the_dead_process_epoch() {
+async fn a_stale_binding_refuses_tools_and_ignores_hooks_before_reconnect() {
+    for prompted in [false, true] {
+        let mut core = fixture().await.unwrap();
+        let mut identity = claim();
+        identity["harness_session"] = json!("one");
+        let (tool, result) = hello(&mut core, json!({"claim":identity})).await;
+        let id = result["endpoint"]["id"].as_str().unwrap();
+        let client = hook(&mut core, &identity, id).await;
+        if prompted {
+            call(&mut core, client, "prompted", json!({})).await;
+        }
+        let before = core.must_endpoint(id).await.unwrap();
+        core.store
+            .all(
+                "UPDATE endpoints SET session = 'env:next' WHERE id = ?",
+                &[opt(Some(id))],
+            )
+            .await
+            .unwrap();
+        refused(&mut core, tool, ErrorCode::Unauthorized).await;
+        let caller = core.connection(tool).unwrap();
+        let err = core.first_tool_call(&caller, &Map::new()).await.unwrap_err();
+        assert_eq!(err.data.unwrap().code, ErrorCode::Unauthorized);
+        call(&mut core, client, "prompted", json!({})).await;
+        let end = json!({"kind":"session_end","session_id":"one"});
+        call(&mut core, client, "event", end).await;
+        let row = core.must_endpoint(id).await.unwrap();
+        assert_eq!(row["report_key"], before["report_key"]);
+        assert_eq!(epoch(&row), epoch(&before));
+        assert_eq!(receipts(&row), (0, i64::from(prompted)));
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_takeover_does_not_grant_ownership_or_refresh_the_socket() {
+    let mut core = fixture().await.unwrap();
+    let mut old = claim();
+    old["process"] = json!("pid:4294967295:old");
+    let (tool, result) = hello(&mut core, json!({"claim":old})).await;
+    let id = result["endpoint"]["id"].as_str().unwrap();
+    assert_eq!(report(&mut core, tool).await, marked());
+    let taking = hook(&mut core, &claim(), id).await;
+    let (_, caller) = core.hook_of(taking).unwrap();
+    let before = core.must_endpoint(id).await.unwrap();
+    core.store
+        .all(
+            "UPDATE endpoints SET report_epoch = report_epoch + 1 WHERE id = ?",
+            &[opt(Some(id))],
+        )
+        .await
+        .unwrap();
+    assert!(!core.holds(&before, &caller).await.unwrap());
+    let row = core.must_endpoint(id).await.unwrap();
+    assert_eq!(row["process"], before["process"]);
+    assert_eq!(receipts(&row), (1, 0));
+    assert_eq!(core.connection(taking).unwrap().report_epoch, Some(epoch(&before)));
+    let _ = std::fs::remove_dir_all(&core.paths.dir);
+}
+
+#[tokio::test]
+async fn only_the_taking_hook_reports_on_the_new_generation() {
     let mut core = fixture().await.unwrap();
     let mut old = claim();
     old["process"] = json!("pid:4294967295:old");
@@ -302,18 +421,24 @@ async fn taking_hook_cannot_report_with_the_dead_process_epoch() {
     let generation = epoch(&core.must_endpoint(id).await.unwrap());
     assert_eq!(report(&mut core, tool).await, marked());
     let next = claim();
+    let stale = hook(&mut core, &next, id).await;
     let taking = hook(&mut core, &next, id).await;
     let reply = call(&mut core, taking, "prompted", json!({})).await;
     assert_eq!(reply["prompted"], true);
     let row = core.must_endpoint(id).await.unwrap();
     assert_eq!(text(&row, "process"), next["process"].as_str());
     assert_eq!(epoch(&row), generation + 1);
-    assert_eq!(receipts(&row), (0, 0));
-    assert_eq!(text(&row, "report_key"), None);
+    assert_eq!(receipts(&row), (0, 1));
+    assert_eq!(core.connection(taking).unwrap().report_epoch, Some(epoch(&row)));
+    assert_eq!(core.connection(stale).unwrap().report_epoch, Some(generation));
     refused(&mut core, tool, ErrorCode::Unauthorized).await;
-    let fresh = hook(&mut core, &next, id).await;
-    call(&mut core, fresh, "prompted", json!({})).await;
-    assert_eq!(receipts(&core.must_endpoint(id).await.unwrap()), (0, 1));
+    let params = json!({"resume":result["token"],"session":"env:subject","process":process()});
+    let (shim, _) = hello(&mut core, params).await;
+    assert_eq!(report(&mut core, shim).await, json!({}));
+    call(&mut core, stale, "event", json!({"kind":"session_end"})).await;
+    assert_eq!(report(&mut core, shim).await, json!({}));
+    call(&mut core, taking, "event", json!({"kind":"session_end"})).await;
+    refused(&mut core, shim, ErrorCode::Unauthorized).await;
     let _ = std::fs::remove_dir_all(&core.paths.dir);
 }
 
@@ -410,12 +535,15 @@ async fn only_the_owning_primary_hook_clears_a_mark() {
     call(&mut core, client, "event", child).await;
     let sibling = json!({"kind":"tool","session_id":"two"});
     call(&mut core, client, "event", sibling).await;
-    identity["harness_session"] = json!("two");
-    let other = hook(&mut core, &identity, id).await;
-    call(&mut core, other, "prompted", json!({})).await;
     assert!(listed(&mut core, id).await);
     let own = json!({"kind":"tool","session_id":"one"});
     call(&mut core, client, "event", own).await;
+    identity["harness_session"] = json!("two");
+    let other = hook(&mut core, &identity, id).await;
+    call(&mut core, other, "prompted", json!({})).await;
+    let end = json!({"kind":"session_end","session_id":"two"});
+    call(&mut core, other, "event", end).await;
+    assert_eq!(report(&mut core, tool).await, json!({}));
     assert_eq!(receipts(&core.must_endpoint(id).await.unwrap()), (1, 1));
     assert!(!listed(&mut core, id).await);
     let _ = std::fs::remove_dir_all(&core.paths.dir);
@@ -576,8 +704,17 @@ async fn repair_moves_the_tool_receipt_and_refreshes_the_moved_connection() {
     let mut core = fixture().await.unwrap();
     let tool_claim = json!({"handle":"tool","harness":"claude-code",
         "process":process(),"harness_session":"one"});
-    let (tool, result) = hello(&mut core, json!({"claim":tool_claim,"instance":"shim"})).await;
+    let (stale, result) = hello(&mut core, json!({"claim":tool_claim,"instance":"shim"})).await;
     let old = result["endpoint"]["id"].as_str().unwrap();
+    core.store
+        .all(
+            "UPDATE endpoints SET report_epoch = report_epoch + 1 WHERE id = ?",
+            &[opt(Some(old))],
+        )
+        .await
+        .unwrap();
+    refused(&mut core, stale, ErrorCode::Unauthorized).await;
+    let (tool, _) = hello(&mut core, json!({"resume":result["token"]})).await;
     assert_eq!(report(&mut core, tool).await, json!({}));
     let before = core.must_endpoint(old).await.unwrap();
     assert_eq!(receipts(&before), (1, 0));
@@ -595,13 +732,19 @@ async fn repair_moves_the_tool_receipt_and_refreshes_the_moved_connection() {
     identity["harness"] = json!("claude-code");
     identity["harness_session"] = json!("one");
     let client = hook(&mut core, &identity, "worker").await;
-    assert_eq!(receipts(&core.must_endpoint(old).await.unwrap()), (0, 0));
+    let retired = core.must_endpoint(old).await.unwrap();
+    assert_eq!(receipts(&retired), (0, 0));
+    assert_eq!(epoch(&retired), epoch(&before) + 1);
     let survivor = core.must_endpoint("worker").await.unwrap();
     assert_eq!(receipts(&survivor), (1, 0));
     let expected = format!(r#"["{}","env:subject"]"#, process());
     assert_eq!(text(&survivor, "report_key"), Some(expected.as_str()));
     assert_eq!(core.connection(tool).unwrap().report_epoch, Some(7));
     assert_eq!(report(&mut core, tool).await, json!({}));
+    let moved = core.connection(stale).unwrap();
+    assert_eq!(moved.endpoint.as_deref(), Some("worker"));
+    assert_eq!(moved.report_epoch, None);
+    refused(&mut core, stale, ErrorCode::Unauthorized).await;
     call(&mut core, client, "prompted", json!({})).await;
     assert_eq!(receipts(&core.must_endpoint("worker").await.unwrap()), (1, 1));
     let _ = std::fs::remove_dir_all(&core.paths.dir);
@@ -638,6 +781,16 @@ async fn leave_and_spawn_exit_revoke_both_reports_and_old_sockets() {
         assert_eq!(text(&row, "report_session"), None);
         assert_eq!(text(&row, "report_key"), None);
         refused(&mut core, tool, ErrorCode::Unauthorized).await;
+        if !spawn {
+            core.disconnect(tool).await;
+            identity["session"] = json!("env:fresh");
+            let (fresh, reply) = hello(&mut core, json!({"claim":identity})).await;
+            assert_eq!(reply["endpoint"]["id"], id);
+            assert_eq!(report(&mut core, fresh).await, marked());
+            let reply = call(&mut core, client, "prompted", json!({})).await;
+            assert_eq!(reply["prompted"], true);
+            assert_eq!(report(&mut core, fresh).await, marked());
+        }
         let _ = std::fs::remove_dir_all(&core.paths.dir);
     }
 }

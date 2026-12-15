@@ -40,6 +40,23 @@ fn reported(row: &Row, column: &str) -> bool {
     integer(row, column).unwrap_or(0) != 0
 }
 
+fn report_thread<'a>(
+    row: Option<&'a Row>,
+    from: Option<&'a Row>,
+    launch: Option<&'a str>,
+) -> Option<&'a str> {
+    let current = row.filter(|r| reported(r, "hook_reported"));
+    let carried = from.filter(|r| reported(r, "hook_reported"));
+    if current.is_some() || carried.is_some() {
+        return current
+            .and_then(|r| text(r, "report_session"))
+            .or_else(|| carried.and_then(|r| text(r, "report_session")));
+    }
+    launch
+        .or_else(|| row.and_then(|r| text(r, "report_session")))
+        .or_else(|| from.and_then(|r| text(r, "report_session")))
+}
+
 // An older broker can change the binding without touching the receipts.
 fn stale(row: &Row) -> bool {
     (reported(row, "tool_reported")
@@ -104,12 +121,7 @@ impl Core {
         });
         let changed = reset || stale(row);
         let current = text(row, "report_session").filter(|_| !changed);
-        // The shim can reconnect with its launch thread after a hook confirmed a new one.
-        let next = current
-            .filter(|_| reported(row, "hook_reported"))
-            .or_else(|| carry.and_then(|r| text(r, "report_session")))
-            .or(thread)
-            .or(current);
+        let next = report_thread((!changed).then_some(row), carry, thread);
         if changed || (current.is_some() && current != next) {
             self.reset_reports(row).await?;
         }
@@ -157,15 +169,16 @@ impl Core {
             .zip(thread)
             .is_some_and(|(a, b)| a != b);
         let compatible = !stale(tool) && (reset || !conflict);
+        let next = report_thread((!reset).then_some(hook), compatible.then_some(tool), None);
         self.store
             .all(
                 "UPDATE endpoints SET tool_reported = MAX(tool_reported, ?), hook_reported = MAX(hook_reported, ?),
-                 report_key = ?, report_session = COALESCE(report_session, ?) WHERE id = ?",
+                 report_key = ?, report_session = ? WHERE id = ?",
                 &[
                     SqlValue::Int(i64::from(compatible && reported(tool, "tool_reported"))),
                     SqlValue::Int(i64::from(compatible && reported(tool, "hook_reported"))),
                     SqlValue::Text(report_key(text(hook, "process"), Some(key))),
-                    opt(thread.filter(|_| compatible)),
+                    opt(next),
                     opt(text(hook, "id")),
                 ],
             )
@@ -216,14 +229,14 @@ impl Core {
         }
         if !reported(&row, "tool_reported") {
             let key = report_key(text(&row, "process"), session(&row));
+            let launch = caller
+                .harness_session
+                .as_deref()
+                .filter(|_| !reported(&row, "hook_reported"));
             self.store
                 .all(
                     "UPDATE endpoints SET tool_reported = 1, report_key = ?, report_session = COALESCE(report_session, ?) WHERE id = ?",
-                    &[
-                        opt(Some(&key)),
-                        opt(caller.harness_session.as_deref()),
-                        opt(Some(id)),
-                    ],
+                    &[opt(Some(&key)), opt(launch), opt(Some(id))],
                 )
                 .await?;
             row.insert("tool_reported".into(), SqlValue::Int(1));
@@ -243,9 +256,12 @@ impl Core {
         payload: Option<&str>,
         end: bool,
     ) -> Result<(), RpcError> {
+        let epoch = hook
+            .connection
+            .and_then(|id| self.state.connections.get(&id)?.report_epoch);
         if !hook.transient
-            || hook.report_epoch.is_none()
-            || hook.report_epoch != integer(row, "report_epoch")
+            || epoch.is_none()
+            || epoch != integer(row, "report_epoch")
             || !local_agent(row)
             || bare(row)
             || stale(row)
@@ -263,15 +279,16 @@ impl Core {
         }
         let thread = payload.or(claimed);
         let current = text(row, "report_session");
-        if thread.zip(current).is_some_and(|(a, b)| a != b) {
+        let confirmed = reported(row, "hook_reported");
+        if confirmed && thread.zip(current).is_some_and(|(a, b)| a != b) {
             return Ok(());
         }
         if end {
             self.reset_reports(row).await?;
-        } else if !reported(row, "hook_reported") || (thread.is_some() && current.is_none()) {
+        } else if !confirmed || (thread.is_some() && current.is_none()) {
             self.store
                 .all(
-                    "UPDATE endpoints SET hook_reported = 1, report_key = ?, report_session = COALESCE(report_session, ?) WHERE id = ?",
+                    "UPDATE endpoints SET hook_reported = 1, report_key = ?, report_session = ? WHERE id = ?",
                     &[
                         SqlValue::Text(report_key(text(row, "process"), session(row))),
                         opt(thread),

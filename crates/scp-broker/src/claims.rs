@@ -2163,23 +2163,13 @@ impl Core {
             .get("title")
             .and_then(Value::as_str)
             .ok_or_else(|| RpcError::invalid_params("title must be a string"))?;
-        let c = self.connection(conn)?;
+        let (_, hook) = self.hook_of(conn)?;
         let row = self.actor_row(conn).await?;
         let title = crate::session::hook_title(title);
         let Some(title) = title.filter(|_| text(&row, "kind") == Some("agent")) else {
             return Ok(json!({"changed": false}));
         };
-        if !self
-            .holds(
-                &row,
-                &crate::session::HookOf {
-                    transient: c.mode == Mode::Transient,
-                    process: c.process.clone(),
-                    ..Default::default()
-                },
-            )
-            .await?
-        {
+        if !self.holds(&row, &hook).await? {
             return Ok(json!({"changed": false}));
         }
         let root = text(&row, "id").ok_or_else(RpcError::internal)?.to_owned();

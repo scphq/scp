@@ -117,6 +117,46 @@ brokerSuite("broker hook reports", (start) => {
     expect(await refusal(shim.request(method))).toBe("unauthorized");
   });
 
+  test("the first owning hook replaces the shim's unconfirmed launch thread after restart", async () => {
+    const broker = await start();
+    const identity = { ...claim(), harness_session: "launch" };
+    const subject = await broker.agent("subject", "codex", {}, identity);
+    const prior = await broker.hook(identity);
+    await prior.request("event", { kind: "session_end", session_id: "launch" });
+    await broker.restart();
+    const shim = await broker.wire();
+    const { session, process, harness_session } = identity;
+    expect((await shim.hello({ resume: subject.hello.token, session, process, harness_session, instance: "shim" })).endpoint?.id).toBe(subject.id);
+    expect(await shim.request(method)).toEqual(marked);
+    const current = await broker.hook({ ...identity, harness_session: "current" });
+    await current.request("prompted", { session_id: "current" });
+    expect(await shim.request(method)).toEqual({});
+    expect(await row(shim, subject.id)).not.toHaveProperty("hook_note");
+    await current.request("event", { kind: "session_end", session_id: "current" });
+    expect(await refusal(shim.request(method))).toBe("unauthorized");
+  });
+
+  test("only the hook taking over a dead process can report on the new generation", async () => {
+    const broker = await start();
+    const identity = claim();
+    const subject = await broker.agent("subject", "codex", {}, { ...identity, process: "pid:2147483647:old" });
+    const stale = await broker.hook(identity);
+    const taking = await broker.hook(identity);
+    expect(stale.hello.endpoint?.id).toBe(subject.id);
+    expect(taking.hello.endpoint?.id).toBe(subject.id);
+    expect(await subject.request(method)).toEqual(marked);
+    await taking.request("event", { kind: "tool", session_id: "current" });
+    expect(await refusal(subject.request(method))).toBe("unauthorized");
+    const shim = await broker.wire();
+    expect((await shim.hello({ resume: subject.hello.token, session: identity.session, process: identity.process })).endpoint?.id).toBe(subject.id);
+    expect(await shim.request(method)).toEqual({});
+    const end = { kind: "session_end", session_id: "current" };
+    await stale.request("event", end);
+    expect(await shim.request(method)).toEqual({});
+    await taking.request("event", end);
+    expect(await refusal(shim.request(method))).toBe("unauthorized");
+  });
+
   test("a session changed by another broker cannot inherit the prior tool report", async () => {
     const broker = await start();
     const subject = await broker.agent("subject", "codex", {}, claim());
@@ -169,26 +209,31 @@ brokerSuite("broker hook reports", (start) => {
     expect(fresh.id).toBe(old.id);
     expect(await row(fresh, fresh.id)).not.toHaveProperty("hook_note");
     expect(await fresh.request(method)).toEqual(marked);
-    if (!hook.closed) await hook.request("prompted");
+    expect(hook.closed).toBe(false);
+    expect(await hook.request("prompted")).toMatchObject({ prompted: true });
     expect(await row(fresh, fresh.id)).toMatchObject(marked);
     const own = await broker.hook({ ...claim(), session: "env:fresh" });
     await own.request("event", { kind: "tool", session_id: "fresh" });
     expect(await row(fresh, fresh.id, "snapshot")).not.toHaveProperty("hook_note");
   });
 
-  test("sibling threads, child activity and a non-hook connection cannot clear a mark", async () => {
+  test("child activity and a non-hook connection cannot clear a mark, and sibling threads cannot replace a confirmed hook", async () => {
     const broker = await start();
     const identity = { ...claim(), harness_session: "one" };
     const subject = await broker.agent("subject", "codex", {}, identity);
     await subject.request(method);
     await subject.request("prompted");
-    const sibling = await broker.hook({ ...identity, harness_session: "two" });
-    await sibling.request("prompted");
     const own = await broker.hook(identity);
     await own.request("prompted", { session_id: "two" });
     await own.request("event", { kind: "tool", agent: "child" });
     await own.request("event", { kind: "tool", session_id: "two" });
     expect(await row(subject, subject.id)).toMatchObject(marked);
+    await own.request("prompted");
+    expect(await subject.request(method)).toEqual({});
+    const sibling = await broker.hook({ ...identity, harness_session: "two" });
+    await sibling.request("prompted");
+    await sibling.request("event", { kind: "session_end", session_id: "two" });
+    expect(await subject.request(method)).toEqual({});
     await own.request("event", { kind: "session_end", session_id: "one" });
     expect(await row(subject, subject.id)).not.toHaveProperty("hook_note");
     expect(await refusal(subject.request(method))).toBe("unauthorized");

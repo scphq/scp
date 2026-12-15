@@ -529,7 +529,7 @@ impl Core {
                 }
                 MailWait::Stop | MailWait::Inject { .. } => {
                     let (_, hook) = self.hook_of(*conn)?;
-                    if !self.check_holder(row, &hook, true).await? {
+                    if !self.would_hold(row, &hook).await {
                         continue;
                     }
                     if let MailWait::Inject { prompt_only } = wait {

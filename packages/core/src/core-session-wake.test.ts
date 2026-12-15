@@ -2854,12 +2854,14 @@ test("only accepted primary transient reports clear the mark, and a new process 
   core.prompted(id)
   core.event(id, { kind: "tool" })
   core.event(id, { kind: "tool", agent: "child" }, own)
-  core.event(id, { kind: "tool", session_id: "another" }, own)
+  core.event(id, { kind: "tool", session_id: "another" }, { ...own, harnessSession: "one" })
   core.event(id, { kind: "tool" }, { transient: true, process: "pid:456" })
   core.prompted(id, { ...own, process: "pid:456:child" })
   expect(note()).toBe("no_hook_reported")
   core.event(id, { kind: "session_start", session_id: "one" }, own)
   expect(note()).toBeUndefined()
+  core.prompted(id, { ...own, harnessSession: "another" })
+  expect(row(id).report_session).toBe("one")
   core.disconnect(id)
   clock.now += (LIMITS.hookIdleS + 1) * 1000
   const next = { ...claim, process: "pid:456:next" }
@@ -2920,6 +2922,39 @@ test("a bare hook process can report for a full key of the same pid", () => {
   }
 })
 
+test("the first owning hook replaces a thread supplied only by the shim", () => {
+  for (const launch of ["claim", "tool"]) {
+    const { core, row } = setup()
+    const claim = { ...hook, harness: "codex", ...(launch === "claim" ? { harness_session: "launch" } : {}) }
+    const { id } = core.claim(claim).endpoint
+    const epoch = row(id).report_epoch
+    expect(core.firstToolCall(id, epoch, "launch")).toEqual({ hook_note: "no_hook_reported" })
+    expect(row(id)).toMatchObject({ report_session: "launch", hook_reported: 0 })
+    const own = { transient: true, process: processKey, reportEpoch: epoch }
+    core.prompted(id, { ...own, sessionId: "current" })
+    expect(row(id)).toMatchObject({ report_session: "current", hook_reported: 1, tool_reported: 1, report_epoch: epoch })
+    core.event(id, { kind: "session_end", session_id: "launch" }, own)
+    expect(core.firstToolCall(id, epoch, "launch")).toEqual({})
+    core.event(id, { kind: "session_end", session_id: "current" }, own)
+    expect(refusal(() => core.firstToolCall(id, epoch))).toBe("unauthorized")
+  }
+})
+
+test("a hook without a thread never confirms the shim's launch thread", () => {
+  const { core, row } = setup()
+  const claim = { ...hook, harness: "codex", harness_session: "launch" }
+  const { endpoint, token } = core.claim(claim)
+  const own = { transient: true, process: processKey }
+  core.prompted(endpoint.id, own)
+  expect(core.firstToolCall(endpoint.id, row(endpoint.id).report_epoch, "launch")).toEqual({})
+  expect(row(endpoint.id).report_session).toBeNull()
+  core.disconnect(endpoint.id)
+  core.resume(token!, claim)
+  expect(row(endpoint.id)).toMatchObject({ hook_reported: 1, report_session: null })
+  core.event(endpoint.id, { kind: "tool", session_id: "current" }, own)
+  expect(row(endpoint.id).report_session).toBe("current")
+})
+
 test("a hook thread survives stale shim claims, resumes and tool calls", () => {
   for (const reconnect of ["claim", "resume"]) {
     const { core, row } = setup()
@@ -2955,6 +2990,22 @@ test.each(["new", "launch"])("a handle return carries the hook receipt without a
   expect(core.claim({ ...hook, harness_session: thread }).endpoint.id).toBe(id)
   expect(row(id)).toMatchObject({ hook_reported: 1, report_session: "new", harness_session: "old", harness_transcript: "/work/old.jsonl" })
   expect(row(early.id)).toMatchObject({ hook_reported: 0, harness_session: null, harness_transcript: null })
+})
+
+test("a stale binding refuses tool reports and ignores hook reports before reconnect", () => {
+  for (const prompted of [false, true]) {
+    const { core, row, sql } = setup()
+    const { id } = core.claim({ ...hook, harness: "codex", harness_session: "one" }).endpoint
+    const own = { transient: true, process: processKey, reportEpoch: row(id).report_epoch }
+    if (prompted) core.prompted(id, { ...own, sessionId: "one" })
+    const prior = row(id)
+    sql.all("UPDATE endpoints SET session = 'env:next' WHERE id = ?", id)
+    expect(refusal(() => core.firstToolCall(id, prior.report_epoch))).toBe("unauthorized")
+    expect(refusal(() => core.firstToolCall(id, prior.report_epoch, "one", { extra: true }))).toBe("unauthorized")
+    core.prompted(id, { ...own, sessionId: "one" })
+    core.event(id, { kind: "session_end", session_id: "one" }, own)
+    expect(row(id)).toMatchObject({ report_key: prior.report_key, report_epoch: prior.report_epoch, tool_reported: 0, hook_reported: Number(prompted) })
+  }
 })
 
 test("a foreign binding change retires both receipts on resume or claim", () => {
@@ -2994,17 +3045,39 @@ test("a foreign process change invalidates receipts even when the session key is
   expect(core.list().find((e) => e.id === endpoint.id)).not.toHaveProperty("hook_note")
 })
 
-test("a dead process takeover rejects the previous epoch on the taking hook", () => {
-  const { core, row, clock } = setup()
+test("a lost dead process takeover grants neither ownership nor a new epoch", () => {
+  let alive = () => true
+  const { core, row, sql } = setup({ alive: () => alive() })
   const { id } = core.claim({ ...hook, harness: "codex" }).endpoint
-  const next = { transient: true, process: "pid:456:next" }
   const reportEpoch = row(id).report_epoch
   core.firstToolCall(id)
+  alive = () => {
+    sql.all("UPDATE endpoints SET report_epoch = report_epoch + 1 WHERE id = ?", id)
+    return false
+  }
+  const taking = { transient: true, process: "pid:456:next", reportEpoch }
+  expect(core.prompted(id, taking)).toBe(false)
+  expect(taking.reportEpoch).toBe(reportEpoch)
+  expect(row(id)).toMatchObject({ process: processKey, report_epoch: reportEpoch + 1, hook_reported: 0, tool_reported: 1 })
+})
+
+test("a dead process takeover counts the taking hook and rejects other sockets from the previous epoch", () => {
+  const { core, row, clock } = setup()
+  const { id } = core.claim({ ...hook, harness: "codex" }).endpoint
+  const reportEpoch = row(id).report_epoch
+  const next = { transient: true, process: "pid:456:next", reportEpoch }
+  const stale = { ...next }
+  core.firstToolCall(id)
   clock.alive = false
-  expect(core.prompted(id, { ...next, reportEpoch })).toBe(true)
-  expect(row(id)).toMatchObject({ process: next.process, report_epoch: reportEpoch + 1, hook_reported: 0, tool_reported: 0 })
-  core.prompted(id, { ...next, reportEpoch: core.reportEpoch(id) })
-  expect(row(id).hook_reported).toBe(1)
+  expect(core.prompted(id, next)).toBe(true)
+  expect(next.reportEpoch).toBe(reportEpoch + 1)
+  expect(row(id)).toMatchObject({ process: next.process, report_epoch: reportEpoch + 1, hook_reported: 1, tool_reported: 0 })
+  expect(refusal(() => core.firstToolCall(id, reportEpoch))).toBe("unauthorized")
+  expect(core.firstToolCall(id, next.reportEpoch)).toEqual({})
+  core.event(id, { kind: "session_end" }, stale)
+  expect(row(id)).toMatchObject({ report_epoch: next.reportEpoch, hook_reported: 1, tool_reported: 1 })
+  core.event(id, { kind: "session_end" }, next)
+  expect(row(id)).toMatchObject({ report_epoch: next.reportEpoch + 1, hook_reported: 0, tool_reported: 0 })
 })
 
 test("migration never infers receipts from presence or stored session ids", () => {
@@ -3067,11 +3140,23 @@ test("an unconfirmed shim thread can change on resume", () => {
   expect(core.firstToolCall(endpoint.id)).toEqual({ hook_note: "no_hook_reported" })
 })
 
+test("repair cannot turn the shim's thread into a hook-confirmed thread", () => {
+  const { core, a, b, repair, row } = split()
+  const own = { transient: true, process: processKey }
+  core.firstToolCall(a)
+  core.prompted(b, own)
+  expect(repair().merge?.survivor).toBe(b)
+  expect(row(b)).toMatchObject({ tool_reported: 1, hook_reported: 1, report_session: null })
+  core.prompted(b, { ...own, sessionId: "current" })
+  expect(row(b).report_session).toBe("current")
+})
+
 test("a repaired binding brings its tool report to the hook endpoint", () => {
   const { core, a, b, repair, row } = split()
-  core.firstToolCall(a)
-  expect(repair().merge?.survivor).toBe(b)
-  expect(row(a).tool_reported).toBe(0)
+  const epoch = row(a).report_epoch
+  core.firstToolCall(a, epoch)
+  expect(repair().merge).toMatchObject({ survivor: b, retiredEpoch: epoch })
+  expect(row(a)).toMatchObject({ tool_reported: 0, report_epoch: epoch + 1 })
   expect(row(b)).toMatchObject({ tool_reported: 1, hook_reported: 0 })
   expect(core.firstToolCall(b)).toEqual({})
   core.prompted(b, { transient: true, process: processKey })
