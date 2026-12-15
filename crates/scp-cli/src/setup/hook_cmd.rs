@@ -230,7 +230,7 @@ pub fn hook_entries(harness: &str, options: &HookOptions) -> Json {
         ),
     ]);
     if claude {
-        // a permission prompt waits for the operator's answer in swarm meta (SPEC 8.11)
+        // a permission prompt waits for the operator's answer (SPEC 8.11)
         let permission = handler(&command, PERMISSION_TIMEOUT_S, false);
         entries.set(
             "PermissionRequest",

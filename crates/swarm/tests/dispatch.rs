@@ -653,7 +653,7 @@ fn permission(temp: &Temp, session: &str, command: &str) -> std::process::Child 
 #[test]
 fn a_permission_request_waits_for_the_operator_that_started_its_agent() {
     const ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
-    const DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this in swarm meta."}}}"#;
+    const DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this."}}}"#;
     let temp = Temp::new();
     let start = output(temp.swarm(&["daemon", "restart"]));
     assert!(start.status.success(), "{}", text(&start.stderr));

@@ -129,7 +129,7 @@ export function bgMount(env: Env, name: string | undefined, origin?: string): Re
       ...(name !== undefined ? { SCP_NAME: name } : {}),
       SCP_UNDER: env.SCP_UNDER ?? "",
       SCP_GRANT: env.SCP_GRANT ?? "",
-      // a grant that places a root (swarm meta's start grant) keeps the session as protected from cleanup as --root does
+      // a grant that places a root (an operator's start grant) keeps the session as protected from cleanup as --root does
       ...(env.SCP_ROOT === "1" && env.SCP_GRANT ? { SCP_ROOT: "1" } : {}),
       ...(origin !== undefined ? { SCP_HARNESS_ORIGIN: origin } : {}),
     },

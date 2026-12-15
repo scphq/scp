@@ -459,7 +459,7 @@ export function readRecords(env: Env): Map<string, BgRecord> {
         const vars = config.mcpServers?.scp?.env ?? {}
         const handle = vars.SCP_NAME
         const given = (value: unknown) => typeof value === "string" && value !== ""
-        // a grant that places a root (swarm meta's start grant, SCP_ROOT 1) is no parent
+        // a grant that places a root (an operator's start grant, SCP_ROOT 1) is no parent
         const parented = given(vars.SCP_UNDER) || (given(vars.SCP_GRANT) && vars.SCP_ROOT !== "1")
         return { file, ...(typeof handle === "string" && handle ? { handle } : {}), ...(parented ? { parented } : {}) }
       })

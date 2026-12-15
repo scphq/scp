@@ -10,7 +10,7 @@ import { nativeBrokerTarget } from "./target";
 import { type BrokerWire, refusal } from "./wire";
 
 const ALLOW = `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}\n`;
-const DENY = `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this in swarm meta."}}}\n`;
+const DENY = `{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this."}}}\n`;
 const ARGS = ["claude", "PermissionRequest", "--whole"];
 const INPUT = { command: "rm -rf build", description: "clean", nested: { list: [1, 2, 3], unicode: "é‮" } };
 

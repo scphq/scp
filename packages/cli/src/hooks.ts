@@ -1324,7 +1324,7 @@ export function hookEntries(
     ],
     SubagentStop: [{ hooks: [background, ...subagent.map((handler) => ({ ...handler, async: true as const }))] }],
     SessionEnd: [{ hooks: [{ type: "command", command, timeout: 2 }] }],
-    // a permission prompt waits for the operator's answer in swarm meta (SPEC 8.11); the TS hook prints nothing for it
+    // a permission prompt waits for the operator's answer (SPEC 8.11); the TS hook prints nothing for it
     ...(harness === "claude" ? { PermissionRequest: [{ hooks: [{ type: "command" as const, command, timeout: PERMISSION_TIMEOUT_S }] }] } : {}),
   }
 }

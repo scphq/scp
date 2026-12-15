@@ -1083,7 +1083,7 @@ pub fn permission_reply(allow: bool) -> String {
     let decision = if allow {
         r#"{"behavior":"allow"}"#
     } else {
-        r#"{"behavior":"deny","message":"The user denied this in swarm meta."}"#
+        r#"{"behavior":"deny","message":"The user denied this."}"#
     };
     format!(
         r#"{{"hookSpecificOutput":{{"hookEventName":"PermissionRequest","decision":{decision}}}}}"#

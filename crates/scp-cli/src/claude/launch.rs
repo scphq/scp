@@ -213,7 +213,7 @@ pub fn bg_mount(env: &Env, name: Option<&str>, origin: Option<&str>, launch: &[S
     let given = |key: &str| Json::str(env.get(key).map_or("", String::as_str));
     vars.set("SCP_UNDER", given("SCP_UNDER"));
     vars.set("SCP_GRANT", given("SCP_GRANT"));
-    // a grant that places a root (swarm meta's start grant) keeps the session as protected from cleanup as --root does
+    // a grant that places a root (an operator's start grant) keeps the session as protected from cleanup as --root does
     if set(env, "SCP_ROOT") == Some("1") && set(env, "SCP_GRANT").is_some() {
         vars.set("SCP_ROOT", Json::str("1"));
     }

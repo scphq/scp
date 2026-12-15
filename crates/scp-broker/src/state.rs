@@ -21,7 +21,7 @@ pub enum Mode {
     },
     Observer,
     Transient,
-    /// a `swarm meta` that starts agents and answers their permission prompts (SPEC 6.13)
+    /// an operator client that starts agents and answers their permission prompts (SPEC 6.13)
     Operator,
 }
 

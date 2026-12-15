@@ -1519,7 +1519,7 @@ async fn a_whole_permission_request_asks_the_operator_and_prints_only_its_allow_
     assert_eq!(
         denied.reply.as_deref(),
         Some(
-            r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this in swarm meta."}}}"#
+            r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this."}}}"#
         )
     );
     assert_eq!(
