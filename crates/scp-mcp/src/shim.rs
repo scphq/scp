@@ -684,6 +684,7 @@ fn watch_signals() -> Option<tokio::net::unix::pipe::Receiver> {
     if unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
         return None;
     }
+    let receiver = tokio::net::unix::pipe::Receiver::from_owned_fd(read).ok()?;
     // The handler needs the write end for the life of the process.
     SIGNAL_FD.store(write.into_raw_fd(), Ordering::Relaxed);
     for signal in SIGNALS {
@@ -695,7 +696,7 @@ fn watch_signals() -> Option<tokio::net::unix::pipe::Receiver> {
             libc::sigaction(signal, &action, std::ptr::null_mut());
         }
     }
-    tokio::net::unix::pipe::Receiver::from_owned_fd(read).ok()
+    Some(receiver)
 }
 
 /// die of `signal` as a process without a handler would
