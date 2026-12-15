@@ -1786,6 +1786,8 @@ mod tests {
                      ('mail', 'mail', 'agent', 2, NULL, 0, 0, NULL, NULL, NULL, 9),
                      ('live', 'live', 'agent', 0, NULL, 1, 0, NULL, NULL, NULL, NULL),
                      ('wake', 'wake', 'agent', 0, NULL, 0, 1, NULL, NULL, NULL, NULL),
+                     ('human', 'human', 'human', 0, NULL, 0, 0, 1, NULL, NULL, NULL),
+                     ('system', 'system', 'system', 0, NULL, 0, 0, NULL, NULL, NULL, NULL),
                      ('gone', 'gone:x', 'agent', 3, NULL, 1, 0, NULL, NULL, NULL, NULL),
                      ('old', '_gone_x', 'agent', 3, NULL, 0, 1, NULL, NULL, NULL, NULL),
                      ('away', 'away', 'agent', 3, 'm/x', 1, 0, NULL, NULL, NULL, NULL)",
@@ -1794,14 +1796,37 @@ mod tests {
                 .await
                 .unwrap();
             let mut indexed = Vec::new();
-            for cutoff in [i64::MIN, 0, 1, 5, 6, 7, 8, 9, 10, i64::MAX] {
-                let params = [SqlValue::Int(cutoff)];
-                indexed.push((cutoff, store.all(&MIRROR_IDS, &params).await.unwrap()));
+            for step in [
+                "INSERT INTO endpoints (id, handle, kind, created_at) VALUES ('moving', 'moving', 'agent', 1)",
+                "UPDATE endpoints SET last_seen = 5 WHERE id = 'moving'",
+                "UPDATE endpoints SET last_seen = 4 WHERE id = 'moving'",
+                "UPDATE endpoints SET connections = connections + 1, last_seen = 4 WHERE id = 'moving'",
+                "UPDATE endpoints SET connections = 0, last_seen = 4 WHERE id = 'moving'",
+                "UPDATE endpoints SET wakers = wakers + 1 WHERE id = 'moving'",
+                "UPDATE endpoints SET wakers = MAX(wakers - 1, 0) WHERE id = 'moving'",
+                "UPDATE endpoints SET hook_seen = 5, hook_ended = NULL WHERE id = 'moving'",
+            ] {
+                store.all(step, &[]).await.unwrap();
+                let mut results = Vec::new();
+                for cutoff in [i64::MIN, 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, i64::MAX] {
+                    let params = [SqlValue::Int(cutoff)];
+                    results.push((cutoff, store.all(&MIRROR_IDS, &params).await.unwrap()));
+                }
+                indexed.push((step, results));
             }
             store.all("DROP INDEX endpoints_mirror", &[]).await.unwrap();
-            for (cutoff, new) in indexed {
-                let old = store.all(OLD, &[SqlValue::Int(cutoff)]).await.unwrap();
-                assert_eq!(new, old, "{engine:?} cutoff {cutoff}");
+            drop(store);
+            let store = engine.open(&dir.join("relay.db")).unwrap();
+            store
+                .all("DELETE FROM endpoints WHERE id = 'moving'", &[])
+                .await
+                .unwrap();
+            for (step, results) in indexed {
+                store.all(step, &[]).await.unwrap();
+                for (cutoff, new) in results {
+                    let old = store.all(OLD, &[SqlValue::Int(cutoff)]).await.unwrap();
+                    assert_eq!(new, old, "{engine:?} cutoff {cutoff} after {step}");
+                }
             }
             drop(store);
             std::fs::remove_dir_all(dir).unwrap();
