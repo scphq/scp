@@ -3,4 +3,4 @@
 "@scp-dev/hub": patch
 ---
 
-Speed up bridge relinks and reconciliation on large stores. The native broker uses a new index to find local endpoints within the mirror history window. Both brokers add the index to existing federated stores on startup.
+The native broker uses a new index to find mirrored endpoints. On large stores, this reduces how much data the bridge reads from disk during each reconciliation tick when the store's pages are uncached.

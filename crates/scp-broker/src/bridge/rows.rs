@@ -1687,7 +1687,9 @@ impl Core {
     }
 
     async fn local_rows_since(&self, since: i64) -> Result<Vec<(Row, Value)>, RpcError> {
-        let rows = self.rows_by_id(&MIRROR_IDS, &[SqlValue::Int(since)]).await?;
+        let rows = self
+            .rows_by_id(&MIRROR_IDS, &[SqlValue::Int(since)])
+            .await?;
         let mut out = Vec::new();
         for row in rows {
             let row = std::sync::Arc::unwrap_or_clone(row);
