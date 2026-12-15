@@ -555,14 +555,26 @@ brokerSuite("broker approvals", (start) => {
     const broker = await start();
     if (!native(broker)) return;
     const { operator } = await started(broker);
-    const stalled = operator.stall();
+    // the operator reads nothing more: each prompt's frame waits in the broker, beyond what the kernel holds, until the broker's own
+    // 4 MiB bound closes the connection
+    operator.pause();
     const big = "x".repeat(60_000);
-    for (let i = 0; i < 120 && !operator.closed; i++) {
+    let opened = 0;
+    for (let i = 0; i < 300; i++) {
       const hook = await held(broker, "perm-session", process.pid, lstart(process.pid), { command: `${big}${i}` });
-      await Bun.sleep(30);
+      let answered = false;
+      void hook.call.then(() => {
+        answered = true;
+      });
+      // a prompt has opened once its hook's deadline moved; a hook answered without one found no operator
+      const moved = () => hook.wire.frames.some((frame) => frame.method === "hook_deadline");
+      await waitFor(() => moved() || answered, "the prompt opening or its hook answering");
+      const open = moved();
       await hook.wire.close();
+      if (!open) break;
+      opened++;
     }
-    await stalled;
+    expect(opened * 60_000).toBeGreaterThan(4 * 1024 * 1024);
     operator.resume();
     await waitFor(() => operator.closed, "the operator closed", 15_000);
     expect((await hookRpc(broker, ARGS, request(broker), env(broker))).stdout).toBe("");

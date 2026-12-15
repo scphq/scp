@@ -103,6 +103,10 @@ export class BrokerWire {
       this.socket.on("data", chunk);
     });
   }
+  /** stops reading now, whatever the kernel buffers or how its reads are chunked */
+  pause() {
+    this.socket.pause();
+  }
   resume() {
     this.socket.resume();
   }
