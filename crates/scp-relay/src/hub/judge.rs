@@ -512,6 +512,11 @@ impl AccountHub {
         if stored.get("client_id").is_none_or(Value::is_null) {
             stored["client_id"] = json!(id);
         }
+        // a hold never keeps a decision or choice (SPEC 7.14): a hub serves neither
+        if let Some(params) = stored.as_object_mut() {
+            params.remove("decision");
+            params.remove("choice");
+        }
         let mut record = serde_json::to_value(verdict)
             .map_err(|_| Error::new("unavailable", "the hold could not be stored"))?;
         record["boundary"] = json!(BOUNDARY);
