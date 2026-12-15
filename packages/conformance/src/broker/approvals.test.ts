@@ -185,6 +185,19 @@ brokerSuite("broker approvals", (start) => {
     expect(operator.frames.some((f) => f.method === "prompt")).toBe(false);
   });
 
+  test("a member's request whose cwd is not plain prints nothing and its operator hears why it waits in the session", async () => {
+    const broker = await start();
+    if (!native(broker)) return;
+    const { operator, agent } = await started(broker);
+    const run = await hookRpc(broker, ARGS, { ...request(broker), cwd: `/${"x".repeat(300)}` }, env(broker));
+    expect(run.stdout).toBe("");
+    expect(await notified(operator, "prompt_withheld")).toEqual({
+      endpoint: { id: agent.id, address: "local/lead" },
+      reason: "its cwd is over 256 bytes",
+    });
+    expect(operator.frames.some((f) => f.method === "prompt")).toBe(false);
+  });
+
   test("a prompt is withdrawn when its hook call ends, and approvals end with the operator's connection", async () => {
     const broker = await start();
     if (!native(broker)) return;
