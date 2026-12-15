@@ -454,7 +454,10 @@ async fn a_failed_judged_write_rolls_back_both_pass_and_redact() {
         assert_eq!(sent["error"]["data"]["code"], "unavailable", "{sent}");
         assert!(j.inbox().await.is_empty());
     }
-    assert_eq!(j.hub.store.sent_count(&j.grant.user_id, 0).await.unwrap(), 0);
+    assert_eq!(
+        j.hub.store.sent_count(&j.grant.user_id, 0).await.unwrap(),
+        0
+    );
     assert!(j.audit().await.is_empty());
     db.close().await;
     drop(j);

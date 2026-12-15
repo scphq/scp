@@ -1964,7 +1964,14 @@ impl<T: Backend> RelayStore for T {
             if let Some(digest) = fingerprint {
                 t.execute(
                     KEEP_JUDGED,
-                    args![a, &i.from_ep, &i.client_id, &digest, &i.result, i.created_at],
+                    args![
+                        a,
+                        &i.from_ep,
+                        &i.client_id,
+                        &digest,
+                        &i.result,
+                        i.created_at
+                    ],
                 )
                 .await?;
             }

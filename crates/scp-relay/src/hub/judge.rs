@@ -437,7 +437,10 @@ impl AccountHub {
                 send::client_key(&json!({"client_id":raw}))
                     .is_ok_and(|clean| clean.as_deref() == Some(key))
             }) {
-                held = self.store.waiting_hold(&self.account_id, from, &raw).await?;
+                held = self
+                    .store
+                    .waiting_hold(&self.account_id, from, &raw)
+                    .await?;
             }
         }
         let Some(held) = held else {
