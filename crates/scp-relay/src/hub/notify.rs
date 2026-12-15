@@ -1,5 +1,5 @@
 use super::*;
-use scp_relay_store::{Delivery, Tombstone, claim_changed};
+use scp_relay_store::{Delivery, Tombstone, bridge_must_drop_objective_mail};
 use std::collections::{HashSet, hash_map::Entry};
 
 /// the most rows one `endpoints` delta of agents that became reachable carries, well under what a bridge's mirror takes
@@ -808,7 +808,9 @@ impl AccountHub {
                         Entry::Vacant(entry) => {
                             let member = self.store.claim_member(&self.account_id, &e.id).await?;
                             let actor = Some(bridge.actor_id.as_str());
-                            *entry.insert(claim_changed(member.as_deref(), actor))
+                            let drop_mail =
+                                bridge_must_drop_objective_mail(member.as_deref(), actor);
+                            *entry.insert(drop_mail)
                         }
                     };
                     if changed {

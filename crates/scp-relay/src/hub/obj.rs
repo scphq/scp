@@ -381,10 +381,8 @@ impl MailAccess {
         message: &Value,
     ) -> Result<bool> {
         let tag = &message["obj"];
-        if !hub.store.supports_objective_mail() {
-            let thread = string(message, "thread");
-            let objectives = thread.starts_with("obj:") || thread.starts_with("chat:");
-            return Ok(tag.is_null() && !objectives);
+        if !tag.is_null() && !hub.store.supports_objective_mail() {
+            return Ok(false);
         }
         if !hub.obj_served() || !string(tag, "chat").is_empty() {
             return Ok(true);
@@ -1971,9 +1969,7 @@ impl AccountHub {
             .or(target)
             .or_else(|| row.map(|e| e.id.as_str()))
             .ok_or_else(|| Error::new("not_found", "no objectives recipient"))?;
-        if self.store.supports_objective_mail()
-            && let Some(row) = row.filter(|e| e.id == endpoint)
-        {
+        if let Some(row) = row.filter(|e| e.id == endpoint) {
             let machines = self.store.machines(&self.account_id).await?;
             let current =
                 MailHolder::read(Some(self.store.as_ref()), &self.account_id, row, &machines)
@@ -2340,9 +2336,6 @@ impl AccountHub {
         machines: &[Machine],
         payload: &Value,
     ) -> Result<Option<MailHolder>> {
-        if !self.store.supports_objective_mail() {
-            return Ok(None);
-        }
         let prior = serde_json::from_value::<MailHolder>(payload["holders"][&row.id].clone());
         let current =
             MailHolder::read(Some(self.store.as_ref()), &self.account_id, row, machines).await?;

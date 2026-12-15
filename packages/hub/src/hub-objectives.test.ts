@@ -1058,6 +1058,30 @@ test("a failed chat link clear rolls back the release and its watcher notificati
   expect(frames.filter(({ frame }) => frame.type === "obj_chat")).toHaveLength(1)
 })
 
+test("a held send to an unknown member follows the original machine binding across its first binding id", async () => {
+  const { hub, connect, ok, db } = setup()
+  const client = connect("grant", null)
+  const { endpoint } = await ok(client, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
+  // biome-ignore lint/complexity/useLiteralKeys: compare the stored recipient across binding changes
+  const core = hub["relay"]
+  const holder = () => core.objectiveHolder(endpoint.id)
+  expect(holder().member).toBe("mb_0")
+  db.run("UPDATE machines SET actor_id = '0', grant_binding = NULL WHERE name = 'desk'")
+  const legacy = holder()
+  expect(legacy.member).toBeNull()
+  expect(core.checkObjectiveHolder(endpoint.address, legacy)).toBe(true)
+  db.run("UPDATE machines SET grant_binding = 'first' WHERE name = 'desk'")
+  expect(core.checkObjectiveHolder(endpoint.address, legacy)).toBe(true)
+  const bound = holder()
+  db.run("UPDATE machines SET token_id = 'other' WHERE name = 'desk'")
+  expect(core.checkObjectiveHolder(endpoint.address, legacy)).toBe(false)
+  expect(core.checkObjectiveHolder(endpoint.address, bound)).toBe(false)
+  db.run("UPDATE machines SET token_id = 'grant', grant_binding = 'second' WHERE name = 'desk'")
+  expect(core.checkObjectiveHolder(endpoint.address, bound)).toBe(false)
+  db.run("UPDATE machines SET created_at = created_at + 1 WHERE name = 'desk'")
+  expect(core.checkObjectiveHolder(endpoint.address, legacy)).toBe(false)
+})
+
 for (const change of ["different member", "unknown member on a new binding", "missing holder record"]) {
   test(`a held chat turn is taken back once (${change})`, async () => {
     const { hub, call, owner, db, sql, chat, item } = await chatSetup(true)

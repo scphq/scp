@@ -1472,9 +1472,14 @@ async fn holder_suite(s: &dyn RelayStore, base: &Endpoint, machine: &Machine) {
         }
         let before = s.events(a, EventLog::Audit, 0).await.unwrap().len();
         let mut mail = Vec::new();
-        for kind in ["read", "unread", "rejected"] {
+        for kind in ["read", "unread", "rejected", "ordinary"] {
+            if kind == "ordinary" && case != "mirror" {
+                continue;
+            }
             let mut msg = message(&format!("{id}-{kind}"));
-            msg.envelope = r#"{"obj":{"item":"private"}}"#.into();
+            if kind != "ordinary" {
+                msg.envelope = r#"{"obj":{"item":"private"}}"#.into();
+            }
             let to = NewDelivery {
                 endpoint: id.clone(),
                 expires_at: msg.expires_at,
@@ -1624,18 +1629,22 @@ async fn holder_suite(s: &dyn RelayStore, base: &Endpoint, machine: &Machine) {
                 (&mail[..], None)
             }
             "retire" | "forget" => (&mail[..1], None),
-            "reset" | "delete" => (&mail[..0], None),
+            "mirror" | "reset" | "delete" => (&mail[..0], None),
             "adopt" | "unbound-adopt" | "reset-adopt" => (&mail[..0], Some("adoption")),
             _ => (&mail[..0], Some("reclaim")),
         };
         assert_eq!(s.deliveries(a, &id, 0).await.unwrap(), kept, "{case}");
         let events = s.events(a, EventLog::Audit, 0).await.unwrap();
         let mut drops = &events[before..];
-        if matches!(case, "reset" | "reset-adopt") {
+        if matches!(case, "mirror" | "reset" | "reset-adopt") {
             let (reset, rest) = drops.split_last().unwrap();
             assert_eq!(reset.kind, "mirror_reset");
             assert_eq!(reset.endpoint.as_ref(), Some(&id));
-            let count = if case == "reset" { 3 } else { 0 };
+            let count = if case == "reset-adopt" {
+                0
+            } else {
+                mail.len()
+            };
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&reset.detail).unwrap(),
                 serde_json::json!({"target":format!("{id}/{id}"),"xinbox":0,"deliveries":count})
@@ -3397,6 +3406,24 @@ async fn topics_suite(s: Arc<dyn RelayStore>) {
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+
+    #[test]
+    fn claim_changed_requires_two_known_members() {
+        for claim in [None, Some(""), Some("0"), Some("a"), Some("b")] {
+            for bridge in [None, Some(""), Some("0"), Some("a"), Some("b")] {
+                let changed = matches!(
+                    (claim, bridge),
+                    (Some("a"), Some("b")) | (Some("b"), Some("a"))
+                );
+                assert_eq!(claim_changed(claim, bridge), changed);
+                assert_eq!(
+                    bridge_must_drop_objective_mail(claim, bridge),
+                    bridge.is_none() || changed
+                );
+            }
+        }
+    }
+
     macro_rules! seed_legacy {
         ($pool:expr, $schema:expr) => {{
             for statement in $schema.split(';').filter(|s| !s.trim().is_empty()) {

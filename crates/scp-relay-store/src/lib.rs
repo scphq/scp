@@ -206,9 +206,17 @@ pub fn mirror_holder(fields: &serde_json::Value) -> Option<&str> {
         .split_once('.')
         .map(|(h, _)| h)
 }
-/// A bridge has no binding when its actor is absent. An empty actor is a bound, unknown member.
+/// Only two known members can establish a change of controller.
 pub fn claim_changed(claim: Option<&str>, bridge: Option<&str>) -> bool {
-    !same_controller(claim, bridge, bridge.is_some())
+    let known = |id: &&str| !id.is_empty() && *id != "0";
+    claim
+        .filter(known)
+        .zip(bridge.filter(known))
+        .is_some_and(|(before, after)| before != after)
+}
+/// A missing bridge binding or a changed controller prevents adoption of objectives mail.
+pub fn bridge_must_drop_objective_mail(claim: Option<&str>, bridge: Option<&str>) -> bool {
+    bridge.is_none() || claim_changed(claim, bridge)
 }
 /// Unknown members can share objectives mail only on the same live binding.
 pub fn same_controller(claim: Option<&str>, member: Option<&str>, same_binding: bool) -> bool {
@@ -353,7 +361,8 @@ pub struct HubWrite {
     pub claim_members: Vec<(String, String)>,
     /// Endpoint ids to delete together with all their deliveries.
     pub remove_endpoints: Vec<String>,
-    /// Delete every delivery for these endpoints. A change of mirror holder records a mirror_reset.
+    /// Delete every delivery for these endpoints. A mirror holder change also clears
+    /// the inbox and records a mirror_reset even when omitted here.
     pub clear_inboxes: Vec<String>,
     /// Delete the unacknowledged deliveries of these endpoints, then each of their
     /// messages that is no request, has no delivery left and no reply. Acknowledged
@@ -366,9 +375,6 @@ pub struct HubWrite {
     pub machines: Vec<Machine>,
     /// Bindings to delete together with their tombstones and wake state.
     pub remove_machines: Vec<String>,
-    /// Explicit objectives cleanup (machine, now). The relay leaves this empty.
-    /// Revocation and new bindings must clean up even without an explicit request.
-    pub drop_machine_objective_mail: Vec<(String, i64)>,
     /// Audit time for holder changes without an adoption or tombstone timestamp.
     /// Defaults to the affected row's last_seen or created_at. Never gates cleanup.
     pub holder_at: Option<i64>,
@@ -483,9 +489,9 @@ pub trait RelayStore: Send + Sync + 'static {
         None
     }
 
-    /// Opt in only if every holder write atomically drops and audits stale objectives
-    /// deliveries, including revocations and rebindings. Clear any unverifiable
-    /// backlog before opting in. Otherwise the relay withholds objectives mail.
+    /// Opt in only if every holder change atomically drops and audits stale objectives
+    /// deliveries, including release after revocation and rebinding. This also covers
+    /// the backlog retained while the relay withheld tagged mail at delivery and replay.
     fn supports_objective_mail(&self) -> bool {
         false
     }
@@ -590,7 +596,6 @@ pub trait RelayStore: Send + Sync + 'static {
     async fn credential_by_id(&self, id: &str, now: i64) -> Result<CredentialLookup>;
     /// Set last_used_at to now only when it advances; missing id is NotFound.
     async fn touch_credential(&self, id: &str, now: i64) -> Result<()>;
-    /// Revoke once at now. Return false for missing or already revoked ids.
     /// Machines still bound to a revoked credential, with their account id, at most 500.
     async fn revoked_bindings(&self) -> Result<Vec<(String, Machine)>>;
     /// Remove a binding only while `token` still holds it, creating its tombstone and
@@ -603,6 +608,8 @@ pub trait RelayStore: Send + Sync + 'static {
         token: &str,
         tombstone: Tombstone,
     ) -> Result<bool>;
+    /// Revoke once at now. Return false for missing or already revoked ids.
+    /// The hub releases affected machines in a separate transaction.
     async fn revoke_credential(&self, id: &str, now: i64) -> Result<bool>;
     // Host device login.
     /// Delete expired or redeemed device codes; a denied code stays until it

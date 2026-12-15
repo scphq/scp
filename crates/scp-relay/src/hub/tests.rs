@@ -626,6 +626,145 @@ async fn mail_space(hub: &Hub, g: &Grant, access: &str) -> String {
 }
 
 #[tokio::test]
+async fn undeclared_store_logs_once_and_keeps_objectives_mail_for_replay() {
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (sqlite, g) = fixture().await;
+    let store = Arc::new(undeclared_store::UndeclaredStore(sqlite.store.clone()));
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let hub = tracing::subscriber::with_default(subscriber, || {
+        crate::http::AppState::new(store.clone(), String::new(), crate::http::Limits::default())
+            .with_objectives(ObjBackend::Memory)
+            .with_topics(true)
+            .with_judge(None)
+            .hub
+    });
+    let startup = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(startup.matches("ERROR").count(), 1, "{startup}");
+    assert!(startup.contains("supports_objective_mail"), "{startup}");
+    assert!(startup.contains("objectives mail") && startup.contains("withheld"));
+
+    let hello = json!({"protocol":"scp/1","machine":"desk","claim":{"handle":"lead"}});
+    let (account, direct, _rx) = session(&hub, &g, hello).await;
+    let owner = mail_space(&hub, &g, "private").await;
+    let call = async |socket: &str, method: &str, p: Value| {
+        hub.execute(&account, socket, method, &p).await.unwrap()
+    };
+    let principal = format!("{}/desk/lead", g.account);
+    let grant = json!({"space":"work","principal":principal,"role":"member"});
+    call(&owner, "obj_space_member", grant.clone()).await;
+    let item = call(
+        &owner,
+        "obj_create",
+        json!({"space":"work","kind":"issue","title":"Private","agent":principal}),
+    )
+    .await;
+    let ask = call(
+        &owner,
+        "obj_ask",
+        json!({"item":item["id"],"text":"Ready?"}),
+    )
+    .await;
+    let endpoint = item["agent"].as_str().unwrap();
+    let queued = store.deliveries(&g.user_id, endpoint, 0).await.unwrap();
+    assert_eq!(queued.len(), 2);
+    assert_eq!(ask["message"], queued[1].message_id);
+    assert_eq!(
+        call(&direct, "inbox", json!({})).await["messages"],
+        json!([])
+    );
+    let peek = call(&direct, "message", json!({"id":ask["message"]})).await;
+    assert!(peek["message"].is_null());
+    assert_eq!(
+        store.deliveries(&g.user_id, endpoint, 0).await.unwrap(),
+        queued
+    );
+
+    let ordinary = call(
+        &owner,
+        "send",
+        json!({"to":principal,"body":"Hello","thread":"chat:ordinary"}),
+    )
+    .await;
+    assert!(ordinary["id"].is_string(), "{ordinary}");
+    let inbox = call(&direct, "inbox", json!({"limit":1})).await;
+    assert_eq!(inbox["messages"][0]["id"], ordinary["id"]);
+
+    let reply = json!({"kind":"reply","thread":format!("obj:{}", item["id"].as_str().unwrap())});
+    let visible = async || {
+        let local = account.lock().await;
+        obj::MailAccess::default()
+            .can_receive(&local, endpoint, &reply)
+            .await
+            .unwrap()
+    };
+    assert!(visible().await);
+    call(
+        &owner,
+        "obj_space_member",
+        json!({"space":"work","principal":principal,"remove":true}),
+    )
+    .await;
+    assert!(!visible().await);
+    call(&owner, "obj_space_member", grant).await;
+    account.lock().await.store = sqlite.store.clone();
+    let replay = call(&direct, "inbox", json!({})).await;
+    for (i, delivery) in queued.iter().enumerate() {
+        assert_eq!(replay["messages"][i]["id"], delivery.message_id);
+    }
+}
+
+#[tokio::test]
+async fn carried_mail_follows_a_legacy_binding_until_it_changes() {
+    let (hub, g) = fixture().await;
+    let hello = json!({"protocol":"scp/1","machine":"desk","claim":{"handle":"lead"}});
+    let (_account, _direct, _rx) = session(&hub, &g, hello).await;
+    let store = hub.store.as_ref();
+    let a = &g.user_id;
+    let row = store.endpoints(a, Some("desk")).await.unwrap().remove(0);
+    store.remove_endpoint(a, &row.id).await.unwrap();
+    store.put_endpoint(a, row.clone()).await.unwrap();
+    let mut machine = store.machines(a).await.unwrap().remove(0);
+    let read = async |m: &scp_relay_store::Machine| {
+        obj_host::MailHolder::read(Some(store), a, &row, std::slice::from_ref(m))
+            .await
+            .unwrap()
+    };
+    machine.binding = None;
+    let legacy = read(&machine).await;
+    assert!(legacy.matches(&read(&machine).await));
+    machine.binding = Some("first".into());
+    let bound = read(&machine).await;
+    assert!(legacy.matches(&bound));
+    machine.token_id = "other".into();
+    let changed = read(&machine).await;
+    assert!(!legacy.matches(&changed));
+    assert!(!bound.matches(&changed));
+    machine.token_id.clone_from(&g.token_id);
+    machine.binding = Some("second".into());
+    assert!(!bound.matches(&read(&machine).await));
+    machine.created_at += 1;
+    assert!(!legacy.matches(&read(&machine).await));
+}
+
+#[tokio::test]
 async fn objectives_replay_holds_hidden_mail_until_access_returns() {
     let (hub, g) = fixture().await;
     let hello = json!({"protocol":"scp/1","machine":"desk","claim":{"handle":"lead"}});
@@ -1267,6 +1406,8 @@ mod judge_tests;
 mod limit_tests;
 #[path = "rollout_tests.rs"]
 mod rollout_tests;
+#[path = "undeclared_store.rs"]
+mod undeclared_store;
 #[path = "xacct_tests.rs"]
 mod xacct_tests;
 async fn bridge_hello(

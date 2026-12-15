@@ -460,8 +460,15 @@ export class FederatedCore extends RelayCore {
 
   objectiveHolder(endpoint: string) {
     const machine = this.machineOf(endpoint)
-    const binding = machine ? one<{ grant_binding: string | null }>(this.sql, "SELECT grant_binding FROM machines WHERE name = ?", machine) : null
-    return { endpoint, member: this.objController(endpoint), binding: binding?.grant_binding ?? null }
+    const row = machine
+      ? one<{ token_id: string; actor_id: string | null; user_id: string | null; created_at: number; grant_binding: string | null }>(
+          this.sql,
+          "SELECT token_id, actor_id, user_id, created_at, grant_binding FROM machines WHERE name = ?",
+          machine,
+        )
+      : null
+    const bindingKey = row ? this.hash(JSON.stringify([machine, row.token_id, row.actor_id, row.user_id, row.created_at])) : null
+    return { endpoint, member: this.objController(endpoint), binding: row?.grant_binding ?? null, bindingKey }
   }
 
   /** A held address must still name the same endpoint and controller. */
@@ -469,7 +476,7 @@ export class FederatedCore extends RelayCore {
     const endpoint = prior?.endpoint ?? target ?? this.resolve(address).id
     if (prior && this.objEndpointLive(endpoint) && this.addressOf(endpoint) === address) {
       const current = this.objectiveHolder(endpoint)
-      const sameBinding = !!prior.binding && prior.binding === current.binding
+      const sameBinding = !!prior.bindingKey && prior.bindingKey === current.bindingKey && (prior.binding === null || prior.binding === current.binding)
       if (prior.member && current.member ? prior.member === current.member : sameBinding) return true
     }
     this.audit("objectives_mail_dropped", endpoint, null, { deliveries: 1, reason: "carry" })

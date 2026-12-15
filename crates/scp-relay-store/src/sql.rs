@@ -547,11 +547,7 @@ impl Transaction {
         }
         let mut result = HolderChanges::default();
         let mut drops = Vec::new();
-        let mut bindings: BTreeMap<_, _> = changes
-            .drop_machine_objective_mail
-            .iter()
-            .map(|(name, at)| (name, *at))
-            .collect();
+        let mut bindings = BTreeMap::new();
         for name in &changes.remove_machines {
             let count = self
                 .execute(
@@ -610,7 +606,6 @@ impl Transaction {
         }
         let claims: std::collections::HashSet<_> =
             changes.claim_members.iter().map(|(id, _)| id).collect();
-        let clearing: std::collections::HashSet<_> = changes.clear_inboxes.iter().collect();
         let mut implicit = Vec::new();
         let adopting: std::collections::HashSet<_> =
             changes.adopt_claims.iter().map(|(id, _, _)| id).collect();
@@ -642,10 +637,7 @@ impl Transaction {
             let replaced = mirror_holder(&old)
                 .zip(mirror_holder(&next))
                 .is_some_and(|(before, after)| before != after);
-            if row.text("machine")? != e.machine
-                || row.text("kind")? != e.kind
-                || (replaced && !clearing.contains(&e.id))
-            {
+            if row.text("machine")? != e.machine || row.text("kind")? != e.kind {
                 drops.push((e.id.clone(), at, "reclaim"));
                 continue;
             }
@@ -683,7 +675,7 @@ impl Transaction {
             if row.optional_text("token_hash")? != *token {
                 return Err(StoreError::Conflict);
             }
-            if claim_changed(
+            if bridge_must_drop_objective_mail(
                 row.optional_text("claim_member")?.as_deref(),
                 row.optional_text("actor_id")?.as_deref(),
             ) {
@@ -952,7 +944,13 @@ impl Transaction {
                 changes.renew_deliveries.push((endpoint, now));
             }
         }
-        for endpoint in changes.clear_inboxes {
+        let mut clear = changes.clear_inboxes;
+        if !holders.mirror_resets.is_empty() {
+            clear.extend(holders.mirror_resets.keys().cloned());
+            clear.sort_unstable();
+            clear.dedup();
+        }
+        for endpoint in clear {
             let ids = self.texts("SELECT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2", args![a, &endpoint], "id").await?;
             let deliveries = self
                 .execute(

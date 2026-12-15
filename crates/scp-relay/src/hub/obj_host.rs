@@ -51,6 +51,7 @@ pub(super) struct MailHolder {
     pub endpoint: String,
     member: Option<String>,
     binding: Option<String>,
+    binding_key: Option<String>,
     unbound: bool,
 }
 
@@ -77,6 +78,10 @@ impl MailHolder {
             endpoint: row.id.clone(),
             member,
             binding: machine.and_then(|m| m.binding.clone()),
+            binding_key: machine.map(|m| {
+                let key = json!([m.name, m.token_id, m.actor_id, m.user_id, m.created_at]);
+                crate::hash(&key.to_string())
+            }),
             unbound: machine.is_none(),
         })
     }
@@ -86,8 +91,9 @@ impl MailHolder {
             && scp_relay_store::same_controller(
                 self.member.as_deref(),
                 current.member.as_deref(),
-                self.binding.as_ref().is_some_and(|b| !b.is_empty())
-                    && self.binding == current.binding,
+                self.binding_key.is_some()
+                    && self.binding_key == current.binding_key
+                    && (self.binding.is_none() || self.binding == current.binding),
             )
     }
 
@@ -106,6 +112,9 @@ impl MailHolder {
         changes
             .require_bindings
             .push((row.machine.clone(), self.binding.clone()));
+        if self.binding.is_none() && !self.unbound {
+            changes.require_machines.push((row.machine.clone(), None));
+        }
     }
 }
 

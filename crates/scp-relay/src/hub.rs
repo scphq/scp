@@ -708,6 +708,15 @@ impl Drop for RpcConnection {
 impl Hub {
     /// Construct a registry over a single-process store.
     pub fn new(store: Arc<dyn RelayStore>, limits: crate::http::Limits) -> Self {
+        if !store.supports_objective_mail() {
+            tracing::error!(
+                "RelayStore::supports_objective_mail returned false. Queued objectives mail is retained but withheld from recipients."
+            );
+        }
+        Self::registry(store, limits)
+    }
+
+    fn registry(store: Arc<dyn RelayStore>, limits: crate::http::Limits) -> Self {
         let (shutdown, _) = watch::channel(false);
         Self {
             accounts: Mutex::new(HashMap::new()),
@@ -788,7 +797,7 @@ impl Hub {
             judge: self.judge.clone(),
             topics: self.topics,
             objectives: self.objectives.clone(),
-            ..Self::new(self.store.clone(), self.limits.clone())
+            ..Self::registry(self.store.clone(), self.limits.clone())
                 .with_wake(wake.unwrap_or_else(|| self.wake_options.clone()))
         }
     }
