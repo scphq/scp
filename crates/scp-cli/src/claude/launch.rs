@@ -193,10 +193,14 @@ pub fn bg_mount(env: &Env, name: Option<&str>, origin: Option<&str>, launch: &[S
     } else {
         mounted
     };
-    let base = match entry.as_ref().and_then(|entry| entry.get("env")) {
+    let mut base = match entry.as_ref().and_then(|entry| entry.get("env")) {
         Some(vars @ (Json::Obj(_) | Json::Arr(_))) => as_object(vars),
         _ => Json::Obj(Vec::new()),
     };
+    // the root mark is the launch's own, never one saved in the configured mount
+    if let Json::Obj(entries) = &mut base {
+        entries.retain(|(key, _)| key != "SCP_ROOT");
+    }
     let mut vars = if fresh.native || repaired {
         mount_vars(&base, &fresh)
     } else {
@@ -1114,6 +1118,25 @@ mod tests {
         assert!(parented(&[("SCP_UNDER", "lead"), ("SCP_ROOT", "1")]));
         assert!(!parented(&[("SCP_ROOT", "1")]));
         assert!(!parented(&[]));
+    }
+
+    #[test]
+    fn a_root_mark_saved_in_the_configured_mount_reaches_no_session() {
+        let home = std::env::temp_dir().join(format!("scp-saved-root-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let mount = r#"{"mcpServers": {"scp": {"type": "stdio", "command": "swarm", "args": ["mcp", "--harness", "claude", "--channels"], "env": {"SCP_ROOT": "1"}}}}"#;
+        std::fs::write(home.join(".claude.json"), mount).unwrap();
+        let env = env_of(&[("HOME", home.to_str().unwrap()), ("SCP_GRANT", "krt_spawn")]);
+        let vars = bg_mount(&env, Some("w1"), None, &w(&["swarm"]))
+            .get("env")
+            .cloned()
+            .unwrap();
+        assert_eq!(vars.get("SCP_ROOT"), None, "{vars:?}");
+        assert!(
+            parented_mount(&env),
+            "a worker under a saved mark is still a worker"
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn env_of(vars: &[(&str, &str)]) -> Env {

@@ -129,6 +129,15 @@ describe("swarm claude", () => {
     expect(lines).toEqual([expect.stringContaining("background session 1a2b3c4d is local/bgkid on SCP")])
   })
 
+  test("a root mark saved in the configured mount reaches no session", () => {
+    const f = fixture()
+    const saved = { type: "stdio", command: "swarm", args: ["mcp", "--harness", "claude", "--channels"], env: { SCP_ROOT: "1" } }
+    writeFileSync(join(f.home, ".claude.json"), JSON.stringify({ mcpServers: { scp: saved } }))
+    const env = bgMount({ ...f.env, SCP_GRANT: "krt_spawn" }, "w1").env as Record<string, string>
+    expect(env.SCP_ROOT).toBeUndefined()
+    expect(env.SCP_GRANT).toBe("krt_spawn")
+  })
+
   test("--bg keeps the user's prompt last, needs no mount and never passes a daemon's grant on", async () => {
     const f = fixture()
     expect(await claudeCommand(["--bg", "--name", "lead", "--", "fix it"], f.env, () => {}, f.home, { out: () => {} })).toBe(0)

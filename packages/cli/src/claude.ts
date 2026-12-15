@@ -117,7 +117,10 @@ export function bgMount(env: Env, name: string | undefined, origin?: string): Re
   const fresh = mcpMount(SELF, channels ? mcpWords(mounted, CLAUDE_MCP) : CLAUDE_MCP, env)
   const repaired = channels && goneCommand(mounted[0])
   const argv = fresh.native || !channels || repaired ? fresh.argv : mounted
-  const base = entry?.env && typeof entry.env === "object" ? (entry.env as Record<string, string>) : {}
+  // the root mark is the launch's own, never one saved in the configured mount
+  const base = Object.fromEntries(
+    Object.entries(entry?.env && typeof entry.env === "object" ? (entry.env as Record<string, string>) : {}).filter(([key]) => key !== "SCP_ROOT"),
+  )
   const vars = Object.fromEntries(SHIM_VARS.flatMap((key) => (env[key] ? [[key, env[key]]] : [])))
   return {
     type: "stdio",

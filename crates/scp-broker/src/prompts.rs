@@ -424,7 +424,7 @@ impl Core {
             operator.grants.insert(hash);
         }
         Ok(
-            json!({"token": value, "env": {"SCP_GRANT": value, "SCP_NAME": name}, "expires_at": timestamp(now + ttl * 1000)}),
+            json!({"token": value, "env": {"SCP_GRANT": value, "SCP_NAME": name, "SCP_ROOT": "1"}, "expires_at": timestamp(now + ttl * 1000)}),
         )
     }
 

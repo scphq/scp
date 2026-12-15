@@ -39,7 +39,8 @@ async function started(broker: BrokerFixture, name = "lead") {
   const hello = await operator.hello({ operator: true });
   expect(hello.endpoint).toBeNull();
   expect(hello.capabilities).toContain("approvals");
-  const grant = await operator.request<{ token: string }>("grant", { name, ttl_s: 600 });
+  const grant = await operator.request<{ token: string; env: unknown }>("grant", { name, ttl_s: 600 });
+  expect(grant.env).toEqual({ SCP_GRANT: grant.token, SCP_NAME: name, SCP_ROOT: "1" });
   const agent = await broker.agent(
     name,
     "claude-code",

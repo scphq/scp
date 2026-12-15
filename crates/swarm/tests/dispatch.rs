@@ -651,6 +651,35 @@ fn permission(temp: &Temp, session: &str, command: &str) -> std::process::Child 
 }
 
 #[test]
+fn a_session_started_with_a_start_grants_env_is_recorded_as_a_root() {
+    let temp = Temp::new();
+    let start = output(temp.swarm(&["daemon", "restart"]));
+    assert!(start.status.success(), "{}", text(&start.stderr));
+    let (mut operator, _) = hello(&temp, json!({"operator": true}));
+    let answer = call(&mut operator, "grant", json!({"name": "lead"}));
+    assert_eq!(
+        answer["env"],
+        json!({"SCP_GRANT": answer["token"], "SCP_NAME": "lead", "SCP_ROOT": "1"})
+    );
+    let mut env: scp_mcp::ps::Env = answer["env"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_owned()))
+        .collect();
+    env.insert("HOME".into(), temp.0.display().to_string());
+    let mount = scp_cli::claude::launch::bg_mount(&env, Some("lead"), None, &["swarm".into()]);
+    let record = scp_cli::fleet::json::Json::object(vec![(
+        "mcpServers",
+        scp_cli::fleet::json::Json::object(vec![("scp", mount)]),
+    )]);
+    let record =
+        scp_cli::claude::bg_state::BgRecord::parse("r.json".into(), &record.pretty()).unwrap();
+    assert_eq!(record.handle.as_deref(), Some("lead"));
+    assert!(!record.parented, "cleanup keeps the operator's root");
+}
+
+#[test]
 fn a_permission_request_waits_for_the_operator_that_started_its_agent() {
     const ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
     const DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this."}}}"#;
