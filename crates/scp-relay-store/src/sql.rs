@@ -557,9 +557,31 @@ impl Transaction {
         ) {
             return Ok(());
         }
-        let deliveries = self.drop_objective_mail(a, endpoint).await?;
+        self.drop_objective_mail(a, endpoint, now, "adoption").await
+    }
+    async fn drop_objective_mail(
+        &mut self,
+        a: &str,
+        endpoint: &str,
+        now: i64,
+        reason: &str,
+    ) -> Result<()> {
+        let tag = match self {
+            Self::Sqlite(_) => "json_extract(m.envelope,'$.obj')",
+            Self::Postgres(_) => r"replace(m.envelope, E'\\u0000', E'\\u0001')::json->>'obj'",
+        };
+        let deliveries = self
+            .execute(
+                &format!(
+                    "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND EXISTS (
+                       SELECT 1 FROM messages m WHERE m.account_id=deliveries.account_id
+                       AND m.id=deliveries.message_id AND {tag} IS NOT NULL)"
+                ),
+                args![a, endpoint],
+            )
+            .await?;
         if deliveries > 0 {
-            let detail = serde_json::json!({"deliveries":deliveries,"reason":"adoption"});
+            let detail = serde_json::json!({"deliveries":deliveries,"reason":reason});
             self.execute(
                 "INSERT INTO audit(account_id,at,kind,endpoint,reference,detail)
                  VALUES($1,$2,'objectives_mail_dropped',$3,NULL,$4)",
@@ -568,21 +590,6 @@ impl Transaction {
             .await?;
         }
         Ok(())
-    }
-    async fn drop_objective_mail(&mut self, a: &str, endpoint: &str) -> Result<u64> {
-        let tag = match self {
-            Self::Sqlite(_) => "json_extract(m.envelope,'$.obj')",
-            Self::Postgres(_) => r"replace(m.envelope, E'\\u0000', E'\\u0001')::json->>'obj'",
-        };
-        self.execute(
-            &format!(
-                "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND EXISTS (
-                   SELECT 1 FROM messages m WHERE m.account_id=deliveries.account_id
-                   AND m.id=deliveries.message_id AND {tag} IS NOT NULL)"
-            ),
-            args![a, endpoint],
-        )
-        .await
     }
     async fn hub_write(&mut self, a: &str, mut changes: HubWrite) -> Result<()> {
         for (name, token) in &changes.require_machines {
@@ -822,17 +829,17 @@ impl Transaction {
             self.execute("INSERT INTO endpoints(account_id,id,machine,handle,kind,token_hash,created_at,last_seen,payload,fields) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(account_id,id) DO UPDATE SET machine=excluded.machine,handle=excluded.handle,kind=excluded.kind,token_hash=excluded.token_hash,created_at=excluded.created_at,last_seen=excluded.last_seen,payload=excluded.payload,fields=excluded.fields",args![a,&e.id,&e.machine,&e.handle,&e.kind,&e.token_hash,e.created_at,e.last_seen,&json(&e)?,&e.fields]).await?;
         }
         for (endpoint, member) in changes.claim_members {
-            let prior = self
+            let rows = self
                 .rows(
-                    "SELECT claim_member FROM endpoints WHERE account_id=$1 AND id=$2",
+                    "SELECT claim_member,COALESCE(last_seen,created_at) AS at
+                     FROM endpoints WHERE account_id=$1 AND id=$2",
                     args![a, &endpoint],
                 )
-                .await?
-                .first()
-                .ok_or(StoreError::NotFound)?
-                .optional_text("claim_member")?;
-            if claim_changed(prior.as_deref(), Some(&member)) {
-                self.drop_objective_mail(a, &endpoint).await?;
+                .await?;
+            let row = rows.first().ok_or(StoreError::NotFound)?;
+            if claim_changed(row.optional_text("claim_member")?.as_deref(), Some(&member)) {
+                self.drop_objective_mail(a, &endpoint, row.int("at")?, "reclaim")
+                    .await?;
             }
             self.execute(
                 "UPDATE endpoints SET claim_member=$1 WHERE account_id=$2 AND id=$3",

@@ -596,29 +596,27 @@ export class FederatedCore extends RelayCore {
     for (const machine of machines)
       if (this.objBinder(machine))
         this.sql.all("UPDATE endpoints SET obj_controller = NULL WHERE auth = 'account+bridge' AND remote >= ? AND remote < ?", ...prefixRange(`${machine}/`))
-    this.dropObjectiveMail(ids)
+    this.dropObjectiveMail(ids, "reclaim")
     this.changed(ids, before)
   }
 
-  private dropObjectiveMail(ids: string[], adopting?: string): void {
+  private dropObjectiveMail(ids: string[], cause: "reclaim" | "member_ended" | { adopting: string }): void {
     if (!ids.length) return
-    const drop = `DELETE FROM deliveries WHERE endpoint IN (SELECT value FROM json_each(?))
-      AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL)`
-    if (!adopting) {
-      this.sql.all(drop, JSON.stringify(ids))
-      return
-    }
-    // A released claim still records its controller even though its token is gone.
+    const reason = typeof cause === "string" ? cause : "adoption"
+    // Only adoption by the same known controller preserves a released claim's mail.
+    const keep = typeof cause === "string" ? null : this.binder(cause.adopting)
     const dropped = this.sql.all<{ endpoint: string }>(
-      `${drop} AND NOT EXISTS (
+      `DELETE FROM deliveries WHERE endpoint IN (SELECT value FROM json_each(?))
+      AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL)
+      AND NOT EXISTS (
         SELECT 1 FROM endpoints WHERE id = deliveries.endpoint AND auth = 'account' AND obj_controller = ?
       ) RETURNING endpoint`,
       JSON.stringify(ids),
-      this.binder(adopting),
+      keep,
     )
     const counts = new Map<string, number>()
     for (const { endpoint } of dropped) counts.set(endpoint, (counts.get(endpoint) ?? 0) + 1)
-    for (const [endpoint, deliveries] of counts) this.audit("objectives_mail_dropped", endpoint, null, { deliveries, reason: "adoption" })
+    for (const [endpoint, deliveries] of counts) this.audit("objectives_mail_dropped", endpoint, null, { deliveries, reason })
   }
 
   private changeMembers(updates: MemberRow[]): void {
@@ -649,7 +647,7 @@ export class FederatedCore extends RelayCore {
     if (ended.size) {
       // Expose the gap even if the same member has already rejoined.
       this.sql.all("UPDATE obj_member_names SET role = ? WHERE id IN (SELECT value FROM json_each(?))", MEMBER_ENDED, JSON.stringify([...ended]))
-      this.dropObjectiveMail(lost)
+      this.dropObjectiveMail(lost, "member_ended")
       this.objIdentityChanged(ids)
     }
     for (let i = 0; i < updates.length; i += 512)
@@ -1622,7 +1620,7 @@ export class FederatedCore extends RelayCore {
             return row && auth && row.auth !== auth && row.token_hash === null && row.kind === "agent" ? [row.id] : []
           })
           previous = this.changing(ids)
-          this.dropObjectiveMail(ids, auth === "account+bridge" ? machine : undefined)
+          this.dropObjectiveMail(ids, auth === "account+bridge" ? { adopting: machine } : "reclaim")
           if (affected.size) previous.push(...this.objDescendants([...affected]))
         }
         for (const { row } of moves) this.sql.all(`UPDATE endpoints SET remote = NULL WHERE id = ?`, row.id)
@@ -1892,7 +1890,7 @@ export class FederatedCore extends RelayCore {
         const owner = this.binder(machine)
         if (!created && !joined) {
           this.invalidateRoots([row.id])
-          this.dropObjectiveMail([row.id])
+          this.dropObjectiveMail([row.id], "reclaim")
         }
         this.sql.all(
           "UPDATE endpoints SET obj_controller = ?, depth = CASE WHEN ? THEN 0 ELSE depth END WHERE id = ?",
@@ -2112,7 +2110,7 @@ export class FederatedCore extends RelayCore {
             .map((r) => r.id)
         : []
       const prior = this.changing(ids)
-      this.dropObjectiveMail(ids, machine)
+      this.dropObjectiveMail(ids, { adopting: machine })
       const rows = this.sql.all<{ id: string }>(
         `UPDATE endpoints SET token_hash = NULL, depth = CASE WHEN parent_ep IS NULL THEN COALESCE(depth, 0) ELSE depth END
          WHERE remote >= ? AND remote < ? AND token_hash IS NOT NULL AND connections = 0 ${endpoint ? "AND id = ?" : ""} RETURNING id`,
