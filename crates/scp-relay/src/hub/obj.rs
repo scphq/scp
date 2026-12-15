@@ -2468,7 +2468,8 @@ impl AccountHub {
             let text = format!(
                 "relay: your message {id} to {address} was not delivered because the objectives recipient changed"
             );
-            self.post_notice(Some(sender), false, &text, changes).await?;
+            self.post_notice(Some(sender), false, &text, changes)
+                .await?;
         }
         Ok(())
     }

@@ -1736,7 +1736,10 @@ async fn refresh_suite(s: &dyn RelayStore, base: &Endpoint, machine: &Machine) {
             assert!(sql.iter().all(|q| !q.contains("RETURNING")));
         })
         .await;
-    assert_eq!(s.endpoints(a, Some(&m.name)).await.unwrap(), vec![e.clone()]);
+    assert_eq!(
+        s.endpoints(a, Some(&m.name)).await.unwrap(),
+        vec![e.clone()]
+    );
     assert!(s.machines(a).await.unwrap().contains(&m));
     assert_eq!(s.deliveries(a, &e.id, 0).await.unwrap(), mail);
     assert_eq!(s.events(a, EventLog::Audit, 0).await.unwrap(), before);

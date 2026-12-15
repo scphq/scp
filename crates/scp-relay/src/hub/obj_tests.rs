@@ -2632,7 +2632,10 @@ async fn legacy_staged_wake(changed: bool) {
     home.host.stage("request", &payload).await.unwrap();
     let later = crate::now_ms() + 1;
     to.last_seen = Some(later);
-    hub.store.put_endpoint(&g.user_id, to.clone()).await.unwrap();
+    hub.store
+        .put_endpoint(&g.user_id, to.clone())
+        .await
+        .unwrap();
     if changed {
         hub.store
             .hub_write(&g.user_id, claim("next", later))
