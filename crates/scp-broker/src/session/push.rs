@@ -583,15 +583,31 @@ impl Core {
             .map_err(Into::into)
     }
 
-    pub(crate) async fn stop_shows(&self, me: &Row, seq: i64, now: i64) -> Result<bool, RpcError> {
+    pub(crate) async fn stop_shows(
+        &self,
+        me: &Row,
+        seq: Option<i64>,
+        now: i64,
+    ) -> Result<bool, RpcError> {
         if self.pushes_left(me) == 0 {
             return Ok(false);
         }
         let endpoint = text(me, "id").ok_or_else(RpcError::internal)?;
         let live = self.workers(me, now, Workers::Preview).await?;
+        let running = !live.workers.is_empty() || live.starting > 0;
+        if seq.is_none() && running {
+            return Ok(true);
+        }
         let (clause, args) = self.worker_messages(me, now, true, &live.paced).await?;
+        let Some(seq) = seq else {
+            return Ok(!self
+                .store
+                .all(&format!("SELECT 1 {clause} LIMIT 1"), &args)
+                .await?
+                .is_empty());
+        };
         let rows = self.push_rows(&clause, &args).await?;
-        if rows.is_empty() && live.workers.is_empty() && live.starting == 0 {
+        if rows.is_empty() && !running {
             return Ok(false);
         }
         let bytes = self.cap("pushBytes", 20480);

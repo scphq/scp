@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::authority::Actor;
-use crate::state::{ConnectionId, SurfaceSessions};
+use crate::state::{ConnectionId, SurfaceSessions, WaitingCall};
 use crate::store::{Row, SqlValue};
 use crate::world::{HUMAN_HANDLE, World};
 
@@ -1009,14 +1009,15 @@ impl Core {
             || text(row, "kind") != Some("agent")
             || crate::world::is_gone(row)
             || integer(row, "connections") != Some(0)
-            || ["hibernate", "wake_ticket", "wake_tickets", "hold_ref"]
+            || ["wake_ticket", "wake_tickets", "hold_ref"]
                 .iter()
                 .any(|key| text(row, key).is_some())
             || Self::has_push(row, Self::wake_declined(row, sender))
-            || self
-                .root_wake(row, now)
-                .await?
-                .is_some_and(|wake| wake.connected)
+            || (text(row, "status_state") == Some("done")
+                && self
+                    .root_wake(row, now)
+                    .await?
+                    .is_some_and(|wake| wake.connected))
         {
             return Ok(None);
         }
@@ -1025,6 +1026,7 @@ impl Core {
             .max(integer(row, "created_at").unwrap_or(now))
             .max(integer(row, "reset_at").unwrap_or(0));
         if terminal
+            && text(row, "hibernate").is_none()
             && since < now - 3_600_000
             && let Some(process) = text(row, "process")
             && let Some(pid) = scp_mcp::ps::start_key::full_pid(process)
@@ -1056,8 +1058,11 @@ impl Core {
                 .state
                 .waiting_calls(text(row, "id").unwrap_or_default())
             {
-                if (!wait.stop || self.pushes_left(row) > 0)
-                    && self.would_hold(row, &wait.hook).await
+                let WaitingCall::Hook { hook, stop } = wait else {
+                    return Ok(None);
+                };
+                if self.would_hold(row, &hook).await
+                    && (!stop || self.stop_shows(row, None, now).await?)
                 {
                     return Ok(None);
                 }
@@ -1301,6 +1306,66 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_hook_waits_require_the_holder_and_stops_need_workers() -> Result<(), RpcError> {
+        use crate::endpoints::tests::fixture;
+        use crate::state::{MailWait, Mode};
+
+        let mut core = fixture().await?;
+        let now = now_ms();
+        let holder = format!("pid:{}:holder", std::process::id());
+        core.store
+            .all(
+                "UPDATE endpoints SET process = ?, hook_seen = ? WHERE id = 'worker'",
+                &[opt(Some(&holder)), SqlValue::Int(now)],
+            )
+            .await?;
+        let worker = core.must_endpoint("worker").await?;
+        let conn = core.state.connect();
+        core.state.bind(conn, Some("worker".into()), Mode::Transient);
+        let caller = core.state.connections.get_mut(&conn).unwrap();
+        caller.process = Some("pid:1:other".into());
+        let params = json!({"to":"worker","body":"check"});
+        let params = params.as_object().unwrap();
+        let inbox = core.state.mail_waiter("worker", conn, MailWait::Inbox(0));
+        let sent = core
+            .send_message("parent", params, Default::default())
+            .await?;
+        assert_eq!(sent["deliveries"][0]["state"], "running");
+        assert!(sent["deliveries"][0].get("reach").is_none());
+        assert_eq!(
+            core.delivery_note(&worker, now, "parent", false, false)
+                .await?,
+            None
+        );
+        drop(inbox);
+        let reply = core
+            .state
+            .mail_waiter("worker", conn, MailWait::Reply("r".into()));
+        assert_eq!(
+            core.delivery_note(&worker, now, "parent", false, false)
+                .await?,
+            None
+        );
+        drop(reply);
+        core.state.connections.get_mut(&conn).unwrap().process = Some(holder);
+        let _stop = core.state.mail_waiter("worker", conn, MailWait::Stop);
+        assert!(core.pushes_left(&worker) > 0);
+        let sent = core
+            .send_message("parent", params, Default::default())
+            .await?;
+        assert_eq!(sent["deliveries"][0]["reach"], "prompt");
+        assert_eq!(
+            core.delivery_note(&worker, now, "parent", false, false)
+                .await?,
+            Some("no_push")
+        );
+        let dir = core.paths.dir.clone();
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+        Ok(())
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]

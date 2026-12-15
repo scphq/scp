@@ -1743,7 +1743,7 @@ test("possible split discounts a retained token only for diagnosis and rejects u
   expect(note()?.delivery_note).toBe("possible_split")
 })
 
-test("delivery notes respect the turn boundary and only count waits from a holder", () => {
+test("delivery notes respect the turn boundary and only count hook waits from a holder", () => {
   const waits: MailWait[] = []
   const { core, clock, sql, row } = setup({ mailWaits: () => waits })
   const owner = { transient: true, process: processKey }
@@ -1757,6 +1757,7 @@ test("delivery notes respect the turn boundary and only count waits from a holde
   expect(note()).toBe("no_push")
   waits.push({ kind: "inject", transient: true, process: "pid:43", promptOnly: false })
   expect(note()).toBe("no_push")
+  core.grant(self(id), { name: "worker", spawn: true })
   waits.push({ kind: "stop", ...owner })
   expect(note()).toBeUndefined()
   sql.all("UPDATE endpoints SET pushes = ? WHERE id = ?", LIMITS.pushes, id)
@@ -1764,6 +1765,23 @@ test("delivery notes respect the turn boundary and only count waits from a holde
   waits.push({ kind: "inject", ...owner, promptOnly: false })
   expect(note()).toBeUndefined()
   expect(row(id).process).toBe(processKey)
+})
+
+test("a held stop with pushes left needs a worker or a pending result to show ordinary mail", () => {
+  const owner = { transient: true, process: processKey }
+  const { core } = setup({ mailWaits: () => [{ kind: "stop", ...owner }] })
+  const { id, address } = core.claim(hook, owner).endpoint
+  const note = () => core.list({}, new Map()).find((e) => e.id === id)!.delivery_note
+  const send = () => core.send(core.humanId(), { to: address, body: "check" }).deliveries[0]
+  const grant = core.grant(self(id), { name: "worker", spawn: true })
+  const worker = core.claim({ handle: "worker", harness, grant: grant.token }).endpoint
+  core.status(worker.id, "done", "")
+  expect(core.stopWait(id, { ...owner, peek: true })).toMatchObject({ workers: [], starting: 0, pushes_left: LIMITS.pushes })
+  expect(send()).toMatchObject({ reach: "prompt" })
+  expect(note()).toBe("no_push")
+  core.send(worker.id, { to: address, body: "result" })
+  expect(note()).toBeUndefined()
+  expect(send()).not.toHaveProperty("reach")
 })
 
 test("unattended needs an hour without an owning hook, verified life and unexpired unread mail", () => {
@@ -1808,6 +1826,10 @@ test("unattended needs an hour without an owning hook, verified life and unexpir
   sql.all("UPDATE endpoints SET hibernate = NULL WHERE id = ?", id)
   clock.now += 3_600_000
   expect(note()).toBeUndefined()
+  send()
+  sql.all("UPDATE endpoints SET hibernate = 'provider', wake_declined = 'budget', declined_from = ?, hook_seen = ? WHERE id = ?", core.humanId(), clock.now, id)
+  expect(note()).toBe("no_push")
+  expect(note(id)).toBeUndefined()
 })
 
 test("a stranded child is unattended only while its root cannot deliver", () => {
@@ -1820,6 +1842,8 @@ test("a stranded child is unattended only while its root cannot deliver", () => 
   expect(note()).toBe("unattended")
   core.setWake(root, "channels")
   core.waker(root, true)
+  expect(note()).toBe("unattended")
+  core.status(child.id, "done", "")
   expect(note()).toBeUndefined()
   core.waker(root, false, { grace: true })
   expect(note()).toBe("unattended")

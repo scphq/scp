@@ -174,7 +174,7 @@ export function wakeText(e: Pick<EndpointView, "kind" | "wake">): string {
 }
 
 export function deliveryNoteText(note: EndpointView["delivery_note"]): string {
-  if (note === "unattended") return "unread mail, no push and no hook for over an hour: check this session; restarting its MCP server restores push"
+  if (note === "unattended") return "unread mail, no push and no hook for over an hour: check this session; restarting its MCP server may restore push"
   if (note !== "no_push" && note !== "possible_split") return ""
   const remedy = "no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
   return note === "possible_split" ? `possible split, ${remedy}` : remedy

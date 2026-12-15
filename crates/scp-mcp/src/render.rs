@@ -508,7 +508,7 @@ pub fn delivery_note_text(note: Option<&str>) -> Option<&'static str> {
             "possible split, no push connection: mail waits for its next prompt or tool call; restart this session's MCP server",
         ),
         Some("unattended") => Some(
-            "unread mail, no push and no hook for over an hour: check this session; restarting its MCP server restores push",
+            "unread mail, no push and no hook for over an hour: check this session; restarting its MCP server may restore push",
         ),
         _ => None,
     }

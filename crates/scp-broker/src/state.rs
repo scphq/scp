@@ -130,9 +130,9 @@ pub(crate) enum MailWait {
 }
 
 #[derive(Clone)]
-pub(crate) struct WaitingCall {
-    pub hook: HookOf,
-    pub stop: bool,
+pub(crate) enum WaitingCall {
+    Mail,
+    Hook { hook: HookOf, stop: bool },
 }
 
 #[derive(Default)]
@@ -236,15 +236,20 @@ impl State {
         self.mail_waits(endpoint)
             .filter_map(move |poll| {
                 let (conn, wait) = poll.as_ref();
+                let stop = match wait {
+                    MailWait::Inbox(_) | MailWait::Reply(_) => return Some(WaitingCall::Mail),
+                    MailWait::Stop => true,
+                    MailWait::Inject { .. } => false,
+                };
                 let c = self.connections.get(conn)?;
-                Some(WaitingCall {
+                Some(WaitingCall::Hook {
                     hook: HookOf {
                         transient: c.mode == Mode::Transient,
                         process: c.process.clone(),
                         harness_session: c.harness_session.clone(),
                         connection: Some(*conn),
                     },
-                    stop: matches!(wait, MailWait::Stop),
+                    stop,
                 })
             })
             .chain(frozen.cloned())

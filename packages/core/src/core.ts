@@ -3654,10 +3654,10 @@ export class RelayCore {
     pending?: Map<string, number>,
     sample?: ProcessObservation,
   ): EndpointView["delivery_note"] {
-    if (!localAgent(row) || row.connections || row.hibernate || row.wake_ticket || row.wake_tickets || row.hold_ref) return
-    if (hasPush(row, this.wakeDeclined(row, viewer)) || this.rootWake(row, now)?.root.wakers) return
+    if (!localAgent(row) || row.connections || row.wake_ticket || row.wake_tickets || row.hold_ref) return
+    if (hasPush(row, this.wakeDeclined(row, viewer)) || (row.status_state === "done" && this.rootWake(row, now)?.root.wakers)) return
     const cutoff = now - 3_600_000
-    if (viewer === undefined && row.process && Math.max(row.created_at, row.reset_at ?? 0, row.hook_owned ?? this.started) < cutoff) {
+    if (viewer === undefined && !row.hibernate && row.process && Math.max(row.created_at, row.reset_at ?? 0, row.hook_owned ?? this.started) < cutoff) {
       const pid = processPid(row.process)
       if (pid && one(this.sql, "SELECT 1 FROM deliveries WHERE endpoint = ? AND acked_at IS NULL AND expires_at > ? LIMIT 1", row.id, now)) {
         const observed = sample ?? this.observeProcess?.(pid, "match")
@@ -3668,7 +3668,7 @@ export class RelayCore {
     if (row.hook_seen === null || row.status_state === "done" || presenceOf(row, now) === "offline" || activeHookTurn(row, now)) return
     for (const wait of this.mailWaits?.(row.id) ?? []) {
       if (wait.kind === "inbox" || wait.kind === "reply") return
-      if ((wait.kind !== "stop" || this.pushesLeft(row) > 0) && this.holds(row, wait, true)) return
+      if (this.holds(row, wait, true) && (wait.kind !== "stop" || this.stopShows(row, now))) return
     }
     return split ? "possible_split" : "no_push"
   }
@@ -5315,7 +5315,7 @@ export class RelayCore {
       } else {
         if (!this.holds(row, wait, true)) continue
         if (wait.kind === "stop") {
-          if (this.stopShows(row, seq, now)) return true
+          if (this.stopShows(row, now, seq)) return true
         } else if (this.injectionPage(row, now, wait.promptOnly, true).shown.some((m) => m.seq === seq)) return true
       }
     }
@@ -5730,12 +5730,15 @@ export class RelayCore {
     return this.sql.all<MessageRow & { seq: number }>(`SELECT m.*, d.seq AS seq ${where} ORDER BY d.seq LIMIT ?`, ...params, LIMITS.inboxPage)
   }
 
-  private stopShows(me: EndpointRow, seq: number, now: number): boolean {
+  private stopShows(me: EndpointRow, now: number, seq?: number): boolean {
     if (!this.pushesLeft(me)) return false
     const { workers, starting, paced } = this.liveWorkers(me, now, "preview")
+    const live = workers.length > 0 || starting > 0
+    if (seq === undefined && live) return true
     const page = this.workerMessages(me, now, true, paced)
+    if (seq === undefined) return !!one(this.sql, `SELECT 1 ${page.where} LIMIT 1`, ...page.params)
     const rows = this.pushRows(page.where, page.params)
-    if (!rows.length && !workers.length && !starting) return false
+    if (!rows.length && !live) return false
     const { shown, used } = this.budget(rows, LIMITS.pushBytes)
     if (shown.some((row) => row.seq === seq)) return true
 

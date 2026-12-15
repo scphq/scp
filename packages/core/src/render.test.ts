@@ -20,7 +20,9 @@ test("delivery notes give one remedy and leave the released presence and wake co
   const remedy = "no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
   expect(deliveryNoteText("no_push")).toBe(remedy)
   expect(deliveryNoteText("possible_split")).toBe(`possible split, ${remedy}`)
-  expect(deliveryNoteText("unattended")).toBe("unread mail, no push and no hook for over an hour: check this session; restarting its MCP server restores push")
+  expect(deliveryNoteText("unattended")).toBe(
+    "unread mail, no push and no hook for over an hour: check this session; restarting its MCP server may restore push",
+  )
   expect(deliveryNoteText(undefined)).toBe("")
   const old = { kind: "agent", presence: "idle", wake: null } as const
   const newer = { ...old, delivery_note: "possible_split" }

@@ -82,7 +82,12 @@ brokerSuite("broker delivery", (start) => {
     const working = await root.request<Sent>("send", { to: child.hello.endpoint!.address, body: "check" });
     expect(working.deliveries[0]).toMatchObject({ state: "running" });
     expect(working.deliveries[0]).not.toHaveProperty("reach");
+    await child.request("event", { kind: "stop" });
+    const stopped = await root.request<Sent>("send", { to: child.hello.endpoint!.address, body: "after stop" });
+    expect(stopped.deliveries[0]).toMatchObject({ state: "running", reach: "prompt" });
+    expect(await deliveryNote(root, child.hello.endpoint!.address)).toBe("no_push");
     await child.request("status", { state: "done" });
+    expect(await deliveryNote(root, child.hello.endpoint!.address)).toBeUndefined();
     const resumed = await root.request<Sent>("send", { to: child.hello.endpoint!.address, body: "resume" });
     expect(resumed.deliveries[0]).toMatchObject({ state: "running", wake: "channels", idle: true });
     expect(resumed.deliveries[0]).not.toHaveProperty("reach");
@@ -168,7 +173,8 @@ brokerSuite("broker delivery", (start) => {
     const peer = await broker.agent("peer");
     const key = `pid:${process.pid}:conformance`;
     const hook = await broker.hook({ handle: "lane", session: key, process: key });
-    const shell = await broker.observer({ self: [key], lineage: [key] });
+    const lineage = [`pid:${broker.target.pid}:conformance`, key];
+    const shell = await broker.observer({ self: lineage, lineage });
     expect(shell.hello.endpoint?.id).toBe(hook.hello.endpoint!.id);
     const address = hook.hello.endpoint!.address;
     expect(await deliveryNote(peer, address)).toBe("no_push");
@@ -634,11 +640,12 @@ brokerSuite(
       test(`a hibernated ${state} recipient can wake unless the provider declined this sender`, async () => {
         const command = ["sh", "-c", `cat >/dev/null; printf '{"declined":"budget"}'; exit 77`];
         const broker = await start({ files: { "config/scp/wakers.json": JSON.stringify({ vm: { command, timeout_s: 2 } }) } });
-        const lane = await broker.agent("lane");
+        const lane = await broker.hook({ handle: "lane", session: "main" });
+        const human = await broker.human();
         const peer = await broker.agent("peer");
         const other = await broker.agent("other");
         await lane.request("status", { state });
-        await lane.request("hibernate", { wake: "vm" });
+        await human.request("hibernate", { endpoint: "lane", wake: "vm" });
         const send = async (from: BrokerWire) => (await from.request<Sent>("send", { to: "lane", body: "check" })).deliveries[0];
         const first = await send(peer);
         expect(first).toMatchObject({ state: "running", hibernated: true, wake: "hook:vm" });
@@ -646,6 +653,8 @@ brokerSuite(
         await waitFor(async () => (await lane.request("whoami")).wake_declined, "provider declined");
         const declined = state === "done" ? { state: "ended" } : { state: "running", reach: "prompt" };
         expect(await send(peer)).toMatchObject({ ...declined, wake: "declined" });
+        expect(await deliveryNote(peer, "local/lane")).toBe(state === "done" ? undefined : "no_push");
+        expect(await deliveryNote(other, "local/lane")).toBeUndefined();
         const retry = await send(other);
         expect(retry).toMatchObject({ state: "running", wake: "declined" });
         if (state === "done") expect(retry).toHaveProperty("idle", true);

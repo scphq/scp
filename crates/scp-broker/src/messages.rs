@@ -543,7 +543,7 @@ impl Core {
                             .iter()
                             .any(|r| integer(r, "seq") == Some(seq))
                     } else {
-                        self.stop_shows(row, seq, now).await?
+                        self.stop_shows(row, Some(seq), now).await?
                     }
                 }
             };
