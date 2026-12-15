@@ -1101,17 +1101,28 @@ async fn adoption_suite(s: &dyn RelayStore, base: &Endpoint) {
     for (id, actor) in [
         ("changed", Some("member")),
         ("same", Some("next")),
-        ("released", None),
-        ("plain", None),
+        ("released", Some("member")),
+        ("plain", Some("member")),
+        ("legacy", None),
     ] {
         let mut e = Endpoint {
             id: id.into(),
             handle: id.into(),
             token_hash: (id != "released").then(|| format!("token-{id}")),
-            fields: serde_json::json!({"auth":"account","obj_controller":actor}).to_string(),
+            fields: r#"{"auth":"account"}"#.into(),
             ..base.clone()
         };
+        let mut claim = HubWrite {
+            endpoints: vec![e.clone()],
+            ..HubWrite::default()
+        };
+        if let Some(member) = actor {
+            claim.claim_members.push((e.id.clone(), member.into()));
+        }
+        s.hub_write(a, claim).await.unwrap();
+        e.fields = r#"{"auth":"account","presence":"offline"}"#.into();
         s.put_endpoint(a, e.clone()).await.unwrap();
+        assert_eq!(s.claim_member(a, id).await.unwrap().as_deref(), actor);
         adoption
             .adopt_claims
             .push((e.id.clone(), e.token_hash.take(), 200));
@@ -1132,7 +1143,7 @@ async fn adoption_suite(s: &dyn RelayStore, base: &Endpoint) {
     s.store_message(
         a,
         assignment,
-        vec![to("same"), to("changed"), to("released")],
+        vec![to("same"), to("changed"), to("released"), to("legacy")],
         None,
     )
     .await
@@ -1169,6 +1180,14 @@ async fn adoption_suite(s: &dyn RelayStore, base: &Endpoint) {
     );
 
     s.hub_write(a, adoption).await.unwrap();
+    assert_eq!(
+        s.claim_member(a, "changed").await.unwrap().as_deref(),
+        Some("member")
+    );
+    assert_eq!(s.claim_member(a, "legacy").await.unwrap(), None);
+    let legacy = s.deliveries(a, "legacy", 0).await.unwrap();
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].message_id, "assignment");
     let kept = s.deliveries(a, "same", 0).await.unwrap();
     assert_eq!(kept.len(), 2);
     assert_eq!(kept[0].message_id, "assignment");
@@ -2846,7 +2865,7 @@ mod tests {
                     .fetch_one($pool)
                     .await
                     .unwrap(),
-                9
+                10
             );
             sqlx::query(
                 "INSERT INTO pair_events(account_id,from_ep,to_ep,at) VALUES('legacy','old','peer',20)",
@@ -2965,6 +2984,7 @@ mod tests {
                     .collect::<Vec<_>>()
             );
             let s = $s;
+            assert_eq!(s.claim_member("xl", "ep1").await.unwrap(), None);
             s.contact_invite("xl", "xp", 0).await.unwrap();
             s.contact_accept("xp", "xl", 0).await.unwrap();
             let open = || async {

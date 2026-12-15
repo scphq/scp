@@ -1,6 +1,6 @@
 use super::*;
-use scp_relay_store::{Delivery, Tombstone};
-use std::collections::HashSet;
+use scp_relay_store::{Delivery, Tombstone, claim_changed};
+use std::collections::{HashSet, hash_map::Entry};
 
 /// the most rows one `endpoints` delta of agents that became reachable carries, well under what a bridge's mirror takes
 const SURFACE_FRAME_ROWS: usize = 512;
@@ -504,7 +504,6 @@ impl AccountHub {
         };
         let mut updated = Vec::new();
         let mut adopted = Vec::new();
-        let mut authority = &c;
         let bound = c.role == "bridge"
             || rows
                 .iter()
@@ -525,14 +524,11 @@ impl AccountHub {
                 e.fields = f.to_string();
                 if direct
                     && e.token_hash.is_some()
-                    && e.machine == c.machine
-                    && let Some(bridge) = self
+                    && self
                         .connections
                         .values()
-                        .find(|other| other.role == "bridge" && other.machine == e.machine)
+                        .any(|other| other.role == "bridge" && other.machine == e.machine)
                 {
-                    // The live bridge owns this write even if the client's binding ended.
-                    authority = bridge;
                     changes
                         .adopt_claims
                         .push((e.id.clone(), e.token_hash.take(), crate::now_ms()));
@@ -554,13 +550,13 @@ impl AccountHub {
             m.last_seen = Some(crate::now_ms());
             changes.machines.push(m);
         }
-        if bound && let Some(g) = &authority.grant {
+        if bound && let Some(g) = &c.grant {
             changes
                 .require_machines
                 .push((c.machine.clone(), Some(g.token_id.clone())));
             changes
                 .require_bindings
-                .push((c.machine.clone(), authority.binding.clone()));
+                .push((c.machine.clone(), c.binding.clone()));
         }
         if self.write_rows(changes).await.is_ok() {
             if bound {
@@ -762,6 +758,7 @@ impl AccountHub {
         let mut batches: HashMap<String, (super::SocketHandle, Vec<String>)> = HashMap::new();
         let mut machines = None;
         let mut serves: HashMap<String, bool> = HashMap::new();
+        let mut changed_claims = HashMap::new();
         let mut sent = 0;
         for d in deliveries {
             let Some(e) = by_id.get(d.endpoint.as_str()).copied() else {
@@ -783,14 +780,23 @@ impl AccountHub {
                     continue;
                 }
                 // A bridge can subscribe after leave but before its first mirror.
-                let f = fields(e);
-                if f["auth"] != "account+bridge"
-                    && !known.iter().any(|m| {
-                        m.name == e.machine
-                            && scp_relay_store::claim_controller(&f) == Some(m.actor_id.as_str())
-                    })
+                if e.token_hash.is_none()
+                    && fields(e)["auth"] == "account"
+                    && let Some(bridge) = known
+                        .iter()
+                        .find(|m| m.name == e.machine && m.kind == "bridge")
                 {
-                    continue;
+                    let changed = match changed_claims.entry(e.id.as_str()) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => {
+                            let member = self.store.claim_member(&self.account_id, &e.id).await?;
+                            let actor = Some(bridge.actor_id.as_str());
+                            *entry.insert(claim_changed(member.as_deref(), actor))
+                        }
+                    };
+                    if changed {
+                        continue;
+                    }
                 }
             }
             let rendered = self.render_delivery(value.clone(), from_ep, d, &everyone, false);

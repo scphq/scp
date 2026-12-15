@@ -253,7 +253,35 @@ export class ProcessTarget implements Target {
   async membership(account: string, member: string, role: HubRole | null) {
     await this.tsAdmin({ action: "membership", account, member, role });
   }
-  async seedReview(account: string, fixture: ReviewFixture) {
+  async seedReview(account: string, fixture: ReviewFixture | { kind: "unknown-claim"; endpoint: string }) {
+    if (fixture.kind === "unknown-claim") {
+      if (this.env.SCP_TEST_HOOKS !== "1" || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(account)) throw new Error("Invalid claim fixture");
+      // The hosted fixture persists one SQLite file per account under an opaque name.
+      const stores = this.adminRoute
+        ? Array.from(
+            new Bun.Glob(this.name === "hosted" ? "do/**/*.sqlite" : `${account}.db`).scanSync({ cwd: this.root, absolute: true }),
+            (f) => `sqlite://${f}`,
+          )
+        : [this.store];
+      for (const store of stores) {
+        const db = new Bun.SQL(store);
+        try {
+          if (this.name !== "rust-pg") await db`PRAGMA busy_timeout = 5000`;
+          if (this.name === "hosted") {
+            if (!(await db`SELECT 1 FROM sqlite_schema WHERE name = 'machines'`).length) continue;
+            if (!(await db`SELECT 1 FROM machines WHERE user_id = ${`org_${account}`}`).length) continue;
+          }
+          const rows = this.adminRoute
+            ? await db`UPDATE endpoints SET obj_controller = NULL WHERE id = ${fixture.endpoint} AND auth = 'account' AND obj_controller IS NOT NULL RETURNING id`
+            : await db`UPDATE endpoints SET claim_member = NULL WHERE account_id = (SELECT id FROM accounts WHERE handle = ${account})
+                AND id = ${fixture.endpoint} AND claim_member IS NOT NULL RETURNING id`;
+          if (rows.length === 1) return;
+        } finally {
+          await db.close();
+        }
+      }
+      throw new Error("Missing direct claim");
+    }
     if (fixture.kind === "adoption" && this.env.SCP_TEST_HOOKS === "1" && (this.name === "rust-sqlite" || this.name === "rust-pg")) {
       // Only the disposable target store. The native relay reads the machine name from both the key and its JSON payload.
       const db = new Bun.SQL(this.store);

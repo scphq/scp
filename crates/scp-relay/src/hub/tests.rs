@@ -563,6 +563,40 @@ async fn subscribe_pages_and_acknowledgements_share_a_durable_cursor() {
 }
 
 #[tokio::test]
+async fn objectives_claim_member_survives_join_resume_and_leave() {
+    let (hub, g) = fixture().await;
+    let claim = json!({"protocol":"scp/1","machine":"desk","claim":{"handle":"lead","exact":true}});
+    let issued = hub.rpc(g.clone(), request(1, "hello", claim.clone())).await;
+    let view = &issued["result"]["endpoint"];
+    let id = view["id"].as_str().unwrap();
+    assert!(!view.to_string().contains(&g.actor_id));
+    let next = Grant {
+        actor_id: "another".into(),
+        ..g.clone()
+    };
+    let resume = json!({"protocol":"scp/1","machine":"desk","resume":issued["result"]["token"]});
+    let (account, resumed, _rx) = session(&hub, &next, resume).await;
+    let (_, joined, _joined_rx) = session(&hub, &next, claim.clone()).await;
+    account.lock().await.closed(&joined, false).await;
+    let left = hub
+        .execute(&account, &resumed, "leave", &json!({}))
+        .await
+        .unwrap();
+    assert_eq!(left["id"], id);
+    assert_eq!(
+        hub.store.claim_member(&g.user_id, id).await.unwrap(),
+        Some(g.actor_id)
+    );
+    let fresh = hub.rpc(next.clone(), request(2, "hello", claim)).await;
+    assert_eq!(fresh["result"]["endpoint"]["id"], id);
+    assert!(fresh["result"]["token"].is_string());
+    assert_eq!(
+        hub.store.claim_member(&g.user_id, id).await.unwrap(),
+        Some(next.actor_id)
+    );
+}
+
+#[tokio::test]
 async fn objectives_adoption_on_hello() {
     check_adoption("hello").await;
 }
@@ -588,11 +622,15 @@ async fn check_adoption(path: &str) {
         .await;
         let store = &hub.store;
         let a = &g.user_id;
-        let mut endpoint = store.endpoints(a, Some("desk")).await.unwrap().remove(0);
+        let endpoint = store.endpoints(a, Some("desk")).await.unwrap().remove(0);
+        assert_eq!(
+            store.claim_member(a, &endpoint.id).await.unwrap().as_ref(),
+            Some(&g.actor_id)
+        );
+        assert!(!endpoint.fields.contains(&g.actor_id));
         if controller == "legacy" {
-            let mut f = fields(&endpoint);
-            f.as_object_mut().unwrap().remove("obj_controller");
-            endpoint.fields = f.to_string();
+            // A row inserted without a claim member models a pre-upgrade claim.
+            store.remove_endpoint(a, &endpoint.id).await.unwrap();
             store.put_endpoint(a, endpoint.clone()).await.unwrap();
         }
         let now = crate::now_ms();
@@ -629,6 +667,12 @@ async fn check_adoption(path: &str) {
                 .await
                 .unwrap();
         }
+        let inbox = hub
+            .execute(&account, &direct, "inbox", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(inbox["messages"][0]["id"], "assigned");
+        assert_eq!(inbox["messages"][1]["id"], "asked");
         if path == "leave" {
             hub.execute(&account, &direct, "leave", &json!({}))
                 .await
@@ -639,7 +683,7 @@ async fn check_adoption(path: &str) {
         }
 
         // Change the credential independently of the direct claim and its queue.
-        let name = if controller == "changed" {
+        let name = if matches!(controller, "changed" | "legacy") {
             "other"
         } else {
             "member"
@@ -666,25 +710,35 @@ async fn check_adoption(path: &str) {
         machine.actor_id.clone_from(&binder.actor_id);
         machine.binding = None;
         store.put_machine(a, machine).await.unwrap();
-        let (_, bridge, mut rx) = session(
-            &hub,
-            &binder,
-            json!({"protocol":"scp/1","machine":"desk","bridge":true,"objectives":true}),
-        )
-        .await;
+        let hello = json!({"protocol":"scp/1","machine":"desk","bridge":true,"objectives":true});
         let subscribe = json!({"after":0});
-        let early = path == "disconnect" || (path == "leave" && controller == "legacy");
-        if early {
+        if path == "disconnect" {
+            let (_, bridge, _rx) = session(&hub, &binder, hello.clone()).await;
             let first = hub
                 .execute(&account, &bridge, "subscribe", &subscribe)
                 .await
                 .unwrap();
-            if path == "disconnect" {
-                assert_eq!(first["replayed"], 0);
-                account.lock().await.closed(&direct, false).await;
-            } else {
-                assert_eq!(first["replayed"], 1);
-            }
+            assert_eq!(first["replayed"], 0);
+            let queued = store.deliveries(a, &endpoint.id, 0).await.unwrap();
+            account.lock().await.closed(&direct, false).await;
+            // The old client's binding cannot adopt for the replacement bridge.
+            let held = store.endpoints(a, Some("desk")).await.unwrap().remove(0);
+            assert_eq!(held.token_hash, endpoint.token_hash);
+            assert_eq!(store.deliveries(a, &endpoint.id, 0).await.unwrap(), queued);
+            let after = hub
+                .execute(&account, &bridge, "subscribe", &subscribe)
+                .await
+                .unwrap();
+            assert_eq!(after["replayed"], 0);
+        }
+        let (_, bridge, mut rx) = session(&hub, &binder, hello).await;
+        let keep = controller != "changed";
+        if path == "leave" {
+            let first = hub
+                .execute(&account, &bridge, "subscribe", &subscribe)
+                .await
+                .unwrap();
+            assert_eq!(first["replayed"], if keep { 3 } else { 1 });
         }
         let before_mirror = store.deliveries(a, &endpoint.id, 0).await.unwrap();
         let mut agent = view("lead");
@@ -700,7 +754,7 @@ async fn check_adoption(path: &str) {
         )
         .await
         .unwrap();
-        if !early {
+        if path != "leave" {
             hub.execute(&account, &bridge, "subscribe", &subscribe)
                 .await
                 .unwrap();
@@ -716,7 +770,6 @@ async fn check_adoption(path: &str) {
                 }
             }
         }
-        let keep = controller == "same";
         let expected = if keep {
             json!(["assigned", "asked", "plain"])
         } else {

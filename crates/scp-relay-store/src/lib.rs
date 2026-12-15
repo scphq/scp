@@ -197,14 +197,13 @@ pub struct Endpoint {
     pub created_at: i64,
     pub fields: String,
 }
-/// The authenticated member of a direct claim, retained across leave.
-pub fn claim_controller(fields: &serde_json::Value) -> Option<&str> {
-    if fields["auth"] != "account" {
-        return None;
-    }
-    fields["obj_controller"]
-        .as_str()
-        .filter(|id| !id.is_empty() && *id != "0")
+/// Only two known members can establish a change of controller.
+pub fn claim_changed(claim: Option<&str>, bridge: Option<&str>) -> bool {
+    let known = |id: &&str| !id.is_empty() && *id != "0";
+    claim
+        .filter(known)
+        .zip(bridge.filter(known))
+        .is_some_and(|(before, after)| before != after)
 }
 /// A stored message. `envelope` is complete JSON text including body/attachments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +327,8 @@ pub struct HubWrite {
     pub denied_before: Option<i64>,
     /// Endpoint rows to upsert after removals.
     pub endpoints: Vec<Endpoint>,
+    /// Endpoint and member ids for newly issued direct claims only.
+    pub claim_members: Vec<(String, String)>,
     /// Endpoint ids to delete together with all their deliveries.
     pub remove_endpoints: Vec<String>,
     /// Delete every delivery for these endpoints without deleting their rows.
@@ -605,6 +606,8 @@ pub trait RelayStore: Send + Sync + 'static {
     async fn remove_tombstone(&self, account_id: &str, name: &str) -> Result<bool>;
     /// Upsert one endpoint, enforcing unique machine/handle and token digest.
     async fn put_endpoint(&self, account_id: &str, endpoint: Endpoint) -> Result<()>;
+    /// The original direct claim's member, if recorded, independent of the current binding.
+    async fn claim_member(&self, account_id: &str, endpoint: &str) -> Result<Option<String>>;
     /// List endpoints, optionally for one machine, ordered by machine/handle/id.
     async fn endpoints(&self, account_id: &str, machine: Option<&str>) -> Result<Vec<Endpoint>>;
     /// The endpoints, optionally of one machine, whose fields text holds a numeric `waking_until` at any

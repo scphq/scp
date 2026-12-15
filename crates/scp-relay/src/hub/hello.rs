@@ -416,7 +416,6 @@ impl AccountHub {
                     .is_some_and(|e| e.token_hash.is_some() && fields(e)["presence"] != "offline");
             let secret = crate::random("kre_");
             if !joined && !human {
-                f["obj_controller"] = json!(g.actor_id);
                 token = Some(secret.clone());
             }
             claimed = (
@@ -448,6 +447,11 @@ impl AccountHub {
                 created_at: selected.map_or(now, |e| e.created_at),
                 fields: f.to_string(),
             };
+            if token.is_some() {
+                changes
+                    .claim_members
+                    .push((endpoint.id.clone(), g.actor_id.clone()));
+            }
         }
         endpoint.last_seen = Some(now);
         changes.endpoints.push(endpoint.clone());
