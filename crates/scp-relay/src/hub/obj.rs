@@ -180,9 +180,10 @@ impl ObjStores {
     pub async fn exists(&self, account_id: &str) -> std::result::Result<bool, RelayError> {
         match &self.backend {
             ObjBackend::Off | ObjBackend::Memory => Ok(false),
-            ObjBackend::Sqlite(dir) => {
-                Ok(dir.join(format!("{}.db", store_name(account_id))).exists())
-            }
+            ObjBackend::Sqlite(dir) => dir
+                .join(format!("{}.db", store_name(account_id)))
+                .try_exists()
+                .map_err(storage),
             ObjBackend::Postgres(url) => {
                 let found: Option<(i32,)> = sqlx::query_as(
                     "SELECT 1 FROM information_schema.schemata WHERE schema_name = $1",
@@ -2262,7 +2263,7 @@ impl AccountHub {
     /// A held message was refused or expired unreviewed: a chat turn it carried is taken back, and the hold is forgotten. An
     /// ask it carried was recorded as held when it was sent, so it keeps that record.
     pub(super) async fn obj_hold_refused(&mut self, hold: &str) {
-        let Some(kept) = self.obj_held(hold).await else {
+        let Ok(Some(kept)) = self.obj_held(hold).await else {
             return;
         };
         let Ok(home) = self.obj_home().await else {
@@ -2283,23 +2284,26 @@ impl AccountHub {
         self.obj_flush().await;
     }
 
-    /// The ask a held message carried, if it was one: its item topic and event go on the message the release sends.
-    pub(super) async fn obj_held(&mut self, hold: &str) -> Option<Value> {
-        if !self.obj_served() {
-            return None;
-        }
+    /// A missing ask or chat record still leaves the hold's own recipient check in force.
+    pub(super) async fn obj_held(&self, hold: &str) -> Result<Option<Value>> {
         if !self.obj.initialized()
             && !self
                 .obj_stores
                 .exists(&self.account_id)
                 .await
-                .unwrap_or(false)
+                .map_err(relay_error)?
         {
-            return None;
+            return Ok(None);
         }
-        let home = self.obj_home().await.ok()?;
-        let kept = home.host.state(&format!("hold:{hold}")).await.ok()??;
-        serde_json::from_str(&kept).ok()
+        let home = self.obj_home().await?;
+        let kept = home
+            .host
+            .state(&format!("hold:{hold}"))
+            .await
+            .map_err(relay_error)?;
+        kept.map(|raw| serde_json::from_str(&raw))
+            .transpose()
+            .map_err(|e| relay_error(storage(e)))
     }
 
     /// A held ask or chat turn was released and sent as `message`.

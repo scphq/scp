@@ -178,6 +178,15 @@ fn topic_of(p: &Value) -> Option<&str> {
         .map(str::trim)
         .filter(|to| scp_core::topic::is_topic(to))
 }
+// A thread can require a holder check, but cannot confer a trusted objectives tag.
+fn legacy_objective_hold(p: &Value) -> bool {
+    if !p["to"].is_string() || topic_of(p).is_some() {
+        return false;
+    }
+    let thread = string(p, "thread");
+    (p["kind"] == "request" && thread.starts_with("obj:"))
+        || (p.get("kind").is_none() && thread.starts_with("chat:"))
+}
 fn detail(verdict: &Verdict, body: &str, to: &[String]) -> Value {
     let mut detail = json!({"side":"local","boundary":BOUNDARY,"prompt_version":verdict.prompt_version,"categories":verdict.categories,"sha256":hash(body),"verdict":verdict.verdict,"source":verdict.source,"reason":verdict.reason,"to":to});
     if let Some(model) = &verdict.model {
@@ -799,10 +808,14 @@ impl AccountHub {
         }
         let origin = parsed(&hold.origin)?;
         let from = hold.from_ep.clone();
-        let ask = self.obj_held(id).await;
-        let (recipient, obj_holder) = if origin.get("obj_holder").is_some() || ask.is_some() {
+        let kept = self.obj_held(id).await?;
+        let objectives = kept.is_some()
+            || origin.get("obj_holder").is_some()
+            || origin.get("obj_tag").is_some()
+            || legacy_objective_hold(&sent);
+        let (recipient, obj_holder) = if objectives {
             let (expected, holder) = self
-                .obj_release_recipient(&sent["to"], &origin, ask.as_ref(), hold.created_at)
+                .obj_release_recipient(&sent["to"], &origin, kept.as_ref(), hold.created_at)
                 .await?;
             (Some(Box::new(expected)), holder)
         } else {
@@ -814,7 +827,7 @@ impl AccountHub {
             machine: string(&origin, "machine").into(),
             tty: origin["tty"] == true,
             obj_holder,
-            obj_tag: ask
+            obj_tag: kept
                 .as_ref()
                 .map(|kept| (kept["via"].clone(), kept["obj"].clone()))
                 .or_else(|| serde_json::from_value(origin["obj_tag"].clone()).ok()),
@@ -861,8 +874,8 @@ impl AccountHub {
             let write = self.store.hub_write(&self.account_id, changes).await;
             self.release_write(&conn, write, Error::from).await?;
         }
-        if let Some(ask) = &ask {
-            self.obj_held_sent(id, ask, string(&result, "id")).await;
+        if let Some(kept) = &kept {
+            self.obj_held_sent(id, kept, string(&result, "id")).await;
         }
         let notice = format!(
             "relay: your message held for review as {id} was released by your human{} and delivered as {}",

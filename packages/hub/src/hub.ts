@@ -467,6 +467,21 @@ function noTopic(to: unknown): void {
   if (topic !== undefined) throw new RelayError("invalid_params", `${String(topic).trim()} is a topic: use publish`)
 }
 
+// A thread can require a holder check, but cannot confer a trusted objectives tag.
+function legacyObjectiveHold(send: SendParams): boolean {
+  if (typeof send.to !== "string" || isTopicAddress(send.to) || typeof send.thread !== "string") return false
+  return send.kind === "request" ? send.thread.startsWith("obj:") : send.kind === undefined && send.thread.startsWith("chat:")
+}
+
+function readObjectiveHold<T>(read: () => T): T {
+  try {
+    return read()
+  } catch (error) {
+    if (error instanceof RelayError) throw error
+    throw new RelayError("unavailable", "could not verify the objectives recipient", 1)
+  }
+}
+
 const TOPIC_METHODS = new Set(["topic_create", "topic_add", "topic_open", "topic_rm", "topics", "subscribe", "unsubscribe", "mute", "publish"])
 
 /** a publish's wire result: no per-subscriber deliveries; a held one reaches nobody yet */
@@ -772,13 +787,16 @@ export class RelayHub {
     const gate = this.judged()
     if (!this.deps.transaction) throw new RelayError("unavailable", "this host cannot release holds atomically")
     const core = this.relay
-    const kept = core.objState(`hold:${id}`)
-    const saved = kept ? (JSON.parse(kept) as ObjTag | { chat: string; seq: number }) : null
+    const saved = readObjectiveHold(() => {
+      const kept = core.objState(`hold:${id}`)
+      return kept ? (JSON.parse(kept) as ObjTag | { chat: string; seq: number }) : null
+    })
     const released = await gate.release(id, options, (from, send, origin) => {
-      if (saved && "comment" in saved && !origin.obj?.comment) origin.obj = saved
+      if (saved && !("chat" in saved) && !origin.obj?.comment) origin.obj = saved
       if (!saved || !("chat" in saved) || !origin.release) return this.deliverJudged(from, send, origin)
-      if (origin.obj && !origin.objHolder) {
-        const chat = one<{ endpoint_id: string | null }>(this.deps.sql, "SELECT endpoint_id FROM obj_chats WHERE id = ?", saved.chat)
+      origin.obj ??= { via: null, obj: null }
+      if (!origin.objHolder) {
+        const chat = readObjectiveHold(() => one<{ endpoint_id: string | null }>(this.deps.sql, "SELECT endpoint_id FROM obj_chats WHERE id = ?", saved.chat))
         if (chat?.endpoint_id) origin.obj.to = chat.endpoint_id
       }
       const { resolve } = origin.release
@@ -2668,10 +2686,10 @@ export class RelayHub {
   }
 
   private readonly deliverJudged: Deliver = async (from, send, { machine, objHolder, objHold, ...origin }) => {
-    if (origin.obj) {
+    if (origin.obj || objHolder || (objHold && legacyObjectiveHold(send))) {
       // The holder check writes the audit row. Commit it with the refusal and notice.
       const seq = this.tx(() => {
-        if (this.relay.checkObjectiveHolder(send.to, objHolder, origin.obj?.to, objHold?.createdAt)) return
+        if (readObjectiveHold(() => this.relay.checkObjectiveHolder(send.to, objHolder, origin.obj?.to, objHold?.createdAt))) return
         objHold?.drop()
         const held = origin.release?.id ? ` held for review as ${origin.release.id}` : ""
         return this.relay.judgeNoticeTo(from, `relay: your message${held} was not delivered because the objectives recipient changed`)

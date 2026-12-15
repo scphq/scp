@@ -2651,7 +2651,10 @@ async fn held_ask(
         .unwrap();
     let mut params = json!({"to":"desk/agent","kind":"request","body":"question"});
     let mut origin = json!({"machine":"","tty":true});
-    if !legacy {
+    if legacy {
+        params["thread"] = json!("obj:item");
+        params["client_id"] = json!("h1");
+    } else {
         let holder = obj_host::MailHolder::read(
             Some(store.as_ref()),
             &a.id,
@@ -2707,6 +2710,122 @@ async fn legacy_hold_drops_after_a_store_rebind_with_an_empty_inbox() {
     assert_eq!(hold.state, "refused");
     let home = hub.account(&g).await.lock().await.obj_home().await.unwrap();
     assert_eq!(home.host.state("hold:h1").await.unwrap(), None);
+    assert_carry_drop(&hub, &g, &sender, &to, "h1").await;
+}
+
+#[tokio::test]
+async fn legacy_hold_without_a_record_checks_the_ask_recipient() {
+    legacy_hold_without_record(false).await;
+}
+
+#[tokio::test]
+async fn legacy_hold_without_a_record_checks_the_chat_recipient() {
+    legacy_hold_without_record(true).await;
+}
+
+async fn legacy_hold_without_record(chat: bool) {
+    for changed in [false, true] {
+        let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+        let (hub, g) = fixture_judged(&[], judge).await;
+        let a = account(&hub, &g).await;
+        let (sender, to, machine, mut hold) = held_ask(&hub, &g, true).await;
+        let home = hub.account(&g).await.lock().await.obj_home().await.unwrap();
+        home.host.set_state("hold:h1", None).await.unwrap();
+        if chat {
+            hold.params = json!({
+                "to":"desk/agent","body":"turn","thread":"chat:c1","client_id":"h1"
+            })
+            .to_string();
+            assert!(hub.store.update_hold(&a.id, hold, "held").await.unwrap());
+        }
+        if changed {
+            rebind_ask(&hub, &g, machine).await;
+        }
+        let result = hub.judge_release(&a, "h1", false, "owner").await;
+        let retry = hub.judge_release(&a, "h1", false, "owner").await;
+        assert_eq!(retry.unwrap_err()["data"]["code"], "not_found");
+        let saved = hub.store.hold(&a.id, "h1").await.unwrap().unwrap();
+        if changed {
+            assert_eq!(result.unwrap_err(), obj::recipient_changed().wire());
+            assert_eq!(saved.state, "refused");
+            assert_carry_drop(&hub, &g, &sender, &to, "h1").await;
+        } else {
+            let result = result.unwrap();
+            assert_eq!(saved.state, "released");
+            let mail = hub.store.deliveries(&a.id, &to.id, 0).await.unwrap();
+            assert_eq!(mail.len(), 1);
+            assert_eq!(result["id"], mail[0].message_id);
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_hold_checks_the_recipient_even_with_objectives_off() {
+    let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+    let (hub, g) = fixture_judged(&[], judge).await;
+    let a = account(&hub, &g).await;
+    let (sender, to, machine, _) = held_ask(&hub, &g, true).await;
+    rebind_ask(&hub, &g, machine).await;
+    let off = hub.rebuilt(None).with_objectives(ObjBackend::Off);
+    let result = off.judge_release(&a, "h1", false, "owner").await;
+    assert_eq!(result.unwrap_err(), obj::recipient_changed().wire());
+    assert_carry_drop(&off, &g, &sender, &to, "h1").await;
+}
+
+#[tokio::test]
+async fn legacy_hold_stays_reviewable_when_the_objectives_store_cannot_open() {
+    let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+    let (hub, g) = fixture_judged(&[], judge).await;
+    let a = account(&hub, &g).await;
+    let (_, to, _, hold) = held_ask(&hub, &g, true).await;
+    let dir = std::env::temp_dir().join(crate::random("scp-obj-hold-"));
+    let schema = obj::ObjStores::schema(&a.id);
+    let name = schema.strip_prefix("obj_").unwrap();
+    // A directory in place of the account file passes the existence check.
+    std::fs::create_dir_all(dir.join(format!("{name}.db"))).unwrap();
+    let broken = hub
+        .rebuilt(None)
+        .with_objectives(ObjBackend::Sqlite(dir.clone()));
+    let failed = broken.judge_release(&a, "h1", false, "owner").await;
+    std::fs::remove_dir_all(dir).unwrap();
+    let error = failed.unwrap_err();
+    assert_eq!(error["data"]["code"], "unavailable");
+    assert_eq!(error["data"]["retry_after"], 1);
+    assert_eq!(hub.store.hold(&a.id, "h1").await.unwrap(), Some(hold));
+    let mail = hub.store.deliveries(&a.id, &to.id, 0).await.unwrap();
+    assert!(mail.is_empty());
+    let retry = hub.judge_release(&a, "h1", false, "owner").await.unwrap();
+    let mail = hub.store.deliveries(&a.id, &to.id, 0).await.unwrap();
+    assert_eq!(mail.len(), 1);
+    assert_eq!(retry["id"], mail[0].message_id);
+}
+
+#[tokio::test]
+async fn legacy_hold_stays_reviewable_when_the_objectives_record_read_fails() {
+    let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+    let (hub, g) = fixture_judged(&[], judge).await;
+    let a = account(&hub, &g).await;
+    let (sender, to, machine, hold) = held_ask(&hub, &g, true).await;
+    rebind_ask(&hub, &g, machine).await;
+    let home = hub.account(&g).await.lock().await.obj_home().await.unwrap();
+    let sql = home.engine.sql();
+    sql.all("ALTER TABLE obj_host_state RENAME TO saved_state", &[])
+        .await
+        .unwrap();
+    let failed = hub.judge_release(&a, "h1", false, "owner").await;
+    let error = failed.unwrap_err();
+    assert_eq!(error["data"]["code"], "unavailable");
+    assert_eq!(error["data"]["retry_after"], 1);
+    assert_eq!(hub.store.hold(&a.id, "h1").await.unwrap(), Some(hold));
+    for ep in [&sender, &to] {
+        let mail = hub.store.deliveries(&a.id, &ep.id, 0).await.unwrap();
+        assert!(mail.is_empty());
+    }
+    sql.all("ALTER TABLE saved_state RENAME TO obj_host_state", &[])
+        .await
+        .unwrap();
+    let retry = hub.judge_release(&a, "h1", false, "owner").await;
+    assert_eq!(retry.unwrap_err(), obj::recipient_changed().wire());
     assert_carry_drop(&hub, &g, &sender, &to, "h1").await;
 }
 
@@ -5374,7 +5493,10 @@ async fn dropped_release(mut t: JudgedItem, point: AskPoint) {
     t.drop_at(AskPoint::Held, t.ask(false, &p)).await;
     let holds = t.hub.judge_holds(&t.account, Some("held")).await.unwrap();
     let id = holds["holds"][0]["id"].as_str().unwrap();
-    let saved = t.local.lock().await.obj_held(id).await.unwrap();
+    let home = t.local.lock().await.obj_home().await.unwrap();
+    let key = format!("hold:{id}");
+    let raw = home.host.state(&key).await.unwrap().unwrap();
+    let saved: Value = serde_json::from_str(&raw).unwrap();
     let retry = t.ask(false, &p).await;
     let held = &retry["result"];
     assert_eq!(held["held"], true, "{retry}");
@@ -5391,7 +5513,7 @@ async fn dropped_release(mut t: JudgedItem, point: AskPoint) {
     let hold = t.hub.store.hold(&t.account.id, id).await.unwrap().unwrap();
     assert_eq!(hold.state, "released");
     assert_eq!(hold.by.as_deref(), Some("owner"));
-    assert!(t.local.lock().await.obj_held(id).await.is_none());
+    assert_eq!(home.host.state(&key).await.unwrap(), None);
 }
 
 #[test]
