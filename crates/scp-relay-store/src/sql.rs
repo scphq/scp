@@ -615,17 +615,11 @@ impl Transaction {
                 drops.push((id.clone(), at, "reclaim"));
             }
         }
-        let claims: std::collections::HashSet<_> = changes
-            .claim_members
-            .iter()
-            .map(|(id, _, _)| id)
-            .collect();
+        let claims: std::collections::HashSet<_> =
+            changes.claim_members.iter().map(|(id, _, _)| id).collect();
         let mut implicit = Vec::new();
-        let adopting: std::collections::HashSet<_> = changes
-            .adopt_claims
-            .iter()
-            .map(|(id, _, _)| id)
-            .collect();
+        let adopting: std::collections::HashSet<_> =
+            changes.adopt_claims.iter().map(|(id, _, _)| id).collect();
         // Free names before upserts so a transaction can swap them.
         for e in &changes.endpoints {
             let next: serde_json::Value =
