@@ -2667,10 +2667,19 @@ export class RelayHub {
     )
   }
 
-  private readonly deliverJudged: Deliver = async (from, send, { machine, objHolder, heldAt, ...origin }) => {
-    if (origin.obj && !this.relay.checkObjectiveHolder(send.to, objHolder, origin.obj.to, heldAt)) {
-      if (heldAt === undefined) this.xnotice(from, "relay: your message was not delivered because the objectives recipient changed")
-      throw new ObjectiveHolderChanged()
+  private readonly deliverJudged: Deliver = async (from, send, { machine, objHolder, objHold, ...origin }) => {
+    if (origin.obj) {
+      // The holder check writes the audit row. Commit it with the refusal and notice.
+      const seq = this.tx(() => {
+        if (this.relay.checkObjectiveHolder(send.to, objHolder, origin.obj?.to, objHold?.createdAt)) return
+        objHold?.drop()
+        const held = origin.release?.id ? ` held for review as ${origin.release.id}` : ""
+        return this.relay.judgeNoticeTo(from, `relay: your message${held} was not delivered because the objectives recipient changed`)
+      })
+      if (seq !== undefined) {
+        this.afterCommit("judge_notice", () => this.route(seq, from), origin.release?.id)
+        throw new ObjectiveHolderChanged()
+      }
     }
     return isTopicAddress(send.to)
       ? ((await this.publishContacts(from, this.publishOn(machine ?? null, from, send, origin), send, origin.release?.id)) as unknown as SendResult)

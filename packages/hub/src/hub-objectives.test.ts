@@ -874,7 +874,7 @@ test("hub alarms count spaced failures without sockets and drop only the event t
 })
 
 async function chatSetup(held: boolean) {
-  const { hub, bridge, member, call, db, clock, sql, frames } = setup()
+  const { hub, bridge, member, call, db, clock, sql, frames, deps } = setup()
   const judge = new FakeJudgeClient([JSON.stringify({ verdict: "hold", categories: ["private"], reason: "test", redactions: [] })])
   if (held)
     hub.configureJudge(
@@ -904,7 +904,7 @@ async function chatSetup(held: boolean) {
       .filter((d) => d.message.thread === `chat:${chat.id}`)
       .map((d) => d.message.id)
   const record = (id: string) => sql.all<{ value: string }>("SELECT value FROM obj_host_state WHERE key = ?", `hold:${id}`)[0]?.value
-  return { hub, call, owner, db, clock, chat, item, sql, frames, send, turns, deliveries, record }
+  return { hub, call, owner, db, clock, chat, item, sql, frames, deps, send, turns, deliveries, record }
 }
 
 for (const state of ["unsent", "pending"]) {
@@ -1111,6 +1111,78 @@ for (const change of ["different member", "unknown member on a new binding"]) {
     expect(objectiveMailDrops(sql)).toEqual([{ endpoint: item.agent, deliveries: 1, reason: "carry" }])
   })
 }
+
+async function changedChatHolder() {
+  const fixture = await chatSetup(true)
+  const { hub, send, db, owner, sql } = fixture
+  await send()
+  const id = hub.holds()[0]!.id
+  db.run("UPDATE machines SET actor_id = 'n' WHERE name = 'laptop'")
+  const release = (review = hub) => review.holdRelease(id, { by: owner.member })
+  const notices = () =>
+    sql.all(
+      `SELECT m.body FROM messages m JOIN deliveries d ON d.message_id = m.id
+       WHERE m.kind = 'status' AND m.body LIKE ? AND d.endpoint = (SELECT from_ep FROM judge_holds WHERE id = ?)`,
+      `%held for review as ${id}%`,
+      id,
+    )
+  return { ...fixture, id, release, notices }
+}
+
+test("a failed carry drop rolls back its audit and leaves no releasing hold", async () => {
+  const { hub, id, release, sql, notices, turns, item } = await changedChatHolder()
+  failOnce(sql, "UPDATE judge_holds SET state = ?", "refused")
+  await expect(release()).rejects.toThrow("storage failure")
+  expect(hub.holdShow(id).state).toBe("held")
+  expect(objectiveMailDrops(sql)).toEqual([])
+  expect(notices()).toEqual([])
+  expect(turns()).toMatchObject([{ from_kind: "pending" }])
+  await expect(release()).rejects.toMatchObject({ code: "not_found", message: "message not delivered because the objectives recipient changed" })
+  expect(hub.holdShow(id).state).toBe("refused")
+  expect(hub.holds("releasing")).toEqual([])
+  expect(objectiveMailDrops(sql)).toEqual([{ endpoint: item.agent, deliveries: 1, reason: "carry" }])
+})
+
+test("a carry drop queues exactly one sender notice after a failed notice write", async () => {
+  const { release, sql, notices, turns, record, id } = await changedChatHolder()
+  failOnce(sql, "INSERT INTO messages")
+  await expect(release()).rejects.toThrow("storage failure")
+  expect(notices()).toEqual([])
+  await expect(release()).rejects.toMatchObject({ code: "not_found" })
+  await expect(release()).rejects.toMatchObject({ code: "not_found" })
+  expect(notices()).toEqual([{ body: expect.stringContaining("was not delivered because the objectives recipient changed") }])
+  expect(turns()).toMatchObject([{ from_kind: "unsent", text: "" }])
+  expect(record(id)).toBe("")
+  expect(objectiveMailDrops(sql)).toHaveLength(1)
+})
+
+test("a carry drop whose commit reply was lost cannot deliver on retry after restart", async () => {
+  const { release, sql, db, deps, chat, clock, owner, id, notices, deliveries, item } = await changedChatHolder()
+  const all = sql.all
+  const transaction = deps.transaction!
+  // Lose the first acknowledgement that makes the drop durable, including an autocommit.
+  const loseReply = <T>(result: T): T => {
+    if (!db.inTransaction && db.query("SELECT 1 FROM audit WHERE event = 'objectives_mail_dropped'").get()) {
+      sql.all = all
+      deps.transaction = transaction
+      throw new Error("commit reply lost")
+    }
+    return result
+  }
+  sql.all = <T>(query: string, ...params: SqlValue[]) => loseReply(all<T>(query, ...params))
+  deps.transaction = (fn) => loseReply(transaction(fn))
+  await expect(release()).rejects.toThrow("commit reply lost")
+  clock.now += 25 * 3_600_000
+  db.query("UPDATE machines SET actor_id = ? WHERE name = 'laptop'").run(owner.name)
+  const restarted = new RelayHub(deps)
+  restarted.init({ user: item.address.split("/")[0] })
+  await expect(release(restarted)).rejects.toMatchObject({ code: "not_found" })
+  expect(restarted.holdShow(id).state).toBe("refused")
+  expect(sql.all("SELECT id FROM messages WHERE thread = ?", `chat:${chat.id}`)).toEqual([])
+  expect(deliveries()).toEqual([])
+  expect(notices()).toHaveLength(1)
+  expect(objectiveMailDrops(sql)).toHaveLength(1)
+})
 
 test("a held chat turn whose hold expires unreviewed is taken back, as a refused one is", async () => {
   const { hub, call, owner, db, clock, chat } = await chatSetup(true)

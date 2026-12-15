@@ -1642,7 +1642,7 @@ A deterministic pre-filter runs first, without any model:
 | `held` | Created by a `hold` verdict. |
 | `releasing` | Atomically claimed by a release. Returns to `held` on definite failure. |
 | `released` | Delivered. |
-| `refused` | Refused by the reviewer, with a reason of at most 280 characters. |
+| `refused` | Refused by the reviewer, with a reason of at most 280 characters, or dropped by the hub on release after a failed recipient check (section 14.1). The hub commits the drop record and refusal together and tells the reviewer the message was not delivered. |
 | `expired` | Reached the message's `expires_at` while `held` or `releasing`. |
 
 - **Who reviews.** Locally only the human at a terminal (`holds`, `hold_show`, `hold_release {id, redacted?}`, `hold_refuse {id, reason}`). On the hub only a person in the console; the API and CLI list and show metadata only and never return the body. Agents cannot review holds.

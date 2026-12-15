@@ -38,7 +38,7 @@ export type Origin = {
   machine?: string | null
   obj?: ObjTag
   objHolder?: ReturnType<FederatedCore["objectiveHolder"]>
-  heldAt?: number
+  objHold?: { createdAt: number; drop(): void }
   objectives?: boolean
   /** Set by the broker when delivery committed the ask link with this message. */
   recordedAsk?: string
@@ -454,7 +454,13 @@ export class JudgeGate {
         redacted = { n: applied.n, kinds: applied.kinds }
       }
       origin = JSON.parse(row.origin) as Origin
-      origin.heldAt = row.created_at
+      origin.objHold = {
+        createdAt: row.created_at,
+        drop: () => {
+          this.resolve(row, "refused", options.by)
+          this.o.expired?.(id)
+        },
+      }
       origin.release = {
         id,
         resolve: () => this.resolve(row, "released", options.by),
@@ -481,12 +487,7 @@ export class JudgeGate {
       }
       result = await deliver(row.from_ep, sent, origin)
     } catch (error) {
-      if (error instanceof ObjectiveHolderChanged) {
-        this.resolve(row, "refused", options.by)
-        this.tell(row, `relay: your message held for review as ${id} was not delivered because the objectives recipient changed`)
-        this.o.expired?.(id)
-        throw error
-      }
+      if (error instanceof ObjectiveHolderChanged) throw error
       this.o.sql.all(`UPDATE judge_holds SET state = 'held', claim = NULL WHERE id = ? AND state = 'releasing' AND claim = ?`, id, claim)
       throw error
     }
