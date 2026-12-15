@@ -423,18 +423,28 @@ fn setup_command(
 fn codex_trust_matches_on_write_plan_up_and_no_op_write() {
     let g = goldens();
     let now_s = g["now"].as_i64().unwrap() / 1000;
-    for (name, enabled) in [("codexTrust", false), ("codexTrustEnabled", true)] {
-        codex_trust_runs(name, enabled, now_s, g[name].as_array().unwrap());
+    for (name, enabled, linked) in [
+        ("codexTrust", false, false),
+        ("codexTrustEnabled", true, false),
+        ("codexTrustLinked", true, true),
+    ] {
+        codex_trust_runs(name, enabled, linked, now_s, g[name].as_array().unwrap());
     }
 }
 
-fn codex_trust_runs(name: &str, enabled: bool, now_s: i64, cases: &[Value]) {
+fn codex_trust_runs(name: &str, enabled: bool, linked: bool, now_s: i64, cases: &[Value]) {
     let root = scratch();
     let home = root.to_str().unwrap();
     let env = setup_env(home);
     executable(home, "swarm", "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
     executable(home, "codex", include_str!("fixtures/codex-trust.sh"));
-    std::fs::create_dir(root.join(".codex")).unwrap();
+    if linked {
+        let target = root.join("dot/codex");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(target, root.join(".codex")).unwrap();
+    } else {
+        std::fs::create_dir(root.join(".codex")).unwrap();
+    }
     std::fs::write(
         mcp_file("codex", &env),
         format!(

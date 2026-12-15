@@ -92,7 +92,7 @@ fn installed(contents: &[u8], prefixes: &[String]) -> Probe<Vec<Installed>> {
     Ok(result)
 }
 
-fn scratch_config(config: &Json, file: &str, scratch: &str) -> Probe<String> {
+fn scratch_config(config: &Json, paths: &HashMap<String, String>) -> Probe<String> {
     let Some(state) = config.get("hooks").and_then(|h| h.get("state")) else {
         return Ok(String::new());
     };
@@ -107,12 +107,12 @@ fn scratch_config(config: &Json, file: &str, scratch: &str) -> Probe<String> {
             continue;
         };
         let source = &parts[1];
-        if source != file {
-            if resolve(&safe_cwd(), source) == file {
+        let Some(scratch) = paths.get(source) else {
+            if paths.contains_key(&resolve(&safe_cwd(), source)) {
                 return Err(AMBIGUOUS);
             }
             continue;
-        }
+        };
         if !is_object(value)
             || !matches!(value.get("enabled"), None | Some(Json::Bool(_)))
             || !matches!(value.get("trusted_hash"), None | Some(Json::Str(_)))
@@ -121,7 +121,7 @@ fn scratch_config(config: &Json, file: &str, scratch: &str) -> Probe<String> {
             return Err(INVALID);
         }
         let saved = entries
-            .entry(format!("{scratch}{}", &key[file.len()..]))
+            .entry(format!("{scratch}{}", &key[source.len()..]))
             .or_insert_with(|| json!({}));
         for field in ["enabled", "trusted_hash"] {
             if let Some(v) = value.get(field) {
@@ -255,7 +255,7 @@ fn list(command: &mut Command, cwd: &str, deadline: Instant) -> Probe<(Value, Op
 fn inventory(
     reply: &Value,
     cwd: &str,
-    scratch: &str,
+    paths: &HashMap<String, String>,
     file: &str,
     expected: &[Installed],
 ) -> Probe<Vec<Hook>> {
@@ -279,9 +279,17 @@ fn inventory(
         }
     }
     let mut hooks = Vec::new();
+    let mut selected = None;
     for slot in expected {
-        let key = format!("{scratch}{}", slot.suffix);
-        let hook = by_key.get(key.as_str()).ok_or(MISMATCH)?;
+        let mut matches = paths.values().filter_map(|path| {
+            let key = format!("{path}{}", slot.suffix);
+            by_key.get(key.as_str()).map(|&hook| (path.as_str(), hook))
+        });
+        let (scratch, hook) = matches.next().ok_or(MISMATCH)?;
+        if matches.next().is_some() || selected.is_some_and(|path| path != scratch) {
+            return Err(MISMATCH);
+        }
+        selected = Some(scratch);
         let mut chars = slot.event.chars();
         let event = chars.next().ok_or(FAILED)?.to_lowercase().to_string() + chars.as_str();
         if hook["source"] != "user"
@@ -351,8 +359,9 @@ fn cache_key(
     binary: &str,
     stamp: &BinaryStamp,
     version: &str,
+    linked: Option<(&str, bool)>,
 ) -> String {
-    let inputs = json!([
+    let mut inputs = json!([
         file,
         sha256(contents),
         config.map(sha256),
@@ -364,6 +373,12 @@ fn cache_key(
         stamp.package_hash,
         version
     ]);
+    if let Some((real, explicit)) = linked {
+        inputs
+            .as_array_mut()
+            .unwrap()
+            .extend([json!(real), json!(explicit)]);
+    }
     sha256(inputs.to_string().as_bytes())
 }
 
@@ -548,17 +563,16 @@ fn check(
         return Ok(Vec::new());
     }
     let file = resolve(&safe_cwd(), file);
-    let canonical = real(&file)?;
-    if canonical != file {
-        return Err(AMBIGUOUS);
-    }
-    let dir = dirname(&canonical);
+    let dir = dirname(&file);
+    let codex_home = real(&dir)?;
+    let linked = codex_home != dir;
+    let explicit = env.get("CODEX_HOME").is_some_and(|v| !v.is_empty());
     let binary = real(bin).map_err(|_| "codex not found")?;
     let stamp = cache_stamp(bin, &binary);
     let path = resolve(&safe_cwd(), &join(&[&relay_dir(env), "codex-trust.json"]));
     let saved = if cached {
         let stamp = stamp.as_ref().ok_or(MISS)?;
-        if !outside_codex_home(&dirname(&path), &dir) {
+        if !outside_codex_home(&dirname(&path), &codex_home) {
             return Err(MISS);
         }
         Some((read_cache(&path, now).ok_or(MISS)?, stamp))
@@ -567,7 +581,15 @@ fn check(
     };
     let bytes = config.bytes?;
     let key = |stamp: &BinaryStamp, version: &str| {
-        cache_key(&file, &contents, bytes.as_deref(), &binary, stamp, version)
+        cache_key(
+            &file,
+            &contents,
+            bytes.as_deref(),
+            &binary,
+            stamp,
+            version,
+            linked.then_some((codex_home.as_str(), explicit)),
+        )
     };
     if let Some((saved, stamp)) = saved {
         let key = key(stamp, saved["version"].as_str().ok_or(MISS)?);
@@ -579,45 +601,63 @@ fn check(
     let config = config.parsed?;
     let base = join(&[&std::env::temp_dir().to_string_lossy(), "scp-codex-trust-"]);
     let mut root = Scratch(make_temp_dir(&base).map_err(|_| FAILED)?);
-    let home = real(&root.0)?;
-    let cwd = join(&[&home, "work"]);
-    let mut command = Command::new(&binary);
-    command
-        .env_clear()
-        .env("PATH", env.get("PATH").map_or("", String::as_str))
-        .env("HOME", &home);
+    let base = real(&root.0)?;
+    let cwd = join(&[&base, "work"]);
     let mkdir = |path: &str| {
         fs::DirBuilder::new()
             .mode(0o700)
             .create(path)
             .map_err(|_| FAILED)
     };
+    let (home, real_home) = if linked {
+        let home = join(&[&base, "link"]);
+        let real_home = join(&[&base, "home"]);
+        mkdir(&real_home)?;
+        std::os::unix::fs::symlink(&real_home, &home).map_err(|_| FAILED)?;
+        (home, real_home)
+    } else {
+        (base.clone(), base.clone())
+    };
+    let scratch = join(&[&real_home, ".codex"]);
     mkdir(&cwd)?;
+    mkdir(&scratch)?;
+    let mut command = Command::new(&binary);
+    command
+        .env_clear()
+        .env("PATH", env.get("PATH").map_or("", String::as_str))
+        .env("HOME", &home);
+    if !linked || explicit {
+        command.env("CODEX_HOME", join(&[&home, ".codex"]));
+    }
     for (name, subdir) in [
-        ("CODEX_HOME", ".codex"),
         ("XDG_CONFIG_HOME", ".config"),
         ("XDG_DATA_HOME", ".data"),
         ("XDG_STATE_HOME", ".state"),
         ("XDG_CACHE_HOME", ".cache"),
     ] {
-        let path = join(&[&home, subdir]);
+        let path = join(&[&base, subdir]);
         mkdir(&path)?;
         command.env(name, path);
     }
-    let scratch = join(&[&home, ".codex", "hooks.json"]);
-    fs::write(&scratch, &contents).map_err(|_| FAILED)?;
+    // Codex may resolve an explicit home before looking up trust.
+    let mut paths = HashMap::from([(file.clone(), join(&[&home, ".codex", "hooks.json"]))]);
+    let copy = join(&[&scratch, "hooks.json"]);
+    if linked {
+        paths.insert(join(&[&codex_home, "hooks.json"]), copy.clone());
+    }
+    fs::write(copy, &contents).map_err(|_| FAILED)?;
     fs::write(
-        join(&[&home, ".codex", "config.toml"]),
-        scratch_config(&config, &file, &scratch)?,
+        join(&[&scratch, "config.toml"]),
+        scratch_config(&config, &paths)?,
     )
     .map_err(|_| FAILED)?;
     let (reply, version) = list(&mut command, &cwd, deadline)?;
-    let hooks = inventory(&reply, &cwd, &scratch, &file, &expected)?;
+    let hooks = inventory(&reply, &cwd, &paths, &file, &expected)?;
     root.remove()?;
     if let Some(stamp) = stamp
         && let Some(version) = version.as_deref().filter(|v| release(v))
         && binary_stamp(&binary).is_ok_and(|after| after == stamp)
-        && outside_codex_home(&dirname(&path), &dir)
+        && outside_codex_home(&dirname(&path), &codex_home)
     {
         let digest = key(&stamp, version);
         let _ = save_cache(&path, &digest, version, now, report.disabled, &hooks);
