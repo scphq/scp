@@ -136,7 +136,33 @@ impl Fixture {
     }
 
     fn warnings(&self) -> Vec<String> {
-        installed_lines(&self.env, &self.root.0, Mode::Warning, false)
+        hook_status(&self.env, &self.root.0).0
+    }
+
+    fn assert_status(&self, expected: &str, warnings: &[String]) {
+        let (actual, advice) = hook_status(&self.env, &self.root.0);
+        assert_eq!(actual, warnings);
+        let endpoints = ["local/z", "local/a"].map(|address| {
+            json!({
+                "address": address, "kind": "agent", "harness": "codex",
+                "presence": "online", "hook_note": "no_hook_reported"
+            })
+        });
+        let snapshot = Json::from(&json!({"endpoints": endpoints}));
+        let (lines, _) = crate::fleet::view::summary(&snapshot, &Value::Null, false, advice);
+        assert_eq!(
+            lines,
+            [
+                "",
+                "agents: 2 online, 0 idle, 0 offline",
+                "  codex: 2 no status",
+                "",
+                "no swarm hook reported:",
+                "  local/a",
+                "  local/z",
+                expected,
+            ]
+        );
     }
 
     fn assert_clean(&self) {
@@ -401,6 +427,51 @@ fn deadline_reaps_a_stuck_server_and_removes_scratch() {
 }
 
 #[test]
+fn status_explains_hooks_off_even_without_codex_on_path() {
+    let f = fixture("trusted");
+    fs::write(&f.config, "features.hooks = false\n").unwrap();
+    f.assert_status(OFF, &[]);
+    fs::remove_file(&f.bin).unwrap();
+    f.assert_status(OFF, &[]);
+    assert_eq!(f.starts(), 0);
+}
+
+#[test]
+fn status_suggests_setup_only_for_current_trusted_or_managed_hooks() {
+    let f = fixture("trusted");
+    f.probe().unwrap();
+    let setup = "Run `swarm setup` to check that swarm's hooks are installed for codex.";
+    f.assert_status(setup, &[]);
+    let cache = f.path("state/scp/codex-trust.json");
+    let mut saved = read_cache(&cache, now_s()).unwrap();
+    saved["hooks"][0]["status"] = json!("managed");
+    fs::write(&cache, saved.to_string()).unwrap();
+    f.assert_status(setup, &[]);
+    let review = crate::setup::codex_hooks::review_action();
+    fs::write(&f.config, "features.hooks = true\n").unwrap();
+    f.assert_status(&review, &[]);
+    fs::write(&f.file, "{}").unwrap();
+    f.assert_status(&review, &[]);
+    assert_eq!(f.starts(), 1);
+}
+
+#[test]
+fn status_prints_one_review_action_with_no_cache_or_a_cached_warning() {
+    let f = fixture("mixed");
+    let review = crate::setup::codex_hooks::review_action();
+    f.assert_status(&review, &[]);
+    f.probe().unwrap();
+    f.assert_status(
+        &review,
+        &[format!(
+            "! Codex is skipping the swarm hooks for Stop, UserPromptSubmit in {}: they are not trusted.",
+            f.file
+        )],
+    );
+    assert_eq!(f.starts(), 1);
+}
+
+#[test]
 fn status_never_retries_failures_or_caches_in_the_codex_home() {
     let f = fixture("unsupported");
     assert!(f.lines(false)[0].contains("hooks/list failed or is unsupported"));
@@ -488,6 +559,7 @@ fn shims_ignore_matching_cache_entries_and_never_save() {
         fs::write(&cache, saved.to_string()).unwrap();
         f.env.insert("PATH".into(), dirname(&bin));
         assert_eq!(f.lines(true), [UNCHECKED], "{entry} -> {target}");
+        f.assert_status(&crate::setup::codex_hooks::review_action(), &[]);
         fs::remove_file(&cache).unwrap();
         f.env.insert("PATH".into(), dir.clone());
         let live = super::lines(&f.env, &f.file, &bin, &[], Mode::Write, false, now_s());

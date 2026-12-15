@@ -2,7 +2,7 @@
 
 use scp_cli::fleet::json::Json;
 use scp_cli::fleet::mounts::hook_client;
-use scp_cli::fleet::view;
+use scp_cli::fleet::view::{self, HookAdvice};
 
 fn fixture() -> Json {
     Json::parse(include_bytes!("fixtures/fleet.json")).expect("fleet.json")
@@ -61,7 +61,7 @@ fn the_status_summary_prints_as_the_typescript_cli_does() {
     for case in get(&fixture(), "summaries").items() {
         let me = get(case, "me").to_value();
         let all = get(case, "all") == &Json::Bool(true);
-        let (lines, quotes) = view::summary(get(case, "snapshot"), &me, all);
+        let (lines, quotes) = view::summary(get(case, "snapshot"), &me, all, HookAdvice::Review);
         assert_eq!(lines, strings(get(case, "lines")), "me {me}");
         assert_eq!(Json::Bool(quotes), *get(case, "quotes"), "me {me}");
     }

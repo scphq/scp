@@ -231,6 +231,7 @@ impl Core {
     ) -> Result<Value, RpcError> {
         let endpoint = connection.endpoint.clone().unwrap_or_default();
         match method {
+            "first_tool_call" => self.first_tool_call(&connection, params).await,
             "whoami" => {
                 let row = self.must_endpoint(&endpoint).await?;
                 let mut view = self.view(&row).await?;

@@ -567,6 +567,11 @@ export function delivered(messages: Envelope[]): string {
     message.shown_at ? `(a hook already showed you this at ${clock(message.shown_at)}; that copy may reach you after this call)\n` : ""
   return [PREAMBLE, ...messages.map((message) => `${shown(message)}${wrapMessage(message)}`)].join("\n\n")
 }
+
+export function hookNoteText(e: Pick<EndpointView, "hook_note">): string {
+  return e.hook_note === "no_hook_reported" ? `no ${CLI_NAME} hook reported` : ""
+}
+
 export function listLine(e: EndpointView, me?: EndpointView | null, home?: string): string {
   const cwd = e.cwd && home && (e.cwd === home || e.cwd.startsWith(`${home}/`)) ? `~${e.cwd.slice(home.length)}` : e.cwd
   const status = e.status ? statusLine(e.status) : ""
@@ -581,6 +586,7 @@ export function listLine(e: EndpointView, me?: EndpointView | null, home?: strin
     e.runner?.attach ? `attach: ${e.runner.attach}` : "",
     e.peekable ? "peekable" : "",
     e.historic ? "historic" : "",
+    hookNoteText(e),
   ]
     .filter(Boolean)
     .join("  ")

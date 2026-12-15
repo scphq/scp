@@ -249,6 +249,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
   let me: EndpointView | null = null
   /** what the broker said it serves in its last hello */
   let served: string[] = []
+  let report: { client: RelayClient; pending?: Promise<unknown> } | undefined
   let announced = false
   let initialized = false
   /** whether the client takes channel notifications: it says so, or it was launched with channels (Claude Code does not say so itself) */
@@ -371,6 +372,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
       if (hello.token) token = hello.token
       me = hello.endpoint
       served = hello.capabilities ?? []
+      report = served.includes("first_tool_call") ? { client: next } : undefined
       if (!announced) {
         await next.request("status", { state: "working" })
         announced = true
@@ -434,25 +436,32 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
     retiring.set(first, timer)
   }
 
-  async function call<T>(method: string, params: object = {}): Promise<T> {
-    const request = async (connection: RelayClient) => {
-      const result = await connection.request<T>(method, params)
-      if (method === "whoami" && connection === client) me = result as EndpointView
-      return result
-    }
+  async function reportToolCall(connection: RelayClient) {
+    if (report?.client !== connection) return
+    report.pending ??= Promise.race([connection.request("first_tool_call"), sleep(1000, undefined, { ref: false })]).catch(() => {})
+    await report.pending
+  }
+
+  async function call<T>(method: string, params: object = {}, source: "tool" | "background" = "tool"): Promise<T> {
     let current = await ensure()
     const endpoint = me?.id
     for (let attempt = 0; ; attempt++) {
-      try {
-        return await request(current)
-      } catch (error) {
-        const refused = brokerStopping(error)
-        if (!(error instanceof RelayError) || refused) disconnect(current, refused)
-        checkBrokerReplay(method, params, error, attempt > 0 || stopped)
-        if (attempt || stopped) throw error
-        current = await ensure()
-        if (endpoint !== me?.id && !isBrokerRead(method, params)) throw new Error(`the relay endpoint changed while reconnecting for ${method}`)
+      if (source === "tool") await reportToolCall(current)
+      // A disconnect during the report has not sent the tool request, even for a non-replayable write.
+      if (!current.closed || attempt || stopped) {
+        try {
+          const result = await current.request<T>(method, params)
+          if (method === "whoami" && current === client) me = result as EndpointView
+          return result
+        } catch (error) {
+          const refused = brokerStopping(error)
+          if (!(error instanceof RelayError) || refused) disconnect(current, refused)
+          checkBrokerReplay(method, params, error, attempt > 0 || stopped)
+          if (attempt || stopped) throw error
+        }
       }
+      current = await ensure()
+      if (endpoint !== me?.id && !isBrokerRead(method, params)) throw new Error(`the relay endpoint changed while reconnecting for ${method}`)
     }
   }
 
@@ -494,10 +503,11 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
           )
         }
         const all = bool(args, "all") === true
+        const historic = bool(args, "historic") === true
         await call("whoami")
         const { endpoints } = await call<{ endpoints: EndpointView[] }>("list", { all, historic: true })
         const listed = endpoints.filter((e) => e.kind === "agent")
-        const { shown: agents, notes: hidden } = shownRows(listed, { all, historic: bool(args, "historic") === true })
+        const { shown: agents, notes: hidden } = shownRows(listed, { all, historic })
         if (!agents.length) return text(["no agents on the relay", ...hidden].join("\n"))
         return text(
           [
@@ -629,7 +639,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
         } finally {
           next.close()
         }
-        await ensure()
+        await reportToolCall(await ensure())
         return text(
           `joined the relay as ${me?.address}${me?.parent ? ` under ${me.parent}` : ""}: peers can message you, and new messages reach you after your tool calls`,
         )
@@ -677,9 +687,10 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
             if (!endpoint) throw new ToolInputError("lift takes the endpoint and the cap id")
             return text(scopeText(await call<ScopeView>("rules_lift", { endpoint, cap: str(args, "cap", true) })))
           case "why": {
+            const to = str(args, "to", true)
             const from = str(args, "from") ?? (await call<EndpointView>("whoami")).address
-            const result = await call<WhyResult>("why", { from, to: str(args, "to", true) })
-            return text([`${from} ${result.allowed ? "may" : "may not"} message ${args.to}`, ...result.reasons.map((r) => `  ${r}`)].join("\n"))
+            const result = await call<WhyResult>("why", { from, to })
+            return text([`${from} ${result.allowed ? "may" : "may not"} message ${to}`, ...result.reasons.map((r) => `  ${r}`)].join("\n"))
           }
         }
         break
@@ -738,7 +749,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
       }
       case "relay_objectives": {
         const request = objToolCall(args, clientId)
-        await ensure()
+        await reportToolCall(await ensure())
         if (!served.includes("objectives")) throw new RelayError("unavailable", "the relay broker serves no objectives: update it")
         if (request.method === "obj_wake" && !served.includes("objectives.wake"))
           throw new RelayError("unavailable", "the relay broker serves no wakes (objectives.wake)")
@@ -747,8 +758,9 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
       }
       case "relay_peers": {
         const all = bool(args, "all") === true
+        const historic = bool(args, "historic") === true
         const { peers: listed } = await call<{ peers: PeerView[] }>("peers", { all, historic: true })
-        const { shown: peers, notes: hidden } = shownRows(listed, { all, historic: bool(args, "historic") === true, human: true })
+        const { shown: peers, notes: hidden } = shownRows(listed, { all, historic, human: true })
         const line = (p: PeerView) =>
           [
             p.address,
@@ -805,7 +817,11 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
     let failures = 0
     while (!stopped && !retired && (channelClient || inbox)) {
       try {
-        const { messages, hold } = await call<{ messages: Envelope[]; hold?: string | null }>("inbox", { wait_s: LIMITS.injectHoldS, offer: true })
+        const { messages, hold } = await call<{ messages: Envelope[]; hold?: string | null }>(
+          "inbox",
+          { wait_s: LIMITS.injectHoldS, offer: true },
+          "background",
+        )
         failures = 0
         for (const message of messages) {
           if (stopped || message.seq === undefined || channelPushed.has(message.seq)) continue
@@ -837,7 +853,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
             })
         }
         const pushed = messages.flatMap((message) => (message.seq !== undefined && channelPushed.has(message.seq) ? [message.seq] : []))
-        if (pushed.length) await call("injected", { seqs: pushed, hold })
+        if (pushed.length) await call("injected", { seqs: pushed, hold }, "background")
       } catch (error) {
         if (stopped || retired) return
         log(`${CLI_NAME} mcp: channel poll failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -941,7 +957,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
   if (!dark)
     ensure().catch((error: unknown) => log(`${CLI_NAME} mcp: could not reach the relay broker yet: ${error instanceof Error ? error.message : String(error)}`))
   const heartbeat = setInterval(() => {
-    call("whoami").catch(() => {})
+    call("whoami", {}, "background").catch(() => {})
   }, options.heartbeatMs ?? 30_000)
 
   const inFlight = new Set<Promise<void>>()

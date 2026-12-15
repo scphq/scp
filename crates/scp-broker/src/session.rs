@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::claims::same_harness;
 use crate::core::{Core, integer, now_ms, text};
 use crate::proto::RpcError;
+use crate::reports::RESET_REPORTS;
 use crate::scrub::{find_secret, redact_secrets, strip_control};
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
@@ -283,13 +284,13 @@ impl Core {
         params: &Map<String, Value>,
         hook: &HookOf,
     ) -> Result<Value, RpcError> {
-        let me = self.must_endpoint(endpoint).await?;
-        if !self.holds(&me, hook).await? {
+        let (me, own) = self.hook_holder(endpoint, hook).await?;
+        if !own {
             return Ok(json!({"prompted":false}));
         }
-        let signal = params
-            .get("session_id")
-            .and_then(Value::as_str)
+        let session = params.get("session_id").and_then(Value::as_str);
+        self.report_hook(&me, hook, session, false).await?;
+        let signal = session
             .filter(|_| flag(params, "steer"))
             .map_or(StopSignal::Release, StopSignal::Steer);
         self.finish_stop(&me, signal).await?;
@@ -341,6 +342,14 @@ const GONE_PREFIX: &str = "_gone_";
 pub struct HookOf {
     pub transient: bool,
     pub process: Option<String>,
+    pub harness_session: Option<String>,
+    pub connection: Option<ConnectionId>,
+}
+
+enum HolderCheck<'a> {
+    Allowed,
+    Denied,
+    Takeover(&'a str, &'a str),
 }
 
 fn sv(value: impl Into<String>) -> SqlValue {
@@ -563,6 +572,8 @@ impl Core {
             HookOf {
                 transient: connection.mode == Mode::Transient,
                 process: connection.process.clone(),
+                harness_session: connection.harness_session.clone(),
+                connection: Some(conn),
             },
         ))
     }
@@ -577,25 +588,15 @@ impl Core {
             .unwrap_or(0))
     }
 
-    /// whether a caller acts for the harness process holding the endpoint; a hook of a dead holder's successor takes it over
-    pub async fn holds(&self, row: &Row, hook: &HookOf) -> Result<bool, RpcError> {
-        self.check_holder(row, hook, false).await
-    }
-
-    pub(crate) async fn check_holder(
-        &self,
-        row: &Row,
-        hook: &HookOf,
-        preview: bool,
-    ) -> Result<bool, RpcError> {
+    async fn check_holder<'a>(&self, row: &'a Row, hook: &'a HookOf) -> HolderCheck<'a> {
         let Some(held) = text(row, "process").filter(|_| hook.transient) else {
-            return Ok(true);
+            return HolderCheck::Allowed;
         };
         let Some(process) = hook.process.as_deref() else {
-            return Ok(false);
+            return HolderCheck::Denied;
         };
         if same_harness(held, process) {
-            return Ok(true);
+            return HolderCheck::Allowed;
         }
         let Some(pid) = held
             .strip_prefix("pid:")
@@ -603,21 +604,58 @@ impl Core {
             .and_then(|pid| pid.parse::<u32>().ok())
             .filter(|pid| *pid > 0)
         else {
-            return Ok(false);
+            return HolderCheck::Denied;
         };
         if self.procs.alive(&format!("pid:{pid}")).await {
-            return Ok(false);
+            return HolderCheck::Denied;
         }
-        if preview {
-            return Ok(true);
-        }
-        self.store
+        HolderCheck::Takeover(held, process)
+    }
+
+    pub(crate) async fn would_hold(&self, row: &Row, hook: &HookOf) -> bool {
+        !matches!(self.check_holder(row, hook).await, HolderCheck::Denied)
+    }
+
+    /// whether a caller acts for the harness process holding the endpoint; a hook of a dead holder's successor takes it over
+    pub async fn holds(&mut self, row: &Row, hook: &HookOf) -> Result<bool, RpcError> {
+        let (held, process) = match self.check_holder(row, hook).await {
+            HolderCheck::Allowed => return Ok(true),
+            HolderCheck::Denied => return Ok(false),
+            HolderCheck::Takeover(held, process) => (held, process),
+        };
+        let id = text(row, "id").ok_or_else(RpcError::internal)?;
+        let epoch = integer(row, "report_epoch").ok_or_else(RpcError::internal)?;
+        let taken = self
+            .store
             .all(
-                "UPDATE endpoints SET process = ?,process_key = NULL WHERE id = ? AND process = ?",
-                &[sv(process), sv(text(row, "id").unwrap_or("")), sv(held)],
+                &format!("UPDATE endpoints SET {RESET_REPORTS}, process = ?, process_key = NULL WHERE id = ? AND process = ? AND report_epoch = ? RETURNING report_epoch"),
+                &[sv(process), sv(id), sv(held), SqlValue::Int(epoch)],
             )
             .await?;
+        let Some(taken) = taken.first() else {
+            return Ok(false);
+        };
+        if let Some(conn) = hook.connection
+            && let Some(c) = self.state.connections.get_mut(&conn)
+            && c.report_epoch == Some(epoch)
+        {
+            c.report_epoch = integer(taken, "report_epoch");
+        }
         Ok(true)
+    }
+
+    async fn hook_holder(&mut self, id: &str, hook: &HookOf) -> Result<(Row, bool), RpcError> {
+        let mut row = self.must_endpoint(id).await?;
+        let own = self.holds(&row, hook).await?;
+        // A takeover advances the epoch before the taking hook can report.
+        if own
+            && hook.transient
+            && text(&row, "process").is_some()
+            && !self.hook_owns(&row, hook.process.as_deref())
+        {
+            row = self.must_endpoint(id).await?;
+        }
+        Ok((row, own))
     }
 
     pub fn hook_owns(&self, row: &Row, process: Option<&str>) -> bool {
@@ -1351,7 +1389,7 @@ impl Core {
 
     /// a hook printed a stop's nudges: those deliveries are never nudged about again
     async fn nudged(
-        &self,
+        &mut self,
         endpoint: &str,
         seqs: Option<&Value>,
         hook: &HookOf,
@@ -1372,7 +1410,7 @@ impl Core {
     }
 
     /// a hook printed a held stop: it counts toward the session's stopBlocks
-    async fn stop_held(&self, endpoint: &str, hook: &HookOf) -> Result<bool, RpcError> {
+    async fn stop_held(&mut self, endpoint: &str, hook: &HookOf) -> Result<bool, RpcError> {
         if !self
             .holds(&self.must_endpoint(endpoint).await?, hook)
             .await?
@@ -1384,7 +1422,7 @@ impl Core {
 
     /// a hook printed a stop restating late parent directives: none is restated again, those `read` are acked
     async fn restated(
-        &self,
+        &mut self,
         endpoint: &str,
         seqs: Option<&Value>,
         read: Option<&Value>,
@@ -1428,7 +1466,7 @@ impl Core {
 
     /// a hook printed the preamble or the intro: later hooks of the session skip it
     async fn mark_session(
-        &self,
+        &mut self,
         endpoint: &str,
         column: &str,
         hook: &HookOf,
@@ -1546,8 +1584,7 @@ impl Core {
                 &[SqlValue::Int(activity - self.cap("activityKeep", 5000))],
             )
             .await?;
-        let me = self.must_endpoint(id).await?;
-        let mut own = self.holds(&me, &hook).await?;
+        let (me, mut own) = self.hook_holder(id, &hook).await?;
         let reported = params
             .get("session_id")
             .and_then(Value::as_str)
@@ -1591,6 +1628,10 @@ impl Core {
         } else {
             None
         };
+        if own && agent.is_none() {
+            self.report_hook(&me, &hook, reported, kind == "session_end")
+                .await?;
+        }
         if own && agent.is_none() && kind == "tool" {
             self.settle(id).await?;
             self.turn_runs(id, hook.transient.then_some(now)).await?;

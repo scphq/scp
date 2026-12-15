@@ -23,6 +23,7 @@ import {
   type MessageReceipts,
   PREAMBLE,
   peerPresenceText,
+  hookNoteText,
   presenceText,
   reachLines,
   receiptLines,
@@ -724,8 +725,10 @@ function quoted(text: string): string {
 }
 
 async function warnCodexHooks(cwd: string) {
-  const { installedCodexTrust } = await import("./codex-trust")
-  for (const line of await installedCodexTrust(process.env, cwd, "warning")) process.stderr.write(`${line}\n`)
+  const { codexHookStatus } = await import("./codex-trust")
+  const { warnings, advice } = await codexHookStatus(process.env, cwd)
+  for (const line of warnings) process.stderr.write(`${line}\n`)
+  return advice
 }
 
 function statusText(status: { state: string; note: string }): string {
@@ -744,6 +747,11 @@ function addressCell(e: EndpointView, me: EndpointView | null | undefined): stri
   return me && e.id === me.id ? `${e.address} (you)` : e.address
 }
 
+function listedPresence(e: EndpointView): string {
+  const note = hookNoteText(e)
+  return note ? `${presenceText(e)} (${note})` : presenceText(e)
+}
+
 /** the human inbox first, then the agents under a header per machine (this one first; an agent without a machine label is on this one) and per harness */
 export function printEndpoints(endpoints: EndpointView[], me?: EndpointView | null, host = shortHostname()): void {
   const runner = endpoints.some((e) => e.runner)
@@ -751,7 +759,7 @@ export function printEndpoints(endpoints: EndpointView[], me?: EndpointView | nu
   const row = (e: EndpointView, indent: string) => [
     `${indent}${addressCell(e, me)}`,
     e.title ?? "",
-    presenceText(e),
+    listedPresence(e),
     wakeText(e),
     e.status ? statusText(e.status) : e.kind === "human" ? "" : "-",
     Object.entries(e.labels)
@@ -1083,7 +1091,7 @@ export async function runVerb(
       if (asJson) json({ endpoints, ...(hidden + historic ? { hidden: hidden + historic } : {}) })
       else {
         const folded = values.all || values.roots ? new Set<string>() : unspawned(listed, me)
-        const shown = endpoints.filter((e) => !folded.has(e.address))
+        const shown = endpoints.filter((e) => e.hook_note === "no_hook_reported" || !folded.has(e.address))
         if (values.tree) printTree(shown, me)
         else printEndpoints(shown, me)
         hiddenNotes(hidden, historic)
@@ -1373,7 +1381,7 @@ export async function runVerb(
       const engine = broker && snapshot.broker ? brokerEngine(snapshot.broker.pid) : undefined
       const { goneClientLine, goneHookClients } = await import("./install")
       for (const client of goneHookClients(process.env, cwd)) note(`! ${goneClientLine(client)}`)
-      await warnCodexHooks(cwd)
+      const hookAdvice = await warnCodexHooks(cwd)
       const mcp = { mode: nativeMode(process.env), mounts: (await import("./setup")).mountEngines(process.env) }
       if (asJson) {
         json({ ...(snapshot.broker && engine ? { ...snapshot, broker: { ...snapshot.broker, engine } } : snapshot), mcp })
@@ -1386,7 +1394,7 @@ export async function runVerb(
         note(
           `! the broker is the native one, but mounts with SCP_NATIVE=mcp run on the TypeScript broker: SCP_NATIVE=mcp ${CLI_NAME} daemon restart replaces it`,
         )
-      const quotedAgents = printSummary(snapshot, me, values.all === true)
+      const quotedAgents = printSummary(snapshot, me, values.all === true, hookAdvice)
       const activity = values.activity === true && snapshot.activity.length > 0
       if (activity) {
         out()
@@ -1859,7 +1867,7 @@ export function printTree(endpoints: EndpointView[], me?: EndpointView | null): 
       `${"  ".repeat(depth)}${addressCell(e, me)}`,
       e.kind === "human" ? "" : (e.scope ?? "open"),
       e.title ?? "",
-      presenceText(e),
+      listedPresence(e),
       wakeText(e),
       e.status ? statusText(e.status) : e.kind === "human" ? "" : "-",
       labels,
@@ -1880,7 +1888,7 @@ const STATES = ["working", "waiting", "blocked", "done"] as const
  * you, the agents by presence and, per harness, by status; who waits or is blocked; unread counts. Offline agents count by status only with
  * `all`. Whether it showed an agent's own words
  */
-export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: boolean): boolean {
+export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: boolean, hookAdvice: string): boolean {
   if (me)
     out(
       `you: ${me.address} (${me.kind}${me.harness ? `, ${me.harness}` : ""}) ${presenceText(me)}${me.title ? ` ${quoted(me.title)}` : ""}${me.kind === "human" ? "" : `, status ${me.status ? statusText(me.status) : "-"}`}`,
@@ -1905,6 +1913,13 @@ export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: b
         .map(([n, label]) => `${n} ${label}`)
         .join(", ")}`,
     )
+  }
+  const missing = counted.filter((e) => e.hook_note === "no_hook_reported").sort((a, b) => a.address.localeCompare(b.address))
+  if (missing.length) {
+    out()
+    out(`no ${CLI_NAME} hook reported:`)
+    for (const e of missing) out(`  ${e.address}`)
+    out(hookAdvice)
   }
   const stuck = counted.filter((e) => e.status?.state === "waiting" || e.status?.state === "blocked").sort((a, b) => a.address.localeCompare(b.address))
   if (stuck.length) {

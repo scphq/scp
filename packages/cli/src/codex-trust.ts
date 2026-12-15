@@ -348,6 +348,14 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached, no
 
 export async function codexTrustLines(options: LineOptions, reviewShown = false): Promise<string[]> {
   const result = await codexHookTrust({ ...options, cached: options.mode !== "write" })
+  return trustLines(options, result, reviewShown)
+}
+
+function trusted(hooks: Hook[]) {
+  return hooks.length > 0 && hooks.every(({ status }) => status === "trusted" || status === "managed")
+}
+
+function trustLines(options: LineOptions, result: Trust, reviewShown: boolean): string[] {
   if (result.disabled) return options.mode === "write" ? [turnedOff] : []
   const lines: string[] = []
   const warning = options.mode === "warning"
@@ -359,8 +367,7 @@ export async function codexTrustLines(options: LineOptions, reviewShown = false)
       ]
     if (!result.hooks.length) return ["SCP's Codex hooks are not installed."]
     const age = result.age ? `${result.age} min` : "less than a minute"
-    const trusted = result.hooks.every(({ status }) => status === "trusted" || status === "managed")
-    lines.push(`Codex hook trust (cached ${age} ago).${trusted ? ` All ${CLI_NAME} hooks are trusted or managed.` : ""}`)
+    lines.push(`Codex hook trust (cached ${age} ago).${trusted(result.hooks) ? ` All ${CLI_NAME} hooks are trusted or managed.` : ""}`)
   }
   if ("reason" in result) {
     lines.push(`Cannot tell whether Codex trusts the ${CLI_NAME} hooks (${result.reason}).`)
@@ -401,12 +408,27 @@ export async function setupWithTrust(options: SetupOptions, deps: SetupDeps): Pr
   return code
 }
 
-export async function installedCodexTrust(env: NodeJS.ProcessEnv, cwd: string, mode: Mode, reviewShown = false, now?: Date): Promise<string[]> {
+function installedOptions(env: NodeJS.ProcessEnv, cwd: string): Options {
   const file = hooksTarget("codex", "user", env, cwd)
   const which = (name: string) => whichOnPath(name, env)
   const bin = which("codex")
-  if (!bin) return mode === "write" && codexHookConfig(file).disabled ? [turnedOff] : []
-  const swarm = which(CLI_NAME)
+  const swarm = bin && which(CLI_NAME)
   const prefixes = swarm ? launcherPrefixes({ launcher: launcher(swarm, env, which).argv }) : []
-  return codexTrustLines({ env, file, bin, mode, prefixes, now }, reviewShown)
+  return { env, file, bin, prefixes }
+}
+
+export async function installedCodexTrust(env: NodeJS.ProcessEnv, cwd: string, mode: Mode, reviewShown = false, now?: Date): Promise<string[]> {
+  const options = installedOptions(env, cwd)
+  if (!options.bin) return mode === "write" && codexHookConfig(options.file).disabled ? [turnedOff] : []
+  return codexTrustLines({ ...options, mode, now }, reviewShown)
+}
+
+export async function codexHookStatus(env: NodeJS.ProcessEnv, cwd: string) {
+  const options = installedOptions(env, cwd)
+  const result = options.bin ? await codexHookTrust({ ...options, cached: true }) : { hooks: [], disabled: codexHookConfig(options.file).disabled }
+  const warnings = trustLines({ ...options, mode: "warning" }, result, false)
+  let advice = CODEX_ACTION
+  if (result.disabled) advice = turnedOff
+  else if ("hooks" in result && trusted(result.hooks)) advice = `Run \`${CLI_NAME} setup\` to check that ${CLI_NAME}'s hooks are installed for codex.`
+  return { warnings, advice }
 }

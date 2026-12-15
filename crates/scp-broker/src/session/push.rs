@@ -12,6 +12,7 @@ use crate::bridge::LocalDelivery;
 use crate::claims::{hash, valid_token};
 use crate::core::{Core, SharedCore, integer, now_ms, text};
 use crate::proto::RpcError;
+use crate::reports::RESET_REPORTS;
 use crate::scrub::{after_cut_key, redact_secrets, strip_control};
 use crate::state::{ConnectionId, MailWait, Mode};
 use crate::store::{Row, SqlValue};
@@ -1321,7 +1322,7 @@ impl Core {
             .collect::<Vec<_>>()
             .join("; ");
             let note = utf16_cut(&note, self.cap("noteChars", 280) as usize);
-            self.store.all("UPDATE endpoints SET status_state = 'done', status_note = ?, hook_seen = NULL, hook_ended = ?, session = CASE WHEN connections = 0 THEN NULL ELSE session END, wake = CASE WHEN wakers = 0 AND NOT COALESCE(wake IN ('codex-queue'), 0) THEN NULL ELSE wake END WHERE id = ?", &[sv(note), SqlValue::Int(now), sv(&spender_id)]).await?;
+            self.store.all(&format!("UPDATE endpoints SET {RESET_REPORTS}, status_state = 'done', status_note = ?, hook_seen = NULL, hook_ended = ?, session = CASE WHEN connections = 0 THEN NULL ELSE session END, wake = CASE WHEN wakers = 0 AND NOT COALESCE(wake IN ('codex-queue'), 0) THEN NULL ELSE wake END WHERE id = ?"), &[sv(note), SqlValue::Int(now), sv(&spender_id)]).await?;
             let created = integer(&grant, "created_at").unwrap_or(0);
             let mut exits: Vec<i64> = exit_times
                 .iter()

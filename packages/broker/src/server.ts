@@ -203,6 +203,7 @@ interface Connection {
   hookDeadline?: number
   harnessSession?: string
   sessionHook?: boolean
+  reportEpoch?: number | null
   /** a one-shot CLI command's connection: its comings and goings are not fleet presence events */
   brief?: boolean
   /** the endpoint whose wake this connection set: it counts as its waker until it closes or sets none */
@@ -399,8 +400,16 @@ function wakeable(view: EndpointView): boolean {
   return view.presence === "hibernated" || BROKER_WAKES.includes(view.wake as Wake)
 }
 
-function hookOf(s: Conn<Connection>): { transient: boolean; process?: string } {
-  return { transient: s.data.transient === true, ...(s.data.process ? { process: s.data.process } : {}) }
+function hookOf(s: Conn<Connection>) {
+  return {
+    transient: s.data.transient === true,
+    ...(s.data.process ? { process: s.data.process } : {}),
+    ...(s.data.harnessSession ? { harnessSession: s.data.harnessSession } : {}),
+    ...(s.data.reportEpoch !== undefined ? { reportEpoch: s.data.reportEpoch } : {}),
+    onTakeover(epoch: number) {
+      s.data.reportEpoch = epoch
+    },
+  }
 }
 
 export async function startBroker(options: BrokerOptions): Promise<Broker> {
@@ -1091,12 +1100,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     }
     if (binding.aligned) align(binding.aligned.id, binding.aligned.from, binding.aligned.to)
     if (result.merge) {
-      const { retired, from, survivor, session } = result.merge
+      const { retired, retiredEpoch, from, survivor, session } = result.merge
+      const survivorEpoch = core.reportEpoch(survivor)
       const prior = binding.attempt?.before.find((row) => row.id === retired)?.process
       const accepted = core.processOf(survivor)
       if (prior && accepted && prior !== accepted) align(retired, prior, accepted)
       for (const { data } of connections) {
-        if (data.endpoint === retired) data.endpoint = survivor
+        if (data.endpoint === retired) {
+          data.endpoint = survivor
+          data.reportEpoch = data.reportEpoch === retiredEpoch ? survivorEpoch : null
+        }
         if (data.lineage === retired) data.lineage = survivor
         if (data.waker === retired) data.waker = survivor
       }
@@ -1653,6 +1666,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           s.data.process = admitted ?? key
         }
         if (typeof claim.session === "string") s.data.callerSession = claim.session
+        s.data.reportEpoch = subagent || inputEnded(s) ? null : core.reportEpoch(endpoint.id, claim, admitted, true)
         if (typeof claim.process_key === "string") s.data.processKey = claim.process_key
         if (typeof claim.harness_session === "string") s.data.harnessSession = claim.harness_session
         const was = before.get(endpoint.id)?.address
@@ -1728,6 +1742,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const token = params.resume
         const resumed = sessionOperation((probe) => ({ endpoint: core.resume(token, params, probe) }))
         endpoint = resumed.endpoint
+        s.data.reportEpoch = core.reportEpoch(endpoint.id, params, resumed.admitted)
         if (typeof params.harness_session === "string") s.data.harnessSession = params.harness_session
         if (instance !== undefined && endpoint.kind === "agent")
           surface = {
@@ -1752,6 +1767,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         s.data.holder = typeof claim.grant === "string" || typeof claim.ticket === "string"
         endpoint = claimed.endpoint
         token = claimed.token
+        s.data.reportEpoch = core.reportEpoch(endpoint.id, claim, claimed.admitted)
         handedOff = claimed.handedOff
         tookOver = claimed.superseded === true
         if (instance !== undefined && claim.exact !== true && claim.subagent === undefined && endpoint.kind === "agent")
@@ -1819,6 +1835,18 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (OBSERVER_METHODS.has(method)) return observe(s, method, params)
     if (SCOPE_METHODS.has(method)) return scope(s, method, params)
     switch (method) {
+      case "first_tool_call": {
+        if (
+          s.data.lineage ||
+          s.data.human ||
+          s.data.brief ||
+          inputEnded(s) ||
+          s.data.reportEpoch == null ||
+          (s.data.surface && superseded.has(s.data.surface.instance))
+        )
+          throw new RelayError("unauthorized", "only the current agent session reports its tool calls")
+        return core.firstToolCall(me, s.data.reportEpoch, s.data.harnessSession, params)
+      }
       case "whoami":
         return s.data.transient ? core.whoami(me) : { ...core.whoami(me), ...core.peekState(me), ...core.linkPendingOf(me) }
       case "peek_turn":
@@ -2104,7 +2132,6 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
                 ...(s.data.caller ? { caller: s.data.caller } : {}),
                 ...(s.data.callerSession ? { callerSession: s.data.callerSession } : {}),
                 ...(s.data.processKey ? { processKey: s.data.processKey } : {}),
-                ...(s.data.harnessSession ? { harnessSession: s.data.harnessSession } : {}),
               }),
               endpoint: core.whoami(me),
             })).row
@@ -2166,6 +2193,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       case "prompted": {
         const prompted = core.prompted(me, {
           ...hookOf(s),
+          ...(typeof params.session_id === "string" ? { sessionId: params.session_id } : {}),
           ...(params.steer === true && typeof params.session_id === "string" ? { steerSession: params.session_id } : {}),
         })
         if (prompted) wake(me)
@@ -3687,16 +3715,19 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       }
       case "snapshot":
         return {
-          ...core.snapshot({
-            all: params.all === true,
-            historic: params.historic === true,
-            activity: typeof params.activity === "number" ? params.activity : undefined,
-            viewer,
-          }),
+          ...core.snapshot(
+            {
+              all: params.all === true,
+              historic: params.historic === true,
+              activity: typeof params.activity === "number" ? params.activity : undefined,
+              viewer,
+            },
+            sessionPresence(),
+          ),
           broker: brokerInfo(),
         }
       case "watch": {
-        const snapshot = core.snapshot({ activity: 20, viewer })
+        const snapshot = core.snapshot({ activity: 20, viewer }, sessionPresence())
         s.data.watching = true
         return { ...snapshot, broker: brokerInfo() }
       }
