@@ -323,7 +323,7 @@ jobs:
         run: crates/target/debug/swarm __verbs --json > crates/target/debug/swarm-verbs.json
 
       - name: Enable network isolation for CLI tests
-        run: &codex-isolation |
+        run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
@@ -335,10 +335,7 @@ jobs:
           SCP_CLI_NATIVE: "1"
           SCP_SWARM_BIN: ${{ github.workspace }}/crates/target/debug/swarm
           SCP_ROUTE_LOG: ${{ runner.temp }}/route.log
-        run: bun test packages/cli/src
-
-      - name: Check network isolation for Codex 0.159.0
-        run: *codex-isolation
+        run: bun test packages/cli/src --path-ignore-patterns '**/codex.e2e.test.ts'
 
       - name: Codex end-to-end with native routing (0.159.0)
         env:
@@ -350,9 +347,6 @@ jobs:
           SCP_TEST_CODEX_BIN: ${{ github.workspace }}/packages/cli/node_modules/.bin/codex
         run: bun test packages/cli/src/codex.e2e.test.ts
 
-      - name: Check network isolation for Codex 0.177.1
-        run: *codex-isolation
-
       - name: Codex end-to-end with native routing (0.177.1)
         env:
           SCP_CLI_NATIVE: "1"
@@ -360,11 +354,8 @@ jobs:
           SCP_ROUTE_LOG: ${{ runner.temp }}/route.log
           SCP_REQUIRE_CODEX_E2E: "1"
           SCP_TEST_CODEX_VERSION: "0.177.1"
-        run: |
-          dir=$(mktemp -d)
-          echo '{}' > "$dir/package.json"
-          bun add --cwd "$dir" --exact "@openai/codex@$SCP_TEST_CODEX_VERSION"
-          SCP_TEST_CODEX_BIN="$dir/node_modules/.bin/codex" bun test packages/cli/src/codex.e2e.test.ts
+          SCP_TEST_CODEX_BIN: ${{ github.workspace }}/packages/codex-e2e/node_modules/.bin/codex
+        run: bun test packages/cli/src/codex.e2e.test.ts
 
       - name: Conformance CLI and lifecycle with native routing
         env:
