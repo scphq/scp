@@ -298,9 +298,9 @@ for (const engine of providerOpsEngines) {
 if (providerOpsEngines.includes("ts")) {
   test("a provider grant rolls back with the claim and survives a stop before dispatch [ts]", async () => {
     const s = await operations("ts");
-    const calls: string[] = [];
-    s.provider.barriers.before = ({ method }) => {
-      if (method.endsWith("grant_map")) calls.push(method);
+    const calls: { method: string; op_id: unknown }[] = [];
+    s.provider.barriers.before = ({ method, params }) => {
+      if (method.endsWith("grant_map")) calls.push({ method, op_id: params.op_id });
     };
     const token = await s.grant(s.one.id);
     s.db.exec("CREATE TRIGGER reject_claim BEFORE INSERT ON audit WHEN NEW.event='scope_place' BEGIN SELECT RAISE(ABORT,'rollback'); END");
@@ -309,15 +309,24 @@ if (providerOpsEngines.includes("ts")) {
     expect(calls).toEqual([]);
     s.db.exec("DROP TRIGGER reject_claim");
     s.host.paused = true;
-    await s.claim(token);
-    const jobs = () => s.db.query("SELECT * FROM obj_host_jobs WHERE kind='provider_grant_map'").all();
-    expect(jobs()).toHaveLength(1);
+    const worker = await s.claim(token);
+    const jobs = s.db.query<{ op_id: string }, []>("SELECT json_extract(payload,'$.op_id') AS op_id FROM obj_host_jobs WHERE kind='provider_grant_map'");
+    const queued = jobs.all();
+    expect(queued).toHaveLength(1);
+    await s.broker.closeWires();
+    await s.broker.target.stop();
     expect(calls).toEqual([]);
+    expect(jobs.all()).toEqual(queued);
     s.host.paused = false;
-    await s.broker.restart();
-    await waitFor(() => jobs().length === 0, "the recovered grant");
-    expect(calls).toEqual(["provider_grant_map"]);
-    expect(s.provider.db.query("SELECT * FROM obj_items WHERE kind='issue'").all()).toHaveLength(1);
+    await s.broker.target.start();
+    await waitFor(() => !jobs.get(), "the recovered grant");
+    expect(calls.length).toBeGreaterThan(0);
+    for (const call of calls) expect(call).toEqual({ method: "provider_grant_map", op_id: queued[0]!.op_id });
+    expect(s.provider.db.query("SELECT op_id FROM obj_grant_receipts").all()).toEqual(queued);
+    const mapped = s.db.query<{ id: string | null }, [string]>("SELECT json_extract(objective,'$.item') AS id FROM endpoints WHERE id=?").get(worker.id);
+    expect(s.provider.db.query("SELECT id, parent, agent FROM obj_items WHERE kind='issue'").all()).toEqual([
+      { id: mapped?.id, parent: s.one.id, agent: worker.id },
+    ]);
   });
 
   test("a final copy and finish survive a stop before dispatch [ts]", async () => {
@@ -331,9 +340,11 @@ if (providerOpsEngines.includes("ts")) {
     const sent = await s.human.request<{ message: string }>("obj_ask", params);
     const jobs = () => s.db.query("SELECT * FROM obj_host_jobs WHERE kind='provider_idem_store'").all();
     expect(jobs()).toHaveLength(1);
+    await s.broker.closeWires();
+    await s.broker.target.stop();
     expect(calls).toEqual([]);
     s.host.paused = false;
-    await s.broker.restart();
+    await s.broker.target.start();
     await waitFor(() => jobs().length === 0, "the recovered finish");
     expect(calls).toEqual(["provider_idem_store"]);
     const human = await s.broker.human();
