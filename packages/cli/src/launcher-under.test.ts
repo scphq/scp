@@ -13,6 +13,7 @@ import { opencodeLaunch } from "./opencode"
 import { piLaunch } from "./pi"
 import { resumeLaunch } from "./resume"
 import { t3Launch } from "./t3code"
+import { harnessPath } from "./test-setup"
 
 const parsers = {
   claude: claudeArgv,
@@ -126,7 +127,7 @@ test("background mount retains explicit placement and its claim links across bro
       `#!/bin/sh\n[ "$1" = agents ] && { echo '[]'; exit 0; }\nenv > '${daemonEnv}'\necho 'backgrounded · 1a2b3c4d (idle)'\n`,
       { mode: 0o755 },
     )
-    const env = { HOME: root, PATH: `${bin}:/usr/bin:/bin`, SCP_DIR: join(root, "vm"), SCP_NAME: "caller", SCP_GRANT: "spent" }
+    const env = { HOME: root, PATH: harnessPath(bin), SCP_DIR: join(root, "vm"), SCP_NAME: "caller", SCP_GRANT: "spent" }
     expect(await claudeCommand(["--under", "local/lead", "--name", "foreground", "--", "--mcp-config", "custom.json"], env, () => {}, root)).toBe(0)
     const foreground = readFileSync(daemonEnv, "utf8")
     expect(foreground).toContain("SCP_UNDER=local/lead")

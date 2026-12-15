@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { join, resolve } from "node:path"
 import { type Broker, RelayClient, startBroker } from "@scp-dev/broker"
 import { processKey } from "./identity"
-import { swarmBinary } from "./test-setup"
+import { harnessPath, swarmBinary } from "./test-setup"
 
 setDefaultTimeout(60_000)
 
@@ -42,7 +42,7 @@ function machine(engine: Engine, mount?: string[]) {
   if (mount) writeFileSync(join(root, ".claude.json"), JSON.stringify({ mcpServers: { scp: { type: "stdio", command: "swarm", args: mount } } }))
   const env: Record<string, string> = {
     HOME: root,
-    PATH: `${bin}:/usr/bin:/bin`,
+    PATH: harnessPath(bin),
     XDG_CONFIG_HOME: join(root, ".config"),
     XDG_STATE_HOME: join(root, ".state"),
     SCP_DIR: join(root, "relay"),

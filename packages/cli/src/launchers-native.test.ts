@@ -21,7 +21,7 @@ import { deadPid } from "@scp-dev/broker/testing"
 import { opencodePlugin } from "./hooks"
 import { processKey } from "./identity"
 import { hooksTarget } from "./install"
-import { swarmBinary } from "./test-setup"
+import { harnessPath, swarmBinary } from "./test-setup"
 import { ensureBuilt } from "./testing/fixtures"
 
 setDefaultTimeout(60_000)
@@ -178,7 +178,7 @@ function machine(engine: Engine) {
   for (const harness of ["codex", "muse", "t3", "agy", "grok", "kimi", "opencode", "pi"]) writeFileSync(join(bin, harness), FAKE, { mode: 0o755 })
   const env: Record<string, string> = {
     HOME: root,
-    PATH: `${bin}:/usr/bin:/bin`,
+    PATH: harnessPath(bin),
     TMPDIR: "/tmp",
     XDG_CONFIG_HOME: join(root, ".config"),
     XDG_STATE_HOME: join(root, ".state"),
