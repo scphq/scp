@@ -4,10 +4,9 @@
 "@scp-dev/spec": patch
 ---
 
-- scp-relay 2.0.0 through 2.1.1 replayed and delivered queued objectives mail without rechecking the recipient's space access. The self-hosted relay now holds queued objectives mail while the recipient lacks space access or its controller is missing from the account store.
+- scp-relay 2.0.0 through 2.1.1 replayed and delivered queued objectives mail without rechecking the recipient's space access. The relay now withholds that mail, except chat turns, while the recipient lacks access or its controller is missing from the account.
 - Both hubs now check access before returning an objectives reply through `ask` or `ask_wait`.
-- In scp-relay through 2.1.1, an owner or admin who took over a machine with a full login after its credential was revoked could receive the previous member's queued objectives mail. This could happen when they re-claimed an endpoint or bound a replacement bridge on that machine.
-- On a direct re-claim, the relay now deletes the endpoint's objectives deliveries, read or unread, if the two claims identify different known members.
-- When a machine's credential is revoked, the relay now deletes objectives deliveries, read or unread, for every endpoint, including mirrored agents. Objectives mail sent after revocation could reach whoever bound the machine next. The relay now deletes those deliveries at that next binding.
-- Both hubs record one audit row per affected endpoint for deletions on bridge adoption, direct re-claim, revocation or rebinding. The count includes read and unread deliveries.
-- The hosted and TypeScript hubs also log these deletions on other binding changes and when membership ends for an agent's controller.
+- In scp-relay through 2.1.1, an owner or admin using a full login after credential revocation could receive the previous member's queued objectives mail by re-claiming an endpoint or binding a replacement bridge.
+- Through 2.1.1, objectives mail sent between revocation and the next machine binding could also reach the new holder.
+- The relay now deletes read and unread objectives deliveries tagged with `obj` whenever an endpoint's holder changes. This includes revocation and the next binding.
+- Both hubs log one `objectives_mail_dropped` row per endpoint with deletions on a holder change. The hosted and TypeScript hubs also log deletions when an agent's controller leaves the account.
