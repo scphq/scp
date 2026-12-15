@@ -371,8 +371,10 @@ jobs:
           SCP_ROUTE_LOG: ${{ runner.temp }}/route.log
         run: bun test packages/cli/src --path-ignore-patterns '**/codex.e2e.test.ts'
 
-      - name: Install Codex 0.177.1 for the end-to-end test
-        run: bun install --frozen-lockfile --cwd .github/codex-e2e
+      - name: Install Codex 0.159.0 and 0.177.1 for the end-to-end test
+        run: |
+          bun install --frozen-lockfile --cwd .github/codex-e2e/0.159.0
+          bun install --frozen-lockfile --cwd .github/codex-e2e
 
       - name: Codex end-to-end with native routing (0.159.0)
         env:
@@ -381,7 +383,7 @@ jobs:
           SCP_ROUTE_LOG: ${{ runner.temp }}/route.log
           SCP_REQUIRE_CODEX_E2E: "1"
           SCP_TEST_CODEX_VERSION: "0.159.0"
-          SCP_TEST_CODEX_BIN: ${{ github.workspace }}/packages/cli/node_modules/.bin/codex
+          SCP_TEST_CODEX_BIN: ${{ github.workspace }}/.github/codex-e2e/0.159.0/node_modules/.bin/codex
         run: bun test packages/cli/src/codex.e2e.test.ts
 
       - name: Codex end-to-end with native routing (0.177.1)
@@ -399,7 +401,7 @@ jobs:
           SCP_CLI_NATIVE: "0"
           SCP_REQUIRE_CODEX_E2E: "1"
           SCP_TEST_CODEX_VERSION: "0.159.0"
-          SCP_TEST_CODEX_BIN: ${{ github.workspace }}/packages/cli/node_modules/.bin/codex
+          SCP_TEST_CODEX_BIN: ${{ github.workspace }}/.github/codex-e2e/0.159.0/node_modules/.bin/codex
         run: bun test packages/cli/src/codex.e2e.test.ts
 
       - name: Codex end-to-end with TypeScript routing (0.177.1)
