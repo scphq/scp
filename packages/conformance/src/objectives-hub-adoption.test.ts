@@ -1,27 +1,38 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { agent, marker, ReviewWorld } from "./objectives/review-world";
+import { agent, marker, ReviewWorld, type Session } from "./objectives/review-world";
 import { result } from "./objectives/targets";
 import { enabled, ProcessTarget, targetNames, waitFor } from "./targets";
 
 const paths = ["hello", "disconnect", "first mirror after leave"] as const;
 const hello = { machine: "desk", bridge: true, topics: true, objectives: true };
+const claim = { machine: "desk", claim: { handle: "lead", harness: "cli" } };
 type Mail = { id: string; kind: string; obj?: { item: string; type: string } };
 type Delivery = { seq: number; endpoint: string; message: Mail };
 
-async function adoption(world: ReviewWorld, path: (typeof paths)[number], mode: "same" | "changed" | "unknown" | "removed") {
-  const change = mode === "changed";
-  const native = world.target!.name.startsWith("rust-");
-  const m = await world.device("m");
-  const n = await world.device("n");
-  const { socket: direct } = await world.session(m, { machine: "desk", claim: { handle: "lead", harness: "cli" } });
-  const { client: owner, socket: sender } = await world.session(m, { machine: "source", human: true, tty: true });
-  const frames = change ? await world.dashboard(n) : [];
+async function assignAndAsk(world: ReviewWorld, owner: Session["client"]) {
   const space = await owner.spaceCreate({ slug: "work", key: "WORK", access: "private" });
   const address = `${world.account}/desk/lead`;
   await owner.spaceMember({ space: space.id, principal: address, role: "member" });
   const item = await owner.create({ space: space.id, kind: "issue", title: "Private assignment", agent: address });
   const ask = await owner.ask(item.id, "Private question");
   expect(ask.message).toBeString();
+  return { space, address, item, ask };
+}
+
+async function mailDrops(socket: Session["socket"]) {
+  const { rows } = result(await socket.call("log")) as { rows: { event: string; endpoint: string | null; detail: unknown }[] };
+  return rows.filter((row) => row.event === "objectives_mail_dropped").map(({ endpoint, detail }) => ({ endpoint, detail }));
+}
+
+async function adoption(world: ReviewWorld, path: (typeof paths)[number], mode: "same" | "changed" | "unknown" | "removed") {
+  const change = mode === "changed";
+  const native = world.target!.name.startsWith("rust-");
+  const m = await world.device("m");
+  const n = await world.device("n");
+  const { socket: direct } = await world.session(m, claim);
+  const { client: owner, socket: sender } = await world.session(m, { machine: "source", human: true, tty: true });
+  const frames = change ? await world.dashboard(n) : [];
+  const { space, address, item, ask } = await assignAndAsk(world, owner);
   const { messages } = result(await direct.call("inbox")) as { messages: Mail[] };
   expect(messages).toMatchObject([
     { kind: "status", obj: { type: "assigned", item: item.id } },
@@ -75,9 +86,7 @@ async function adoption(world: ReviewWorld, path: (typeof paths)[number], mode: 
     const visibleText = JSON.stringify([frames, snapshot]);
     for (const value of [item.id, item.short_id, item.title, "Private question", "After adoption"]) expect(visibleText).not.toContain(value);
   }
-  const { rows } = result(await sender.call("log")) as { rows: { event: string; endpoint: string | null; detail: unknown }[] };
-  const drops = rows.filter((row) => row.event === "objectives_mail_dropped").map(({ endpoint, detail }) => ({ endpoint, detail }));
-  return { socket, deliveries, messages, plain, subscribe, owner, space, address, drops };
+  return { socket, deliveries, messages, plain, subscribe, owner, space, address, drops: await mailDrops(sender) };
 }
 
 for (const name of targetNames) {
@@ -115,6 +124,41 @@ for (const name of targetNames) {
         }, 20000);
       }
     }
+
+    test("a different member's re-claim and bridge receive only ordinary mail after revocation", async () => {
+      const world = worldForTest();
+      try {
+        const owner = await world.device("m");
+        const member = await world.device("n");
+        const { socket: direct } = await world.session(member, claim);
+        const { id } = result(await direct.call("whoami")) as { id: string };
+        await direct.close();
+        const { client, socket: sender } = await world.session(member, { machine: "source", human: true, tty: true });
+        const { item, address } = await assignAndAsk(world, client);
+        const plain = result(await sender.call("send", { to: "desk/lead", body: "ordinary" })) as { id: string };
+        expect(result(await sender.call("snapshot"))).toMatchObject({ unread: { [address]: 3 } });
+        await world.revoke(member);
+        const { socket: observer } = await world.session(owner, { observe: true });
+        await waitFor(async () => {
+          const { machines } = result(await observer.call("machines")) as { machines: { name: string; kind: string }[] };
+          return machines.some((m) => m.name === "desk" && m.kind === "revoked");
+        }, "desk revocation");
+
+        const next = await world.session(owner, claim);
+        expect(result(await next.socket.call("whoami"))).toMatchObject({ id });
+        expect((await next.client.get(item.id)).id).toBe(item.id);
+        const { messages } = result(await next.socket.call("inbox")) as { messages: Mail[] };
+        await next.socket.close();
+        const { socket: bridge } = await world.session(owner, hello);
+        result(await bridge.call("mirror", { endpoints: [agent("lead")], full: true }));
+        result(await bridge.call("subscribe", { after: 0 }));
+        const replay = bridge.frames.filter((frame) => frame.method === "deliver").map((frame) => (frame.params as Delivery).message.id);
+        expect({ direct: messages.map((m) => m.id), bridge: replay }).toEqual({ direct: [plain.id], bridge: [plain.id] });
+        expect(await mailDrops(observer)).toEqual([]);
+      } finally {
+        await world.close();
+      }
+    }, 20000);
 
     test("a removed agent gets neither private mail nor summaries until access returns", async () => {
       const world = worldForTest();
