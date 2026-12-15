@@ -1137,7 +1137,7 @@ impl AccountHub {
             }
         }
         let id = validation::new_id("msg_");
-        let expires = now + ttl * 1000;
+        let expires = c.delivery_expiry(now + ttl * 1000);
         let read_seq = t.row.seq;
         let seq = read_seq + 1;
         recent.push(now);
@@ -1236,6 +1236,7 @@ impl AccountHub {
         } else {
             0
         };
+        c.stage_release(&mut changes, &mut result, waiting > 0)?;
         let idem = (!client_id.is_empty()).then(|| {
             let mut stored = result.clone();
             if waiting > 0 {
@@ -1282,10 +1283,21 @@ impl AccountHub {
         for e in &accepted {
             self.observe(&e.id, now);
         }
-        self.surface().await?;
-        self.push(&deliveries).await?;
+        c.after_delivery(self.surface().await)?;
+        c.after_delivery(self.push(&deliveries).await)?;
         self.fleet(json!({"type":"message","id":id,"thread":thread,"kind":kind,"from":self.address(&sender),"to":accepted.iter().map(|e|self.address(e)).collect::<Vec<_>>(),"hop":hop}));
-        self.topic_fanout = self.topic_contacts(&sender, &t.row, &envelope, p).await?;
+        self.topic_fanout = match self
+            .topic_contacts(&sender, &t.row, &envelope, p, expires)
+            .await
+        {
+            Ok(fanout) => fanout,
+            Err(_) if c.release.is_some() => {
+                tracing::warn!("contact subscriptions unavailable after hold release");
+                result["refused"] = json!(refusals.len() + waiting);
+                None
+            }
+            Err(error) => return Err(error),
+        };
         Ok(result)
     }
 

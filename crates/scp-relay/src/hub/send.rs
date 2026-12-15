@@ -343,7 +343,7 @@ impl AccountHub {
                 .await?;
         }
         let id = validation::new_id("msg_");
-        let expires = now + ttl * 1000;
+        let expires = c.delivery_expiry(now + ttl * 1000);
         let to = targets
             .iter()
             .filter_map(Value::as_str)
@@ -450,6 +450,7 @@ impl AccountHub {
             .states
             .iter()
             .any(|(key, _)| key.starts_with("pause:pair:"));
+        c.stage_release(&mut changes, &mut result, false)?;
         let deliveries = self
             .store
             .route_message(
@@ -486,25 +487,23 @@ impl AccountHub {
         for e in &recipients {
             self.observe(&e.id, now);
         }
-        self.surface().await?;
+        c.after_delivery(self.surface().await)?;
         if let Some(values) = result["deliveries"].as_array_mut() {
             for (v, d) in values.iter_mut().zip(&deliveries) {
                 v["seq"] = json!(d.seq);
             }
         }
-        self.push(&deliveries).await?;
+        c.after_delivery(self.push(&deliveries).await)?;
         if paused_pair {
-            self.post_notice(
-                None,
-                true,
-                &format!(
-                    "relay paused a pair for {} minutes because it went back and forth {} times.",
-                    self.limits.duration("pingPongBlockS", 600) as f64 / 60.0,
-                    self.limits.cap("pingPongAlternations").unwrap_or(0),
-                ),
-                HubWrite::default(),
-            )
-            .await?;
+            let notice = format!(
+                "relay paused a pair for {} minutes because it went back and forth {} times.",
+                self.limits.duration("pingPongBlockS", 600) as f64 / 60.0,
+                self.limits.cap("pingPongAlternations").unwrap_or(0),
+            );
+            c.after_delivery(
+                self.post_notice(None, true, &notice, HubWrite::default())
+                    .await,
+            )?;
         }
         self.fleet(json!({"type":"message","id":id,"thread":thread,"kind":kind,"from":self.address(sender),"to":recipients.iter().map(|e|self.address(e)).collect::<Vec<_>>()}));
         Ok(result)

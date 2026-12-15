@@ -290,6 +290,14 @@ pub struct Hold {
     pub review: Option<String>,
 }
 
+/// A purged hold and the retry result of its delivery. Contact publishes settle their result later.
+#[derive(Debug, Clone)]
+pub struct HoldRelease {
+    pub hold: Hold,
+    pub fingerprint: String,
+    pub result: Option<serde_json::Value>,
+}
+
 /// Clear a bridge's topics flag. Drop unread topic mail and subscriptions if
 /// the flag was true or the binding checked in `require_bindings` was a client.
 /// Append the event with the machine and counts only if any rows were dropped.
@@ -384,6 +392,8 @@ pub struct HubWrite {
     pub topic_xcursors: Vec<(String, i64)>,
     /// Replace the stored result of a send keyed by sender and client id, as a publish settles its contact deliveries.
     pub idempotency_results: Vec<(String, String, String)>,
+    /// Release only a still held, unexpired message, or roll back the entire write.
+    pub release: Option<Box<HoldRelease>>,
 }
 
 /// The relay rows used to authorize one bridge grant, including cross-machine ancestors.
@@ -854,6 +864,10 @@ pub trait RelayStore: Send + Sync + 'static {
     ) -> Result<()>;
     /// Whether a credential ever connected to the account's hub.
     async fn hub_credential(&self, account_id: &str, credential_id: &str) -> Result<bool>;
+    /// Whether route_message commits HubWrite::release with the deliveries.
+    fn atomic_hold_release(&self) -> bool {
+        false
+    }
     /// Insert a hold; a repeated id is a conflict.
     async fn put_hold(&self, account_id: &str, hold: Hold) -> Result<()>;
     async fn hold(&self, account_id: &str, id: &str) -> Result<Option<Hold>>;
@@ -866,12 +880,11 @@ pub trait RelayStore: Send + Sync + 'static {
         from_ep: &str,
         client_id: &str,
     ) -> Result<Option<Hold>>;
-    /// Held holds that expired by `now` or carry a review request, oldest first.
+    /// Expired held or releasing messages and held messages awaiting review, oldest first.
     async fn due_holds(&self, account_id: &str, now: i64) -> Result<Vec<Hold>>;
     /// Replace a hold's mutable fields while it is in state `expect`; false when it is not.
     async fn update_hold(&self, account_id: &str, hold: Hold, expect: &str) -> Result<bool>;
-    /// Accounts with a hold a sweep has work for: a review request, an expiry by `now`, or a release
-    /// claimed when the relay stopped.
+    /// Accounts with a review request or a hold due to expire by `now`.
     async fn hold_accounts(&self, now: i64) -> Result<Vec<Account>>;
     /// Drop resolved holds at or before one boundary and judged-send records at or before another.
     async fn purge_holds(

@@ -36,7 +36,10 @@ struct Judged {
     agent: Value,
 }
 async fn judged(model: Model, enabled: bool) -> Judged {
-    let store = scp_relay_store::connect("sqlite::memory:").await.unwrap();
+    judged_at("sqlite::memory:", model, enabled).await
+}
+async fn judged_at(url: &str, model: Model, enabled: bool) -> Judged {
+    let store = scp_relay_store::connect(url).await.unwrap();
     crate::admin::account(store.as_ref(), "acme").await.unwrap();
     let (a, m) = crate::admin::member(store.as_ref(), "acme", "member", None, None)
         .await
@@ -100,6 +103,33 @@ async fn judged(model: Model, enabled: bool) -> Judged {
     }
 }
 impl Judged {
+    async fn held(&self, params: &Value) -> scp_relay_store::Hold {
+        self.model.answers.lock().unwrap().push_back(Ok(answer(
+            "hold",
+            &["private"],
+            &[("plan", "private")],
+        )));
+        let sent = self.send(params.clone()).await;
+        let id = sent["result"]["held"]["hold_id"].as_str().unwrap();
+        self.hub
+            .store
+            .hold(&self.grant.user_id, id)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    async fn unconfirmed(&self, params: &Value) -> scp_relay_store::Hold {
+        let mut hold = self.held(params).await;
+        hold.state = "releasing".into();
+        assert!(
+            self.hub
+                .store
+                .update_hold(&self.grant.user_id, hold.clone(), "held")
+                .await
+                .unwrap()
+        );
+        hold
+    }
     async fn send(&self, params: Value) -> Value {
         self.hub
             .call(
@@ -365,6 +395,176 @@ async fn a_hold_waits_for_review_then_releases_or_refuses_and_tells_the_sender()
             "judge_override"
         ]
     );
+}
+
+#[tokio::test]
+async fn startup_keeps_a_release_whose_delivery_is_unconfirmed() {
+    let j = judged(Model::default(), true).await;
+    let hold = j
+        .unconfirmed(&json!({"to":"direct/agent","body":"plan"}))
+        .await;
+    let restarted = j.hub.rebuilt(None);
+    let listed = restarted.judge_holds(&j.account_ref(), None).await.unwrap();
+    assert_eq!(listed["holds"][0]["state"], "releasing");
+    assert_eq!(
+        j.hub.store.hold(&j.grant.user_id, &hold.id).await.unwrap(),
+        Some(hold)
+    );
+}
+
+#[tokio::test]
+async fn a_keyed_retry_stays_held_with_judging_off() {
+    let j = judged(Model::default(), true).await;
+    let params = json!({"to":"direct/agent","body":"plan","client_id":"c1"});
+    let hold = j.held(&params).await;
+    j.hub
+        .store
+        .set_judge_enabled(&j.grant.user_id, false, crate::now_ms())
+        .await
+        .unwrap();
+    let again = j.send(params.clone()).await;
+    assert_eq!(again["result"]["held"]["hold_id"], hold.id);
+    let mut changed = params.clone();
+    changed["body"] = json!("new plan");
+    let bad = j.send(changed).await;
+    assert_eq!(bad["error"]["data"]["code"], "invalid_params");
+    let mut elsewhere = params.clone();
+    elsewhere["to"] = json!("peer/far/reader");
+    let bad = j.send(elsewhere).await;
+    assert_eq!(bad["error"]["data"]["code"], "invalid_params");
+    j.account.lock().await.judge_setup = None;
+    assert_eq!(j.send(params).await["result"]["held"]["hold_id"], hold.id);
+    assert_eq!(j.model.calls.load(Ordering::SeqCst), 1);
+    assert!(j.inbox().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_unconfirmed_release_can_only_expire() {
+    let j = judged(Model::default(), true).await;
+    let params = json!({"to":"direct/agent","body":"plan","client_id":"c1"});
+    let hold = j.unconfirmed(&params).await;
+    let account = j.account_ref();
+    let id = &hold.id;
+    let message = format!(
+        "delivery of {id} is unconfirmed (expires at {})",
+        iso(hold.expires_at)
+    );
+    for error in [
+        j.hub
+            .judge_release(&account, id, false, "owner")
+            .await
+            .unwrap_err(),
+        j.hub
+            .judge_refuse(&account, id, "no", "owner")
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error["data"]["code"], "not_found");
+        assert_eq!(error["message"], message);
+    }
+    j.hub
+        .store
+        .set_judge_enabled(&account.id, false, crate::now_ms())
+        .await
+        .unwrap();
+    let again = j.send(params).await;
+    assert_eq!(again["result"]["held"]["hold_id"], hold.id);
+    let mut local = j.account.lock().await;
+    local.judge_sweep(hold.expires_at - 1).await.unwrap();
+    assert_eq!(
+        j.hub.store.hold(&account.id, id).await.unwrap(),
+        Some(hold.clone())
+    );
+    local.judge_sweep(hold.expires_at).await.unwrap();
+    drop(local);
+    let expired = j.hub.store.hold(&account.id, id).await.unwrap().unwrap();
+    assert_eq!(expired.state, "expired");
+    assert!(!expired.params.contains("plan") && !expired.verdict.contains("plan"));
+    let notices = j.sender_notices().await;
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].ends_with("expired with delivery unconfirmed"));
+    assert!(j.inbox().await.is_empty());
+}
+
+#[tokio::test]
+async fn release_rolls_back_with_the_delivery_but_survives_a_failed_notice() {
+    let dir = std::env::temp_dir().join(crate::random("scp-judge-"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let url = format!("sqlite://{}", dir.join("relay.db").display());
+    let j = judged_at(&url, Model::default(), true).await;
+    let db = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let account = j.account_ref();
+    let params = json!({"to":"direct/agent","body":"plan","client_id":"c1"});
+    let hold = j.held(&params).await;
+    sqlx::query(
+        "CREATE TRIGGER reject_result BEFORE INSERT ON judge_sent
+         BEGIN SELECT RAISE(ABORT, 'no result'); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let error = j
+        .hub
+        .judge_release(&account, &hold.id, true, "owner")
+        .await
+        .unwrap_err();
+    assert_eq!(error["data"]["code"], "unavailable");
+    assert_eq!(
+        j.hub.store.hold(&account.id, &hold.id).await.unwrap(),
+        Some(hold.clone())
+    );
+    assert!(j.inbox().await.is_empty());
+    assert_eq!(j.hub.store.sent_count(&account.id, 0).await.unwrap(), 0);
+    assert!(
+        j.hub
+            .store
+            .idempotency(&account.id, &hold.from_ep, "c1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(j.audit().await.len(), 1);
+    sqlx::query("DROP TRIGGER reject_result")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER reject_notice BEFORE INSERT ON messages WHEN NEW.from_ep='system'
+         BEGIN SELECT RAISE(ABORT, 'no notice'); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let sent = j
+        .hub
+        .judge_release(&account, &hold.id, true, "owner")
+        .await
+        .unwrap();
+    let again = j.send(params).await;
+    let mut expected = sent.clone();
+    expected["duplicate"] = json!(true);
+    assert_eq!(again["result"], expected);
+    assert_eq!(j.inbox().await.len(), 1);
+    let stored = j
+        .hub
+        .store
+        .hold(&account.id, &hold.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, "released");
+    let message = j
+        .hub
+        .store
+        .message(&account.id, sent["id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.expires_at, hold.expires_at);
+    assert!(j.sender_notices().await.is_empty());
+    db.close().await;
+    drop(j);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]

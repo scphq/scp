@@ -385,6 +385,9 @@ impl AccountHub {
             map.remove("wait_s");
         }
         server_fields(&send)?;
+        if let Some(held) = self.held_retry(&sender.id, &send).await? {
+            return Ok(Dispatch::Done(held));
+        }
         self.xsend(
             &sender,
             &send,
@@ -1583,6 +1586,7 @@ impl AccountHub {
         topic: &TopicRecord,
         message: &Value,
         p: &Value,
+        expiry: i64,
     ) -> Result<Option<Fanout>> {
         if topic.access != "all" {
             return Ok(None);
@@ -1608,7 +1612,6 @@ impl AccountHub {
         let id = string(message, "id").to_owned();
         let hop = message["hop"].as_u64().unwrap_or(0);
         let now = crate::now_ms();
-        let expiry = now + p["ttl_s"].as_i64().unwrap_or(604_800) * 1000;
         let key = self.xkey().await?;
         let mut outs = Vec::new();
         let mut refused = 0;

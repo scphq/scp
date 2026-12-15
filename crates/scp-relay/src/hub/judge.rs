@@ -7,7 +7,7 @@ use scp_core::judge::{
 };
 use scp_core::protocol::LIMITS;
 use scp_core::scrub::{find_secret, strip_control};
-use scp_relay_store::{Account, Event, EventLog, Hold, RelayStore};
+use scp_relay_store::{Account, Event, EventLog, Hold, HoldRelease, RelayStore};
 use validation::server_fields;
 
 const KEY_ENVS: [&str; 2] = ["JUDGE_API_KEY", "OPENROUTER_API_KEY"];
@@ -119,6 +119,11 @@ pub(super) fn detail_for_agents(detail: &mut Value) {
 }
 fn no_hold(id: &str) -> Error {
     Error::new("not_found", &format!("no held message {id}"))
+}
+fn reused(client_id: &str) -> Error {
+    invalid(&format!(
+        "client_id {client_id} was already used for a different message"
+    ))
 }
 fn no_judge() -> Error {
     Error::new("not_found", "this relay has no judge")
@@ -243,6 +248,21 @@ pub struct Review {
     pub failed: Option<Value>,
 }
 impl Review {
+    /// Whether a stored hold can still take a decision.
+    pub fn check_hold(hold: &Hold) -> std::result::Result<(), String> {
+        if hold.state == "releasing" {
+            return Err(format!(
+                "delivery of {} is unconfirmed (expires at {})",
+                hold.id,
+                iso(hold.expires_at)
+            ));
+        }
+        if hold.state != "held" || hold.expires_at <= crate::now_ms() {
+            return Err(no_hold(&hold.id).message);
+        }
+        Ok(())
+    }
+
     /// Checks a reviewer's input as the console takes it.
     pub fn new(
         action: &str,
@@ -275,6 +295,61 @@ impl Review {
             redacted: redacted && action == "release",
             failed: None,
         })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Release {
+    hold: Hold,
+    fingerprint: String,
+    detail: Value,
+}
+
+impl Connection {
+    pub(super) fn delivery_expiry(&self, expires: i64) -> i64 {
+        self.release
+            .as_ref()
+            .map_or(expires, |r| expires.min(r.hold.expires_at))
+    }
+
+    pub(super) fn stage_release(
+        &self,
+        changes: &mut HubWrite,
+        result: &mut Value,
+        waiting: bool,
+    ) -> Result<()> {
+        let Some(release) = &self.release else {
+            return Ok(());
+        };
+        let mut hold = release.hold.clone();
+        let now = crate::now_ms();
+        if hold.expires_at <= now {
+            return Err(no_hold(&hold.id));
+        }
+        hold.resolved_at = Some(now);
+        if let Some(redacted) = release.detail.get("redacted") {
+            result["redacted"] = redacted.clone();
+        }
+        changes.events.push(super::audit(
+            "judge_override",
+            Some(&hold.from_ep),
+            Some(&hold.id),
+            release.detail.clone(),
+        ));
+        changes.release = Some(Box::new(HoldRelease {
+            hold,
+            fingerprint: release.fingerprint.clone(),
+            result: (!waiting).then(|| result.clone()),
+        }));
+        Ok(())
+    }
+
+    pub(super) fn after_delivery(&self, result: Result<()>) -> Result<()> {
+        if self.release.is_some() && result.is_err() {
+            tracing::warn!("notification after hold release failed");
+            return Ok(());
+        }
+        result
     }
 }
 
@@ -318,23 +393,48 @@ impl AccountHub {
             .await?;
         Ok(())
     }
-    /// A status message from the relay to the sender of a held message; a sender that is gone hears nothing.
-    async fn judge_notice(&self, endpoint: &str, text: &str) -> Result<()> {
-        let Some(sender) = self
-            .endpoints()
-            .await?
-            .into_iter()
-            .find(|e| e.id == endpoint)
-        else {
-            return Ok(());
-        };
-        match self
-            .post_notice(Some(&sender), false, text, HubWrite::default())
+    async fn hold_audit(&self, kind: &str, endpoint: &str, id: &str, detail: Value) {
+        if self
+            .judge_audit(kind, endpoint, Some(id), detail)
             .await
+            .is_err()
         {
-            Err(e) if e.code == "unavailable" => Err(e),
-            _ => Ok(()),
+            tracing::warn!(kind = kind, "hold audit unavailable");
         }
+    }
+
+    async fn judge_notice(&self, endpoint: &str, text: &str) {
+        let Ok(rows) = self.endpoints().await else {
+            tracing::warn!("hold notice recipient unavailable");
+            return;
+        };
+        if let Some(sender) = rows.iter().find(|e| e.id == endpoint)
+            && self
+                .post_notice(Some(sender), false, text, HubWrite::default())
+                .await
+                .is_err()
+        {
+            tracing::warn!("hold notice unavailable");
+        }
+    }
+
+    pub(super) async fn held_retry(&self, from: &str, p: &Value) -> Result<Option<Value>> {
+        let Some(raw) = p["client_id"].as_str() else {
+            return Ok(None);
+        };
+        let key = text(p.get("client_id"), "client_id", 128)?;
+        let key = key.as_str().unwrap_or(raw);
+        let mut held = self.store.waiting_hold(&self.account_id, from, key).await?;
+        if held.is_none() && raw != key {
+            held = self.store.waiting_hold(&self.account_id, from, raw).await?;
+        }
+        let Some(held) = held else {
+            return Ok(None);
+        };
+        if fingerprint(&parsed(&held.params)?) != fingerprint(p) {
+            return Err(reused(key));
+        }
+        Ok(Some(held_result(&held.id, p)))
     }
 
     /// A send or ask of this account: judged before delivery while the account's judge is on, else delivered as it is.
@@ -345,6 +445,9 @@ impl AccountHub {
         p: &Value,
         floor: u64,
     ) -> Result<Value> {
+        if let Some(held) = self.held_retry(from, p).await? {
+            return Ok(held);
+        }
         let Some(body) = p["body"]
             .as_str()
             .filter(|b| b.len() as u64 <= LIMITS.body_bytes)
@@ -509,7 +612,8 @@ impl AccountHub {
         let now = crate::now_ms();
         let id = validation::new_id("hold_");
         let mut stored = p.clone();
-        if stored.get("client_id").is_none_or(Value::is_null) {
+        stored["client_id"] = text(p.get("client_id"), "client_id", 128)?;
+        if stored["client_id"].is_null() {
             stored["client_id"] = json!(id);
         }
         let mut record = serde_json::to_value(verdict)
@@ -539,28 +643,12 @@ impl AccountHub {
         if c.obj_tag.is_some() {
             self.pause_ask(obj_tests::AskPoint::Held).await;
         }
-        self.judge_audit("judge_hold", from, Some(&id), detail)
-            .await?;
+        self.hold_audit("judge_hold", from, &id, detail).await;
         Ok(held_result(&id, p))
     }
 
-    /// An earlier judged send or waiting hold under the send's client_id: the same message is answered as before, another one refused.
+    /// An earlier judged send under the send's client_id.
     async fn judge_seen(&self, from: &str, client_id: &str, p: &Value) -> Result<Option<Value>> {
-        let reused = || {
-            invalid(&format!(
-                "client_id {client_id} was already used for a different message"
-            ))
-        };
-        if let Some(held) = self
-            .store
-            .waiting_hold(&self.account_id, from, client_id)
-            .await?
-        {
-            if fingerprint(&parsed(&held.params)?) != fingerprint(p) {
-                return Err(reused());
-            }
-            return Ok(Some(held_result(&held.id, p)));
-        }
         let since = crate::now_ms() - LIMITS.idempotency_s as i64 * 1000;
         if let Some((seen, result)) = self
             .store
@@ -568,7 +656,7 @@ impl AccountHub {
             .await?
         {
             if seen != fingerprint(p) {
-                return Err(reused());
+                return Err(reused(client_id));
             }
             let mut result = parsed(&result)?;
             result["duplicate"] = json!(true);
@@ -615,19 +703,17 @@ impl AccountHub {
         Ok(())
     }
 
-    /// Holds a release left claimed when the relay stopped wait for review again.
-    pub(super) async fn recover_holds(&self) -> Result<()> {
-        for mut hold in self
+    async fn reviewable(&self, id: &str) -> Result<Hold> {
+        let hold = self
             .store
-            .holds(&self.account_id, Some("releasing"), 1000)
+            .hold(&self.account_id, id)
             .await?
-        {
-            hold.state = "held".into();
-            self.store
-                .update_hold(&self.account_id, hold, "releasing")
-                .await?;
+            .ok_or_else(|| no_hold(id))?;
+        Review::check_hold(&hold).map_err(|message| Error::new("not_found", &message))?;
+        if self.judge_setup.is_none() {
+            return Err(no_judge());
         }
-        Ok(())
+        Ok(hold)
     }
 
     pub(super) async fn holds_view(&self, state: Option<&str>) -> Result<Value> {
@@ -648,47 +734,37 @@ impl AccountHub {
         redacted: bool,
         by: &str,
     ) -> Result<Value> {
-        if self.judge_setup.is_none() {
-            return Err(no_judge());
-        }
-        let now = crate::now_ms();
-        let Some(mut hold) = self
-            .store
-            .hold(&self.account_id, id)
-            .await?
-            .filter(|h| h.state == "held" && h.expires_at > now)
-        else {
-            return Err(no_hold(id));
-        };
-        let held = hold.clone();
-        hold.state = "releasing".into();
-        if !self
-            .store
-            .update_hold(&self.account_id, hold.clone(), "held")
-            .await?
-        {
-            return Err(no_hold(id));
+        let hold = self.reviewable(id).await?;
+        if !self.store.atomic_hold_release() {
+            return Err(Error::new(
+                "unavailable",
+                "this host cannot release holds atomically",
+            ));
         }
         let params = parsed(&hold.params)?;
-        let verdict = parsed(&hold.verdict)?;
         let mut sent = params.clone();
-        let mut redactions = None;
+        let mut detail = stored_detail(&hold)?;
+        detail["by"] = json!(by);
+        detail["action"] = json!(if redacted {
+            "release_redacted"
+        } else {
+            "release"
+        });
         if redacted {
+            let verdict = parsed(&hold.verdict)?;
             let spans: Vec<Redaction> =
                 serde_json::from_value(verdict["redactions"].clone()).unwrap_or_default();
             let applied = apply_redactions(params["body"].as_str().unwrap_or(""), &spans);
             if applied.n == 0 {
-                self.store
-                    .update_hold(&self.account_id, held, "releasing")
-                    .await?;
                 return Err(invalid(&format!(
                     "hold {id} has no redactions: release it as it is or refuse it"
                 )));
             }
             sent["body"] = json!(applied.text);
-            redactions = Some(json!({"n":applied.n,"kinds":applied.kinds}));
+            detail["redacted"] = json!({"n":applied.n,"kinds":applied.kinds});
         }
         let origin = parsed(&hold.origin)?;
+        let from = hold.from_ep.clone();
         let ask = self.obj_held(id).await;
         let conn = Connection {
             machine: string(&origin, "machine").into(),
@@ -696,102 +772,62 @@ impl AccountHub {
             obj_tag: ask
                 .as_ref()
                 .map(|kept| (kept["via"].clone(), kept["obj"].clone())),
+            release: Some(Box::new(Release {
+                hold: Self::resolved_hold(hold, "released", Some(by))?,
+                fingerprint: fingerprint(&params),
+                detail,
+            })),
             ..Connection::default()
         };
-        let sent = self
-            .send_message(&conn, &hold.from_ep, &sent, 0, false)
-            .await;
-        let mut result = match sent {
-            Ok(result) => {
-                if let Some(ask) = &ask {
-                    self.obj_held_sent(id, ask, string(&result, "id")).await;
-                }
-                result
-            }
-            Err(error) => {
-                self.store
-                    .update_hold(&self.account_id, held, "releasing")
-                    .await?;
-                return Err(error);
-            }
-        };
-        if let Some(redactions) = &redactions {
-            result["redacted"] = redactions.clone();
+        let mut result = self.send_message(&conn, &from, &sent, 0, false).await?;
+        if result["duplicate"] == true {
+            // An earlier delivery already committed, so the send skipped route_message.
+            let mut changes = HubWrite::default();
+            conn.stage_release(&mut changes, &mut result, false)?;
+            self.store.hub_write(&self.account_id, changes).await?;
+        } else if let Some(fanout) = &mut self.topic_fanout {
+            fanout.judged = Some(params);
         }
-        self.judge_remember(&hold.from_ep, &params, &result).await?;
-        let mut detail = stored_detail(&hold)?;
-        self.resolve_hold(hold.clone(), "released", Some(by), "releasing")
-            .await?;
-        detail["by"] = json!(by);
-        detail["action"] = json!(if redactions.is_some() {
-            "release_redacted"
-        } else {
-            "release"
-        });
-        if let Some(redactions) = redactions {
-            detail["redacted"] = redactions;
+        if let Some(ask) = &ask {
+            self.obj_held_sent(id, ask, string(&result, "id")).await;
         }
-        self.judge_audit("judge_override", &hold.from_ep, Some(id), detail)
-            .await?;
-        self.judge_notice(
-            &hold.from_ep,
-            &format!(
-                "relay: your message held for review as {id} was released by your human{} and delivered as {}",
-                if redacted { " with redactions" } else { "" },
-                string(&result, "id")
-            ),
-        )
-        .await?;
+        let notice = format!(
+            "relay: your message held for review as {id} was released by your human{} and delivered as {}",
+            if redacted { " with redactions" } else { "" },
+            string(&result, "id")
+        );
+        self.judge_notice(&from, &notice).await;
         Ok(result)
     }
 
     /// Refuses a held message: it is never delivered, and its sender hears the reviewer's reason.
     pub(super) async fn hold_refuse(&mut self, id: &str, reason: &str, by: &str) -> Result<Value> {
-        if self.judge_setup.is_none() {
-            return Err(no_judge());
-        }
         self.expire_holds(crate::now_ms()).await?;
-        let Some(hold) = self
-            .store
-            .hold(&self.account_id, id)
-            .await?
-            .filter(|h| h.state == "held")
-        else {
-            return Err(no_hold(id));
-        };
+        let hold = self.reviewable(id).await?;
         let mut detail = stored_detail(&hold)?;
-        self.resolve_hold(hold.clone(), "refused", Some(by), "held")
-            .await?;
+        let endpoints = self.all_endpoints().await?;
+        let resolved = Self::resolved_hold(hold, "refused", Some(by))?;
+        if !self
+            .store
+            .update_hold(&self.account_id, resolved.clone(), "held")
+            .await?
+        {
+            return Err(no_hold(id));
+        }
         self.obj_hold_refused(id).await;
         detail["by"] = json!(by);
         detail["action"] = json!("refuse");
         detail["reason"] = json!(reason);
-        self.judge_audit("judge_override", &hold.from_ep, Some(id), detail)
-            .await?;
-        self.judge_notice(
-            &hold.from_ep,
-            &format!(
-                "relay: your message held for review as {id} was refused by your human: {reason}"
-            ),
-        )
-        .await?;
-        let endpoints = self.all_endpoints().await?;
-        let resolved = self
-            .store
-            .hold(&self.account_id, id)
-            .await?
-            .ok_or_else(|| no_hold(id))?;
+        self.hold_audit("judge_override", &resolved.from_ep, id, detail)
+            .await;
+        let notice = format!(
+            "relay: your message held for review as {id} was refused by your human: {reason}"
+        );
+        self.judge_notice(&resolved.from_ep, &notice).await;
         Ok(hold_view(&self.handle, &endpoints, &resolved))
     }
 
-    /// Marks a hold resolved and purges its body and the judge's quotes of it.
-    async fn resolve_hold(
-        &self,
-        mut hold: Hold,
-        state: &str,
-        by: Option<&str>,
-        expect: &str,
-    ) -> Result<()> {
+    fn resolved_hold(mut hold: Hold, state: &str, by: Option<&str>) -> Result<Hold> {
         let mut params = parsed(&hold.params)?;
         let body = params
             .as_object_mut()
@@ -815,14 +851,7 @@ impl AccountHub {
         hold.by = by.map(str::to_owned);
         hold.resolved_at = Some(crate::now_ms());
         hold.review = None;
-        if !self
-            .store
-            .update_hold(&self.account_id, hold.clone(), expect)
-            .await?
-        {
-            return Err(no_hold(&hold.id));
-        }
-        Ok(())
+        Ok(hold)
     }
 
     async fn expire_holds(&mut self, now: i64) -> Result<()> {
@@ -831,24 +860,30 @@ impl AccountHub {
                 continue;
             }
             let detail = stored_detail(&hold)?;
-            if self
-                .resolve_hold(hold.clone(), "expired", None, "held")
-                .await
-                .is_err()
+            let expired = Self::resolved_hold(hold.clone(), "expired", None)?;
+            if !self
+                .store
+                .update_hold(&self.account_id, expired, &hold.state)
+                .await?
             {
                 continue;
             }
             self.obj_hold_refused(&hold.id).await;
-            self.judge_audit("judge_expire", &hold.from_ep, Some(&hold.id), detail)
-                .await?;
+            self.hold_audit("judge_expire", &hold.from_ep, &hold.id, detail)
+                .await;
+            let outcome = if hold.state == "releasing" {
+                "with delivery unconfirmed"
+            } else {
+                "without review and was not delivered"
+            };
             self.judge_notice(
                 &hold.from_ep,
                 &format!(
-                    "relay: your message held for review as {} expired without review and was not delivered",
+                    "relay: your message held for review as {} expired {outcome}",
                     hold.id
                 ),
             )
-            .await?;
+            .await;
         }
         Ok(())
     }
@@ -946,15 +981,20 @@ impl Hub {
             local.initialize().await?;
             local.topic_fanout = None;
             let result = local.hold_release(&id, redacted, &by).await?;
-            local.surface().await?;
+            if local.surface().await.is_err() {
+                tracing::warn!("activity after hold release unavailable");
+            }
             Ok::<_, Error>((result, local.topic_fanout.take()))
         })
         .await
         .map_err(|_| Error::new("unavailable", "hold release interrupted").wire())?;
         match result {
             Ok((result, Some(mut fanout))) => {
-                fanout.result = result;
-                self.fanout(&hub, fanout).await.map_err(|e| e.wire())
+                fanout.result = result.clone();
+                Ok(self.fanout(&hub, fanout).await.unwrap_or_else(|_| {
+                    tracing::warn!("a released publish did not settle its contact deliveries");
+                    result
+                }))
             }
             Ok((result, None)) => Ok(result),
             Err(e) => Err(e.wire()),

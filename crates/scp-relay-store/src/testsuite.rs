@@ -2312,6 +2312,7 @@ async fn credential_counts_suite(s: Arc<dyn RelayStore>) {
 }
 
 async fn judge_suite(s: Arc<dyn RelayStore>) {
+    assert!(s.atomic_hold_release());
     assert!(!s.judge_enabled("a").await.unwrap());
     s.set_judge_enabled("a", true, 5).await.unwrap();
     assert!(s.judge_enabled("a").await.unwrap());
@@ -2365,7 +2366,10 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     claimed.state = "releasing".into();
     assert!(s.update_hold("a", claimed.clone(), "held").await.unwrap());
     assert!(!s.update_hold("a", claimed.clone(), "held").await.unwrap());
-    assert_eq!(s.due_holds("a", 1000).await.unwrap().len(), 1);
+    assert!(s.hold_accounts(109).await.unwrap().is_empty());
+    assert_eq!(s.hold_accounts(110).await.unwrap()[0].id, "a");
+    assert_eq!(s.due_holds("a", 110).await.unwrap(), vec![claimed.clone()]);
+    assert_eq!(s.due_holds("a", 1000).await.unwrap().len(), 2);
     let mut reviewed = held("h2", 20);
     reviewed.review = Some("{\"action\":\"refuse\"}".into());
     assert!(s.update_hold("a", reviewed, "held").await.unwrap());
@@ -2407,6 +2411,66 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     assert!(s.hold("a", "h1").await.unwrap().is_none());
     assert!(s.hold("a", "h2").await.unwrap().is_some());
     assert!(s.judge_sent("a", "ep1", "c1", 0).await.unwrap().is_none());
+    let release = |at| {
+        let mut h = held("h2", 20);
+        h.state = "released".into();
+        h.by = Some("owner".into());
+        h.resolved_at = Some(at);
+        h.params = r#"{"bytes":1}"#.into();
+        HubWrite {
+            release: Some(Box::new(HoldRelease {
+                hold: h,
+                fingerprint: "digest".into(),
+                result: Some(serde_json::json!({"deliveries":[{}]})),
+            })),
+            ..HubWrite::default()
+        }
+    };
+    let mail = |id| Message {
+        from_ep: "ep1".into(),
+        ..message(id)
+    };
+    let delivery = NewDelivery {
+        endpoint: "recipient".into(),
+        expires_at: 120,
+        state: "{}".into(),
+    };
+    assert!(matches!(
+        s.route_message(
+            "a",
+            mail("late"),
+            vec![delivery.clone()],
+            None,
+            release(120)
+        )
+        .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(s.message("a", "late").await.unwrap().is_none());
+    assert_eq!(s.hold("a", "h2").await.unwrap().unwrap().state, "held");
+    let routed = s
+        .route_message(
+            "a",
+            mail("released"),
+            vec![delivery.clone()],
+            None,
+            release(119),
+        )
+        .await
+        .unwrap();
+    let released = s.hold("a", "h2").await.unwrap().unwrap();
+    assert_eq!(released.state, "released");
+    assert!(released.review.is_none());
+    let (digest, result) = s.judge_sent("a", "ep1", "c-h2", 0).await.unwrap().unwrap();
+    assert_eq!(digest, "digest");
+    let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["deliveries"][0]["seq"], routed[0].seq);
+    assert!(matches!(
+        s.route_message("a", mail("again"), vec![delivery], None, release(119))
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(s.message("a", "again").await.unwrap().is_none());
     s.hub_write(
         "a",
         HubWrite {
