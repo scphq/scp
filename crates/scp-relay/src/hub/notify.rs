@@ -687,6 +687,15 @@ pub(super) async fn revoke_tokens(
 }
 impl AccountHub {
     pub(super) async fn delivery_value(&self, d: &Delivery, inbox: bool) -> Result<Value> {
+        self.delivery_with_rows(d, inbox, &self.all_endpoints().await?)
+            .await
+    }
+    pub(super) async fn delivery_with_rows(
+        &self,
+        d: &Delivery,
+        inbox: bool,
+        endpoints: &[Endpoint],
+    ) -> Result<Value> {
         let message = self
             .store
             .message(&self.account_id, &d.message_id)
@@ -694,8 +703,7 @@ impl AccountHub {
             .ok_or_else(|| Error::new("not_found", "message expired"))?;
         let value: Value = serde_json::from_str(&message.envelope)
             .map_err(|_| Error::new("unavailable", "invalid stored message"))?;
-        let endpoints = self.all_endpoints().await?;
-        Ok(self.render_delivery(value, &message.from_ep, d, &endpoints, inbox))
+        Ok(self.render_delivery(value, &message.from_ep, d, endpoints, inbox))
     }
     fn render_delivery(
         &self,
@@ -738,7 +746,6 @@ impl AccountHub {
         deliveries: &[Delivery],
         wait: bool,
     ) -> Result<usize> {
-        let endpoints = self.endpoints().await?;
         let everyone = self.all_endpoints().await?;
         let mut messages: HashMap<String, (Value, String)> = HashMap::new();
         for d in deliveries {
@@ -753,9 +760,13 @@ impl AccountHub {
                 messages.insert(d.message_id.clone(), (value, message.from_ep));
             }
         }
-        let by_id: HashMap<&str, &Endpoint> =
-            endpoints.iter().map(|e| (e.id.as_str(), e)).collect();
+        let by_id: HashMap<&str, &Endpoint> = everyone
+            .iter()
+            .filter(|e| !retired(e))
+            .map(|e| (e.id.as_str(), e))
+            .collect();
         let mut batches: HashMap<String, (super::SocketHandle, Vec<String>)> = HashMap::new();
+        let mut access = obj::MailAccess::default();
         let mut machines = None;
         let mut serves: HashMap<String, bool> = HashMap::new();
         let mut changed_claims = HashMap::new();
@@ -765,11 +776,14 @@ impl AccountHub {
                 continue;
             };
             let (value, from_ep) = &messages[&d.message_id];
+            if !access.can_receive(self, &e.id, value).await? {
+                continue;
+            }
             if !value["obj"].is_null() && !e.machine.is_empty() {
-                if machines.is_none() {
+                if machines.is_none() && access.machines().is_none() {
                     machines = Some(self.store.machines(&self.account_id).await?);
                 }
-                let known = machines.as_deref().unwrap_or_default();
+                let known = access.machines().or(machines.as_deref()).unwrap_or_default();
                 if !serves.contains_key(&e.machine) {
                     serves.insert(
                         e.machine.clone(),

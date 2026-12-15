@@ -315,6 +315,109 @@ pub(super) struct ObjHome {
     pub pause: Arc<super::obj_tests::StatementPause>,
 }
 
+/// One delivery batch or replay page. Ordinary mail needs no objectives store or directory.
+#[derive(Default)]
+pub(super) struct MailAccess {
+    context: tokio::sync::OnceCell<Option<(Arc<ObjHome>, ReadView)>>,
+    spaces: HashMap<String, Option<String>>,
+    visible: HashMap<(String, String), bool>,
+}
+
+impl MailAccess {
+    pub(super) fn machines(&self) -> Option<&[Machine]> {
+        let (_, view) = self.context.get()?.as_ref()?;
+        Some(&view.directory.machines)
+    }
+
+    async fn caller(
+        hub: &AccountHub,
+        home: &ObjHome,
+        view: &ReadView,
+        recipient: &str,
+    ) -> Option<ObjCaller> {
+        let endpoint = view.rows.iter().find(|e| e.id == recipient && !retired(e))?;
+        let machine = view
+            .directory
+            .machines
+            .iter()
+            .find(|m| m.name == endpoint.machine)?;
+        let member = hub.obj_member(&machine.actor_id, Some(view)).await.ok()?;
+        if endpoint.kind != "human" {
+            return Some(ObjCaller {
+                principal: endpoint.id.clone(),
+                kind: ObjCallerKind::Agent,
+                steward: false,
+                read_only: true,
+            });
+        }
+        if let Some(member) = member {
+            return Some(dash_caller(
+                &format!("mb_{}", member.id),
+                Some(role_name(member.role)),
+            ));
+        }
+        let member = home.host.member("mb_0").await?;
+        Some(dash_caller(&member.id, member.role.as_deref()))
+    }
+
+    pub(super) async fn can_receive(
+        &mut self,
+        hub: &AccountHub,
+        recipient: &str,
+        message: &Value,
+    ) -> Result<bool> {
+        let tag = &message["obj"];
+        if !hub.obj_served() || !string(tag, "chat").is_empty() {
+            return Ok(true);
+        }
+        // Replies on an item's thread need not carry the tag.
+        let Some(item) = tag["item"]
+            .as_str()
+            .or_else(|| string(message, "thread").strip_prefix("obj:"))
+            .filter(|id| !id.is_empty())
+        else {
+            return Ok(tag.is_null());
+        };
+        let Some((home, view)) = self.context.get_or_try_init(|| hub.mail_context()).await? else {
+            return Ok(tag.is_null());
+        };
+        let engine = &home.engine;
+        if !self.spaces.contains_key(item) {
+            let space = sql::one(
+                engine.sql(),
+                "SELECT space FROM obj_items WHERE id = ?",
+                &sql_args![item],
+            )
+            .await
+            .map_err(relay_error)?
+            .map(|row| row.str("space"))
+            .transpose()
+            .map_err(relay_error)?;
+            self.spaces.insert(item.to_owned(), space);
+        }
+        let Some(space) = &self.spaces[item] else {
+            return Ok(tag.is_null());
+        };
+        let key = (recipient.to_owned(), space.clone());
+        if let Some(visible) = self.visible.get(&key) {
+            return Ok(*visible);
+        }
+        let Some(caller) = Self::caller(hub, home, view, recipient).await else {
+            return Ok(false);
+        };
+        let visible = engine
+            .exclusive(
+                false,
+                Box::pin(async { engine.sees(&caller, space).await.map(Value::from) }),
+            )
+            .await
+            .map_err(relay_error)?
+            == true;
+        self.visible.insert(key, visible);
+        Ok(visible)
+    }
+}
+
 /// Judge rounds share a request key. Reads and waits follow the originating connection, if any.
 pub(super) struct Request<'a> {
     pub key: &'a str,
@@ -1003,6 +1106,12 @@ impl AccountHub {
         if let Some(home) = &self.obj {
             return Ok(home.clone());
         }
+        let home = self.open_obj_home().await?;
+        self.obj = Some(home.clone());
+        Ok(home)
+    }
+
+    async fn open_obj_home(&self) -> Result<Arc<ObjHome>> {
         let sql = self
             .obj_stores
             .open(&self.account_id)
@@ -1063,14 +1172,12 @@ impl AccountHub {
         ] {
             sql.all(&statement, &[]).await.map_err(relay_error)?;
         }
-        let home = Arc::new(ObjHome {
+        Ok(Arc::new(ObjHome {
             engine,
             host,
             #[cfg(test)]
             pause,
-        });
-        self.obj = Some(home.clone());
-        Ok(home)
+        }))
     }
 
     /// Whether the account keeps objectives spaces, which are its records and never idle.
@@ -1199,6 +1306,25 @@ impl AccountHub {
             machines: self.store.machines(&self.account_id).await?,
         };
         Ok(home.host.refresh_view(rows, directory))
+    }
+
+    /// Replay and wake scans can precede the first objectives call after a restart.
+    async fn mail_context(&self) -> Result<Option<(Arc<ObjHome>, ReadView)>> {
+        let home = if let Some(home) = &self.obj {
+            home.clone()
+        } else {
+            if !self
+                .obj_stores
+                .exists(&self.account_id)
+                .await
+                .map_err(relay_error)?
+            {
+                return Ok(None);
+            }
+            Box::pin(self.open_obj_home()).await?
+        };
+        let view = self.obj_view(&home, self.all_endpoints().await?).await?;
+        Ok(Some((home, view)))
     }
 
     /// Admission and the snapshot use the same endpoint, member and binding rows.

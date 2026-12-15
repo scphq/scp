@@ -611,6 +611,67 @@ async fn objectives_adoption_on_first_mirror_after_leave() {
     check_adoption("leave").await;
 }
 
+async fn mail_space(hub: &Hub, g: &Grant, access: &str) -> String {
+    let hello = json!({"protocol":"scp/1","machine":"source","human":true,"tty":true});
+    let (account, owner, _rx) = session(hub, g, hello).await;
+    hub.execute(
+        &account,
+        &owner,
+        "obj_space_create",
+        &json!({"slug":"work","key":"WORK","access":access}),
+    )
+    .await
+    .unwrap();
+    owner
+}
+
+#[tokio::test]
+async fn objectives_replay_holds_hidden_mail_until_access_returns() {
+    let (hub, g) = fixture().await;
+    let hello = json!({"protocol":"scp/1","machine":"desk","claim":{"handle":"lead"}});
+    let (account, direct, _rx) = session(&hub, &g, hello).await;
+    let principal = format!("{}/desk/lead", g.account);
+    let owner = mail_space(&hub, &g, "private").await;
+    let call = async |socket: &str, method: &str, p: Value| {
+        hub.execute(&account, socket, method, &p).await.unwrap()
+    };
+    let grant = json!({"space":"work","principal":principal,"role":"member"});
+    call(&owner, "obj_space_member", grant.clone()).await;
+    call(
+        &owner,
+        "obj_create",
+        json!({"space":"work","kind":"issue","title":"Private","agent":principal}),
+    )
+    .await;
+    let id = call(&direct, "inbox", json!({})).await["messages"][0]["id"].clone();
+    assert!(id.is_string());
+    call(
+        &owner,
+        "obj_space_member",
+        json!({"space":"work","principal":principal,"remove":true}),
+    )
+    .await;
+    assert_eq!(call(&direct, "inbox", json!({})).await["messages"], json!([]));
+    let peek = call(&direct, "message", json!({"id":id})).await;
+    assert_eq!(peek, json!({"message":null}));
+    let plain = call(
+        &owner,
+        "send",
+        json!({"to":"desk/lead","thread":"obj:planning","body":"plain"}),
+    )
+    .await;
+    let page = call(&direct, "inbox", json!({"limit":1})).await;
+    assert_eq!(page["messages"][0]["id"], plain["id"]);
+    call(&direct, "ack", json!({"seqs":[page["next"]]})).await;
+    account.lock().await.closed(&direct, false).await;
+    let hello = json!({"protocol":"scp/1","machine":"desk","bridge":true,"objectives":true});
+    let (_, bridge, _rx) = session(&hub, &g, hello).await;
+    let replay = async || call(&bridge, "subscribe", json!({"after":0})).await;
+    assert_eq!(replay().await["replayed"], 0);
+    call(&owner, "obj_space_member", grant).await;
+    assert_eq!(replay().await["replayed"], 1);
+}
+
 async fn check_adoption(path: &str) {
     for controller in ["changed", "same", "legacy", "unknown"] {
         let (hub, g) = fixture().await;
@@ -633,22 +694,37 @@ async fn check_adoption(path: &str) {
             store.remove_endpoint(a, &endpoint.id).await.unwrap();
             store.put_endpoint(a, endpoint.clone()).await.unwrap();
         }
+        let owner = mail_space(&hub, &g, "org_read").await;
+        let item = hub
+            .execute(
+                &account,
+                &owner,
+                "obj_create",
+                &json!({"space":"work","kind":"issue","title":"Work"}),
+            )
+            .await
+            .unwrap();
         let now = crate::now_ms();
         for (id, kind) in [
             ("assigned", "status"),
             ("asked", "request"),
             ("plain", "message"),
         ] {
-            let mut envelope = json!({"id":id,"kind":kind,"to":"desk/lead"});
+            let thread = if id == "plain" {
+                "plain".to_owned()
+            } else {
+                format!("obj:{}", item["id"].as_str().unwrap())
+            };
+            let mut envelope = json!({"id":id,"kind":kind,"to":"desk/lead","thread":thread});
             if id != "plain" {
-                envelope["obj"] = json!({"item":"item","space":"work","type":id});
+                envelope["obj"] = json!({"item":item["id"],"space":"work","type":id});
             }
             store
                 .store_message(
                     a,
                     scp_relay_store::Message {
                         id: id.into(),
-                        thread: "obj:item".into(),
+                        thread,
                         reply_to: None,
                         kind: kind.into(),
                         from_ep: "sender".into(),
