@@ -74,8 +74,12 @@ impl MailHolder {
             },
             Some(m) => Some(m.actor_id.clone()),
         };
-        Ok(Self {
-            endpoint: row.id.clone(),
+        Ok(Self::from_binding(&row.id, machine, member))
+    }
+
+    pub fn from_binding(endpoint: &str, machine: Option<&Machine>, member: Option<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
             member,
             binding: machine.and_then(|m| m.binding.clone()),
             binding_key: machine.map(|m| {
@@ -83,7 +87,7 @@ impl MailHolder {
                 crate::hash(&key.to_string())
             }),
             unbound: machine.is_none(),
-        })
+        }
     }
 
     pub fn matches(&self, current: &Self) -> bool {

@@ -472,6 +472,7 @@ impl AccountHub {
         let thread = validation::new_id("thr_");
         let expiry = now + 604800000;
         let envelope = json!({"id":id,"thread":thread,"reply_to":null,"kind":"status","from":{"address":format!("{}/relay",self.account_name()),"user":self.account_name(),"endpoint":"system","auth":"account","claims":{"harness":null,"model":null}},"to":recipients.iter().map(|e|self.address(e)).collect::<Vec<_>>().join(","),"body":{"text":body,"mime":"text/markdown"},"data_class":"public","attachments":[],"hop":0,"created_at":iso(now),"expires_at":iso(expiry)});
+        let release = changes.release.is_some();
         let deliveries = self
             .store
             .route_message(
@@ -499,8 +500,12 @@ impl AccountHub {
                 changes,
             )
             .await?;
-        self.push(&deliveries).await?;
-        Ok(())
+        let pushed = self.push(&deliveries).await;
+        if release && pushed.is_err() {
+            tracing::warn!("hold notice queued but live push failed");
+            return Ok(());
+        }
+        pushed
     }
 }
 

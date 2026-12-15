@@ -514,6 +514,51 @@ impl Database {
 }
 const KEEP_JUDGED: &str = "INSERT INTO judge_sent(account_id,from_ep,client_id,fingerprint,result,created_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id,from_ep,client_id) DO UPDATE SET fingerprint=excluded.fingerprint,result=excluded.result,created_at=excluded.created_at";
 
+const OBJECTIVE_RECIPIENT: &str = "SELECT e.machine,e.handle,e.fields,e.claim_member,e.created_at,
+       m.payload AS binding,t.at AS revoked,h.payload AS holder_at,b.payload AS binding_at
+FROM endpoints e
+LEFT JOIN machines m ON m.account_id=e.account_id AND m.name=e.machine
+LEFT JOIN machine_tombstones t ON t.account_id=e.account_id AND t.name=e.machine
+LEFT JOIN hub_state h ON h.account_id=e.account_id AND h.key='obj_holder:' || e.id
+LEFT JOIN hub_state b ON b.account_id=e.account_id AND b.key='obj_binding:' || e.machine
+WHERE e.account_id=$1 AND e.id=$2";
+
+fn objective_recipient(endpoint: &str, rows: &[DataRow]) -> Result<ObjectiveRecipient> {
+    let mut recipient = ObjectiveRecipient {
+        endpoint: endpoint.into(),
+        address: None,
+        binding: None,
+        member: None,
+        changed_at: None,
+    };
+    let Some(row) = rows.first() else {
+        return Ok(recipient);
+    };
+    recipient.address = Some((row.text("machine")?, row.text("handle")?));
+    let mut at = row.int("created_at")?;
+    if let Some(payload) = row.optional_text("binding")? {
+        let mut machine: Machine = parse(&payload)?;
+        let fields: serde_json::Value = parse(&row.text("fields")?)?;
+        if fields["auth"] != "account"
+            || row.optional_text("claim_member")?.as_ref() == Some(&machine.actor_id)
+        {
+            recipient.member = Some(machine.actor_id.clone());
+        }
+        at = at.max(machine.created_at);
+        machine.last_seen = None;
+        recipient.binding = Some(machine);
+    } else if let Some(revoked) = row.optional_int("revoked")? {
+        at = at.max(revoked);
+    }
+    for key in ["holder_at", "binding_at"] {
+        if let Some(value) = row.optional_text(key)? {
+            at = at.max(value.parse().unwrap_or(i64::MAX));
+        }
+    }
+    recipient.changed_at = Some(at);
+    Ok(recipient)
+}
+
 fn delivery_sequences(result: &mut serde_json::Value, deliveries: &[Delivery]) {
     if let Some(values) = result
         .get_mut("deliveries")
@@ -1320,16 +1365,29 @@ impl Transaction {
             valid(&e.detail)?;
             self.execute(&format!("INSERT INTO {}(account_id,at,kind,endpoint,reference,detail) VALUES($1,$2,$3,$4,$5,$6)",event_table(log)),args![a,e.at,&e.kind,&e.endpoint,&e.reference,&e.detail]).await?;
         }
+        if let Some(expected) = changes.require_objective_recipient.as_deref() {
+            let rows = self
+                .rows(OBJECTIVE_RECIPIENT, args![a, &expected.endpoint])
+                .await?;
+            if objective_recipient(&expected.endpoint, &rows)? != *expected {
+                return Err(StoreError::Conflict);
+            }
+        }
         if let Some(release) = changes.release {
             let h = &release.hold;
             let at = h.resolved_at.ok_or(StoreError::Conflict)?;
             valid(&h.params)?;
             valid(&h.verdict)?;
+            let state = if changes.require_objective_recipient.is_some() && h.state == "refused" {
+                "refused"
+            } else {
+                "released"
+            };
             let updated = self
                 .execute(
-                    "UPDATE judge_holds SET state='released',params=$4,verdict=$5,reviewed_by=$6,resolved_at=$7,review=NULL
+                    "UPDATE judge_holds SET state=$8,params=$4,verdict=$5,reviewed_by=$6,resolved_at=$7,review=NULL
                      WHERE account_id=$1 AND id=$2 AND from_ep=$3 AND state='held' AND expires_at>$7",
-                    args![a, &h.id, &h.from_ep, &h.params, &h.verdict, &h.by, at],
+                    args![a, &h.id, &h.from_ep, &h.params, &h.verdict, &h.by, at, state],
                 )
                 .await?;
             if updated != 1 {
@@ -2769,6 +2827,13 @@ impl<T: Backend> RelayStore for T {
     }
     fn atomic_hold_release(&self) -> bool {
         true
+    }
+    async fn objective_recipient(&self, a: &str, endpoint: &str) -> Result<ObjectiveRecipient> {
+        let rows = self
+            .db()
+            .rows(OBJECTIVE_RECIPIENT, args![a, endpoint])
+            .await?;
+        objective_recipient(endpoint, &rows)
     }
     async fn put_hold(&self, a: &str, h: Hold) -> Result<()> {
         valid(&h.params)?;

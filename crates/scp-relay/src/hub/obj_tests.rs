@@ -2601,16 +2601,22 @@ fn delivers_of(rx: &mut mpsc::Receiver<String>) -> Vec<Value> {
     out
 }
 
-#[tokio::test]
-async fn legacy_hold_drops_after_a_store_rebind_with_an_empty_inbox() {
-    let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
-    let (hub, g) = fixture_judged(&[], judge).await;
-    let a = account(&hub, &g).await;
-    enlist(&hub, &a, &member("next", Role::Member, false)).await;
+async fn held_ask(
+    hub: &Hub,
+    g: &Grant,
+    legacy: bool,
+) -> (
+    Endpoint,
+    Endpoint,
+    scp_relay_store::Machine,
+    scp_relay_store::Hold,
+) {
+    let a = account(hub, g).await;
+    enlist(hub, &a, &member("next", Role::Member, false)).await;
     let store = &hub.store;
     let now = crate::now_ms();
     let sender = human_row(now - 2);
-    let mut machine = scp_relay_store::Machine {
+    let machine = scp_relay_store::Machine {
         name: "desk".into(),
         token_id: g.token_id.clone(),
         actor_id: g.actor_id.clone(),
@@ -2636,19 +2642,34 @@ async fn legacy_hold_drops_after_a_store_rebind_with_an_empty_inbox() {
         ..HubWrite::default()
     };
     store.hub_write(&a.id, setup).await.unwrap();
-    let local = hub.account(&g).await;
+    let local = hub.account(g).await;
     let home = local.lock().await.obj_home().await.unwrap();
     let ask = json!({"comment":"k1","to":to.id,"via":null,"obj":{"type":"asked","item":"item"}});
     home.host
         .set_state("hold:h1", Some(&ask.to_string()))
         .await
         .unwrap();
+    let mut params = json!({"to":"desk/agent","kind":"request","body":"question"});
+    let mut origin = json!({"machine":"","tty":true});
+    if !legacy {
+        let holder = obj_host::MailHolder::read(
+            Some(store.as_ref()),
+            &a.id,
+            &to,
+            std::slice::from_ref(&machine),
+        )
+        .await
+        .unwrap();
+        origin["obj_holder"] = json!(holder);
+        origin["obj_tag"] = json!([null, ask["obj"]]);
+        params["client_id"] = json!("c1");
+    }
     let hold = scp_relay_store::Hold {
         id: "h1".into(),
         from_ep: sender.id.clone(),
-        client_id: None,
-        params: json!({"to":"desk/agent","kind":"request","body":"question"}).to_string(),
-        origin: json!({"machine":"","tty":true}).to_string(),
+        client_id: params["client_id"].as_str().map(str::to_owned),
+        params: params.to_string(),
+        origin: origin.to_string(),
         verdict: json!({"verdict":"hold","categories":["private"],"to":["desk/agent"]}).to_string(),
         created_at: now - 1,
         expires_at: now + 60_000,
@@ -2657,19 +2678,160 @@ async fn legacy_hold_drops_after_a_store_rebind_with_an_empty_inbox() {
         resolved_at: None,
         review: None,
     };
-    store.put_hold(&a.id, hold).await.unwrap();
+    store.put_hold(&a.id, hold.clone()).await.unwrap();
     assert!(store.deliveries(&a.id, &to.id, 0).await.unwrap().is_empty());
+    (sender, to, machine, hold)
+}
+
+async fn rebind_ask(hub: &Hub, g: &Grant, mut machine: scp_relay_store::Machine) {
     machine.actor_id = "next".into();
     machine.binding = Some("replacement".into());
-    machine.last_seen = Some(now);
-    store.put_machine(&a.id, machine).await.unwrap();
+    machine.last_seen = Some(crate::now_ms());
+    hub.store.put_machine(&g.user_id, machine).await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_hold_drops_after_a_store_rebind_with_an_empty_inbox() {
+    let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+    let (hub, g) = fixture_judged(&[], judge).await;
+    let a = account(&hub, &g).await;
+    let (sender, to, machine, _) = held_ask(&hub, &g, true).await;
+    rebind_ask(&hub, &g, machine).await;
 
     let error = hub.judge_release(&a, "h1", false, "owner").await.unwrap_err();
     assert_eq!(error, obj::recipient_changed().wire());
-    let hold = store.hold(&a.id, "h1").await.unwrap().unwrap();
+    let hold = hub.store.hold(&a.id, "h1").await.unwrap().unwrap();
     assert_eq!(hold.state, "refused");
+    let home = hub.account(&g).await.lock().await.obj_home().await.unwrap();
     assert_eq!(home.host.state("hold:h1").await.unwrap(), None);
     assert_carry_drop(&hub, &g, &sender, &to, "h1").await;
+}
+
+#[tokio::test]
+async fn carry_drop_survives_a_lost_release_response_and_keyed_retries_with_judging_off() {
+    let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+    let (hub, g) = fixture_judged(&[], judge).await;
+    let a = account(&hub, &g).await;
+    let (sender, to, machine, hold) = held_ask(&hub, &g, false).await;
+    rebind_ask(&hub, &g, machine).await;
+    let _ = hub.judge_release(&a, &hold.id, false, "owner").await;
+    let hub = hub.rebuilt(None);
+    let again = hub.judge_release(&a, &hold.id, false, "owner").await;
+    assert_eq!(again.unwrap_err()["data"]["code"], "not_found");
+    let saved = hub.store.hold(&a.id, &hold.id).await.unwrap().unwrap();
+    assert_eq!(saved.state, "refused");
+    assert!(saved.review.is_none());
+    assert!(!saved.params.contains("question"));
+    let local = hub.account(&g).await;
+    let mut local = local.lock().await;
+    assert!(!local.judging().await.unwrap());
+    let conn = Connection {
+        tty: true,
+        ..Connection::default()
+    };
+    let mut params: Value = serde_json::from_str(&hold.params).unwrap();
+    let retry = local.judged_send(&conn, &sender.id, &params, 0).await;
+    assert_eq!(retry.unwrap_err().wire(), obj::recipient_changed().wire());
+    params["body"] = json!("another question");
+    let changed = local.judged_send(&conn, &sender.id, &params, 0).await;
+    assert_eq!(changed.unwrap_err().code, "invalid_params");
+    assert_carry_drop(&hub, &g, &sender, &to, &hold.id).await;
+}
+
+#[tokio::test]
+async fn carry_drop_rolls_back_if_the_sender_notice_fails() {
+    failed_carry_drop("INSERT ON messages WHEN NEW.from_ep='system'").await;
+}
+
+#[tokio::test]
+async fn carry_drop_rolls_back_if_the_hold_update_fails() {
+    failed_carry_drop("UPDATE ON judge_holds WHEN NEW.state='refused'").await;
+}
+
+#[tokio::test]
+async fn carry_drop_rolls_back_if_the_retry_write_fails() {
+    failed_carry_drop("INSERT ON judge_sent").await;
+}
+
+async fn carry_store() -> (Arc<Hub>, Grant, sqlx::SqlitePool, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(crate::random("scp-obj-drop-"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let url = format!("sqlite://{}", dir.join("relay.db").display());
+    let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+    let (hub, g) = fixture_at(&url, crate::http::Limits::default(), judge).await;
+    let db = sqlx::SqlitePool::connect(&url).await.unwrap();
+    (hub, g, db, dir)
+}
+
+#[tokio::test]
+async fn carry_drop_rechecks_legacy_evidence_in_the_release_transaction() {
+    let (hub, g, db, dir) = carry_store().await;
+    let a = account(&hub, &g).await;
+    let (sender, to, machine, hold) = held_ask(&hub, &g, true).await;
+    sqlx::query(
+        "CREATE TRIGGER changed AFTER INSERT ON messages WHEN NEW.kind='request'
+         BEGIN UPDATE hub_state SET payload='9223372036854775807'
+         WHERE account_id=NEW.account_id AND key='obj_binding:desk'; END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let failed = hub.judge_release(&a, &hold.id, false, "owner").await;
+    assert_eq!(failed.unwrap_err()["data"]["code"], "unavailable");
+    assert_eq!(hub.store.hold(&a.id, "h1").await.unwrap(), Some(hold));
+    rebind_ask(&hub, &g, machine).await;
+    let retry = hub.judge_release(&a, "h1", false, "owner").await;
+    assert_eq!(retry.unwrap_err(), obj::recipient_changed().wire());
+    assert_carry_drop(&hub, &g, &sender, &to, "h1").await;
+    db.close().await;
+    drop(hub);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn failed_carry_drop(on: &str) {
+    let (hub, g, db, dir) = carry_store().await;
+    let a = account(&hub, &g).await;
+    let (sender, to, machine, hold) = held_ask(&hub, &g, false).await;
+    rebind_ask(&hub, &g, machine).await;
+    sqlx::query(&format!(
+        "CREATE TRIGGER reject_drop BEFORE {on} BEGIN SELECT RAISE(ABORT, 'no drop'); END"
+    ))
+    .execute(&db)
+    .await
+    .unwrap();
+    let failed = hub.judge_release(&a, &hold.id, false, "owner").await;
+    assert_eq!(failed.unwrap_err()["data"]["code"], "unavailable");
+    let store = &hub.store;
+    assert_eq!(store.hold(&a.id, "h1").await.unwrap(), Some(hold));
+    assert!(
+        store
+            .deliveries(&a.id, &sender.id, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .judge_sent(&a.id, &sender.id, "c1", 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let audit = store
+        .events(&a.id, scp_relay_store::EventLog::Audit, 0)
+        .await
+        .unwrap();
+    assert!(!audit.iter().any(|e| e.kind == "objectives_mail_dropped"));
+    sqlx::query("DROP TRIGGER reject_drop")
+        .execute(&db)
+        .await
+        .unwrap();
+    let retry = hub.judge_release(&a, "h1", false, "owner").await;
+    assert_eq!(retry.unwrap_err(), obj::recipient_changed().wire());
+    assert_carry_drop(&hub, &g, &sender, &to, "h1").await;
+    db.close().await;
+    drop(hub);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

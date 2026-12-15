@@ -319,6 +319,20 @@ pub struct HoldRelease {
     pub result: serde_json::Value,
 }
 
+/// Holder evidence for a release. Presence and other activity are irrelevant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectiveRecipient {
+    pub endpoint: String,
+    /// Machine and handle, absent if the endpoint is gone.
+    pub address: Option<(String, String)>,
+    /// The binding with last_seen cleared.
+    pub binding: Option<Machine>,
+    /// Binding member, unknown on a direct claim without a matching recorded member.
+    pub member: Option<String>,
+    /// Latest creation, revocation or recorded holder change for legacy sends.
+    pub changed_at: Option<i64>,
+}
+
 /// Clear a bridge's topics flag. Drop unread topic mail and subscriptions if
 /// the flag was true or the binding checked in `require_bindings` was a client.
 /// Append the event with the machine and counts only if any rows were dropped.
@@ -425,6 +439,9 @@ pub struct HubWrite {
     pub judge_fingerprint: Option<String>,
     /// Release only a still held, unexpired message, or roll back the entire write.
     pub release: Option<Box<HoldRelease>>,
+    /// Require the same holder evidence under the account lock. A refused release
+    /// commits a carry drop and its retry result with the sender's status message.
+    pub require_objective_recipient: Option<Box<ObjectiveRecipient>>,
 }
 
 /// The relay rows used to authorize one bridge grant, including cross-machine ancestors.
@@ -918,6 +935,15 @@ pub trait RelayStore: Send + Sync + 'static {
     /// and any deliveries. By default the relay refuses releases before delivery.
     fn atomic_hold_release(&self) -> bool {
         false
+    }
+    /// Override only if hub_write and route_message check require_objective_recipient
+    /// and honor a refused HoldRelease atomically. Otherwise withhold objectives releases.
+    async fn objective_recipient(
+        &self,
+        _account_id: &str,
+        _endpoint: &str,
+    ) -> Result<ObjectiveRecipient> {
+        Err(StoreError::Backend("objectives release unavailable".into()))
     }
     /// Insert a hold; a repeated id is a conflict.
     async fn put_hold(&self, account_id: &str, hold: Hold) -> Result<()>;

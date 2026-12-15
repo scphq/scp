@@ -13,7 +13,8 @@ use scp_objectives::sql_args;
 use scp_objectives::store::{PostgresObjStore, SqliteObjStore};
 use scp_objectives::types::{ObjCaller, ObjCallerKind};
 use scp_relay_store::{
-    Account, Delivery, Machine, Message as StoredMessage, NewDelivery, PairEvent,
+    Account, Delivery, Machine, Message as StoredMessage, NewDelivery, ObjectiveRecipient,
+    PairEvent,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -317,7 +318,7 @@ pub(super) struct ObjHome {
     pub pause: Arc<super::obj_tests::StatementPause>,
 }
 
-fn carry_drop(endpoint: &str) -> (scp_relay_store::EventLog, scp_relay_store::Event) {
+pub(super) fn carry_drop(endpoint: &str) -> (scp_relay_store::EventLog, scp_relay_store::Event) {
     audit(
         "objectives_mail_dropped",
         Some(endpoint),
@@ -2007,8 +2008,8 @@ impl AccountHub {
         origin: &Value,
         kept: Option<&Value>,
         stored_at: i64,
-    ) -> Result<Option<MailHolder>> {
-        let prior = origin
+    ) -> Result<(ObjectiveRecipient, Option<MailHolder>)> {
+        let prior: Option<MailHolder> = origin
             .get("obj_holder")
             .map(|v| serde_json::from_value(v.clone()))
             .transpose()
@@ -2030,8 +2031,36 @@ impl AccountHub {
             .map_err(relay_error)?
             .flatten();
         }
-        self.obj_recipient(address, target.as_deref(), prior.as_ref(), Some(stored_at))
-            .await
+        let rows = self.all_endpoints().await?;
+        let row = self.resolve(address, "", &rows).ok();
+        let endpoint = prior
+            .as_ref()
+            .map(|h| h.endpoint.as_str())
+            .or(target.as_deref())
+            .or_else(|| row.map(|e| e.id.as_str()))
+            .ok_or_else(|| Error::new("not_found", "no objectives recipient"))?;
+        let expected = self
+            .store
+            .objective_recipient(&self.account_id, endpoint)
+            .await?;
+        let location = rows
+            .iter()
+            .find(|e| e.id == endpoint)
+            .map(|e| (e.machine.clone(), e.handle.clone()));
+        if expected.address != location {
+            return Err(Error::new("unavailable", "objectives recipient moved"));
+        }
+        let current = MailHolder::from_binding(
+            endpoint,
+            expected.binding.as_ref(),
+            expected.member.clone(),
+        );
+        let unchanged = row.is_some_and(|e| e.id == endpoint && !retired(e))
+            && match &prior {
+                Some(before) => before.matches(&current),
+                None => expected.changed_at.is_some_and(|at| at <= stored_at),
+            };
+        Ok((expected, unchanged.then_some(current)))
     }
 
     /// Resolve again after the account lock was released.
@@ -2040,7 +2069,6 @@ impl AccountHub {
         address: &Value,
         target: Option<&str>,
         prior: Option<&MailHolder>,
-        stored_at: Option<i64>,
     ) -> Result<Option<MailHolder>> {
         let rows = self.endpoints().await?;
         let row = self.resolve(address, "", &rows).ok();
@@ -2054,12 +2082,7 @@ impl AccountHub {
             let current =
                 MailHolder::read(Some(self.store.as_ref()), &self.account_id, row, &machines)
                     .await?;
-            let unchanged = match (prior, stored_at) {
-                (Some(before), _) => before.matches(&current),
-                (None, Some(at)) => self.legacy_holder(row, &machines, at).await?,
-                (None, None) => true,
-            };
-            if unchanged {
+            if prior.is_none_or(|before| before.matches(&current)) {
                 return Ok(Some(current));
             }
         }
@@ -2101,7 +2124,6 @@ impl AccountHub {
                 &send["to"],
                 spec["to"].as_str(),
                 origin.obj_holder.as_ref(),
-                None,
             )
             .await?
         } else {
