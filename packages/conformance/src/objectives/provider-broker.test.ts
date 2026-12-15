@@ -837,9 +837,10 @@ for (const [path, lost] of [
 }
 
 for (const engine of (objBrokers ?? "").split(",").filter((name) => name === "rust" || name === "rust-turso")) {
-  const scenario = engine === "rust-turso"
-    ? "a local provider ask stays held after restart"
-    : "a provider ask survives shutdown with a lost registration call and a queued reply";
+  const scenario =
+    engine === "rust-turso"
+      ? "a local provider ask stays held after restart"
+      : "a provider ask survives shutdown with a lost registration call and a queued reply";
   test(`${scenario} (side record without target) [${engine}]`, async () => {
     const provider = startReferenceProvider({ secret: crypto.randomUUID() });
     cleanups.push(() => provider.stop());
