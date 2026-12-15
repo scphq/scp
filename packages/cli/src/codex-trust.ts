@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path"
 import { privateDir, relayDir } from "@scp-dev/broker"
 import { CLI_NAME } from "@scp-dev/core"
 import { parse, stringify } from "smol-toml"
+import { CODEX_ACTION } from "./codex-hooks"
 import { ours } from "./hooks"
 import { hooksTarget } from "./install"
 import { launcher } from "./launcher"
@@ -49,8 +50,9 @@ function scratchConfig(config: Json, file: string, scratch: string): string {
   const state = object(config.hooks) ? config.hooks.state : undefined
   if (state === undefined) return ""
   if (!object(state)) throw new ProbeError("invalid hooks.state in config.toml")
-  const entries: Json = {}
-  for (const [key, value] of Object.entries(state)) {
+  const entries: Record<string, Json> = {}
+  for (const [raw, value] of Object.entries(state)) {
+    const key = raw.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
     const source = /^(.*):[a-z_]+:\d+:\d+$/.exec(key)?.[1]
     if (!source) continue
     if (source !== file) {
@@ -60,13 +62,14 @@ function scratchConfig(config: Json, file: string, scratch: string): string {
     if (
       !object(value) ||
       (value.enabled !== undefined && typeof value.enabled !== "boolean") ||
-      (value.trusted_hash !== undefined && typeof value.trusted_hash !== "string")
+      (value.trusted_hash !== undefined && typeof value.trusted_hash !== "string") ||
+      (value.trusted_content_hash !== undefined && typeof value.trusted_content_hash !== "string")
     )
       throw new ProbeError("invalid hooks.state in config.toml")
-    entries[scratch + key.slice(file.length)] = {
-      ...(value.enabled !== undefined ? { enabled: value.enabled } : {}),
-      ...(value.trusted_hash !== undefined ? { trusted_hash: value.trusted_hash } : {}),
-    }
+    const slot = scratch + key.slice(file.length)
+    entries[slot] ??= {}
+    if (value.enabled !== undefined) entries[slot].enabled = value.enabled
+    if (value.trusted_hash !== undefined) entries[slot].trusted_hash = value.trusted_hash
   }
   return stringify({ hooks: { state: entries } })
 }
@@ -247,7 +250,7 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached }: 
   }
 }
 
-export async function codexTrustLines(options: Options): Promise<string[]> {
+export async function codexTrustLines(options: Options, reviewShown = false): Promise<string[]> {
   const result = await codexHookTrust(options)
   const lines: string[] = []
   if (result.disabled) lines.push("! Codex hooks are disabled by features.hooks = false in config.toml.")
@@ -259,30 +262,31 @@ export async function codexTrustLines(options: Options): Promise<string[]> {
   const disabled = events("disabled")
   if (disabled) lines.push(`! Codex has disabled the ${CLI_NAME} hooks for ${disabled} in ${options.file}.`)
   const skipped = events("modified", "untrusted")
-  if (skipped)
-    lines.push(
-      `! Codex is skipping the ${CLI_NAME} hooks for ${skipped} in ${options.file}: they are not trusted.`,
-      `Run \`codex\` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the ${CLI_NAME} hooks in /hooks).`,
-    )
+  if (skipped) {
+    lines.push(`! Codex is skipping the ${CLI_NAME} hooks for ${skipped} in ${options.file}: they are not trusted.`)
+    if (!reviewShown) lines.push(CODEX_ACTION)
+  }
   return lines
 }
 
 export async function setupWithTrust(options: SetupOptions, deps: SetupDeps): Promise<number> {
   const following: string[] = []
   let check: Options | undefined
+  let reviewShown = false
   const code = relaySetup(options, {
     ...deps,
     out: (line) => (check ? following.push(line) : deps.out(line)),
-    checkCodex(bin, target) {
+    checkCodex(bin, target, review) {
+      reviewShown = review
       check = { env: deps.env, file: target.file, bin, prefixes: launcherPrefixes(target.launch) }
     },
   })
-  if (check) for (const line of await codexTrustLines(check)) deps.out(line)
+  if (check) for (const line of await codexTrustLines(check, reviewShown)) deps.out(line)
   for (const line of following) deps.out(line)
   return code
 }
 
-export async function installedCodexTrust(env: NodeJS.ProcessEnv, cwd: string, cached: boolean): Promise<string[]> {
+export async function installedCodexTrust(env: NodeJS.ProcessEnv, cwd: string, cached: boolean, reviewShown = false): Promise<string[]> {
   const file = hooksTarget("codex", "user", env, cwd)
   if (!existsSync(file)) return []
   const which = (name: string) => whichOnPath(name, env)
@@ -290,5 +294,5 @@ export async function installedCodexTrust(env: NodeJS.ProcessEnv, cwd: string, c
   if (!bin) return []
   const swarm = which(CLI_NAME)
   const prefixes = swarm ? launcherPrefixes({ launcher: launcher(swarm, env, which).argv }) : []
-  return codexTrustLines({ env, file, bin, cached, prefixes })
+  return codexTrustLines({ env, file, bin, cached, prefixes }, reviewShown)
 }

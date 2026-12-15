@@ -1703,11 +1703,13 @@ describe("Codex hook slots", () => {
     expect(dry).toContain("SessionStart: new -> 0:0")
     const { text, code } = setup(f, options)
     expect(code).toBe(0)
-    for (const line of [warning, action]) {
-      expect(dry.split(line)).toHaveLength(2)
-      expect(text.split(line)).toHaveLength(3)
-      expect(text.lastIndexOf(line)).toBeGreaterThan(text.indexOf("codex hooks: done"))
+    for (const output of [dry, text]) {
+      expect(output).toContain(`${warning}\n      ${action}`)
+      expect(output.split(action)).toHaveLength(2)
     }
+    expect(dry.split(warning)).toHaveLength(2)
+    expect(text.split(warning)).toHaveLength(3)
+    expect(text.lastIndexOf(warning)).toBeGreaterThan(text.indexOf("codex hooks: done"))
   })
 
   for (const [name, before, reason] of [

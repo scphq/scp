@@ -66,6 +66,7 @@ pub struct Plan {
     pub lines: Vec<(&'static str, Line)>,
     pub problems: usize,
     pub warnings: HashSet<&'static str>,
+    pub codex_review: bool,
     pub from_up: bool,
     pub agy_removals: Vec<String>,
     pub hooks: HashMap<&'static str, HookTarget>,
@@ -1263,6 +1264,7 @@ fn plan_codex_hooks(plan: &mut Plan, file: &str, ctx: &Ctx, action: CodexAction)
     let mut lines = vec![head];
     lines.extend(details);
     lines.extend(report.review.iter().cloned());
+    plan.codex_review = !report.review.is_empty();
     let file = file.to_owned();
     let now_s = ctx.now_s;
     plan.add(Step {
@@ -1270,7 +1272,7 @@ fn plan_codex_hooks(plan: &mut Plan, file: &str, ctx: &Ctx, action: CodexAction)
         label: "hooks",
         file: file.clone(),
         plan: lines,
-        after_write: report.review,
+        after_write: report.review.into_iter().take(1).collect(),
         apply: Box::new(move || {
             snapshot.check(&file, &resolved(&file)?, "setup")?;
             match &report.replacement {

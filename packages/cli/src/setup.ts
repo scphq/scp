@@ -125,7 +125,7 @@ export interface SetupOptions {
 }
 
 export interface SetupDeps {
-  checkCodex?: (bin: string, target: HookTarget) => void
+  checkCodex?: (bin: string, target: HookTarget, reviewShown: boolean) => void
   env: Env
   cwd: string
   out: (line: string) => void
@@ -678,6 +678,7 @@ interface Plan {
   lines: { harness: SetupHarness; text?: string; step?: Step }[]
   problems: number
   warnings: Set<SetupHarness>
+  codexReview?: boolean
   fromUp?: boolean
   agyRemovals?: string[]
   hooks: Map<SetupHarness, HookTarget>
@@ -1273,12 +1274,13 @@ function planCodexHooks(plan: Plan, file: string, ctx: Ctx, action: { blockStop:
       head = `merge the ${CLI_NAME} hooks into ${file}${action.held}`
       if (!hasHooks(harness, file, launch)) manifest = remember({ harness, kind: "hooks", file })
     }
+    plan.codexReview = review.length > 0
     addStep(plan, {
       harness,
       label: "hooks",
       file,
       plan: [head, ...details, ...review],
-      afterWrite: review,
+      afterWrite: review.slice(0, 1),
       apply: () => {
         if (resolved(file) !== target || !codexHooksUnchanged(target, original)) throw new Error(`${file} changed after planning. Rerun ${CLI_NAME} setup`)
         return edit ? writeFile(file, content!, ctx.now, { mode: 0o644 }) : undefined
@@ -1851,7 +1853,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       for (const line of rest) deps.out(`      ${line}`)
     }
     const target = plan.hooks.get(harness)
-    if (!options.write && harness === "codex" && target) deps.checkCodex?.(found.get(harness)!, target)
+    if (!options.write && harness === "codex" && target) deps.checkCodex?.(found.get(harness)!, target, !!plan.codexReview)
     if (options.undo && !mine.length) out("  nothing setup added")
   }
   unresolved += plan.problems
@@ -1952,7 +1954,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
         } else inPlace = desiredHooks(target.kind, target.file, target.blockStop, target.launch) === undefined
       } catch {}
       check(inPlace, `${harness} hooks: ${inPlace ? "in place" : needsReview ? "needs review" : "missing"} in ${target.file}`)
-      if (harness === "codex") deps.checkCodex?.(cli, target)
+      if (harness === "codex") deps.checkCodex?.(cli, target, !!plan.codexReview)
       if (harness === "claude" && inPlace) cacheClaudeVersion(cli, env, runNeutral)
       if (target.kind === "muse" && inPlace) {
         const plugin = verifyMusePlugin(cli, pluginDir(target.file), runNeutral, readFileSync(resolved(target.file), "utf8"))

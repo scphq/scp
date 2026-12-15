@@ -216,21 +216,26 @@ fn codex_trust_is_on_user_install_stdout_and_status_stderr() {
         assert!(result.status.success(), "{}", text(&result.stderr));
         result
     };
-    let install = run(&[
-        "hooks",
-        "install",
-        "--harness",
-        "codex",
-        "--scope",
-        "user",
-        "--write",
-    ]);
+    let user = ["hooks", "install", "--harness", "codex", "--scope", "user"];
+    let install = run(&[&user[..], &["--write"]].concat());
     assert!(install.stderr.is_empty());
     let stdout = text(&install.stdout);
+    let action = stdout.lines().find_map(|s| s.strip_prefix("# Run ")).unwrap();
+    assert_eq!(stdout.matches("Run `codex` interactively").count(), 1);
     let warning = &stdout[stdout.find("! Codex has disabled").unwrap()..];
     assert!(
         warning.contains("! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit")
     );
+    let printed = run(&[&user[..], &["--print"]].concat());
+    let notes = text(&printed.stdout);
+    assert!(notes.contains("\n# ! Codex has disabled"));
+    assert!(notes.contains("\n# ! Codex is skipping"));
+    assert!(notes.contains("\n# Run `codex` interactively"));
+    assert_eq!(notes.matches("Run `codex` interactively").count(), 1);
+    let change = run(&[&user[..], &["--push-wait", "0"]].concat());
+    let notes = text(&change.stdout);
+    assert!(notes.contains("# --write: Codex will skip"));
+    assert_eq!(notes.matches("Run `codex` interactively").count(), 1);
     let project = run(&["hooks", "install", "--harness", "codex", "--print"]);
     assert!(!text(&project.stdout).contains("! Codex"));
     assert!(!root.join("r/codex-trust.json").exists());
@@ -269,11 +274,11 @@ fn codex_trust_is_on_user_install_stdout_and_status_stderr() {
             snapshot,
             json!({"endpoints":[],"mcp":{"mode":"all","mounts":[]}})
         );
-        assert_eq!(text(&status.stderr), warning);
+        assert_eq!(text(&status.stderr), format!("{warning}Run {action}\n"));
     }
     server.join().unwrap();
     let starts = fs::read_to_string(root.join("starts")).unwrap();
-    assert_eq!(starts.lines().count(), 2);
+    assert_eq!(starts.lines().count(), 4);
 }
 
 #[test]

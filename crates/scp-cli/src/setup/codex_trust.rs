@@ -94,8 +94,9 @@ fn scratch_config(config: &Json, file: &str, scratch: &str) -> Probe<String> {
         return Err(INVALID);
     }
     let slot = Regex::new(r"^(.+):[a-z_]+:[0-9]+:[0-9]+$").unwrap();
-    let mut entries = json!({});
+    let mut entries = serde_json::Map::new();
     for (key, value) in state.entries() {
+        let key = key.trim();
         let Some(parts) = slot.captures(key) else {
             continue;
         };
@@ -109,16 +110,18 @@ fn scratch_config(config: &Json, file: &str, scratch: &str) -> Probe<String> {
         if !is_object(value)
             || !matches!(value.get("enabled"), None | Some(Json::Bool(_)))
             || !matches!(value.get("trusted_hash"), None | Some(Json::Str(_)))
+            || !matches!(value.get("trusted_content_hash"), None | Some(Json::Str(_)))
         {
             return Err(INVALID);
         }
-        let mut saved = json!({});
+        let saved = entries
+            .entry(format!("{scratch}{}", &key[file.len()..]))
+            .or_insert_with(|| json!({}));
         for field in ["enabled", "trusted_hash"] {
             if let Some(v) = value.get(field) {
                 saved[field] = v.to_value();
             }
         }
-        entries[format!("{scratch}{}", &key[file.len()..])] = saved;
     }
     toml::to_string(&json!({"hooks": {"state": entries}})).map_err(|_| FAILED)
 }
@@ -467,7 +470,14 @@ fn check(
     Ok(hooks)
 }
 
-fn lines(env: &Env, file: &str, bin: &str, prefixes: &[String], cached: bool) -> Vec<String> {
+fn lines(
+    env: &Env,
+    file: &str,
+    bin: &str,
+    prefixes: &[String],
+    cached: bool,
+    review_shown: bool,
+) -> Vec<String> {
     let mut disabled = false;
     let result = check(env, file, bin, prefixes, cached, &mut disabled);
     let mut lines = Vec::new();
@@ -506,21 +516,32 @@ fn lines(env: &Env, file: &str, bin: &str, prefixes: &[String], cached: bool) ->
         lines.push(format!(
             "! Codex is skipping the {CLI_NAME} hooks for {skipped} in {file}: they are not trusted."
         ));
-        lines.push(format!(
-            "Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the {CLI_NAME} hooks in /hooks)."
-        ));
+        if !review_shown {
+            lines.push(super::codex_hooks::review_action());
+        }
     }
     lines
 }
 
-pub(super) fn setup(env: &Env, bin: &str, target: &super::plan::HookTarget, out: &dyn Fn(&str)) {
+pub(super) fn setup(
+    env: &Env,
+    bin: &str,
+    target: &super::plan::HookTarget,
+    review_shown: bool,
+    out: &dyn Fn(&str),
+) {
     let prefixes = launcher_prefixes(&target.launch);
-    for line in lines(env, &target.file, bin, &prefixes, false) {
+    for line in lines(env, &target.file, bin, &prefixes, false, review_shown) {
         out(&line);
     }
 }
 
-pub(crate) fn installed_lines(env: &Env, cwd: &str, cached: bool) -> Vec<String> {
+pub(crate) fn installed_lines(
+    env: &Env,
+    cwd: &str,
+    cached: bool,
+    review_shown: bool,
+) -> Vec<String> {
     let file = hooks_target("codex", "user", env, cwd);
     if !exists(&file) {
         return Vec::new();
@@ -534,7 +555,14 @@ pub(crate) fn installed_lines(env: &Env, cwd: &str, cached: bool) -> Vec<String>
         launcher: which(CLI_NAME).map(|path| launcher(&path, env, &which).argv),
         native: None,
     };
-    lines(env, &file, bin, &launcher_prefixes(&launch), cached)
+    lines(
+        env,
+        &file,
+        bin,
+        &launcher_prefixes(&launch),
+        cached,
+        review_shown,
+    )
 }
 
 #[cfg(test)]

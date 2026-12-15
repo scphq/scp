@@ -551,7 +551,7 @@ pub fn relay_setup_with_output(
             && *harness == "codex"
             && let Some(target) = plan.hooks.get(harness)
         {
-            super::codex_trust::setup(&env, &found[harness], target, print);
+            super::codex_trust::setup(&env, &found[harness], target, plan.codex_review, print);
         }
         if options.undo && mine.is_empty() {
             out("  nothing setup added");
@@ -720,7 +720,7 @@ pub fn relay_setup_with_output(
                 &format!("{harness} hooks: {status} in {}", target.file),
             );
             if *harness == "codex" {
-                super::codex_trust::setup(&env, cli, target, print);
+                super::codex_trust::setup(&env, cli, target, plan.codex_review, print);
             }
             if *harness == "claude" && in_place {
                 cache_claude_version(cli, &env, &run_neutral);

@@ -54,9 +54,11 @@ hooks = true
 enabled = true
 [mcp_servers.example]
 command = "omitted"
-[hooks.state."{file}:stop:1:1"]
+[hooks.state."  {file}:stop:1:1"]
 enabled = true
+[hooks.state."{file}:stop:1:1 "]
 trusted_hash = "saved"
+trusted_content_hash = "omitted"
 extra = "omitted"
 [hooks.state."/other/hooks.json:stop:1:1"]
 enabled = false
@@ -116,7 +118,7 @@ impl Fixture {
     }
 
     fn lines(&self, cached: bool) -> Vec<String> {
-        installed_lines(&self.env, &self.root.0, cached)
+        installed_lines(&self.env, &self.root.0, cached, false)
     }
 
     fn assert_clean(&self) {
@@ -233,6 +235,7 @@ fn missing_binary_bad_config_ambiguous_paths_and_foreign_hooks_never_start_codex
         "state = false",
         "state.\"<slot>\".enabled = 1",
         "state.\"<slot>\".trusted_hash = false",
+        "state.\"<slot>\" = { trusted_hash = \"saved\", trusted_content_hash = 42 }",
     ] {
         let state = bad.replace("<slot>", &format!("{}:stop:1:1", f.file));
         fs::write(&f.config, format!("[hooks]\n{state}")).unwrap();
@@ -424,10 +427,10 @@ fn setup_probes_fresh_and_skips_undo_no_hooks_and_undetected_codex() {
         assert_eq!(code, Ok(0));
         output.into_inner().join("\n")
     };
-    assert!(
-        run(false, false)
-            .contains("! Codex is skipping the swarm hooks for Stop, UserPromptSubmit")
-    );
+    let plan = run(false, false);
+    assert!(plan.contains("! Codex is skipping the swarm hooks for Stop, UserPromptSubmit"));
+    assert!(plan.contains("Codex will skip new or changed swarm hooks"));
+    assert_eq!(plan.matches("Run `codex` interactively").count(), 1);
     assert!(!run(true, false).contains("! Codex"));
     assert!(!run(false, true).contains("! Codex"));
     fs::remove_file(&f.bin).unwrap();

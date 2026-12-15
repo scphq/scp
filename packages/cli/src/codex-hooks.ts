@@ -8,10 +8,8 @@ type Entries = ReturnType<typeof hookEntries>
 
 const object = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value)
 
-const REVIEW = [
-  `Codex will skip new or changed ${CLI_NAME} hooks until reviewed.`,
-  `Run \`codex\` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the ${CLI_NAME} hooks in /hooks).`,
-]
+export const CODEX_ACTION = `Run \`codex\` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the ${CLI_NAME} hooks in /hooks).`
+const REVIEW = [`Codex will skip new or changed ${CLI_NAME} hooks until reviewed.`, CODEX_ACTION]
 
 const MATCHERS = new Set([
   "PreToolUse",

@@ -97,6 +97,23 @@ jobs:
       - name: OpenCode end-to-end
         run: bun run test:opencode
 
+      - name: Codex end-to-end (0.159.0)
+        env:
+          SCP_REQUIRE_CODEX_E2E: "1"
+          SCP_TEST_CODEX_VERSION: "0.159.0"
+          SCP_TEST_CODEX_BIN: ${{ github.workspace }}/packages/cli/node_modules/.bin/codex
+        run: bun test packages/cli/src/codex.e2e.test.ts
+
+      - name: Codex end-to-end (0.177.1)
+        env:
+          SCP_REQUIRE_CODEX_E2E: "1"
+          SCP_TEST_CODEX_VERSION: "0.177.1"
+        run: |
+          dir=$(mktemp -d)
+          echo '{}' > "$dir/package.json"
+          bun add --cwd "$dir" --exact "@openai/codex@$SCP_TEST_CODEX_VERSION"
+          SCP_TEST_CODEX_BIN="$dir/node_modules/.bin/codex" bun test packages/cli/src/codex.e2e.test.ts
+
   release:
     needs: [gate, native, verify]
     if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.gate.outputs.versioning == 'true' || needs.gate.outputs.publishing == 'true') && (needs.native.result == 'success' || needs.native.result == 'skipped') && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}

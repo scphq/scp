@@ -483,6 +483,17 @@ pub fn install_hooks(
     now_s: i64,
     out: &mut dyn FnMut(String),
 ) -> Result<(), Fail> {
+    apply_hooks(options, env, cwd, now_s, out).map(|_| ())
+}
+
+/// Returns whether the plan showed the Codex review action.
+fn apply_hooks(
+    options: &InstallOptions,
+    env: &Env,
+    cwd: &str,
+    now_s: i64,
+    out: &mut dyn FnMut(String),
+) -> Result<bool, Fail> {
     if env.get("SCP_TRANSPORT").map(String::as_str) == Some("cloud") {
         return Err(usage(format!(
             "relay hooks report to the local broker, and SCP_TRANSPORT=cloud bypasses it; link the broker instead ({CLI_NAME} cloud enable) and install the hooks without it"
@@ -680,17 +691,17 @@ pub fn install_hooks(
                 "# restart sessions started before this install: harnesses read hooks only at session start".into(),
             );
         }
-        if let Some((_, report)) = &codex {
-            for line in &report.review {
-                out(format!("# {line}"));
-            }
+        if let Some((_, report)) = &codex
+            && let Some(warning) = report.review.first()
+        {
+            out(format!("# {warning}"));
         }
     }
     let wait = options.push_wait.map_or(PUSH_WAIT_DEFAULT_S, |w| w as u32);
     for line in injection_notes(harness, scope, &target, options.block_stop, wait) {
         out(format!("# {line}"));
     }
-    Ok(())
+    Ok(codex.is_some_and(|(_, report)| !report.review.is_empty()))
 }
 
 /// how new relay messages reach each harness, and what it lacks
@@ -793,10 +804,14 @@ pub fn hooks(call: &Call) -> Done {
         push_wait,
     };
     let cwd = safe_cwd();
-    install_hooks(&options, call.env, &cwd, now_s(), &mut |line| out(&line))?;
+    let review_shown = apply_hooks(&options, call.env, &cwd, now_s(), &mut |line| out(&line))?;
     if options.harness.as_deref() == Some("codex") && options.scope.as_deref() == Some("user") {
-        for line in super::codex_trust::installed_lines(call.env, &cwd, false) {
-            out(&line);
+        for line in super::codex_trust::installed_lines(call.env, &cwd, false, review_shown) {
+            if options.write {
+                out(&line);
+            } else {
+                out(&format!("# {line}"));
+            }
         }
     }
     Ok(0)

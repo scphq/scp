@@ -886,7 +886,7 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
     if (positionals[0] !== "install" || positionals.length > 1)
       throw new RelayUsage(`${CLI_NAME} hooks takes install --harness claude|codex|opencode|agy|muse|kimi`)
     if (values.write && values.print) throw new RelayUsage("--print and --write: pick one")
-    const code = (await import("./install")).installHooks({
+    return (await import("./install")).installHooksWithTrust({
       harness: values.harness as string | undefined,
       scope: values.scope as string | undefined,
       write: values.write === true,
@@ -896,10 +896,6 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
       cwd,
       out,
     })
-    if (values.harness === "codex" && values.scope === "user") {
-      for (const line of await (await import("./codex-trust")).installedCodexTrust(process.env, cwd, false)) out(line)
-    }
-    return code
   }
 
   if (verb === "relay") return (await import("./relay")).relayVerb(positionals, values.json === true)

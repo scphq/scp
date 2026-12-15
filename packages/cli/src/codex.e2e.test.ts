@@ -1,15 +1,30 @@
-import { afterEach, expect, spyOn, test } from "bun:test"
-import { type ChildProcess, spawn } from "node:child_process"
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
+import { type ChildProcess, spawn, spawnSync } from "node:child_process"
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { startBroker } from "@scp-dev/broker"
 import { codexHookTrust } from "./codex-trust"
 import { hookEntries } from "./hooks"
-import { codexBinary } from "./test-setup"
+import { codexBinary, codexVersion, requireCodex } from "./test-setup"
 
 const cli = join(import.meta.dir, "cli.ts")
 const bin = codexBinary || join(import.meta.dir, "..", "node_modules", ".bin", "codex")
+const skip = !requireCodex && !existsSync(bin)
+
+function checkBinary() {
+  if (!existsSync(bin)) return `Codex executable not found: ${bin}`
+  if (!codexVersion) return requireCodex ? "SCP_TEST_CODEX_VERSION is required" : undefined
+  const result = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 5000 })
+  if (result.status !== 0) return `Cannot run ${bin} --version: ${result.error?.message ?? result.stderr}`
+  if (result.stdout.trim() !== `codex-cli ${codexVersion}`) return `Expected Codex ${codexVersion}, got ${result.stdout.trim()}`
+}
+
+const binaryError = checkBinary()
+beforeEach(() => {
+  if (binaryError) throw new Error(binaryError)
+})
+
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
@@ -86,6 +101,53 @@ async function stop(child: ChildProcess): Promise<void> {
 function quote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`
 }
+
+function offlineCommand() {
+  const command =
+    process.platform === "linux"
+      ? ["unshare", "-rn"]
+      : process.platform === "darwin"
+        ? ["sandbox-exec", "-p", "(version 1) (allow default) (deny network*)"]
+        : undefined
+  if (command && spawnSync(command[0]!, [...command.slice(1), "true"], { timeout: 5000 }).status === 0) return command
+}
+
+const offline = offlineCommand()
+const requireOffline = requireCodex && process.platform === "linux"
+test.skipIf(skip || (!binaryError && !offline && !requireOffline))(
+  "codex reports trusted, modified and untrusted hooks without network access",
+  () => {
+    if (!offline) throw new Error("The release check requires unshare -rn true to succeed")
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "scp-offline-")))
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+    const file = join(root, "hooks.json")
+    writeFileSync(file, JSON.stringify({ hooks: hookEntries("codex") }))
+    const script = `import { codexHookTrust } from ${JSON.stringify(join(import.meta.dir, "codex-trust.ts"))}
+console.log(JSON.stringify(await codexHookTrust({ env: process.env, bin: ${JSON.stringify(bin)}, file: ${JSON.stringify(file)} })))`
+    const probe = () => {
+      const result = spawnSync(offline[0]!, [...offline.slice(1), process.execPath, "--no-env-file", "-e", script], {
+        cwd: root,
+        env: { PATH: process.env.PATH, HOME: root, CODEX_HOME: root },
+        encoding: "utf8",
+        timeout: 7000,
+      })
+      expect(result.status, result.error?.message ?? result.stderr).toBe(0)
+      const trust = JSON.parse(result.stdout) as Awaited<ReturnType<typeof codexHookTrust>>
+      if ("reason" in trust) throw new Error(trust.reason)
+      return trust.hooks
+    }
+    const hooks = probe()
+    expect(hooks.map((hook) => hook.status)).toEqual(Array(6).fill("untrusted"))
+    const [first, second] = hooks
+    writeFileSync(
+      join(root, "config.toml"),
+      `[hooks.state.${JSON.stringify(first!.key)}]\ntrusted_hash = ${JSON.stringify(first!.currentHash)}\n` +
+        `[hooks.state.${JSON.stringify(second!.key)}]\ntrusted_hash = "old"\n`,
+    )
+    expect(probe().map((hook) => hook.status)).toEqual(["trusted", "modified", "untrusted", "untrusted", "untrusted", "untrusted"])
+  },
+  15000,
+)
 
 function fixture(interactive: boolean) {
   const root = mkdtempSync(join(tmpdir(), "scp-codex-e2e-"))
@@ -231,7 +293,7 @@ exec ${quote(bin)} "$@"
 }
 
 for (const interactive of [false, true]) {
-  test.skipIf(!existsSync(bin))(
+  test.skipIf(skip)(
     interactive ? "codex remote TUI receives a pushed turn and its reply" : "headless codex wakes, replies and injects the message once",
     async () => {
       const f = fixture(interactive)
@@ -292,7 +354,7 @@ function seedLegacyGroups(file: string) {
 }
 
 for (const state of ["untrusted", "trusted", "modified", "legacy cleanup"] as const) {
-  test.skipIf(!existsSync(bin))(
+  test.skipIf(skip)(
     state === "legacy cleanup" ? "codex exec keeps trusted hooks in group 1 after setup removes group 0" : `codex exec with ${state} setup hooks`,
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "scp-exec-")))
@@ -389,7 +451,8 @@ wire_api = "responses"
       const setup = () => swarm("setup", "--harness", "codex", "--write")
       const review = "Codex will skip new or changed swarm hooks until reviewed."
       const action = 'Run `codex` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the swarm hooks in /hooks).'
-      const warning = `! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit, PostToolUse, Stop, SubagentStop, SessionEnd in ${file}: they are not trusted.\n${action}`
+      const skipped = `! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit, PostToolUse, Stop, SubagentStop, SessionEnd in ${file}: they are not trusted.`
+      const warning = `${skipped}\n${action}`
       const check = async (expected: string, count = 6) => {
         const trust = await codexHookTrust({ env, bin, file })
         if ("reason" in trust) throw new Error(trust.reason)
@@ -398,7 +461,8 @@ wire_api = "responses"
         return trust.hooks
       }
       const initial = await setup()
-      expect(initial.stdout).toContain(warning)
+      expect(initial.stdout).toContain(skipped)
+      expect(initial.stdout.split(action)).toHaveLength(2)
       const cleaned = state === "legacy cleanup" ? seedLegacyGroups(file) : undefined
       const hooks = await check("untrusted", cleaned ? 12 : 6)
       if (state !== "untrusted") {
@@ -410,13 +474,13 @@ wire_api = "responses"
           const plan = await swarm("setup", "--harness", "codex")
           const planned = `      ${review}\n      ${action}\n`
           expect(plan.stdout).toContain(planned)
-          expect(plan.stdout).not.toContain(warning)
+          expect(plan.stdout).not.toContain(skipped)
           const { stdout } = await setup()
           expect(stdout).toContain(planned)
-          expect(stdout).toContain(`\n${review}\n${action}\n`)
+          expect(stdout.split(action)).toHaveLength(2)
           expect(stdout.indexOf("codex hooks: done")).toBeGreaterThan(stdout.indexOf(planned))
           expect(stdout.lastIndexOf(review)).toBeGreaterThan(stdout.indexOf("codex hooks: done"))
-          expect(stdout.indexOf(warning)).toBeGreaterThan(stdout.lastIndexOf(review))
+          expect(stdout.indexOf(skipped)).toBeGreaterThan(stdout.lastIndexOf(review))
           await check("modified")
         } else if (cleaned) {
           const current = trusted.filter((hook) => hook.key.endsWith(":1:0"))

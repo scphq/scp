@@ -166,6 +166,20 @@ function writeAtomic(target: string, content: string, now: Date, planned?: Codex
 
 /** `swarm hooks install`: prints the snippet and its target, and with `write` merges it in */
 export function installHooks(options: InstallOptions): number {
+  applyHooks(options)
+  return 0
+}
+
+export async function installHooksWithTrust(options: InstallOptions): Promise<number> {
+  const reviewShown = applyHooks(options)
+  if (options.harness === "codex" && options.scope === "user") {
+    const { installedCodexTrust } = await import("./codex-trust")
+    for (const line of await installedCodexTrust(options.env, options.cwd, false, reviewShown)) options.out(options.write ? line : `# ${line}`)
+  }
+  return 0
+}
+
+function applyHooks(options: InstallOptions): boolean {
   if (options.env.SCP_TRANSPORT === "cloud") {
     throw new RelayUsage(
       `relay hooks report to the local broker, and SCP_TRANSPORT=cloud bypasses it; link the broker instead (${CLI_NAME} cloud enable) and install the hooks without it`,
@@ -253,10 +267,10 @@ export function installHooks(options: InstallOptions): number {
       options.out("# restart sessions started before this install: harnesses read hooks only at session start")
     } else if (codex?.manual) options.out(`${target}: ${CLI_NAME} hooks need manual review (see the lines marked !)`)
     else options.out(`${target} already has the ${CLI_NAME} hooks`)
-    for (const line of codex?.review ?? []) options.out(`# ${line}`)
+    if (codex?.review.length) options.out(`# ${codex.review[0]}`)
   }
   for (const line of injectionNotes(harness, scope, target, options.blockStop === true, options.pushWait ?? PUSH_WAIT_DEFAULT_S)) options.out(`# ${line}`)
-  return 0
+  return !!codex?.review.length
 }
 
 /** how new relay messages reach each harness, and what it lacks */

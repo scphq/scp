@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test"
+import { spawnSync } from "node:child_process"
 import {
   appendFileSync,
   copyFileSync,
@@ -67,9 +68,12 @@ hooks = true
 enabled = true
 [mcp_servers.example]
 command = "omitted"
-[hooks.state."${file}:stop:1:1"]
+[hooks.state."  ${file}:stop:1:1"]
 enabled = true
+[hooks.state."${file}:stop:1:1 "]
 trusted_hash = "saved"
+trusted_content_hash = "omitted"
+extra = "omitted"
 [hooks.state."/other/hooks.json:stop:1:1"]
 enabled = false
 [hooks.state."${file}:user_prompt_submit:0:0"]
@@ -204,6 +208,10 @@ test("no binary, invalid config, ambiguous paths and absent hooks never start a 
   writeFileSync(f.config, "[")
   expect(await codexTrustLines(f)).toEqual(["Cannot tell whether Codex trusts the swarm hooks (could not parse config.toml)."])
   expect(await codexTrustLines({ ...f, cached: true })).toEqual([])
+  for (const bad of ['enabled = "true"', "trusted_hash = false", 'trusted_hash = "saved"\ntrusted_content_hash = 42']) {
+    writeFileSync(f.config, `[hooks.state."${f.file}:stop:1:1"]\n${bad}\n`)
+    expect(await codexHookTrust(f)).toMatchObject({ reason: "invalid hooks.state in config.toml" })
+  }
   writeFileSync(f.config, `[hooks.state."${f.home}/./hooks.json:stop:1:1"]\nenabled = false`)
   expect(await codexHookTrust(f)).toMatchObject({ reason: "ambiguous hooks.json path" })
   symlinkSync(f.home, join(f.root, "alias"))
@@ -323,8 +331,31 @@ test("setup checks current hooks on dry runs, skipping undo, no-hooks and undete
   const options = { harness: "codex" }
   await setupWithTrust(options, deps)
   expect(lines.join("\n")).toContain("! Codex is skipping the swarm hooks for Stop, UserPromptSubmit")
+  expect(lines.join("\n")).toContain("Codex will skip new or changed swarm hooks")
+  expect(lines.filter((line) => line.includes("Run `codex` interactively"))).toHaveLength(1)
   await setupWithTrust({ ...options, undo: true }, deps)
   await setupWithTrust({ ...options, hooks: false }, deps)
   await setupWithTrust(options, { ...deps, which: (name) => (name === "swarm" ? join(f.root, "swarm") : undefined) })
   expect(f.starts()).toHaveLength(1)
 })
+
+test("user hooks install comments print notes and shows the review action once", () => {
+  const f = fixture()
+  rmSync(f.file)
+  writeFileSync(f.bin, readFileSync(join(import.meta.dir, "../../../crates/scp-cli/tests/fixtures/codex-trust.sh")))
+  writeFileSync(join(f.root, "mode"), "install\n")
+  const install = (...args: string[]) => {
+    const argv = ["--no-env-file", join(import.meta.dir, "cli.ts"), "hooks", "install", "--harness", "codex", "--scope", "user", ...args]
+    const { status, stdout, stderr } = spawnSync(process.execPath, argv, { env: f.env, cwd: f.root, encoding: "utf8", timeout: 5000 })
+    expect(status, stderr).toBe(0)
+    expect(stdout.match(/Run `codex` interactively/g)).toHaveLength(1)
+    return stdout
+  }
+  const written = install("--write")
+  expect(written).toContain("\n! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit")
+  const printed = install("--print")
+  expect(printed).toContain("\n# ! Codex has disabled")
+  expect(printed).toContain("\n# ! Codex is skipping")
+  expect(printed).toContain("\n# Run `codex` interactively")
+  expect(install("--push-wait", "0")).toContain("# --write: Codex will skip")
+}, 20000)

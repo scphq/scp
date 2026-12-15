@@ -510,7 +510,7 @@ fn status<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
                 .map(|line| format!("! {line}")),
         );
         let cwd = scp_mcp::identity::safe_cwd();
-        for line in crate::setup::codex_trust::installed_lines(call.env, &cwd, true) {
+        for line in crate::setup::codex_trust::installed_lines(call.env, &cwd, true, false) {
             err(&line);
         }
         let mounted = mounts::mount_engines(call.env);
