@@ -52,7 +52,7 @@ fn expected_schema(mut rows: Vec<Value>) -> Value {
         ),
         (
             "judge_holds",
-            "CREATE TABLE judge_holds (id TEXT PRIMARY KEY, from_ep TEXT NOT NULL, params TEXT NOT NULL, origin TEXT NOT NULL, verdict TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, by TEXT, resolved_at INTEGER)",
+            "CREATE TABLE judge_holds (id TEXT PRIMARY KEY, from_ep TEXT NOT NULL, params TEXT NOT NULL, origin TEXT NOT NULL, verdict TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, by TEXT, resolved_at INTEGER, claim TEXT)",
         ),
         (
             "judge_sent",
@@ -73,6 +73,15 @@ fn expected_schema(mut rows: Vec<Value>) -> Value {
         }
     }
     rows.push(json!({"type":"index","name":"endpoints_remote","tbl_name":"endpoints","sql":"CREATE UNIQUE INDEX endpoints_remote ON endpoints (remote) WHERE remote IS NOT NULL"}));
+    for (name, columns) in [
+        ("judge_holds_sender", "from_ep, state"),
+        ("judge_holds_state", "state, created_at"),
+    ] {
+        rows.push(json!({
+            "type": "index", "name": name, "tbl_name": "judge_holds",
+            "sql": format!("CREATE INDEX {name} ON judge_holds({columns})")
+        }));
+    }
     rows.sort_by(|a, b| {
         a["type"]
             .as_str()
@@ -241,6 +250,42 @@ async fn fresh_schema_matches_reference_with_judge_tables() {
             {"handle": "_human", "kind": "human", "harness": "human", "labels": "{}", "created_at": NOW}
         ])
     );
+    temp.close().await;
+}
+
+#[tokio::test]
+async fn upgrading_an_interrupted_release_does_not_invent_a_claim() {
+    let temp = TempStore::new().await;
+    let store = temp.store.as_ref();
+    store
+        .all(
+            "CREATE TABLE judge_holds (id TEXT PRIMARY KEY, from_ep TEXT NOT NULL,
+             params TEXT NOT NULL, origin TEXT NOT NULL, verdict TEXT NOT NULL,
+             created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL,
+             by TEXT, resolved_at INTEGER)",
+            &[],
+        )
+        .await
+        .expect("old schema");
+    store
+        .all(
+            "INSERT INTO judge_holds VALUES ('h', 'ep', '{}', '{}', '{}', 1, 2,
+             'releasing', NULL, NULL)",
+            &[],
+        )
+        .await
+        .expect("old hold");
+    for now in [NOW, NOW + 1] {
+        migrate(store, now).await.expect("upgrade");
+        let rows = store
+            .all("SELECT id, state, claim FROM judge_holds", &[])
+            .await
+            .expect("hold");
+        assert_eq!(
+            json_rows(rows),
+            json!([{"id":"h", "state":"releasing", "claim":null}])
+        );
+    }
     temp.close().await;
 }
 

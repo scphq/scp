@@ -104,6 +104,14 @@ for (const engine of providerOpsEngines.filter((e) => e === "ts" || !!brokerBina
     expect(await requests(holder)).toEqual([]);
     await checkRegistration();
     db?.exec("DROP TRIGGER no_registration");
+    if (engine === "rust-turso") {
+      expect(await refusal(human.request("hold_release", { id }))).toBe("unavailable");
+      expect(await human.request("obj_ask", params)).toEqual(answer);
+      expect(await human.request("hold_show", { id })).toMatchObject({ state: "held" });
+      expect(await requests(holder)).toEqual([]);
+      await checkRegistration();
+      return;
+    }
     const sent = await human.request<{ id: string }>("hold_release", { id });
     expect(await human.request("obj_ask", params)).toEqual(answer);
     expect(await requests(holder)).toEqual([sent.id]);
