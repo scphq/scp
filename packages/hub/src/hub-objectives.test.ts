@@ -1097,6 +1097,26 @@ test("a held chat turn without a holder record reaches the unchanged endpoint", 
   expect(objectiveMailDrops(sql)).toEqual([])
 })
 
+test("a held bare handle stays reviewable on a read error and drops after a recorded holder change", async () => {
+  const { hub, laptop, ok, sql, requests } = await askFixture("hold")
+  const params = { to: "impl", kind: "request", thread: "obj:ordinary", body: "question" }
+  const { held } = await ok(laptop, "forward", { from: "", params })
+  const id = held.hold_id
+  const release = () => hub.holdRelease(id, { by: "ana" })
+  const endpoint = sql.all<{ id: string }>("SELECT id FROM endpoints WHERE remote = ?", "laptop/impl")[0]!.id
+  const key = `obj_holder:${endpoint}`
+  sql.all("INSERT OR REPLACE INTO hub_state (key, value) VALUES (?, ?)", key, START + 1)
+  failOnce(sql, "SELECT value AS at FROM hub_state", key)
+  await expect(release()).rejects.toMatchObject({ code: "unavailable", retryAfterS: 1 })
+  expect(hub.holdShow(id).state).toBe("held")
+  await expect(release()).rejects.toMatchObject({ code: "not_found", message: "message not delivered because the objectives recipient changed" })
+  expect(hub.holdShow(id).state).toBe("refused")
+  expect(requests()).toEqual([])
+  expect(objectiveMailDrops(sql)).toEqual([{ endpoint, deliveries: 1, reason: "carry" }])
+  const notices = laptop.pushes("deliver").filter((d) => d.message.body.text.includes(id))
+  expect(notices).toMatchObject([{ endpoint: "laptop/", message: { body: { text: expect.stringContaining("objectives recipient changed") } } }])
+})
+
 test("a legacy chat hold drops once when another member claims the retired endpoint's address", async () => {
   const { hub, connect, ok, clock, item, chat, sql, id, release, notices, turns } = await legacyChatHold()
   const admin = connect("admin", "n", { role: "admin" })

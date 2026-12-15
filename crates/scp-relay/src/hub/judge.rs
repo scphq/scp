@@ -807,15 +807,21 @@ impl AccountHub {
             detail["redacted"] = json!({"n":applied.n,"kinds":applied.kinds});
         }
         let origin = parsed(&hold.origin)?;
+        let machine = string(&origin, "machine");
         let from = hold.from_ep.clone();
         let kept = self.obj_held(id).await?;
-        let objectives = kept.is_some()
+        let recorded = kept.is_some()
             || origin.get("obj_holder").is_some()
-            || origin.get("obj_tag").is_some()
-            || legacy_objective_hold(&sent);
-        let (recipient, obj_holder) = if objectives {
+            || origin.get("obj_tag").is_some();
+        let (recipient, obj_holder) = if recorded || legacy_objective_hold(&sent) {
             let (expected, holder) = self
-                .obj_release_recipient(&sent["to"], &origin, kept.as_ref(), hold.created_at)
+                .obj_release_recipient(
+                    &sent["to"],
+                    &origin,
+                    kept.as_ref(),
+                    hold.created_at,
+                    (!recorded).then_some(machine),
+                )
                 .await?;
             (Some(Box::new(expected)), holder)
         } else {
@@ -824,7 +830,7 @@ impl AccountHub {
         let dropped = recipient.is_some() && obj_holder.is_none();
         let state = if dropped { "refused" } else { "released" };
         let conn = Connection {
-            machine: string(&origin, "machine").into(),
+            machine: machine.into(),
             tty: origin["tty"] == true,
             obj_holder,
             obj_tag: kept

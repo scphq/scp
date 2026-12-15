@@ -471,6 +471,12 @@ export class FederatedCore extends RelayCore {
     return { endpoint, member: this.objController(endpoint), binding: row?.grant_binding ?? null, bindingKey }
   }
 
+  /** An untagged hold has the sender's address spelling, which can be a bare handle. */
+  checkLegacyHold(address: unknown, machine: string | null, heldAt: number): boolean {
+    const row = this.within(machine, () => this.resolve(address, true))
+    return this.checkObjectiveHolder(this.address(row), undefined, row.id, heldAt)
+  }
+
   /** A held address must still name the same endpoint and controller. */
   checkObjectiveHolder(address: unknown, prior: ReturnType<FederatedCore["objectiveHolder"]> | undefined, target?: string, heldAt?: number): boolean {
     const endpoint = prior?.endpoint ?? target ?? this.resolve(address).id

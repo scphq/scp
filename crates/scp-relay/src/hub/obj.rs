@@ -2009,6 +2009,7 @@ impl AccountHub {
         origin: &Value,
         kept: Option<&Value>,
         stored_at: i64,
+        sender_machine: Option<&str>,
     ) -> Result<(ObjectiveRecipient, Option<MailHolder>)> {
         let prior: Option<MailHolder> = origin
             .get("obj_holder")
@@ -2032,8 +2033,12 @@ impl AccountHub {
             .map_err(relay_error)?
             .flatten();
         }
-        let rows = self.all_endpoints().await?;
-        let row = self.resolve(address, "", &rows).ok();
+        // A thread alone leaves the address in the sender's namespace.
+        let (rows, machine) = match sender_machine {
+            Some(machine) => (self.endpoints().await?, machine),
+            None => (self.all_endpoints().await?, ""),
+        };
+        let row = self.resolve(address, machine, &rows).ok();
         let endpoint = prior
             .as_ref()
             .map(|h| h.endpoint.as_str())

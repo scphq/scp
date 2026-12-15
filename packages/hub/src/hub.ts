@@ -2686,10 +2686,16 @@ export class RelayHub {
   }
 
   private readonly deliverJudged: Deliver = async (from, send, { machine, objHolder, objHold, ...origin }) => {
-    if (origin.obj || objHolder || (objHold && legacyObjectiveHold(send))) {
+    const check =
+      origin.obj || objHolder
+        ? () => this.relay.checkObjectiveHolder(send.to, objHolder, origin.obj?.to, objHold?.createdAt)
+        : objHold && legacyObjectiveHold(send)
+          ? () => this.relay.checkLegacyHold(send.to, machine ?? null, objHold.createdAt)
+          : null
+    if (check) {
       // The holder check writes the audit row. Commit it with the refusal and notice.
       const seq = this.tx(() => {
-        if (readObjectiveHold(() => this.relay.checkObjectiveHolder(send.to, objHolder, origin.obj?.to, objHold?.createdAt))) return
+        if (readObjectiveHold(check)) return
         objHold?.drop()
         const held = origin.release?.id ? ` held for review as ${origin.release.id}` : ""
         return this.relay.judgeNoticeTo(from, `relay: your message${held} was not delivered because the objectives recipient changed`)

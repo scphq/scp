@@ -2714,6 +2714,63 @@ async fn legacy_hold_drops_after_a_store_rebind_with_an_empty_inbox() {
 }
 
 #[tokio::test]
+async fn ordinary_holds_check_the_bare_handle_on_the_senders_machine() {
+    for params in [
+        json!({"to":"other","body":"question","kind":"request","thread":"obj:ordinary"}),
+        json!({"to":"other","body":"turn","thread":"chat:ordinary"}),
+    ] {
+        for changed in [false, true] {
+            let judge = Arc::new(GatedJudge {
+                gate: Arc::new(tokio::sync::Semaphore::new(1)),
+                calls: AtomicUsize::new(0),
+                hold_next: AtomicBool::new(true),
+            });
+            let setup = JudgeSetup::with_client("openai/test-judge", judge);
+            let (hub, g) = fixture_judged(&[], Some(setup)).await;
+            let a = account(&hub, &g).await;
+            hub.store
+                .set_judge_enabled(&a.id, true, crate::now_ms())
+                .await
+                .unwrap();
+            let (local, _, sender, to) = two_agents(&hub, &g).await;
+            let conn = Connection {
+                machine: sender.machine.clone(),
+                ..Connection::default()
+            };
+            let held = local
+                .lock()
+                .await
+                .judged_send(&conn, &sender.id, &params, 0)
+                .await
+                .unwrap();
+            let id = held["held"]["hold_id"].as_str().unwrap();
+            let hold = hub.store.hold(&a.id, id).await.unwrap().unwrap();
+            assert_eq!(hold.state, "held");
+            if changed {
+                let key = format!("obj_holder:{}", to.id);
+                let at = (hold.created_at + 1).to_string();
+                hub.store.put_state(&a.id, &key, Some(&at)).await.unwrap();
+            }
+            let result = hub.judge_release(&a, id, false, "owner").await;
+            let retry = hub.judge_release(&a, id, false, "owner").await;
+            assert_eq!(retry.unwrap_err()["data"]["code"], "not_found");
+            let saved = hub.store.hold(&a.id, id).await.unwrap().unwrap();
+            if changed {
+                assert_eq!(result.unwrap_err(), obj::recipient_changed().wire());
+                assert_eq!(saved.state, "refused");
+                assert_carry_drop(&hub, &g, &sender, &to, id).await;
+            } else {
+                let result = result.unwrap();
+                assert_eq!(saved.state, "released");
+                let mail = hub.store.deliveries(&a.id, &to.id, 0).await.unwrap();
+                assert_eq!(mail.len(), 1);
+                assert_eq!(result["id"], mail[0].message_id);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn legacy_hold_without_a_record_checks_the_ask_recipient() {
     legacy_hold_without_record(false).await;
 }
