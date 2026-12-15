@@ -2,10 +2,11 @@ use super::*;
 use crate::setup::command::{SetupOptions, now_s, relay_setup_with_output};
 use crate::setup::files::{exists, read_toml};
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const UNCHECKED: &str = "Codex hook trust not checked. `swarm hooks install --harness codex --scope user --write` installs or updates SCP's Codex hooks, then checks trust.";
+const TRUSTED: &str =
+    "Codex hook trust (cached less than a minute ago). All swarm hooks are trusted or managed.";
 const SERVER: &str = include_str!("../../../tests/fixtures/codex-trust.sh");
 const HOOKS: &str = r#"{"hooks":{
     "Stop":[{"hooks":[{"command":"echo swarm hook codex"}]},
@@ -291,6 +292,18 @@ fn missing_binary_bad_config_ambiguous_paths_and_foreign_hooks_never_start_codex
 }
 
 #[test]
+fn live_checks_resolve_the_hooks_path_before_codex_and_codex_before_config() {
+    let mut f = fixture("trusted");
+    symlink(&f.home, f.path("alias")).unwrap();
+    fs::remove_file(&f.bin).unwrap();
+    fs::write(&f.config, "[").unwrap();
+    assert_eq!(f.probe().err(), Some("codex not found"));
+    f.file = f.path("alias/hooks.json");
+    assert_eq!(f.probe().err(), Some(AMBIGUOUS));
+    assert!(!exists(&f.path("calls")));
+}
+
+#[test]
 fn rejects_rpc_errors_and_unmatched_inventories_and_removes_scratch() {
     let problems = "Codex reported problems loading hooks";
     for (mode, reason) in [
@@ -345,8 +358,79 @@ fn status_never_retries_failures_or_caches_in_the_codex_home() {
     assert_eq!(f.snapshot(), before);
 }
 
+#[test]
+fn symlink_into_codex_home_above_scp_dir_prevents_cache_writes_and_reads() {
+    let mut f = fixture("trusted");
+    symlink(&f.home, f.path("alias")).unwrap();
+    assert!(f.lines(false).is_empty());
+    f.env.insert("SCP_DIR".into(), f.path("alias/scp"));
+    assert!(f.lines(false).is_empty());
+    assert!(!exists(&f.path("codex-home/scp")));
+    fs::rename(f.path("state/scp"), f.path("codex-home/scp")).unwrap();
+    assert_eq!(f.lines(true), [UNCHECKED]);
+    assert_eq!(f.starts(), 2);
+}
+
 fn set_time(path: &str, time: SystemTime) {
     fs::File::open(path).unwrap().set_modified(time).unwrap();
+}
+
+#[test]
+fn replacing_codex_with_identical_bytes_and_mtime_invalidates_cached_trust() {
+    let f = fixture("trusted");
+    let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    set_time(&f.bin, time);
+    assert!(f.lines(false).is_empty());
+    assert_eq!(f.lines(true), [TRUSTED]);
+    let next = f.path("next");
+    fs::copy(&f.bin, &next).unwrap();
+    set_time(&next, time);
+    assert_ne!(
+        fs::metadata(&next).unwrap().ino(),
+        fs::metadata(&f.bin).unwrap().ino()
+    );
+    fs::rename(next, &f.bin).unwrap();
+    assert_eq!(f.lines(true), [UNCHECKED]);
+    assert_eq!(f.starts(), 1);
+}
+
+#[test]
+fn changing_only_package_json_above_the_bin_directory_invalidates_cached_trust() {
+    let mut f = fixture("trusted");
+    fs::create_dir_all(f.path("pkg/bin")).unwrap();
+    fs::rename(&f.bin, f.path("pkg/bin/codex")).unwrap();
+    fs::rename(f.path("mode"), f.path("pkg/bin/mode")).unwrap();
+    f.env.insert("PATH".into(), f.path("pkg/bin"));
+    let manifest = f.path("pkg/package.json");
+    fs::write(&manifest, r#"{"version":"0.177.1"}"#).unwrap();
+    assert!(f.lines(false).is_empty());
+    assert_eq!(f.lines(true), [TRUSTED]);
+    fs::write(&manifest, r#"{"version":"0.177.2"}"#).unwrap();
+    assert_eq!(f.lines(true), [UNCHECKED]);
+    assert_eq!(f.read("pkg/bin/starts").lines().count(), 1);
+}
+
+#[test]
+fn codex_trust_key_matches_typescript() {
+    let stamp = BinaryStamp {
+        size: 1234,
+        mtime_ns: 1_700_000_000_123_456_789,
+        ino: 98765,
+        ctime_ns: 1_700_000_000_987_654_321,
+        package_hash: Some(sha256(br#"{"version":"0.177.1"}"#)),
+    };
+    let key = cache_key(
+        "/home/test/.codex/hooks.json",
+        b"{}",
+        Some(b"model = \"test\"\n"),
+        "/pkg/bin/codex.js",
+        &stamp,
+        "0.177.1",
+    );
+    assert_eq!(
+        key,
+        "1e671b0381a660d8b25f2f92a980bc55a2a9e7e9cb63beb824fc84d386e874e1"
+    );
 }
 
 #[test]
@@ -367,6 +451,8 @@ fn status_shares_the_js_cache_format_and_invalidates_each_key_input() {
     let cache = f.path("state/scp/codex-trust.json");
     assert_eq!(fs::metadata(&cache).unwrap().mode() & 0o777, 0o600);
     let saved: Value = serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
+    let meta = fs::metadata(&f.bin).unwrap();
+    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
     let inputs = json!([
         f.file,
         sha256(HOOKS.as_bytes()),
@@ -374,6 +460,9 @@ fn status_shares_the_js_cache_format_and_invalidates_each_key_input() {
         f.bin,
         SERVER.len().to_string(),
         "1700000000123456789",
+        meta.ino().to_string(),
+        ctime_ns.to_string(),
+        null,
         "0.177.1"
     ]);
     assert_eq!(saved["key"], sha256(inputs.to_string().as_bytes()));
@@ -394,9 +483,14 @@ fn status_shares_the_js_cache_format_and_invalidates_each_key_input() {
     );
     fs::write(&cache, "{").unwrap();
     assert_eq!(f.lines(true), [UNCHECKED]);
+    let mut unsafe_time = saved.clone();
+    unsafe_time["checkedAt"] = json!(9_007_199_254_740_992_i64);
+    fs::write(&cache, unsafe_time.to_string()).unwrap();
+    assert!(read_cache(&cache, i64::MAX).is_none());
     for (field, invalid) in [
         ("version", json!("0.177.2")),
         ("checkedAt", json!(-1)),
+        ("checkedAt", json!(1_700_000_000.0)),
         ("hooks", json!([null, null])),
     ] {
         let mut bad = saved.clone();

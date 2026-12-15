@@ -21,6 +21,7 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -305,10 +306,64 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn binary_stamp(path: &str) -> io::Result<(String, String)> {
+#[derive(PartialEq)]
+struct BinaryStamp {
+    size: u64,
+    mtime_ns: i128,
+    ino: u64,
+    ctime_ns: i128,
+    package_hash: Option<String>,
+}
+
+fn binary_stamp(path: &str) -> io::Result<BinaryStamp> {
     let meta = fs::metadata(path)?;
-    let ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    Ok((meta.len().to_string(), ns.to_string()))
+    let package_hash = match fs::read(join(&[&dirname(&dirname(path)), "package.json"])) {
+        Ok(bytes) => Some(sha256(&bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    Ok(BinaryStamp {
+        size: meta.len(),
+        mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+        ino: meta.ino(),
+        ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+        package_hash,
+    })
+}
+
+fn cache_key(
+    file: &str,
+    contents: &[u8],
+    config: Option<&[u8]>,
+    binary: &str,
+    stamp: &BinaryStamp,
+    version: &str,
+) -> String {
+    let inputs = json!([
+        file,
+        sha256(contents),
+        config.map(sha256),
+        binary,
+        stamp.size.to_string(),
+        stamp.mtime_ns.to_string(),
+        stamp.ino.to_string(),
+        stamp.ctime_ns.to_string(),
+        stamp.package_hash,
+        version
+    ]);
+    sha256(inputs.to_string().as_bytes())
+}
+
+fn outside_codex_home(dir: &str, home: &str) -> bool {
+    // The cache directory may not exist until the first successful probe.
+    for path in Path::new(dir).ancestors() {
+        match fs::canonicalize(path) {
+            Ok(real) => return !real.starts_with(home),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn release(version: &str) -> bool {
@@ -318,12 +373,13 @@ fn release(version: &str) -> bool {
 }
 
 fn read_cache(path: &str, now: i64) -> Option<Value> {
+    const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
     let saved: Value = serde_json::from_str(&read_owned_file(path).ok()?).ok()?;
     if !saved["key"].is_string()
         || !saved["hooks"].is_array()
         || !release(saved["version"].as_str()?)
         || !saved["disabled"].is_boolean()
-        || !(0..=now).contains(&saved["checkedAt"].as_i64()?)
+        || !(0..=now.min(MAX_SAFE_INTEGER)).contains(&saved["checkedAt"].as_i64()?)
     {
         return None;
     }
@@ -444,15 +500,16 @@ fn check(
         return Ok(Vec::new());
     }
     let file = resolve(&safe_cwd(), file);
-    if real(&file)? != file {
+    let canonical = real(&file)?;
+    if canonical != file {
         return Err(AMBIGUOUS);
     }
+    let dir = dirname(&canonical);
     let binary = real(bin).map_err(|_| "codex not found")?;
-    let dir = dirname(&file);
+    let stamp = binary_stamp(&binary).map_err(|_| FAILED)?;
     let path = resolve(&safe_cwd(), &join(&[&relay_dir(env), "codex-trust.json"]));
-    let cache = !path.starts_with(&format!("{dir}/"));
     let saved = if cached {
-        if !cache {
+        if !outside_codex_home(&dirname(&path), &dir) {
             return Err(MISS);
         }
         Some(read_cache(&path, now).ok_or(MISS)?)
@@ -464,19 +521,7 @@ fn check(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(_) => return Err("could not parse config.toml"),
     };
-    let stamp = binary_stamp(&binary).map_err(|_| FAILED)?;
-    let key = |version: &str| {
-        let inputs = json!([
-            file,
-            sha256(&contents),
-            bytes.as_deref().map(sha256),
-            binary,
-            stamp.0,
-            stamp.1,
-            version
-        ]);
-        sha256(inputs.to_string().as_bytes())
-    };
+    let key = |v: &str| cache_key(&file, &contents, bytes.as_deref(), &binary, &stamp, v);
     if let Some(saved) = saved {
         let key = key(saved["version"].as_str().ok_or(MISS)?);
         let hooks = cached_hooks(&saved, &key, &file, &expected).ok_or(MISS)?;
@@ -530,9 +575,9 @@ fn check(
     let (reply, version) = list(&mut command, &cwd, deadline)?;
     let hooks = inventory(&reply, &cwd, &scratch, &file, &expected)?;
     root.remove()?;
-    if cache
-        && let Some(version) = version.as_deref().filter(|v| release(v))
+    if let Some(version) = version.as_deref().filter(|v| release(v))
         && binary_stamp(&binary).is_ok_and(|after| after == stamp)
+        && outside_codex_home(&dirname(&path), &dir)
     {
         let _ = save_cache(&path, &key(version), version, now, report.disabled, &hooks);
     }

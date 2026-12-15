@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import {
   appendFileSync,
   copyFileSync,
@@ -9,6 +10,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -18,11 +20,12 @@ import {
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { parse } from "smol-toml"
-import { codexHookTrust, codexTrustLines, installedCodexTrust, setupWithTrust } from "./codex-trust"
+import { codexHookTrust, codexTrustKey, codexTrustLines, installedCodexTrust, setupWithTrust } from "./codex-trust"
 
 const unchecked =
   "Codex hook trust not checked. `swarm hooks install --harness codex --scope user --write` installs or updates SCP's Codex hooks, then checks trust."
 const absent = "SCP's Codex hooks are not installed."
+const trusted = "Codex hook trust (cached less than a minute ago). All swarm hooks are trusted or managed."
 const roots: string[] = []
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
@@ -227,6 +230,16 @@ test("no binary, invalid config, ambiguous paths and absent hooks never start a 
   expect(f.calls()).toEqual([])
 })
 
+test("live checks resolve the hooks path before Codex and Codex before config", async () => {
+  const f = fixture()
+  symlinkSync(f.home, join(f.root, "alias"))
+  rmSync(f.bin)
+  writeFileSync(f.config, "[")
+  expect(await codexHookTrust(f)).toMatchObject({ reason: "codex not found" })
+  expect(await codexHookTrust({ ...f, file: join(f.root, "alias/hooks.json") })).toMatchObject({ reason: "ambiguous hooks.json path" })
+  expect(f.calls()).toEqual([])
+})
+
 for (const mode of [
   "unsupported",
   "init",
@@ -273,6 +286,19 @@ test("only successful probes cache results, outside CODEX_HOME", async () => {
   expect(snapshot(g.home)).toEqual(before)
 })
 
+test("a symlink into CODEX_HOME above SCP_DIR prevents both cache writes and reads", async () => {
+  const f = fixture()
+  const alias = join(f.root, "alias")
+  symlinkSync(f.home, alias)
+  const opts = { ...f, env: { ...f.env, SCP_DIR: join(alias, "scp") } }
+  expect(await codexTrustLines(opts)).toEqual([])
+  expect(existsSync(join(f.home, "scp"))).toBe(false)
+  expect(await codexTrustLines(f)).toEqual([])
+  renameSync(join(f.state, "scp"), join(f.home, "scp"))
+  expect(await codexTrustLines({ ...opts, cached: true })).toEqual([unchecked])
+  expect(f.starts()).toHaveLength(2)
+})
+
 test("status distinguishes absent, unrelated and installed user hooks and requires Codex on PATH", async () => {
   const f = fixture()
   const status = () => installedCodexTrust(f.env, f.root, true)
@@ -298,6 +324,18 @@ test("deadline kills and reaps a stuck server and removes scratch", async () => 
   expect(existsSync(start.env.HOME)).toBe(false)
   expect(snapshot(f.home)).toEqual(before)
 }, 9000)
+
+test("the Codex trust key matches Rust", () => {
+  const stamp = {
+    size: 1234n,
+    mtimeNs: 1700000000123456789n,
+    ino: 98765n,
+    ctimeNs: 1700000000987654321n,
+    packageHash: createHash("sha256").update('{"version":"0.177.1"}').digest("hex"),
+  }
+  const key = codexTrustKey("/home/test/.codex/hooks.json", Buffer.from("{}"), Buffer.from('model = "test"\n'), "/pkg/bin/codex.js", stamp, "0.177.1")
+  expect(key).toBe("1e671b0381a660d8b25f2f92a980bc55a2a9e7e9cb63beb824fc84d386e874e1")
+})
 
 test("status matches the exact file bytes, binary path, size, mtime and version without starting Codex", async () => {
   const f = fixture("mixed")
@@ -341,6 +379,38 @@ test("status matches the exact file bytes, binary path, size, mtime and version 
   expect(f.starts()).toHaveLength(2)
 })
 
+test("replacing Codex with identical bytes and mtime invalidates cached trust", async () => {
+  const f = fixture()
+  const time = new Date(1700000000000)
+  utimesSync(f.bin, time, time)
+  const status = () => installedCodexTrust(f.env, f.root, true)
+  expect(await codexTrustLines(f)).toEqual([])
+  expect(await status()).toEqual([trusted])
+  const next = join(f.root, "next")
+  copyFileSync(f.bin, next)
+  utimesSync(next, time, time)
+  expect(statSync(next).ino).not.toBe(statSync(f.bin).ino)
+  renameSync(next, f.bin)
+  expect(await status()).toEqual([unchecked])
+  expect(f.starts()).toHaveLength(1)
+})
+
+test("changing only package.json above the canonical bin directory invalidates cached trust", async () => {
+  const f = fixture()
+  const bin = join(f.root, "pkg/bin/codex.js")
+  const manifest = join(f.root, "pkg/package.json")
+  mkdirSync(join(f.root, "pkg/bin"), { recursive: true })
+  renameSync(f.bin, bin)
+  symlinkSync(bin, f.bin)
+  writeFileSync(manifest, '{"version":"0.177.1"}')
+  const status = () => installedCodexTrust(f.env, f.root, true)
+  expect(await codexTrustLines(f)).toEqual([])
+  expect(await status()).toEqual([trusted])
+  writeFileSync(manifest, '{"version":"0.177.2"}')
+  expect(await status()).toEqual([unchecked])
+  expect(f.starts()).toHaveLength(1)
+})
+
 test("corrupt and malformed cache entries are never used or repaired on a read", async () => {
   const f = fixture()
   await codexHookTrust(f)
@@ -348,6 +418,7 @@ test("corrupt and malformed cache entries are never used or repaired on a read",
   const saved = JSON.parse(readFileSync(cache, "utf8"))
   for (const data of [
     "{",
+    JSON.stringify(saved).replace(/"checkedAt":\d+/, '"checkedAt":1700000000.0'),
     ...[{ version: "0.177.2" }, { checkedAt: "today" }, { checkedAt: -1 }, { hooks: [] }, { hooks: [null, null] }].map((change) =>
       JSON.stringify({ ...saved, ...change }),
     ),
