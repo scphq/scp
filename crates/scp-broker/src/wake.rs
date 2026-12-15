@@ -247,6 +247,7 @@ pub struct RootWake<'a> {
     pub root: &'a str,
     pub subagent: &'a str,
     pub wake: String,
+    pub connected: bool,
 }
 
 fn sv(value: impl Into<String>) -> SqlValue {
@@ -839,6 +840,7 @@ impl Core {
             root: parent,
             subagent: id,
             wake: wake_of(&root).unwrap_or("").to_owned(),
+            connected: integer(&root, "wakers").unwrap_or(0) > 0,
         }))
     }
 

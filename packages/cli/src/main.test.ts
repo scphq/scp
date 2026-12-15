@@ -898,9 +898,7 @@ describe("swarm", () => {
     expect([replied.code, replied.stdout.trim()]).toEqual([
       0,
       expect.stringMatching(
-        new RegExp(
-          `^replied msg_\\S+ to local/reply-asker, answering ${request.id.slice(-6)} from local/reply-asker \\(${request.id}\\)\\n  local/reply-asker: stored for its next prompt$`,
-        ),
+        new RegExp(`^replied msg_\\S+ to local/reply-asker, answering ${request.id.slice(-6)} from local/reply-asker \\(${request.id}\\)$`),
       ),
     ])
     const answer = await asking

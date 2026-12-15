@@ -31,6 +31,7 @@ import {
   type EndpointView,
   isTopicAddress,
   LIMITS,
+  type MailWait,
   matches,
   parseTopic,
   type Published,
@@ -407,7 +408,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const lock = takeBrokerLock(join(dir, "broker.lock"))
   const socket = socketPath(dir)
   const connections = new Set<Conn<Connection>>()
-  const waiters = new Map<string, Set<() => void>>()
+  const waiters = new Map<string, Map<() => void, MailWait>>()
   const policyFile = options.policyPath ?? defaultPolicyPath()
   if (!options.policyPath && !accountHomeVerified())
     (options.log ?? console.error)(`relay broker: the user database has no home for this account; the policy path ${policyFile} comes from HOME`)
@@ -485,6 +486,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const sql: Sql = db
     const machine = options.machine ?? options.bridge?.machine
     core = new FederatedCore(sql, {
+      mailWaits: (id) => waiters.get(id)?.values(),
       ...compact({ user: options.user, machine, now: options.now }),
       hostname: shortHostname(),
       hash: (value) => createHash("sha256").update(value).digest("hex"),
@@ -967,7 +969,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   function release(endpoint: string) {
     const waiting = waiters.get(endpoint)
     waiters.delete(endpoint)
-    for (const fn of waiting ?? []) fn()
+    for (const fn of waiting?.keys() ?? []) fn()
   }
 
   function setWaker(s: Conn<Connection>, endpoint: string | undefined) {
@@ -1260,7 +1262,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       const set = id ? waiters.get(id) : undefined
       if (!set) continue
       waiters.delete(id!)
-      for (const fn of set) fn()
+      for (const fn of set.keys()) fn()
     }
     wakers?.kick(endpoint)
   }
@@ -1274,7 +1276,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   }
 
   /** A deadline cut short by EOF, close or a delivery to the optional endpoint. */
-  function waiter(s: Conn<Connection>, ms: number, endpoint?: string) {
+  function waiter(s: Conn<Connection>, ms: number, mail?: MailWait) {
+    const endpoint = mail && s.data.endpoint
     const { promise, resolve } = Promise.withResolvers<void>()
     const done = () => {
       clearTimeout(timer)
@@ -1283,13 +1286,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       resolve()
     }
     const timer = setTimeout(done, ms)
-    if (endpoint) {
+    if (endpoint && mail) {
       let set = waiters.get(endpoint)
       if (!set) {
-        set = new Set()
+        set = new Map()
         waiters.set(endpoint, set)
       }
-      set.add(done)
+      set.set(done, mail)
     }
     s.data.closeWaiters ??= new Set()
     s.data.closeWaiters.add(done)
@@ -1312,7 +1315,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     let quiet = Date.now() + LIMITS.pushQuietS * 1000
     let results = workerResults(result)
     while (gathering(result) && Date.now() < Math.min(quiet, cap)) {
-      await waiter(s, Math.min(quiet, cap) - Date.now(), s.data.endpoint!).promise
+      await waiter(s, Math.min(quiet, cap) - Date.now(), { kind: "stop", ...hookOf(s) }).promise
       if (inputEnded(s)) break
       if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
       result = core.stopWait(s.data.endpoint!, peek)
@@ -1953,7 +1956,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const deadline = Date.now() + waitMs
         let page = read()
         while (!page.messages.length && Date.now() < deadline) {
-          await waiter(s, deadline - Date.now(), s.data.endpoint!).promise
+          await waiter(s, deadline - Date.now(), { kind: "inbox", after: params.offer === true ? 0 : (query.after ?? 0) }).promise
           if (inputEnded(s)) break
           if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
           page = read()
@@ -2133,7 +2136,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const deadline = Date.now() + (options.wake ? waitMs : 0)
         let result = core.inject(s.data.endpoint!, options)
         while (!result.offered.length && Date.now() < deadline) {
-          await waiter(s, deadline - Date.now(), s.data.endpoint!).promise
+          await waiter(s, deadline - Date.now(), { kind: "inject", promptOnly: options.promptOnly, ...hookOf(s) }).promise
           if (inputEnded(s)) break
           if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
           result = core.inject(s.data.endpoint!, options)
@@ -2150,7 +2153,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const idle = (r: StopWaitResult) =>
           !r.messages.length && !r.more && r.workers.length + r.starting > 0 && r.pushes_left > 0 && !r.prompted && !r.wakeable
         while (idle(result) && Date.now() < deadline) {
-          await waiter(s, Math.min(STOP_RECHECK_MS, deadline - Date.now()), s.data.endpoint!).promise
+          await waiter(s, Math.min(STOP_RECHECK_MS, deadline - Date.now()), { kind: "stop", ...hookOf(s) }).promise
           if (inputEnded(s)) break
           if (closing) throw new RelayError("unauthorized", BROKER_STOPPING)
           result = core.stopWait(s.data.endpoint!, peek)
@@ -3893,7 +3896,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const ended = core.requestEnded(me, request, present)
         if (ended) return { ...sent, id: request, pending: true, ended }
         if (Date.now() >= deadline) return { ...sent, id: request, pending: true }
-        await waiter(s, Math.min(ASK_RECHECK_MS, deadline - Date.now()), me).promise
+        await waiter(s, Math.min(ASK_RECHECK_MS, deadline - Date.now()), { kind: "reply", request }).promise
       }
     } finally {
       untrack?.()
@@ -3927,7 +3930,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           logStopFailure(`relay broker: the link did not stop: ${thrownText(error)}`),
         )
         if (idleTimer) clearTimeout(idleTimer)
-        for (const set of [...waiters.values()]) for (const fn of [...set]) fn()
+        for (const set of [...waiters.values()]) for (const fn of [...set.keys()]) fn()
         const deadline = Date.now() + PENDING_GRACE_MS
         while (pending > 0 && Date.now() < deadline) await sleep(5)
         await Promise.race([Promise.all([judge.settled(), unlinked]), sleep(Math.max(0, deadline - Date.now()))])

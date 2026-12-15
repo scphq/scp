@@ -84,17 +84,20 @@ describe("wake", () => {
     expect(sent.deliveries[1]).not.toHaveProperty("wake")
   })
 
-  test("only a live waker or a recent hook in this turn reaches a running recipient before its next prompt", () => {
+  test("turn evidence lasts through a long tool call and expires at the hook idle limit", () => {
     const { core, peer, clock } = setup()
     const process = key(9)
     const { id } = core.claim({ handle: "lane", harness: "codex", process, session: process }).endpoint
     const send = () => core.send(peer.id, { to: "lane", body: "check" }).deliveries[0]!
     const hook = { transient: true, process }
     core.event(id, { kind: "tool" }, hook)
-    clock.now += LIMITS.hookOnlineS * 1000
+    const start = clock.now
+    clock.now += LIMITS.hookOnlineS * 1000 + 1
     const active = send()
     expect(active).not.toHaveProperty("reach")
     expect(active).not.toHaveProperty("idle")
+    clock.now = start + LIMITS.hookIdleS * 1000
+    expect(send()).not.toHaveProperty("reach")
     clock.now++
     core.touch(id)
     expect(send()).toMatchObject({ state: "running", reach: "prompt" })

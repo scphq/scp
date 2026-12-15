@@ -12,7 +12,7 @@ use crate::limits::SendGuard;
 use crate::proto::RpcError;
 use crate::scrub::find_secret;
 use crate::session::clean_text;
-use crate::state::{ConnectionId, Mode};
+use crate::state::{ConnectionId, MailWait, Mode};
 use crate::store::{Row, SqlValue};
 use crate::views::{address, presence};
 use crate::wake::{broker_wake, wake_of};
@@ -497,17 +497,61 @@ impl Core {
                 || self
                     .root_wake(recipient, now)
                     .await?
-                    .is_some_and(|(root, _)| optional_ms(&root, "wakers") > 0);
+                    .is_some_and(|wake| wake.connected);
             return Ok(Some(if woken { "running" } else { "ended" }));
         }
         Ok(Some(if offline { "offline" } else { "running" }))
     }
 
-    fn has_push(row: &Row) -> bool {
+    fn has_push(row: &Row, declined: bool) -> bool {
         (optional_ms(row, "wakers") > 0 && wake_of(row).is_some())
-            || (broker_wake(row)
-                && text(row, "harness_session").is_some_and(|s| !s.is_empty())
-                && text(row, "wake_declined").is_none())
+            || (!declined
+                && (text(row, "hibernate").is_some()
+                    || (broker_wake(row)
+                        && text(row, "harness_session").is_some_and(|s| !s.is_empty()))))
+    }
+
+    fn mid_turn(row: &Row, now: i64) -> bool {
+        integer(row, "hook_seen").is_some()
+            && integer(row, "hook_turn")
+                .is_some_and(|at| at >= now - LIMITS.hook_idle_s as i64 * 1000)
+    }
+
+    /// A delivery wakes every poll on the endpoint, but only some polls return that delivery.
+    async fn wait_shows(&self, row: &Row, seq: i64, now: i64) -> Result<bool, RpcError> {
+        let endpoint = text(row, "id").ok_or_else(RpcError::internal)?;
+        for poll in self.state.mail_waits(endpoint) {
+            let (conn, wait) = poll.as_ref();
+            let shows = match wait {
+                MailWait::Inbox(after) => seq > *after,
+                MailWait::Reply(request) => {
+                    let reply = self.first_reply(endpoint, request, now).await?;
+                    reply.first().and_then(|r| integer(r, "seq")) == Some(seq)
+                }
+                MailWait::Stop | MailWait::Inject { .. } => {
+                    let (_, hook) = self.hook_of(*conn)?;
+                    if hook.transient
+                        && text(row, "process").is_some()
+                        && !self.hook_owns(row, hook.process.as_deref())
+                    {
+                        continue;
+                    }
+                    if let MailWait::Inject { prompt_only } = wait {
+                        self.injection_page(row, now, *prompt_only, true)
+                            .await?
+                            .0
+                            .iter()
+                            .any(|r| integer(r, "seq") == Some(seq))
+                    } else {
+                        self.stop_shows(row, seq, now).await?
+                    }
+                }
+            };
+            if shows {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `send` and `ask` from a connection: checks the policy and attachments, then sends as its endpoint
@@ -1062,9 +1106,11 @@ impl Core {
                     && now - optional_ms(recipient, "last_seen").max(optional_ms(recipient, "hook_seen")) >= ASK_ENDED_GRACE_MS;
                 let reach = self.reach(&sender, recipient, state, offline, now).await?;
                 let woken = reach == Some("running") && text(recipient, "status_state") == Some("done");
-                let needs_hook = reach == Some("running") && !woken && !hibernated && !Self::has_push(recipient);
-                let mid_turn = needs_hook && integer(recipient, "hook_seen").is_some()
-                    && integer(recipient, "hook_turn").is_some_and(|at| at >= now - LIMITS.hook_online_s as i64 * 1000);
+                let declined = text(recipient, "wake_declined").is_some() && text(recipient, "declined_from") == Some(from);
+                let needs_hook = reach == Some("running") && !woken && !Self::has_push(recipient, declined);
+                let mid_turn = needs_hook && Self::mid_turn(recipient, now);
+                let waiting = needs_hook && !mid_turn && self.wait_shows(recipient, seq, now).await?;
+                let wake = if reach == Some("ended") && !hibernated { wake_of(recipient) } else { view["wake"].as_str() };
                 let mut delivery = json!({"endpoint": endpoint, "address": view["address"], "seq": seq, "offline": offline});
                 if queued {
                     delivery["queued"] = json!(true);
@@ -1073,15 +1119,15 @@ impl Core {
                 if let Some(reach) = reach {
                     delivery["state"] = json!(reach);
                 }
-                if needs_hook && !mid_turn {
+                if needs_hook && !mid_turn && !waiting {
                     delivery["reach"] = json!("prompt");
                 }
                 if hibernated && text(recipient, "wake_declined").is_some() {
                     delivery["wake"] = json!("declined");
-                } else if let Some(wake) = view["wake"].as_str().filter(|w| *w != "none") {
+                } else if let Some(wake) = wake.filter(|w| *w != "none") {
                     delivery["wake"] = json!(wake);
                 }
-                if (state == "idle" && !mid_turn) || woken {
+                if (state == "idle" && !mid_turn && !waiting) || woken {
                     delivery["idle"] = json!(true);
                 }
                 if hibernated {
@@ -1503,11 +1549,20 @@ impl Core {
             })
     }
 
+    async fn first_reply(
+        &self,
+        endpoint: &str,
+        request: &str,
+        now: i64,
+    ) -> Result<Vec<Row>, RpcError> {
+        Ok(self.store.all("SELECT m.*, d.seq AS seq FROM messages m JOIN deliveries d ON d.message_id = m.id WHERE m.reply_to = ? AND m.kind = 'reply' AND d.endpoint = ? AND d.expires_at > ? AND (m.from_ep IN (SELECT a.endpoint FROM deliveries a WHERE a.message_id = m.reply_to) OR NOT EXISTS (SELECT 1 FROM deliveries a WHERE a.message_id = m.reply_to)) ORDER BY d.seq LIMIT 1", &[string(request), string(endpoint), SqlValue::Int(now)]).await?)
+    }
+
     /// the first reply to a request this endpoint sent, from one of the request's recipients; reading it counts as receiving
     async fn reply_to(&self, endpoint: &str, request: &str) -> Result<Option<Value>, RpcError> {
         self.own_request(endpoint, request).await?;
         let now = now_ms();
-        let rows = self.store.all("SELECT m.*, d.seq AS seq FROM messages m JOIN deliveries d ON d.message_id = m.id WHERE m.reply_to = ? AND m.kind = 'reply' AND d.endpoint = ? AND d.expires_at > ? AND (m.from_ep IN (SELECT a.endpoint FROM deliveries a WHERE a.message_id = m.reply_to) OR NOT EXISTS (SELECT 1 FROM deliveries a WHERE a.message_id = m.reply_to)) ORDER BY d.seq LIMIT 1", &[string(request), string(endpoint), SqlValue::Int(now)]).await?;
+        let rows = self.first_reply(endpoint, request, now).await?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
@@ -1669,7 +1724,17 @@ impl Core {
                 .ok_or_else(|| RpcError::new(ErrorCode::Unauthorized, "call hello first"))?;
             let closed = connection.closed.clone();
             let stopping = guard.state.stopping.clone();
-            let waiter = guard.state.waiter(&endpoint);
+            let wait = if method == "inbox" {
+                let after = if crate::session::flag(params, "offer") {
+                    0
+                } else {
+                    result["next"].as_i64().unwrap_or(0)
+                };
+                MailWait::Inbox(after)
+            } else {
+                MailWait::Reply(request.clone())
+            };
+            let (waiter, _poll) = guard.state.mail_waiter(&endpoint, conn, wait);
             let notified = waiter.notified();
             let disconnected = closed.notified();
             let stopped = stopping.notified();
@@ -1926,6 +1991,19 @@ mod tests {
         validate_send(params.as_object().unwrap(), limits)
             .err()
             .and_then(|e| e.data.map(|d| d.code))
+    }
+
+    #[test]
+    fn a_long_tool_call_keeps_the_turn_until_the_hook_idle_limit() {
+        let at = 1_800_000_000_000;
+        let row = Row::from([
+            ("hook_seen".into(), SqlValue::Int(at)),
+            ("hook_turn".into(), SqlValue::Int(at)),
+        ]);
+        let until = at + LIMITS.hook_idle_s as i64 * 1000;
+        assert!(Core::mid_turn(&row, at + LIMITS.hook_online_s as i64 * 1000 + 1));
+        assert!(Core::mid_turn(&row, until));
+        assert!(!Core::mid_turn(&row, until + 1));
     }
 
     #[test]

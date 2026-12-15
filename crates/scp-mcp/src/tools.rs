@@ -757,6 +757,17 @@ mod tests {
     }
 
     #[test]
+    fn sent_content_keeps_the_recipient_fields_in_wire_order() {
+        let sent = sent_content(&json!({"deliveries": [{
+            "address": "local/a", "state": "running", "reach": "prompt", "wake": "declined"
+        }]}));
+        assert_eq!(
+            sent["recipients"][0].to_string(),
+            r#"{"address":"local/a","state":"running","reach":"prompt","wake":"declined"}"#
+        );
+    }
+
+    #[test]
     fn the_tools_list_keeps_order_and_drops_spawn_without_one() {
         assert_eq!(tool_names(true).len(), 24);
         assert_eq!(tool_names(false).len(), 23);
