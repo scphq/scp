@@ -71,6 +71,14 @@ impl Approvals {
             .map(|(conn, _)| *conn)
     }
 
+    /// whether `operator` can take one more prompt of `endpoint` under the per-broker, per-operator and per-endpoint bounds
+    fn room(&self, operator: ConnectionId, endpoint: &str) -> bool {
+        let count = |f: &dyn Fn(&Prompt) -> bool| self.prompts.values().filter(|p| f(p)).count();
+        self.prompts.len() < PER_BROKER
+            && count(&|p| p.operator == operator) < PER_OPERATOR
+            && count(&|p| p.endpoint == endpoint) < PER_ENDPOINT
+    }
+
     /// the operator gone: its tree's approvals end and its prompts are withdrawn, their hooks printing nothing
     pub fn drop_operator(&mut self, conn: ConnectionId) {
         self.operators.remove(&conn);
@@ -241,13 +249,7 @@ impl State {
         let now = now_ms();
         let mut approvals = self.approvals();
         let operator = approvals.member_of(&endpoint)?;
-        let count =
-            |f: &dyn Fn(&Prompt) -> bool| approvals.prompts.values().filter(|p| f(p)).count();
-        if ask.ends <= now
-            || approvals.prompts.len() >= PER_BROKER
-            || count(&|p| p.operator == operator) >= PER_OPERATOR
-            || count(&|p| p.endpoint == endpoint) >= PER_ENDPOINT
-        {
+        if ask.ends <= now || !approvals.room(operator, &endpoint) {
             return None;
         }
         let id = format!("prm_{}", hex::encode(rand::random::<[u8; 8]>()));
@@ -276,12 +278,19 @@ impl State {
     }
 
     /// a permission request of harness session `session` of harness instance `process` that its hook did not offer, `why`: the
-    /// operator of the member the session is bound to hears it, as the request waits in the session's own dialog
+    /// operator of the member the session is bound to hears it, as the request waits in the session's own dialog, when the prompt
+    /// would otherwise have opened
     pub fn withhold(&self, process: &str, session: &str, why: &str) {
         let Some(endpoint) = self.bound(process, session) else {
             return;
         };
-        let Some(operator) = self.approvals().member_of(&endpoint) else {
+        let operator = {
+            let approvals = self.approvals();
+            approvals
+                .member_of(&endpoint)
+                .filter(|operator| approvals.room(*operator, &endpoint))
+        };
+        let Some(operator) = operator else {
             return;
         };
         let endpoint = json!({"id": endpoint, "address": self.addresses.get(&endpoint)});
@@ -743,6 +752,17 @@ mod tests {
             told["params"],
             json!({"endpoint": {"id": "ep_lead", "address": "local/lead"}, "reason": "its cwd is over 256 bytes"})
         );
+        let open: Vec<_> = (0..PER_ENDPOINT)
+            .map(|_| f.state.open_prompt(ask("s1")).unwrap())
+            .collect();
+        let _ = methods(&mut f.notes);
+        f.state.withhold("p1", "s1", "its cwd is over 256 bytes");
+        assert!(
+            methods(&mut f.notes).is_empty(),
+            "a fifth request breaks the per-endpoint bound too"
+        );
+        drop(open);
+        f.state.approvals().prompts.clear();
         f.state.withhold("p1", "s2", "its cwd is over 256 bytes");
         f.state.unmember(&["ep_lead"], "takeover");
         let _ = methods(&mut f.notes);
@@ -837,6 +857,100 @@ mod tests {
         assert!(
             f.state.open_prompt(ask("s1")).is_none(),
             "approvals ended for the tree"
+        );
+    }
+
+    /// endpoint `id`, its tool surface on harness session `session` of process `p1`, claimed with grant `by`
+    fn member(state: &mut State, id: &str, session: &str, by: &Row, presented: Option<&str>) {
+        let conn = state.connect();
+        state.bind(conn, Some(id.into()), Mode::Agent);
+        state.connections.get_mut(&conn).unwrap().surface = Some(Surface {
+            instance: format!("mcp-{id}"),
+            process: Some("p1".into()),
+            harness_session: Some(session.into()),
+        });
+        state.addresses.insert(id.into(), format!("local/{id}"));
+        state.claimed(
+            id,
+            &format!("local/{id}"),
+            Some(by),
+            false,
+            presented,
+            false,
+        );
+    }
+
+    #[test]
+    fn prompts_are_bounded_per_operator_and_per_broker() {
+        let mut f = fixture();
+        let mut open = Vec::new();
+        for i in 0..8 {
+            let worker = format!("ep_a{i}");
+            member(
+                &mut f.state,
+                &worker,
+                &format!("a{i}"),
+                &grant(&format!("ha{i}"), "ep_lead"),
+                None,
+            );
+            for _ in 0..PER_ENDPOINT {
+                open.push(f.state.open_prompt(ask(&format!("a{i}"))).unwrap());
+            }
+        }
+        assert_eq!(open.len(), PER_OPERATOR);
+        assert!(f.state.open_prompt(ask("s1")).is_none(), "per operator");
+        let second = f.state.connect();
+        f.state.operate(second);
+        f.state
+            .approvals()
+            .operators
+            .get_mut(&second)
+            .unwrap()
+            .grants
+            .insert("g2".into());
+        member(
+            &mut f.state,
+            "ep_lead2",
+            "b",
+            &grant("g2", "ep_human"),
+            Some("g2"),
+        );
+        for i in 0..8 {
+            let worker = format!("ep_b{i}");
+            member(
+                &mut f.state,
+                &worker,
+                &format!("b{i}"),
+                &grant(&format!("hb{i}"), "ep_lead2"),
+                None,
+            );
+            for _ in 0..PER_ENDPOINT {
+                open.push(f.state.open_prompt(ask(&format!("b{i}"))).unwrap());
+            }
+        }
+        assert_eq!(open.len(), PER_BROKER);
+        let third = f.state.connect();
+        f.state.operate(third);
+        f.state
+            .approvals()
+            .operators
+            .get_mut(&third)
+            .unwrap()
+            .grants
+            .insert("g3".into());
+        member(
+            &mut f.state,
+            "ep_lead3",
+            "c",
+            &grant("g3", "ep_human"),
+            Some("g3"),
+        );
+        assert!(f.state.open_prompt(ask("c")).is_none(), "per broker");
+        let (id, _) = &open[PER_OPERATOR];
+        f.state.answer_prompt(second, id, false).unwrap();
+        assert!(
+            f.state.open_prompt(ask("c")).is_some(),
+            "an answer frees a slot"
         );
     }
 }
