@@ -443,6 +443,19 @@ impl Database {
         }
     }
 }
+const KEEP_JUDGED: &str = "INSERT INTO judge_sent(account_id,from_ep,client_id,fingerprint,result,created_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id,from_ep,client_id) DO UPDATE SET fingerprint=excluded.fingerprint,result=excluded.result,created_at=excluded.created_at";
+
+fn delivery_sequences(result: &mut serde_json::Value, deliveries: &[Delivery]) {
+    if let Some(values) = result
+        .get_mut("deliveries")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for (value, delivery) in values.iter_mut().zip(deliveries) {
+            value["seq"] = serde_json::json!(delivery.seq);
+        }
+    }
+}
+
 impl Transaction {
     async fn purge_device_codes(&mut self, now: i64) -> Result<u64> {
         self.execute(
@@ -900,12 +913,34 @@ impl Transaction {
             .await?;
         }
         for (from, client, result) in changes.idempotency_results {
-            valid(&result)?;
-            let held = self.rows("SELECT payload FROM idempotency WHERE account_id=$1 AND from_ep=$2 AND client_id=$3", args![a, &from, &client]).await?;
+            let settled: serde_json::Value =
+                serde_json::from_str(&result).map_err(|_| StoreError::Conflict)?;
+            let id = settled["id"].as_str().ok_or(StoreError::Conflict)?;
+            let message_id = match self {
+                Self::Sqlite(_) => "json_extract(result,'$.id')",
+                Self::Postgres(_) => "result::json->>'id'",
+            };
+            let held = self
+                .rows(
+                    &format!(
+                        "SELECT payload FROM idempotency WHERE account_id=$1
+                         AND from_ep=$2 AND client_id=$3 AND {message_id}=$4"
+                    ),
+                    args![a, &from, &client, id],
+                )
+                .await?;
             if let Some(row) = held.first() {
                 let mut stored: Idempotency = row.payload()?;
                 stored.result = result.clone();
                 self.execute("UPDATE idempotency SET result=$4,payload=$5 WHERE account_id=$1 AND from_ep=$2 AND client_id=$3", args![a, &from, &client, &result, &json(&stored)?]).await?;
+                self.execute(
+                    &format!(
+                        "UPDATE judge_sent SET result=$4 WHERE account_id=$1
+                         AND from_ep=$2 AND client_id=$3 AND {message_id}=$5"
+                    ),
+                    args![a, &from, &client, &result, id],
+                )
+                .await?;
             }
         }
         for (topic, cursor) in changes.topic_xcursors {
@@ -932,6 +967,36 @@ impl Transaction {
         for (log, e) in events {
             valid(&e.detail)?;
             self.execute(&format!("INSERT INTO {}(account_id,at,kind,endpoint,reference,detail) VALUES($1,$2,$3,$4,$5,$6)",event_table(log)),args![a,e.at,&e.kind,&e.endpoint,&e.reference,&e.detail]).await?;
+        }
+        if let Some(release) = changes.release {
+            let h = &release.hold;
+            let at = h.resolved_at.ok_or(StoreError::Conflict)?;
+            valid(&h.params)?;
+            valid(&h.verdict)?;
+            let updated = self
+                .execute(
+                    "UPDATE judge_holds SET state='released',params=$4,verdict=$5,reviewed_by=$6,resolved_at=$7,review=NULL
+                     WHERE account_id=$1 AND id=$2 AND from_ep=$3 AND state='held' AND expires_at>$7",
+                    args![a, &h.id, &h.from_ep, &h.params, &h.verdict, &h.by, at],
+                )
+                .await?;
+            if updated != 1 {
+                return Err(StoreError::NotFound);
+            }
+            if let Some(key) = &h.client_id {
+                self.execute(
+                    KEEP_JUDGED,
+                    args![
+                        a,
+                        &h.from_ep,
+                        key,
+                        &release.fingerprint,
+                        &release.result.to_string(),
+                        at
+                    ],
+                )
+                .await?;
+            }
         }
         Ok(())
     }
@@ -1881,7 +1946,7 @@ impl<T: Backend> RelayStore for T {
         m: Message,
         ds: Vec<NewDelivery>,
         i: Option<Idempotency>,
-        changes: HubWrite,
+        mut changes: HubWrite,
     ) -> Result<Vec<Delivery>> {
         valid(&m.envelope)?;
         let mut t = self.db().begin(a).await?;
@@ -1900,18 +1965,31 @@ impl<T: Backend> RelayStore for T {
                 state: d.state,
             });
         }
+        if let Some(release) = &mut changes.release {
+            delivery_sequences(&mut release.result, &out);
+        }
+        let fingerprint = changes.judge_fingerprint.take();
         t.hub_write(a, changes).await?;
         if let Some(mut i) = i {
             valid(&i.result)?;
             let mut result: serde_json::Value = parse(&i.result)?;
-            if let Some(deliveries) = result
-                .get_mut("deliveries")
-                .and_then(serde_json::Value::as_array_mut)
-            {
-                for (value, delivery) in deliveries.iter_mut().zip(&out) {
-                    value["seq"] = serde_json::json!(delivery.seq);
-                }
+            if result["deliveries"].is_array() {
+                delivery_sequences(&mut result, &out);
                 i.result = result.to_string();
+            }
+            if let Some(digest) = fingerprint {
+                t.execute(
+                    KEEP_JUDGED,
+                    args![
+                        a,
+                        &i.from_ep,
+                        &i.client_id,
+                        &digest,
+                        &i.result,
+                        i.created_at
+                    ],
+                )
+                .await?;
             }
             t.execute("INSERT INTO idempotency(account_id,from_ep,client_id,created_at,payload,payload_hash,result) VALUES($1,$2,$3,$4,$5,$6,$7)",args![a,&i.from_ep,&i.client_id,i.created_at,&json(&i)?,&i.payload_hash,&i.result]).await?;
         }
@@ -2334,6 +2412,12 @@ impl<T: Backend> RelayStore for T {
             .await?
             .is_empty())
     }
+    fn atomic_judge_fingerprint(&self) -> bool {
+        true
+    }
+    fn atomic_hold_release(&self) -> bool {
+        true
+    }
     async fn put_hold(&self, a: &str, h: Hold) -> Result<()> {
         valid(&h.params)?;
         valid(&h.origin)?;
@@ -2357,10 +2441,38 @@ impl<T: Backend> RelayStore for T {
         self.db().rows(&format!("SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND ($2 IS NULL OR state=$2) ORDER BY created_at DESC,id DESC LIMIT $3"),args![a,&state.map(str::to_owned),limit]).await?.iter().map(hold).collect()
     }
     async fn waiting_hold(&self, a: &str, from: &str, client_id: &str) -> Result<Option<Hold>> {
-        Ok(self.db().rows(&format!("SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND from_ep=$2 AND client_id=$3 AND state IN ('held','releasing') ORDER BY created_at DESC LIMIT 1"),args![a,from,client_id]).await?.first().map(hold).transpose()?)
+        self.db()
+            .rows(
+                &format!(
+                    "SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND from_ep=$2
+                     AND client_id=$3 AND state IN ('held','releasing')
+                     ORDER BY created_at DESC,id DESC LIMIT 1"
+                ),
+                args![a, from, client_id],
+            )
+            .await?
+            .first()
+            .map(hold)
+            .transpose()
+    }
+    fn lists_waiting_hold_keys(&self) -> bool {
+        true
+    }
+    async fn waiting_hold_keys(&self, a: &str, from: &str) -> Result<Vec<String>> {
+        self.db()
+            .rows(
+                "SELECT client_id FROM judge_holds WHERE account_id=$1 AND from_ep=$2
+                 AND client_id IS NOT NULL AND state IN ('held','releasing')
+                 ORDER BY created_at DESC,id DESC",
+                args![a, from],
+            )
+            .await?
+            .iter()
+            .map(|r| r.text("client_id"))
+            .collect()
     }
     async fn due_holds(&self, a: &str, now: i64) -> Result<Vec<Hold>> {
-        self.db().rows(&format!("SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND state='held' AND (expires_at<=$2 OR review IS NOT NULL) ORDER BY created_at,id"),args![a,now]).await?.iter().map(hold).collect()
+        self.db().rows(&format!("SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND ((state IN ('held','releasing') AND expires_at<=$2) OR (state='held' AND review IS NOT NULL)) ORDER BY created_at,id"),args![a,now]).await?.iter().map(hold).collect()
     }
     async fn update_hold(&self, a: &str, h: Hold, expect: &str) -> Result<bool> {
         valid(&h.params)?;
@@ -2368,7 +2480,7 @@ impl<T: Backend> RelayStore for T {
         Ok(self.db().execute("UPDATE judge_holds SET params=$3,verdict=$4,state=$5,reviewed_by=$6,resolved_at=$7,review=$8 WHERE account_id=$1 AND id=$2 AND state=$9",args![a,&h.id,&h.params,&h.verdict,&h.state,&h.by,h.resolved_at,&h.review,expect]).await? == 1)
     }
     async fn hold_accounts(&self, now: i64) -> Result<Vec<Account>> {
-        self.db().rows("SELECT a.payload FROM accounts a WHERE EXISTS (SELECT 1 FROM judge_holds h WHERE h.account_id=a.id AND ((h.state='held' AND (h.review IS NOT NULL OR h.expires_at<=$1)) OR h.state='releasing'))", args![now])
+        self.db().rows("SELECT a.payload FROM accounts a WHERE EXISTS (SELECT 1 FROM judge_holds h WHERE h.account_id=a.id AND ((h.state IN ('held','releasing') AND h.expires_at<=$1) OR (h.state='held' AND h.review IS NOT NULL)))", args![now])
             .await?.iter().map(DataRow::payload).collect()
     }
     async fn purge_holds(&self, a: &str, resolved_before: i64, sent_before: i64) -> Result<()> {
@@ -2400,7 +2512,12 @@ impl<T: Backend> RelayStore for T {
         now: i64,
     ) -> Result<()> {
         valid(result)?;
-        self.db().execute("INSERT INTO judge_sent(account_id,from_ep,client_id,fingerprint,result,created_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id,from_ep,client_id) DO UPDATE SET fingerprint=excluded.fingerprint,result=excluded.result,created_at=excluded.created_at",args![a,from,client_id,fingerprint,result,now]).await?;
+        self.db()
+            .execute(
+                KEEP_JUDGED,
+                args![a, from, client_id, fingerprint, result, now],
+            )
+            .await?;
         Ok(())
     }
 }
