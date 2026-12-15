@@ -33,6 +33,8 @@ pub enum StoreError {
 /// A store operation's result.
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+const OPEN_HOLD_KEYS_UNAVAILABLE: &str = "open hold keys unavailable";
+
 /// An account, addressed by its globally unique handle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -866,7 +868,13 @@ pub trait RelayStore: Send + Sync + 'static {
     ) -> Result<()>;
     /// Whether a credential ever connected to the account's hub.
     async fn hub_credential(&self, account_id: &str, credential_id: &str) -> Result<bool>;
-    /// Whether route_message commits HubWrite::release with the deliveries.
+    /// Whether route_message saves HubWrite::judge_fingerprint and its result atomically
+    /// for judge_sent. By default the relay refuses new keyed sends that need judging.
+    fn atomic_judge_fingerprint(&self) -> bool {
+        false
+    }
+    /// Whether route_message and hub_write commit HubWrite::release with the retry result
+    /// and any deliveries. By default the relay refuses releases before delivery.
     fn atomic_hold_release(&self) -> bool {
         false
     }
@@ -882,8 +890,16 @@ pub trait RelayStore: Send + Sync + 'static {
         from_ep: &str,
         client_id: &str,
     ) -> Result<Option<Hold>>;
-    /// The sender's open hold keys, newest first, including unnormalized keys.
-    async fn waiting_hold_keys(&self, account_id: &str, from_ep: &str) -> Result<Vec<String>>;
+    /// All raw held or releasing keys for the sender, newest first. The default fails
+    /// while any hold is open in the account because a partial list could miss a retry.
+    async fn waiting_hold_keys(&self, account_id: &str, _from_ep: &str) -> Result<Vec<String>> {
+        for state in ["held", "releasing"] {
+            if !self.holds(account_id, Some(state), 1).await?.is_empty() {
+                return Err(StoreError::Backend(OPEN_HOLD_KEYS_UNAVAILABLE.into()));
+            }
+        }
+        Ok(Vec::new())
+    }
     /// Expired held or releasing messages and held messages awaiting review, oldest first.
     async fn due_holds(&self, account_id: &str, now: i64) -> Result<Vec<Hold>>;
     /// Replace a hold's mutable fields while it is in state `expect`; false when it is not.

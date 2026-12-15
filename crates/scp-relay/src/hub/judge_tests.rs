@@ -1,6 +1,9 @@
 use super::*;
 use scp_core::judge::provider::{JudgeClient, ProviderError};
 
+#[path = "judge_store.rs"]
+mod judge_store;
+
 #[derive(Default)]
 struct Model {
     answers:
@@ -65,6 +68,16 @@ async fn account_grant(store: &dyn RelayStore, handle: &str) -> Grant {
 }
 async fn judged_at(url: &str, model: Model, enabled: bool) -> Judged {
     let store = scp_relay_store::connect(url).await.unwrap();
+    judged_with(store, model, enabled).await
+}
+async fn legacy_store() -> Judged {
+    let sqlite = scp_relay_store::SqliteStore::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let store = Arc::new(judge_store::LegacyStore(sqlite));
+    judged_with(store, Model::default(), true).await
+}
+async fn judged_with(store: Arc<dyn RelayStore>, model: Model, enabled: bool) -> Judged {
     let grant = account_grant(store.as_ref(), "acme").await;
     if enabled {
         store
@@ -284,6 +297,73 @@ impl Judged {
             created_at: 0,
         }
     }
+}
+
+#[tokio::test]
+async fn store_defaults_refuse_new_keyed_judgments_before_calling_the_model() {
+    let j = legacy_store().await;
+    let params = json!({"to":"direct/agent","body":"plan","client_id":"c1"});
+    let error = j.send(params.clone()).await;
+    assert_eq!(error["error"]["data"]["code"], "unavailable", "{error}");
+    assert_eq!(j.model.calls.load(Ordering::SeqCst), 0);
+    assert!(j.inbox().await.is_empty());
+
+    j.hub
+        .store
+        .set_judge_enabled(&j.grant.user_id, false, crate::now_ms())
+        .await
+        .unwrap();
+    let sent = j.send(params.clone()).await;
+    assert!(sent["result"]["id"].is_string(), "{sent}");
+    j.retry(params, sent["result"].clone()).await;
+    assert_eq!(j.inbox().await.len(), 1);
+}
+
+#[tokio::test]
+async fn store_defaults_block_equivalent_hold_keys_even_with_judging_off() {
+    for releasing in [false, true] {
+        let j = legacy_store().await;
+        let store = &j.hub.store;
+        let account = &j.grant.user_id;
+        let mut params = json!({"to":"direct/agent","body":"plan"});
+        let mut legacy = if releasing {
+            j.unconfirmed(&params).await
+        } else {
+            j.held(&params).await
+        };
+        let raw = " c\u{200b}1 ";
+        params["client_id"] = json!(raw);
+        legacy.id = validation::new_id("hold_");
+        legacy.client_id = Some(raw.into());
+        legacy.params = params.to_string();
+        store.put_hold(account, legacy).await.unwrap();
+        store
+            .set_judge_enabled(account, false, crate::now_ms())
+            .await
+            .unwrap();
+        params["client_id"] = json!("c1");
+        let error = j.send(params).await;
+        assert_eq!(error["error"]["data"]["code"], "unavailable", "{error}");
+        assert!(j.inbox().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn store_defaults_keep_an_exact_retry_held_and_refuse_release() {
+    let j = legacy_store().await;
+    let mut params = json!({"to":"direct/agent","body":"plan"});
+    let hold = j.held(&params).await;
+    params["client_id"] = json!(hold.id);
+    let retry = j.send(params).await;
+    assert_eq!(retry["result"]["held"]["hold_id"], hold.id);
+    let error = j
+        .hub
+        .judge_release(&j.account_ref(), &hold.id, false, "owner")
+        .await
+        .unwrap_err();
+    assert_eq!(error["data"]["code"], "unavailable", "{error}");
+    assert_eq!(j.stored_hold(&hold.id).await, hold);
+    assert!(j.inbox().await.is_empty());
 }
 
 #[tokio::test]

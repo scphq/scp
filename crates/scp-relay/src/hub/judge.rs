@@ -523,6 +523,12 @@ impl AccountHub {
         if recipients.is_empty() {
             return self.send_message(c, from, p, floor, false).await;
         }
+        if client_id.is_some() && !self.store.atomic_judge_fingerprint() {
+            return Err(Error::new(
+                "unavailable",
+                "this host cannot save judged sends atomically",
+            ));
+        }
         let ttl = match p.get("ttl_s") {
             None => LIMITS.ttl_default_s as i64,
             Some(v) => v

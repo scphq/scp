@@ -1358,7 +1358,7 @@ async fn hub_suite(s: Arc<dyn RelayStore>) {
             Some(idempotency),
             HubWrite {
                 states: vec![("sent".into(), Some("true".into()))],
-                judge_fingerprint: Some("original".into()),
+                judge_fingerprint: s.atomic_judge_fingerprint().then(|| "original".into()),
                 ..HubWrite::default()
             },
         )
@@ -1373,10 +1373,12 @@ async fn hub_suite(s: Arc<dyn RelayStore>) {
     )
     .unwrap();
     assert_eq!(result["deliveries"][0]["seq"], ds[0].seq);
-    assert_eq!(
-        s.judge_sent("hub", &endpoint.id, "send", 0).await.unwrap(),
-        Some(("original".into(), result.to_string()))
-    );
+    if s.atomic_judge_fingerprint() {
+        assert_eq!(
+            s.judge_sent("hub", &endpoint.id, "send", 0).await.unwrap(),
+            Some(("original".into(), result.to_string()))
+        );
+    }
     assert_eq!(s.sent_count("hub", 0).await.unwrap(), 1);
     assert_eq!(s.sent_count("hub", 4).await.unwrap(), 0);
     assert_eq!(s.sent_count("b", 0).await.unwrap(), 1);
@@ -2316,8 +2318,15 @@ async fn credential_counts_suite(s: Arc<dyn RelayStore>) {
     assert_eq!(s.credential_counts("a", 49).await.unwrap(), (0, 0));
 }
 
+async fn check_open_keys(s: &dyn RelayStore, from: &str, expected: &[&str]) {
+    match s.waiting_hold_keys("a", from).await {
+        Err(StoreError::Backend(reason)) => assert_eq!(reason, OPEN_HOLD_KEYS_UNAVAILABLE),
+        keys => assert_eq!(keys.unwrap(), expected),
+    }
+}
+
 async fn judge_suite(s: Arc<dyn RelayStore>) {
-    assert!(s.atomic_hold_release());
+    assert!(s.waiting_hold_keys("a", "ep1").await.unwrap().is_empty());
     assert!(!s.judge_enabled("a").await.unwrap());
     s.set_judge_enabled("a", true, 5).await.unwrap();
     assert!(s.judge_enabled("a").await.unwrap());
@@ -2371,11 +2380,8 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     claimed.state = "releasing".into();
     assert!(s.update_hold("a", claimed.clone(), "held").await.unwrap());
     assert!(!s.update_hold("a", claimed.clone(), "held").await.unwrap());
-    assert_eq!(
-        s.waiting_hold_keys("a", "ep1").await.unwrap(),
-        ["c-h2", "c-h1"]
-    );
-    assert!(s.waiting_hold_keys("a", "ep2").await.unwrap().is_empty());
+    check_open_keys(s.as_ref(), "ep1", &["c-h2", "c-h1"]).await;
+    check_open_keys(s.as_ref(), "ep2", &[]).await;
     assert!(s.hold_accounts(109).await.unwrap().is_empty());
     assert_eq!(s.hold_accounts(110).await.unwrap()[0].id, "a");
     assert_eq!(s.due_holds("a", 110).await.unwrap(), vec![claimed.clone()]);
@@ -2405,7 +2411,7 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     );
     assert_eq!(s.hold("a", "h1").await.unwrap(), Some(resolved));
     assert!(s.waiting_hold("a", "ep1", "c-h1").await.unwrap().is_none());
-    assert_eq!(s.waiting_hold_keys("a", "ep1").await.unwrap(), ["c-h2"]);
+    check_open_keys(s.as_ref(), "ep1", &["c-h2"]).await;
     s.put_judge_sent("a", "ep1", "c1", "f1", "{\"id\":\"m1\"}", 40)
         .await
         .unwrap();
@@ -2422,8 +2428,35 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     assert!(s.hold("a", "h1").await.unwrap().is_none());
     assert!(s.hold("a", "h2").await.unwrap().is_some());
     assert!(s.judge_sent("a", "ep1", "c1", 0).await.unwrap().is_none());
+    if s.atomic_hold_release() {
+        release_suite(s.as_ref(), held("h2", 20)).await;
+    }
+    for id in ["tie1", "tie3", "tie2"] {
+        let mut h = held(id, 30);
+        h.client_id = Some("tie".into());
+        s.put_hold("a", h).await.unwrap();
+    }
+    let newest = s.waiting_hold("a", "ep1", "tie").await.unwrap().unwrap();
+    assert_eq!(newest.id, "tie3");
+    s.hub_write(
+        "a",
+        HubWrite {
+            purge: true,
+            ..HubWrite::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(s.hold("a", "h2").await.unwrap().is_none());
+    assert!(s.judge_enabled("a").await.unwrap());
+    assert!(s.hub_credential("a", "cred1").await.unwrap());
+    s.set_judge_enabled("a", false, 6).await.unwrap();
+    assert!(!s.judge_enabled("a").await.unwrap());
+}
+
+async fn release_suite(s: &dyn RelayStore, held: Hold) {
     let release = |at| {
-        let mut h = held("h2", 20);
+        let mut h = held.clone();
         h.state = "released".into();
         h.by = Some("owner".into());
         h.resolved_at = Some(at);
@@ -2482,27 +2515,6 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
         Err(StoreError::NotFound)
     ));
     assert!(s.message("a", "again").await.unwrap().is_none());
-    for id in ["tie1", "tie3", "tie2"] {
-        let mut h = held(id, 30);
-        h.client_id = Some("tie".into());
-        s.put_hold("a", h).await.unwrap();
-    }
-    let newest = s.waiting_hold("a", "ep1", "tie").await.unwrap().unwrap();
-    assert_eq!(newest.id, "tie3");
-    s.hub_write(
-        "a",
-        HubWrite {
-            purge: true,
-            ..HubWrite::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert!(s.hold("a", "h2").await.unwrap().is_none());
-    assert!(s.judge_enabled("a").await.unwrap());
-    assert!(s.hub_credential("a", "cred1").await.unwrap());
-    s.set_judge_enabled("a", false, 6).await.unwrap();
-    assert!(!s.judge_enabled("a").await.unwrap());
 }
 
 async fn topics_suite(s: Arc<dyn RelayStore>) {
@@ -3293,9 +3305,15 @@ mod tests {
         admin.close().await;
         task.unwrap();
     }
+    async fn sql_suite(s: Arc<dyn RelayStore>) {
+        assert!(s.atomic_hold_release());
+        assert!(s.atomic_judge_fingerprint());
+        run_suite(s).await;
+    }
+
     #[tokio::test]
     async fn sqlite_memory() {
-        run_suite(Arc::new(
+        sql_suite(Arc::new(
             SqliteStore::connect("sqlite::memory:").await.unwrap(),
         ))
         .await;
@@ -3323,7 +3341,7 @@ mod tests {
             seed_legacy!(&pool, include_str!("../migrations/sqlite/0001_init.sql"));
             let s = Arc::new(SqliteStore::connect(&url).await.unwrap());
             check_upgrade!(&pool, s);
-            run_suite(s).await;
+            sql_suite(s).await;
             pool.close().await;
         }
         let s = SqliteStore::connect(&url).await.unwrap();
@@ -3367,7 +3385,7 @@ mod tests {
             seed_legacy!(&pool, include_str!("../migrations/postgres/0001_init.sql"));
             let s = Arc::new(PostgresStore::connect(&test_url).await.unwrap());
             check_upgrade!(&pool, s);
-            run_suite(s).await;
+            sql_suite(s).await;
             pool.close().await;
             let reconnected = PostgresStore::connect(&test_url).await.unwrap();
             assert_eq!(reconnected.account("alpha").await.unwrap().unwrap().id, "a");

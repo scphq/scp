@@ -2412,6 +2412,9 @@ impl<T: Backend> RelayStore for T {
             .await?
             .is_empty())
     }
+    fn atomic_judge_fingerprint(&self) -> bool {
+        true
+    }
     fn atomic_hold_release(&self) -> bool {
         true
     }
