@@ -925,6 +925,7 @@ impl AccountHub {
         from: &str,
         p: &Value,
         floor: u64,
+        prior: Option<Idempotency>,
     ) -> Result<Value> {
         server_fields(p)?;
         for k in ["reply_to", "require_reply", "live"] {
@@ -991,10 +992,7 @@ impl AccountHub {
             .as_str()
             .unwrap_or("text/markdown")
             .to_owned();
-        let client_id = text(p.get("client_id"), "client_id", 128)?
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
+        let client_id = send::client_key(p)?;
         let requested = text(p.get("thread"), "thread", 64)?;
         let now = crate::now_ms();
         let payload = crate::hash(
@@ -1009,39 +1007,10 @@ impl AccountHub {
             ])
             .to_string(),
         );
-        if !client_id.is_empty()
-            && let Some(seen) = self
-                .store
-                .idempotency(&self.account_id, from, &client_id)
-                .await?
-            && seen.created_at >= now - 86_400_000
+        if let Some(result) = self
+            .send_replay(from, client_id.as_deref(), prior, &payload, now)
+            .await?
         {
-            if seen.payload_hash != payload {
-                return Err(invalid(
-                    "client_id was already used for a different message",
-                ));
-            }
-            let mut result: Value = serde_json::from_str(&seen.result)
-                .map_err(|_| Error::new("unavailable", "invalid stored result"))?;
-            if let Some(object) = result.as_object_mut()
-                && let Some(at) = object.remove("pending_at").and_then(|v| v.as_i64())
-            {
-                let waiting = object
-                    .remove("pending_contacts")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                if at > now - 600_000 {
-                    return Err(Error::rate(
-                        &format!(
-                            "the publish under client_id {client_id} is still reaching subscribers of other accounts"
-                        ),
-                        1,
-                    ));
-                }
-                let refused = object.get("refused").and_then(Value::as_u64).unwrap_or(0);
-                object.insert("refused".into(), json!(refused + waiting));
-            }
-            result["duplicate"] = json!(true);
             return Ok(result);
         }
         let sf = fields(&sender);
@@ -1226,7 +1195,7 @@ impl AccountHub {
             Some(&id),
             json!({"topic":address,"kind":kind,"hop":hop,"thread":thread,"bytes":body.len(),"data_class":data_class,"reached":accepted.len()-queued,"queued":queued,"refused":refusals.len(),"codes":codes}),
         ));
-        let waiting = if t.row.access == "all" && !client_id.is_empty() {
+        let waiting = if t.row.access == "all" && client_id.is_some() {
             self.store
                 .topic_xsubs(&self.account_id, &t.row.id)
                 .await?
@@ -1236,12 +1205,15 @@ impl AccountHub {
         } else {
             0
         };
-        c.stage_release(&mut changes, &mut result, waiting > 0)?;
-        let idem = (!client_id.is_empty()).then(|| {
+        c.stage_release(&mut changes, &mut result)?;
+        let idem = client_id.as_ref().map(|client_id| {
             let mut stored = result.clone();
             if waiting > 0 {
                 stored["pending_at"] = json!(now);
                 stored["pending_contacts"] = json!(waiting);
+                if let Some(release) = &mut changes.release {
+                    release.result = stored.clone();
+                }
             }
             Idempotency {
                 from_ep: from.into(),
@@ -1277,8 +1249,8 @@ impl AccountHub {
                 idem,
                 changes,
             )
-            .await
-            .map_err(conflict)?;
+            .await;
+        let deliveries = self.release_write(c, deliveries, conflict).await?;
         self.observe(from, now);
         for e in &accepted {
             self.observe(&e.id, now);
@@ -1294,7 +1266,7 @@ impl AccountHub {
             Err(_) if c.release.is_some() => {
                 tracing::warn!("contact subscriptions unavailable after hold release");
                 result["refused"] = json!(refusals.len() + waiting);
-                None
+                client_id.map(|key| xacct::Fanout::failed(from, key))
             }
             Err(error) => return Err(error),
         };

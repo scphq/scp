@@ -1416,6 +1416,19 @@ pub(super) struct Fanout {
     pub(super) judged: Option<Value>,
 }
 
+impl Fanout {
+    pub(super) fn failed(from: &str, key: String) -> Self {
+        Self {
+            result: Value::Null,
+            from: from.into(),
+            client_id: Some(key),
+            outs: Vec::new(),
+            refused: 0,
+            judged: None,
+        }
+    }
+}
+
 impl AccountHub {
     /// A subscription call on a contact's topic, checked on this side, then run by that account's hub.
     pub(super) async fn xtopic_step(
@@ -1756,9 +1769,7 @@ impl AccountHub {
         Ok(Some(Fanout {
             result: Value::Null,
             from: sender.id.clone(),
-            client_id: text(p.get("client_id"), "client_id", 128)?
-                .as_str()
-                .map(str::to_owned),
+            client_id: send::client_key(p)?,
             outs,
             refused,
             judged: None,

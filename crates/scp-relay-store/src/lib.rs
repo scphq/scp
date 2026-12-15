@@ -290,12 +290,12 @@ pub struct Hold {
     pub review: Option<String>,
 }
 
-/// A purged hold and the retry result of its delivery. Contact publishes settle their result later.
+/// A purged hold and its retry result, including any pending contact deliveries.
 #[derive(Debug, Clone)]
 pub struct HoldRelease {
     pub hold: Hold,
     pub fingerprint: String,
-    pub result: Option<serde_json::Value>,
+    pub result: serde_json::Value,
 }
 
 /// Clear a bridge's topics flag. Drop unread topic mail and subscriptions if

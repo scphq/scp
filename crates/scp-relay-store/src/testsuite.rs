@@ -2421,7 +2421,7 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
             release: Some(Box::new(HoldRelease {
                 hold: h,
                 fingerprint: "digest".into(),
-                result: Some(serde_json::json!({"deliveries":[{}]})),
+                result: serde_json::json!({"deliveries":[{}]}),
             })),
             ..HubWrite::default()
         }

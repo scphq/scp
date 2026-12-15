@@ -961,7 +961,7 @@ impl Transaction {
             if updated != 1 {
                 return Err(StoreError::NotFound);
             }
-            if let (Some(key), Some(result)) = (&h.client_id, &release.result) {
+            if let Some(key) = &h.client_id {
                 self.execute(
                     KEEP_JUDGED,
                     args![
@@ -969,7 +969,7 @@ impl Transaction {
                         &h.from_ep,
                         key,
                         &release.fingerprint,
-                        &result.to_string(),
+                        &release.result.to_string(),
                         at
                     ],
                 )
@@ -1943,10 +1943,8 @@ impl<T: Backend> RelayStore for T {
                 state: d.state,
             });
         }
-        if let Some(release) = &mut changes.release
-            && let Some(result) = &mut release.result
-        {
-            delivery_sequences(result, &out);
+        if let Some(release) = &mut changes.release {
+            delivery_sequences(&mut release.result, &out);
         }
         t.hub_write(a, changes).await?;
         if let Some(mut i) = i {
