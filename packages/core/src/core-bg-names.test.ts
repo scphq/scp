@@ -172,6 +172,7 @@ describe("a background session the harness daemon runs", () => {
       const fork = { harness_session: S2, harness_origin: S }
       if (order === "hook") expect(hook(13, { harness_session: S2 }).endpoint.id).not.toBe(w1.id)
       expect(shim(13, { ...named, ...fork }).endpoint.id).toBe(w1.id)
+      expect(core.objLocalSource(w1.id)?.session).toBe(S2)
       expect(hook(13, { harness_session: S2 }).endpoint.id).toBe(w1.id)
       expect(core.whoami(w1.id)).toMatchObject({ address: "local/w1", parent: lead.address })
       expect(core.list({ all: true }).find((view) => view.id === w1.id)?.presence).not.toBe("hibernated")
@@ -201,6 +202,128 @@ describe("a background session the harness daemon runs", () => {
       ).toEqual([w1.id])
       expect(local(core)).toEqual(["local/lead", "local/w1"])
     })
+
+  for (const reported of [false, true]) {
+    test(`a ticket carries an earlier resume and its transcript when the shim ${reported ? "reports" : "omits"} the new id`, () => {
+      const { core, hook, shim, named, w1 } = stopped()
+      const ticket = core.wakeDue(w1.id)!.ticket!
+      const fresh = hook(13, { harness_session: S2 }).endpoint
+      expect(fresh.id).not.toBe(w1.id)
+      const transcript = `/work/${S2}.jsonl`
+      core.event(fresh.id, { kind: "session_start", summary: "resume", session_id: S2, transcript_path: transcript }, { transient: true, process: key(13) })
+      expect(shim(13, { ...named, ticket, ...(reported ? { harness_session: S2 } : {}) }).endpoint.id).toBe(w1.id)
+      expect(core.objLocalSource(w1.id)).toMatchObject({ session: S2, transcript })
+      expect(core.objLocalSource(fresh.id)).toMatchObject({ session: null, transcript: null })
+    })
+  }
+
+  test("a ticketed shim arriving first replaces the old id and drops its transcript only once", () => {
+    const { core, hook, shim, tool, named, w1, sql } = stopped()
+    sql.all("UPDATE endpoints SET harness_transcript = ? WHERE id = ?", `/work/${S}.jsonl`, w1.id)
+    const ticket = core.wakeDue(w1.id)!.ticket!
+    expect(shim(13, { ...named, ticket, harness_session: S2 }).endpoint.id).toBe(w1.id)
+    expect(core.objLocalSource(w1.id)).toMatchObject({ session: S2, transcript: null })
+    expect(hook(13, { harness_session: S }).endpoint.id).toBe(w1.id)
+    tool(w1.id, 13, S)
+    expect(core.objLocalSource(w1.id)).toMatchObject({ session: S2, transcript: null })
+  })
+
+  for (const via of ["ticket", "origin"] as const) {
+    test(`a shim returning by ${via} takes no transcript from a hook that reported a different id`, () => {
+      const { core, hook, shim, named, w1 } = stopped()
+      const resume = via === "ticket" ? { ticket: core.wakeDue(w1.id)!.ticket! } : { harness_origin: S }
+      const fresh = hook(13, { harness_session: "other" }).endpoint
+      core.event(fresh.id, { kind: "tool", session_id: "other", transcript_path: "/work/other.jsonl" }, { transient: true, process: key(13) })
+      expect(core.objLocalSource(fresh.id)).toMatchObject({ session: "other", transcript: "/work/other.jsonl" })
+      expect(shim(13, { ...named, ...resume, harness_session: S2 }).endpoint.id).toBe(w1.id)
+      expect(core.objLocalSource(w1.id)).toMatchObject({ session: S2, transcript: null })
+      expect(core.objLocalSource(fresh.id)).toMatchObject({ session: null, transcript: null })
+    })
+  }
+
+  test("a wake ticket without a new id gives a later hook no right to change it", () => {
+    const { core, hook, shim, tool, named, w1 } = stopped()
+    const ticket = core.wakeDue(w1.id)!.ticket!
+    expect(shim(13, { ...named, ticket }).endpoint.id).toBe(w1.id)
+    expect(hook(13, { harness_session: S2 }).endpoint.id).toBe(w1.id)
+    tool(w1.id, 13, S2)
+    expect(core.objLocalSource(w1.id)?.session).toBe(S)
+  })
+
+  test("a wrong ticket cannot carry the new id even when the claim reports its origin", () => {
+    const { core, hook, shim, named, w1, sql } = stopped()
+    const transcript = `/work/${S}.jsonl`
+    sql.all("UPDATE endpoints SET harness_transcript = ? WHERE id = ?", transcript, w1.id)
+    expect(core.wakeDue(w1.id)?.ticket).toMatch(/^kwt_/)
+    const fresh = hook(13, { harness_session: S2 }).endpoint
+    const fork = { ...named, harness_session: S2, harness_origin: S }
+    expect(() => shim(13, { ...fork, ticket: `kwt_${"0".repeat(64)}` })).toThrow("unknown or spent")
+    expect(core.objLocalSource(w1.id)).toMatchObject({ session: S, transcript })
+    expect(hook(13, { harness_session: S2 }).endpoint.id).toBe(fresh.id)
+  })
+
+  for (const started of [false, true]) {
+    test(`a return by origin carries the fork's id ${started ? "with" : "without"} an earlier resume on the hook endpoint`, () => {
+      const { core, hook, shim, tool, named, w1, sql, dead } = stopped()
+      sql.all("UPDATE endpoints SET harness_transcript = ? WHERE id = ?", `/work/${S}.jsonl`, w1.id)
+      const fresh = hook(13, { harness_session: S2 }).endpoint
+      expect(fresh.id).not.toBe(w1.id)
+      const transcript = `/work/${S2}.jsonl`
+      if (started)
+        core.event(fresh.id, { kind: "session_start", summary: "resume", session_id: S2, transcript_path: transcript }, { transient: true, process: key(13) })
+      expect(shim(13, { ...named, harness_session: S2, harness_origin: S }).endpoint.id).toBe(w1.id)
+      const source = { session: S2, transcript: started ? transcript : null }
+      expect(core.objLocalSource(w1.id)).toMatchObject(source)
+      expect(core.objLocalSource(fresh.id)).toMatchObject({ session: null, transcript: null })
+      expect(hook(13, { harness_session: S }).endpoint.id).toBe(w1.id)
+      tool(w1.id, 13, S)
+      expect(core.objLocalSource(w1.id)).toMatchObject(source)
+      core.disconnect(w1.id)
+      dead.add(13)
+      expect(shim(14, { handle: "other", harness_session: S2 }).endpoint.id).toBe(w1.id)
+      expect(core.objLocalSource(w1.id)).toMatchObject(source)
+    })
+  }
+
+  test("a return by origin without its own session id cannot adopt the hook's id", () => {
+    const { core, hook, shim, tool, named, w1, sql } = stopped()
+    const transcript = `/work/${S}.jsonl`
+    sql.all("UPDATE endpoints SET harness_transcript = ? WHERE id = ?", transcript, w1.id)
+    const fresh = hook(13, { harness_session: S2 }).endpoint
+    tool(fresh.id, 13, S2)
+    expect(shim(13, { ...named, harness_origin: S }).endpoint.id).toBe(w1.id)
+    expect(core.objLocalSource(w1.id)).toMatchObject({ session: S, transcript })
+  })
+
+  for (const renamed of [false, true]) {
+    test(`a hook returning by origin ${renamed ? "updates a renamed" : "preserves an auto-named"} endpoint's session`, () => {
+      const { core, hook, shim, tool, dead } = setup()
+      const old = shim(10, { harness_session: S, derived: true }).endpoint
+      tool(old.id, 10, S)
+      if (renamed) core.rename(self(old.id), { handle: "lane" })
+      core.disconnect(old.id)
+      dead.add(10)
+      expect(hook(13, { handle: "other", derived: true, harness_session: S2, harness_origin: S }).endpoint.id).toBe(old.id)
+      expect(core.objLocalSource(old.id)?.session).toBe(renamed ? S2 : S)
+    })
+  }
+
+  test("a codex return by origin keeps its old id and transcript until its next event", () => {
+    const { core, lead, hook, shim, tool, dead } = setup()
+    const named = { harness: "codex", handle: "w1", grant: core.grant(self(lead.id), { name: "w1" }).token }
+    const w1 = shim(10, { ...named, harness_session: S }).endpoint
+    const transcript = `/work/${S}.jsonl`
+    core.event(w1.id, { kind: "tool", session_id: S, transcript_path: transcript }, { transient: true, process: key(10) })
+    core.disconnect(w1.id)
+    dead.add(10)
+    const fresh = hook(13, { harness: "codex", harness_session: S2 }).endpoint
+    expect(fresh.id).not.toBe(w1.id)
+    tool(fresh.id, 13, S2)
+    expect(shim(13, { ...named, harness_session: S2, harness_origin: S }).endpoint.id).toBe(w1.id)
+    expect(core.objLocalSource(w1.id)).toMatchObject({ session: S, transcript })
+    tool(w1.id, 13, S2)
+    expect(core.objLocalSource(w1.id)).toMatchObject({ session: S2, transcript: null })
+  })
 
   test("stopped under its default handle, a resume whose hooks walked to a suffix takes the handle back by its origin", () => {
     const ctx = setup()

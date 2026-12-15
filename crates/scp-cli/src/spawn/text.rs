@@ -1,14 +1,16 @@
 //! What spawn fills in and notes before a worker starts: its title from the prompt, its name from the program, the headless agy note.
 
 use super::argv::{has_flag, home, program_at, spawn_prompt};
-use super::output::well_formed;
 use crate::args::{Parsed, Val};
+use crate::setup::files::unreadable_agy;
+use crate::setup::verify::agy_allow;
 use scp_broker::render::text::{DIRECTIVE_CLOSE, PARENT_EXCEPTION};
 use scp_broker::scrub::{find_secret, redact_secrets};
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::ps::{Env, basename, join};
 use scp_mcp::render::{PREAMBLE, js_space, strip_control, wrap_message};
 use serde_json::Value;
+use std::sync::LazyLock;
 
 /// the title cap the broker enforces, in UTF-16 units
 const TITLE_UNITS: usize = 64;
@@ -165,15 +167,92 @@ pub fn agy_settings_file(env: &Env) -> String {
     join(&[&home(env), ".gemini", "antigravity-cli", "settings.json"])
 }
 
-/// the rules that let agy call each relay tool
+const AGY_DATA: &str = include_str!("../../../../packages/spec/schema/cli/agy-tools.json");
+static AGY_TOOLS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let mut data: Value = serde_json::from_str(AGY_DATA).expect("agy-tools.json");
+    let active = data["active"]
+        .as_str()
+        .expect("active agy option")
+        .to_owned();
+    serde_json::from_value(data["options"][active].take()).expect("agy tool list")
+});
+
 pub fn agy_rules() -> Vec<String> {
-    scp_mcp::tools::tool_names(true)
+    AGY_TOOLS
         .iter()
         .map(|tool| format!("mcp(scp/{tool})"))
         .collect()
 }
 
-/// a note for a headless agy whose settings lack the permission rules `swarm setup` writes: it denies the relay tools without them
+fn glob(pattern: &str, value: &str) -> bool {
+    let (pattern, value) = (pattern.as_bytes(), value.as_bytes());
+    let (mut p, mut at, mut star, mut retry) = (0, 0, None, 0);
+    while at < value.len() {
+        if pattern.get(p) == Some(&b'*') {
+            star = Some(p);
+            p += 1;
+            retry = at;
+        } else if pattern.get(p) == Some(&b'?') || pattern.get(p) == Some(&value[at]) {
+            p += 1;
+            at += 1;
+        } else if let Some(last) = star {
+            p = last + 1;
+            retry += 1;
+            at = retry;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == b'*')
+}
+
+fn covers(rule: &str, tool: &str) -> bool {
+    let lower = rule.trim_matches(js_space).to_lowercase();
+    let Some(pattern) = lower.strip_prefix("mcp(").and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    let pattern = pattern.trim_matches(js_space);
+    match pattern.split_once('/') {
+        Some((server, name)) => {
+            glob(server.trim_matches(js_space), "scp") && glob(name.trim_matches(js_space), tool)
+        }
+        None => glob(pattern, "scp"),
+    }
+}
+
+pub fn stray_agy_rules<'a>(allow: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let extra: Vec<_> = scp_mcp::tools::tool_names(true)
+        .iter()
+        .filter(|name| !AGY_TOOLS.contains(name))
+        .collect();
+    let mut stray: Vec<String> = Vec::new();
+    for rule in allow {
+        if extra.iter().any(|tool| covers(rule, tool)) && !stray.iter().any(|seen| seen == rule) {
+            stray.push(rule.to_owned());
+        }
+    }
+    stray
+}
+
+/// those of `rules` that allow relay_spawn, each once
+pub fn spawn_rules<'a>(rules: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut spawn: Vec<String> = Vec::new();
+    for rule in rules {
+        if covers(rule, "relay_spawn") && !spawn.iter().any(|seen| seen == rule) {
+            spawn.push(rule.to_owned());
+        }
+    }
+    spawn
+}
+
+pub fn spawn_warning(rules: &[String], tail: &str) -> String {
+    format!(
+        "{} outside setup's allow list{tail} (relay_spawn lets agy run any command without a prompt)",
+        rules.join(" ")
+    )
+}
+
+/// a note for a headless agy whose settings lack the permission rules `swarm setup` writes, or allow relay_spawn
 pub fn agy_note(command: &[String], env: &Env, verb: &str) -> Option<String> {
     let at = program_at(command);
     let args = command.get(at + 1..).unwrap_or(&[]);
@@ -184,21 +263,101 @@ pub fn agy_note(command: &[String], env: &Env, verb: &str) -> Option<String> {
         return None;
     }
     let file = agy_settings_file(env);
-    let settings = std::fs::read(&file).ok().and_then(|bytes| {
-        serde_json::from_str::<Value>(&well_formed(&String::from_utf8_lossy(&bytes))).ok()
-    });
-    let allow = settings
-        .as_ref()
-        .and_then(|s| s.as_object()?.get("permissions")?.as_object()?.get("allow"))
-        .and_then(Value::as_array);
-    if let Some(allow) = allow
-        && agy_rules()
-            .iter()
-            .all(|rule| allow.iter().any(|v| v.as_str() == Some(rule)))
+    let allow = match agy_allow(&file) {
+        Ok(allow) => allow,
+        Err(reason) => {
+            let warning = unreadable_agy(&file, &reason);
+            return Some(format!("{CLI_NAME} {verb}: {warning}"));
+        }
+    };
+    let mut notes = Vec::new();
+    if !AGY_TOOLS
+        .iter()
+        .all(|tool| allow.iter().any(|rule| covers(rule, tool)))
     {
-        return None;
+        notes.push(format!(
+            "headless agy denies the relay tools without the permission rules {CLI_NAME} setup writes to {file}; run {CLI_NAME} setup"
+        ));
     }
-    Some(format!(
-        "{CLI_NAME} {verb}: headless agy denies the relay tools without the permission rules {CLI_NAME} setup writes to {file}; run {CLI_NAME} setup"
-    ))
+    let spawn = spawn_rules(allow.iter().map(String::as_str));
+    if !spawn.is_empty() {
+        notes.push(format!(
+            "{} lets agy run any command without a prompt: remove it from {file} unless you added it",
+            spawn.join(" ")
+        ));
+    }
+    (!notes.is_empty()).then(|| format!("{CLI_NAME} {verb}: {}", notes.join("; ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spawn::argv::MESSAGING;
+
+    #[test]
+    fn agy_rules_follow_the_selected_tool_list() {
+        let data: Value = serde_json::from_str(AGY_DATA).unwrap();
+        let options = &data["options"];
+        assert_eq!(
+            options["A"],
+            serde_json::json!(scp_mcp::tools::tool_names(false))
+        );
+        let mut messaging = MESSAGING
+            .map(|rule| rule.trim_start_matches("mcp__scp__"))
+            .to_vec();
+        assert_eq!(options["B"], serde_json::json!(messaging));
+        messaging.push("relay_status");
+        assert_eq!(options["B+status"], serde_json::json!(messaging));
+        let tools = options[data["active"].as_str().unwrap()]
+            .as_array()
+            .unwrap();
+        let expected: Vec<_> = tools
+            .iter()
+            .map(|name| format!("mcp(scp/{})", name.as_str().unwrap()))
+            .collect();
+        assert_eq!(agy_rules(), expected);
+        assert!(stray_agy_rules(expected.iter().map(String::as_str)).is_empty());
+    }
+
+    #[test]
+    fn agy_server_and_tool_patterns_cover_spawn() {
+        let cases = [
+            "mcp(scp/relay_*)",
+            "mcp(*/relay_spawn)",
+            "mcp(*/*)",
+            "mcp(scp)",
+            "  McP(S?p/Re**y_S?aw*)  ",
+        ];
+        for rule in cases {
+            assert_eq!(spawn_rules([rule, rule]), vec![rule]);
+            assert_eq!(stray_agy_rules([rule]), vec![rule]);
+        }
+        let other = ["mcp(other/*)", "mcp(*/relay_sen?)", "mcp(scp/relay.spawn)"];
+        assert!(spawn_rules(other).is_empty());
+        assert!(stray_agy_rules(other).is_empty());
+    }
+
+    #[test]
+    fn agy_unreadable_settings_do_not_imply_denial() {
+        let command = ["agy", "-p", "x"].map(str::to_owned);
+        for case in ["surrogate", "bytes", "comment", "truncated", "invalid"] {
+            let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/spawn/agy");
+            let home = format!("{fixtures}/{case}");
+            let env = Env::from([("HOME".to_owned(), home)]);
+            for verb in ["agy", "spawn"] {
+                let note = agy_note(&command, &env, verb).unwrap();
+                assert!(note.contains("may still allow relay tools"), "{case}");
+                assert!(!note.contains("denies"), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_messaging_tool_is_a_relay_tool() {
+        let names = scp_mcp::tools::tool_names(true);
+        for rule in MESSAGING {
+            let tool = rule.trim_start_matches("mcp__scp__");
+            assert!(names.iter().any(|name| name == tool), "{tool}");
+        }
+    }
 }

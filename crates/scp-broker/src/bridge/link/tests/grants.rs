@@ -602,6 +602,14 @@ async fn an_offline_rename_keeps_the_first_handle_until_full_mirror_ack_even_acr
                 .await
                 .unwrap();
         }
+        core.obj.chat_command = Some(vec!["cat".into()]);
+        core.store
+            .all(
+                "UPDATE endpoints SET harness_session = 'private-session' WHERE handle = 'w3'",
+                &[],
+            )
+            .await
+            .unwrap();
         let config = rig.bridge.config.clone();
         rig.bridge = Bridge::attach(config, &mut core);
         rig.sent = linked(&rig.bridge, &[]);
@@ -613,7 +621,10 @@ async fn an_offline_rename_keeps_the_first_handle_until_full_mirror_ack_even_acr
         assert!(bridge.handshake_steps(&core, 0).await.is_ok());
     });
     let request = rig.frame("hello").await;
-    rig.reply(&request, json!({"result": hello(BINDING)}));
+    let mut response = hello(BINDING);
+    response["capabilities"] = json!(["objectives", "objectives.chat"]);
+    response["chat_sources"] = json!(true);
+    rig.reply(&request, json!({"result": response}));
     let full = rig.frame("mirror").await;
     let rows = full["params"]["endpoints"].as_array().unwrap();
     let renamed = rows
@@ -621,6 +632,11 @@ async fn an_offline_rename_keeps_the_first_handle_until_full_mirror_ack_even_acr
         .find(|row| row["address"] == "local/w3")
         .unwrap();
     assert_eq!(renamed["was"], "w1");
+    let source = &renamed["chat_source"];
+    assert!(source["rev"].is_string());
+    assert_eq!(source["harness"], "claude-code");
+    assert_eq!(source["modes"], json!(["fork"]));
+    assert!(!full.to_string().contains("private-session"));
     let key = format!(
         "renames:grant_maps:{}",
         json!(["https://hub.example", "desk"])
@@ -646,6 +662,7 @@ async fn an_offline_rename_keeps_the_first_handle_until_full_mirror_ack_even_acr
     let drain = rig.drain();
     let placement = rig.frame("mirror").await;
     assert_eq!(placement["params"]["endpoints"][2]["address"], "local/w3");
+    assert_eq!(&placement["params"]["endpoints"][2]["chat_source"], source);
     rig.reply(&placement, json!({"result": {}}));
     let read = rig.frame("obj_forward").await;
     assert_eq!(read["params"]["from"], "w3");

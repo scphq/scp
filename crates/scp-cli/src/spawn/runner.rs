@@ -170,27 +170,20 @@ mod tests {
 
     #[test]
     fn a_channel_answers_once_and_is_closed_on_exec() {
-        let mut fds = [0; 2];
-        // SAFETY: a fresh pipe, both ends closed below
-        unsafe { assert_eq!(libc::pipe(fds.as_mut_ptr()), 0) };
-        let mut channel = Channel { fd: Some(fds[1]) };
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let mut channel = Channel {
+            fd: Some(writer.into_raw_fd()),
+        };
         channel.started("w1");
         channel.failed(&Fail::Usage("late".into()));
-        let mut read = vec![0u8; 256];
-        // SAFETY: reads into a live buffer of its length
-        let count = unsafe { libc::read(fds[0], read.as_mut_ptr().cast(), read.len()) };
-        read.truncate(count as usize);
-        let line = String::from_utf8(read).unwrap();
+        let mut line = String::new();
+        reader.read_to_string(&mut line).unwrap();
         assert_eq!(
             line,
             format!("{{\"name\":\"w1\",\"pid\":{}}}\n", std::process::id())
         );
-        // SAFETY: the write end is closed, so this reads its end
-        assert_eq!(
-            unsafe { libc::read(fds[0], [0u8; 1].as_mut_ptr().cast(), 1) },
-            0
-        );
-        // SAFETY: closes the read end opened above
-        unsafe { libc::close(fds[0]) };
     }
 }

@@ -1,12 +1,26 @@
 //! Decisions: context, asks, wakes, side chats, batches and cycle upkeep.
 use super::query::{add_days, today_in};
 use super::records::{CommentRow, LinkRow};
+use super::review::write::{BatchStep, match_handback};
 use super::*;
 use crate::sql_args;
 use crate::types::{
     ObjCategory, ObjEventType, ObjPrincipalKind, ObjPrincipalView, ObjPrincipals, ObjStatus,
 };
+use indexmap::IndexMap;
 use std::collections::HashSet;
+
+#[derive(Clone, Debug)]
+pub(super) struct ReviewWake {
+    pub delivery: usize,
+    pub op: Option<usize>,
+    pub keys: IndexMap<String, bool>,
+    event: usize,
+    key: i64,
+    target: String,
+    round: String,
+    live: bool,
+}
 
 /// rows a bulk change reads or writes per statement
 const RELEASE_PAGE: i64 = 200;
@@ -145,7 +159,7 @@ fn not_found() -> RelayError {
 }
 
 /// A batch op's error, named by its op; a storage failure too, which stays one.
-fn op_error(e: RelayError, i: usize) -> RelayError {
+pub(super) fn op_error(e: RelayError, i: usize) -> RelayError {
     let mut detail = e.detail.unwrap_or_default();
     detail.insert("op".into(), json!(i));
     RelayError {
@@ -422,14 +436,14 @@ impl Objectives {
                 args.push(anchor.into());
             }
         };
-        let mut view = to_map(
-            &self
-                .views(std::slice::from_ref(&item), &ctx.caller, true)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or_else(not_found)?,
-        );
+        let reviews = as_of.is_none() && p.get("reviews") == Some(&Value::Bool(true));
+        let current = self
+            .views_with_reviews(std::slice::from_ref(&item), &ctx.caller, true, reviews)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(not_found)?;
+        let mut view = to_map(&current);
         if let Some((seq, _)) = as_of {
             let mut later = Vec::new();
             let mut before = MAX_SAFE_INTEGER;
@@ -560,6 +574,9 @@ impl Objectives {
         .into_iter()
         .flatten()
         .collect();
+        if let Some(latest) = current.review.and_then(|r| r.latest) {
+            principals.extend([latest.requested_by, latest.reviewer]);
+        }
         let target = self
             .wake_target_at(
                 Some(&item.id),
@@ -844,11 +861,14 @@ impl Objectives {
         if !rows.is_empty() {
             let items: Vec<ItemRow> = rows.iter().map(|(r, _)| r.clone()).collect();
             for (v, (_, relation)) in self
-                .views(&items, &ctx.caller, false)
+                .views_with_reviews(&items, &ctx.caller, false, reviews)
                 .await?
                 .into_iter()
                 .zip(rows.iter())
             {
+                if let Some(latest) = v.review.as_ref().and_then(|r| r.latest.as_ref()) {
+                    principals.extend([latest.requested_by.clone(), latest.reviewer.clone()]);
+                }
                 let mut m = to_map(&v);
                 m.insert("relation".into(), relation.clone().into());
                 related_views.push(Value::Object(m));
@@ -862,6 +882,9 @@ impl Objectives {
             json!({"field": "item", "op": "eq", "value": item.id}),
         );
         decisions.insert("limit".into(), 1.into());
+        if reviews {
+            decisions.insert("reviews".into(), true.into());
+        }
         let decision = self.items(ctx, &decisions).await?;
         let reason = decision
             .get("items")
@@ -1467,7 +1490,18 @@ impl Objectives {
         fresh: bool,
         explicit: bool,
     ) -> BoxFuture<'b, Res<Value>> {
-        Box::pin(self.wake_now(ctx, space, item, reason, note, fresh, explicit))
+        Box::pin(self.wake_now(ctx, space, item, reason, note, fresh, explicit, None))
+    }
+
+    pub(super) async fn review_wake(
+        &self,
+        ctx: &mut Ctx,
+        space: &Space,
+        item: &ItemRow,
+        round: &str,
+    ) -> Res<Value> {
+        self.wake_now(ctx, space, item, "sent_back", "", false, false, Some(round))
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1480,6 +1514,7 @@ impl Objectives {
         note: &str,
         fresh: bool,
         explicit: bool,
+        review: Option<&str>,
     ) -> Res<Value> {
         let now = self.host.now();
         let recent = sql::one(
@@ -1503,6 +1538,11 @@ impl Objectives {
         .flatten()
         .unwrap_or(0.0);
         let target = self.wake_target_row(item).await?;
+        if review.is_some()
+            && let Some(id) = &target
+        {
+            Self::withhold(ctx, id, &item.id, false);
+        }
         let limited = minute > 0.0 || hour >= WAKES_PER_HOUR || by_caller >= WAKES_PER_CALLER_HOUR;
         self.sql
             .all(
@@ -1546,6 +1586,11 @@ impl Objectives {
                 .await?
                 .ok_or_else(not_found)?;
             let row = self.item_row(&item.id).await?.ok_or_else(not_found)?;
+            let actor = if review.is_some() {
+                ctx.caller.principal.clone()
+            } else {
+                "system".into()
+            };
             self.event(
                 ctx,
                 &current,
@@ -1554,7 +1599,7 @@ impl Objectives {
                 Some(changes("throttled")),
                 None,
                 &format!("held back a wake ({spaced})"),
-                Some("system"),
+                Some(&actor),
                 &[],
             )
             .await?;
@@ -1566,6 +1611,7 @@ impl Objectives {
         };
         let wakeable = Self::wakeable(state.as_ref());
         let member = match target.as_ref().filter(|t| !t.is_empty()) {
+            Some(t) if review.is_some() => self.status_recipient(t, space).await?,
             Some(t) => self.principal_role(t, space).await?.is_some(),
             None => false,
         };
@@ -1573,41 +1619,43 @@ impl Objectives {
         let mut to = None;
         let outcome = match &target {
             Some(t) if !t.is_empty() && !fresh && wakeable != "unwakeable" && member => {
-                let why = if reason == "explicit" {
-                    format!("by {}", self.name_of(&ctx.caller.principal).await)
-                } else {
-                    spaced.clone()
-                };
-                let note_line = if note.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n{note}")
-                };
-                let sent = self
-                    .host
-                    .request(ObjRequest {
-                        actor: ctx.caller.principal.clone(),
-                        to: t.clone(),
-                        kind: "request".into(),
-                        text: format!(
-                            "{} woken: {why}{note_line}\n{}: read it with obj_context",
-                            self.short_id(space, item),
-                            self.item_address(space, item, &space.row.key)
-                        ),
-                        thread: format!("obj:{}", item.id),
-                        via: Some(self.item_topic(space, Some(item))),
-                        obj: Some(ObjRef {
-                            space: self.space_address(space),
-                            item: item.id.clone(),
-                            seq: space.row.seq + 1,
-                            kind: ObjEventType::Woke,
-                        }),
-                        strict: explicit,
-                        chat: false,
-                    })
-                    .await?;
-                message = Some(sent);
-                Self::withhold(ctx, t, &item.id, explicit);
+                if review.is_none() {
+                    let why = if reason == "explicit" {
+                        format!("by {}", self.name_of(&ctx.caller.principal).await)
+                    } else {
+                        spaced.clone()
+                    };
+                    let note_line = if note.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n{note}")
+                    };
+                    let sent = self
+                        .host
+                        .request(ObjRequest {
+                            actor: ctx.caller.principal.clone(),
+                            to: t.clone(),
+                            kind: "request".into(),
+                            text: format!(
+                                "{} woken: {why}{note_line}\n{}: read it with obj_context",
+                                self.short_id(space, item),
+                                self.item_address(space, item, &space.row.key)
+                            ),
+                            thread: format!("obj:{}", item.id),
+                            via: Some(self.item_topic(space, Some(item))),
+                            obj: Some(ObjRef {
+                                space: self.space_address(space),
+                                item: item.id.clone(),
+                                seq: space.row.seq + 1,
+                                kind: ObjEventType::Woke,
+                            }),
+                            strict: explicit,
+                            chat: false,
+                        })
+                        .await?;
+                    message = Some(sent);
+                    Self::withhold(ctx, t, &item.id, explicit);
+                }
                 if wakeable == "awake" {
                     "live"
                 } else if state.as_ref().is_some_and(|s| {
@@ -1629,13 +1677,30 @@ impl Objectives {
                 "fresh"
             }
         };
-        self.sql
-            .all(
-                "INSERT INTO obj_wakes (item, at, by, reason, outcome) VALUES (?, ?, ?, ?, ?)",
-                &sql_args![&item.id, now, &ctx.caller.principal, reason, outcome],
+        let insert = "INSERT INTO obj_wakes (item, at, by, reason, outcome) VALUES (?, ?, ?, ?, ?)";
+        let args = sql_args![&item.id, now, &ctx.caller.principal, reason, outcome];
+        let pending = if let (Some(round), Some(target)) = (review, &target)
+            && outcome != "fresh"
+        {
+            let returning = match self.sql.dialect() {
+                Dialect::Sqlite => "rowid AS wake_key",
+                Dialect::Postgres => "at AS wake_key",
+            };
+            let row = sql::one(
+                self.sql(),
+                &format!("{insert} RETURNING {returning}"),
+                &args,
             )
-            .await?;
-        let summary = if outcome == "fresh" {
+            .await?
+            .ok_or_else(|| sql::storage("missing wake"))?;
+            Some((round, target, row.int("wake_key")?))
+        } else {
+            self.sql.all(insert, &args).await?;
+            None
+        };
+        let summary = if review.is_some() {
+            "Independent review sent work back".to_owned()
+        } else if outcome == "fresh" {
             format!("asked for a fresh lane ({spaced})")
         } else {
             let whom = match target.as_ref().filter(|t| !t.is_empty()) {
@@ -1649,7 +1714,7 @@ impl Objectives {
             .await?
             .ok_or_else(not_found)?;
         let row = self.item_row(&item.id).await?.ok_or_else(not_found)?;
-        let actor = if explicit {
+        let actor = if explicit || review.is_some() {
             ctx.caller.principal.clone()
         } else {
             "system".to_owned()
@@ -1666,6 +1731,18 @@ impl Objectives {
             &[],
         )
         .await?;
+        if let Some((round, target, key)) = pending {
+            ctx.review_wakes.push(ReviewWake {
+                delivery: ctx.deliveries.len(),
+                op: ctx.batch_op,
+                keys: IndexMap::new(),
+                event: ctx.events.len() - 1,
+                key,
+                target: target.clone(),
+                round: round.to_owned(),
+                live: outcome == "live",
+            });
+        }
         let mut out = Map::new();
         out.insert("outcome".into(), outcome.into());
         out.insert("target".into(), opt(target));
@@ -1678,15 +1755,141 @@ impl Objectives {
         Ok(Value::Object(out))
     }
 
-    /// Drops a target from this change's pending event messages: a wake held back must not wake it, and one sent already carries
-    /// the news. An implicit wake works on a copy of the change's list, so messages left with no recipient stay in it.
-    fn withhold(ctx: &mut Ctx, target: &str, item: &str, drop_empty: bool) {
-        let mark = ctx.delivery_mark.min(ctx.deliveries.len());
+    pub(super) async fn finish_review_wake(
+        &self,
+        ctx: &mut Ctx,
+        wake: &ReviewWake,
+        out: &mut Value,
+    ) -> Res<()> {
+        let emitted = &ctx.events[wake.event];
+        let id = emitted
+            .item
+            .as_deref()
+            .ok_or_else(|| sql::storage("missing wake item"))?;
+        let item = self.item_fresh(id).await?;
+        let space = self.space_fresh(&item.space).await?;
+        let target = &wake.target;
+        let eligible = self.wake_target_row(&item).await?.as_ref() == Some(target)
+            && self.status_recipient(target, &space).await?;
+        let host = self.review_facts()?;
+        let obj = ObjRef {
+            space: self.space_address(&space),
+            item: item.id.clone(),
+            seq: emitted.seq,
+            kind: ObjEventType::Woke,
+        };
+        let actor = emitted.event.actor.clone();
+        let via = self.item_topic(&space, Some(&item));
+        let sent = if !eligible {
+            false
+        } else if wake.live {
+            host.deliver_status(ObjDelivery {
+                actor,
+                to: vec![target.clone()],
+                text: format!("{} sent back for changes", self.short_id(&space, &item)),
+                via,
+                obj,
+            })
+            .await
+            .map_err(enlist_error)?
+        } else {
+            host.request_wake(ObjRequest {
+                actor,
+                to: target.clone(),
+                kind: "request".into(),
+                text: format!(
+                    "{} woken: sent back\n{}: read it with obj_context",
+                    self.short_id(&space, &item),
+                    self.item_address(&space, &item, &space.row.key),
+                ),
+                thread: format!("obj:{}", item.id),
+                via: Some(via),
+                obj: Some(obj),
+                strict: false,
+                chat: false,
+            })
+            .await
+            .map_err(enlist_error)?
+        };
+        if sent {
+            return Ok(());
+        }
+        let rows = match self.sql.dialect() {
+            Dialect::Sqlite => {
+                self.sql
+                    .all(
+                        "UPDATE obj_wakes SET outcome = 'skipped' WHERE rowid = ? RETURNING item",
+                        &sql_args![wake.key],
+                    )
+                    .await?
+            }
+            Dialect::Postgres => self
+                .sql
+                .all(
+                    "UPDATE obj_wakes SET outcome = 'skipped' WHERE item = ? AND at = ? AND by = ?
+                         AND reason = 'sent_back' AND outcome != 'throttled' RETURNING item",
+                    &sql_args![&item.id, wake.key, &ctx.caller.principal],
+                )
+                .await?,
+        };
+        let [row] = rows.as_slice() else {
+            return Err(sql::storage("expected one wake row"));
+        };
+        if row.str("item")? != item.id {
+            return Err(sql::storage("wake item changed"));
+        }
+        let event = &mut ctx.events[wake.event];
+        let changes = event
+            .event
+            .changes
+            .as_mut()
+            .ok_or_else(|| sql::storage("missing wake change"))?;
+        let change = changes
+            .get_mut("wake")
+            .ok_or_else(|| sql::storage("missing wake change"))?;
+        change.to["outcome"] = "skipped".into();
+        sql::one(
+            self.sql(),
+            "UPDATE obj_events SET changes = ? WHERE space = ? AND seq = ? RETURNING id",
+            &sql_args![
+                serde_json::to_string(changes).map_err(sql::storage)?,
+                &event.space,
+                event.seq
+            ],
+        )
+        .await?
+        .ok_or_else(|| sql::storage("missing wake event"))?;
+        if let Some(results) = out.get_mut("results").and_then(Value::as_array_mut) {
+            for result in results {
+                if result["review"]["id"].as_str() == Some(wake.round.as_str()) {
+                    result["wake"]["outcome"] = "skipped".into();
+                }
+            }
+        } else {
+            out["wake"]["outcome"] = "skipped".into();
+        }
+        for (key, batch) in &wake.keys {
+            let result = match wake.op {
+                Some(index) if !*batch => &out["results"][index],
+                _ => &*out,
+            };
+            self.repair_result(&ctx.caller.principal, key, result)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn withhold_since(ctx: &mut Ctx, target: &str, item: &str, mark: usize) {
         for d in &mut ctx.deliveries[mark..] {
             if d.obj.item == item {
                 d.to.retain(|p| p != target);
             }
         }
+    }
+
+    fn withhold(ctx: &mut Ctx, target: &str, item: &str, drop_empty: bool) {
+        let mark = ctx.delivery_mark.min(ctx.deliveries.len());
+        Self::withhold_since(ctx, target, item, mark);
         if drop_empty {
             let tail = ctx.deliveries.split_off(mark);
             ctx.deliveries
@@ -2757,11 +2960,25 @@ impl Objectives {
             ));
         }
         let mut results: Vec<Value> = Vec::new();
+        let mut steps = Vec::new();
         let mut creates = creates::Creates::default();
         for (i, op) in ops.iter().enumerate() {
             creates.op = i;
+            ctx.batch_op = Some(i);
             match self.batch_op(ctx, op, &results, &mut creates).await {
-                Ok(out) => results.push(out),
+                Ok((out, step)) => {
+                    results.push(out);
+                    if self.reviews_enabled()
+                        && let Some(handback) = match_handback(&ctx.events, &steps, &step, &results)
+                    {
+                        let write = self.review_write(ctx).map_err(|e| op_error(e, i))?;
+                        Box::pin(self.review_handback(&write, ctx, handback, &mut results))
+                            .await
+                            .map_err(|e| op_error(e, i))?;
+                    }
+                    ctx.delivery_ends.push(ctx.deliveries.len());
+                    steps.push(step);
+                }
                 // A failed statement may already have aborted the transaction.
                 Err(e) if sql::is_storage(&e) => return Err(op_error(e, creates.op)),
                 Err(e) => {
@@ -2775,6 +2992,7 @@ impl Objectives {
             .flush(self)
             .await
             .map_err(|e| op_error(e, creates.op))?;
+        ctx.batch_op = None;
         Ok(json!({ "results": results }))
     }
 
@@ -2784,7 +3002,7 @@ impl Objectives {
         op: &Value,
         results: &[Value],
         creates: &mut creates::Creates,
-    ) -> Res<Value> {
+    ) -> Res<(Value, BatchStep)> {
         let method = match is_obj(Some(op)).and_then(|o| o.get("method")) {
             Some(Value::String(m))
                 if OBJ_MUTATING.contains(&m.as_str()) && !NOT_BATCHED.contains(&m.as_str()) =>
@@ -2804,13 +3022,37 @@ impl Objectives {
         let Value::Object(params) = params else {
             return Err(invalid("params is an object"));
         };
-        ctx.delivery_mark = ctx.deliveries.len();
-        if creates::Creates::accepts(method, &params) {
-            let view = self.create_inner(ctx, &params, Some(creates)).await?;
-            return super::views::to_json(&view);
+        let deferred = creates::Creates::accepts(method, &params);
+        if !deferred {
+            creates.flush(self).await?;
         }
-        creates.flush(self).await?;
-        Box::pin(self.idempotent(ctx, method, params)).await
+        let settings = match method {
+            "obj_space_create" => params.get("settings"),
+            "obj_space_update" => params.get("set").and_then(|v| v.get("settings")),
+            _ => None,
+        };
+        if settings.is_some_and(|s| s.get("review").is_some()) {
+            return Err(invalid("review policy must be set outside a batch"));
+        }
+        ctx.delivery_mark = ctx.deliveries.len();
+        ctx.replayed = false;
+        let mark = ctx.events.len();
+        let result = if deferred {
+            let view = self.create_inner(ctx, &params, Some(creates)).await?;
+            super::views::to_json(&view)?
+        } else {
+            self.idempotent(ctx, method, params.clone()).await?
+        };
+        Ok((
+            result,
+            BatchStep {
+                method: method.to_owned(),
+                params,
+                index: results.len(),
+                replay: ctx.replayed,
+                events: mark..ctx.events.len(),
+            },
+        ))
     }
 
     /// Creates upcoming cycles, rolls over ended ones and records today's cycle history; once a day per space.

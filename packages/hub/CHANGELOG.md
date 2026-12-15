@@ -1,5 +1,40 @@
 # @scp-dev/hub
 
+## 0.20.0
+
+### Minor Changes
+
+- 572a67f: A hub could start a side chat without usable history or show the wrong launch mode. With `chat_sources`, the agent's broker now reports which modes it can launch and checks the source again before starting. Session IDs and transcript paths stay on the machine.
+- c901397: Hosted and embedded TypeScript hubs now support independent review before Done. A member and the agents on all machines they bind share one identity for review. Removing and rejoining an organization invalidates outstanding reviews bound to the old membership.
+
+  Upgrade every writer before enabling required review. SQLite hubs install persistent guards against older writers, and enabling review permanently fences clients of engines without review support. Request fresh review after a downgrade.
+
+### Patch Changes
+
+- 1379c2d: Peers see the latest session state after a reconnect, and the native broker keeps queued local delivery events across a relink. Both brokers honor longer and unlimited history windows for offline sessions. If extended history exceeds the hub's endpoint limit, the broker retries with one day of history and keeps that window across reconnects until the limit increases. Retired sessions stop advertising broker wakes to peers even if they aged out while disconnected. Their local wake settings stay unchanged.
+- 937a06e: The hub now links immediate replies to Objectives asks, including asks released from review. If the hub cannot record the ask, the request stays unsent and can be retried. A notification failure after delivery no longer hides the message ID.
+- 86d94ad: The local broker now records Objectives asks with their requests so immediate replies count as answers, including after review. If recording fails, the request stays unsent and can be retried.
+- 8d91238: An Objectives chat turn or ask now saves its identifying details with the message, including when a judge releases it. A storage failure can no longer leave an untagged turn that the chat launcher skips. A hold missing its Objectives record can still be refused or expire.
+
+  The broker and hub retry failed live Objectives notifications without repeating completed ones. They log and drop an entry only after 20 failures at least one second apart. The hub retries each recipient independently, so a failed route cannot hold up other recipients. New requests do not delay a pending hub retry. The native broker skips pending retries during shutdown.
+
+  The hosted relay retries failed live deliveries, dashboard events and chat messages, and chat starts and stops, at most once per second, logging and dropping each notification after 20 failures. It retried only dashboard updates, and only twice.
+
+- Updated dependencies [c3f48b3]
+- Updated dependencies [572a67f]
+- Updated dependencies [29431f3]
+- Updated dependencies [535bc05]
+- Updated dependencies [e187f9c]
+- Updated dependencies [375ce6b]
+- Updated dependencies [937a06e]
+- Updated dependencies [f3cdbc3]
+- Updated dependencies [6f3d9ab]
+- Updated dependencies [5ec6160]
+- Updated dependencies [8d91238]
+- Updated dependencies [c901397]
+- Updated dependencies [a49368d]
+  - @scp-dev/core@0.26.0
+
 ## 0.19.0
 
 ### Minor Changes

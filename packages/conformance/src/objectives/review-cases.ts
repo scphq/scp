@@ -3,14 +3,23 @@ import type { ObjAccess, ObjectivesClient, ObjItemFields, ObjReviewPolicy } from
 import { waitFor } from "../targets";
 import { type Adapter, agent, marker, type ReviewWorld } from "./review-world";
 
-type Scenario = {
+export type Scenario = {
+  bridge: "org" | "personal" | "hub-only";
   name: string;
   run: (world: ReviewWorld, another: (personal?: boolean) => ReviewWorld) => Promise<void>;
   skip?: (adapter: Adapter) => string | undefined;
 };
 export const reviewCases: Scenario[] = [];
-function scenario(name: string, run: Scenario["run"], skip?: Scenario["skip"]) {
-  reviewCases.push({ name, run, ...(skip ? { skip } : {}) });
+function scenario(bridge: Scenario["bridge"], name: string, run: Scenario["run"], skip?: Scenario["skip"]) {
+  reviewCases.push({
+    bridge,
+    name,
+    run,
+    skip: (adapter) => {
+      if (adapter === "bridge") return bridge === "hub-only" ? "requires direct hub control" : undefined;
+      return skip?.(adapter);
+    },
+  });
 }
 
 const required = { mode: "required", reviewer: "either" } as const;
@@ -47,7 +56,7 @@ function hidden(data: unknown, ...values: string[]) {
   for (const value of values) expect(text).not.toContain(value);
 }
 
-scenario("P1 owner and worker exclusions survive release and null holders", async (world) => {
+scenario("org", "P1 owner and worker exclusions survive release and null holders", async (world) => {
   const { m, n, x, y, z, third } = await world.team();
   const s = await space(third);
   const item = await issue(third, s.id, { agent: x.address("worker"), owner: n.id });
@@ -58,7 +67,7 @@ scenario("P1 owner and worker exclusions survive release and null holders", asyn
   await denied();
 });
 
-scenario("P2 cross-machine ancestors and descendants of current and last workers", async (world) => {
+scenario("org", "P2 cross-machine ancestors and descendants of current and last workers", async (world) => {
   const { owner, x, z, w, n, peer } = await world.team();
   const s = await space(owner);
   await x.mirror(agent("worker", { parent_addr: "z/root" }));
@@ -73,7 +82,7 @@ scenario("P2 cross-machine ancestors and descendants of current and last workers
   }
 });
 
-scenario("P3 siblings and cousins cannot review through a shared tree", async (world) => {
+scenario("org", "P3 siblings and cousins cannot review through a shared tree", async (world) => {
   const { owner, x, z, w } = await world.team();
   await x.mirror(agent("branch", { parent_addr: "w/root" }), agent("worker", { parent_ep: "branch", depth: 1, tree: "branch" }));
   await z.mirror(
@@ -89,7 +98,7 @@ scenario("P3 siblings and cousins cannot review through a shared tree", async (w
   }
 });
 
-scenario("P4 same binder on two machines survives rename, release and rebind", async (world) => {
+scenario("org", "P4 same binder on two machines survives rename, release and rebind", async (world) => {
   const { m, n, x, y, z, third } = await world.team();
   const item = await issue(third, (await space(third)).id, { owner: null, agent: x.address("worker") });
   const denied = () => exclude(third, item.id, m.id, y.address(), y.address("root"));
@@ -106,7 +115,7 @@ scenario("P4 same binder on two machines survives rename, release and rebind", a
   await z.as("root").reviewDecide(item.id, r.id, "approved");
 });
 
-scenario("P4 replacing the binding of a current worker excludes both controllers", async (world) => {
+scenario("org", "P4 replacing the binding of a current worker excludes both controllers", async (world) => {
   const { m, n, third, x, y, z } = await world.team();
   const item = await issue(third, (await space(third)).id, { agent: x.address("worker"), owner: null });
   const r = await request(third, item.id, n.id);
@@ -118,7 +127,7 @@ scenario("P4 replacing the binding of a current worker excludes both controllers
   expect((await third.reviews(item.id)).reviews).toMatchObject([{ id: r.id, state: "dismissed", dismissal: "ineligible" }]);
 });
 
-scenario("P5 an independent root decides without edit, close, claim or wake rights", async (world) => {
+scenario("org", "P5 an independent root decides without edit, close, claim or wake rights", async (world) => {
   const { owner, x, z, peer } = await world.team();
   const item = await issue(owner, (await space(owner)).id, { agent: x.address("worker") });
   const r = await request(owner, item.id, z.address("root"));
@@ -132,7 +141,7 @@ scenario("P5 an independent root decides without edit, close, claim or wake righ
   expect((await owner.update(item.id, { state: "done" })).state).toBe("done");
 });
 
-scenario("P5 a direct claim acts only for its own controller", async (world) => {
+scenario("org", "P5 a direct claim acts only for its own controller", async (world) => {
   const { n, owner, x, peer } = await world.team();
   const direct = await world.session(n, { machine: "direct", claim: { handle: "lead", harness: "cli" } });
   const item = await issue(owner, (await space(owner)).id, { agent: x.address("worker") });
@@ -143,7 +152,7 @@ scenario("P5 a direct claim acts only for its own controller", async (world) => 
   expect((await owner.reviews(item.id)).reviews[0]).toMatchObject({ state: "dismissed", dismissal: "ineligible" });
 });
 
-scenario("P6 reviewer classes admit independent roots or humans, never children", async (world) => {
+scenario("org", "P6 reviewer classes admit independent roots or humans, never children", async (world) => {
   const { owner, n, z } = await world.team();
   await z.mirror(agent("child", { parent_ep: "root", depth: 1, tree: "root" }));
   for (const reviewer of ["human", "orchestrator", "either"] as const) {
@@ -156,7 +165,7 @@ scenario("P6 reviewer classes admit independent roots or humans, never children"
   }
 });
 
-scenario("P7 two devices share a contributor, an independent human approves", async (world) => {
+scenario("org", "P7 two devices share a contributor, an independent human approves", async (world) => {
   const { m, n, x, y, z, peer, third } = await world.team();
   for (const reviewer of ["human", "either"] as const) {
     const { id } = await issue(third, (await space(third, { ...required, reviewer })).id, { owner: m.id });
@@ -168,7 +177,7 @@ scenario("P7 two devices share a contributor, an independent human approves", as
   }
 });
 
-scenario("P8 independent human admins can review another member's worker", async (world) => {
+scenario("org", "P8 independent human admins can review another member's worker", async (world) => {
   const { m, owner, z, third } = await world.team();
   const s = await space(third);
   const item = await issue(third, s.id, { agent: z.address("root") });
@@ -178,6 +187,7 @@ scenario("P8 independent human admins can review another member's worker", async
 
 for (const reverse of [false, true])
   scenario(
+    "org",
     `P8 disjoint tree authority from ${reverse ? "worker" : "reviewer"} excludes both slots`,
     async (world) => {
       const { owner, x, z } = await world.team();
@@ -195,12 +205,13 @@ for (const reverse of [false, true])
   );
 
 scenario(
+  "org",
   "P8 group authority over a legacy worker excludes the admin in both slots",
   async (world) => {
     const { owner, x, z } = await world.team();
     const item = await issue(owner, (await space(owner)).id, { agent: x.address("worker") });
     const admin = (await request(owner, item.id, z.address("root"))).reviewer;
-    await world.seed({ kind: "group", admin, worker: item.agent! });
+    await world.seed({ kind: "group", admin, worker: item.agent! }, x);
     await exclude(owner, item.id, z.address("root"));
     await owner.update(item.id, { agent: null });
     await exclude(owner, item.id, z.address("root"));
@@ -209,7 +220,7 @@ scenario(
   sqlite,
 );
 
-scenario("P9 three workers and two owners persist beyond retirement, former trees do not", async (world) => {
+scenario("org", "P9 three workers and two owners persist beyond retirement, former trees do not", async (world) => {
   const { owner, m, n, t, z, w, x } = await world.team();
   const a = await world.device("a");
   const b = await world.device("b");
@@ -228,7 +239,7 @@ scenario("P9 three workers and two owners persist beyond retirement, former tree
   await request(owner, item.id, n.id);
 });
 
-scenario("P10 creators and successful requesters persist, edits and refusals add nobody", async (world) => {
+scenario("org", "P10 creators and successful requesters persist, edits and refusals add nobody", async (world) => {
   const { m, n, t, x, z, w, peer, third, owner } = await world.team();
   const { id } = await issue(owner, (await space(owner)).id, { owner: null, agent: null });
   await peer.update(id, { title: "Revision", body: "Details" });
@@ -242,8 +253,8 @@ scenario("P10 creators and successful requesters persist, edits and refusals add
   await exclude(owner, id, t.id, editor.id);
 });
 
-scenario("P11 direct, inherited, guest and org access with read-only sessions", async (world) => {
-  const { owner, n, t, z, peer, third } = await world.team();
+scenario("org", "P11 direct, inherited, guest and org access with read-only sessions", async (world) => {
+  const { owner, n, t, z, w, peer, third } = await world.team();
   const s = await space(owner, required, "private");
   const { id } = await issue(owner, s.id);
   const grant = (principal: string, role: "guest" | "member", tree = false) => owner.spaceMember({ space: s.id, principal, role, tree });
@@ -258,17 +269,21 @@ scenario("P11 direct, inherited, guest and org access with read-only sessions", 
   expect((await z.as("child").reviews(id)).reviews).toEqual([]);
   await exclude(owner, id, z.address("child"));
   const r = await request(owner, id, z.address("root"));
-  await refused(z.as("root", true).reviewDecide(id, r.id, "approved"), "unauthorized");
+  const lineage = await world.observer(z, "root");
+  await refused(lineage.reviewDecide(id, r.id, "approved"), "unauthorized");
   await refused(z.as("child").reviewDecide(id, r.id, "approved"));
-  await refused(z.as("system").reviewDecide(id, r.id, "approved"), "not_found");
-  await refused(owner.call("obj_review_decide", { item: id, review: r.id, decision: "approved", principal: "system" }), "invalid_params");
+  const unknown = await world.unknownSender(z);
+  await refused(unknown.reviewDecide(id, r.id, "approved"), "not_found");
+  const vote = { item: id, review: r.id, decision: "approved" };
+  if (world.adapter === "bridge") await refused(world.raw(owner, "obj_forward", { from: "system", method: "obj_review_decide", params: vote }), "unauthorized");
+  await refused(world.raw(owner, "obj_review_decide", { ...vote, principal: "system" }), "invalid_params");
   await z.as("root").reviewDecide(id, r.id, "approved");
   await owner.spaceUpdate(s.id, { access: "org_read" });
   await exclude(owner, id, t.id);
   await owner.spaceUpdate(s.id, { access: "org_write" });
   const human = await request(owner, id, t.id);
-  const observer = await world.session(t, { observe: true });
-  await refused(observer.client.reviewDecide(id, human.id, "approved"), "unauthorized");
+  const observer = await world.observer(w);
+  await refused(observer.reviewDecide(id, human.id, "approved"), "unauthorized");
   const scoped = await world.bind(await world.device("t", true), "scoped");
   await refused(scoped.as().reviewDecide(id, human.id, "approved"), "unauthorized");
   await third.reviewDecide(id, human.id, "approved");
@@ -277,7 +292,7 @@ scenario("P11 direct, inherited, guest and org access with read-only sessions", 
 });
 
 for (const cause of ["incarnation", "agent incarnation", "role", "placement", "authority", "retirement", "contributor", "binding"] as const) {
-  scenario(`P12 ${cause} dismisses pending and approved rounds once`, async (world) => {
+  scenario("org", `P12 ${cause} dismisses pending and approved rounds once`, async (world) => {
     const { owner, m, n, x, z, peer } = await world.team();
     const s = await space(owner, required, cause === "role" ? "private" : "org_write");
     const human = cause === "role" || cause === "incarnation";
@@ -341,7 +356,7 @@ for (const cause of ["incarnation", "agent incarnation", "role", "placement", "a
   });
 }
 
-scenario("P13 steward and space admin need independence or an audited policy change", async (world) => {
+scenario("org", "P13 steward and space admin need independence or an audited policy change", async (world) => {
   const { owner, m, n, peer, third } = await world.team();
   const s = await space(third);
   await third.spaceMember({ space: s.id, principal: n.id, role: "admin" });
@@ -355,7 +370,7 @@ scenario("P13 steward and space admin need independence or an audited policy cha
     const own = await issue(admin, s.id);
     await exclude(third, own.id, candidate);
     await gated(admin, own.id);
-    await refused(admin.call("obj_update", { item: own.id, set: { state: "done", bypass: true } }), "invalid_params");
+    await refused(world.raw(admin, "obj_update", { item: own.id, set: { state: "done", bypass: true } }), "invalid_params");
   }
   const set = { settings: { review: { mode: "none" } } } as const;
   await refused(peer.spaceUpdate(s.id, set), "invalid_params");
@@ -367,13 +382,13 @@ scenario("P13 steward and space admin need independence or an audited policy cha
   });
 });
 
-scenario("P14 foreign humans and agents are unknown even on an allowed contact", async (world, another) => {
+scenario("org", "P14 foreign humans and agents are unknown even on an allowed contact", async (world, another) => {
   const remote = another();
   try {
     const { owner, n } = await world.team();
     const stranger = await remote.device("visitor");
     const other = await remote.bind(stranger, "far");
-    if (world.adapter !== "hosted") await world.contact(remote);
+    if (world.relay !== "hosted") await world.contact(remote);
     const item = await issue(owner, (await space(owner)).id);
     const note = "Only on this round";
     await request(owner, item.id, n.id, note);
@@ -391,7 +406,7 @@ scenario("P14 foreign humans and agents are unknown even on an allowed contact",
   }
 });
 
-scenario("P15 one human gets a warning and cannot self-complete", async (world) => {
+scenario("org", "P15 one human gets a warning and cannot self-complete", async (world) => {
   const m = await world.device("m");
   const owner = await world.member(m);
   const s = await space(owner);
@@ -402,27 +417,29 @@ scenario("P15 one human gets a warning and cannot self-complete", async (world) 
   await gated(owner, item.id);
 });
 
-scenario("P16 partial, cyclic and truncated placement never establishes a root", async (world) => {
+scenario("org", "P16 partial, cyclic and truncated placement never establishes a root", async (world) => {
   const { owner, z } = await world.team();
   const { id } = await issue(owner, (await space(owner)).id);
-  await z.mirror(
+  const broken = await world.invalidPlacement(
+    z,
     { address: "me/partial", kind: "agent", presence: "online", incarnation: "partial.1" },
     agent("loop", { parent_ep: "other", depth: 1 }),
     agent("other", { parent_ep: "loop", depth: 1 }),
     agent("dangling", { parent_addr: "absent/parent" }),
     ...Array.from({ length: 36 }, (_, i) => agent(`deep${i}`, i ? { parent_ep: `deep${i - 1}`, depth: 1 } : {})),
   );
-  for (const handle of ["partial", "loop", "other", "dangling", "deep35"]) await exclude(owner, id, z.address(handle));
+  for (const handle of ["partial", "loop", "other", "dangling", "deep35"]) await exclude(owner, id, broken.address(handle));
   await request(owner, id, z.address("root"));
 });
 
 scenario(
+  "org",
   "P16 unbound workers add nobody and cannot review",
   async (world) => {
     const { owner, n, z } = await world.team();
     const item = await issue(owner, (await space(owner)).id, { agent: z.address("root") });
     await world.seed({ kind: "legacy", item: item.id, prior: item.owner! });
-    await world.seed({ kind: "unbound", machine: "z" });
+    await world.seed({ kind: "unbound", machine: "z" }, z);
     await refused(request(owner, item.id, z.address("peer")), "not_found");
     await request(owner, item.id, n.id);
   },
@@ -430,6 +447,7 @@ scenario(
 );
 
 scenario(
+  "org",
   "P16 first successful review seeds legacy holders and retains prior ids",
   async (world) => {
     const { owner, m, n, t, z, third } = await world.team();
@@ -446,7 +464,7 @@ scenario(
   sqlite,
 );
 
-scenario("Approval pins material, is consumed once and stays used after reopen", async (world) => {
+scenario("org", "Approval pins material, is consumed once and stays used after reopen", async (world) => {
   const { owner, n, peer } = await world.team();
   const s = await space(owner);
   const { id } = await issue(owner, s.id);
@@ -479,7 +497,7 @@ scenario("Approval pins material, is consumed once and stays used after reopen",
   expect(events.at(-1)).toMatchObject({ type: "updated", record: null, changes: { review: { to: { id: r.id, used_version: done.version } } } });
 });
 
-scenario("Replacement, idempotency and newest-first history with reauthorization", async (world) => {
+scenario("org", "Replacement, idempotency and newest-first history with reauthorization", async (world) => {
   const { owner, n, t, peer, third } = await world.team();
   const s = await space(owner, required, "private");
   for (const principal of [n.id, t.id]) await owner.spaceMember({ space: s.id, principal, role: "member" });
@@ -511,7 +529,7 @@ scenario("Replacement, idempotency and newest-first history with reauthorization
   await refused(peer.reviews(id, { cursor: head.cursor }), "not_found");
 });
 
-scenario("Peer queue precedes owner decisions, binds paging and uses exact me", async (world) => {
+scenario("org", "Peer queue precedes owner decisions, binds paging and uses exact me", async (world) => {
   const { owner, n, z, peer } = await world.team();
   const s = await space(owner);
   for (let i = 0; i < 2; i++) await issue(owner, s.id, { owner: n.id, state: "in_review", priority: 1 });
@@ -531,7 +549,7 @@ scenario("Peer queue precedes owner decisions, binds paging and uses exact me", 
   expect((await peer.context(id, { reviews: true })).reason).toBe("peer_review");
 });
 
-scenario("Concurrent requests and versioned closes each have one winner", async (world) => {
+scenario("org", "Concurrent requests and versioned closes each have one winner", async (world) => {
   const { owner, n, t, peer, third, x } = await world.team();
   const s = await space(owner);
   const { id } = await issue(owner, s.id);
@@ -551,7 +569,7 @@ scenario("Concurrent requests and versioned closes each have one winner", async 
 });
 
 for (const excluded of [false, true])
-  scenario(`Hand-back ${excluded ? "keeps an excluded-default notice" : "pins the default after release"} and replays once`, async (world) => {
+  scenario("org", `Hand-back ${excluded ? "keeps an excluded-default notice" : "pins the default after release"} and replays once`, async (world) => {
     const { owner, m, n, x, peer } = await world.team();
     const s = await space(owner, { ...required, default_reviewer: excluded ? m.id : n.id });
     const item = await issue(owner, s.id, { agent: x.address("worker"), state: "in_progress" });
@@ -591,7 +609,7 @@ for (const [presence, outcome] of [
   ["offline", "queued"],
   ["missing", "fresh"],
 ] as const)
-  scenario(`Send-back dispatches ${outcome} once and throttles a repeat`, async (world) => {
+  scenario("hub-only", `Send-back dispatches ${outcome} once and throttles a repeat`, async (world) => {
     const { owner, n, peer, x } = await world.team();
     const s = await space(owner);
     if (presence !== "missing")
@@ -619,7 +637,7 @@ for (const [presence, outcome] of [
     }
   });
 
-scenario("Send-back skips revoked delivery and chooses the first eligible started state", async (world) => {
+scenario("org", "Send-back skips revoked delivery and chooses the first eligible started state", async (world) => {
   const { owner, n, peer, x } = await world.team();
   const s = await space(owner, required, "private");
   await owner.spaceMember({ space: s.id, principal: n.id, role: "admin" });
@@ -639,7 +657,7 @@ scenario("Send-back skips revoked delivery and chooses the first eligible starte
   expect(x.deliveries().filter((d) => d.message.obj?.type === "woke")).toEqual([]);
 });
 
-scenario("B1 binding survives spoofed inputs and an obsolete bridge cannot vote", async (world) => {
+scenario("hub-only", "B1 binding survives spoofed inputs and an obsolete bridge cannot vote", async (world) => {
   const { m, n, owner, x, z } = await world.team();
   const item = await issue(owner, (await space(owner)).id, { agent: x.address("worker") });
   const r = await request(owner, item.id, z.address("root"));
@@ -661,7 +679,7 @@ scenario("B1 binding survives spoofed inputs and an obsolete bridge cannot vote"
   await refused(owner.call("obj_review_request", { item: item.id, reviewer: n.id, ...(await pins(owner, item.id)), controller: n.id }), "invalid_params");
   expect((await owner.reviews(item.id)).reviews).toEqual([r]);
   await world.rebind(z, m, m);
-  await waitFor(() => z.socket.closeCode !== undefined, "old bridge closed");
+  await waitFor(() => z.closeCode !== undefined, "old bridge closed");
   if (world.adapter === "in-process") {
     await expect(z.as("root").call("obj_review_decide", vote)).rejects.toThrow("No response to obj_forward");
     await expect(z.mirror(agent("obsolete"))).rejects.toThrow("No response to mirror");
@@ -670,7 +688,7 @@ scenario("B1 binding survives spoofed inputs and an obsolete bridge cannot vote"
   await refused(request(owner, item.id, z.address("obsolete")), "not_found");
 });
 
-scenario("B2 revoke before replay and wake, including queued delivery on relink", async (world) => {
+scenario("hub-only", "B2 revoke before replay and wake, including queued delivery on relink", async (world) => {
   const { owner, n, z, peer } = await world.team();
   const s = await space(owner, required, "private");
   for (const principal of [n.id, z.address("root")]) await owner.spaceMember({ space: s.id, principal, role: "member" });
@@ -682,7 +700,7 @@ scenario("B2 revoke before replay and wake, including queued delivery on relink"
   expect((await approve()).review.comment).toBe(comment);
   const frames = await world.dashboard(n);
   const publicSpace = await space(owner);
-  await z.socket.close();
+  await z.close();
   const sentinel = await issue(owner, publicSpace.id, { agent: z.address("root") });
   const pending = await request(owner, item.id, z.address("root"), note);
   await waitFor(() => JSON.stringify(frames).includes(pending.id), "request on dashboard");
@@ -701,6 +719,7 @@ scenario("B2 revoke before replay and wake, including queued delivery on relink"
   expect((await owner.reviews(item.id)).reviews[0]).toMatchObject({ state: "dismissed", dismissal: "ineligible" });
 
   await waitFor(() => relink.deliveries().some((d) => d.message.obj?.item === sentinel.id), "authorized delivery after relink");
+  hidden(z.deliveries(), sentinel.id, pending.id);
   await waitFor(() => JSON.stringify(frames).includes(sentinel.id), "authorized dashboard event");
   hidden(relink.deliveries(), item.id, note, comment);
   hidden(
@@ -711,7 +730,7 @@ scenario("B2 revoke before replay and wake, including queued delivery on relink"
   );
 });
 
-scenario("B2 organization removal stops dashboard review events and agent access", async (world) => {
+scenario("hub-only", "B2 organization removal stops dashboard review events and agent access", async (world) => {
   const { owner, m, n, z } = await world.team();
   const s = await space(owner);
   const item = await issue(owner, s.id);
@@ -726,7 +745,7 @@ scenario("B2 organization removal stops dashboard review events and agent access
     () => JSON.stringify(retained).includes("After departure") || retained.some((f) => f.type === "obj" && Number(f.seq) > r.request_seq),
     "event after org removal",
   );
-  if (z.socket.closeCode === undefined) await refused(z.as("root").reviews(item.id), "not_found");
+  if (z.closeCode === undefined) await refused(z.as("root").reviews(item.id), "not_found");
   hidden(
     frames.filter((f) => f.type === "obj" && Number(f.seq) > r.request_seq),
     r.id,
@@ -735,7 +754,7 @@ scenario("B2 organization removal stops dashboard review events and agent access
   );
 });
 
-scenario("B3 split readers on one bridge get separate relations, notes and events", async (world) => {
+scenario("org", "B3 split readers on one bridge get separate relations, notes and events", async (world) => {
   const { owner, m, n, z } = await world.team();
   const s = await space(owner, required, "private");
   const secret = await space(owner, required, "private");
@@ -750,10 +769,17 @@ scenario("B3 split readers on one bridge get separate relations, notes and event
   await owner.relate(item.id, "blocks", other.id);
   const r = await request(owner, item.id, z.address("root"), "Review note only");
   await limited.reviewDecide(item.id, r.id, "approved", { comment: "Verdict only" });
+  const replay = async (c: ObjectivesClient) => {
+    const topic = `${world.account}/#obj.${s.slug}.1`;
+    const result = await world.subscribeItem(c, topic);
+    expect(result.events).toContainEqual(expect.objectContaining({ item: item.id, type: "related" }));
+    if (world.adapter === "bridge") expect(result).toMatchObject({ topic, replayed: result.events!.length });
+    return result;
+  };
   const view = async (c: ObjectivesClient) => [
     await c.get(item.id, ["relations", "events"], { reviews: true }),
     await c.events(s.id, { item: item.id }),
-    await c.call("obj_subscribe", { topic: `${world.account}/#obj.${s.slug}.1`, replay: true }),
+    await replay(c),
     await c.context(item.id, { reviews: true }),
     await c.items({ space: s.id, reviews: true }),
     await c.inbox(),
@@ -774,7 +800,7 @@ scenario("B3 split readers on one bridge get separate relations, notes and event
   expect((await full.reviews(item.id)).reviews[0]!.state).toBe("dismissed");
 });
 
-scenario("Host write rollback leaves no round, verdict, wake, consumption or publication", async (world) => {
+scenario("org", "Host write rollback leaves no round, verdict, wake, consumption or publication", async (world) => {
   const { owner, m, z, x } = await world.team();
   const s = await space(owner);
   const item = await issue(owner, s.id, { agent: x.address("worker"), state: "in_review" });
@@ -811,6 +837,7 @@ scenario("Host write rollback leaves no round, verdict, wake, consumption or pub
 });
 
 scenario(
+  "personal",
   "P15 personal account binds mb_0 and warns before requiring review",
   async (_, another) => {
     const world = another(true);
@@ -832,6 +859,7 @@ scenario(
 );
 
 scenario(
+  "hub-only",
   "B1 holder replacement during a directory read invalidates an in-flight vote",
   async (world) => {
     const { owner, z } = await world.team();
@@ -852,6 +880,7 @@ scenario(
 );
 
 scenario(
+  "hub-only",
   "B2 held dashboard publication rechecks readers before retry",
   async (world) => {
     const { owner, m, n } = await world.team();

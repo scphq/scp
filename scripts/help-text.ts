@@ -9,7 +9,7 @@ import { CLAUDE_DESKTOP_HELP } from "../packages/cli/src/mcpb";
 import { MUSE_HELP } from "../packages/cli/src/muse";
 import { OPENCODE_HELP } from "../packages/cli/src/opencode";
 import { PI_HELP } from "../packages/cli/src/pi";
-import { AGY_HELP, GROK_HELP } from "../packages/cli/src/resume";
+import { AGY_HELP, GROK_HELP, KIMI_HELP } from "../packages/cli/src/resume";
 import { SETUP_HELP } from "../packages/cli/src/setup";
 import { T3CODE_HELP } from "../packages/cli/src/t3code";
 
@@ -23,6 +23,7 @@ const TEXTS: Record<string, string> = {
   "codex.txt": CODEX_HELP,
   "full.txt": RELAY_HELP,
   "grok.txt": GROK_HELP,
+  "kimi.txt": KIMI_HELP,
   "muse.txt": MUSE_HELP,
   "opencode.txt": OPENCODE_HELP,
   "pi.txt": PI_HELP,

@@ -416,7 +416,7 @@ impl PostgresObjStore {
         }));
         {
             let mut begin = tx.lock().await;
-            begin.run("BEGIN").await?;
+            begin.run("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
             sqlx::query("SELECT pg_advisory_xact_lock($1)")
                 .bind(self.lock)
                 .execute(&mut **begin.conn()?)
@@ -577,6 +577,10 @@ impl ObjSql for PostgresObjStore {
 
     fn in_transaction(&self) -> Option<bool> {
         Some(self.current().is_some())
+    }
+
+    fn in_write_transaction(&self) -> Option<bool> {
+        Some(self.current().is_some() && !self.reading() && !self.strict())
     }
 }
 

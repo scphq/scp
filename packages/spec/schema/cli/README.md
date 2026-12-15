@@ -124,14 +124,26 @@ Keyword limits: map keys are constrained in descriptions only (there is no `prop
 - Reader: the native broker without `$SCP_CLI_ARGV`, for its built-in wakers and tasks. It uses the file only while its first word is an
   absolute path to an executable file and every absolute word exists.
 
+## agy-tools.json
+
+`options` maps each preset name to an ordered list of relay tools. `active` selects `B+status`, the 14 messaging tools
+in `B` plus `relay_status` for read receipts. TypeScript (`packages/cli/src/setup.ts`) and Rust
+(`crates/scp-cli/src/spawn/text.rs`) embed the file at build time. Setup and the headless launch checks use the
+same 15 tools. When switching presets, regenerate the setup and spawn goldens and update the agy permissions docs.
+
 ## setup-manifest
 
 - Path: config directory `setup.json`.
 - Writer: `swarm setup` after each applied step (and `--undo`), through symlinks, by rename from `.setup.json.tmp-<pid>`; mode 0600 when new,
-  else the file's own; no backup. Removed once nothing is left.
-- Reader: `swarm setup` at start. A file whose `added` is not a list (an empty file included) stops setup; items without a string
-  `harness`, `kind` and `file` are dropped; `version` is not checked.
-- Invariants: one item per (harness, kind, file); `rules` accumulates the agy rules setup added.
+  else the file's own; no backup. Removed once nothing is left. For agy, setup records pending additions and any duplicate copies to
+  retain before editing settings. After the edit it records the rules it still owns.
+- Reader: `swarm setup` at start, and again when it applies the agy rules. A file whose `added` is not a list (an empty file included), or an
+  item whose `rules` is present and not a list of strings, stops setup; other items without a string `harness`, `kind` and `file` are
+  dropped; `version` is not checked.
+- Invariants: one item per (harness, kind, file); `rules` is what setup owns in that file after its last edit: the rules it recorded that the
+  file still holds, one per copy, plus those the edit added. A retry preserves the copies listed in `retained`. The optional `created`
+  field tells undo which file or key setup created or which null value it replaced. For a blank agy settings file, `blank` holds
+  the original whitespace (including the empty string) for undo.
 
 ## claude-version
 

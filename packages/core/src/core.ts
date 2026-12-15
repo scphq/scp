@@ -760,6 +760,7 @@ export interface SessionProbe {
   attempt?: SessionAttempt
   admitted?: { id: string; process: string }
   aligned?: { id: string; from: string; to: string }
+  releasedHook?: string
 }
 
 type BeforeMerge = (visibleTo: (viewer: string) => boolean) => void
@@ -1519,7 +1520,12 @@ export class RelayCore {
     }
     try {
       this.tx(() => {
-        this.sql.all(`UPDATE endpoints SET harness_session = ? WHERE id = ?`, fields.harness_session, row.id)
+        this.sql.all(
+          `UPDATE endpoints SET harness_session = ?, harness_transcript = CASE WHEN harness_session = ? THEN harness_transcript END WHERE id = ?`,
+          fields.harness_session,
+          fields.harness_session,
+          row.id,
+        )
         this.retake(this.byId(row.id)!, held, false)
       })
     } catch (error) {
@@ -1819,8 +1825,8 @@ export class RelayCore {
     let exactFrom: EndpointRow | undefined
     let returning: string | undefined
     let back: EndpointRow | undefined
-    const hooksLeft = ticketed ? this.ticketHooks(ticketed, harness, fields) : undefined
-    if (hooksLeft) ({ moved, stopBlocks } = this.leaveHooks(hooksLeft, ticketed!.id))
+    let hooksLeft = ticketed ? this.ticketHooks(ticketed, harness, fields) : undefined
+    if (hooksLeft) ({ moved, stopBlocks } = this.leaveHooks(hooksLeft, ticketed!.id, scope.probe))
     const pair = attempt && !transient && attempt.before.length >= 2 ? this.sessionPairBefore(attempt) : undefined
     const direct = pair && pair.hook.id === row?.id && pair.key === fields.session ? pair : undefined
     const open = !row || presenceOf(row, now) === "offline"
@@ -1844,7 +1850,8 @@ export class RelayCore {
       back = scope.exact ? undefined : this.resumedFor(wanted, harness, scope, original, now, hooks)
       let settled = back !== undefined || row.handle.startsWith(`${wanted.slice(0, 58)}-`)
       if (back) {
-        ;({ moved, stopBlocks } = this.leaveHooks(hooks, back.id))
+        hooksLeft = hooks
+        ;({ moved, stopBlocks } = this.leaveHooks(hooks, back.id, scope.probe))
         row = undefined
       }
       for (let n = 1; n < (scope.exact ? 2 : 1000) && !settled; n++) {
@@ -1866,7 +1873,7 @@ export class RelayCore {
             this.proven(held, n, scope, { harness, ...original }, hooks) &&
             this.returns(held, this.placement(scope, now, undefined, hooks).parent, scope, { harness, ...original }, hooks)
           ) {
-            ;({ moved, stopBlocks } = this.leaveHooks(hooks, held.id))
+            ;({ moved, stopBlocks } = this.leaveHooks(hooks, held.id, scope.probe))
             returning = held.id
             row = undefined
             settled = true
@@ -1905,6 +1912,23 @@ export class RelayCore {
       row = resumed
       fields = effective(row)
       session = fields.session
+      const byOrigin =
+        !reviving &&
+        fields.harness_origin &&
+        row.harness_session === fields.harness_origin &&
+        fields.harness_session &&
+        fields.harness_session !== fields.harness_origin
+      if (harness === "claude-code" && (ticketed || (byOrigin && this.namedOrGranted(row)))) {
+        const reported = fields.harness_session ?? hooksLeft?.harness_session
+        if (reported && reported !== row.harness_session)
+          this.sql.all(
+            `UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?`,
+            reported,
+            hooksLeft?.harness_session === reported ? hooksLeft.harness_transcript : null,
+            row.id,
+          )
+        if (hooksLeft?.harness_transcript) this.sql.all(`UPDATE endpoints SET harness_transcript = NULL WHERE id = ?`, hooksLeft.id)
+      }
     }
     if (!row && scope.joinOnly) throw new RelayError("not_found", "this session has no endpoint yet: its tool surface makes it")
     let joined = row !== undefined && !resumed
@@ -1987,7 +2011,7 @@ export class RelayCore {
       if (scope.exact) throw new RelayError("unauthorized", `${wanted} is reserved`)
       throw new RelayError("invalid_params", `no free handle for ${wanted}`)
     }
-    if (exactFrom && exactFrom.id !== row.id) ({ moved, stopBlocks } = this.leaveHooks(exactFrom, row.id))
+    if (exactFrom && exactFrom.id !== row.id) ({ moved, stopBlocks } = this.leaveHooks(exactFrom, row.id, scope.probe))
     const fresh = created || joined || resumed ? null : revivable(row) ? "grant" : this.incarnates(row, scope, fields.process, now)
     if (attempt && !created) {
       // The selected endpoint may be joining the process cohort for the first time.
@@ -2185,6 +2209,10 @@ export class RelayCore {
     return row && row.process !== null && sameHarness(row.process, fields.process) ? row : undefined
   }
 
+  private namedOrGranted(row: EndpointRow): boolean {
+    return row.named !== null || !!one(this.sql, `SELECT 1 FROM grants WHERE used_by = ? AND name = ? LIMIT 1`, row.id, row.handle)
+  }
+
   /**
    * the row at the wanted handle that rule 6 takes back for a connecting claim's harness session, else its origin, once its hooks' endpoint
    * `hooks` lets go: a revivable row too, as a resumed session that forked under a new id takes back its stopped worker's name
@@ -2273,14 +2301,15 @@ export class RelayCore {
    * a session's hook endpoint left for `to`: its unread mail moves there and it lets go of the session, the harness session it reported and
    * the harness process, so nothing takes it for that session's endpoint again and no lineage lands on it; the moved seqs and its stop budget
    */
-  private leaveHooks(hooks: EndpointRow, to: string): { moved: number[]; stopBlocks: number } {
+  private leaveHooks(hooks: EndpointRow, to: string, probe?: SessionProbe): { moved: number[]; stopBlocks: number } {
     const moved = this.sql
       .all<{ seq: number }>(`UPDATE deliveries SET endpoint = ? WHERE endpoint = ? AND acked_at IS NULL RETURNING seq`, to, hooks.id)
       .map((d) => d.seq)
     this.sql.all(
-      `UPDATE endpoints SET process_key = NULL, session = NULL, session_key = NULL, hook_seen = NULL, harness_session = NULL, harness_origin = NULL, process = NULL WHERE id = ?`,
+      `UPDATE endpoints SET process_key = NULL, session = NULL, session_key = NULL, hook_seen = NULL, harness_session = NULL, harness_transcript = NULL, harness_origin = NULL, process = NULL WHERE id = ?`,
       hooks.id,
     )
+    if (probe) probe.releasedHook = hooks.id
     return { moved, stopBlocks: hooks.stop_blocks ?? 0 }
   }
 
@@ -2335,7 +2364,7 @@ export class RelayCore {
       )
     else
       this.sql.all(
-        `UPDATE endpoints SET process_key = NULL, session_key = NULL, rules = NULL, caps = ?, status_state = NULL, status_note = NULL, title = NULL, reset_at = ?, spawned_at = ?, peek = NULL, harness_session = NULL, wake = NULL, hold_ref = NULL WHERE id = ?`,
+        `UPDATE endpoints SET process_key = NULL, session_key = NULL, rules = NULL, caps = ?, status_state = NULL, status_note = NULL, title = NULL, reset_at = ?, spawned_at = ?, peek = NULL, harness_session = NULL, harness_transcript = NULL, wake = NULL, hold_ref = NULL WHERE id = ?`,
         stored,
         now,
         now,
@@ -2921,7 +2950,7 @@ export class RelayCore {
     }
     const plan = new Map<number, string>()
     for (const [pid, { rows, holders }] of groups) {
-      const hook = rows.find(hookWithoutWake)
+      const hook = rows.find(discoveryHook)
       if (!hook || (!rows.some((r) => r.process !== hook.process) && !holders.some(([id]) => id !== hook.id))) continue
       const identity = rows.map((r) => [r.id, r.process, r.process_key, r.session, r.session_key, r.harness_session, r.surface, r.created_at])
       plan.set(pid, JSON.stringify([identity, holders]))
@@ -3149,7 +3178,7 @@ export class RelayCore {
       if (typeof binding?.op_id === "string" && binding.op_id && !binding.holder) return true
     }
     const ids = [tool.id, hook.id]
-    if (this.objExternal?.busy?.(tool.id, hook.id)) return true
+    if (this.objAskPending?.(tool.id, hook.id) || this.objExternal?.busy?.(tool.id, hook.id)) return true
     const now = this.now()
     if (one(this.sql, `SELECT 1 FROM obj_asks WHERE target = ? AND expires_at >= ? LIMIT 1`, tool.id, now)) return true
     if (
@@ -3191,19 +3220,28 @@ export class RelayCore {
       )
     )
       return true
-    if (!this.objExternal) return false
-    if (
-      tables.has("obj_host_state") &&
-      tables.has("judge_holds") &&
-      one(
-        this.sql,
-        `SELECT 1 FROM obj_host_state s JOIN judge_holds h ON h.id = substr(s.key, 6)
-         WHERE s.key GLOB 'hold:*' AND h.state IN ('held', 'releasing')
-           AND json_extract(CASE WHEN json_valid(s.value) THEN s.value END, '$.to') IN (?, ?) LIMIT 1`,
-        ...ids,
+    if (tables.has("judge_holds")) {
+      const side = tables.has("obj_host_state")
+      if (
+        one(
+          this.sql,
+          `WITH holds(origin, side) AS (
+             SELECT CASE WHEN json_valid(h.origin) THEN h.origin END, ${side ? "CASE WHEN json_valid(s.value) THEN s.value END" : "NULL"}
+             FROM judge_holds h ${side ? "LEFT JOIN obj_host_state s ON s.key = 'hold:' || h.id" : ""}
+             WHERE h.state IN ('held', 'releasing')
+           ), asks(comment, target) AS (
+             SELECT json_extract(origin, '$.obj.comment'), json_extract(origin, '$.obj.to') FROM holds WHERE json_type(origin, '$.obj.comment') = 'text'
+             UNION ALL
+             SELECT json_extract(side, '$.comment'), json_extract(side, '$.to') FROM holds WHERE json_type(side, '$.comment') = 'text'
+           )
+           SELECT 1 FROM asks WHERE comment <> '' AND target IN (?, ?)
+           ${this.objExternal ? "" : "AND EXISTS (SELECT 1 FROM obj_comments WHERE id = asks.comment AND kind = 'ask')"} LIMIT 1`,
+          ...ids,
+        )
       )
-    )
-      return true
+        return true
+    }
+    if (!this.objExternal) return false
     // A finish can outlive its local copy, and a spend can outlive the worker's binding.
     return (
       tables.has("obj_host_jobs") &&
@@ -3575,14 +3613,15 @@ export class RelayCore {
       .filter((row) => !viewer || row.id === viewer.id || this.mayMessage(viewer, row, viewer.kind === "human"))
       .map((row) => {
         const view = this.view(row, shown)
-        if (view.wake === null) Object.assign(view, notes?.get(row.id))
+        const note = notes?.get(row.id)
+        if (view.wake === null || note?.wake === null) Object.assign(view, note)
         return peeker && this.peekableBy(peeker, row, viewer?.kind === "human") ? { ...view, peekable: row.peek! } : view
       })
       .filter((view) => !filters.presence || view.presence === filters.presence)
   }
 
   private wakeNotes(live: Map<string, SessionPresence>, viewer: EndpointRow | undefined, unverified: boolean) {
-    const notes = new Map<string, Pick<EndpointView, "wake_note" | "wake_on">>()
+    const notes = new Map<string, Pick<EndpointView, "wake_note" | "wake_on" | "wake">>()
     const byProcess = new Map<string, EndpointRow[]>()
     const holders = new Map<string, string[]>()
     const byPid = new Map<number, EndpointRow[]>()
@@ -3617,7 +3656,7 @@ export class RelayCore {
         if (row.session) tools.add(row.session)
         if (row.session_key) tools.add(row.session_key)
       }
-      if (hookWithoutWake(row)) hooks.push(row)
+      if (discoveryHook(row)) hooks.push(row)
     }
     let tree: ReturnType<RelayCore["sessionTree"]> | undefined
     for (const hook of hooks) {
@@ -3626,23 +3665,36 @@ export class RelayCore {
       const rows = byProcess.get(hook.process ?? "") ?? []
       let pair: SessionPair | undefined
       if (rows.length <= 1) {
+        const noTool = !toolHolder(hook) && !tools.has(key) && !holders.get(key)?.some((id) => id !== hook.id)
         const pid = processPid(hook.process)
         const others = pid ? (byPid.get(pid) ?? []) : []
         const observed = pid ? (this.observeProcess?.(pid, "match") ?? undefined) : undefined
         const possible = others.filter((row) => plausible(row.process, observed))
         const outside = (pid ? (heldByPid.get(pid) ?? []) : []).filter((row) => plausible(row.session, observed)).map((row) => row.id)
-        if (possible.some((row) => row.id !== hook.id)) {
-          // A separate tool claim can leave the hook with its own token after a veto. Only discovery discounts it.
-          if (toolHolder(hook)) {
-            const index = possible.findIndex((row) => row.id === hook.id)
-            if (index >= 0) possible[index] = { ...hook, token_hash: null, connections: 0 }
-          }
-          pair = skewPair(possible, live, observed, outside)
-        } else {
-          if (!toolHolder(hook) && !tools.has(key) && !holders.get(key)?.some((id) => id !== hook.id) && !outside.some((id) => id !== hook.id))
-            notes.set(hook.id, { wake_note: "no_tool_surface" })
+        const other = possible.find((row) => row.id !== hook.id)
+        if (!other) {
+          if (noTool && !outside.some((id) => id !== hook.id)) notes.set(hook.id, { wake_note: "no_tool_surface" })
           continue
         }
+        // Without session ids, report each literal binding's own MCP surface.
+        if (
+          observed &&
+          possible.length === 2 &&
+          possible.includes(hook) &&
+          toolHolder(other) &&
+          possible.every((row) => verifiedProcessWithoutSessionId(row, live, observed)) &&
+          outside.every((id) => id === hook.id || id === other.id)
+        ) {
+          if (noTool) notes.set(hook.id, { wake_note: "no_tool_surface" })
+          if (mcpWake(hook) && other.connections && other.wakers && mcpWake(other)) notes.set(hook.id, { wake: null })
+          continue
+        }
+        // A separate tool claim can leave the hook with its own token after a veto. Only discovery discounts it.
+        if (toolHolder(hook)) {
+          const index = possible.findIndex((row) => row.id === hook.id)
+          if (index >= 0) possible[index] = { ...hook, token_hash: null, connections: 0 }
+        }
+        pair = skewPair(possible, live, observed, outside)
       } else if (rows.length === 2) pair = sessionPair(rows, live)
       if (!pair || pair.hook.id !== hook.id || holders.get(key)?.some((id) => id !== hook.id && id !== pair.tool.id)) continue
       const tool = pair.tool
@@ -5176,7 +5228,11 @@ export class RelayCore {
         origin.decided?.decision ? JSON.stringify(origin.decided.decision) : null,
         origin.decided?.choice ?? null,
       )
-      if (origin.obj?.comment) this.objectives.askSent(origin.obj.comment, { message: id, to: origin.obj.to })
+      if (origin.obj?.comment) {
+        const { comment, to } = origin.obj
+        if (this.objExternal) this.objQueueAsk(comment, id, to)
+        else this.objectives.askSent(comment, { message: id, to })
+      }
       if (parent) this.sql.all(`UPDATE deliveries SET acked_at = ? WHERE message_id = ? AND endpoint = ? AND acked_at IS NULL`, now, parent.id, from)
       if (parent && kind === "reply" && parent.thread.startsWith("obj:")) {
         if (this.objExternal) this.objExternal.answered(parent.id, from, body)
@@ -6544,9 +6600,9 @@ export class RelayCore {
     const caller = options.caller ?? options.process
     const holding = current.process === options.process
     const admitted = caller !== options.process
+    const eventSession = typeof params.session_id === "string" && HARNESS_SESSION.test(params.session_id) ? params.session_id : null
     let own = (!admitted || holding) && this.holds(current, options)
     if (own && holding && (admitted || (!agent && params.kind !== "session_end")) && options.transient && options.probe && current.harness === "claude-code") {
-      const eventSession = typeof params.session_id === "string" && HARNESS_SESSION.test(params.session_id) ? params.session_id : null
       const attempt = this.beginSession(
         options.probe,
         "hook",
@@ -6571,15 +6627,18 @@ export class RelayCore {
       this.settle(endpoint)
       this.turnRuns(endpoint)
     }
-    if (own && !agent && typeof params.session_id === "string" && HARNESS_SESSION.test(params.session_id)) {
+    if (own && !agent && eventSession) {
       if (params.kind === "session_end" || (params.kind === "stop" && params.stop_hook_active === true))
-        this.finishStop(current, { kind: params.kind, session: params.session_id })
-      this.sql.all(
-        `UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?`,
-        params.session_id,
-        transcriptPath(params.transcript_path, params.session_id),
-        endpoint,
-      )
+        this.finishStop(current, { kind: params.kind, session: eventSession })
+      const sessionChange = params.kind === "session_start" && (summary === "clear" || summary === "resume" || summary === "compact")
+      if (current.harness !== "claude-code" || !current.harness_session || current.harness_session === eventSession || sessionChange) {
+        this.sql.all(
+          `UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?`,
+          eventSession,
+          transcriptPath(params.transcript_path, eventSession),
+          endpoint,
+        )
+      }
     }
     if (params.kind === "session_end") {
       if (own)
@@ -10367,12 +10426,17 @@ export class RelayCore {
     }
   }
 
-  /** a local agent a hub's side chat starts from, by handle, with its harness session */
-  objLocalSource(ref: string): ({ id: string } & ObjEndpointState) | null {
-    const row = this.byId(ref) ?? this.byHandle(ref.slice(ref.lastIndexOf("/") + 1))
+  /** Negotiated starts use the local id and only history belonging to the selected session. */
+  objLocalSource(ref: string, mirrored = false): ({ id: string; revived?: boolean } & ObjEndpointState) | null {
+    const row = this.byId(ref) ?? (mirrored ? undefined : this.byHandle(ref.slice(ref.lastIndexOf("/") + 1)))
     if (row?.kind !== "agent" || !this.localRow(row)) return null
     const state = this.objEndpoint(row.id)
-    return state ? { id: row.id, ...state } : null
+    if (!state) return null
+    if (!mirrored) return { id: row.id, ...state }
+    if (state.retired || !state.harness || !validHarness(state.harness) || (state.session !== null && !HARNESS_SESSION.test(state.session))) return null
+    const revived = !row.harness_session && state.session !== null
+    const transcript = revived ? null : state.session ? transcriptPath(state.transcript, state.session) : state.transcript
+    return { id: row.id, ...state, revived, transcript }
   }
 
   /** deletes a purged side chat's thread: its ordinary messages and their deliveries */
@@ -10427,6 +10491,8 @@ export class RelayCore {
     return { id }
   }
 
+  objAskPending?: (tool: string, hook: string) => boolean
+
   /**
    * set by a host whose objectives an external provider serves: grant mapping and lane release go to it, after the change that caused them,
    * instead of to the local engine
@@ -10448,7 +10514,7 @@ export class RelayCore {
     this.sql.all(`CREATE TABLE IF NOT EXISTS obj_host_seen (id TEXT PRIMARY KEY, at INTEGER NOT NULL)`)
   }
 
-  /** a host job for an external provider (a release, a grant mapping, an answer) that failed, retried until it reaches it */
+  /** a durable host call to the external provider */
   objJobAdd(kind: string, payload: unknown, delayMs: number | undefined = 30_000): number {
     this.objHostTable()
     return one<{ id: number }>(
@@ -10541,7 +10607,24 @@ export class RelayCore {
     )
   }
 
-  /** whether an ask's `obj_ask_sent` waits for a retry: its answer goes to the provider only after it */
+  private objQueueAsk(comment: string, message: string, to: string | undefined): void {
+    if (!to) throw new RelayError("unavailable", "the provider omitted the ask target")
+    this.objJobAdd("obj_ask_sent", { comment, message, to }, 0)
+    this.objDropAskErrors(comment)
+  }
+
+  /** A delivered request supersedes earlier error reports for its ask. */
+  objDropAskErrors(comment: string): void {
+    this.objHostTable()
+    this.sql.all(
+      `DELETE FROM obj_host_jobs WHERE kind = 'obj_ask_sent'
+       AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.comment') = ?
+       AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.error') IS NOT NULL`,
+      comment,
+    )
+  }
+
+  /** An answer waits for its registration even during backoff. */
   objAskRegistering(message: string): boolean {
     this.objHostTable()
     return !!one(
@@ -11425,8 +11508,24 @@ function toolHolder(row: EndpointRow): boolean {
   return row.token_hash !== null || row.connections > 0
 }
 
-function hookWithoutWake(row: EndpointRow): boolean {
-  return row.hook_seen !== null && !row.wakers && !wakeOf(row)
+function mcpWake(row: EndpointRow): boolean {
+  return row.wake === "channels" || row.wake === "claude-inbox"
+}
+
+function discoveryHook(row: EndpointRow): boolean {
+  if (row.hook_seen === null || row.wakers) return false
+  return !wakeOf(row) || (!row.connections && row.token_hash !== null && !row.harness_session && !row.surface && mcpWake(row))
+}
+
+function verifiedProcessWithoutSessionId(row: EndpointRow, live: Map<string, SessionPresence>, observed: ProcessObservation): boolean {
+  return (
+    !!row.process &&
+    (row.session ?? row.session_key) === row.process &&
+    derivedKeys(row) &&
+    !live.get(row.id)?.draining &&
+    !rowSessions(row, live).size &&
+    !!canonical(row.process, row.process_key, observed)
+  )
 }
 
 function candidate(row: EndpointRow): boolean {
@@ -11496,12 +11595,15 @@ function skewPair(
   if ((attempt?.harnessSession && attempt.harnessSession !== session) || (evidence?.eventSession && evidence.eventSession !== session)) return
   if (holders.some((id) => id !== tool.id && id !== hook.id)) return
   if (evidence && evidence.rows.length !== 2) return
+  const allowEarlier = !attempt || attempt.mode === "resume" || attempt.harnessSession === session || evidence?.eventSession === session
+  if (!allowEarlier && !Number.isSafeInteger(1000 * observed.seconds)) return
   for (const row of rows) {
     const prior = evidence ? evidence.rows.find((old) => old.id === row.id) : row
     if (!prior || prior.process !== row.process || toolHolder(prior) !== toolHolder(row) || live.get(row.id)?.draining) return
     if (row.id === hook.id && (prior.wakers || wakeOf(prior) || (prior.session ?? prior.session_key) !== key)) return
+    if (!allowEarlier && !oldEnough(prior, observed)) return
     for (const side of [prior, row]) {
-      if (!candidate(side) || !side.process || !derivedKeys(side) || !oldEnough(side, observed)) return
+      if (!candidate(side) || !side.process || !derivedKeys(side)) return
       if (side.harness_session !== session || [...rowSessions(side, live)].some((value) => value !== session)) return
       if (!canonical(side.process, side.process_key, observed, true)) return
     }

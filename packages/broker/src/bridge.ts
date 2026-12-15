@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto"
+import { accessSync, constants, statSync } from "node:fs"
+import { delimiter, isAbsolute, join } from "node:path"
 import {
+  ACCOUNT_HANDLE,
   type ActivityRow,
   type EndpointView,
   type Envelope,
@@ -10,6 +13,7 @@ import {
   newId,
   OUTBOX_WARNING,
   PROTOCOL,
+  randomHex,
   ROLLOUT_CLOSE,
   ROLLOUT_DEFAULTS,
   RelayError,
@@ -25,9 +29,40 @@ import {
   type XListed,
 } from "@scp-dev/core"
 import { endpointParts, type FederatedCore, type LOCAL_EVENT_KINDS, LOCAL_EVENTS, type RemoteView, SYNC_ENDPOINTS, SyncTracker, syncPart } from "@scp-dev/hub"
+import { type ObjectiveErrorData, type ObjectiveRoute, relayError, requireOrgPart } from "./obj-route"
 import type { Outbox, OutboxEntry } from "./outbox"
 
 export type ChatStatus = "starting" | "ready" | "stop" | "unknown"
+
+type LocalSource = ReturnType<FederatedCore["objLocalSource"]>
+type ChatReport = { rev: string; harness: string; modes: string[] }
+type SourceCheck = () => LocalSource
+
+const HEADLESS = new Set(["codex", "agy", "grok", "pi", "opencode", "muse"])
+
+function launcherAvailable(program: string | undefined): boolean {
+  if (!program) return false
+  const paths = program.includes("/") ? [program] : (process.env.PATH ?? "").split(delimiter).map((dir) => join(dir, program))
+  return paths.some((path) => {
+    try {
+      accessSync(path, constants.X_OK)
+      return statSync(path).isFile()
+    } catch {
+      return false
+    }
+  })
+}
+
+function history(path: string | null): string | null {
+  if (!path || !isAbsolute(path)) return null
+  try {
+    accessSync(path, constants.R_OK)
+    const file = statSync(path, { bigint: true })
+    return file.isFile() && file.size > 0n ? `${file.dev}:${file.ino}` : null
+  } catch {
+    return null
+  }
+}
 
 /** One agreement, valid only for the lifetime of its socket. */
 export interface ChatLink {
@@ -46,7 +81,7 @@ export interface BridgeHooks {
   /** loads the local policy; a reason when it is unusable */
   policyError(): string | null
   /** the hub asks this machine to start a side chat of one of its endpoints (SPEC 21.10) */
-  objChat?(params: Record<string, unknown>): void
+  objChat?(params: Record<string, unknown>, check?: SourceCheck): void
   /** a hub chat that ended: its launcher stops */
   objChatEnd?(params: Record<string, unknown>): void
   reconcileChats?(link: ChatLink): Promise<void>
@@ -91,6 +126,7 @@ export interface BridgeConfig {
 
 export interface BridgeOptions extends BridgeConfig {
   core: FederatedCore
+  chatCommand?: string[] | undefined
   grantRetryMs?: number | undefined
   onRemote: BridgeHooks
   /** where forwards wait while the hub is updating; without it they are refused unavailable then too */
@@ -130,13 +166,14 @@ export interface BridgeStatus {
 }
 
 export type LauncherOrigin = { link: ChatLink; verify?: () => void }
-type ObjectiveOrigin = { tty?: boolean; narrow?: boolean; launcher?: LauncherOrigin }
+type ObjectiveOrigin = { tty?: boolean; narrow?: boolean; launcher?: LauncherOrigin; verify?: () => void }
 
 export interface Bridge {
   /** a send whose recipients are all on other machines, on behalf of the local endpoint `from` */
   forward(from: string, params: SendParams, origin?: { tty?: boolean }): Promise<SendResult>
   /** a local endpoint was claimed, let go or changed its status: mirrored as a delta */
   changed(endpoint: string): void
+  sourceChanged?(view: EndpointView): void
   /** mirrors these endpoints now and resolves true once the hub took the delta, false when it did not or none is mirrored */
   mirrorNow?(endpoints: string[]): Promise<boolean>
   /** rows whose reachability changed with time alone go out as deltas; runs at most once per `expireEveryMs` */
@@ -157,6 +194,7 @@ export interface Bridge {
   topicForward?(from: string, method: string, params: Record<string, unknown>, origin?: { tty?: boolean; narrow?: boolean }): Promise<unknown>
   /** whether the hub serves objectives */
   objectives?(): boolean
+  objectiveRoute?(): ObjectiveRoute | null
   chatSync?(): ChatLink | null
   /** an `obj_*` call on the org's spaces, sent to the hub as `from` */
   objForward?(from: string, method: string, params: Record<string, unknown>, origin?: ObjectiveOrigin): Promise<unknown>
@@ -189,13 +227,13 @@ const idHash = (id: string): string => createHash("sha256").update(id).digest("h
 /** a WebSocket constructor that takes request headers, as Bun's and Node's do */
 export type WebSocketWithHeaders = new (url: string, options: { headers: Record<string, string> }) => WebSocket
 
-type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void }
+type Pending = { socket: WebSocket; method: string; resolve: (value: unknown) => void; reject: (error: Error) => void }
 type Frame = {
   id?: number
   method?: string
   params?: unknown
   result?: unknown
-  error?: { message: string; data?: { code?: RelayError["code"]; retry_after?: number; op?: unknown; version?: unknown } }
+  error?: { message: string; data?: ObjectiveErrorData }
 }
 
 const CONNECT_TIMEOUT_MS = 15_000
@@ -254,8 +292,29 @@ export function startBridge(options: BridgeOptions): Bridge {
   let attempt = 0
   let account: string | null = null
   let hubTopics = false
-  let hubObjectives = false
+  type Sender = { handle: string; holder: string | null }
+  type Mirror = { epoch: ObjectiveEpoch; pending: Promise<void> }
+  type ObjectiveEpoch = {
+    socket: WebSocket
+    generation: number
+    hub: string
+    machine: string
+    route: ObjectiveRoute | null
+    parts: Set<string>
+    binding: string | null
+    published: boolean
+    mirrors: Set<Promise<void>>
+    senders: Map<string, Sender & { mirror: Promise<void> }>
+    cancel: AbortController
+    fail(error: unknown): void
+  }
+  let generation = 0
+  let currentEpoch: ObjectiveEpoch | null = null
   let chatLink: ChatLink | null = null
+  let chatSources = false
+  const sourceInputs = new Map<string, string>()
+  const reported = new Map<string, { key: string; report: ChatReport }>()
+  const sourceRetries = new Set<() => void>()
   const grantKey = `grant_maps:${JSON.stringify([options.url, machine])}`
   let grantBinding: string | null = null
   let grantRunning = false
@@ -322,22 +381,62 @@ export function startBridge(options: BridgeOptions): Bridge {
     setState(false, error)
   }
 
+  function open(epoch: ObjectiveEpoch): boolean {
+    return currentEpoch === epoch && epoch.socket === ws && ws.readyState === 1 && !shutDown
+  }
+
+  function liveRoute(): ObjectiveRoute | null {
+    const epoch = currentEpoch
+    if (!epoch?.published || !open(epoch) || !connected || !ready || revokedReason !== null) return null
+    if (epoch.hub !== options.url || epoch.machine !== machine || epoch.route?.account !== account || epoch.binding !== grantBinding) return null
+    return epoch.route
+  }
+
+  function disconnect() {
+    connected = false
+    invalidateRoute(currentEpoch)
+  }
+
+  function invalidateRoute(epoch: ObjectiveEpoch | null) {
+    if (!epoch || currentEpoch !== epoch) return
+    currentEpoch = null
+    epoch.published = false
+    epoch.parts.clear()
+    epoch.binding = null
+    epoch.mirrors.clear()
+    epoch.senders.clear()
+    grantBinding = null
+    chatLink = null
+    chatSources = false
+    sourceInputs.clear()
+    reported.clear()
+    ready = false
+    epoch.cancel.abort()
+    for (const [id, waiter] of pending) {
+      if (waiter.socket !== epoch.socket) continue
+      pending.delete(id)
+      waiter.reject(unavailable())
+    }
+  }
+
   /** a request whose answer may take `waitMs` past the usual reply timeout before the hub counts as gone */
-  function request<T>(method: string, params: object = {}, waitMs = 0): Promise<T> {
-    const socket = ws
-    if (socket?.readyState !== 1) return Promise.reject(new RelayError("unavailable", "the hub is not connected"))
+  function request<T>(method: string, params: object = {}, waitMs = 0, epoch = currentEpoch): Promise<T> {
+    if (!epoch || !open(epoch)) return Promise.reject(unavailable())
+    const { socket } = epoch
     const id = nextId++
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!pending.delete(id)) return
         reject(new RelayError("unavailable", `the hub did not answer ${method} within ${replyTimeoutMs / 1000} s`))
-        if (ws === socket) {
+        if (currentEpoch === epoch) {
           hungUp = socket
-          connected = false
+          disconnect()
           socket.close(1000, "the hub stopped answering")
         }
       }, replyTimeoutMs + waitMs)
       pending.set(id, {
+        socket,
+        method,
         resolve: (value) => {
           clearTimeout(timer)
           resolve(value as T)
@@ -348,11 +447,14 @@ export function startBridge(options: BridgeOptions): Bridge {
         },
       })
       try {
-        socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+        const text = JSON.stringify({ jsonrpc: "2.0", id, method, params })
+        if (!open(epoch)) throw unavailable()
+        socket.send(text)
       } catch (error) {
         clearTimeout(timer)
         pending.delete(id)
         reject(new RelayError("unavailable", `the hub connection failed (${error instanceof Error ? error.message : String(error)})`))
+        epoch.fail(error)
       }
     })
   }
@@ -377,40 +479,58 @@ export function startBridge(options: BridgeOptions): Bridge {
     revokedReason = null
     let handshakeError: string | null = null
     let refused = false
-    const timer = setTimeout(() => {
-      if (socket.readyState === 0) socket.close()
-    }, CONNECT_TIMEOUT_MS)
-    socket.addEventListener("open", () => {
-      clearTimeout(timer)
-      handshake(socket).catch((error: unknown) => {
-        if (ws !== socket) return
+    const epoch: ObjectiveEpoch = {
+      socket,
+      generation: ++generation,
+      hub: options.url,
+      machine,
+      route: null,
+      parts: new Set(),
+      binding: null,
+      published: false,
+      mirrors: new Set(),
+      senders: new Map(),
+      cancel: new AbortController(),
+      fail(error) {
+        if (currentEpoch !== epoch) return
+        const linked = epoch.published
+        disconnect()
         const relay = error instanceof RelayError ? error : null
-        if (relay && (relay.code === "unauthorized" || relay.code === "invalid_params")) {
+        const why = error instanceof Error ? error.message : String(error)
+        if (linked) {
+          handshakeError = `link failed: ${why}`
+        } else if (relay && (relay.code === "unauthorized" || relay.code === "invalid_params")) {
           refused = true
           handshakeError = `the hub refused this bridge: ${relay.message}`
         } else if (relay?.code === "too_large") {
           handshakeError = `the hub refused this bridge for now, retrying: ${relay.message}`
         } else {
-          handshakeError = `the handshake failed: ${error instanceof Error ? error.message : String(error)}`
+          handshakeError = `the handshake failed: ${why}`
         }
-        socket.close(1000, "handshake failed")
-      })
+        socket.close(1000, linked ? "link failed" : "handshake failed")
+      },
+    }
+    currentEpoch = epoch
+    const timer = setTimeout(() => {
+      if (socket.readyState !== 0 || currentEpoch !== epoch) return
+      disconnect()
+      socket.close()
+    }, CONNECT_TIMEOUT_MS)
+    socket.addEventListener("open", () => {
+      clearTimeout(timer)
+      if (open(epoch)) void handshake(epoch).catch(epoch.fail)
     })
     socket.addEventListener("message", (event) => {
-      if (ws === socket && socket.readyState === 1) onFrame(String((event as MessageEvent).data))
+      if (open(epoch)) onFrame(epoch, String((event as MessageEvent).data))
     })
     socket.addEventListener("error", () => {})
     socket.addEventListener("close", (event) => {
       clearTimeout(timer)
       if (ws !== socket) return
-      ws = null
-      chatLink = null
-      ready = false
-      const close = event as CloseEvent
       const wasUp = connected
-      connected = false
-      for (const p of pending.values()) p.reject(new RelayError("unavailable", "the hub connection closed"))
-      pending.clear()
+      disconnect()
+      ws = null
+      const close = event as CloseEvent
       const why = `${close.code}${close.reason ? ` ${close.reason}` : ""}`
       const notice = told?.socket === socket ? told.notice : null
       told = null
@@ -428,7 +548,7 @@ export function startBridge(options: BridgeOptions): Bridge {
       const terminal = close.code === 1008 || close.code === 4000 || close.code === 4001 || refused
       if (!terminal && !relinked && (updating || hungUp === socket || (wasUp && ABNORMAL_CLOSES.has(close.code)))) {
         const fallback = handshakeError ?? (wasUp ? `disconnected (${why})` : `cannot connect to ${options.url} (${why})`)
-        void recheck(() => {
+        void recheck(epoch.generation, () => {
           down(fallback, false)
           retry()
         })
@@ -478,42 +598,66 @@ export function startBridge(options: BridgeOptions): Bridge {
     connect()
   }
 
-  async function handshake(socket: WebSocket) {
+  async function handshake(epoch: ObjectiveEpoch) {
     const hello = await request<{
       account: string
+      machine?: unknown
       endpoints: RemoteView[]
       follow?: unknown
       others?: string[]
       capabilities?: unknown
       chat_sync?: unknown
+      chat_sources?: unknown
       grant_maps?: { version?: unknown; binding?: unknown }
       limits?: { endpoints?: number | null }
-    }>("hello", {
-      protocol: PROTOCOL,
-      machine,
-      bridge: true,
-      parts: true,
-      topics: true,
-      objectives: true,
-      chat_sync: true,
-      ...(yielding ? { yield: true } : {}),
-    })
-    if (ws !== socket) return
+    }>(
+      "hello",
+      {
+        protocol: PROTOCOL,
+        machine,
+        bridge: true,
+        parts: true,
+        topics: true,
+        objectives: true,
+        chat_sync: true,
+        chat_sources: true,
+        ...(yielding ? { yield: true } : {}),
+      },
+      0,
+      epoch,
+    )
+    if (!open(epoch)) return
+    if (
+      typeof hello.account !== "string" ||
+      !ACCOUNT_HANDLE.test(hello.account) ||
+      ["local", "me", machine].includes(hello.account) ||
+      (hello.machine !== undefined && hello.machine !== machine)
+    )
+      throw new RelayError("unavailable", "the hub returned an invalid account or machine")
     account = hello.account
-    hubTopics = Array.isArray(hello.capabilities) && hello.capabilities.includes("topics")
-    hubObjectives = Array.isArray(hello.capabilities) && hello.capabilities.includes("objectives")
-    if (hubObjectives && hello.chat_sync === true) {
+    const { parts } = epoch
+    if (Array.isArray(hello.capabilities)) for (const part of hello.capabilities) if (typeof part === "string") parts.add(part)
+    hubTopics = parts.has("topics")
+    const objectives = parts.has("objectives")
+    chatSources = objectives && hello.chat_sources === true && parts.has("objectives.chat")
+    const maps = hello.grant_maps
+    if (objectives && maps?.version === 1) {
+      if (typeof maps.binding === "string" && /^b_[a-f0-9]{32}$/.test(maps.binding)) epoch.binding = maps.binding
+      else parts.delete("objectives.reviews")
+    }
+    grantBinding = epoch.binding
+    epoch.route = Object.freeze({ account, has: (part: string) => parts.has(part) })
+    if (objectives && hello.chat_sync === true) {
       chatLink = {
-        hub: options.url,
+        hub: epoch.hub,
         account,
         machine,
         async sync(chats) {
-          if (ws !== socket || socket.readyState !== 1) throw unavailable()
-          const result = await request<{ states?: unknown }>("obj_chat_sync", { chats })
+          if (!open(epoch)) throw unavailable()
+          const result = await request<{ states?: unknown }>("obj_chat_sync", { chats }, 0, epoch)
           const states = result?.states
           if (
-            ws !== socket ||
-            socket.readyState !== 1 ||
+            !open(epoch) ||
             !Array.isArray(states) ||
             states.length !== chats.length ||
             !states.every((s) => s === "starting" || s === "ready" || s === "stop" || s === "unknown")
@@ -523,8 +667,6 @@ export function startBridge(options: BridgeOptions): Bridge {
         },
       }
     }
-    const maps = hello.grant_maps
-    grantBinding = hubObjectives && maps?.version === 1 && typeof maps.binding === "string" && /^b_[a-f0-9]{32}$/.test(maps.binding) ? maps.binding : null
     grantLink.target = grantBinding ? JSON.stringify([grantKey, account, grantBinding]) : null
     if (grantLink.target) core.objState(grantKey, grantLink.target)
     core.objGrantReconnect()
@@ -540,34 +682,41 @@ export function startBridge(options: BridgeOptions): Bridge {
     const renames =
       offlineRenames?.account === account && (!grantLink.target || offlineRenames.target === grantLink.target) ? offlineRenames.handles : undefined
     const limit = Math.min(cap, SYNC_ENDPOINTS)
-    const snapshot = () => Promise.all(fullMirror(limit, renames).map((params) => request("mirror", params)))
-    try {
-      await snapshot()
-    } catch (error) {
-      if (ws !== socket) return
-      if (dayOnly || !(error instanceof RelayError && error.code === "too_large" && error.message.includes(" endpoints") && core.extendedHistory)) throw error
-      dayOnly = true
-      known.clear()
-      if (historyFallbackCap === undefined) log(`relay bridge: limiting mirror history to one day until the endpoint limit increases: ${error.message}`)
-      historyFallbackCap = cap
-      await snapshot()
-    }
-    if (ws !== socket) return
+    await trackMirror(epoch, async (mirror) => {
+      try {
+        await sendFull(mirror, limit, renames)
+      } catch (error) {
+        if (!open(epoch)) return
+        if (dayOnly || !(error instanceof RelayError && error.code === "too_large" && error.message.includes(" endpoints") && core.extendedHistory)) throw error
+        dayOnly = true
+        known.clear()
+        if (historyFallbackCap === undefined) log(`relay bridge: limiting mirror history to one day until the endpoint limit increases: ${error.message}`)
+        historyFallbackCap = cap
+        await sendFull(mirror, limit, renames)
+      }
+    })
+    if (!open(epoch)) return
+    for (const retry of [...sourceRetries]) retry()
     if (offlineRenames) {
       core.objState(renameKey, "")
       offlineRenames = null
     }
     if (chatLink) await hooks.reconcileChats?.(chatLink)
-    if (ws !== socket) return
-    await request("watch")
-    if (ws !== socket) return
-    await request("subscribe", { after: cursor() })
-    if (ws !== socket) return
+    if (!open(epoch)) return
+    await request("watch", {}, 0, epoch)
+    if (!open(epoch)) return
+    await request("subscribe", { after: cursor() }, 0, epoch)
+    if (!open(epoch)) return
+    if (epoch.mirrors.size) {
+      await waitOnEpoch(epoch, Promise.all(epoch.mirrors), Date.now() + replyTimeoutMs)
+      if (!open(epoch)) return
+    }
     attempt = 0
     leaveUpdating()
     parked = false
     yielding = false
     relinked = false
+    epoch.published = true
     setState(true, null)
     grantLink.drain()
     for (const fn of waitingForLink.splice(0)) fn()
@@ -576,12 +725,12 @@ export function startBridge(options: BridgeOptions): Bridge {
 
   /** the hub said it is updating: the bridge waits on `notice`, logging the change once, not each check */
   function enterUpdating(notice: RolloutNotice) {
+    disconnect()
     clearTimeout(retryTimer)
     clearTimeout(rolloutTimer)
     if (shutDown) return
     const fresh = !updating || updating.notice.id !== notice.id
     updating = { notice, since: fresh || !updating ? new Date().toISOString() : updating.since, until: Date.now() + notice.wait_s * 1000 }
-    connected = false
     lastError = null
     if (fresh) {
       since = updating.since
@@ -608,9 +757,9 @@ export function startBridge(options: BridgeOptions): Bridge {
   }
 
   /** after a drop that may be a rollout, or a failed link while updating: one status read decides between waiting and the backoff */
-  async function recheck(otherwise: () => void) {
+  async function recheck(lost: number, otherwise: () => void) {
     const status = await readStatus()
-    if (shutDown || ws) return
+    if (shutDown || ws || generation !== lost) return
     if (!parked && status && status !== "gone" && status.state === "updating") {
       enterUpdating({ id: status.id, wait_s: status.wait_s, poll_s: status.poll_s, jitter_s: status.jitter_s })
       return
@@ -702,6 +851,42 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (sync && result.linked.length) resync()
   }
 
+  /** A multi-frame mirror stays pending across the gaps between sequential requests. */
+  async function trackMirror<T>(epoch: ObjectiveEpoch, send: (mirror: Mirror) => Promise<T>): Promise<T> {
+    if (!open(epoch)) throw unavailable()
+    let done!: () => void
+    const pending = new Promise<void>((resolve) => {
+      done = resolve
+    })
+    epoch.mirrors.add(pending)
+    try {
+      return await send({ epoch, pending })
+    } catch (error) {
+      epoch.fail(error)
+      throw error
+    } finally {
+      epoch.mirrors.delete(pending)
+      done()
+    }
+  }
+
+  function waitOnEpoch(epoch: ObjectiveEpoch, work: Promise<unknown>, deadline?: number): Promise<void> {
+    if (!open(epoch) || (deadline !== undefined && deadline <= Date.now())) return Promise.reject(unavailable())
+    return new Promise<void>((resolve, reject) => {
+      const { signal } = epoch.cancel
+      const finish = (error?: unknown) => {
+        signal.removeEventListener("abort", cancel)
+        clearTimeout(timer)
+        if (error) reject(error)
+        else resolve()
+      }
+      const cancel = () => finish(unavailable())
+      const timer = deadline === undefined ? undefined : setTimeout(cancel, deadline - Date.now())
+      signal.addEventListener("abort", cancel)
+      work.then(() => finish(), finish)
+    })
+  }
+
   function mirrored(view: EndpointView): boolean {
     if (view.kind === "system" || core.machineOf(view.id) !== null) return false
     const subject = {
@@ -713,10 +898,146 @@ export function startBridge(options: BridgeOptions): Bridge {
     return selectors.some((selector) => matches(selector, subject))
   }
 
-  function outward(view: EndpointView) {
+  function sourceInput(view: EndpointView, incarnation: string | null | undefined) {
+    if (!incarnation || incarnation.indexOf(".") < 1) return null
+    const local = core.objLocalSource(view.id, true)
+    if (!local?.harness) return null
+    const { harness, session, cwd, transcript, revived } = local
+    const key = JSON.stringify([incarnation, handleIn(view.address), harness, session, revived, cwd, transcript])
+    return { key, local, harness }
+  }
+
+  function resolveSource(input: ReturnType<typeof sourceInput>) {
+    if (!input) return null
+    const { local, harness } = input
+    const { session, cwd, transcript } = local
+    const claude = harness === "claude" || harness.startsWith("claude-")
+    if (!claude && !HEADLESS.has(harness)) return null
+    const file = history(transcript)
+    const modes = [...(claude && session ? ["fork"] : []), ...(file ? ["seeded"] : [])]
+    if (!modes.length || !launcherAvailable(options.chatCommand?.[0])) return null
+    if (cwd !== null) {
+      try {
+        accessSync(cwd, constants.X_OK)
+        if (!statSync(cwd).isDirectory()) return null
+      } catch {
+        return null
+      }
+    }
+    const key = JSON.stringify([input.key, file, modes])
+    return { key, harness, modes, local }
+  }
+
+  function chatReport(view: EndpointView, incarnation: string | null | undefined): ChatReport | null {
+    const input = sourceInput(view, incarnation)
+    if (input) sourceInputs.set(view.id, input.key)
+    else sourceInputs.delete(view.id)
+    const source = resolveSource(input)
+    if (!source) {
+      reported.delete(view.id)
+      return null
+    }
+    const old = reported.get(view.id)
+    if (old?.key === source.key) return old.report
+    const report = { rev: randomHex(16), harness: source.harness, modes: source.modes }
+    reported.set(view.id, { key: source.key, report })
+    return report
+  }
+
+  function sourceChanged(view: EndpointView, refresh = false) {
+    const epoch = currentEpoch
+    if (!ready || !epoch || !chatSources || view.kind !== "agent") return
+    if (!mirrored(view)) {
+      if (reported.has(view.id)) resync()
+      return
+    }
+    const at = now()
+    const input = reachable(view, at, dayOnly) ? sourceInput(view, core.mirrorScope(view.id).incarnation) : null
+    if (!refresh && sourceInputs.get(view.id) === input?.key) return
+    if (reported.get(view.id)?.key !== resolveSource(input)?.key) send(epoch, view, at)
+    else if (input) sourceInputs.set(view.id, input.key)
+    else sourceInputs.delete(view.id)
+  }
+
+  /** A failed launch can outlive its socket. Keep the token only for a bounded retry to the same owner. */
+  function sourceFailed(owner: string | null, binding: string | null, params: Record<string, unknown>) {
+    const state = { chat: params.chat, state: "failed", reason: "chat source changed", token: params.token }
+    const handle = typeof params.endpoint === "string" ? handleIn(params.endpoint) : ""
+    const until = performance.now() + 60_000
+    let delay = 1000
+    let timer: ReturnType<typeof setTimeout>
+    const retry = async () => {
+      clearTimeout(timer)
+      sourceRetries.delete(retry)
+      if (shutDown || performance.now() >= until) return
+      if (ready && currentEpoch?.parts.has("objectives")) {
+        if (owner !== account || (binding && binding !== grantBinding)) return
+        try {
+          const from = handleOf(core.humanId()) ?? handle
+          await request("obj_forward", { from, method: "obj_chat_state", params: state })
+          return
+        } catch (e) {
+          if (!(e instanceof RelayError) || (e.code !== "unavailable" && e.code !== "rate_limited")) return
+        }
+      }
+      if (shutDown || performance.now() >= until) return
+      sourceRetries.add(retry)
+      timer = setTimeout(retry, Math.min(delay, until - performance.now()))
+      timer.unref()
+      delay = Math.min(delay * 2, 8000)
+    }
+    void retry()
+  }
+
+  /** Called after duplicate suppression, then again after any asynchronous preflight. */
+  function checkSource(params: Record<string, unknown>, epoch: ObjectiveEpoch): SourceCheck {
+    const owner = account
+    const binding = grantBinding
+    const { endpoint, mode, source_rev } = params
+    return () => {
+      if (open(epoch) && typeof endpoint === "string") {
+        try {
+          const handle = handleIn(endpoint)
+          const id = core.localTarget(`${machine}/${handle}`)
+          const view = core.whoami(id)
+          const cached = reported.get(id)
+          if (mirrored(view) && reachable(view, now(), dayOnly)) {
+            if (
+              endpoint === `${owner}/${machine}/${handle}` &&
+              cached &&
+              cached.report.rev === source_rev &&
+              typeof mode === "string" &&
+              cached.report.modes.includes(mode)
+            ) {
+              const current = resolveSource(sourceInput(view, core.mirrorScope(id).incarnation))
+              if (current?.key === cached.key) return current.local
+            }
+            send(epoch, view, now())
+          } else resync()
+        } catch {
+          resync()
+        }
+      }
+      sourceFailed(owner, binding, params)
+      return null
+    }
+  }
+
+  function holder(incarnation: string | null | undefined): string {
+    const dot = incarnation?.indexOf(".") ?? -1
+    if (!incarnation || dot <= 0) throw unavailable()
+    return incarnation.slice(0, dot)
+  }
+
+  /** Send order determines the mapping, even if acknowledgements arrive out of order. */
+  function outward({ epoch, pending }: Mirror, view: EndpointView, retiring = false): object {
     const { title, ...scope } = core.mirrorScope(view.id)
+    const wake = view.wake ?? null
+    if (retiring) epoch.senders.delete(view.id)
+    else epoch.senders.set(view.id, { handle: handleIn(view.address), holder: view.kind === "human" ? null : holder(scope.incarnation), mirror: pending })
     return {
       ...scope,
+      ...(chatSources && view.kind === "agent" ? { chat_source: chatReport(view, retiring ? null : scope.incarnation) } : {}),
       ...(title === undefined ? {} : { title: options.redact ? null : title }),
       address: view.address,
       kind: view.kind,
@@ -725,16 +1046,16 @@ export function startBridge(options: BridgeOptions): Bridge {
       cwd: options.redact ? null : view.cwd,
       labels: view.labels,
       status: view.status ? { state: view.status.state, note: options.redact ? "" : view.status.note } : null,
-      presence: view.presence,
+      presence: retiring && view.presence === "hibernated" ? "offline" : view.presence,
       last_seen: view.last_seen,
-      ...(view.kind === "agent" ? { wake: view.wake ?? null, active_at: view.active_at ?? null } : {}),
+      ...(view.kind === "agent" ? { wake: retiring && !wake?.startsWith("hook:") ? null : wake, active_at: view.active_at ?? null } : {}),
     }
   }
 
   /**
    * the full mirror: the reachable rows and their parents, plus what the hub may still show reachable so it learns otherwise
    */
-  function localViews(renames?: OfflineRenames["handles"]): object[] {
+  function localViews(mirror: Mirror, renames?: OfflineRenames["handles"]): object[] {
     const views = core.mirrorCandidates(known, dayOnly).filter(mirrored)
     const at = now()
     const parentOf = parents(views)
@@ -751,18 +1072,17 @@ export function startBridge(options: BridgeOptions): Bridge {
       }
     }
     known = new Set([...kept].map((view) => handleIn(view.address)))
+    sourceInputs.clear()
+    if (reported.size) {
+      const ids = new Set([...kept].map((view) => view.id))
+      for (const id of reported.keys()) if (!ids.has(id)) reported.delete(id)
+    }
+    mirror.epoch.senders.clear()
     return [...new Set(sent)].map((view) => {
-      const row = kept.has(view) && reachable(view, at, dayOnly) ? outward(view) : retired(outward(view))
+      const row = outward(mirror, view, !kept.has(view) || !reachable(view, at, dayOnly))
       const was = renames?.[view.id]
       return was ? { ...row, was } : row
     })
-  }
-
-  /** a row leaving the mirror shows offline without a broker wake */
-  function retired(out: ReturnType<typeof outward>): object {
-    if (out.presence === "hibernated") out.presence = "offline"
-    if (out.wake && !out.wake.startsWith("hook:")) out.wake = null
-    return out
   }
 
   /** a mirrored row's local parent, including one outside the mirror window */
@@ -810,16 +1130,21 @@ export function startBridge(options: BridgeOptions): Bridge {
    * only what the whole sync left out, once its last frame is in; the first keeps `full`.
    */
   function fullMirror(
-    limit = Infinity,
+    mirror: Mirror,
+    limit: number,
     renames?: OfflineRenames["handles"],
   ): { endpoints: object[]; full: boolean; sync?: { id: string; part: number; parts: number } }[] {
-    const views = localViews(renames)
+    const views = localViews(mirror, renames)
     // a hub keeps accepted parts even when it refuses a later one
     if (views.length > limit) throw new RelayError("too_large", `the mirror needs ${views.length} endpoints, over the hub's limit of ${limit}`)
     const frames = endpointParts(views)
     if (frames.length === 1) return [{ endpoints: frames[0]!, full: true }]
     const id = newId("sync")
     return frames.map((endpoints, i) => ({ endpoints, full: i === 0, sync: { id, part: i + 1, parts: frames.length } }))
+  }
+
+  function sendFull(mirror: Mirror, limit = Infinity, renames?: OfflineRenames["handles"]) {
+    return Promise.all(fullMirror(mirror, limit, renames).map((params) => request("mirror", params, 0, mirror.epoch)))
   }
 
   /** the handle the hub knows a local endpoint by ("" for the human inbox), or null when it is not mirrored */
@@ -841,7 +1166,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     return inflight.size ? Math.min(...inflight) - 1 : ackedMax
   }
 
-  function onFrame(text: string) {
+  function onFrame(epoch: ObjectiveEpoch, text: string) {
     let frame: Frame
     try {
       frame = JSON.parse(text) as Frame
@@ -849,22 +1174,19 @@ export function startBridge(options: BridgeOptions): Bridge {
       log("relay bridge: the hub sent a frame that is not JSON")
       return
     }
-    if (frame.method) return onNotification(frame.method, frame.params as Record<string, unknown>)
+    if (frame.method) return onNotification(epoch, frame.method, frame.params as Record<string, unknown>)
     const waiter = frame.id !== undefined ? pending.get(frame.id) : undefined
-    if (!waiter) return
+    if (!waiter || waiter.socket !== epoch.socket) return
     pending.delete(frame.id!)
     if (!frame.error) return waiter.resolve(frame.result)
-    const data = frame.error.data
-    const detail = {
-      ...(Number.isInteger(data?.op) ? { op: data?.op } : {}),
-      ...(Number.isInteger(data?.version) ? { version: data?.version } : {}),
-    }
-    const error = new RelayError(data?.code ?? "unavailable", frame.error.message, data?.retry_after, Object.keys(detail).length ? detail : undefined)
+    const error = relayError(frame.error, "unavailable")
     fromHub.add(error)
     waiter.reject(error)
+    // The handshake can retry an oversized mirror before it publishes a route.
+    if (waiter.method === "mirror" && epoch.published) epoch.fail(error)
   }
 
-  function onNotification(method: string, params: Record<string, unknown>) {
+  function onNotification(epoch: ObjectiveEpoch, method: string, params: Record<string, unknown>) {
     switch (method) {
       case "deliver": {
         const seq = params.seq
@@ -893,14 +1215,18 @@ export function startBridge(options: BridgeOptions): Bridge {
         if (ready) hooks.objChatEnd?.(params)
         return
       case "obj_chat":
-        if (ready) hooks.objChat?.(params)
+        if (ready) hooks.objChat?.(params, chatSources ? checkSource(params, epoch) : undefined)
         return
       case "revoked":
         revokedReason = typeof params.reason === "string" ? params.reason : null
+        invalidateRoute(epoch)
         return
       case "rollout": {
         const notice = rolloutNotice(params)
-        if (notice && ws) told = { socket: ws, notice }
+        if (notice) {
+          told = { socket: epoch.socket, notice }
+          disconnect()
+        }
         return
       }
     }
@@ -1009,7 +1335,7 @@ export function startBridge(options: BridgeOptions): Bridge {
 
   /** resolves when the link is up, false when `ms` passed or the bridge stopped first */
   function linkUp(ms: number): Promise<boolean> {
-    if (connected && ws?.readyState === 1) return Promise.resolve(true)
+    if (currentEpoch?.published && ws?.readyState === 1) return Promise.resolve(true)
     if (shutDown || parked) return Promise.resolve(false)
     return new Promise((resolve) => {
       const done = (up: boolean) => {
@@ -1064,8 +1390,10 @@ export function startBridge(options: BridgeOptions): Bridge {
     const handle = handleOf(from)
     if (handle === null)
       throw new RelayError("policy_refused", `${sender} is not mirrored to the hub (the bridge's mirror selectors), so it can't message other machines`)
-    if (!connected && updating && outbox) return keep(from, params, origin)
-    if (!connected) throw unavailable()
+    if (!currentEpoch?.published) {
+      if (updating && outbox) return keep(from, params, origin)
+      throw unavailable()
+    }
     if (flushing) await flushing
     const clientId = params.client_id ?? newId("fwd")
     const sent = routed({ ...params, client_id: clientId })
@@ -1155,7 +1483,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     })
     try {
       expireOutbox()
-      for (let item = outbox.next(Date.now()); item && connected; item = outbox.next(Date.now())) {
+      for (let item = outbox.next(Date.now()); item && currentEpoch?.published; item = outbox.next(Date.now())) {
         let handle: string | null
         try {
           handle = handleOf(item.from)
@@ -1223,30 +1551,45 @@ export function startBridge(options: BridgeOptions): Bridge {
   }
 
   function changed(endpoint: string) {
-    if (!ready) return
-    let view: EndpointView
+    const epoch = currentEpoch
+    if (!ready || !epoch) return
     try {
-      view = core.whoami(endpoint)
-    } catch {
-      return
+      send(epoch, core.whoami(endpoint), now())
+    } catch (error) {
+      epoch.fail(error)
     }
-    send(view, now())
   }
 
   /** a delta for `view` with the parents it needs, each sent offline when a peer can no longer reach it */
-  function send(view: EndpointView, at: number) {
-    if (!delta(view, at)) return
-    const out = withParents(view, at).map((row) => (reachable(row, at, dayOnly) ? outward(row) : retired(outward(row))))
-    fireAndForget("mirror", { endpoints: out, full: false })
+  function send(epoch: ObjectiveEpoch, view: EndpointView, at: number) {
+    if (!delta(view, at)) {
+      epoch.senders.delete(view.id)
+      if (reported.has(view.id)) resync()
+      return
+    }
+    sendDelta(epoch, (mirror) => withParents(view, at).map((row) => outward(mirror, row, !reachable(row, at, dayOnly))))
+  }
+
+  function sendDelta(epoch: ObjectiveEpoch, rows: (mirror: Mirror) => object[]) {
+    void trackMirror(epoch, (mirror) => request("mirror", { endpoints: rows(mirror), full: false }, 0, epoch)).catch(epoch.fail)
   }
 
   let expiredAt = Number.NEGATIVE_INFINITY
   function expire() {
     const at = now()
-    if (!ready || at - expiredAt < (options.expireEveryMs ?? EXPIRE_EVERY_MS)) return
+    const epoch = currentEpoch
+    if (!ready || !epoch || at - expiredAt < (options.expireEveryMs ?? EXPIRE_EVERY_MS)) return
     expiredAt = at
-    for (const view of core.mirrorCandidates(known, dayOnly).filter(mirrored)) {
-      if (reachable(view, at, dayOnly) !== known.has(handleIn(view.address))) send(view, at)
+    try {
+      const missing = new Set(reported.keys())
+      for (const view of core.mirrorCandidates(known, dayOnly).filter(mirrored)) {
+        missing.delete(view.id)
+        if (reachable(view, at, dayOnly) !== known.has(handleIn(view.address))) send(epoch, view, at)
+        else sourceChanged(view, true)
+      }
+      if (missing.size) resync()
+    } catch (error) {
+      epoch.fail(error)
     }
   }
 
@@ -1259,7 +1602,9 @@ export function startBridge(options: BridgeOptions): Bridge {
       while (grantLink.connected()) {
         const jobs = core.objGrantDue()
         if (!jobs.length) break
-        const results = await Promise.allSettled(jobs.map((job) => dispatchGrant(job, ws!)))
+        const epoch = currentEpoch
+        if (!epoch) break
+        const results = await Promise.allSettled(jobs.map((job) => dispatchGrant(job, epoch)))
         for (const result of results) if (result.status === "rejected") throw result.reason
       }
     } finally {
@@ -1268,32 +1613,40 @@ export function startBridge(options: BridgeOptions): Bridge {
   }
 
   /** A general mirror delta may omit rows. A grant needs every selected ancestor and both parties acknowledged. */
-  async function dispatchGrant(job: GrantJob, socket: WebSocket) {
-    const linked = () => ws === socket && grantLink.connected()
+  async function dispatchGrant(job: GrantJob, epoch: ObjectiveEpoch) {
+    const linked = () => open(epoch) && grantLink.connected()
     const active = () => linked() && core.objGrantActive(job)
     let confirming = false
     try {
       if (!active()) return core.objGrantDrop(job)
-      const views = core.objGrantMirrors(job).map((id) => core.whoami(id))
-      if (!views.every(mirrored)) return core.objGrantDrop(job)
+      const placement = () =>
+        JSON.stringify(
+          core.objGrantMirrors(job).map((id) => {
+            const scope = core.mirrorScope(id)
+            return [id, handleOf(id), scope.incarnation, scope.parent_ep, scope.parent_addr]
+          }),
+        )
+      const sent = await trackMirror(epoch, async (mirror) => {
+        const views = core.objGrantMirrors(job).map((id) => core.whoami(id))
+        if (!views.every(mirrored)) return null
+        const original = placement()
+        for (let i = 0; i < views.length; i += MIRROR_NOW_BATCH) {
+          if (i && (!active() || placement() !== original)) return false
+          const endpoints = views.slice(i, i + MIRROR_NOW_BATCH).map((view) => outward(mirror, view, !reachable(view, now(), dayOnly)))
+          await request("mirror", { endpoints, full: false }, 0, epoch)
+        }
+        return original
+      })
+      if (!active()) return
+      if (sent === null) return core.objGrantDrop(job)
+      if (sent !== placement()) throw unavailable()
       const child = handleOf(job.worker)!
       const spend = job.spend
-      const placement = () =>
-        core.objGrantMirrors(job).map((id) => {
-          const scope = core.mirrorScope(id)
-          return [id, handleOf(id), scope.incarnation, scope.parent_ep, scope.parent_addr]
-        })
-      const sent = JSON.stringify(placement())
-      for (let i = 0; i < views.length; i += MIRROR_NOW_BATCH) {
-        await request("mirror", { endpoints: views.slice(i, i + MIRROR_NOW_BATCH).map(outward), full: false })
-        if (!active()) return
-        if (JSON.stringify(placement()) !== sent) throw unavailable()
-      }
       if (spend) {
         const from = handleOf(spend.granter)!
         const { granter: _, ...params } = spend
         const answer = await request<{ endpoint?: string; mapping: NonNullable<EndpointView["objective"]> | null }>("bridge_grant_map", {
-          binding: grantBinding,
+          binding: epoch.binding,
           op_id: job.op_id,
           ...params,
           from,
@@ -1345,35 +1698,36 @@ export function startBridge(options: BridgeOptions): Bridge {
   }
 
   async function mirrorNow(endpoints: string[]): Promise<boolean> {
-    if (!ready) return false
-    const socket = ws
-    const at = now()
-    const views = endpoints.flatMap((id) => {
-      try {
-        const view = core.whoami(id)
-        if (!mirrored(view)) return []
-        const handle = handleIn(view.address)
-        if (!reachable(view, at, dayOnly)) return known.delete(handle) ? [retired(outward(view))] : []
-        known.add(handle)
-        return [outward(view)]
-      } catch {
-        return []
+    const epoch = currentEpoch
+    if (!ready || !epoch) return false
+    return trackMirror(epoch, async (mirror) => {
+      let sent = false
+      for (let i = 0; i < endpoints.length; i += MIRROR_NOW_BATCH) {
+        if (!open(epoch)) throw unavailable()
+        const at = now()
+        const rows: object[] = []
+        for (const id of endpoints.slice(i, i + MIRROR_NOW_BATCH)) {
+          let view: EndpointView
+          try {
+            view = core.whoami(id)
+          } catch {
+            epoch.senders.delete(id)
+            continue
+          }
+          if (delta(view, at)) rows.push(outward(mirror, view, !reachable(view, at, dayOnly)))
+          else epoch.senders.delete(id)
+        }
+        if (!rows.length) continue
+        await Promise.all(endpointParts(rows).map((part) => request("mirror", { endpoints: part, full: false }, 0, epoch)))
+        sent = true
       }
-    })
-    if (!views.length) return false
-    try {
-      for (let i = 0; i < views.length; i += MIRROR_NOW_BATCH) {
-        if (ws !== socket) return false
-        await request("mirror", { endpoints: views.slice(i, i + MIRROR_NOW_BATCH), full: false })
-      }
-      return true
-    } catch {
-      return false
-    }
+      return sent
+    }).catch(() => false)
   }
 
   function renamed(endpoint: string, was: string) {
-    if (!ready) {
+    const epoch = currentEpoch
+    if (!ready || !epoch) {
       if (known.has(was) && account && grantLink.target) {
         offlineRenames ??= { account, target: grantLink.target, handles: {} }
         offlineRenames.handles[endpoint] ??= was
@@ -1381,28 +1735,20 @@ export function startBridge(options: BridgeOptions): Bridge {
       }
       return
     }
-    let view: EndpointView
     try {
-      view = core.whoami(endpoint)
-    } catch {
-      return
-    }
-    if (mirrored(view)) {
+      const view = core.whoami(endpoint)
+      if (!mirrored(view)) return resync()
       known.delete(was)
       known.add(handleIn(view.address))
-      fireAndForget("mirror", { endpoints: [{ ...outward(view), was }], full: false })
-    } else resync()
+      sendDelta(epoch, (mirror) => [{ ...outward(mirror, view, !reachable(view, now(), dayOnly)), was }])
+    } catch (error) {
+      epoch.fail(error)
+    }
   }
 
   function resync() {
-    if (!ready) return
-    let frames: ReturnType<typeof fullMirror>
-    try {
-      frames = fullMirror()
-    } catch (error) {
-      return log(`relay bridge: mirror failed: ${error instanceof Error ? error.message : String(error)}`)
-    }
-    for (const params of frames) fireAndForget("mirror", params)
+    const epoch = currentEpoch
+    if (ready && epoch) void trackMirror(epoch, (mirror) => sendFull(mirror)).catch(epoch.fail)
   }
 
   function activity(endpoint: string, row: ActivityRow) {
@@ -1462,7 +1808,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     clearTimeout(retryTimer)
     leaveUpdating()
     if (ws) {
-      if (!connected) relinked = true
+      if (!currentEpoch?.published) relinked = true
       return
     }
     void reconnect().then(() => {
@@ -1472,6 +1818,7 @@ export function startBridge(options: BridgeOptions): Bridge {
 
   async function stop() {
     shutDown = true
+    disconnect()
     clearInterval(grantTimer)
     clearTimeout(retryTimer)
     clearTimeout(localTimer)
@@ -1481,11 +1828,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     for (const fn of waitingForLink.splice(0)) fn()
     const socket = ws
     ws = null
-    chatLink = null
-    connected = false
-    ready = false
-    for (const p of pending.values()) p.reject(new RelayError("unavailable", "the bridge stopped"))
-    pending.clear()
+    for (const retry of [...sourceRetries]) retry()
     if (socket && socket.readyState <= 1) socket.close(1000, "the broker stopped")
   }
 
@@ -1514,7 +1857,7 @@ export function startBridge(options: BridgeOptions): Bridge {
       const secret = typeof sent.body === "string" ? findSecret(sent.body) : null
       if (secret) throw new RelayError("secret_refused", `the message looks like it carries a credential (${secret}); send a reference instead`)
     }
-    if (!connected) throw unavailable()
+    if (!currentEpoch?.published) throw unavailable()
     if (flushing) await flushing
     return request("topic_forward", {
       from: handle,
@@ -1526,19 +1869,51 @@ export function startBridge(options: BridgeOptions): Bridge {
     })
   }
 
-  async function objForward(from: string, method: string, params: Record<string, unknown>, origin: ObjectiveOrigin = {}): Promise<unknown> {
-    const handle = handleOf(from)
+  function objectiveSender(id: string): Sender {
+    if (!core.objEndpointLive(id) || core.machineOf(id) !== null) throw unavailable()
+    const handle = handleOf(id)
     if (handle === null)
       throw new RelayError(
         "policy_refused",
-        `${core.addressOf(from)} is not mirrored to the hub (the bridge's mirror selectors), so it can't reach the org's objectives`,
+        `${core.addressOf(id)} is not mirrored to the hub (the bridge's mirror selectors), so it can't reach the org's objectives`,
       )
-    if (!connected) throw unavailable()
-    if (flushing) await flushing
+    if (handle === "") {
+      if (id !== core.humanId()) throw unavailable()
+      return { handle, holder: null }
+    }
+    return { handle, holder: holder(core.mirrorScope(id).incarnation) }
+  }
+
+  async function objForward(from: string, method: string, params: Record<string, unknown>, origin: ObjectiveOrigin = {}): Promise<unknown> {
+    const epoch = currentEpoch
+    const route = liveRoute()
+    if (!epoch || !route) throw unavailable()
+    requireOrgPart(route, method, params)
+    const sender = objectiveSender(from)
+    let snapshot = epoch.mirrors.size ? Promise.all(epoch.mirrors) : undefined
+    let deadline: number | undefined
+    for (;;) {
+      if (flushing) await waitOnEpoch(epoch, flushing)
+      else {
+        const latest = epoch.senders.get(from)?.mirror
+        const pending = snapshot ?? (latest && epoch.mirrors.has(latest) ? latest : undefined)
+        if (!pending) break
+        deadline ??= Date.now() + replyTimeoutMs
+        await waitOnEpoch(epoch, pending, deadline)
+        snapshot = undefined
+      }
+      if (liveRoute() !== route) throw unavailable()
+    }
+    requireOrgPart(route, method, params)
+    origin.verify?.()
     if (origin.launcher) {
-      if (!connected || origin.launcher.link !== chatLink) throw unavailable()
+      if (origin.launcher.link !== chatLink) throw unavailable()
       origin.launcher.verify?.()
     }
+    const { handle, holder } = objectiveSender(from)
+    const sent = epoch.senders.get(from)
+    if (liveRoute() !== route || sender.holder !== holder || sent?.handle !== handle || sent.holder !== holder || epoch.mirrors.has(sent.mirror))
+      throw unavailable()
     const waitS = Math.min(Math.max(Number(params.wait_s ?? 0) || 0, 0), LIMITS.waitMaxS)
     return request(
       "obj_forward",
@@ -1550,12 +1925,14 @@ export function startBridge(options: BridgeOptions): Bridge {
         ...(origin.narrow ? { narrow: true } : {}),
       },
       waitS * 1000,
+      epoch,
     )
   }
 
   return {
     forward,
     changed,
+    sourceChanged,
     mirrorNow,
     expire,
     resync,
@@ -1569,7 +1946,8 @@ export function startBridge(options: BridgeOptions): Bridge {
     stop,
     topics: () => hubTopics,
     topicForward,
-    objectives: () => hubObjectives,
+    objectives: () => liveRoute()?.has("objectives") ?? false,
+    objectiveRoute: liveRoute,
     objForward,
     chatSync: () => (ws?.readyState === 1 ? chatLink : null),
   }

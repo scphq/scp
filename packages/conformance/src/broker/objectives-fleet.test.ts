@@ -136,7 +136,9 @@ brokerSuite("broker objectives fleet", (start) => {
         const claim = { process: key, session: key, lineage: [key] };
         const agent = await broker.agent("cx", "codex", {}, claim);
         const hook = await broker.hook({ handle: "cx", harness: "codex", ...claim });
-        await hook.request("event", { kind: "tool", session_id: "cx-session" });
+        const transcript = hub ? join(broker.target.dir, "cx-session.jsonl") : undefined;
+        if (transcript) writeFileSync(transcript, '{"text":"session history"}\n');
+        await hook.request("event", { kind: "tool", session_id: "cx-session", transcript_path: transcript });
         await agent.request("peek_set", { level: "on" });
         const principal = hub ? "ada/desk/cx" : "local/cx";
         const space = hub ? "ada/scp" : "local/scp";
@@ -175,6 +177,7 @@ brokerSuite("broker objectives fleet", (start) => {
         };
         const input = JSON.parse(line) as { chat: string; peek_digest: PeekDigest };
         expect(input.chat).toBe(chat.id);
+        if (hub) expect(input).toMatchObject({ session: "cx-session", transcript });
         expect(input.peek_digest).toEqual(expected);
         for (const { text } of input.peek_digest.turns) expect(readText(text, PEEK.turnChars).text).toBe(text);
         expect(chatInput(line).peek_digest).toEqual(expected);

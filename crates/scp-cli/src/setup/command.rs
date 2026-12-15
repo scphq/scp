@@ -5,21 +5,22 @@ use super::desktop::{claude_desktop_setup, parse_claude_desktop_args};
 use super::files::{exists, fs_error, make_temp_dir, read_json, read_text, rewritable_text};
 use super::harness::{
     SETUP_HARNESSES, agy_rules, agy_settings_file, detect_harnesses, detect_t3, manifest_file,
-    read_manifest, run_command, setup_mount, setup_skip, shell_words, tilde, write_manifest,
+    read_manifest, run_command, setup_mount, setup_skip, shell_words, spawn_rules, spawn_warning,
+    tilde, write_manifest,
 };
 use super::hook_cmd::BLOCK_STOP;
 use super::hooks_install::{desired_hooks, resolved};
 use super::plan::{
-    Ctx, Line, Plan, Step, plan_agy_rules, plan_hooks, plan_mount, plan_unhooks, plan_unmount,
-    plugin_dir,
+    AgyRules, Ctx, Line, Plan, Step, plan_agy_rules, plan_hooks, plan_mount, plan_unhooks,
+    plan_unmount, plugin_dir,
 };
-use super::verify::{agy_rules_present, cache_claude_version, verify_mount, verify_muse_plugin};
+use super::verify::{agy_allow, cache_claude_version, verify_mount, verify_muse_plugin};
 use crate::account::relay::{config_file, read_object, write_private_json};
 use crate::args::{Opt, Options, parse_flags};
 use crate::fleet::json::Json;
 use crate::launch::launcher;
 use crate::spawn::argv::{executable, native_asked, native_mode, native_swarm, which_on_path};
-use crate::term::out as print;
+use crate::term::{err, out as print};
 use crate::{Call, Done, Fail, help, usage};
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::client::CallError;
@@ -37,6 +38,7 @@ pub struct SetupOptions {
     pub cowork: bool,
     pub engine: Option<String>,
     pub write: bool,
+    pub from_up: bool,
     pub undo: bool,
     /// --no-hooks: the MCP shim only
     pub no_hooks: bool,
@@ -105,6 +107,7 @@ fn parse_setup_args(args: &[String]) -> Result<Option<SetupOptions>, Fail> {
         cowork: parsed.on("cowork"),
         engine: engine.filter(|e| !e.is_empty()).map(str::to_owned),
         write: parsed.on("write"),
+        from_up: false,
         undo: parsed.on("undo"),
         no_hooks: parsed.on("no-hooks"),
         block_stop: parsed.on("block-stop-on-unread"),
@@ -170,6 +173,17 @@ fn or_empty(text: Option<&String>) -> &str {
 
 /// `swarm setup` with `options`: what it does is printed, its exit code returned
 pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
+    relay_setup_with_output(options, env, cwd, now_s(), &print, &err)
+}
+
+pub fn relay_setup_with_output(
+    options: &SetupOptions,
+    env: Env,
+    cwd: &str,
+    now: i64,
+    print: &dyn Fn(&str),
+    stderr: &dyn Fn(&str),
+) -> Done {
     let env = Rc::new(env);
     let version = crate::VERSION;
     let engine = options
@@ -205,7 +219,6 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
         }
         return cowork_setup(options.bin.as_deref(), &env, &which);
     }
-    let now = now_s();
     let out = {
         let env = env.clone();
         move |line: &str| print(&tilde(line, &env))
@@ -449,7 +462,10 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
         ));
     }
 
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        from_up: options.from_up,
+        ..Plan::default()
+    };
     if !options.undo {
         selected.retain(|&harness| {
             if let Some(reason) = setup_skip(harness, &env) {
@@ -479,7 +495,12 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
             plan_mount(&mut plan, harness, &mount, &ctx).map_err(io)?;
         }
         if *harness == "agy" {
-            plan_agy_rules(&mut plan, &ctx, options.undo);
+            let mode = if options.undo {
+                AgyRules::Undo
+            } else {
+                AgyRules::Write
+            };
+            plan_agy_rules(&mut plan, &ctx, mode);
         }
         if hooks {
             if options.undo {
@@ -488,6 +509,10 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
                 plan_hooks(&mut plan, harness, &ctx).map_err(io)?;
             }
         }
+    }
+    // $SCP_AGY_BIN can still run an agy this PATH does not find
+    if !options.undo && wanted.contains(&"agy") && !found.contains_key("agy") {
+        plan_agy_rules(&mut plan, &ctx, AgyRules::Prune);
     }
     for harness in &wanted {
         let mine: Vec<&Line> = plan
@@ -527,12 +552,24 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
     }
     unresolved += plan.problems;
     out("");
+    let deferred = plan.defer_agy();
+    if deferred {
+        let file = tilde(&agy_settings_file(&env), &env);
+        let rules = plan.agy_removals.join(", ");
+        stderr(&format!(
+            "{CLI_NAME} up: agy settings {file} still allow {rules}. Run {CLI_NAME} setup --write to remove the listed rules."
+        ));
+    }
     let count = plan.steps.len();
-    if selected.is_empty() && !shown_found.is_empty() {
-        out("no changes planned");
-    } else if count == 0 {
+    if count == 0 {
         out(if options.undo {
             "nothing to remove"
+        } else if deferred {
+            "no other changes planned"
+        } else if plan.warnings > 0 {
+            "nothing to change; the rules marked ! stay until you remove them"
+        } else if selected.is_empty() && !shown_found.is_empty() {
+            "no changes planned"
         } else {
             "everything is in place; nothing to do"
         });
@@ -558,6 +595,14 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
     for (at, step) in plan.steps.iter().enumerate() {
         let done = (step.apply)().and_then(|saved| {
             applied[at] = true;
+            if step.harness == "agy" && step.label == "permissions" {
+                for rule in &plan.agy_removals {
+                    out(&format!(
+                        "  ! agy permissions: removed {rule} from {}",
+                        step.file
+                    ));
+                }
+            }
             if let Some(change) = &step.manifest {
                 write_manifest(&env, now, change)?;
             }
@@ -601,6 +646,11 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
             .find(|(at, step)| step.harness == harness && step.label == label && applied[*at])
             .map(|(_, step)| step)
     };
+    let allow = if !deferred && wanted.contains(&"agy") {
+        agy_allow(&agy_settings_file(&env)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let verified = (|| -> Result<(), String> {
         for harness in &selected {
             let cli = &found[harness];
@@ -621,10 +671,10 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
             let mount = setup_mount(harness, &mounts.argv, native_server.as_deref(), &env);
             let (ok, line) = verify_mount(harness, cli, &env, &run_neutral, Some(&mount));
             check(ok, &format!("{harness}: {line}"));
-            if *harness == "agy" {
+            if *harness == "agy" && !deferred {
                 let rules = agy_rules();
                 let file = agy_settings_file(&env);
-                let present = agy_rules_present(&file, &rules);
+                let present = rules.iter().filter(|rule| allow.contains(rule)).count();
                 check(
                     present == rules.len(),
                     &format!(
@@ -662,6 +712,16 @@ pub fn relay_setup(options: &SetupOptions, env: Env, cwd: &str) -> Done {
     })();
     let _ = std::fs::remove_dir_all(&scratch);
     verified.map_err(io)?;
+    if wanted.contains(&"agy") {
+        let file = agy_settings_file(&env);
+        let spawn = spawn_rules(allow.iter().map(String::as_str));
+        if !spawn.is_empty() {
+            out(&format!(
+                "  ! agy permissions: {file} still allows {}",
+                spawn_warning(&spawn, "")
+            ));
+        }
+    }
     if (0..count).any(|at| applied[at] && plan.steps[at].label == "hooks") {
         out("");
         out("restart sessions started before setup: harnesses read hooks only at session start");

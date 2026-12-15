@@ -117,6 +117,9 @@
             "SCP_HOOK_DEADLINE_MS": {
               "type": "string"
             },
+            "SCP_KIMI_SESSION_FILE": {
+              "type": "string"
+            },
             "SCP_LABELS": {
               "type": "string"
             },

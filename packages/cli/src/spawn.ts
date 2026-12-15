@@ -1,20 +1,7 @@
 import { privateDir, relayDir } from "@scp-dev/broker"
 import { type ChildProcess, spawn, spawnSync } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
-import {
-  closeSync,
-  existsSync,
-  constants as files,
-  fstatSync,
-  mkdtempSync,
-  openSync,
-  readFileSync,
-  readSync,
-  realpathSync,
-  rmSync,
-  type Stats,
-  writeSync,
-} from "node:fs"
+import { closeSync, existsSync, constants as files, fstatSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, type Stats, writeSync } from "node:fs"
 import { constants, homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path"
 import { parseArgs } from "node:util"
@@ -59,6 +46,7 @@ import {
   holdEndpoint,
   holdLoop,
   idleSeconds,
+  kimiWorktree,
   refProblem,
   type Resumable,
   resumable,
@@ -73,7 +61,7 @@ import { fleetHandback, type SpawnObjective, spawnObjective } from "./obj-fleet"
 import { CODEX_VALUED, detectHarness, type MuseLaunch, processKey, writeMuseLaunch } from "./identity"
 import { readConversation } from "./resume"
 import { goneCommand, mcpMount, mcpWords, pinMode } from "./native"
-import { agyRules, agySettingsFile, entryArgv, mcpFile, mountedEntry, whichOnPath } from "./setup"
+import { agyAllow, agySettingsFile, allowsAgyTools, entryArgv, MESSAGING_TOOLS, mcpFile, mountedEntry, spawnRules, unreadableAgy, whichOnPath } from "./setup"
 import { SELF, note } from "./term"
 
 export { SPAWN_HELP } from "./help-spawn"
@@ -192,23 +180,8 @@ export function programAt(command: string[]): number {
   return i
 }
 
-/** the relay tools a spawned worker messages with, as allow rules: never peek settings, groups or rules */
-export const MESSAGING = [
-  "relay_send",
-  "relay_ask",
-  "relay_ask_wait",
-  "relay_decide",
-  "relay_reply",
-  "relay_inbox",
-  "relay_list",
-  "relay_peers",
-  "relay_publish",
-  "relay_subscribe",
-  "relay_whoami",
-  "relay_set_status",
-  "relay_set_now",
-  "relay_set_title",
-].map((tool) => `mcp__${SERVER}__${tool}`)
+/** the relay tools a spawned worker messages with, as allow rules */
+export const MESSAGING = MESSAGING_TOOLS.map((tool) => `mcp__${SERVER}__${tool}`)
 
 /** a headless run of a harness that refuses the relay tools without an allow rule, and the flags with which the user decides that instead */
 const PRESETS: Record<string, { headless: string[]; own: string[]; allow: string[] }> = {
@@ -676,7 +649,7 @@ export function workerName(command: string[], random: () => string = nameSuffix)
   return `${harness || "worker"}-${random()}`
 }
 
-/** a note for a headless agy whose settings lack the permission rules `swarm setup` writes: it denies the relay tools without them */
+/** warn when headless agy may lack setup permissions or allow relay_spawn */
 export function agyNote(command: string[], env: Env, verb = "spawn"): string | null {
   const at = programAt(command)
   const args = command.slice(at + 1)
@@ -687,12 +660,19 @@ export function agyNote(command: string[], env: Env, verb = "spawn"): string | n
     hasFlag(args, ["--dangerously-skip-permissions"])
   )
     return null
-  let allow: unknown
+  const file = agySettingsFile(env)
+  let allow: string[]
   try {
-    allow = (JSON.parse(readFileSync(agySettingsFile(env), "utf8")) as { permissions?: { allow?: unknown } } | null)?.permissions?.allow
-  } catch {}
-  if (Array.isArray(allow) && agyRules().every((rule) => allow.includes(rule))) return null
-  return `${CLI_NAME} ${verb}: headless agy denies the relay tools without the permission rules ${CLI_NAME} setup writes to ${agySettingsFile(env)}; run ${CLI_NAME} setup`
+    allow = agyAllow(file)
+  } catch (error) {
+    return `${CLI_NAME} ${verb}: ${unreadableAgy(file, error)}`
+  }
+  const spawn = spawnRules(allow)
+  const notes = []
+  if (!allowsAgyTools(allow))
+    notes.push(`headless agy denies the relay tools without the permission rules ${CLI_NAME} setup writes to ${file}; run ${CLI_NAME} setup`)
+  if (spawn.length) notes.push(`${spawn.join(" ")} lets agy run any command without a prompt: remove it from ${file} unless you added it`)
+  return notes.length ? `${CLI_NAME} ${verb}: ${notes.join("; ")}` : null
 }
 
 const FORWARDED = ["SIGINT", "SIGQUIT", "SIGTERM", "SIGHUP"] as const
@@ -1111,8 +1091,9 @@ export async function spawnCommand(args: string[], cwd: string): Promise<number>
   const idleS = spawnIdle(values, runner !== undefined, await spawnIdleDefault())
   const harness = idleS > 0 ? resumable(command) : undefined
   const signals = harness ? watchSignals() : undefined
-  const agyDir = harness === "agy" ? mkdtempSync(join(privateDir(join(relayDir(env), "agy")), "spawn-")) : undefined
-  if (agyDir) env.SCP_AGY_CONVERSATION_FILE = join(agyDir, "conversation")
+  const reported = harness === "agy" ? "SCP_AGY_CONVERSATION_FILE" : harness === "kimi" ? "SCP_KIMI_SESSION_FILE" : undefined
+  const agyDir = reported ? mkdtempSync(join(privateDir(join(relayDir(env), harness!)), "spawn-")) : undefined
+  if (agyDir) env[reported!] = join(agyDir, "conversation")
   try {
     const opening = harness ? firstRun(command) : { command }
     const first = steerArgv(opening.command, steer)
@@ -1146,11 +1127,7 @@ export async function spawnCommand(args: string[], cwd: string): Promise<number>
       harness && worker?.joined && !signals?.caught()
         ? resumeSession(
             command,
-            harness === "agy"
-              ? readConversation(env.SCP_AGY_CONVERSATION_FILE)
-              : harness === "grok" || harness === "muse"
-                ? opening.session
-                : (worker.session ?? codexThread(run)),
+            reported ? readConversation(env[reported]) : harness === "grok" || harness === "muse" ? opening.session : (worker.session ?? codexThread(run)),
           )
         : undefined
     const held = session
@@ -1167,7 +1144,8 @@ export async function spawnCommand(args: string[], cwd: string): Promise<number>
           durable: values["no-durable"] !== true,
         })
       : undefined
-    await spawnExit(values, cwd, grant.SCP_GRANT!, run.code, name, replies || harnessOutput(run, bytes), walk, unapplied, exits, true, stderrOutput(run))
+    const { output, stderr } = openingOutput(command, replies || harnessOutput(run, bytes), stderrOutput(run))
+    await spawnExit(values, cwd, grant.SCP_GRANT!, run.code, name, output, walk, unapplied, exits, true, stderr)
     if (held && signals) {
       let n = 1
       await holdLoop(held.held, {
@@ -1188,6 +1166,15 @@ export async function spawnCommand(args: string[], cwd: string): Promise<number>
     signals?.stop()
     if (agyDir) rmSync(agyDir, { recursive: true, force: true })
   }
+}
+
+const KIMI_WORKTREE = "not resumable: with -w/--worktree, Kimi runs its hooks in a different directory from the spawn runner"
+
+export function openingOutput(command: string[], output: string, stderr: string): { output: string; stderr: string } {
+  if (!kimiWorktree(command)) return { output, stderr }
+  // A nonempty output would hide stderr on a successful run with no reply.
+  if (!output && stderr) return { output, stderr: `${stderr}\n\n${KIMI_WORKTREE}` }
+  return { output: output ? `${output}\n\n${KIMI_WORKTREE}` : KIMI_WORKTREE, stderr }
 }
 
 /** the spawn hold without --idle: `$SCP_SPAWN_IDLE_AFTER_S`, `spawn.idle_after_s`, `$SCP_IDLE_AFTER_S`, `lifecycle.idle_after_s`, else ${SPAWN_IDLE_S} s */
@@ -1267,10 +1254,12 @@ export function durableCheck(values: Values, command: string[], cwd: string, idl
     )
   const harness = resumable(command)
   const base = harness ? resumeBase(command, "0".repeat(64)) : undefined
-  if (!harness || !base)
+  if (!harness || !base) {
+    if (kimiWorktree(command)) throw new RelayUsage(`--durable: ${KIMI_WORKTREE}`)
     throw new RelayUsage(
-      "--durable resumes a headless session: codex exec (not --ephemeral), agy -p or grok -p with its prompt in the command, or muse exec with a session log",
+      "--durable resumes a headless session: codex exec (not --ephemeral), agy -p, grok -p or kimi -p with its prompt in the command, or muse exec with a session log",
     )
+  }
   const problem = refProblem(durableRef(harness, "0".repeat(64), resolve(cwd), base, SPAWN_IDLE_S, `local/${"x".repeat(63)}`, process.env))
   if (problem) throw new RelayUsage(`--durable cannot keep this worker: ${problem}`)
 }

@@ -320,6 +320,7 @@ impl Core {
         }
         let view = self.set_hibernation(None, &target, &set).await?;
         self.presence_moved(endpoint, true, false).await?;
+        self.bridge_source_changed(endpoint);
         self.wakers.kick(endpoint);
         Ok(view)
     }
@@ -402,6 +403,7 @@ impl Core {
             )
             .await?;
             views.push(self.view(&self.must_endpoint(id).await?).await?);
+            self.bridge_source_changed(id);
         }
         Ok(views)
     }
@@ -433,6 +435,7 @@ impl Core {
             return Ok(());
         }
         self.clear_hibernation(endpoint).await?;
+        self.bridge_source_changed(endpoint);
         self.audit(
             "wake_done",
             Some(endpoint),

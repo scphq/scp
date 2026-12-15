@@ -3,6 +3,7 @@ use super::query::{
     date_parse, is_date, prefix_end, prio_rank, priority_of, rank_after, rank_between, terms_of,
     timestamp_ms, today_in,
 };
+use super::review::facts::ContributionChange;
 use super::spaces::{change, gone, space_key_ok};
 use super::*;
 use crate::types::{
@@ -16,7 +17,7 @@ use unicode_normalization::UnicodeNormalization;
 /// A savepoint rollback that answers null. A receipt reserves this marker for mapping refusals.
 const MAPPING_FAILED: &str = "the objective mapping failed";
 /// Rows a bulk change reads or writes per statement.
-const RELEASE_PAGE: i64 = 200;
+pub(in crate::engine) const RELEASE_PAGE: i64 = 200;
 /// What a guest may set on the issue it files.
 const GUEST_FIELDS: &[&str] = &[
     "kind",
@@ -52,6 +53,8 @@ const DERIVED: &[&str] = &[
     "version",
     "updated_at",
     "last_agent",
+    "review_contributors",
+    "child_epoch",
 ];
 
 /// Active labels in record order. An exact id takes precedence over a name.
@@ -230,6 +233,11 @@ pub(crate) fn item_values(r: &ItemRow) -> Vec<(&'static str, SqlValue)> {
         ("canceled_at", r.canceled_at.into()),
         ("archived_at", r.archived_at.into()),
         ("version", r.version.into()),
+        (
+            "review_contributors",
+            review::contributor_text(&r.review_contributors).into(),
+        ),
+        ("child_epoch", r.child_epoch.into()),
     ]
 }
 
@@ -653,6 +661,12 @@ impl Objectives {
                 self.space_address(&space)
             )));
         }
+        if let (Some(parent), Some(batch)) = (&parent, creates.as_deref_mut())
+            && (space.review.required() || !batch.parents.contains_key(&parent.id))
+        {
+            batch.flush(self).await?;
+            return self.create_inner(ctx, p, None).await;
+        }
         let mut fields: Params = p.clone();
         let mut children: Vec<Value> = Vec::new();
         if let Some(tv) = p.get("template") {
@@ -783,6 +797,8 @@ impl Objectives {
             canceled_at: None,
             archived_at: None,
             version: 1,
+            review_contributors: IndexSet::new(),
+            child_epoch: 0,
         };
         if kind == ObjKind::Issue {
             let st = if role == ObjRole::Guest {
@@ -879,7 +895,7 @@ impl Objectives {
                 }
             }
         }
-        let (after, side) = self
+        let (mut after, side) = self
             .apply_fields(
                 ctx,
                 &space,
@@ -903,6 +919,18 @@ impl Objectives {
             ),
             None => None,
         };
+        review::check_lifecycle(&space.review, &after)?;
+        if space.review.required() && after.state_cat == ObjCategory::Completed {
+            return Err(review::write::required());
+        }
+        after.review_contributors = self
+            .add_contributors(&after, ContributionChange::Create)
+            .await?;
+        if space.review.required()
+            && let Some(id) = &after.parent
+        {
+            Box::pin(self.child_added(ctx, &space, id)).await?;
+        }
         let mut subs: IndexSet<String> = [after.owner.clone(), after.agent.clone()]
             .into_iter()
             .flatten()
@@ -943,6 +971,7 @@ impl Objectives {
             None,
             &[],
             Some(&mut row),
+            None,
         ))
         .await?;
         if let Some(agent) = after.agent.clone().filter(|a| *a != ctx.caller.principal) {
@@ -963,6 +992,7 @@ impl Objectives {
                 None,
                 &[],
                 Some(&mut row),
+                None,
             ))
             .await?;
         }
@@ -1673,7 +1703,25 @@ impl Objectives {
     }
 
     pub(crate) async fn bump_ancestors(&self, path: &str, me: &str, delta: Counters) -> Res<()> {
-        if delta.iter().all(|x| *x == 0.0) {
+        self.bump_with_parent(path, me, delta, None).await
+    }
+
+    pub(super) async fn bump_with_parent(
+        &self,
+        path: &str,
+        me: &str,
+        delta: Counters,
+        added_to: Option<&str>,
+    ) -> Res<()> {
+        if delta == ZERO {
+            if let Some(parent) = added_to {
+                self.sql
+                    .all(
+                        "UPDATE obj_items SET child_epoch = child_epoch + 1 WHERE id = ?",
+                        &sql_args![parent],
+                    )
+                    .await?;
+            }
             return Ok(());
         }
         let above: Vec<&str> = path
@@ -1687,7 +1735,8 @@ impl Objectives {
         self.sql
             .all(
                 "UPDATE obj_items SET r_issues = r_issues + ?, r_completed = r_completed + ?, r_started = r_started + ?, r_canceled = r_canceled + ?,
-       p_total = p_total + ?, p_completed = p_completed + ?, p_started = p_started + ?, p_canceled = p_canceled + ?
+       p_total = p_total + ?, p_completed = p_completed + ?, p_started = p_started + ?, p_canceled = p_canceled + ?,
+       child_epoch = child_epoch + CASE WHEN id = ? THEN 1 ELSE 0 END
        WHERE id IN (SELECT value FROM json_each(?))",
                 &[
                     count(delta[0]),
@@ -1698,6 +1747,7 @@ impl Objectives {
                     SqlValue::Real(delta[5]),
                     SqlValue::Real(delta[6]),
                     SqlValue::Real(delta[7]),
+                    SqlValue::from(added_to.unwrap_or("")),
                     SqlValue::json_list(&above),
                 ],
             )
@@ -1767,10 +1817,11 @@ impl Objectives {
         set: Params,
         actor: Option<&'b str>,
     ) -> BoxFuture<'b, Res<ItemRow>> {
-        Box::pin(self.write_now(ctx, space, role, item, set, actor))
+        Box::pin(self.write_now(ctx, space, role, item, set, actor, false))
     }
 
-    async fn write_now(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn write_now(
         &self,
         ctx: &mut Ctx,
         space: &Space,
@@ -1778,7 +1829,14 @@ impl Objectives {
         item: &ItemRow,
         set: Params,
         actor: Option<&str>,
+        skip_state_wake: bool,
     ) -> Res<ItemRow> {
+        let state_only = set.len() == 1
+            && set.contains_key(if item.kind == ObjKind::Issue {
+                "state"
+            } else {
+                "status"
+            });
         let (set, external) = super::external::item_external(set)?;
         let set = &set;
         let (mut after, side) = self
@@ -1814,6 +1872,11 @@ impl Objectives {
         }
         if after.parent != item.parent {
             self.move_item(ctx, space, item, &mut after, set).await?;
+        }
+        if after.owner != item.owner || after.agent != item.agent {
+            after.review_contributors = self
+                .add_contributors(&after, ContributionChange::Before(item))
+                .await?;
         }
         let was = item_values(item);
         let is = item_values(&after);
@@ -1855,6 +1918,12 @@ impl Objectives {
             }
             None => None,
         };
+        review::check_lifecycle(&space.review, &after)?;
+        review::protect_completed(
+            &space.review,
+            item,
+            item.title != after.title || item.body != after.body,
+        )?;
         if changes.is_empty() && ext.as_ref().is_none_or(|p| p.changes.is_none()) {
             return Ok(item.clone());
         }
@@ -1874,6 +1943,16 @@ impl Objectives {
             .map(|c| values.get(c).cloned().unwrap_or(SqlValue::Null))
             .collect();
         args.push(item.id.clone().into());
+        let approved = if space.review.required()
+            && item.state_cat != ObjCategory::Completed
+            && after.state_cat == ObjCategory::Completed
+        {
+            let witness = self.review_write(ctx)?;
+            let id = Box::pin(self.require_approval(&witness, item, state_only)).await?;
+            Some((witness, id))
+        } else {
+            None
+        };
         self.sql
             .all(
                 &format!(
@@ -2069,7 +2148,18 @@ impl Objectives {
             ))
             .await?;
         }
-        if sent_back {
+        if let Some((witness, id)) = approved {
+            Box::pin(self.consume_approval(&witness, ctx, &after, &id)).await?;
+        } else if space.review.required() {
+            let witness = self.review_write(ctx)?;
+            Box::pin(self.reconcile_item(&witness, ctx, space, &fresh)).await?;
+        }
+        if review::child_added_by_change(item, &fresh)
+            && let Some(parent) = &fresh.parent
+        {
+            Box::pin(self.child_added(ctx, space, parent)).await?;
+        }
+        if sent_back && !skip_state_wake {
             let fresh_space = self.space_fresh(&space.row.id).await?;
             Box::pin(self.implicit_wake(ctx, &fresh_space, &fresh, "sent_back")).await?;
         }
@@ -2419,7 +2509,33 @@ impl Objectives {
         }
     }
 
+    async fn host_writer_pin(
+        &self,
+        inside: bool,
+    ) -> Res<(Option<Box<dyn ReviewPin>>, Option<u64>)> {
+        if inside {
+            let revision = self
+                .host
+                .review_host()
+                .map(|host| host.identity_revision().map_err(lookup_error))
+                .transpose()?;
+            return Ok((None, revision));
+        }
+        let (pin, revision) = self.pin_reviews().await?;
+        if self.reviews_enabled()
+            && let Some(expected) = revision
+        {
+            Box::pin(self.reconcile_host(expected)).await?;
+        }
+        Ok((pin, revision))
+    }
+
     async fn release_in(&self, agent: &str, to: ReleaseTo, outer: ReleaseIn<'_>) -> Res<i64> {
+        let (pin, revision) = match &outer {
+            ReleaseIn::Ctx(_) => (None, None),
+            ReleaseIn::HostTx(_) => self.host_writer_pin(true).await?,
+            ReleaseIn::Own => self.host_writer_pin(false).await?,
+        };
         let parent = match &to {
             ReleaseTo::Parent => {
                 let above = self.host.ancestors(agent).await.into_iter().next();
@@ -2458,8 +2574,10 @@ impl Objectives {
                 let n = self
                     .sql
                     .transaction(Box::pin(async move {
+                        self.check_revision(revision)?;
                         let n = self.release_run(ctx_ref, agent, parent).await?;
                         self.deliver(ctx_ref).await?;
+                        self.check_revision(revision)?;
                         Ok(json!(n))
                     }))
                     .await?;
@@ -2468,14 +2586,18 @@ impl Objectives {
             }
             ReleaseIn::Own => {
                 let mut ctx = Ctx::system();
+                ctx.in_tx = true;
                 let ctx_ref = &mut ctx;
                 let parent = parent.as_deref();
                 let (out, gate) = self
                     .exclusive_held(
                         true,
                         Box::pin(async move {
+                            self.check_revision(revision)?;
                             let n = self.release_run(ctx_ref, agent, parent).await?;
                             self.deliver(ctx_ref).await?;
+                            self.check_revision(revision)?;
+                            self.stage(ctx_ref);
                             Ok(json!(n))
                         }),
                     )
@@ -2484,6 +2606,7 @@ impl Objectives {
                     self.enqueue(ctx.outbox());
                 }
                 drop(gate);
+                drop(pin);
                 self.drain().await;
                 Ok(out?.as_i64().unwrap_or(0))
             }
@@ -2500,6 +2623,10 @@ impl Objectives {
     }
 
     async fn release_run_now(&self, ctx: &mut Ctx, agent: &str, parent: Option<&str>) -> Res<i64> {
+        let write = self
+            .reviews_enabled()
+            .then(|| self.review_write(ctx))
+            .transpose()?;
         let mut moved = 0;
         let mut cursor = String::new();
         loop {
@@ -2524,12 +2651,18 @@ impl Objectives {
                 }
                 let mut fresh = row.clone();
                 fresh.agent = next.clone();
+                fresh.last_agent = row.agent.clone();
+                fresh.review_contributors = self
+                    .add_contributors(&fresh, ContributionChange::Before(&row))
+                    .await?;
                 fresh.updated_at = self.host.now();
                 fresh.version = row.version + 1;
                 self.sql
                     .all(
-                        "UPDATE obj_items SET agent = ?, last_agent = ?, updated_at = ?, version = ? WHERE id = ?",
-                        &sql_args![&next, &row.agent, fresh.updated_at, fresh.version, &row.id],
+                        "UPDATE obj_items SET agent = ?, last_agent = ?, updated_at = ?, version = ?,
+                         review_contributors = ? WHERE id = ?",
+                        &sql_args![&next, &row.agent, fresh.updated_at, fresh.version,
+                            review::contributor_text(&fresh.review_contributors), &row.id],
                     )
                     .await?;
                 if let Some(n) = &next {
@@ -2560,6 +2693,9 @@ impl Objectives {
                     &[],
                 )
                 .await?;
+                if let Some(write) = &write {
+                    Box::pin(self.reconcile_item(write, ctx, &space, &fresh)).await?;
+                }
                 moved += 1;
             }
             if (rows.len() as i64) < RELEASE_PAGE {
@@ -2587,15 +2723,27 @@ impl Objectives {
         granter_item: Option<&str>,
     ) -> Res<(Value, ObjOutbox)> {
         let inside = self.host_transaction()?;
+        let (pin, revision) = self.host_writer_pin(inside).await?;
         let mut ctx = Ctx::new(granter.clone());
         ctx.in_tx = true;
         let ctx_ref = &mut ctx;
         let work = Box::pin(async move {
+            self.check_revision(revision)?;
+            if self.reviews_enabled() {
+                self.review_write(ctx_ref)?;
+            }
             let mapped = self
                 .map_into(ctx_ref, endpoint, spec, title, granter_item)
                 .await
                 .map_err(|_| err(ErrorCode::Unavailable, MAPPING_FAILED))?;
+            if mapped.is_null() {
+                return Err(err(ErrorCode::Unavailable, MAPPING_FAILED));
+            }
             self.deliver(ctx_ref).await?;
+            self.check_revision(revision)?;
+            if !inside {
+                self.stage(ctx_ref);
+            }
             Ok(mapped)
         });
         let out = if inside {
@@ -2606,6 +2754,7 @@ impl Objectives {
                 self.enqueue(ctx.outbox());
             }
             drop(gate);
+            drop(pin);
             self.drain().await;
             out
         };
@@ -2763,13 +2912,24 @@ impl Objectives {
         title: &str,
         granter_item: Option<&str>,
     ) -> Res<Value> {
-        match self
-            .map_into(ctx, endpoint, spec, title, granter_item)
-            .await
-        {
-            Ok(v) => Ok(v),
-            Err(e) if e.code == ErrorCode::Unavailable => Err(e),
-            Err(_) => Ok(Value::Null),
+        let result = self
+            .sql
+            .transaction(Box::pin(async move {
+                match self
+                    .map_into(ctx, endpoint, spec, title, granter_item)
+                    .await
+                {
+                    Ok(v) if !v.is_null() => Ok(v),
+                    Err(e) if e.code == ErrorCode::Unavailable => Err(e),
+                    _ => Err(err(ErrorCode::ScopeRefused, MAPPING_FAILED)),
+                }
+            }))
+            .await;
+        match result {
+            Err(e) if e.code == ErrorCode::ScopeRefused && e.message == MAPPING_FAILED => {
+                Ok(Value::Null)
+            }
+            other => other,
         }
     }
 

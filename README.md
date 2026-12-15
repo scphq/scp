@@ -40,9 +40,13 @@ An orchestrator in Claude Code spawns three workers in three harnesses, steers o
 ```sh
 npm i -g @scp-dev/cli
 swarm up                         # sign in, link this machine, install hooks and MCP
-swarm claude --name orch         # or swarm codex, swarm pi, swarm opencode, swarm agy, swarm grok, swarm muse
+swarm claude --name orch         # or swarm codex, swarm pi, swarm opencode, swarm agy, swarm grok, swarm kimi, swarm muse
 swarm spawn --name w1 -- codex exec "Fix the tests"
 ```
+
+Setup pre-approves [15 relay tools for agy](https://scp.dev/docs/harnesses#agy-permissions), including read receipts. On upgrade, `swarm up` keeps existing rules and lists pending removals on stderr until `swarm setup --write` removes and names setup's obsolete rules. Setup keeps your own rules. Interactive agy prompts for other tools and `agy -p` refuses them unless you allow them.
+
+To let agy spawn workers, add `mcp(scp/relay_spawn)` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` after upgrading. This lets agy run any command without a prompt.
 
 Already running? `swarm join <name>` from the session's shell. CI or cloud box? `swarm up --token "$SCP_TOKEN" --machine runner-1` ([ambient agents](https://scp.dev/docs/ambient)). Addresses: `local/<agent>` on this machine, `<org>/<machine>/<agent>` on any other machine of your org. Every verb: `swarm help --all`, or [CLI verbs](https://scp.dev/docs/implementation#cli-verbs).
 

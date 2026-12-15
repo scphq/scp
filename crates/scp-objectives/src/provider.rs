@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
-/// The optional parts of objectives a server or provider may serve, as `capabilities` name them (SPEC 21.11).
+/// The default optional parts of objectives (SPEC 21.11).
 pub const OBJ_PARTS: &[&str] = &[
     "objectives.context",
     "objectives.chat",
@@ -16,6 +16,14 @@ pub const OBJ_PARTS: &[&str] = &[
     "objectives.cycles",
     "objectives.views",
 ];
+
+pub fn obj_parts(reviews: bool) -> Vec<String> {
+    let mut parts: Vec<_> = OBJ_PARTS.iter().map(|p| (*p).to_owned()).collect();
+    if reviews {
+        parts.push("objectives.reviews".into());
+    }
+    parts
+}
 
 /// The error codes a provider may answer; anything else reads as `unavailable`.
 pub const PROVIDER_ERROR_CODES: &[ErrorCode] = &[
@@ -181,7 +189,7 @@ impl Drop for Subscription {
 #[async_trait]
 pub trait ObjectivesProvider: Send + Sync {
     fn name(&self) -> String;
-    /// the optional parts it serves, of [`OBJ_PARTS`]
+    /// the optional parts it serves
     fn capabilities(&self) -> Vec<String>;
     /// its limits, reported in `hello` beside the host's
     fn limits(&self) -> Map<String, Value>;
@@ -622,6 +630,10 @@ mod http {
 /// An objectives engine served in-process, as [`LocalObjectivesProvider`] wraps it.
 #[async_trait]
 pub trait ObjEngine: Send + Sync {
+    fn reviews_enabled(&self) -> bool {
+        false
+    }
+
     fn limits(&self) -> Map<String, Value>;
     async fn call(
         &self,
@@ -629,6 +641,27 @@ pub trait ObjEngine: Send + Sync {
         method: &str,
         params: Map<String, Value>,
     ) -> Result<Value, RelayError>;
+}
+
+#[cfg(feature = "engine")]
+#[async_trait]
+impl ObjEngine for crate::engine::Objectives {
+    fn reviews_enabled(&self) -> bool {
+        Self::reviews_enabled(self)
+    }
+
+    fn limits(&self) -> Map<String, Value> {
+        self.limits.to_map()
+    }
+
+    async fn call(
+        &self,
+        caller: &crate::types::ObjCaller,
+        method: &str,
+        params: Map<String, Value>,
+    ) -> Result<Value, RelayError> {
+        Self::call(self, caller, method, Value::Object(params)).await
+    }
 }
 
 /// The default provider: this host's own storage-backed engine, behind the same interface.
@@ -653,7 +686,7 @@ impl<E: ObjEngine> ObjectivesProvider for LocalObjectivesProvider<E> {
     }
 
     fn capabilities(&self) -> Vec<String> {
-        OBJ_PARTS.iter().map(|p| (*p).to_owned()).collect()
+        obj_parts(self.engine.reviews_enabled())
     }
 
     fn limits(&self) -> Map<String, Value> {

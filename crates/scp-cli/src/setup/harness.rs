@@ -248,12 +248,7 @@ pub fn tools() -> Vec<(String, String)> {
         .collect()
 }
 
-pub fn agy_rules() -> Vec<String> {
-    tools()
-        .iter()
-        .map(|(name, _)| format!("mcp({SERVER}/{name})"))
-        .collect()
-}
+pub use crate::spawn::text::{agy_rules, spawn_rules, spawn_warning, stray_agy_rules};
 
 /// a word as the plan prints it: `/^[A-Za-z0-9._/=@:<>-]+$/` plain, else quoted
 pub fn shell_word(word: &str) -> String {
@@ -523,6 +518,16 @@ pub fn read_manifest(env: &Env) -> Result<Vec<Json>, String> {
     let Some(Json::Arr(added)) = config.get("added") else {
         return Err("its added key is not a list".into());
     };
+    let strings = |rules: &Json| matches!(rules, Json::Arr(items) if items.iter().all(|rule| matches!(rule, Json::Str(_))));
+    for (at, item) in added.iter().enumerate() {
+        if is_object(item) && item.get("rules").is_some_and(|rules| !strings(rules)) {
+            let whose =
+                item_field(item, "file").map_or_else(|| format!("item {at}"), str::to_owned);
+            return Err(format!(
+                "its added key holds rules for {whose} that are not a list of strings"
+            ));
+        }
+    }
     Ok(added
         .iter()
         .filter(|item| {
@@ -533,6 +538,19 @@ pub fn read_manifest(env: &Env) -> Result<Vec<Json>, String> {
         })
         .cloned()
         .collect())
+}
+
+/// the manifest with `rules` as what setup owns in `item`'s file; the item goes when it owns none
+pub fn owning(item: &Json, rules: &[String]) -> Change {
+    if rules.is_empty() {
+        return forget(item.clone());
+    }
+    let mut with_rules = item.clone();
+    with_rules.set(
+        "rules",
+        Json::Arr(rules.iter().map(|rule| Json::str(rule.as_str())).collect()),
+    );
+    remember(with_rules)
 }
 
 pub fn same_item(a: &Json, b: &Json) -> bool {
@@ -560,7 +578,7 @@ pub fn write_manifest(env: &Env, now_s: i64, change: &Change) -> Result<(), Stri
     Ok(())
 }
 
-/// records `item`, adding its rules to those of an item already there
+/// records `item`, its rules replacing those of an item already there
 pub fn remember(item: Json) -> Change {
     Rc::new(move |mut added| {
         let Some(existing) = added.iter_mut().find(|other| same_item(other, &item)) else {
@@ -568,14 +586,14 @@ pub fn remember(item: Json) -> Change {
             return added;
         };
         if let Some(rules) = item.get("rules") {
-            let mut union: Vec<Json> = Vec::new();
-            let had = existing.get("rules").map_or(&[][..], Json::items);
-            for rule in had.iter().chain(rules.items()) {
-                if !union.contains(rule) {
-                    union.push(rule.clone());
+            existing.set("rules", rules.clone());
+            for key in ["created", "blank", "retained"] {
+                if let Some(value) = item.get(key) {
+                    existing.set(key, value.clone());
+                } else if let Json::Obj(fields) = existing {
+                    fields.retain(|(name, _)| name != key);
                 }
             }
-            existing.set("rules", Json::Arr(union));
         }
         added
     })

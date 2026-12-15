@@ -769,32 +769,54 @@ pub(crate) async fn serve_connection(
 mod tests {
     use super::*;
     use crate::store::sqlite::SqliteStore;
-    use crate::store::{Row, SqlValue, Storage, StoreResult, Transaction};
+    use crate::store::{Row, SqlValue, Storage, StorageOrigin, StoreResult, Transaction};
     use async_trait::async_trait;
-    use std::sync::atomic::AtomicBool;
 
     struct PausedStore {
         inner: Arc<dyn Storage>,
-        pause: AtomicBool,
+        handle: &'static str,
         written: Notify,
         finish: Notify,
     }
 
+    impl PausedStore {
+        fn new(inner: Arc<dyn Storage>, handle: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                handle,
+                written: Notify::new(),
+                finish: Notify::new(),
+            })
+        }
+
+        async fn wait_for_insert(&self, core: &SharedCore) {
+            tokio::time::timeout(Duration::from_secs(2), self.written.notified())
+                .await
+                .expect("hello wrote inside transaction");
+            assert!(core.try_lock().is_err(), "hello released the core");
+        }
+    }
+
     #[async_trait]
     impl Storage for PausedStore {
+        fn origin(&self) -> StorageOrigin {
+            self.inner.origin()
+        }
+
         async fn all(&self, statement: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
-            let result = if let Some(transaction) = crate::store::active(self) {
-                transaction.lock().await.all(statement, params).await
-            } else {
-                self.inner.all(statement, params).await
+            let Some(transaction) = crate::store::active(self) else {
+                return self.inner.all(statement, params).await;
             };
-            if statement.starts_with("INSERT INTO endpoints")
-                && self.pause.swap(false, Ordering::SeqCst)
+            let rows = transaction.lock().await.all(statement, params).await?;
+            if statement.starts_with("INSERT INTO endpoints ")
+                && rows
+                    .iter()
+                    .any(|row| crate::core::text(row, "handle") == Some(self.handle))
             {
                 self.written.notify_one();
                 self.finish.notified().await;
             }
-            result
+            Ok(rows)
         }
 
         async fn read(&self, statement: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
@@ -1017,15 +1039,15 @@ mod tests {
         })
         .await
         .expect("start");
+        let shared = broker.core.clone();
         let paused = {
-            let mut core = broker.core.lock().await;
-            let paused = Arc::new(PausedStore {
-                inner: core.store.clone(),
-                pause: AtomicBool::new(true),
-                written: Notify::new(),
-                finish: Notify::new(),
-            });
+            let mut core = shared.lock().await;
+            let paused = PausedStore::new(core.store.clone(), "held");
+            // The directory writer and the engine must see the same store identity.
             core.store = paused.clone();
+            core.obj = crate::objectives::Obj::new(paused.clone(), core.paths.dir.clone());
+            core.lend(core.obj.engine.migrate()).await.expect("migrate");
+            assert_eq!(core.obj.local_review_writer(), !cfg!(feature = "turso"));
             paused
         };
         let socket = broker.paths.socket.clone();
@@ -1035,9 +1057,8 @@ mod tests {
         }));
         let mut client = UnixStream::connect(&socket).await.expect("connect");
         client.write_all(b"{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":\"scp/1\",\"capabilities\":[\"local_addresses\"],\"claim\":{\"handle\":\"held\"}}}\n").await.expect("hello");
-        tokio::time::timeout(Duration::from_secs(2), paused.written.notified())
-            .await
-            .expect("hello holds the core");
+        paused.wait_for_insert(&shared).await;
+        drop(shared);
         fire.send(()).expect("shutdown");
         tokio::time::timeout(Duration::from_secs(8), running)
             .await
@@ -1055,21 +1076,16 @@ mod tests {
         tokio::fs::create_dir(&dir).await.expect("directory");
         let paths = Paths::new(dir.clone());
         let store = Arc::new(SqliteStore::open(&paths.database).expect("store"));
-        let mut core = Core::new(
-            store.clone(),
+        let paused = PausedStore::new(store.clone(), "first");
+        let core = Core::new(
+            paused.clone(),
             Limits::default(),
             paths.clone(),
             dir.join("policy.json"),
         )
         .await
         .expect("core");
-        let paused = Arc::new(PausedStore {
-            inner: store.clone(),
-            pause: AtomicBool::new(true),
-            written: Notify::new(),
-            finish: Notify::new(),
-        });
-        core.store = paused.clone();
+        assert_eq!(core.obj.local_review_writer(), !cfg!(feature = "turso"));
         let core = Arc::new(Mutex::new(core));
         let (_stop, stopping) = watch::channel(false);
         let (server, mut client) = UnixStream::pair().expect("socket pair");
@@ -1081,9 +1097,7 @@ mod tests {
             false,
         ));
         client.write_all(b"{\"id\":1,\"method\":\"hello\",\"params\":{\"protocol\":\"scp/1\",\"capabilities\":[\"local_addresses\"],\"claim\":{\"handle\":\"first\"}}}\n").await.expect("hello");
-        tokio::time::timeout(Duration::from_secs(2), paused.written.notified())
-            .await
-            .expect("hello wrote inside transaction");
+        paused.wait_for_insert(&core).await;
         drop(client);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut connection)
