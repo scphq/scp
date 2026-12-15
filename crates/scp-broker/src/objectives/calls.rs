@@ -110,9 +110,10 @@ const ID_PREFIXES: [&str; 13] = [
 
 /// an id of [`ID_PREFIXES`] or a short id `^[A-Z][A-Z0-9]{0,9}-\d{1,9}$`
 pub(super) fn org_shaped(text: &str) -> bool {
-    if ID_PREFIXES.iter().any(|p| text.starts_with(p)) {
-        return true;
-    }
+    ID_PREFIXES.iter().any(|p| text.starts_with(p)) || short_id(text)
+}
+
+fn short_id(text: &str) -> bool {
     let Some((key, number)) = text.split_once('-') else {
         return false;
     };
@@ -473,6 +474,79 @@ fn local_ref(value: Option<&Value>) -> bool {
         .is_some_and(|user| ["local", "me", super::HUMAN_NAME].contains(&user))
 }
 
+fn review_method(method: &str) -> bool {
+    matches!(
+        method,
+        "obj_reviews" | "obj_review_request" | "obj_review_decide"
+    )
+}
+
+fn explicit_home(params: &Map<String, Value>) -> Result<Option<Home>, RpcError> {
+    match params.get("home") {
+        None => Ok(None),
+        Some(h) if h == "local" => Ok(Some(Home::Local)),
+        Some(h) if h == "org" => Ok(Some(Home::Org)),
+        _ => Err(RpcError::invalid_params("home is local or org")),
+    }
+}
+
+async fn review_home(
+    core: &Core,
+    params: &Map<String, Value>,
+    inherited: Option<Home>,
+) -> Result<Option<Home>, RpcError> {
+    let home = explicit_home(params)?;
+    let item = params.get("item");
+    let text = item.and_then(Value::as_str).unwrap_or_default().trim();
+    let bridge = core.federation.bridge.as_ref();
+    let account = bridge
+        .and(core.federation.account.as_deref())
+        .filter(|name| !name.is_empty());
+    if let Some((prefix, _)) = text.split_once('/').filter(|(p, _)| !p.is_empty()) {
+        if prefix == super::HUMAN_NAME && account == Some(prefix) {
+            if home.is_some() {
+                return Ok(home);
+            }
+            return Err(RpcError::invalid_params(
+                "the account is also a local alias, qualify the item with local/ or pass home",
+            ));
+        }
+        if local_ref(item) {
+            if home == Some(Home::Org) {
+                return Err(RpcError::invalid_params(
+                    "a local item cannot have an org home",
+                ));
+            }
+            return Ok(Some(Home::Local));
+        }
+        if account.is_some_and(|name| name != prefix)
+            && bridge.and_then(|b| b.objective_route()).is_some()
+        {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                "unknown objectives home",
+            ));
+        }
+        return Ok(Some(Home::Org));
+    }
+    if let Some(selected) = home.or(inherited) {
+        return Ok(Some(selected));
+    }
+    let resolved = ref_home(core, item).await?;
+    if resolved == Some(Home::Local)
+        && core.obj.external.is_none()
+        && short_id(text)
+        && let Some(bridge) = bridge
+        && bridge.objective_route().is_none_or(|route| route.reviews)
+    {
+        let suffix = account.map(|name| format!(" ({name})")).unwrap_or_default();
+        return Err(RpcError::invalid_params(format!(
+            "ambiguous item in local and org{suffix}, qualify the item or pass home"
+        )));
+    }
+    Ok(resolved)
+}
+
 /// the ops a batch op's `$<i>` references name
 fn batch_refs(value: &Value, refs: &mut Vec<usize>) {
     match value {
@@ -520,13 +594,13 @@ pub(super) fn call_home<'a>(
                 return Err(chat_sync::unavailable());
             }
         }
-        let home = params.get("home");
-        if home.is_some_and(|h| h != "local" && h != "org") {
-            return Err(RpcError::invalid_params("home is local or org"));
+        if review_method(method) {
+            return review_home(core, params, None).await;
         }
+        let home = explicit_home(params)?;
         if method == "obj_space_create" {
             return Ok(Some(
-                if params.get("org") == Some(&Value::Bool(true)) || home == Some(&json!("org")) {
+                if params.get("org") == Some(&Value::Bool(true)) || home == Some(Home::Org) {
                     Home::Org
                 } else {
                     Home::Local
@@ -537,7 +611,7 @@ pub(super) fn call_home<'a>(
             && let Some(Value::Array(ops)) = params.get("ops")
         {
             let mut homes = Vec::new();
-            for op in ops {
+            for (i, op) in ops.iter().enumerate() {
                 let name = op
                     .get("method")
                     .map_or_else(|| "undefined".to_owned(), scp_objectives::engine::js_string);
@@ -556,12 +630,26 @@ pub(super) fn call_home<'a>(
                     ));
                 }
                 let mut refs = Vec::new();
+                if review_method(&name) {
+                    if let Some(item) = inner.get("item") {
+                        batch_refs(item, &mut refs);
+                    }
+                    let inherited = refs
+                        .into_iter()
+                        .find_map(|index| homes.get(index).copied().flatten())
+                        .or(home);
+                    let selected = review_home(core, &inner, inherited)
+                        .await
+                        .map_err(|error| batch_error(i, error))?;
+                    homes.push(selected);
+                    continue;
+                }
                 batch_refs(&Value::Object(inner.clone()), &mut refs);
                 let named: Vec<Option<Home>> = refs
                     .into_iter()
                     .map(|i| homes.get(i).copied().flatten())
                     .collect();
-                if let Some(home) = home
+                if let Some(home) = params.get("home")
                     && !inner.contains_key("home")
                     && named.is_empty()
                     && !call_refs(&name, &inner)
@@ -589,8 +677,7 @@ pub(super) fn call_home<'a>(
                     "a batch is on this machine's spaces or on the org's, not both",
                 ));
             }
-            let fallback = home.map(|h| if h == "org" { Home::Org } else { Home::Local });
-            return Ok(homes.into_iter().flatten().next().or(fallback));
+            return Ok(homes.into_iter().flatten().next().or(home));
         }
         let mut homes = Vec::new();
         for value in call_refs(method, params) {
@@ -599,12 +686,7 @@ pub(super) fn call_home<'a>(
         if homes.contains(&Some(Home::Org)) {
             return Ok(Some(Home::Org));
         }
-        match home.and_then(Value::as_str) {
-            Some("org") => return Ok(Some(Home::Org)),
-            Some("local") => return Ok(Some(Home::Local)),
-            _ => {}
-        }
-        Ok(homes.contains(&Some(Home::Local)).then_some(Home::Local))
+        Ok(home.or_else(|| homes.contains(&Some(Home::Local)).then_some(Home::Local)))
     })
 }
 
@@ -660,10 +742,7 @@ fn has_review_filter(filter: Option<&Value>) -> Result<bool, RpcError> {
 }
 
 fn check_legacy_input(method: &str, params: &Map<String, Value>) -> Result<(), RpcError> {
-    if matches!(
-        method,
-        "obj_reviews" | "obj_review_request" | "obj_review_decide"
-    ) {
+    if review_method(method) {
         return Err(RpcError::new(
             ErrorCode::MethodNotFound,
             format!("the hub does not serve {method}"),
@@ -687,6 +766,14 @@ fn check_legacy_input(method: &str, params: &Map<String, Value>) -> Result<(), R
     Ok(())
 }
 
+fn batch_error(i: usize, mut error: RpcError) -> RpcError {
+    error.message = format!("op {i}: {}", error.message);
+    if let Some(data) = error.data.as_mut() {
+        data.extra.insert("op".into(), json!(i));
+    }
+    error
+}
+
 fn check_legacy_hub(method: &str, params: &Map<String, Value>) -> Result<(), RpcError> {
     check_legacy_input(method, params)?;
     if method == "obj_batch"
@@ -704,13 +791,7 @@ fn check_legacy_hub(method: &str, params: &Map<String, Value>) -> Result<(), Rpc
             } else {
                 check_legacy_input(name, op["params"].as_object().unwrap_or(&empty))
             };
-            if let Err(mut error) = result {
-                error.message = format!("op {i}: {}", error.message);
-                if let Some(data) = error.data.as_mut() {
-                    data.extra.insert("op".into(), json!(i));
-                }
-                return Err(error);
-            }
+            result.map_err(|error| batch_error(i, error))?;
         }
     }
     Ok(())
@@ -734,12 +815,10 @@ async fn forward(
     };
     let route = bridge
         .objective_route()
-        .ok_or_else(|| bridge.unavailable())?;
-    if !route.objectives {
-        return Err(RpcError::new(
-            ErrorCode::Unavailable,
-            "the hub does not serve objectives; local spaces are local/<space>",
-        ));
+        .filter(|route| route.objectives)
+        .ok_or_else(|| bridge.objectives_unavailable())?;
+    if !route.reviews {
+        check_legacy_hub(method, params)?;
     }
     let connection = guard.connection(conn)?;
     let from = match connection.lineage.clone().or(connection.endpoint.clone()) {
@@ -755,9 +834,6 @@ async fn forward(
                 crate::views::address(&sender)
             ),
         ));
-    }
-    if !route.reviews {
-        check_legacy_hub(method, params)?;
     }
     let handle = if text(&sender, "kind") == Some("human") {
         ""

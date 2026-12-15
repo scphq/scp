@@ -6,7 +6,7 @@ use scp_objectives::engine::OBJ_MUTATING;
 use scp_objectives::engine::sql::{ObjSql, SqlValue as ObjValue};
 use serde_json::{Value, json};
 
-use super::calls::{org_shaped, same_operation, wait_of};
+use super::calls::{Home, call_home, org_shaped, same_operation, wait_of};
 use super::sql::BrokerSql;
 use super::{Delivery, Outbox, Shared};
 use crate::core::{Core, SharedCore, integer, now_ms, text};
@@ -3152,6 +3152,7 @@ struct ReviewHub {
     client: ReviewClient,
     bridge: Arc<crate::bridge::Bridge>,
     calls: Shared<Vec<String>>,
+    frames: tokio::sync::mpsc::UnboundedSender<tokio_tungstenite::tungstenite::Message>,
     socket: tokio::task::JoinHandle<()>,
 }
 
@@ -3162,11 +3163,71 @@ impl Drop for ReviewHub {
     }
 }
 
+impl ReviewHub {
+    async fn notice(&self, method: &str, params: Value) {
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::Message;
+
+        assert!(offers_org_reviews(&self.client).await);
+        let frame = json!({"jsonrpc":"2.0","method":method,"params":params});
+        self.frames.send(Message::text(frame.to_string())).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.bridge.objective_route().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("hub notice");
+        assert!(!offers_org_reviews(&self.client).await);
+        check_disconnected(&self.client, "the hub is not connected; try again").await;
+        assert!(super::locked(&self.calls).is_empty());
+    }
+
+    async fn close(&self, code: u16, expected: &str) {
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::{Message, protocol::CloseFrame};
+
+        self.frames
+            .send(Message::Close(Some(CloseFrame {
+                code: code.into(),
+                reason: "ended".into(),
+            })))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while self.bridge.status()["last_error"].is_null() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("hub disconnected");
+        assert_eq!(self.bridge.status()["last_error"], expected);
+        assert!(!self.bridge.objectives());
+        assert!(!offers_org_reviews(&self.client).await);
+        let message = format!("the hub is not connected ({expected}); try again");
+        check_disconnected(&self.client, &message).await;
+    }
+}
+
+async fn check_disconnected(client: &ReviewClient, message: &str) {
+    let error = client
+        .call("obj_reviews", json!({"home":"org"}))
+        .await
+        .unwrap_err();
+    assert_eq!(super::code_of(&error), ErrorCode::Unavailable);
+    assert_eq!(error.message, message);
+    let detail = Value::Object(error.data.unwrap().extra);
+    assert_eq!(detail, json!({"retry_after":5}));
+}
+
 fn review_hello() -> Value {
     json!({"capabilities":["objectives","objectives.wake","objectives.reviews"]})
 }
 
-async fn review_hub(engine: Engine, mut hello: Value) -> ReviewHub {
+async fn review_hub(engine: Engine, hello: Value) -> ReviewHub {
+    review_hub_with_mirror(engine, hello, true).await
+}
+
+async fn review_hub_with_mirror(engine: Engine, mut hello: Value, mirror: bool) -> ReviewHub {
     use crate::bridge::{Bridge, BridgeConfig};
     use futures_util::{SinkExt, StreamExt};
     use std::time::Duration;
@@ -3175,15 +3236,30 @@ async fn review_hub(engine: Engine, mut hello: Value) -> ReviewHub {
     let (_dir, mut core) = core_with(engine).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    hello["account"] = json!("org");
+    if hello["account"].is_null() {
+        hello["account"] = json!("org");
+    }
     hello["others"] = json!([]);
     hello["endpoints"] = json!([]);
     let calls = Shared::<Vec<String>>::default();
     let traffic = calls.clone();
+    let (frames, mut outgoing) = tokio::sync::mpsc::unbounded_channel();
     let socket = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-        while let Some(Ok(frame)) = ws.next().await {
+        loop {
+            let frame = tokio::select! {
+                Some(message) = outgoing.recv() => {
+                    let close = matches!(message, Message::Close(_));
+                    ws.send(message).await.unwrap();
+                    if close {
+                        break;
+                    }
+                    continue;
+                }
+                frame = ws.next() => frame,
+            };
+            let Some(Ok(frame)) = frame else { break };
             let Message::Text(body) = frame else {
                 continue;
             };
@@ -3207,10 +3283,12 @@ async fn review_hub(engine: Engine, mut hello: Value) -> ReviewHub {
             ws.send(Message::text(reply.to_string())).await.unwrap();
         }
     });
-    let bridge = Bridge::attach(
-        BridgeConfig::new(&url, "desk", Some("fixture".into())),
-        &mut core,
-    );
+    let mut config = BridgeConfig::new(&url, "desk", Some("fixture".into()));
+    config.backoff_min = Duration::from_secs(60);
+    if !mirror {
+        config.mirror.clear();
+    }
+    let bridge = Bridge::attach(config, &mut core);
     let client = ReviewClient::new(core).await;
     bridge.spawn(client.shared.clone());
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -3225,6 +3303,7 @@ async fn review_hub(engine: Engine, mut hello: Value) -> ReviewHub {
         client,
         bridge,
         calls,
+        frames,
         socket,
     }
 }
@@ -3373,6 +3452,8 @@ async fn a_capable_hub_receives_review_calls_and_options_unchanged() {
             .await;
         assert_eq!(history["served"], "org");
         assert!(super::locked(&provider).is_empty());
+        let history = client.ok("obj_reviews", json!({"item":"ALP-1"})).await;
+        assert_eq!(history["served"], "local");
     }
 }
 
@@ -3385,6 +3466,17 @@ async fn check_hub_refusal(
     op: Option<usize>,
 ) {
     args["home"] = json!("org");
+    check_refusal(client, method, args, code, message, op).await;
+}
+
+async fn check_refusal(
+    client: &ReviewClient,
+    method: &str,
+    args: Value,
+    code: ErrorCode,
+    message: &str,
+    op: Option<usize>,
+) {
     let error = client.call(method, args).await.expect_err(method);
     let number = match code {
         ErrorCode::MethodNotFound => -32601,
@@ -3401,6 +3493,203 @@ async fn check_hub_refusal(
     assert_eq!(error.message, expected, "{method}");
     let detail = op.map_or_else(|| json!({}), |i| json!({"op":i}));
     assert_eq!(Value::Object(data.extra), detail, "{method}");
+}
+
+async fn local_review_item(client: &ReviewClient) -> Value {
+    client
+        .ok("obj_space_create", json!({"slug":"alpha","key":"ALP"}))
+        .await;
+    let item = client
+        .ok(
+            "obj_create",
+            json!({"space":"alpha","kind":"issue","title":"One"}),
+        )
+        .await;
+    assert_eq!(item["short_id"], "ALP-1");
+    item
+}
+
+async fn check_home(client: &ReviewClient, method: &str, args: Value, expected: Home) {
+    let core = client.shared.lock().await;
+    let home = call_home(&core, method, &params(args)).await.unwrap();
+    assert_eq!(home, Some(expected), "{method}");
+}
+
+#[tokio::test]
+async fn only_review_methods_require_a_home_for_a_local_short_id_on_a_capable_link() {
+    let ambiguous = "ambiguous item in local and org (org), qualify the item or pass home";
+    for &engine in REVIEW_ENGINES {
+        let hub = review_hub(engine, review_hello()).await;
+        let client = &hub.client;
+        let item = local_review_item(client).await;
+        for method in ["obj_reviews", "obj_review_request", "obj_review_decide"] {
+            check_refusal(
+                client,
+                method,
+                json!({"item":" ALP-1 "}),
+                ErrorCode::InvalidParams,
+                ambiguous,
+                None,
+            )
+            .await;
+            let batch = json!({"ops":[
+                {"method":"obj_create","params":{"space":"org/alpha"}},
+                {"method":method,"params":{"item":"ALP-1","review":"$0.id"}}
+            ]});
+            check_refusal(
+                client,
+                "obj_batch",
+                batch,
+                ErrorCode::InvalidParams,
+                ambiguous,
+                Some(1),
+            )
+            .await;
+        }
+        let got = client.ok("obj_get", json!({"item":"ALP-1"})).await;
+        assert_eq!(got["id"], item["id"]);
+        for args in [
+            json!({"item":item["id"]}),
+            json!({"item":"local/alpha/ALP-1"}),
+            json!({"item":"me/alpha/ALP-1"}),
+            json!({"item":"ALP-1","home":"local"}),
+            json!({"item":"ALP-2","home":"local"}),
+        ] {
+            check_home(client, "obj_reviews", args, Home::Local).await;
+        }
+        assert!(super::locked(&hub.calls).is_empty());
+        for args in [
+            json!({"item":"ALP-1","home":"org"}),
+            json!({"item":"ALP-2"}),
+            json!({"item":"org/alpha/ALP-1","home":"local"}),
+        ] {
+            let got = client.ok("obj_reviews", args).await;
+            assert_eq!(got["served"], "org");
+        }
+        hub.bridge.stop();
+        let other = json!({"item":"other/alpha/ALP-1"});
+        check_home(client, "obj_reviews", other, Home::Org).await;
+        check_refusal(
+            client,
+            "obj_reviews",
+            json!({"item":"ALP-1"}),
+            ErrorCode::InvalidParams,
+            ambiguous,
+            None,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn review_home_checks_qualified_items_and_inherits_only_from_the_item_or_batch() {
+    for &engine in REVIEW_ENGINES {
+        let hub = review_hub(engine, review_hello()).await;
+        let client = &hub.client;
+        for (item, code, message) in [
+            (
+                "local/alpha/ALP-1",
+                ErrorCode::InvalidParams,
+                "a local item cannot have an org home",
+            ),
+            (
+                "other/alpha/ALP-1",
+                ErrorCode::NotFound,
+                "unknown objectives home",
+            ),
+        ] {
+            let args = json!({"item":item,"home":"org"});
+            check_refusal(client, "obj_reviews", args.clone(), code, message, None).await;
+            let batch = json!({"ops":[{"method":"obj_review_request","params":args}]});
+            check_refusal(client, "obj_batch", batch, code, message, Some(0)).await;
+        }
+        assert!(super::locked(&hub.calls).is_empty());
+        let local = json!({"home":"org","ops":[
+            {"method":"obj_review_request","params":{"item":"local/alpha/ALP-1"}}
+        ]});
+        check_home(client, "obj_batch", local, Home::Local).await;
+        let batch = json!({"home":"local","ops":[
+            {"method":"obj_create","params":{"space":"org/alpha"}},
+            {"method":"obj_review_request","params":{"item":"$0.id"}}
+        ]});
+        assert_eq!(client.ok("obj_batch", batch).await["served"], "org");
+        let hub = review_hub(engine, json!({"capabilities":["objectives"]})).await;
+        local_review_item(&hub.client).await;
+        let args = json!({"item":"ALP-1"});
+        check_home(&hub.client, "obj_reviews", args, Home::Local).await;
+    }
+}
+
+#[tokio::test]
+async fn an_account_that_is_a_local_alias_needs_an_explicit_review_home() {
+    let message = "the account is also a local alias, qualify the item with local/ or pass home";
+    for &engine in REVIEW_ENGINES {
+        let mut hello = review_hello();
+        hello["account"] = json!(super::HUMAN_NAME);
+        let hub = review_hub(engine, hello).await;
+        let client = &hub.client;
+        let item = format!("{}/alpha/ALP-1", super::HUMAN_NAME);
+        check_refusal(
+            client,
+            "obj_reviews",
+            json!({"item":item}),
+            ErrorCode::InvalidParams,
+            message,
+            None,
+        )
+        .await;
+        let batch = json!({"ops":[{"method":"obj_review_decide","params":{"item":item}}]});
+        check_hub_refusal(
+            client,
+            "obj_batch",
+            batch,
+            ErrorCode::InvalidParams,
+            message,
+            Some(0),
+        )
+        .await;
+        let args = json!({"item":item,"home":"local"});
+        check_home(client, "obj_reviews", args, Home::Local).await;
+        let args = json!({"item":item,"home":"org"});
+        assert_eq!(client.ok("obj_reviews", args).await["served"], "org");
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_hub_checks_review_support_before_the_senders_mirror() {
+    for &engine in REVIEW_ENGINES {
+        let hello = json!({"capabilities":["objectives"]});
+        let hub = review_hub_with_mirror(engine, hello, false).await;
+        let client = &hub.client;
+        check_hub_refusal(
+            client,
+            "obj_reviews",
+            json!({}),
+            ErrorCode::MethodNotFound,
+            "the hub does not serve obj_reviews",
+            None,
+        )
+        .await;
+        check_hub_refusal(
+            client,
+            "obj_get",
+            json!({"reviews":false}),
+            ErrorCode::InvalidParams,
+            "the hub does not support review options",
+            None,
+        )
+        .await;
+        check_hub_refusal(
+            client,
+            "obj_get",
+            json!({}),
+            ErrorCode::PolicyRefused,
+            "local/ is not mirrored to the hub (the bridge's mirror selectors), so it can't reach the org's objectives",
+            None,
+        )
+        .await;
+        assert!(super::locked(&hub.calls).is_empty());
+    }
 }
 
 #[tokio::test]
@@ -3466,25 +3755,86 @@ async fn hub_review_requires_all_three_parts_and_a_valid_v1_binding() {
         .await;
         assert!(super::locked(&hub.calls).is_empty());
     }
-    let parts = json!({"capabilities":["objectives.wake","objectives.reviews"]});
-    let hub = review_hub(Engine::Sqlite, parts).await;
-    assert!(!offers_org_reviews(&hub.client).await);
-    check_hub_refusal(
-        &hub.client,
-        "obj_reviews",
-        json!({}),
-        ErrorCode::Unavailable,
-        "the hub does not serve objectives; local spaces are local/<space>",
-        None,
-    )
-    .await;
-    assert!(super::locked(&hub.calls).is_empty());
+}
+
+#[tokio::test]
+async fn org_calls_without_an_objectives_hello_keep_the_same_refusal_across_disconnects() {
+    use crate::bridge::{Bridge, BridgeConfig};
+
+    let message = "the hub does not serve objectives; local spaces are local/<space>";
+    for &engine in REVIEW_ENGINES {
+        let (_dir, mut core) = core_with(engine).await;
+        let config = BridgeConfig::new("http://localhost:7", "desk", Some("fixture".into()));
+        let bridge = Bridge::attach(config, &mut core);
+        assert!(!bridge.connected());
+        let client = ReviewClient::new(core).await;
+        let parts = json!({"capabilities":["objectives.wake","objectives.reviews"]});
+        let hub = review_hub(engine, parts).await;
+        assert!(!offers_org_reviews(&hub.client).await);
+        for client in [&client, &hub.client] {
+            for method in ["obj_reviews", "obj_get"] {
+                check_hub_refusal(
+                    client,
+                    method,
+                    json!({}),
+                    ErrorCode::Unavailable,
+                    message,
+                    None,
+                )
+                .await;
+            }
+        }
+        hub.bridge.stop();
+        check_hub_refusal(
+            &hub.client,
+            "obj_reviews",
+            json!({}),
+            ErrorCode::Unavailable,
+            message,
+            None,
+        )
+        .await;
+        assert!(super::locked(&hub.calls).is_empty());
+        local_review_item(&client).await;
+        check_refusal(
+            &client,
+            "obj_reviews",
+            json!({"item":"ALP-1"}),
+            ErrorCode::InvalidParams,
+            "ambiguous item in local and org, qualify the item or pass home",
+            None,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn rollout_and_reasonless_revocation_withdraw_the_route_before_close() {
+    for &engine in REVIEW_ENGINES {
+        let hub = review_hub(engine, review_hello()).await;
+        hub.notice("rollout", json!({"id":"r1"})).await;
+        assert!(!hub.bridge.objectives());
+        for params in [json!({}), json!({"reason":false})] {
+            let hub = review_hub(engine, review_hello()).await;
+            hub.notice("revoked", params).await;
+            assert!(!hub.bridge.objectives());
+            hub.close(1008, "revoked or unauthorized: ended").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_empty_revocation_reason_survives_a_policy_close() {
+    for &engine in REVIEW_ENGINES {
+        let hub = review_hub(engine, review_hello()).await;
+        hub.notice("revoked", json!({"reason":""})).await;
+        hub.close(1008, "revoked or unauthorized: ").await;
+    }
 }
 
 #[tokio::test]
 async fn disconnect_drops_the_hub_parts_and_org_review_offer() {
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
 
     for &engine in REVIEW_ENGINES {
         let mut hello = review_hello();
@@ -3495,24 +3845,7 @@ async fn disconnect_drops_the_hub_parts_and_org_review_offer() {
         assert!(!offers_org_reviews(&hub.client).await);
         served.store(true, Ordering::SeqCst);
         assert!(offers_org_reviews(&hub.client).await);
-        hub.socket.abort();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while hub.bridge.connected() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("hub disconnected");
-        assert!(!hub.bridge.objectives());
-        assert!(!offers_org_reviews(&hub.client).await);
-        let error = hub
-            .client
-            .call("obj_reviews", json!({"home":"org"}))
-            .await
-            .unwrap_err();
-        assert_eq!(super::code_of(&error), ErrorCode::Unavailable);
-        assert!(error.message.starts_with("the hub is not connected"));
-        assert_eq!(error.data.unwrap().extra["retry_after"], 5);
+        hub.close(1000, "disconnected (1000 ended)").await;
     }
 }
 

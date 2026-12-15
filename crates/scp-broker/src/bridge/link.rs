@@ -482,6 +482,7 @@ struct Link {
     last_error: Option<String>,
     since: String,
     attempt: u32,
+    revoked: bool,
     revoked_reason: Option<String>,
     handshake_error: Option<(String, bool)>,
     token: Option<String>,
@@ -504,7 +505,7 @@ struct Link {
     pub(crate) flushing: bool,
     /// the hub serves global topics
     topics: bool,
-    /// the hub serves objectives
+    /// the last hello's base flag, retained across drops only to select the refusal text
     objectives: bool,
     objective_wake: bool,
     objective_reviews: bool,
@@ -519,7 +520,6 @@ impl Link {
     fn clear_hello(&mut self) {
         self.hello_complete = false;
         self.ready = false;
-        self.objectives = false;
         self.objective_wake = false;
         self.objective_reviews = false;
         self.chat_sync = false;
@@ -603,6 +603,7 @@ impl Bridge {
                 last_error,
                 since: timestamp(now_ms()).unwrap_or_default(),
                 attempt: 0,
+                revoked: false,
                 revoked_reason: None,
                 handshake_error: None,
                 token: config.token.clone(),
@@ -1115,7 +1116,17 @@ impl Bridge {
 
     /// whether the hub serves objectives
     pub fn objectives(&self) -> bool {
-        self.link().objectives
+        self.objective_route().is_some_and(|route| route.objectives)
+    }
+
+    pub(crate) fn objectives_unavailable(&self) -> RpcError {
+        if self.link().objectives {
+            return self.unavailable();
+        }
+        RpcError::new(
+            ErrorCode::Unavailable,
+            "the hub does not serve objectives; local spaces are local/<space>",
+        )
     }
 
     pub(crate) fn objective_route(&self) -> Option<ObjectiveRoute> {
@@ -1124,7 +1135,7 @@ impl Bridge {
             || !link.ready
             || link.shut_down
             || link.writer.as_ref()?.is_closed()
-            || link.revoked_reason.is_some()
+            || link.revoked
             || link.told.is_some()
         {
             return None;
@@ -1451,6 +1462,7 @@ impl Bridge {
             link.hang_up = Some(hang_up.clone());
             link.generation += 1;
             link.clear_hello();
+            link.revoked = false;
             link.revoked_reason = None;
             link.handshake_error = None;
             link.generation
@@ -1540,7 +1552,7 @@ impl Bridge {
         };
         let (mut message, park) = match code {
             1008 => {
-                let shown = revoked.filter(|r| !r.is_empty()).unwrap_or_else(|| {
+                let shown = revoked.unwrap_or_else(|| {
                     if reason.is_empty() {
                         "the hub closed the bridge".into()
                     } else {
@@ -1647,11 +1659,12 @@ impl Bridge {
                     let _ = inbound.send(Inbound::ObjChatEnd(self.link().generation, params));
                 }
                 "revoked" => {
-                    let reason = params
+                    let mut link = self.link();
+                    link.revoked = true;
+                    link.revoked_reason = params
                         .get("reason")
                         .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    self.link().revoked_reason = Some(reason.to_owned());
+                        .map(str::to_owned);
                 }
                 "rollout" => {
                     if let Some(notice) = rollout_notice(&Value::Object(params)) {
