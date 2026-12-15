@@ -214,6 +214,9 @@ describe("swarm claude", () => {
       await claudeCommand(["--bg", "--resume", other], caller, () => {}, f.home, { out: () => {} })
       expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead" })
     }
+    // an id in upper case is the listed session
+    await claudeCommand(["--bg", "--resume", "0F0F0F0F-0000-4000-8000-000000000000"], caller, () => {}, f.home, { out: () => {} })
+    expect(mountOf()).toMatchObject({ SCP_NAME: "w2", SCP_GRANT: "krt_w2", SCP_UNDER: "" })
     // a full id the listing leaves out whose first characters name a recorded mount: that mount may be its own, so no resume
     const stops = (target: string) =>
       expect(claudeCommand(["--bg", "--resume", target], caller, () => {}, f.home, { out: () => {} })).rejects.toThrow(

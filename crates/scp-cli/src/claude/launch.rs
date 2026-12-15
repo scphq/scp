@@ -445,7 +445,7 @@ fn field<'a>(agent: &'a Json, key: &str) -> Option<&'a str> {
 
 /// the short id Claude Code lists the background session `session` under, from `claude agents --json --all` run without the
 /// launcher's identity, so that the caller's grant and root mark never reach it; Err when that listing did not exit successfully or
-/// printed no JSON list
+/// printed no JSON list. Session ids compare without regard to case
 fn listed_short(bin: &str, env: &Env, session: &str) -> Result<Option<String>, String> {
     let listed = stdout_of(
         bin,
@@ -460,9 +460,9 @@ fn listed_short(bin: &str, env: &Env, session: &str) -> Result<Option<String>, S
     let Some(Json::Arr(agents)) = parsed else {
         return Err("claude agents --json --all failed or printed no JSON list".into());
     };
-    let agent = agents
-        .iter()
-        .find(|agent| field(agent, "sessionId") == Some(session));
+    let agent = agents.iter().find(|agent| {
+        field(agent, "sessionId").is_some_and(|listed| listed.eq_ignore_ascii_case(session))
+    });
     Ok(agent
         .and_then(|agent| field(agent, "id"))
         .map(str::to_owned))
@@ -1151,6 +1151,11 @@ mod tests {
                 "{key} reached the listing: {seen}"
             );
         }
+        assert_eq!(
+            listed_short(bin_path, &caller, &session.to_ascii_uppercase()),
+            Ok(Some("0f0f0f0f".into())),
+            "an id in upper case is the same session"
+        );
         assert_eq!(
             listed_short(bin_path, &caller, "0f0f0f0f-1111-4000-8000-000000000000"),
             Ok(None)

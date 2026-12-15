@@ -288,7 +288,8 @@ function resumeName(args: string[]): string | undefined {
 
 /**
  * the short id Claude Code lists the background session `session` under, from `claude agents --json --all` run without the launcher's identity, so that
- * the caller's grant and root mark never reach it; throws when that listing did not exit successfully or printed no JSON list
+ * the caller's grant and root mark never reach it; throws when that listing did not exit successfully or printed no JSON list. Session ids compare
+ * without regard to case
  */
 function listedShort(bin: string, env: Env, session: string): string | undefined {
   const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !LAUNCHER_IDENTITY.includes(key)))
@@ -304,7 +305,7 @@ function listedShort(bin: string, env: Env, session: string): string | undefined
       `${CLI_NAME} claude: cannot tell which background session --resume names (claude agents --json --all failed or printed no JSON list), so it is not resumed under this shell's name and grant`,
     )
   }
-  const agent = (listed as Agent[]).find((agent) => agent?.sessionId === session)
+  const agent = (listed as Agent[]).find((agent) => typeof agent?.sessionId === "string" && agent.sessionId.toLowerCase() === session.toLowerCase())
   return typeof agent?.id === "string" && SHORT_ID.test(agent.id) ? agent.id : undefined
 }
 
