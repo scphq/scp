@@ -175,6 +175,7 @@ struct Connection {
     parts: bool,
     /// the `via` and `obj` an ask or chat turn the hub sends on an objectives thread carries
     obj_tag: Option<(Value, Value)>,
+    obj_holder: Option<obj_host::MailHolder>,
     judged: Option<Box<judge::JudgedSend>>,
     release: Option<Box<judge::Release>>,
 }

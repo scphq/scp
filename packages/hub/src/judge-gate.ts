@@ -37,10 +37,16 @@ export type Origin = {
   unverified?: boolean
   machine?: string | null
   obj?: ObjTag
+  objHolder?: ReturnType<FederatedCore["objectiveHolder"]>
   objectives?: boolean
   /** Set by the broker when delivery committed the ask link with this message. */
   recordedAsk?: string
   release?: HoldRelease & { id?: string; forwarding(): () => void }
+}
+export class ObjectiveHolderChanged extends RelayError {
+  constructor() {
+    super("not_found", "the objectives recipient changed")
+  }
 }
 /** Pass the origin through to core.send or core.publish so a release commits with its delivery. */
 export type Deliver = (from: string, params: SendParams, origin: Origin) => Promise<SendResult>
@@ -74,7 +80,7 @@ export interface JudgeGateOptions {
   keyFile?: ((path: string) => (() => Promise<string>) | null) | undefined
   /** overrides of {@link JUDGE_LIMITS}; `Infinity` disables a cap */
   limits?: Partial<JudgeLimits> | undefined
-  /** a hold expired unreviewed */
+  /** a hold expired or lost its objectives recipient */
   expired?: ((id: string) => void) | undefined
   /** Stores an ask's compatibility record in the same transaction as the hold. */
   holdAsk?: (id: string, tag: ObjTag, insert: () => void) => void
@@ -473,6 +479,11 @@ export class JudgeGate {
       }
       result = await deliver(row.from_ep, sent, origin)
     } catch (error) {
+      if (error instanceof ObjectiveHolderChanged) {
+        this.resolve(row, "refused", options.by)
+        this.o.expired?.(id)
+        throw error
+      }
       this.o.sql.all(`UPDATE judge_holds SET state = 'held', claim = NULL WHERE id = ? AND state = 'releasing' AND claim = ?`, id, claim)
       throw error
     }

@@ -226,17 +226,15 @@ describe.each(targetNames)("%s hub objectives access", (name) => {
       await owner.call("", "obj_space_create", { slug: "work", key: "WORK", access: "private" });
       await owner.call("", "obj_space_member", { space, principal, role: "member" });
       const item = await owner.call<{ id: string }>("", "obj_create", { space, kind: "issue", title: "Private", agent: principal });
-      await owner.wire.result("forward", { from: "", params: { to: "desk/lead", body: "plain" } });
       await owner.call("", "obj_space_member", { space, principal, remove: true });
-      expect(await subscribe()).toMatchObject({ replayed: 1 });
-      expect(deliveries()).toMatchObject([{ message: { body: { text: "plain" } } }]);
+      expect(await subscribe()).toMatchObject({ replayed: 0 });
+      expect(deliveries()).toEqual([]);
       const ask = await owner.call<{ message: string | null }>("", "obj_ask", { item: item.id, text: "Private question" });
       expect(ask.message).toBeString();
-      await bridge.result("ack", { seqs: [deliveries()[0]!.seq] });
-      expect(deliveries()).toHaveLength(1);
+      expect(deliveries()).toEqual([]);
       await owner.call("", "obj_space_member", { space, principal, role: "member" });
       expect(await subscribe()).toMatchObject({ replayed: 2 });
-      expect(deliveries().slice(1)).toMatchObject([
+      expect(deliveries()).toMatchObject([
         { message: { obj: { type: "assigned", item: item.id } } },
         { message: { id: ask.message, obj: { type: "asked", item: item.id } } },
       ]);

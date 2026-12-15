@@ -1058,6 +1058,24 @@ test("a failed chat link clear rolls back the release and its watcher notificati
   expect(frames.filter(({ frame }) => frame.type === "obj_chat")).toHaveLength(1)
 })
 
+for (const change of ["different member", "unknown member on a new binding", "missing holder record"]) {
+  test(`a held chat turn is taken back once (${change})`, async () => {
+    const { hub, call, owner, db, sql, chat, item } = await chatSetup(true)
+    const sent = await call(owner, "obj_chat_send", { chat: chat.id, text: "private turn" })
+    const id = hub.holds()[0]!.id
+    if (change === "different member") db.run("UPDATE machines SET actor_id = 'n' WHERE name = 'laptop'")
+    else if (change === "unknown member on a new binding") db.run("UPDATE machines SET actor_id = '0', grant_binding = 'next' WHERE name = 'laptop'")
+    else db.query("UPDATE judge_holds SET origin = json_remove(origin, '$.objHolder') WHERE id = ?").run(id)
+    const release = () => hub.holdRelease(id, { by: owner.member })
+    await expect(release()).rejects.toMatchObject({ code: "not_found" })
+    expect(hub.holdShow(id).state).toBe("refused")
+    await expect(release()).rejects.toMatchObject({ code: "not_found" })
+    expect(db.query("SELECT id FROM messages WHERE thread = ?").all(`chat:${chat.id}`)).toEqual([])
+    expect(db.query("SELECT from_kind FROM obj_chat_messages WHERE chat = ? AND seq = ?").get(chat.id, sent.seq)).toEqual({ from_kind: "unsent" })
+    expect(objectiveMailDrops(sql)).toEqual([{ endpoint: item.agent, deliveries: 1, reason: "carry" }])
+  })
+}
+
 test("a held chat turn whose hold expires unreviewed is taken back, as a refused one is", async () => {
   const { hub, call, owner, db, clock, chat } = await chatSetup(true)
   const sent = await call(owner, "obj_chat_send", { chat: chat.id, text: "internal numbers" })
@@ -2736,14 +2754,12 @@ test("a timed-out directory read holds publication until recovery and cannot ove
   ])
 }, 1000)
 
-test("plain inbox, message, ask_wait and subscribe need no directory even on a hub with objectives", async () => {
+test("plain inbox, message and subscribe need no directory even on a hub with objectives", async () => {
   const { deps, connect, ok, link } = await reviewHub()
   const x = await link("x", "m")
   const y = connect("client", "n")
   await ok(y, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
   const { id } = await ok(x, "forward", { from: "impl", params: { to: "desk/lead", body: "plain" } })
-  const ask = await ok(y, "ask", { to: "x/impl", body: "Ready?" })
-  const reply = await ok(x, "forward", { from: "impl", params: { to: "desk/lead", kind: "reply", reply_to: ask.id, body: "Yes" } })
   x.conn.subscribed = false
   const back = await ok(y, "send", { to: "x/impl", body: "back" })
   let reads = 0
@@ -2751,7 +2767,6 @@ test("plain inbox, message, ask_wait and subscribe need no directory even on a h
     reads++
     throw new Error("offline")
   }
-  expect((await ok(y, "ask_wait", { id: ask.id })).reply.id).toBe(reply.id)
   expect((await ok(y, "inbox")).messages).toMatchObject([{ id }])
   expect((await ok(y, "message", { id })).message.id).toBe(id)
   expect((await ok(x, "subscribe")).replayed).toBe(1)

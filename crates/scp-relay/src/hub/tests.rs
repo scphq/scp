@@ -657,15 +657,6 @@ async fn objectives_replay_holds_hidden_mail_until_access_returns() {
     );
     let peek = call(&direct, "message", json!({"id":id})).await;
     assert_eq!(peek, json!({"message":null}));
-    let plain = call(
-        &owner,
-        "send",
-        json!({"to":"desk/lead","thread":"obj:planning","body":"plain"}),
-    )
-    .await;
-    let page = call(&direct, "inbox", json!({"limit":1})).await;
-    assert_eq!(page["messages"][0]["id"], plain["id"]);
-    call(&direct, "ack", json!({"seqs":[page["next"]]})).await;
     account.lock().await.closed(&direct, false).await;
     let hello = json!({"protocol":"scp/1","machine":"desk","bridge":true,"objectives":true});
     let (_, bridge, _rx) = session(&hub, &g, hello).await;

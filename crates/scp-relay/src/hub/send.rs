@@ -453,6 +453,15 @@ impl AccountHub {
             result["warnings"] = json!(warnings);
         }
         let mut changes = HubWrite::default();
+        if let Some(holder) = &c.obj_holder {
+            let [to] = recipients.as_slice() else {
+                return Err(invalid("expected one objectives recipient"));
+            };
+            if to.id != holder.endpoint {
+                return Err(Error::new("not_found", "the objectives recipient changed"));
+            }
+            holder.guard(to, &mut changes);
+        }
         if !notice {
             for e in &recipients {
                 changes.pairs.push((

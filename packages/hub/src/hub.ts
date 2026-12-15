@@ -68,7 +68,7 @@ import {
 } from "@scp-dev/core"
 import { endpointParts, PART_BYTES, renameGroup, PART_VIEWS, SYNC_ENDPOINTS, SYNC_PARTS, SyncTracker, syncPart } from "./parts"
 import { type AccountMember, FederatedCore, MACHINE_NAME, MEMBER_ENDED, type MirrorChange, prefixRange, type RemoteView, type XEndpoint } from "./federation"
-import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits, type Origin } from "./judge-gate"
+import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits, ObjectiveHolderChanged, type Origin } from "./judge-gate"
 import { countLocal, type HubStats, hubStatsSql, migrateStats } from "./stats"
 
 export interface McpRequest {
@@ -2663,10 +2663,12 @@ export class RelayHub {
     )
   }
 
-  private readonly deliverJudged: Deliver = async (from, send, { machine, ...origin }) =>
-    isTopicAddress(send.to)
+  private readonly deliverJudged: Deliver = async (from, send, { machine, objHolder, ...origin }) => {
+    if (origin.obj && !this.relay.checkObjectiveHolder(send.to, objHolder, origin.obj.to)) throw new ObjectiveHolderChanged()
+    return isTopicAddress(send.to)
       ? ((await this.publishContacts(from, this.publishOn(machine ?? null, from, send, origin), send, origin.release?.id)) as unknown as SendResult)
       : this.deliverOn(machine ?? null, from, send, origin)
+  }
 
   /** a publish to a topic of this account: one stored message, a delivery to each subscriber routed to its machine */
   private publishOn(machine: string | null, from: string, send: SendParams, origin: Origin, admit?: (to: string) => boolean): Published {
@@ -2878,13 +2880,16 @@ export class RelayHub {
   private async objSend(method: string, result: Record<string, unknown>, from: string, chat: unknown): Promise<Record<string, unknown>> {
     const core = this.relay
     const { send: spec, ...out } = result as {
-      send: { to?: string; address: string | null; text: string; thread: string; via?: string; obj?: unknown; comment?: string }
+      send: { to: string; address: string | null; text: string; thread: string; via?: string; obj?: unknown; comment?: string }
     }
     const send = { to: spec.address ?? "", body: spec.text, thread: spec.thread, ...(method === "obj_ask" ? { kind: "request" as const } : {}) } as SendParams
     const gate = this.judgeGate()
     const machine = core.machineOf(from)
-    const obj: ObjTag = { via: spec.via ?? null, obj: spec.obj, ...(method === "obj_ask" ? { comment: spec.comment!, to: spec.to! } : {}) }
-    const go = () => (gate ? gate.send(from, send, { machine, obj }, this.deliverJudged) : this.deliverOn(machine, from, send, { obj }))
+    const obj: ObjTag = { via: spec.via ?? null, obj: spec.obj, ...(method === "obj_ask" ? { comment: spec.comment!, to: spec.to } : {}) }
+    const go = () =>
+      gate
+        ? gate.send(from, send, { machine, obj, objHolder: core.objectiveHolder(spec.to) }, this.deliverJudged)
+        : this.deliverOn(machine, from, send, { obj })
     if (method === "obj_chat_send") {
       try {
         if (!spec.address) throw new RelayError("not_found", "the chat's endpoint is gone")

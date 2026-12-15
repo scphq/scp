@@ -638,6 +638,11 @@ impl AccountHub {
             .map_err(|_| Error::new("unavailable", "the hold could not be stored"))?;
         record["boundary"] = json!(BOUNDARY);
         record["to"] = json!(to);
+        let mut origin = json!({"tty":c.tty,"machine":c.machine});
+        if let Some(holder) = &c.obj_holder {
+            origin["obj_holder"] = json!(holder);
+            origin["obj_tag"] = json!(c.obj_tag);
+        }
         self.store
             .put_hold(
                 &self.account_id,
@@ -646,7 +651,7 @@ impl AccountHub {
                     from_ep: from.into(),
                     client_id: stored["client_id"].as_str().map(str::to_owned),
                     params: stored.to_string(),
-                    origin: json!({"tty":c.tty,"machine":c.machine}).to_string(),
+                    origin: origin.to_string(),
                     verdict: record.to_string(),
                     created_at: now,
                     expires_at: now + ttl * 1000,
@@ -780,12 +785,34 @@ impl AccountHub {
         let origin = parsed(&hold.origin)?;
         let from = hold.from_ep.clone();
         let ask = self.obj_held(id).await;
+        let mut obj_holder = None;
+        if origin.get("obj_holder").is_some() || ask.is_some() {
+            let prior = serde_json::from_value(origin["obj_holder"].clone()).ok();
+            let target = ask.as_ref().and_then(|v| v["to"].as_str());
+            match self
+                .obj_recipient(&sent["to"], target, prior.as_ref(), true)
+                .await
+            {
+                Ok(Some(current)) => obj_holder = Some(current),
+                Ok(None) => {
+                    let refused = Self::resolved_hold(hold, "refused", Some(by))?;
+                    if !self.store.update_hold(&self.account_id, refused, "held").await? {
+                        return Err(no_hold(id));
+                    }
+                    self.obj_hold_refused(id).await;
+                    return Err(Error::new("not_found", "the objectives recipient changed"));
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let conn = Connection {
             machine: string(&origin, "machine").into(),
             tty: origin["tty"] == true,
+            obj_holder,
             obj_tag: ask
                 .as_ref()
-                .map(|kept| (kept["via"].clone(), kept["obj"].clone())),
+                .map(|kept| (kept["via"].clone(), kept["obj"].clone()))
+                .or_else(|| serde_json::from_value(origin["obj_tag"].clone()).ok()),
             release: Some(Box::new(Release {
                 hold: Self::resolved_hold(hold, "released", Some(by))?,
                 fingerprint: fingerprint(&params),

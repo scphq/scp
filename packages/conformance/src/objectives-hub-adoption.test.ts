@@ -173,7 +173,7 @@ for (const name of targetNames) {
       }
     }
 
-    test("a different member's re-claim and bridge receive only ordinary mail after revocation", async () => {
+    test("a different member's re-claim and bridge receive no objectives mail after revocation", async () => {
       const world = worldForTest();
       try {
         const owner = await world.device("m");
@@ -183,8 +183,7 @@ for (const name of targetNames) {
         await direct.close();
         const { client, socket: sender } = await world.session(member, { machine: "source", human: true, tty: true });
         const { item, address } = await assignAndAsk(world, client);
-        const plain = result(await sender.call("send", { to: "desk/lead", body: "ordinary" })) as { id: string };
-        expect(result(await sender.call("snapshot"))).toMatchObject({ unread: { [address]: 3 } });
+        expect(result(await sender.call("snapshot"))).toMatchObject({ unread: { [address]: 2 } });
         await world.revoke(member);
         const { socket: observer } = await world.session(owner, { observe: true });
         await waitForRevocation(observer);
@@ -200,14 +199,14 @@ for (const name of targetNames) {
         result(await bridge.call("mirror", { endpoints: [agent("lead")], full: true }));
         result(await bridge.call("subscribe", { after: 0 }));
         const replay = bridge.frames.filter((frame) => frame.method === "deliver").map((frame) => (frame.params as Delivery).message.id);
-        expect({ direct: messages.map((m) => m.id), bridge: replay }).toEqual({ direct: [plain.id], bridge: [plain.id] });
+        expect({ direct: messages, bridge: replay }).toEqual({ direct: [], bridge: [] });
         expect(await mailDrops(observer)).toEqual(drops);
       } finally {
         await world.close();
       }
     }, 20000);
 
-    test("a replacement bridge receives only ordinary mail for a revoked machine's mirrored agent", async () => {
+    test("a replacement bridge receives no objectives mail for a revoked machine's mirrored agent", async () => {
       const world = worldForTest();
       try {
         const owner = await world.device("m");
@@ -217,16 +216,15 @@ for (const name of targetNames) {
         result(await original.call("mirror", mirror));
         const { client, socket: sender } = await world.session(owner, { machine: "source", human: true, tty: true });
         const { address } = await assignAndAsk(world, client);
-        const plain = result(await sender.call("send", { to: "desk/lead", body: "ordinary" })) as { id: string };
-        expect(result(await sender.call("snapshot"))).toMatchObject({ unread: { [address]: 3 } });
+        expect(result(await sender.call("snapshot"))).toMatchObject({ unread: { [address]: 2 } });
         await world.revoke(member);
         await waitForRevocation(sender);
         const drops = await mailDrops(sender);
         const { socket: bridge } = await world.session(owner, hello);
         result(await bridge.call("mirror", mirror));
-        expect(result(await bridge.call("subscribe", { after: 0 }))).toMatchObject({ replayed: 1 });
+        expect(result(await bridge.call("subscribe", { after: 0 }))).toMatchObject({ replayed: 0 });
         const replay = bridge.frames.filter((frame) => frame.method === "deliver").map((frame) => frame.params as Delivery);
-        expect(replay.map((d) => [d.endpoint, d.message.id])).toEqual([["desk/lead", plain.id]]);
+        expect(replay).toEqual([]);
         expect(drops).toEqual([{ endpoint: address, detail: { deliveries: 2, reason: "reclaim" } }]);
         expect(await mailDrops(sender)).toEqual(drops);
       } finally {
@@ -235,7 +233,7 @@ for (const name of targetNames) {
     }, 20000);
 
     for (const takeover of ["bridge", "direct claim"] as const) {
-      test(`a replacement ${takeover} receives only ordinary mail sent after revocation`, async () => {
+      test(`a replacement ${takeover} receives no objectives mail sent after revocation`, async () => {
         const world = worldForTest();
         try {
           const owner = await world.device("m");
@@ -260,22 +258,22 @@ for (const name of targetNames) {
             const item = await assign();
             expect((await client.ask(item.id, "Private question")).message).toBeString();
           }
-          const plain = result(await sender.call("send", { to: "desk/lead", body: "ordinary" })) as { id: string };
-          expect(result(await sender.call("snapshot"))).toMatchObject({ unread: { [address]: prior ? 1 : 3 } });
+          const { unread } = result(await sender.call("snapshot")) as { unread: Record<string, number> };
+          expect(unread[address] ?? 0).toBe(prior ? 0 : 2);
           expect(await mailDrops(sender)).toEqual(prior ? drops : []);
 
           if (takeover === "bridge") {
             const { socket } = await world.session(owner, hello);
             expect(await mailDrops(sender)).toEqual(drops);
             result(await socket.call("mirror", mirror));
-            expect(result(await socket.call("subscribe", { after: 0 }))).toMatchObject({ replayed: 1 });
+            expect(result(await socket.call("subscribe", { after: 0 }))).toMatchObject({ replayed: 0 });
             const replay = socket.frames.filter((frame) => frame.method === "deliver").map((frame) => frame.params as Delivery);
-            expect(replay.map((d) => [d.endpoint, d.message.id])).toEqual([["desk/lead", plain.id]]);
+            expect(replay).toEqual([]);
           } else {
             const { socket } = await world.session(owner, claim);
             expect(result(await socket.call("whoami"))).toMatchObject({ address });
             const { messages } = result(await socket.call("inbox")) as { messages: Mail[] };
-            expect(messages.map((m) => m.id)).toEqual([plain.id]);
+            expect(messages).toEqual([]);
           }
           expect(await mailDrops(sender)).toEqual(drops);
         } finally {
@@ -317,16 +315,15 @@ for (const name of targetNames) {
           result(await bridge.call("mirror", { endpoints: [agent("lead")], full: true }));
           const { client, socket: sender } = await world.session(owner, { machine: "source", human: true, tty: true });
           const { item, address } = await assignAndAsk(world, client);
-          const plain = result(await sender.call("send", { to: "desk/lead", body: "ordinary" })) as { id: string };
-          expect(result(await sender.call("snapshot"))).toMatchObject({ unread: { [address]: 3 } });
+          expect(result(await sender.call("snapshot"))).toMatchObject({ unread: { [address]: 2 } });
           await world.membership(member, null);
           await client.get(item.id);
           const drops = await mailDrops(sender);
           await world.membership(member, "member");
           await client.get(item.id);
-          expect(result(await bridge.call("subscribe", { after: 0 }))).toMatchObject({ replayed: 1 });
+          expect(result(await bridge.call("subscribe", { after: 0 }))).toMatchObject({ replayed: 0 });
           const replay = bridge.frames.filter((frame) => frame.method === "deliver").map((frame) => (frame.params as Delivery).message.id);
-          expect(replay).toEqual([plain.id]);
+          expect(replay).toEqual([]);
           expect(drops).toEqual([{ endpoint: address, detail: { deliveries: 2, reason: "member_ended" } }]);
           expect(await mailDrops(sender)).toEqual(drops);
         } finally {

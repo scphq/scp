@@ -458,6 +458,24 @@ export class FederatedCore extends RelayCore {
     return this.memberRole("mb_0") === "owner" ? "mb_0" : null
   }
 
+  objectiveHolder(endpoint: string) {
+    const machine = this.machineOf(endpoint)
+    const binding = machine ? one<{ grant_binding: string | null }>(this.sql, "SELECT grant_binding FROM machines WHERE name = ?", machine) : null
+    return { endpoint, member: this.objController(endpoint), binding: binding?.grant_binding ?? null }
+  }
+
+  /** A held address must still name the same endpoint and controller. */
+  checkObjectiveHolder(address: unknown, prior: ReturnType<FederatedCore["objectiveHolder"]> | undefined, target?: string): boolean {
+    const endpoint = prior?.endpoint ?? target ?? this.resolve(address).id
+    if (prior && this.objEndpointLive(endpoint) && this.addressOf(endpoint) === address) {
+      const current = this.objectiveHolder(endpoint)
+      const sameBinding = !!prior.binding && prior.binding === current.binding
+      if (prior.member && current.member ? prior.member === current.member : sameBinding) return true
+    }
+    this.audit("objectives_mail_dropped", endpoint, null, { deliveries: 1, reason: "carry" })
+    return false
+  }
+
   protected override objController(id: string): string | null {
     if (!this.objHub) return super.objController(id)
     if (id.startsWith("mb_")) return this.memberRow(id) ? id : null

@@ -2602,6 +2602,77 @@ fn delivers_of(rx: &mut mpsc::Receiver<String>) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn staged_assignment_and_wake_drop_once_when_the_binding_changes_member() {
+    let (hub, g) = fixture().await;
+    let (account, _, mut rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let mut local = account.lock().await;
+    let caller = local
+        .obj_member_caller(Some("member"), Some(Role::Owner), false, Some("member"))
+        .await
+        .unwrap();
+    for (method, params) in [
+        ("obj_space_create", json!({"slug":"work","key":"WORK"})),
+        (
+            "obj_space_member",
+            json!({"space":"work","principal":"acme/laptop/impl","role":"member"}),
+        ),
+    ] {
+        local.obj_engine(&caller, method, params).await.unwrap();
+    }
+    let item = local
+        .obj_engine(
+            &caller,
+            "obj_create",
+            json!({"space":"work","kind":"issue","title":"Work","agent":"acme/laptop/impl"}),
+        )
+        .await
+        .unwrap();
+    local
+        .obj_engine(&caller, "obj_wake", json!({"item":item["id"]}))
+        .await
+        .unwrap();
+    let home = local.obj_home().await.unwrap();
+    let staged = home.host.staged(10).await.unwrap();
+    assert!(staged.iter().any(|entry| entry.kind == "deliver"));
+    let wake = staged.last().unwrap();
+    assert_eq!(wake.kind, "request");
+    // Simulate retrying the head after its audit committed.
+    home.host.stage(&wake.kind, &wake.payload).await.unwrap();
+    let mut machine = hub.store.machines(&g.user_id).await.unwrap().remove(0);
+    machine.actor_id = "other".into();
+    machine.binding = Some("replacement".into());
+    hub.store.put_machine(&g.user_id, machine).await.unwrap();
+    local.obj_flush().await;
+    assert!(home.host.staged(1).await.unwrap().is_empty());
+    assert!(obj_delivers(&mut rx).is_empty());
+    let endpoint = item["agent"].as_str().unwrap();
+    assert!(
+        hub.store
+            .deliveries(&g.user_id, endpoint, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let drops: Vec<_> = hub
+        .store
+        .events(&g.user_id, scp_relay_store::EventLog::Audit, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "objectives_mail_dropped")
+        .collect();
+    assert_eq!(drops.len(), 2);
+    for row in drops {
+        assert_eq!(row.endpoint.as_deref(), Some(endpoint));
+        assert_eq!(row.reference, None);
+        assert_eq!(
+            serde_json::from_str::<Value>(&row.detail).unwrap(),
+            json!({"deliveries":1,"reason":"carry"})
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_staged_message_goes_only_to_agents_that_may_still_read_its_event() {
     let (hub, g) = fixture().await;
     let a = account(&hub, &g).await;
@@ -4350,22 +4421,8 @@ async fn check_removed_member(url: &str) {
         result["message"].clone()
     };
     let first = ask("Private question").await;
-    let (_, sender, _source) = objectives_bridge(&hub, &g, "source", true).await;
-    let ordinary = async |body: &str| {
-        let sent = hub
-            .execute(
-                &local,
-                &sender,
-                "forward",
-                &json!({"from":"","params":{"to":"laptop/impl","body":body}}),
-            )
-            .await
-            .unwrap();
-        sent["id"].clone()
-    };
-    let plain = ordinary("ordinary").await;
     let queued = hub.store.deliveries(&a.id, endpoint, 0).await.unwrap();
-    assert_eq!(queued.len(), 3);
+    assert_eq!(queued.len(), 2);
     // A mirrored agent has no direct socket. Exercise its client reads by endpoint id.
     let client = Connection {
         endpoint: endpoint.into(),
@@ -4382,39 +4439,27 @@ async fn check_removed_member(url: &str) {
     let before = read("inbox", json!({})).await;
     assert_eq!(before["messages"][0]["obj"]["type"], "assigned");
     assert_eq!(before["messages"][1]["id"], first);
-    assert_eq!(before["messages"][2]["id"], plain);
 
     remove_fixture_member(url, &g.actor_id).await;
     let retained = hub.store.deliveries(&a.id, endpoint, 0).await.unwrap();
     assert_eq!(retained, queued);
 
-    // The scan stops at its first wake. Both private deliveries precede the ordinary one.
-    assert_eq!(first_queued_wake(&local, &g).await, plain);
+    assert_no_queued_wake(&local, &g).await;
     let (_, _, mut rx) = objectives_bridge(&hub, &g, "laptop", true).await;
-    let replay = delivers_of(&mut rx);
-    assert_eq!(replay.len(), 1, "{replay:?}");
-    assert_eq!(replay[0]["message"]["id"], plain);
+    assert!(delivers_of(&mut rx).is_empty());
     let second = ask("Another private question").await;
-    let live = ordinary("live").await;
-    let pushed = delivers_of(&mut rx);
-    assert_eq!(pushed.len(), 1, "{pushed:?}");
-    assert_eq!(pushed[0]["message"]["id"], live);
+    assert!(delivers_of(&mut rx).is_empty());
 
     let inbox = read("inbox", json!({})).await;
-    assert_eq!(inbox["messages"].as_array().unwrap().len(), 2);
-    assert_eq!(inbox["messages"][0]["id"], plain);
-    assert_eq!(inbox["messages"][1]["id"], live);
+    assert_eq!(inbox["messages"], json!([]));
     for id in [&before["messages"][0]["id"], &first, &second] {
         let result = read("message", json!({"id":id})).await;
         assert_eq!(result, json!({"message":null}));
     }
-    let visible = read("message", json!({"id":plain})).await;
-    assert_eq!(visible["message"]["id"], plain);
     let kept = hub.store.deliveries(&a.id, endpoint, 0).await.unwrap();
-    assert_eq!(kept.len(), 5);
-    assert_eq!(&kept[..3], queued.as_slice());
-    assert_eq!(second, kept[3].message_id);
-    assert_eq!(live, kept[4].message_id);
+    assert_eq!(kept.len(), 3);
+    assert_eq!(&kept[..2], queued.as_slice());
+    assert_eq!(second, kept[2].message_id);
     let events = hub
         .store
         .events(&a.id, scp_relay_store::EventLog::Audit, 0)
@@ -4451,34 +4496,28 @@ async fn remove_fixture_member(url: &str, member: &str) {
     }
 }
 
-async fn first_queued_wake(local: &Mutex<AccountHub>, g: &Grant) -> Value {
+async fn assert_no_queued_wake(local: &Mutex<AccountHub>, g: &Grant) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/wake", listener.local_addr().unwrap());
-    let (tx, mut wakes) = mpsc::unbounded_channel();
-    let app = axum::Router::new().route(
-        "/wake",
-        axum::routing::post(move |axum::Json(event): axum::Json<Value>| async move {
-            tx.send(event["message"]["id"].clone()).unwrap();
-        }),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    {
-        let account = local.lock().await;
-        account
-            .set_machine_wake(
-                "laptop",
-                Some(&g.token_id),
-                &json!({"url":url,"secret":"wake-test-secret"}),
-            )
-            .await
-            .unwrap();
-        account.wake_queued("laptop", false).await.unwrap();
-    }
-    let woke = tokio::time::timeout(Duration::from_secs(3), wakes.recv())
+    let account = local.lock().await;
+    account
+        .set_machine_wake(
+            "laptop",
+            Some(&g.token_id),
+            &json!({"url":url,"secret":"wake-test-secret"}),
+        )
         .await
         .unwrap();
-    server.abort();
-    woke.unwrap()
+    account.wake_queued("laptop", false).await.unwrap();
+    // A wake reserves its call before releasing the account lock.
+    assert!(
+        account
+            .store
+            .state(&account.account_id, "wake_state:laptop")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

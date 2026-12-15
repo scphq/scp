@@ -210,7 +210,8 @@ pub fn mirror_holder(fields: &serde_json::Value) -> Option<&str> {
 pub fn claim_changed(claim: Option<&str>, bridge: Option<&str>) -> bool {
     !same_controller(claim, bridge, bridge.is_some())
 }
-fn same_controller(claim: Option<&str>, member: Option<&str>, same_binding: bool) -> bool {
+/// Unknown members can share objectives mail only on the same live binding.
+pub fn same_controller(claim: Option<&str>, member: Option<&str>, same_binding: bool) -> bool {
     let known = |id: &&str| !id.is_empty() && *id != "0";
     claim
         .filter(known)
