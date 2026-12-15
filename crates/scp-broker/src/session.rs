@@ -299,7 +299,8 @@ impl Core {
                 &[SqlValue::Text(endpoint.into())],
             )
             .await?;
-        self.turn_runs(endpoint, hook.transient.then(now_ms)).await?;
+        self.turn_runs(endpoint, hook.transient.then(now_ms))
+            .await?;
         self.settle(endpoint).await?;
         self.state.wake(endpoint);
         let row = self.must_endpoint(endpoint).await?;
@@ -1565,7 +1566,10 @@ impl Core {
         }
         if own && agent.is_none() && kind == "stop" {
             self.store
-                .all("UPDATE endpoints SET hook_turn = NULL WHERE id = ?", &[sv(id)])
+                .all(
+                    "UPDATE endpoints SET hook_turn = NULL WHERE id = ?",
+                    &[sv(id)],
+                )
                 .await?;
         }
         if own
