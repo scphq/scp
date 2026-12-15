@@ -1625,6 +1625,65 @@
       "quotes": false
     }
   ],
+  "notes": {
+    "row": {
+      "id": "ep_local/a",
+      "address": "local/a",
+      "kind": "agent",
+      "harness": "codex",
+      "cwd": null,
+      "labels": {},
+      "title": null,
+      "presence": "online",
+      "status": null,
+      "parent": null,
+      "wake": null,
+      "hook_note": "no_hook_reported",
+      "delivery_note": "no_push"
+    },
+    "snapshot": {
+      "endpoints": [
+        {
+          "id": "ep_local/a",
+          "address": "local/a",
+          "kind": "agent",
+          "harness": "codex",
+          "cwd": null,
+          "labels": {},
+          "title": null,
+          "presence": "online",
+          "status": null,
+          "parent": null,
+          "wake": null,
+          "hook_note": "no_hook_reported"
+        }
+      ],
+      "activity": []
+    },
+    "endpoints": [
+      "ADDRESS      TITLE  PRESENCE                         WAKE  STATUS  LABELS  CWD",
+      "laptop",
+      "  codex",
+      "    local/a         online (no swarm hook reported)  turn  -",
+      "  local/a: no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+    ],
+    "tree": [
+      "ADDRESS  SCOPE  TITLE  PRESENCE                         WAKE  STATUS  LABELS  CWD",
+      "local/a  open          online (no swarm hook reported)  turn  -",
+      "  local/a: no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+    ],
+    "status": [
+      "",
+      "agents: 1 online, 0 idle, 0 offline",
+      "  codex: 1 no status",
+      "",
+      "no swarm hook reported:",
+      "  local/a",
+      "Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).",
+      "  local/a: no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+    ],
+    "relay_list": "local/a  codex  online  no swarm hook reported  no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+  },
   "events": [
     {
       "event": {

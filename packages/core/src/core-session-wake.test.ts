@@ -2981,6 +2981,25 @@ test("only codex shows a missing hook, independently of wake and restart grace",
   }
 })
 
+test("a missing hook and no push can coincide on list, while snapshot keeps only the hook note", () => {
+  const { core } = setup()
+  const claim = { handle: "a", harness: "codex", process: processKey, session }
+  const { id } = core.claim(claim).endpoint
+  const live = new Map<string, SessionPresence>()
+  const view = () => core.list({}, live).find((e) => e.id === id)!
+  core.firstToolCall(id)
+  expect(view()).not.toHaveProperty("delivery_note")
+  core.claim(claim, { transient: true })
+  core.disconnect(id)
+  expect(view()).toMatchObject({ hook_note: "no_hook_reported", delivery_note: "no_push" })
+  const seen = core.snapshot({}, live).endpoints.find((e) => e.id === id)!
+  expect(seen.hook_note).toBe("no_hook_reported")
+  expect(seen).not.toHaveProperty("delivery_note")
+  core.event(id, { kind: "stop" }, { transient: true, process: processKey })
+  expect(view()).not.toHaveProperty("hook_note")
+  expect(view().delivery_note).toBe("no_push")
+})
+
 test("only accepted primary transient reports clear the mark, and a new process starts afresh", () => {
   const { core, row, clock } = setup()
   const claim = { ...hook, harness: "codex", harness_session: "one" }
