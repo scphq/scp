@@ -1,5 +1,22 @@
 # @scp-dev/relay
 
+## 0.10.1
+
+### Patch Changes
+
+- Updated dependencies [1db5425]
+- Updated dependencies [853c9b1]
+- Updated dependencies [0e5c0b4]
+- Updated dependencies [8db76a9]
+- Updated dependencies [f484b46]
+- Updated dependencies [426810e]
+- Updated dependencies [62aa932]
+- Updated dependencies [52f8ffe]
+- Updated dependencies [72fa1a5]
+- Updated dependencies [6e632de]
+  - @scp-dev/core@0.26.1
+  - @scp-dev/hub@0.20.1
+
 ## 0.10.0
 
 ### Minor Changes
