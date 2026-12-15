@@ -199,6 +199,13 @@ pub struct Endpoint {
     pub created_at: i64,
     pub fields: String,
 }
+/// The holder prefix of a mirror incarnation survives changes to the scope epoch.
+pub fn mirror_holder(fields: &serde_json::Value) -> Option<&str> {
+    fields["incarnation"]
+        .as_str()?
+        .split_once('.')
+        .map(|(h, _)| h)
+}
 /// Only two known members can establish a change of controller.
 pub fn claim_changed(claim: Option<&str>, bridge: Option<&str>) -> bool {
     let known = |id: &&str| !id.is_empty() && *id != "0";
@@ -206,6 +213,18 @@ pub fn claim_changed(claim: Option<&str>, bridge: Option<&str>) -> bool {
         .filter(known)
         .zip(bridge.filter(known))
         .is_some_and(|(before, after)| before != after)
+}
+/// A missing bridge binding or a changed controller prevents adoption of objectives mail.
+pub fn bridge_must_drop_objective_mail(claim: Option<&str>, bridge: Option<&str>) -> bool {
+    bridge.is_none() || claim_changed(claim, bridge)
+}
+/// Unknown members can share objectives mail only on the same live binding.
+pub fn same_controller(claim: Option<&str>, member: Option<&str>, same_binding: bool) -> bool {
+    let known = |id: &&str| !id.is_empty() && *id != "0";
+    claim
+        .filter(known)
+        .zip(member.filter(known))
+        .map_or(same_binding, |(before, after)| before == after)
 }
 /// A stored message. `envelope` is complete JSON text including body/attachments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -300,6 +319,20 @@ pub struct HoldRelease {
     pub result: serde_json::Value,
 }
 
+/// Holder evidence for a release. Presence and other activity are irrelevant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectiveRecipient {
+    pub endpoint: String,
+    /// Machine and handle, absent if the endpoint is gone.
+    pub address: Option<(String, String)>,
+    /// The binding with last_seen cleared.
+    pub binding: Option<Machine>,
+    /// Binding member, unknown on a direct claim without a matching recorded member.
+    pub member: Option<String>,
+    /// Latest creation, revocation or recorded holder change for legacy sends.
+    pub changed_at: Option<i64>,
+}
+
 /// Clear a bridge's topics flag. Drop unread topic mail and subscriptions if
 /// the flag was true or the binding checked in `require_bindings` was a client.
 /// Append the event with the machine and counts only if any rows were dropped.
@@ -310,7 +343,8 @@ pub struct TopicMailDrop {
     pub event: (EventLog, Event),
 }
 
-/// One atomic account-state update. Endpoint removals also discard their deliveries.
+/// One atomic account-state update. A change of holder discards objectives deliveries
+/// and audits the count. Endpoint removals discard all deliveries without this audit.
 #[derive(Debug, Clone, Default)]
 pub struct HubWrite {
     /// Machines that must still be bound, each to this credential when one is given;
@@ -341,7 +375,8 @@ pub struct HubWrite {
     pub claim_members: Vec<(String, String)>,
     /// Endpoint ids to delete together with all their deliveries.
     pub remove_endpoints: Vec<String>,
-    /// Delete every delivery for these endpoints without deleting their rows.
+    /// Delete every delivery for these endpoints. A mirror holder change also clears
+    /// the inbox and records a mirror_reset even when omitted here.
     pub clear_inboxes: Vec<String>,
     /// Delete the unacknowledged deliveries of these endpoints, then each of their
     /// messages that is no request, has no delivery left and no reply. Acknowledged
@@ -354,6 +389,9 @@ pub struct HubWrite {
     pub machines: Vec<Machine>,
     /// Bindings to delete together with their tombstones and wake state.
     pub remove_machines: Vec<String>,
+    /// Time of a holder change for audit and sends stored without a recipient snapshot.
+    /// Defaults to the affected row's last_seen or created_at. Never gates cleanup.
+    pub holder_at: Option<i64>,
     /// Tombstones to upsert after binding changes.
     pub tombstones: Vec<Tombstone>,
     /// Delivery states to update, preserving their identity.
@@ -401,6 +439,9 @@ pub struct HubWrite {
     pub judge_fingerprint: Option<String>,
     /// Release only a still held, unexpired message, or roll back the entire write.
     pub release: Option<Box<HoldRelease>>,
+    /// Require the same holder evidence under the account lock. A refused release
+    /// commits a carry drop and its retry result with the sender's status message.
+    pub require_objective_recipient: Option<Box<ObjectiveRecipient>>,
 }
 
 /// The relay rows used to authorize one bridge grant, including cross-machine ancestors.
@@ -447,7 +488,8 @@ pub trait GrantStore: Send + Sync {
 ///
 /// # Hub machines and endpoints
 /// All keys are account-local. Machine binding also clears its tombstone and idle
-/// state. Endpoint JSON is opaque to the backend and round-trips unchanged.
+/// state. Endpoint JSON round-trips unchanged. Holder checks inspect `auth` and
+/// `incarnation` before replacing a row.
 ///
 /// # Hub messages and deliveries
 /// Message insertion, delivery allocation and idempotency insertion commit as a
@@ -462,6 +504,16 @@ pub trait RelayStore: Send + Sync + 'static {
     /// Only stores with a cross-process authority guard can serve bridge grants.
     fn grant_store(&self) -> Option<&dyn GrantStore> {
         None
+    }
+
+    /// Opt in only if every holder change atomically drops and audits stale objectives
+    /// deliveries, including release after revocation and rebinding. This also covers
+    /// the backlog retained while the relay withheld tagged mail at delivery and replay.
+    /// For legacy sends, retain the latest change time in milliseconds in hub state
+    /// under `obj_holder:<endpoint>` or `obj_binding:<machine>` even with no deliveries,
+    /// unless the machine creation time or revocation tombstone already records it.
+    fn supports_objective_mail(&self) -> bool {
+        false
     }
 
     // Host accounts and members.
@@ -564,11 +616,10 @@ pub trait RelayStore: Send + Sync + 'static {
     async fn credential_by_id(&self, id: &str, now: i64) -> Result<CredentialLookup>;
     /// Set last_used_at to now only when it advances; missing id is NotFound.
     async fn touch_credential(&self, id: &str, now: i64) -> Result<()>;
-    /// Revoke once at now. Return false for missing or already revoked ids.
     /// Machines still bound to a revoked credential, with their account id, at most 500.
     async fn revoked_bindings(&self) -> Result<Vec<(String, Machine)>>;
     /// Remove a binding only while `token` still holds it, creating its tombstone and
-    /// dropping its wake registration in the same transaction; false when the machine is
+    /// dropping its wake registration and objectives deliveries atomically. False when it is
     /// gone or another credential holds it.
     async fn release_machine(
         &self,
@@ -577,6 +628,8 @@ pub trait RelayStore: Send + Sync + 'static {
         token: &str,
         tombstone: Tombstone,
     ) -> Result<bool>;
+    /// Revoke once at now. Return false for missing or already revoked ids.
+    /// The hub releases affected machines in a separate transaction.
     async fn revoke_credential(&self, id: &str, now: i64) -> Result<bool>;
     // Host device login.
     /// Delete expired or redeemed device codes; a denied code stays until it
@@ -643,7 +696,7 @@ pub trait RelayStore: Send + Sync + 'static {
         machine: &str,
         handles: &[String],
     ) -> Result<Vec<Endpoint>>;
-    /// Delete an endpoint, returning false when absent.
+    /// Delete an endpoint row only, returning false when absent. Reuse of the id clears objectives mail.
     async fn remove_endpoint(&self, account_id: &str, id: &str) -> Result<bool>;
     /// Apply every supplied change in one transaction, scoped to this account.
     /// Missing removals are no-ops. Invalid JSON or a conflict rolls back all
@@ -882,6 +935,15 @@ pub trait RelayStore: Send + Sync + 'static {
     /// and any deliveries. By default the relay refuses releases before delivery.
     fn atomic_hold_release(&self) -> bool {
         false
+    }
+    /// Override only if hub_write and route_message check require_objective_recipient
+    /// and honor a refused HoldRelease atomically. Otherwise withhold objectives releases.
+    async fn objective_recipient(
+        &self,
+        _account_id: &str,
+        _endpoint: &str,
+    ) -> Result<ObjectiveRecipient> {
+        Err(StoreError::Backend("objectives release unavailable".into()))
     }
     /// Insert a hold; a repeated id is a conflict.
     async fn put_hold(&self, account_id: &str, hold: Hold) -> Result<()>;

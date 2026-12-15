@@ -7,7 +7,9 @@ use scp_core::judge::{
 };
 use scp_core::protocol::LIMITS;
 use scp_core::scrub::{find_secret, strip_control};
-use scp_relay_store::{Account, Event, EventLog, Hold, HoldRelease, RelayStore, StoreError};
+use scp_relay_store::{
+    Account, Event, EventLog, Hold, HoldRelease, ObjectiveRecipient, RelayStore, StoreError,
+};
 use validation::server_fields;
 
 const KEY_ENVS: [&str; 2] = ["JUDGE_API_KEY", "OPENROUTER_API_KEY"];
@@ -176,6 +178,15 @@ fn topic_of(p: &Value) -> Option<&str> {
         .map(str::trim)
         .filter(|to| scp_core::topic::is_topic(to))
 }
+// A thread can require a holder check, but cannot confer a trusted objectives tag.
+fn legacy_objective_hold(p: &Value) -> bool {
+    if !p["to"].is_string() || topic_of(p).is_some() {
+        return false;
+    }
+    let thread = string(p, "thread");
+    (p["kind"] == "request" && thread.starts_with("obj:"))
+        || (p.get("kind").is_none() && thread.starts_with("chat:"))
+}
 fn detail(verdict: &Verdict, body: &str, to: &[String]) -> Value {
     let mut detail = json!({"side":"local","boundary":BOUNDARY,"prompt_version":verdict.prompt_version,"categories":verdict.categories,"sha256":hash(body),"verdict":verdict.verdict,"source":verdict.source,"reason":verdict.reason,"to":to});
     if let Some(model) = &verdict.model {
@@ -309,6 +320,7 @@ pub(super) struct Release {
     hold: Hold,
     fingerprint: String,
     detail: Value,
+    recipient: Option<Box<ObjectiveRecipient>>,
 }
 
 impl Connection {
@@ -334,15 +346,22 @@ impl Connection {
             return Err(no_hold(&hold.id));
         }
         hold.resolved_at = Some(now);
-        if let Some(redacted) = release.detail.get("redacted") {
-            result["redacted"] = redacted.clone();
+        changes.require_objective_recipient = release.recipient.clone();
+        if let Some(recipient) = &release.recipient
+            && hold.state == "refused"
+        {
+            changes.events.push(obj::carry_drop(&recipient.endpoint));
+        } else {
+            if let Some(redacted) = release.detail.get("redacted") {
+                result["redacted"] = redacted.clone();
+            }
+            changes.events.push(super::audit(
+                "judge_override",
+                Some(&hold.from_ep),
+                Some(&hold.id),
+                release.detail.clone(),
+            ));
         }
-        changes.events.push(super::audit(
-            "judge_override",
-            Some(&hold.from_ep),
-            Some(&hold.id),
-            release.detail.clone(),
-        ));
         changes.release = Some(Box::new(HoldRelease {
             hold,
             fingerprint: release.fingerprint.clone(),
@@ -410,7 +429,7 @@ impl AccountHub {
         }
     }
 
-    async fn judge_notice(&self, endpoint: &str, text: &str) {
+    pub(super) async fn judge_notice(&self, endpoint: &str, text: &str) {
         let Ok(rows) = self.endpoints().await else {
             tracing::warn!("hold notice recipient unavailable");
             return;
@@ -474,6 +493,11 @@ impl AccountHub {
             Some(key) => self.judge_seen(from, key, p).await.transpose(),
             None => None,
         };
+        if let Some(Ok(result)) = &seen
+            && result["objectives_mail_dropped"] == true
+        {
+            return Err(obj::recipient_changed());
+        }
         if seen.is_none() && !self.judging().await? {
             return self.send_message(c, from, p, floor, false).await;
         }
@@ -643,6 +667,11 @@ impl AccountHub {
             .map_err(|_| Error::new("unavailable", "the hold could not be stored"))?;
         record["boundary"] = json!(BOUNDARY);
         record["to"] = json!(to);
+        let mut origin = json!({"tty":c.tty,"machine":c.machine});
+        if let Some(holder) = &c.obj_holder {
+            origin["obj_holder"] = json!(holder);
+            origin["obj_tag"] = json!(c.obj_tag);
+        }
         self.store
             .put_hold(
                 &self.account_id,
@@ -651,7 +680,7 @@ impl AccountHub {
                     from_ep: from.into(),
                     client_id: stored["client_id"].as_str().map(str::to_owned),
                     params: stored.to_string(),
-                    origin: json!({"tty":c.tty,"machine":c.machine}).to_string(),
+                    origin: origin.to_string(),
                     verdict: record.to_string(),
                     created_at: now,
                     expires_at: now + ttl * 1000,
@@ -783,21 +812,70 @@ impl AccountHub {
             detail["redacted"] = json!({"n":applied.n,"kinds":applied.kinds});
         }
         let origin = parsed(&hold.origin)?;
+        let machine = string(&origin, "machine");
         let from = hold.from_ep.clone();
-        let ask = self.obj_held(id).await;
+        let kept = self.obj_held(id).await?;
+        let recorded =
+            kept.is_some() || origin.get("obj_holder").is_some() || origin.get("obj_tag").is_some();
+        let (recipient, obj_holder) = if recorded || legacy_objective_hold(&sent) {
+            let (expected, holder) = self
+                .obj_release_recipient(
+                    &sent["to"],
+                    &origin,
+                    kept.as_ref(),
+                    hold.created_at,
+                    (!recorded).then_some(machine),
+                )
+                .await?;
+            (Some(Box::new(expected)), holder)
+        } else {
+            (None, None)
+        };
+        let dropped = recipient.is_some() && obj_holder.is_none();
+        let state = if dropped { "refused" } else { "released" };
         let conn = Connection {
-            machine: string(&origin, "machine").into(),
+            machine: machine.into(),
             tty: origin["tty"] == true,
-            obj_tag: ask
+            obj_holder,
+            obj_tag: kept
                 .as_ref()
-                .map(|kept| (kept["via"].clone(), kept["obj"].clone())),
+                .map(|kept| (kept["via"].clone(), kept["obj"].clone()))
+                .or_else(|| serde_json::from_value(origin["obj_tag"].clone()).ok()),
             release: Some(Box::new(Release {
-                hold: Self::resolved_hold(hold, "released", Some(by))?,
+                hold: Self::resolved_hold(hold, state, Some(by))?,
                 fingerprint: fingerprint(&params),
                 detail,
+                recipient,
             })),
             ..Connection::default()
         };
+        if dropped {
+            let rows = self.endpoints().await?;
+            let mut changes = HubWrite::default();
+            conn.stage_judgment(&mut changes, &mut json!({"objectives_mail_dropped":true}))?;
+            if let Some(sender) = rows.iter().find(|e| e.id == from) {
+                changes.require_endpoints.push((
+                    sender.id.clone(),
+                    sender.machine.clone(),
+                    sender.handle.clone(),
+                ));
+                let notice = format!(
+                    "relay: your message held for review as {id} was not delivered because the objectives recipient changed"
+                );
+                if let Err(error) = self
+                    .post_notice(Some(sender), false, &notice, changes)
+                    .await
+                {
+                    self.reviewable(id).await?;
+                    return Err(error);
+                }
+            } else {
+                let write = self.store.hub_write(&self.account_id, changes).await;
+                self.release_write(&conn, write, Error::from).await?;
+            }
+            self.obj_hold_refused(id).await;
+            return Err(obj::recipient_changed());
+        }
         let mut result = self.send_message(&conn, &from, &sent, 0, false).await?;
         if result["duplicate"] == true {
             // An earlier delivery already committed, so the send skipped route_message.
@@ -806,8 +884,8 @@ impl AccountHub {
             let write = self.store.hub_write(&self.account_id, changes).await;
             self.release_write(&conn, write, Error::from).await?;
         }
-        if let Some(ask) = &ask {
-            self.obj_held_sent(id, ask, string(&result, "id")).await;
+        if let Some(kept) = &kept {
+            self.obj_held_sent(id, kept, string(&result, "id")).await;
         }
         let notice = format!(
             "relay: your message held for review as {id} was released by your human{} and delivered as {}",

@@ -53,7 +53,8 @@ impl Core {
         crate::store::schema::migrate(store.as_ref(), now_ms()).await?;
         store
             .all(
-                "UPDATE judge_holds SET state = 'held' WHERE state = 'releasing'",
+                "UPDATE judge_holds SET state = 'held', claim = NULL
+                 WHERE state = 'releasing' AND claim IS NOT NULL",
                 &[],
             )
             .await?;

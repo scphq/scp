@@ -170,13 +170,16 @@ impl AccountHub {
         let reference = p["id"]
             .as_str()
             .ok_or_else(|| invalid("id is a message id"))?;
-        if let Some(found) = self.delivered(e, reference).await? {
-            return Ok(json!({"message":found}));
+        let mut message = match self.delivered(e, reference).await? {
+            Some(found) => found,
+            None if p["member"] == true => self.thread_message(e, reference).await?,
+            None => Value::Null,
+        };
+        let mut access = obj::MailAccess::default();
+        if !access.can_receive(self, &e.id, &message).await? {
+            message = Value::Null;
         }
-        if p["member"] != true {
-            return Ok(json!({"message":null}));
-        }
-        Ok(json!({"message":self.thread_message(e, reference).await?}))
+        Ok(json!({"message":message}))
     }
 
     async fn delivered(&self, e: &Endpoint, reference: &str) -> Result<Option<Value>> {

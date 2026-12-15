@@ -453,6 +453,15 @@ impl AccountHub {
             result["warnings"] = json!(warnings);
         }
         let mut changes = HubWrite::default();
+        if let Some(holder) = &c.obj_holder {
+            let [to] = recipients.as_slice() else {
+                return Err(invalid("expected one objectives recipient"));
+            };
+            if to.id != holder.endpoint {
+                return Err(Error::new("not_found", "the objectives recipient changed"));
+            }
+            holder.guard(to, &mut changes);
+        }
         if !notice {
             for e in &recipients {
                 changes.pairs.push((
@@ -571,13 +580,32 @@ impl AccountHub {
                 .floor()
                 .clamp(1.0, 100.0) as usize,
         };
-        let deliveries = self
-            .store
-            .open_deliveries(&self.account_id, &c.endpoint, after, crate::now_ms(), limit)
-            .await?;
+        let mut access = obj::MailAccess::default();
+        let mut cursor = after;
         let mut messages = Vec::new();
-        for d in deliveries.iter().take(limit) {
-            messages.push(self.delivery_value(d, true).await?);
+        let rows = tokio::sync::OnceCell::new();
+        while messages.is_empty() {
+            let page = self
+                .store
+                .open_deliveries(
+                    &self.account_id,
+                    &c.endpoint,
+                    cursor,
+                    crate::now_ms(),
+                    limit,
+                )
+                .await?;
+            for d in &page {
+                cursor = d.seq;
+                let endpoints = rows.get_or_try_init(|| self.all_endpoints()).await?;
+                let message = self.delivery_with_rows(d, true, endpoints).await?;
+                if access.can_receive(self, &c.endpoint, &message).await? {
+                    messages.push(message);
+                }
+            }
+            if page.len() < limit {
+                break;
+            }
         }
         self.received(&c.endpoint, &messages).await?;
         Ok(

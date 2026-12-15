@@ -799,7 +799,7 @@ async fn socket_pipeline(hub: &Arc<Hub>, g: &Grant, id: &str) {
     let get = |n| request(n, "obj_get", json!({"item":id}));
     // Keep every task pending while the socket consumes its first window.
     let held = local.lock().await;
-    let home = held.obj.clone().unwrap();
+    let home = held.obj.get().unwrap().clone();
     for n in 2..34 {
         socket_send(&mut client, get(n)).await;
     }
@@ -1817,7 +1817,7 @@ async fn two_agents(
         )
         .await;
     assert!(r.get("error").is_none(), "{r}");
-    let mut local = account.lock().await;
+    let local = account.lock().await;
     let home = local.obj_home().await.unwrap();
     let rows = local.all_endpoints().await.unwrap();
     home.host.refresh(rows.clone());
@@ -2066,6 +2066,44 @@ async fn a_purged_side_chat_takes_its_messages_and_deliveries_with_it() {
 }
 
 #[tokio::test]
+async fn concurrent_mail_checks_and_objectives_calls_share_one_home_after_restart() {
+    let dir = std::env::temp_dir().join(crate::random("scp-obj-mail-"));
+    let backend = ObjBackend::Sqlite(dir.clone());
+    let (hub, g) = fixture().await;
+    let restart = || {
+        Hub::new(hub.store.clone(), crate::http::Limits::default()).with_objectives(backend.clone())
+    };
+    {
+        let first = restart();
+        let local = first.account(&g).await;
+        let account = local.lock().await;
+        assert!(account.mail_context().await.unwrap().is_none());
+        account.obj_home().await.unwrap();
+    }
+    {
+        let next = restart();
+        let local = next.account(&g).await;
+        let account = local.lock().await;
+        let (a, b) = tokio::join!(account.mail_context(), account.mail_context());
+        let (a, _) = a.unwrap().unwrap();
+        let (b, _) = b.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &account.obj_home().await.unwrap()));
+    }
+    {
+        let next = restart();
+        let local = next.account(&g).await;
+        let (home, _) = local.lock().await.mail_context().await.unwrap().unwrap();
+        let weak = Arc::downgrade(&home);
+        drop(home);
+        next.accounts.lock().await.remove(&g.user_id);
+        drop(local);
+        assert!(weak.upgrade().is_none());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn after_a_restart_maintenance_opens_the_objectives_of_every_account_that_keeps_them() {
     let dir = std::env::temp_dir().join(&crate::random("scp-obj-restart-")[..40]);
     std::fs::create_dir_all(&dir).unwrap();
@@ -2088,7 +2126,7 @@ async fn after_a_restart_maintenance_opens_the_objectives_of_every_account_that_
     let restarted = Hub::new(store, crate::http::Limits::default()).with_objectives(backend);
     restarted.maintain_once(None).await;
     let loaded = restarted.accounts.lock().await.get(&a.id).cloned().unwrap();
-    assert!(loaded.lock().await.obj.is_some());
+    assert!(loaded.lock().await.obj.initialized());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2163,7 +2201,7 @@ async fn check_upkeep_on_error(
         .lock()
         .await
         .obj
-        .as_ref()
+        .get()
         .unwrap()
         .host
         .skew
@@ -2563,6 +2601,596 @@ fn delivers_of(rx: &mut mpsc::Receiver<String>) -> Vec<Value> {
     out
 }
 
+async fn held_ask(
+    hub: &Hub,
+    g: &Grant,
+    legacy: bool,
+) -> (
+    Endpoint,
+    Endpoint,
+    scp_relay_store::Machine,
+    scp_relay_store::Hold,
+) {
+    let a = account(hub, g).await;
+    enlist(hub, &a, &member("next", Role::Member, false)).await;
+    let store = &hub.store;
+    let now = crate::now_ms();
+    let sender = human_row(now - 2);
+    let machine = scp_relay_store::Machine {
+        name: "desk".into(),
+        token_id: g.token_id.clone(),
+        actor_id: g.actor_id.clone(),
+        user_id: a.id.clone(),
+        binding: Some("first".into()),
+        kind: "bridge".into(),
+        created_at: now - 2,
+        last_seen: Some(now - 2),
+    };
+    let to = Endpoint {
+        id: "target".into(),
+        machine: machine.name.clone(),
+        handle: "agent".into(),
+        kind: "agent".into(),
+        token_hash: None,
+        created_at: now - 2,
+        last_seen: Some(now - 2),
+        fields: json!({"auth":"account+bridge","presence":"offline"}).to_string(),
+    };
+    let setup = HubWrite {
+        machines: vec![machine.clone()],
+        endpoints: vec![sender.clone(), to.clone()],
+        ..HubWrite::default()
+    };
+    store.hub_write(&a.id, setup).await.unwrap();
+    let local = hub.account(g).await;
+    let home = local.lock().await.obj_home().await.unwrap();
+    let ask = json!({"comment":"k1","to":to.id,"via":null,"obj":{"type":"asked","item":"item"}});
+    home.host
+        .set_state("hold:h1", Some(&ask.to_string()))
+        .await
+        .unwrap();
+    let mut params = json!({"to":"desk/agent","kind":"request","body":"question"});
+    let mut origin = json!({"machine":"","tty":true});
+    if legacy {
+        params["thread"] = json!("obj:item");
+        params["client_id"] = json!("h1");
+    } else {
+        let holder = obj_host::MailHolder::read(
+            Some(store.as_ref()),
+            &a.id,
+            &to,
+            std::slice::from_ref(&machine),
+        )
+        .await
+        .unwrap();
+        origin["obj_holder"] = json!(holder);
+        origin["obj_tag"] = json!([null, ask["obj"]]);
+        params["client_id"] = json!("c1");
+    }
+    let hold = scp_relay_store::Hold {
+        id: "h1".into(),
+        from_ep: sender.id.clone(),
+        client_id: params["client_id"].as_str().map(str::to_owned),
+        params: params.to_string(),
+        origin: origin.to_string(),
+        verdict: json!({"verdict":"hold","categories":["private"],"to":["desk/agent"]}).to_string(),
+        created_at: now - 1,
+        expires_at: now + 60_000,
+        state: "held".into(),
+        by: None,
+        resolved_at: None,
+        review: None,
+    };
+    store.put_hold(&a.id, hold.clone()).await.unwrap();
+    assert!(store.deliveries(&a.id, &to.id, 0).await.unwrap().is_empty());
+    (sender, to, machine, hold)
+}
+
+async fn rebind_ask(hub: &Hub, g: &Grant, mut machine: scp_relay_store::Machine) {
+    machine.actor_id = "next".into();
+    machine.binding = Some("replacement".into());
+    machine.last_seen = Some(crate::now_ms());
+    hub.store.put_machine(&g.user_id, machine).await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_hold_drops_after_a_store_rebind_with_an_empty_inbox() {
+    let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+    let (hub, g) = fixture_judged(&[], judge).await;
+    let a = account(&hub, &g).await;
+    let (sender, to, machine, _) = held_ask(&hub, &g, true).await;
+    rebind_ask(&hub, &g, machine).await;
+
+    let error = hub
+        .judge_release(&a, "h1", false, "owner")
+        .await
+        .unwrap_err();
+    assert_eq!(error, obj::recipient_changed().wire());
+    let hold = hub.store.hold(&a.id, "h1").await.unwrap().unwrap();
+    assert_eq!(hold.state, "refused");
+    let home = hub.account(&g).await.lock().await.obj_home().await.unwrap();
+    assert_eq!(home.host.state("hold:h1").await.unwrap(), None);
+    assert_carry_drop(&hub, &g, &sender, &to, "h1").await;
+}
+
+#[tokio::test]
+async fn ordinary_holds_check_the_bare_handle_on_the_senders_machine() {
+    for params in [
+        json!({"to":"other","body":"question","kind":"request","thread":"obj:ordinary"}),
+        json!({"to":"other","body":"turn","thread":"chat:ordinary"}),
+    ] {
+        for changed in [false, true] {
+            let judge = Arc::new(GatedJudge {
+                gate: Arc::new(tokio::sync::Semaphore::new(1)),
+                calls: AtomicUsize::new(0),
+                hold_next: AtomicBool::new(true),
+            });
+            let setup = JudgeSetup::with_client("openai/test-judge", judge);
+            let (hub, g) = fixture_judged(&[], Some(setup)).await;
+            let a = account(&hub, &g).await;
+            hub.store
+                .set_judge_enabled(&a.id, true, crate::now_ms())
+                .await
+                .unwrap();
+            let (local, _, sender, to) = two_agents(&hub, &g).await;
+            let conn = Connection {
+                machine: sender.machine.clone(),
+                ..Connection::default()
+            };
+            let held = local
+                .lock()
+                .await
+                .judged_send(&conn, &sender.id, &params, 0)
+                .await
+                .unwrap();
+            let id = held["held"]["hold_id"].as_str().unwrap();
+            let hold = hub.store.hold(&a.id, id).await.unwrap().unwrap();
+            assert_eq!(hold.state, "held");
+            if changed {
+                let key = format!("obj_holder:{}", to.id);
+                let at = (hold.created_at + 1).to_string();
+                hub.store.put_state(&a.id, &key, Some(&at)).await.unwrap();
+            }
+            let result = hub.judge_release(&a, id, false, "owner").await;
+            let retry = hub.judge_release(&a, id, false, "owner").await;
+            assert_eq!(retry.unwrap_err()["data"]["code"], "not_found");
+            let saved = hub.store.hold(&a.id, id).await.unwrap().unwrap();
+            if changed {
+                assert_eq!(result.unwrap_err(), obj::recipient_changed().wire());
+                assert_eq!(saved.state, "refused");
+                assert_carry_drop(&hub, &g, &sender, &to, id).await;
+            } else {
+                let result = result.unwrap();
+                assert_eq!(saved.state, "released");
+                let mail = hub.store.deliveries(&a.id, &to.id, 0).await.unwrap();
+                assert_eq!(mail.len(), 1);
+                assert_eq!(result["id"], mail[0].message_id);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_hold_without_a_record_checks_the_ask_recipient() {
+    legacy_hold_without_record(false).await;
+}
+
+#[tokio::test]
+async fn legacy_hold_without_a_record_checks_the_chat_recipient() {
+    legacy_hold_without_record(true).await;
+}
+
+async fn legacy_hold_without_record(chat: bool) {
+    for changed in [false, true] {
+        let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+        let (hub, g) = fixture_judged(&[], judge).await;
+        let a = account(&hub, &g).await;
+        let (sender, to, machine, mut hold) = held_ask(&hub, &g, true).await;
+        let home = hub.account(&g).await.lock().await.obj_home().await.unwrap();
+        home.host.set_state("hold:h1", None).await.unwrap();
+        if chat {
+            hold.params = json!({
+                "to":"desk/agent","body":"turn","thread":"chat:c1","client_id":"h1"
+            })
+            .to_string();
+            assert!(hub.store.update_hold(&a.id, hold, "held").await.unwrap());
+        }
+        if changed {
+            rebind_ask(&hub, &g, machine).await;
+        }
+        let result = hub.judge_release(&a, "h1", false, "owner").await;
+        let retry = hub.judge_release(&a, "h1", false, "owner").await;
+        assert_eq!(retry.unwrap_err()["data"]["code"], "not_found");
+        let saved = hub.store.hold(&a.id, "h1").await.unwrap().unwrap();
+        if changed {
+            assert_eq!(result.unwrap_err(), obj::recipient_changed().wire());
+            assert_eq!(saved.state, "refused");
+            assert_carry_drop(&hub, &g, &sender, &to, "h1").await;
+        } else {
+            let result = result.unwrap();
+            assert_eq!(saved.state, "released");
+            let mail = hub.store.deliveries(&a.id, &to.id, 0).await.unwrap();
+            assert_eq!(mail.len(), 1);
+            assert_eq!(result["id"], mail[0].message_id);
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_hold_checks_the_recipient_even_with_objectives_off() {
+    let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+    let (hub, g) = fixture_judged(&[], judge).await;
+    let a = account(&hub, &g).await;
+    let (sender, to, machine, _) = held_ask(&hub, &g, true).await;
+    rebind_ask(&hub, &g, machine).await;
+    let off = hub.rebuilt(None).with_objectives(ObjBackend::Off);
+    let result = off.judge_release(&a, "h1", false, "owner").await;
+    assert_eq!(result.unwrap_err(), obj::recipient_changed().wire());
+    assert_carry_drop(&off, &g, &sender, &to, "h1").await;
+}
+
+#[tokio::test]
+async fn legacy_hold_stays_reviewable_when_the_objectives_store_cannot_open() {
+    let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+    let (hub, g) = fixture_judged(&[], judge).await;
+    let a = account(&hub, &g).await;
+    let (_, to, _, hold) = held_ask(&hub, &g, true).await;
+    let dir = std::env::temp_dir().join(crate::random("scp-obj-hold-"));
+    let schema = obj::ObjStores::schema(&a.id);
+    let name = schema.strip_prefix("obj_").unwrap();
+    // A directory in place of the account file passes the existence check.
+    std::fs::create_dir_all(dir.join(format!("{name}.db"))).unwrap();
+    let broken = hub
+        .rebuilt(None)
+        .with_objectives(ObjBackend::Sqlite(dir.clone()));
+    let failed = broken.judge_release(&a, "h1", false, "owner").await;
+    std::fs::remove_dir_all(dir).unwrap();
+    let error = failed.unwrap_err();
+    assert_eq!(error["data"]["code"], "unavailable");
+    assert_eq!(error["data"]["retry_after"], 1);
+    assert_eq!(hub.store.hold(&a.id, "h1").await.unwrap(), Some(hold));
+    let mail = hub.store.deliveries(&a.id, &to.id, 0).await.unwrap();
+    assert!(mail.is_empty());
+    let retry = hub.judge_release(&a, "h1", false, "owner").await.unwrap();
+    let mail = hub.store.deliveries(&a.id, &to.id, 0).await.unwrap();
+    assert_eq!(mail.len(), 1);
+    assert_eq!(retry["id"], mail[0].message_id);
+}
+
+#[tokio::test]
+async fn legacy_hold_stays_reviewable_when_the_objectives_record_read_fails() {
+    let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+    let (hub, g) = fixture_judged(&[], judge).await;
+    let a = account(&hub, &g).await;
+    let (sender, to, machine, hold) = held_ask(&hub, &g, true).await;
+    rebind_ask(&hub, &g, machine).await;
+    let home = hub.account(&g).await.lock().await.obj_home().await.unwrap();
+    let sql = home.engine.sql();
+    sql.all("ALTER TABLE obj_host_state RENAME TO saved_state", &[])
+        .await
+        .unwrap();
+    let failed = hub.judge_release(&a, "h1", false, "owner").await;
+    let error = failed.unwrap_err();
+    assert_eq!(error["data"]["code"], "unavailable");
+    assert_eq!(error["data"]["retry_after"], 1);
+    assert_eq!(hub.store.hold(&a.id, "h1").await.unwrap(), Some(hold));
+    for ep in [&sender, &to] {
+        let mail = hub.store.deliveries(&a.id, &ep.id, 0).await.unwrap();
+        assert!(mail.is_empty());
+    }
+    sql.all("ALTER TABLE saved_state RENAME TO obj_host_state", &[])
+        .await
+        .unwrap();
+    let retry = hub.judge_release(&a, "h1", false, "owner").await;
+    assert_eq!(retry.unwrap_err(), obj::recipient_changed().wire());
+    assert_carry_drop(&hub, &g, &sender, &to, "h1").await;
+}
+
+#[tokio::test]
+async fn carry_drop_survives_a_lost_release_response_and_keyed_retries_with_judging_off() {
+    let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+    let (hub, g) = fixture_judged(&[], judge).await;
+    let a = account(&hub, &g).await;
+    let (sender, to, machine, hold) = held_ask(&hub, &g, false).await;
+    rebind_ask(&hub, &g, machine).await;
+    let _ = hub.judge_release(&a, &hold.id, false, "owner").await;
+    let hub = hub.rebuilt(None);
+    let again = hub.judge_release(&a, &hold.id, false, "owner").await;
+    assert_eq!(again.unwrap_err()["data"]["code"], "not_found");
+    let saved = hub.store.hold(&a.id, &hold.id).await.unwrap().unwrap();
+    assert_eq!(saved.state, "refused");
+    assert!(saved.review.is_none());
+    assert!(!saved.params.contains("question"));
+    let local = hub.account(&g).await;
+    let mut local = local.lock().await;
+    assert!(!local.judging().await.unwrap());
+    let conn = Connection {
+        tty: true,
+        ..Connection::default()
+    };
+    let mut params: Value = serde_json::from_str(&hold.params).unwrap();
+    let retry = local.judged_send(&conn, &sender.id, &params, 0).await;
+    assert_eq!(retry.unwrap_err().wire(), obj::recipient_changed().wire());
+    params["body"] = json!("another question");
+    let changed = local.judged_send(&conn, &sender.id, &params, 0).await;
+    assert_eq!(changed.unwrap_err().code, "invalid_params");
+    assert_carry_drop(&hub, &g, &sender, &to, &hold.id).await;
+}
+
+#[tokio::test]
+async fn carry_drop_rolls_back_if_the_sender_notice_fails() {
+    failed_carry_drop("INSERT ON messages WHEN NEW.from_ep='system'").await;
+}
+
+#[tokio::test]
+async fn carry_drop_rolls_back_if_the_hold_update_fails() {
+    failed_carry_drop("UPDATE ON judge_holds WHEN NEW.state='refused'").await;
+}
+
+#[tokio::test]
+async fn carry_drop_rolls_back_if_the_retry_write_fails() {
+    failed_carry_drop("INSERT ON judge_sent").await;
+}
+
+async fn carry_store() -> (Arc<Hub>, Grant, sqlx::SqlitePool, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(crate::random("scp-obj-drop-"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let url = format!("sqlite://{}", dir.join("relay.db").display());
+    let judge = JudgeSetup::new(Some("test"), None, None, |_| Some("test".into())).unwrap();
+    let (hub, g) = fixture_at(&url, crate::http::Limits::default(), judge).await;
+    let db = sqlx::SqlitePool::connect(&url).await.unwrap();
+    (hub, g, db, dir)
+}
+
+#[tokio::test]
+async fn carry_drop_rechecks_legacy_evidence_in_the_release_transaction() {
+    let (hub, g, db, dir) = carry_store().await;
+    let a = account(&hub, &g).await;
+    let (sender, to, machine, hold) = held_ask(&hub, &g, true).await;
+    sqlx::query(
+        "CREATE TRIGGER changed AFTER INSERT ON messages WHEN NEW.kind='request'
+         BEGIN UPDATE hub_state SET payload='9223372036854775807'
+         WHERE account_id=NEW.account_id AND key='obj_binding:desk'; END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let failed = hub.judge_release(&a, &hold.id, false, "owner").await;
+    assert_eq!(failed.unwrap_err()["data"]["code"], "unavailable");
+    assert_eq!(hub.store.hold(&a.id, "h1").await.unwrap(), Some(hold));
+    rebind_ask(&hub, &g, machine).await;
+    let retry = hub.judge_release(&a, "h1", false, "owner").await;
+    assert_eq!(retry.unwrap_err(), obj::recipient_changed().wire());
+    assert_carry_drop(&hub, &g, &sender, &to, "h1").await;
+    db.close().await;
+    drop(hub);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn failed_carry_drop(on: &str) {
+    let (hub, g, db, dir) = carry_store().await;
+    let a = account(&hub, &g).await;
+    let (sender, to, machine, hold) = held_ask(&hub, &g, false).await;
+    rebind_ask(&hub, &g, machine).await;
+    sqlx::query(&format!(
+        "CREATE TRIGGER reject_drop BEFORE {on} BEGIN SELECT RAISE(ABORT, 'no drop'); END"
+    ))
+    .execute(&db)
+    .await
+    .unwrap();
+    let failed = hub.judge_release(&a, &hold.id, false, "owner").await;
+    assert_eq!(failed.unwrap_err()["data"]["code"], "unavailable");
+    let store = &hub.store;
+    assert_eq!(store.hold(&a.id, "h1").await.unwrap(), Some(hold));
+    assert!(
+        store
+            .deliveries(&a.id, &sender.id, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .judge_sent(&a.id, &sender.id, "c1", 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let audit = store
+        .events(&a.id, scp_relay_store::EventLog::Audit, 0)
+        .await
+        .unwrap();
+    assert!(!audit.iter().any(|e| e.kind == "objectives_mail_dropped"));
+    sqlx::query("DROP TRIGGER reject_drop")
+        .execute(&db)
+        .await
+        .unwrap();
+    let retry = hub.judge_release(&a, "h1", false, "owner").await;
+    assert_eq!(retry.unwrap_err(), obj::recipient_changed().wire());
+    assert_carry_drop(&hub, &g, &sender, &to, "h1").await;
+    db.close().await;
+    drop(hub);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_staged_wake_reaches_an_unchanged_holder() {
+    legacy_staged_wake(false).await;
+}
+
+#[tokio::test]
+async fn legacy_staged_wake_notifies_once_after_a_holder_change_with_an_empty_inbox() {
+    legacy_staged_wake(true).await;
+}
+
+async fn legacy_staged_wake(changed: bool) {
+    let (hub, g) = fixture().await;
+    let (account, home, sender, mut to) = two_agents(&hub, &g).await;
+    let mut local = account.lock().await;
+    let claim = |member: &str, at: i64| HubWrite {
+        claim_members: vec![(to.id.clone(), member.to_owned())],
+        holder_at: Some(at),
+        ..HubWrite::default()
+    };
+    hub.store
+        .hub_write(&g.user_id, claim("first", to.created_at))
+        .await
+        .unwrap();
+    let id = validation::new_id("msg_");
+    let mut request = json!(wake(&sender, &to));
+    request["obj"] = json!({"space":"work","item":"item","seq":1,"type":"woke"});
+    let payload = json!({"id":id,"sender":sender.id,"to":to.id,"request":request});
+    home.host.stage("request", &payload).await.unwrap();
+    home.host.stage("request", &payload).await.unwrap();
+    let later = crate::now_ms() + 1;
+    to.last_seen = Some(later);
+    hub.store
+        .put_endpoint(&g.user_id, to.clone())
+        .await
+        .unwrap();
+    if changed {
+        hub.store
+            .hub_write(&g.user_id, claim("next", later))
+            .await
+            .unwrap();
+    }
+    local.obj_flush().await;
+    assert!(home.host.staged(1).await.unwrap().is_empty());
+    if changed {
+        assert_carry_drop(&hub, &g, &sender, &to, &id).await;
+    } else {
+        let mail = hub.store.deliveries(&g.user_id, &to.id, 0).await.unwrap();
+        assert_eq!(mail.len(), 1);
+        assert_eq!(mail[0].message_id, id);
+        assert!(
+            hub.store
+                .deliveries(&g.user_id, &sender.id, 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+async fn assert_carry_drop(hub: &Hub, g: &Grant, sender: &Endpoint, to: &Endpoint, id: &str) {
+    let mail = hub.store.deliveries(&g.user_id, &to.id, 0).await.unwrap();
+    assert!(mail.is_empty());
+    let notices = hub
+        .store
+        .deliveries(&g.user_id, &sender.id, 0)
+        .await
+        .unwrap();
+    assert_eq!(notices.len(), 1);
+    let notice = hub
+        .store
+        .message(&g.user_id, &notices[0].message_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(notice.kind, "status");
+    assert!(notice.envelope.contains(id));
+    assert!(notice.envelope.contains("the objectives recipient changed"));
+    let events = hub
+        .store
+        .events(&g.user_id, scp_relay_store::EventLog::Audit, 0)
+        .await
+        .unwrap();
+    let mut drops = events
+        .iter()
+        .filter(|e| e.kind == "objectives_mail_dropped");
+    let drop = drops.next().unwrap();
+    assert_eq!(drop.endpoint.as_ref(), Some(&to.id));
+    assert_eq!(
+        serde_json::from_str::<Value>(&drop.detail).unwrap(),
+        json!({"deliveries":1,"reason":"carry"})
+    );
+    assert!(drops.next().is_none());
+}
+
+#[tokio::test]
+async fn staged_assignment_and_wake_drop_once_when_the_binding_changes_member() {
+    let (hub, g) = fixture().await;
+    let (account, _, mut rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let mut local = account.lock().await;
+    let caller = local
+        .obj_member_caller(Some("member"), Some(Role::Owner), false, Some("member"))
+        .await
+        .unwrap();
+    for (method, params) in [
+        ("obj_space_create", json!({"slug":"work","key":"WORK"})),
+        (
+            "obj_space_member",
+            json!({"space":"work","principal":"acme/laptop/impl","role":"member"}),
+        ),
+    ] {
+        local.obj_engine(&caller, method, params).await.unwrap();
+    }
+    let item = local
+        .obj_engine(
+            &caller,
+            "obj_create",
+            json!({"space":"work","kind":"issue","title":"Work","agent":"acme/laptop/impl"}),
+        )
+        .await
+        .unwrap();
+    local
+        .obj_engine(&caller, "obj_wake", json!({"item":item["id"]}))
+        .await
+        .unwrap();
+    let home = local.obj_home().await.unwrap();
+    let staged = home.host.staged(10).await.unwrap();
+    assert!(staged.iter().any(|entry| entry.kind == "deliver"));
+    let wake = staged.last().unwrap();
+    assert_eq!(wake.kind, "request");
+    // Simulate retrying the head after its audit committed.
+    home.host.stage(&wake.kind, &wake.payload).await.unwrap();
+    let mut machine = hub.store.machines(&g.user_id).await.unwrap().remove(0);
+    machine.actor_id = "other".into();
+    machine.binding = Some("replacement".into());
+    hub.store.put_machine(&g.user_id, machine).await.unwrap();
+    local.obj_flush().await;
+    assert!(home.host.staged(1).await.unwrap().is_empty());
+    assert!(obj_delivers(&mut rx).is_empty());
+    let notices: Vec<_> = hub
+        .store
+        .messages(&g.user_id, None, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.kind == "status" && m.envelope.contains("the objectives recipient changed"))
+        .collect();
+    assert_eq!(notices.len(), 2);
+    for entry in &staged {
+        let id = string(&entry.payload, "id");
+        assert!(notices.iter().any(|m| m.envelope.contains(id)));
+    }
+    let endpoint = item["agent"].as_str().unwrap();
+    assert!(
+        hub.store
+            .deliveries(&g.user_id, endpoint, 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let drops: Vec<_> = hub
+        .store
+        .events(&g.user_id, scp_relay_store::EventLog::Audit, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "objectives_mail_dropped")
+        .collect();
+    assert_eq!(drops.len(), 2);
+    for row in drops {
+        assert_eq!(row.endpoint.as_deref(), Some(endpoint));
+        assert_eq!(row.reference, None);
+        assert_eq!(
+            serde_json::from_str::<Value>(&row.detail).unwrap(),
+            json!({"deliveries":1,"reason":"carry"})
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_staged_message_goes_only_to_agents_that_may_still_read_its_event() {
     let (hub, g) = fixture().await;
@@ -2596,7 +3224,7 @@ async fn a_staged_message_goes_only_to_agents_that_may_still_read_its_event() {
             .unwrap()
     };
     {
-        let mut local = laptop.lock().await;
+        let local = laptop.lock().await;
         let home = local.obj_home().await.unwrap();
         home.host.refresh(local.all_endpoints().await.unwrap());
         home.engine
@@ -3438,9 +4066,9 @@ fn sweep_removes_orphan_pins_and_idle_purge_reopens_the_home_for_recent_pins() {
             .await
             .unwrap();
         let mut account = local.lock().await;
-        assert!(account.obj.is_none());
+        assert!(!account.obj.initialized());
         account.sweep().await.unwrap();
-        let db = account.obj.as_ref().unwrap().engine.sql();
+        let db = account.obj.get().unwrap().engine.sql();
         assert!(db.all(pins, &[]).await.unwrap().is_empty());
         let chats = db.all("SELECT id FROM obj_chats", &[]).await.unwrap();
         assert_eq!(chats.len(), 1);
@@ -4272,6 +4900,145 @@ async fn an_objectives_wait_over_a_socket_runs_to_the_websocket_limit_and_over_h
     assert!(wait.until() < tokio::time::Instant::now() + Duration::from_secs(26));
 }
 
+#[test]
+fn removing_a_member_out_of_band_withholds_private_mail_without_deleting_it() {
+    deep(async {
+        let dir = std::env::temp_dir().join(crate::random("scp-member-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite://{}", dir.join("relay.db").display());
+        check_removed_member(&url).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        with_postgres(|url| async move { check_removed_member(&url).await }).await;
+    });
+}
+
+async fn check_removed_member(url: &str) {
+    let (hub, g) = fixture_at(url, crate::http::Limits::default(), None).await;
+    let a = account(&hub, &g).await;
+    let (local, id, _rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let mut sleeper = super::tests::view("impl");
+    sleeper["presence"] = json!("hibernated");
+    sleeper["wake"] = json!("hook:vm");
+    hub.execute(&local, &id, "mirror", &json!({"endpoints":[sleeper]}))
+        .await
+        .unwrap();
+    local.lock().await.closed(&id, false).await;
+    let owner = member("other", Role::Owner, false);
+    let item = chat_item(&hub, &a, &owner).await;
+    let endpoint = item["agent"].as_str().unwrap();
+    let ask = async |text: &str| {
+        let result = call(
+            &hub,
+            &a,
+            &owner,
+            "obj_ask",
+            json!({"item":item["id"],"text":text}),
+        )
+        .await
+        .unwrap();
+        assert!(result["message"].is_string(), "{result}");
+        result["message"].clone()
+    };
+    let first = ask("Private question").await;
+    let queued = hub.store.deliveries(&a.id, endpoint, 0).await.unwrap();
+    assert_eq!(queued.len(), 2);
+    // A mirrored agent has no direct socket. Exercise its client reads by endpoint id.
+    let client = Connection {
+        endpoint: endpoint.into(),
+        ..Connection::default()
+    };
+    let read = async |method: &str, params: Value| {
+        local
+            .lock()
+            .await
+            .client_method("reader", &client, method, &params)
+            .await
+            .unwrap()
+    };
+    let before = read("inbox", json!({})).await;
+    assert_eq!(before["messages"][0]["obj"]["type"], "assigned");
+    assert_eq!(before["messages"][1]["id"], first);
+
+    remove_fixture_member(url, &g.actor_id).await;
+    let retained = hub.store.deliveries(&a.id, endpoint, 0).await.unwrap();
+    assert_eq!(retained, queued);
+
+    assert_no_queued_wake(&local, &g).await;
+    let (_, _, mut rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    assert!(delivers_of(&mut rx).is_empty());
+    let second = ask("Another private question").await;
+    assert!(delivers_of(&mut rx).is_empty());
+
+    let inbox = read("inbox", json!({})).await;
+    assert_eq!(inbox["messages"], json!([]));
+    for id in [&before["messages"][0]["id"], &first, &second] {
+        let result = read("message", json!({"id":id})).await;
+        assert_eq!(result, json!({"message":null}));
+    }
+    let kept = hub.store.deliveries(&a.id, endpoint, 0).await.unwrap();
+    assert_eq!(kept.len(), 3);
+    assert_eq!(&kept[..2], queued.as_slice());
+    assert_eq!(second, kept[2].message_id);
+    let events = hub
+        .store
+        .events(&a.id, scp_relay_store::EventLog::Audit, 0)
+        .await
+        .unwrap();
+    assert!(events.iter().all(|e| e.kind != "objectives_mail_dropped"));
+}
+
+async fn remove_fixture_member(url: &str, member: &str) {
+    // The relay has no account membership removal API.
+    macro_rules! remove_member {
+        ($pool:expr) => {{
+            let pool = $pool;
+            let mut tx = pool.begin().await.unwrap();
+            for sql in [
+                "DELETE FROM credentials WHERE member_id=$1",
+                "DELETE FROM members WHERE id=$1",
+            ] {
+                let result = sqlx::query(sql)
+                    .bind(member)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                assert_eq!(result.rows_affected(), 1);
+            }
+            tx.commit().await.unwrap();
+            pool.close().await;
+        }};
+    }
+    if url.starts_with("sqlite:") {
+        remove_member!(sqlx::SqlitePool::connect(url).await.unwrap());
+    } else {
+        remove_member!(sqlx::PgPool::connect(url).await.unwrap());
+    }
+}
+
+async fn assert_no_queued_wake(local: &Mutex<AccountHub>, g: &Grant) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/wake", listener.local_addr().unwrap());
+    let account = local.lock().await;
+    account
+        .set_machine_wake(
+            "laptop",
+            Some(&g.token_id),
+            &json!({"url":url,"secret":"wake-test-secret"}),
+        )
+        .await
+        .unwrap();
+    account.wake_queued("laptop", false).await.unwrap();
+    // A wake reserves its call before releasing the account lock.
+    assert!(
+        account
+            .store
+            .state(&account.account_id, "wake_state:laptop")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn a_bridge_that_serves_no_objectives_counts_as_replayed_only_what_it_was_sent() {
     let (hub, g) = fixture().await;
@@ -4549,7 +5316,7 @@ struct AskStop {
 
 impl AccountHub {
     pub(super) async fn pause_ask(&self, point: AskPoint) {
-        let Some(home) = &self.obj else { return };
+        let Some(home) = self.obj.get() else { return };
         let stop = home.pause.ask.lock().unwrap().take_if(|s| s.point == point);
         if let Some(stop) = stop {
             stop.arrive.send(()).unwrap();
@@ -4562,7 +5329,7 @@ impl JudgedItem {
     async fn drop_at<T: std::fmt::Debug>(&self, point: AskPoint, caller: impl Future<Output = T>) {
         let (arrive, reached) = oneshot::channel();
         let (release, resume) = oneshot::channel();
-        let home = self.local.lock().await.obj.clone().unwrap();
+        let home = self.local.lock().await.obj.get().unwrap().clone();
         let stop = AskStop {
             point,
             arrive,
@@ -4644,7 +5411,7 @@ impl JudgedItem {
         let live = frames.iter().filter(|f| f["message"]["id"] == id).count();
         assert_eq!(live, 1, "{message}: {frames:?}");
 
-        let home = self.local.lock().await.obj.clone().unwrap();
+        let home = self.local.lock().await.obj.get().unwrap().clone();
         let sql = home.engine.sql();
         let open = "SELECT message, item, comment, target FROM obj_asks";
         let asks = sql.all(open, &[]).await.unwrap();
@@ -4783,7 +5550,10 @@ async fn dropped_release(mut t: JudgedItem, point: AskPoint) {
     t.drop_at(AskPoint::Held, t.ask(false, &p)).await;
     let holds = t.hub.judge_holds(&t.account, Some("held")).await.unwrap();
     let id = holds["holds"][0]["id"].as_str().unwrap();
-    let saved = t.local.lock().await.obj_held(id).await.unwrap();
+    let home = t.local.lock().await.obj_home().await.unwrap();
+    let key = format!("hold:{id}");
+    let raw = home.host.state(&key).await.unwrap().unwrap();
+    let saved: Value = serde_json::from_str(&raw).unwrap();
     let retry = t.ask(false, &p).await;
     let held = &retry["result"];
     assert_eq!(held["held"], true, "{retry}");
@@ -4800,7 +5570,7 @@ async fn dropped_release(mut t: JudgedItem, point: AskPoint) {
     let hold = t.hub.store.hold(&t.account.id, id).await.unwrap().unwrap();
     assert_eq!(hold.state, "released");
     assert_eq!(hold.by.as_deref(), Some("owner"));
-    assert!(t.local.lock().await.obj_held(id).await.is_none());
+    assert_eq!(home.host.state(&key).await.unwrap(), None);
 }
 
 #[test]
@@ -5222,7 +5992,7 @@ async fn live_repeats(url: &str) {
             )
             .await
             .unwrap();
-        let out = local.obj.as_ref().unwrap().host.take();
+        let out = local.obj.get().unwrap().host.take();
         events.push(out.events.into_iter().next().unwrap());
     }
     let [first, second] = events.as_slice() else {
@@ -5377,7 +6147,7 @@ impl JudgedItem {
         assert!(local.obj_kept.is_empty());
         assert!(local.obj_sending.is_empty());
         assert!(local.obj_unsettled.is_empty());
-        let sql = local.obj.as_ref().unwrap().engine.sql();
+        let sql = local.obj.get().unwrap().engine.sql();
         let pending = sql
             .all(
                 "SELECT seq FROM obj_chat_messages WHERE from_kind = 'pending'",

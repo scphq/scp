@@ -2519,10 +2519,16 @@ async fn a_released_ask_blocks_repair_while_its_registration_waits_for_dispatch(
         split.refused(&mut core).await;
         let holds = core.dispatch(human, "holds", &Map::new()).await.unwrap();
         let release = params(json!({"id": holds["holds"][0]["id"]}));
-        let sent = core
-            .dispatch(human, "hold_release", &release)
-            .await
-            .unwrap();
+        let result = core.dispatch(human, "hold_release", &release).await;
+        if engine != Engine::Sqlite {
+            let error = result.unwrap_err();
+            assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable);
+            let shown = core.dispatch(human, "hold_show", &release).await.unwrap();
+            assert_eq!(shown["state"], "held");
+            split.refused(&mut core).await;
+            continue;
+        }
+        let sent = result.unwrap();
         let report = json!({"comment": "c", "message": sent["id"], "to": "tool"});
         let queued = jobs(&core, "obj_ask_sent").await;
         assert_eq!(queued.len(), 1);
@@ -2767,9 +2773,12 @@ async fn releasing_an_inline_ask_registers_the_forwarded_message() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_registration_keeps_either_hold_format_retryable() {
     for engine in engines() {
+        let sqlite = engine == Engine::Sqlite;
         for inline in [false, true] {
             let p = Provider::new(None);
-            let (failing, mut core) = failing_broker(engine, &p).await;
+            let paths = Paths::new(temp_dir());
+            let failing = Failing::wrap(engine.open(&paths.database).unwrap(), true);
+            let mut core = open(failing.clone(), paths, &p).await;
             Split::new(&mut core, "tool", "hook").await;
             tokio::fs::write(
                 &core.policy_file,
@@ -2805,6 +2814,9 @@ async fn a_failed_registration_keeps_either_hold_format_retryable() {
                     .await
                     .unwrap();
             }
+            if !sqlite {
+                failing.arm(Some("UPDATE judge_holds SET state = 'releasing'"));
+            }
             let waiter = core.state.waiter("tool");
             for failure in [
                 ("INSERT INTO obj_host_jobs", s("obj_ask_sent")),
@@ -2817,7 +2829,7 @@ async fn a_failed_registration_keeps_either_hold_format_retryable() {
                     .await
                     .unwrap_err();
                 assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable);
-                assert!(locked(&failing.once).is_none());
+                assert_eq!(locked(&failing.once).is_none(), sqlite);
                 assert!(wake.now_or_never().is_none());
                 assert_requests(&core, &[]).await;
                 assert!(jobs(&core, "obj_ask_sent").await.is_empty());
@@ -2826,6 +2838,10 @@ async fn a_failed_registration_keeps_either_hold_format_retryable() {
                 assert_eq!(shown["body"], body);
                 assert!(!external.attempts.binds("tool", "hook"));
                 assert!(core.obj_host_bound("tool", "hook").await.unwrap());
+            }
+            if !sqlite {
+                assert_eq!(failing.hits.load(Ordering::SeqCst), 0);
+                continue;
             }
 
             if inline {

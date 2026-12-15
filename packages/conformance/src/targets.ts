@@ -253,8 +253,8 @@ export class ProcessTarget implements Target {
   async membership(account: string, member: string, role: HubRole | null) {
     await this.tsAdmin({ action: "membership", account, member, role });
   }
-  async seedReview(account: string, fixture: ReviewFixture | { kind: "unknown-claim"; endpoint: string }) {
-    if (fixture.kind === "unknown-claim") {
+  async seedReview(account: string, fixture: ReviewFixture | { kind: "unknown-claim"; endpoint: string } | { kind: "legacy-hold"; id: string }) {
+    if (fixture.kind === "unknown-claim" || fixture.kind === "legacy-hold") {
       if (this.env.SCP_TEST_HOOKS !== "1" || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(account)) throw new Error("Invalid claim fixture");
       // The hosted fixture persists one SQLite file per account under an opaque name.
       const stores = this.adminRoute
@@ -271,6 +271,15 @@ export class ProcessTarget implements Target {
             if (!(await db`SELECT 1 FROM sqlite_schema WHERE name = 'machines'`).length) continue;
             if (!(await db`SELECT 1 FROM machines WHERE user_id = ${`org_${account}`}`).length) continue;
           }
+          if (fixture.kind === "legacy-hold") {
+            const [hold] = await db<{ origin: string }[]>`SELECT origin FROM judge_holds WHERE id = ${fixture.id} AND state = 'held'`;
+            if (!hold) continue;
+            const { machine, tty, obj, objHolder, obj_holder } = JSON.parse(hold.origin);
+            if (!(this.adminRoute ? objHolder : obj_holder)) throw new Error("Missing holder snapshot");
+            const origin = this.adminRoute ? { machine, obj } : { machine, tty };
+            await db`UPDATE judge_holds SET origin = ${JSON.stringify(origin)} WHERE id = ${fixture.id} AND state = 'held'`;
+            return;
+          }
           const rows = this.adminRoute
             ? await db`UPDATE endpoints SET obj_controller = NULL WHERE id = ${fixture.endpoint} AND auth = 'account' AND obj_controller IS NOT NULL RETURNING id`
             : await db`UPDATE endpoints SET claim_member = NULL WHERE account_id = (SELECT id FROM accounts WHERE handle = ${account})
@@ -280,9 +289,13 @@ export class ProcessTarget implements Target {
           await db.close();
         }
       }
-      throw new Error("Missing direct claim");
+      throw new Error(fixture.kind === "legacy-hold" ? "Missing hold" : "Missing direct claim");
     }
-    if (fixture.kind === "adoption" && this.env.SCP_TEST_HOOKS === "1" && (this.name === "rust-sqlite" || this.name === "rust-pg")) {
+    if (
+      (fixture.kind === "adoption" || fixture.kind === "unbound") &&
+      this.env.SCP_TEST_HOOKS === "1" &&
+      (this.name === "rust-sqlite" || this.name === "rust-pg")
+    ) {
       // Only the disposable target store. The native relay reads the machine name from both the key and its JSON payload.
       const db = new Bun.SQL(this.store);
       try {
@@ -292,6 +305,7 @@ export class ProcessTarget implements Target {
             DELETE FROM machines WHERE account_id = (SELECT id FROM accounts WHERE handle = ${account})
             AND name = ${fixture.machine} AND kind = 'client' RETURNING account_id`;
           if (!original) throw new Error("Missing direct machine");
+          if (fixture.kind === "unbound") return;
           const [replacement] = await sql<{ payload: string }[]>`
             SELECT payload FROM machines WHERE account_id = ${original.account_id} AND name = ${fixture.replacement} AND kind = 'client'`;
           if (!replacement) throw new Error("Missing replacement machine");

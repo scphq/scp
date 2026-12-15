@@ -40,11 +40,18 @@ export type Origin = {
   unverified?: boolean
   machine?: string | null
   obj?: ObjTag
+  objHolder?: ReturnType<FederatedCore["objectiveHolder"]>
+  objHold?: { createdAt: number; drop(): void }
   objectives?: boolean
   /** Set by the broker when delivery committed the ask link with this message. */
   recordedAsk?: string
   release?: HoldRelease & { id?: string; forwarding(): () => void }
   decided?: Decided
+}
+export class ObjectiveHolderChanged extends RelayError {
+  constructor() {
+    super("not_found", "message not delivered because the objectives recipient changed")
+  }
 }
 /** Pass the origin through to core.send or core.publish so a release commits with its delivery. */
 export type Deliver = (from: string, params: SendParams, origin: Origin) => Promise<SendResult>
@@ -78,7 +85,7 @@ export interface JudgeGateOptions {
   keyFile?: ((path: string) => (() => Promise<string>) | null) | undefined
   /** overrides of {@link JUDGE_LIMITS}; `Infinity` disables a cap */
   limits?: Partial<JudgeLimits> | undefined
-  /** a hold expired unreviewed */
+  /** a hold expired or lost its objectives recipient */
   expired?: ((id: string) => void) | undefined
   /** Stores an ask's compatibility record in the same transaction as the hold. */
   holdAsk?: (id: string, tag: ObjTag, insert: () => void) => void
@@ -461,6 +468,13 @@ export class JudgeGate {
       }
       const { decided: _decided, ...stored } = JSON.parse(row.origin) as Origin
       origin = stored
+      origin.objHold = {
+        createdAt: row.created_at,
+        drop: () => {
+          this.resolve(row, "refused", options.by)
+          this.o.expired?.(id)
+        },
+      }
       origin.release = {
         id,
         resolve: () => this.resolve(row, "released", options.by),
@@ -487,6 +501,7 @@ export class JudgeGate {
       }
       result = await deliver(row.from_ep, sent, origin)
     } catch (error) {
+      if (error instanceof ObjectiveHolderChanged) throw error
       this.o.sql.all(`UPDATE judge_holds SET state = 'held', claim = NULL WHERE id = ? AND state = 'releasing' AND claim = ?`, id, claim)
       throw error
     }

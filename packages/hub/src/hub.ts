@@ -68,7 +68,7 @@ import {
 } from "@scp-dev/core"
 import { endpointParts, PART_BYTES, renameGroup, PART_VIEWS, SYNC_ENDPOINTS, SYNC_PARTS, SyncTracker, syncPart } from "./parts"
 import { type AccountMember, FederatedCore, MACHINE_NAME, MEMBER_ENDED, type MirrorChange, prefixRange, type RemoteView, type XEndpoint } from "./federation"
-import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits, type Origin } from "./judge-gate"
+import { type Deliver, type HoldView, type JudgeClientFactory, JudgeGate, type JudgeLimits, ObjectiveHolderChanged, type Origin } from "./judge-gate"
 import { countLocal, type HubStats, hubStatsSql, migrateStats } from "./stats"
 
 export interface McpRequest {
@@ -467,6 +467,21 @@ function noTopic(to: unknown): void {
   if (topic !== undefined) throw new RelayError("invalid_params", `${String(topic).trim()} is a topic: use publish`)
 }
 
+// A thread can require a holder check, but cannot confer a trusted objectives tag.
+function legacyObjectiveHold(send: SendParams): boolean {
+  if (typeof send.to !== "string" || isTopicAddress(send.to) || typeof send.thread !== "string") return false
+  return send.kind === "request" ? send.thread.startsWith("obj:") : send.kind === undefined && send.thread.startsWith("chat:")
+}
+
+function readObjectiveHold<T>(read: () => T): T {
+  try {
+    return read()
+  } catch (error) {
+    if (error instanceof RelayError) throw error
+    throw new RelayError("unavailable", "could not verify the objectives recipient", 1)
+  }
+}
+
 const TOPIC_METHODS = new Set(["topic_create", "topic_add", "topic_open", "topic_rm", "topics", "subscribe", "unsubscribe", "mute", "publish"])
 
 /** a publish's wire result: no per-subscriber deliveries; a held one reaches nobody yet */
@@ -772,11 +787,18 @@ export class RelayHub {
     const gate = this.judged()
     if (!this.deps.transaction) throw new RelayError("unavailable", "this host cannot release holds atomically")
     const core = this.relay
-    const kept = core.objState(`hold:${id}`)
-    const saved = kept ? (JSON.parse(kept) as ObjTag | { chat: string; seq: number }) : null
+    const saved = readObjectiveHold(() => {
+      const kept = core.objState(`hold:${id}`)
+      return kept ? (JSON.parse(kept) as ObjTag | { chat: string; seq: number }) : null
+    })
     const released = await gate.release(id, options, (from, send, origin) => {
-      if (saved && "comment" in saved && !origin.obj?.comment) origin.obj = saved
+      if (saved && !("chat" in saved) && !origin.obj?.comment) origin.obj = saved
       if (!saved || !("chat" in saved) || !origin.release) return this.deliverJudged(from, send, origin)
+      origin.obj ??= { via: null, obj: null }
+      if (!origin.objHolder) {
+        const chat = readObjectiveHold(() => one<{ endpoint_id: string | null }>(this.deps.sql, "SELECT endpoint_id FROM obj_chats WHERE id = ?", saved.chat))
+        if (chat?.endpoint_id) origin.obj.to = chat.endpoint_id
+      }
       const { resolve } = origin.release
       let settling = false
       origin.release.resolve = () => {
@@ -2663,10 +2685,30 @@ export class RelayHub {
     )
   }
 
-  private readonly deliverJudged: Deliver = async (from, send, { machine, ...origin }) =>
-    isTopicAddress(send.to)
+  private readonly deliverJudged: Deliver = async (from, send, { machine, objHolder, objHold, ...origin }) => {
+    const check =
+      origin.obj || objHolder
+        ? () => this.relay.checkObjectiveHolder(send.to, objHolder, origin.obj?.to, objHold?.createdAt)
+        : objHold && legacyObjectiveHold(send)
+          ? () => this.relay.checkLegacyHold(send.to, machine ?? null, objHold.createdAt)
+          : null
+    if (check) {
+      // The holder check writes the audit row. Commit it with the refusal and notice.
+      const seq = this.tx(() => {
+        if (readObjectiveHold(check)) return
+        objHold?.drop()
+        const held = origin.release?.id ? ` held for review as ${origin.release.id}` : ""
+        return this.relay.judgeNoticeTo(from, `relay: your message${held} was not delivered because the objectives recipient changed`)
+      })
+      if (seq !== undefined) {
+        this.afterCommit("judge_notice", () => this.route(seq, from), origin.release?.id)
+        throw new ObjectiveHolderChanged()
+      }
+    }
+    return isTopicAddress(send.to)
       ? ((await this.publishContacts(from, this.publishOn(machine ?? null, from, send, origin), send, origin.release?.id)) as unknown as SendResult)
       : this.deliverOn(machine ?? null, from, send, origin)
+  }
 
   /** a publish to a topic of this account: one stored message, a delivery to each subscriber routed to its machine */
   private publishOn(machine: string | null, from: string, send: SendParams, origin: Origin, admit?: (to: string) => boolean): Published {
@@ -2878,13 +2920,16 @@ export class RelayHub {
   private async objSend(method: string, result: Record<string, unknown>, from: string, chat: unknown): Promise<Record<string, unknown>> {
     const core = this.relay
     const { send: spec, ...out } = result as {
-      send: { to?: string; address: string | null; text: string; thread: string; via?: string; obj?: unknown; comment?: string }
+      send: { to: string; address: string | null; text: string; thread: string; via?: string; obj?: unknown; comment?: string }
     }
     const send = { to: spec.address ?? "", body: spec.text, thread: spec.thread, ...(method === "obj_ask" ? { kind: "request" as const } : {}) } as SendParams
     const gate = this.judgeGate()
     const machine = core.machineOf(from)
-    const obj: ObjTag = { via: spec.via ?? null, obj: spec.obj, ...(method === "obj_ask" ? { comment: spec.comment!, to: spec.to! } : {}) }
-    const go = () => (gate ? gate.send(from, send, { machine, obj }, this.deliverJudged) : this.deliverOn(machine, from, send, { obj }))
+    const obj: ObjTag = { via: spec.via ?? null, obj: spec.obj, ...(method === "obj_ask" ? { comment: spec.comment!, to: spec.to } : {}) }
+    const go = () =>
+      gate
+        ? gate.send(from, send, { machine, obj, objHolder: core.objectiveHolder(spec.to) }, this.deliverJudged)
+        : this.deliverOn(machine, from, send, { obj })
     if (method === "obj_chat_send") {
       try {
         if (!spec.address) throw new RelayError("not_found", "the chat's endpoint is gone")
@@ -4169,8 +4214,13 @@ export class RelayHub {
     const core = this.relay
     const deadline = Date.now() + ms
     for (;;) {
-      const reply = core.replyTo(me, request)
-      if (reply) {
+      let reply = core.replyTo(me, request)
+      if (this.deps.objDirectory && reply && core.isObjectiveMessage(reply)) {
+        await this.objListMembers()
+        this.checkBinding(socket)
+        reply = core.replyTo(me, request)
+      }
+      if (reply && core.canReceiveObjective(me, reply)) {
         core.ack(me, [reply.seq])
         return { ...sent, id: request, reply }
       }
