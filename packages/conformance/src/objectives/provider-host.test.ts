@@ -320,8 +320,7 @@ if (providerOpsEngines.includes("ts")) {
     s.host.paused = false;
     await s.broker.target.start();
     await waitFor(() => !jobs.get(), "the recovered grant");
-    expect(calls.length).toBeGreaterThan(0);
-    for (const call of calls) expect(call).toEqual({ method: "provider_grant_map", op_id: queued[0]!.op_id });
+    expect(calls).toEqual([{ method: "provider_grant_map", op_id: queued[0]!.op_id }]);
     expect(s.provider.db.query("SELECT op_id FROM obj_grant_receipts").all()).toEqual(queued);
     const mapped = s.db.query<{ id: string | null }, [string]>("SELECT json_extract(objective,'$.item') AS id FROM endpoints WHERE id=?").get(worker.id);
     expect(s.provider.db.query("SELECT id, parent, agent FROM obj_items WHERE kind='issue'").all()).toEqual([
