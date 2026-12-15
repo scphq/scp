@@ -12,9 +12,12 @@ const when = (iso: string): string => iso.slice(0, 16).replace("T", " ");
 export async function judgeSection(ctx: Ctx, m: Membership): Promise<Html> {
   const enabled = await judgeEnabled(ctx.env.DB, m.org.id);
   const configured = judgeSetup(ctx.env) !== null;
-  const [held, releasing] = canManage(m.role) ? await Promise.all([hubHolds(ctx.env, m.org.id), hubHolds(ctx.env, m.org.id, "releasing")]) : [null, null];
-  const holds = new Map(held?.map((h) => [h.id, h]));
-  for (const h of releasing ?? []) holds.set(h.id, h);
+  const manage = canManage(m.role);
+  const releasing = manage ? await hubHolds(ctx.env, m.org.id, "releasing") : null;
+  const held = manage ? await hubHolds(ctx.env, m.org.id) : null;
+  const byId = new Map(releasing?.map((h) => [h.id, h]));
+  for (const h of held ?? []) byId.set(h.id, h);
+  const holds = [...byId.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
   const action = `/orgs/${m.org.handle}`;
   return html`<section class="block" id="judge"><h2>Relay judge</h2>
     <p class="small">A model reads this org's messages before the hub delivers them, and holds the ones that look like they leak private data until an owner or admin reviews them.</p>
@@ -25,12 +28,12 @@ export async function judgeSection(ctx: Ctx, m: Membership): Promise<Html> {
         ? html`<form method="post" action="${action}/judge"><input type="hidden" name="csrf" value="${ctx.csrf}"><input type="hidden" name="enabled" value="${enabled ? "0" : "1"}"><button class="btn ${enabled ? "btn-ghost" : "btn-primary"} btn-small" type="submit">${enabled ? "Turn off" : "Turn on"}</button></form>`
         : ""
     }
-    ${canManage(m.role) && (!held || !releasing) ? html`<p class="empty">Reload to see all held messages. The hub did not answer.</p>` : ""}
+    ${manage && (!held || !releasing) ? html`<p class="empty">Reload to see all held messages. The hub did not answer.</p>` : ""}
     ${
-      holds.size
+      holds.length
         ? html`<h3>Held messages</h3><div class="table"><table>
             <thead><tr><th>From</th><th>To</th><th>Categories</th><th>Reason</th><th>Held</th><th>Expires (UTC)</th><th>Review</th></tr></thead>
-            <tbody>${[...holds.values()].map(
+            <tbody>${holds.map(
               (
                 h,
               ) => html`<tr><td class="mono">${h.from}</td><td class="mono">${h.to.join(", ")}</td><td>${h.categories.join(", ") || "none"}</td><td>${h.reason}</td>

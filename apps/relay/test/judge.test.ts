@@ -179,6 +179,41 @@ describe("relay judge", () => {
     expect(provider.calls.length - before).toBe(3);
   });
 
+  test("the dashboard orders both lists by creation time and uses the later held result for a repeated ID", async () => {
+    const { judgeSection } = await import(join(import.meta.dir, "../src/judge.ts"));
+    const row = (id: string, hour: number, state: string) => ({
+      id,
+      from: id,
+      to: ["runner/bot"],
+      state,
+      created_at: new Date(Date.UTC(2026, 1, 1, hour)).toISOString(),
+      expires_at: "2026-02-08T00:00:00.000Z",
+      categories: [],
+      reason: "review",
+    });
+    const reads: string[] = [];
+    const hub = {
+      async fetch(url: string) {
+        const state = new URL(url).searchParams.get("state")!;
+        reads.push(state);
+        const holds = state === "releasing" ? [row("newest", 3, state), row("returned", 2, state)] : [row("returned", 2, state), row("oldest", 1, state)];
+        await Promise.resolve();
+        reads.push(`${state} done`);
+        return Response.json({ holds });
+      },
+    };
+    const env = {
+      DB: { prepare: () => ({ bind: () => ({ first: async () => ({ judge_enabled: 0 }) }) }) },
+      HUB: { idFromName: (id: string) => id, get: () => hub },
+    };
+    const page: string = (await judgeSection({ env, csrf: "token" }, { org: { id: "org", handle: "org", name: "Org" }, role: "admin" })).value;
+    expect([...page.matchAll(/<tr><td class="mono">([^<]+)<\/td>/g)].map((m) => m[1])).toEqual(["newest", "returned", "oldest"]);
+    expect(page).toContain("/holds/returned/release");
+    expect(page).toContain("/holds/returned/refuse");
+    expect(page).not.toContain("/holds/newest/");
+    expect(reads).toEqual(["releasing", "releasing done", "held", "held done"]);
+  });
+
   test("the dashboard shows unconfirmed delivery and expiry without review actions", async () => {
     const instance = await startRelay({
       entry: join(import.meta.dir, "worker/judge-entry.ts"),

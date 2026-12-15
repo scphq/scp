@@ -252,6 +252,24 @@ const fromAlice = (id: string, extra: Partial<XMessage> = {}, from: Partial<XMes
 })
 
 describe("cross-account messages between two account relays", () => {
+  for (const step of ["write", "wake"] as const) {
+    test(`a failed ${step} after xreceive stores the message still answers the sending hub`, async () => {
+      const { alice, bob, laptop, desk } = await linked()
+      let failures = 0
+      bob.hub[step] = () => {
+        failures++
+        throw new RelayError("unavailable", "push failed")
+      }
+      const send = () => alice.ok(laptop, "forward", forward("bob/desk/review", "news", { client_id: "post" }))
+      const sent = await send()
+      expect(sent.deliveries).toMatchObject([{ address: "bob/desk/review", offline: step === "write" }])
+      expect(await send()).toMatchObject({ id: sent.id, duplicate: true })
+      expect(failures).toBe(1)
+      expect(bob.xinbox()).toBe(1)
+      expect(desk.pushes("deliver").map((p) => p.message.id)).toEqual(step === "write" ? [] : [sent.id])
+    })
+  }
+
   test("an ask reaches the other account's bridge, and a reply in its thread passes the asker's in lists by the reply grant", async () => {
     const { alice, bob, laptop, desk } = await linked()
     const sent = await alice.ok(laptop, "forward", forward("bob/desk/review", "please review", { kind: "request", client_id: "c-1" }))

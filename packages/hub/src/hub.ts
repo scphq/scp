@@ -771,9 +771,9 @@ export class RelayHub {
       return this.deliverJudged(from, send, origin)
     })
     if (saved && typeof released.id === "string") {
-      core.objState(`hold:${id}`, "")
-      if ("chat" in saved) core.objectives.chatSent(saved.chat, saved.seq)
-      notifyAfterSend("comment" in saved, this.logAskError, () => this.objFlush())
+      this.afterCommit("holdRelease", () => core.objState(`hold:${id}`, ""))
+      if ("chat" in saved) this.afterCommit("holdRelease", () => core.objectives.chatSent(saved.chat, saved.seq))
+      this.afterCommit("holdRelease", () => this.objFlush())
     }
     return released
   }
@@ -827,7 +827,7 @@ export class RelayHub {
       return
     }
     const response = await this.handle(socket, request as Request)
-    this.surface()
+    this.afterCommit("surface", () => this.surface())
     const follow = this.followUps.get(socket)
     this.followUps.delete(socket)
     if (response) this.write(socket, response)
@@ -1339,8 +1339,8 @@ export class RelayHub {
       if (code === "internal") this.deps.log?.("relay_internal_error", { account: this.account, method, error: error instanceof Error ? error.name : "error" })
       return request.id === undefined ? null : { jsonrpc: "2.0", id, error: rpcError(error) }
     } finally {
-      if (this.core && this.deps.objectives !== false) this.objFlush()
-      this.deps.log?.("relay_action", { account: this.account, machine: socket.conn.machine, method, code })
+      if (this.core && this.deps.objectives !== false) this.afterCommit(method, () => this.objFlush())
+      this.afterCommit(method, () => this.deps.log?.("relay_action", { account: this.account, machine: socket.conn.machine, method, code }))
     }
   }
 
@@ -2089,7 +2089,9 @@ export class RelayHub {
       if (!(error instanceof RelayError) || error.code === "unavailable") refund()
       throw error
     }
-    this.fleet({ type: "message", machine: me.machine, id: delivered.id, thread, kind, from: from.address, to: [address], hop })
+    this.afterCommit("xsend", () =>
+      this.fleet({ type: "message", machine: me.machine, id: delivered.id, thread, kind, from: from.address, to: [address], hop }),
+    )
     return {
       id: delivered.id,
       thread,
@@ -2194,32 +2196,43 @@ export class RelayHub {
       at: this.now(),
     })
     if (seq === null) return raced()!
-    core.observe(target.id)
-    this.surface()
-    this.stash(stored)
-    let pushed = false
-    for (const socket of this.deps.sockets()) {
-      if (socket.conn.role !== "bridge" || !socket.conn.subscribed || socket.conn.machine !== target.machine || this.gone.has(socket.conn.id)) continue
-      this.write(socket, { jsonrpc: "2.0", method: "deliver", params: { seq, endpoint: target.remote, message: envelope } })
-      pushed = true
-    }
-    if (!pushed && this.wakeOptions.crossAccount) {
-      const call = this.wakeCall(target.machine)
-      this.machineWake(target.machine, target.id, envelope, fromAccountId)
-      if (this.wakeCall(target.machine) !== call) this.wakeCounted(fromAccountId, seq, this.now())
-    }
-    this.wake(target.id)
-    this.fleet({
-      type: "message",
-      machine: msg.from.machine ?? null,
-      id: msg.id,
-      thread: msg.thread,
-      kind: msg.kind,
-      from: msg.from.address,
-      to: [address],
-      hop: msg.hop,
-    })
+    this.afterCommit("xreceive", () => this.stash(stored))
+    this.afterCommit("xreceive", () => core.observe(target.id))
+    this.afterCommit("xreceive", () => this.surface())
+    const pushed = this.pushContact("xreceive", fromAccountId, target, seq, envelope)
+    this.afterCommit("xreceive", () =>
+      this.fleet({
+        type: "message",
+        machine: msg.from.machine ?? null,
+        id: msg.id,
+        thread: msg.thread,
+        kind: msg.kind,
+        from: msg.from.address,
+        to: [address],
+        hop: msg.hop,
+      }),
+    )
     return { id: msg.id, state: pushed ? "delivered" : "queued" }
+  }
+
+  private pushContact(method: string, fromAccountId: string, target: XEndpoint, seq: number, envelope: Envelope): boolean {
+    let pushed = false
+    this.afterCommit(method, () => {
+      for (const socket of this.deps.sockets()) {
+        if (socket.conn.role !== "bridge" || !socket.conn.subscribed || socket.conn.machine !== target.machine || this.gone.has(socket.conn.id)) continue
+        this.write(socket, { jsonrpc: "2.0", method: "deliver", params: { seq, endpoint: target.remote, message: envelope } })
+        pushed = true
+      }
+    })
+    if (!pushed && this.wakeOptions.crossAccount) {
+      this.afterCommit(method, () => {
+        const call = this.wakeCall(target.machine)
+        this.machineWake(target.machine, target.id, envelope, fromAccountId)
+        if (this.wakeCall(target.machine) !== call) this.wakeCounted(fromAccountId, seq, this.now())
+      })
+    }
+    this.afterCommit(method, () => this.wake(target.id))
+    return pushed
   }
 
   /** a subscription call on a topic of a contact account: checked here, then run by that account's hub as this endpoint */
@@ -2272,93 +2285,103 @@ export class RelayHub {
   private async publishContacts(from: string, result: Published, send: SendParams): Promise<Published> {
     if (!result.contacts?.length || result.duplicate) return result
     const core = this.relay
-    const link = this.deps.crossAccount
-    const counts = { reached: result.reached, queued: result.queued, refused: result.refused }
-    const sender = core.xsender(from)
-    const now = this.now()
-    for (const { account, endpoints, muted } of result.contacts) {
-      const refuse = () => (counts.refused += endpoints.length)
-      const contact = link?.deliverTopic ? await link.contactByHandle(account) : null
-      if (!link?.deliverTopic || !contact || contact.dir === "in" || !sender || !this.xcounters || !this.xkey) {
-        refuse()
+    const done = { ...result }
+    const context = this.afterCommit("publish", () => ({ sender: core.xsender(from), now: this.now() }))
+    const sender = context?.sender
+    for (const group of result.contacts) {
+      const delivered = sender && (await this.afterCommit("publish", () => this.publishContact(sender, context.now, result, send, group)))
+      if (!delivered) {
+        done.refused += group.endpoints.length
         continue
       }
-      const bytes = new TextEncoder().encode(send.body).length
-      if (
-        !allowlisted(contact.allow, sender.machine, sender.handle, sender.depth) ||
-        bytes > XLIMITS.bodyBytes ||
-        send.data_class === "private" ||
-        result.hop > this.limits.hopMax
-      ) {
-        refuse()
-        continue
-      }
-      const own = `${link.self.handle}/${sender.machine}/${sender.handle || "me"}`
-      const expiresAt = now + (send.ttl_s ?? LIMITS.ttlDefaultS) * 1000
-      const bucket = `${account}|${result.topic}`
-      try {
-        this.xcounters.check(contact, sender.remote, bucket, result.thread)
-      } catch {
-        refuse()
-        continue
-      }
-      const declared = declaredLimits(contact.limits)
-      let message: XTopicDelivery["message"] = {
-        id: result.id,
-        from: {
-          account: link.self.handle,
-          address: own,
-          human: false,
-          auth: "contact",
-          rel: `contact:${link.self.handle}`,
-          machine: sender.machine,
-          harness: sender.harness,
-        },
-        body: send.body,
-        kind: send.kind ?? "message",
-        thread: result.thread,
-        hop: result.hop,
-        client_id: this.deps.hash(`${own}|${result.topic}|${result.id}|${contact.peerId}`),
-        created_at: now,
-        expires_at: expiresAt,
-        grant: replyGrant(this.deps.hash, this.xkey, result.id, from, contact.peerId, expiresAt),
-        ...(declared ? { limits: declared } : {}),
-      }
-      const verdict = await link.gate.egress(
-        { ...message, to: "topic/", reply_to: null },
-        { side: "egress", account: link.self.handle, peer: contact.peerHandle, peer_id: contact.peerId, sender: from, topic: true },
-      )
-      if (verdict.verdict === "redact") message = { ...message, body: verdict.body }
-      else if (verdict.verdict !== "pass") {
-        refuse()
-        continue
-      }
-      try {
-        this.xcounters.check(contact, sender.remote, bucket, result.thread)
-      } catch {
-        refuse()
-        continue
-      }
-      const refund = this.xcounters.sent(contact, sender.remote, bucket, result.thread)
-      try {
-        const delivered = await link.deliverTopic(contact, { topic: result.topic, endpoints, ...(muted?.length ? { probe: muted } : {}), message })
-        counts.reached += delivered.reached
-        counts.queued += delivered.queued
-        counts.refused += delivered.refused
-        if (Array.isArray(delivered.gone))
+      done.reached += delivered.reached
+      done.queued += delivered.queued
+      done.refused += delivered.refused
+      const { gone } = delivered
+      if (Array.isArray(gone)) {
+        this.afterCommit("publish", () =>
           core.dropContactSubscribers(
             result.topic,
-            account,
-            delivered.gone.filter((id) => endpoints.includes(id) || muted?.includes(id)),
-          )
-      } catch (error) {
-        if (!(error instanceof RelayError) || error.code === "unavailable") refund()
-        refuse()
+            group.account,
+            gone.filter((id) => group.endpoints.includes(id) || group.muted?.includes(id)),
+          ),
+        )
       }
     }
-    const done = { ...result, ...counts }
-    if (typeof send.client_id === "string") core.settlePublish(from, send.client_id, done)
+    const key = send.client_id
+    if (typeof key === "string") this.afterCommit("publish", () => core.settlePublish(from, key, done))
     return done
+  }
+
+  private async publishContact(
+    sender: XEndpoint,
+    now: number,
+    result: Published,
+    send: SendParams,
+    { account, endpoints, muted }: NonNullable<Published["contacts"]>[number],
+  ): Promise<XTopicDelivered | undefined> {
+    const link = this.deps.crossAccount
+    if (!link?.deliverTopic) return
+    const contact = await link.contactByHandle(account)
+    if (!contact || contact.dir === "in" || !this.xcounters || !this.xkey) return
+    const bytes = new TextEncoder().encode(send.body).length
+    if (
+      !allowlisted(contact.allow, sender.machine, sender.handle, sender.depth) ||
+      bytes > XLIMITS.bodyBytes ||
+      send.data_class === "private" ||
+      result.hop > this.limits.hopMax
+    )
+      return
+    const own = `${link.self.handle}/${sender.machine}/${sender.handle || "me"}`
+    const expiresAt = now + (send.ttl_s ?? LIMITS.ttlDefaultS) * 1000
+    const bucket = `${account}|${result.topic}`
+    try {
+      this.xcounters.check(contact, sender.remote, bucket, result.thread)
+    } catch (error) {
+      if (!(error instanceof RelayError)) throw error
+      return
+    }
+    const declared = declaredLimits(contact.limits)
+    let message: XTopicDelivery["message"] = {
+      id: result.id,
+      from: {
+        account: link.self.handle,
+        address: own,
+        human: false,
+        auth: "contact",
+        rel: `contact:${link.self.handle}`,
+        machine: sender.machine,
+        harness: sender.harness,
+      },
+      body: send.body,
+      kind: send.kind ?? "message",
+      thread: result.thread,
+      hop: result.hop,
+      client_id: this.deps.hash(`${own}|${result.topic}|${result.id}|${contact.peerId}`),
+      created_at: now,
+      expires_at: expiresAt,
+      grant: replyGrant(this.deps.hash, this.xkey, result.id, sender.id, contact.peerId, expiresAt),
+      ...(declared ? { limits: declared } : {}),
+    }
+    const verdict = await link.gate.egress(
+      { ...message, to: "topic/", reply_to: null },
+      { side: "egress", account: link.self.handle, peer: contact.peerHandle, peer_id: contact.peerId, sender: sender.id, topic: true },
+    )
+    if (verdict.verdict === "redact") message = { ...message, body: verdict.body }
+    else if (verdict.verdict !== "pass") return
+    try {
+      this.xcounters.check(contact, sender.remote, bucket, result.thread)
+    } catch (error) {
+      if (!(error instanceof RelayError)) throw error
+      return
+    }
+    const refund = this.xcounters.sent(contact, sender.remote, bucket, result.thread)
+    try {
+      return await link.deliverTopic(contact, { topic: result.topic, endpoints, ...(muted?.length ? { probe: muted } : {}), message })
+    } catch (error) {
+      if (!(error instanceof RelayError) || error.code === "unavailable") refund()
+      throw error
+    }
   }
 
   /** one publish from a contact's topic to subscribers of this account (the host's internal route, never a client) */
@@ -2470,24 +2493,12 @@ export class RelayHub {
         counts.reached++
         continue
       }
-      core.observe(id)
-      this.stash(stored)
-      let pushed = false
-      for (const socket of this.deps.sockets()) {
-        if (socket.conn.role !== "bridge" || !socket.conn.subscribed || socket.conn.machine !== ok.target.machine || this.gone.has(socket.conn.id)) continue
-        this.write(socket, { jsonrpc: "2.0", method: "deliver", params: { seq, endpoint: ok.target.remote, message: envelope } })
-        pushed = true
-      }
-      if (!pushed && this.wakeOptions.crossAccount) {
-        const call = this.wakeCall(ok.target.machine)
-        this.machineWake(ok.target.machine, id, envelope, fromAccountId)
-        if (this.wakeCall(ok.target.machine) !== call) this.wakeCounted(fromAccountId, seq, this.now())
-      }
-      this.wake(id)
-      if (pushed) counts.reached++
+      this.afterCommit("xtopicDeliver", () => this.stash(stored))
+      this.afterCommit("xtopicDeliver", () => core.observe(id))
+      if (this.pushContact("xtopicDeliver", fromAccountId, ok.target, seq, envelope)) counts.reached++
       else counts.queued++
     }
-    this.surface()
+    this.afterCommit("xtopicDeliver", () => this.surface())
     return { ...counts, ...(gone.length ? { gone } : {}) }
   }
 
@@ -2603,6 +2614,7 @@ export class RelayHub {
       log: (line) => this.deps.log?.("relay_judge", { account: this.account, line }),
       wake: (endpoint) => this.wake(endpoint),
       notice: (endpoint, text) => this.xnotice(endpoint, text),
+      afterRelease: (notify) => this.afterCommit("holdRelease", notify),
       within: (origin, fn) => this.relay.within(origin.machine ?? null, fn),
       expired: (id) => this.objHoldDropped(id),
     })
@@ -3519,18 +3531,27 @@ export class RelayHub {
     }
     const result = commit()
     if (!result.duplicate) {
-      this.stash(bytes)
+      this.afterCommit(method, () => this.stash(bytes))
       this.afterCommit(method, () => this.delivered(sender, result, send.kind ?? "message"))
     }
     return result
   }
 
-  private afterCommit(method: string, notify: () => void): void {
+  private afterCommit<T>(method: string, notify: () => Promise<T>): Promise<T | undefined> | undefined
+  private afterCommit<T>(method: string, notify: () => T): T | undefined
+  private afterCommit<T>(method: string, notify: () => T | Promise<T>): T | Promise<T | undefined> | undefined {
     try {
-      notify()
+      const result = notify()
+      return result instanceof Promise ? result.catch((error) => this.logAfterCommit(method, error)) : result
     } catch (error) {
-      this.deps.log?.("relay_internal_error", { account: this.account, method, error: error instanceof Error ? error.name : "error" })
+      return this.logAfterCommit(method, error)
     }
+  }
+
+  private logAfterCommit(method: string, error: unknown): undefined {
+    try {
+      this.deps.log?.("relay_internal_error", { account: this.account, method, error: error instanceof Error ? error.name : "error" })
+    } catch {}
   }
 
   /** bytes of message bodies held, and of the messages from other accounts */
@@ -4472,7 +4493,7 @@ export class RelayHub {
       ttl_s: Math.min(left, LIMITS.ttlMaxS),
     }
     const result = await this.xsend(hold.sender, send, { tty: msg.from.human, hop: msg.hop, judged: true, clientId: msg.client_id, id: hold.hold_id })
-    this.surface()
+    this.afterCommit("xsend", () => this.surface())
     return result
   }
 

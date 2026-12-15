@@ -67,6 +67,7 @@ export interface JudgeGateOptions {
   wake: (endpoint: string) => void
   /** a status notice to a hold's sender; default core.judgeNotice, then wake */
   notice?: ((endpoint: string, text: string) => void) | undefined
+  afterRelease?: (notify: () => void) => void
   /** runs fn where the sender's unqualified addresses resolve (default: as it is) */
   within?: (<T>(origin: Origin, fn: () => T) => T) | undefined
   /** the reader of a model's key_file; without one a key_file model judges with the prefilter only */
@@ -112,9 +113,6 @@ interface HoldRow {
 }
 
 type StoredVerdict = Verdict & { boundary: string; to: string[] }
-
-// SQLite needs the partial index predicate even when filtering for just one open state.
-const OPEN_HOLDS = "state IN ('held', 'releasing')"
 
 /** a hold as the human's review lists it: never the body */
 export interface HoldView {
@@ -162,7 +160,7 @@ export class JudgeGate {
        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, by TEXT, resolved_at INTEGER, claim TEXT)`,
     )
     if (!JudgeGate.hasClaim(o.sql)) o.sql.all("ALTER TABLE judge_holds ADD COLUMN claim TEXT")
-    o.sql.all(`CREATE INDEX IF NOT EXISTS judge_holds_open ON judge_holds(from_ep) WHERE ${OPEN_HOLDS}`)
+    o.sql.all("CREATE INDEX IF NOT EXISTS judge_holds_sender ON judge_holds(from_ep, state)")
     o.sql.all(
       `CREATE TABLE IF NOT EXISTS judge_sent (from_ep TEXT NOT NULL, client_id TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL,
        PRIMARY KEY (from_ep, client_id))`,
@@ -251,7 +249,7 @@ export class JudgeGate {
     if (!Number.isInteger(ttl) || ttl < 1 || ttl > LIMITS.ttlMaxS) throw new RelayError("invalid_params", `ttl_s must be 1 to ${LIMITS.ttlMaxS}`)
     const seen = params.client_id === undefined ? undefined : this.seen(from, params)
     if (seen) return seen
-    const waiting = one<{ n: number }>(this.o.sql, `SELECT COUNT(*) AS n FROM judge_holds WHERE from_ep = ? AND ${OPEN_HOLDS}`, from)!.n
+    const waiting = one<{ n: number }>(this.o.sql, "SELECT COUNT(*) AS n FROM judge_holds WHERE from_ep = ? AND state IN ('held', 'releasing')", from)!.n
     if (waiting >= this.limits.heldPerSender)
       throw new RelayError("rate_limited", `${waiting} of your messages wait for review by your human; send more once they released or refused some`, 3600)
     this.spend(policy, from, tree)
@@ -324,7 +322,7 @@ export class JudgeGate {
   private heldRetry(from: string, params: SendParams): SendResult | undefined {
     const held = one<{ id: string; params: string }>(
       this.o.sql,
-      `SELECT id, params FROM judge_holds WHERE from_ep = ? AND ${OPEN_HOLDS} AND json_extract(params, '$.client_id') = ?`,
+      `SELECT id, params FROM judge_holds WHERE from_ep = ? AND state IN ('held', 'releasing') AND json_extract(params, '$.client_id') = ?`,
       from,
       params.client_id!,
     )
@@ -406,9 +404,8 @@ export class JudgeGate {
 
   /** the held messages, newest first, without bodies */
   holds(state?: string): HoldView[] {
-    const filter = state === "held" || state === "releasing" ? `${OPEN_HOLDS} AND state = ?` : "state = ?"
     const rows = state
-      ? this.o.sql.all<HoldRow>(`SELECT * FROM judge_holds WHERE ${filter} ORDER BY created_at DESC, rowid DESC LIMIT 200`, state)
+      ? this.o.sql.all<HoldRow>(`SELECT * FROM judge_holds WHERE state = ? ORDER BY created_at DESC, rowid DESC LIMIT 200`, state)
       : this.o.sql.all<HoldRow>(`SELECT * FROM judge_holds ORDER BY created_at DESC, rowid DESC LIMIT 200`)
     return rows.map((row) => this.view(row))
   }
@@ -479,18 +476,21 @@ export class JudgeGate {
     }
     if (redacted) result = { ...result, redacted }
     if (!remembered) this.rememberDelivered(row.from_ep, params, result)
-    notifyAfterSend(!!origin.obj?.comment, this.o.log, () => {
+    const afterRelease = this.o.afterRelease ?? ((notify) => notifyAfterSend(!!origin.obj?.comment, this.o.log, notify))
+    afterRelease(() =>
       this.o.core.auditJudge("judge_override", row.from_ep, id, {
         ...this.storedDetail(row, verdict),
         by: options.by,
         action: redacted ? "release_redacted" : "release",
         ...(redacted ? { redacted } : {}),
-      })
+      }),
+    )
+    afterRelease(() =>
       this.tell(
         row.from_ep,
         `relay: your message held for review as ${id} was released by your human${redacted ? " with redactions" : ""} and delivered as ${result.id}`,
-      )
-    })
+      ),
+    )
     return result
   }
 
@@ -516,7 +516,7 @@ export class JudgeGate {
   }
 
   private expire(now: number): void {
-    for (const row of this.o.sql.all<HoldRow>(`SELECT * FROM judge_holds WHERE ${OPEN_HOLDS} AND expires_at <= ?`, now)) {
+    for (const row of this.o.sql.all<HoldRow>(`SELECT * FROM judge_holds WHERE state IN ('held', 'releasing') AND expires_at <= ?`, now)) {
       const verdict = JSON.parse(row.verdict) as StoredVerdict
       this.resolve(row, "expired", null)
       this.o.core.auditJudge("judge_expire", row.from_ep, row.id, this.storedDetail(row, verdict))
