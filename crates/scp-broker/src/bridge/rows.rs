@@ -1,6 +1,7 @@
 //! Other machines' endpoints as rows of this broker: keyed by `remote` (`<machine>/<handle>`) under a handle no local claim can take.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use scp_core::protocol::{
     ErrorCode, HOP_FLOOR_MAX, LIMITS, PRESENCES, STATUS_STATES, ScopeDirection,
@@ -29,6 +30,14 @@ pub const SYNC_PARTS: u64 = 4096;
 const REFS: [&str; 4] = ["human", "policy", "inherited", "gone"];
 const SCOPE_BYTES: usize = 16 * 1024;
 const DEPTH_MAX: i64 = 16;
+
+static MIRROR_IDS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT id FROM endpoints WHERE remote IS NULL AND kind != 'system' AND {} AND {} >= ? ORDER BY created_at, id",
+        crate::world::LIVE_HANDLE,
+        crate::store::schema::mirror_activity_sql()
+    )
+});
 
 struct MirrorChanges {
     seen: HashSet<String>,
@@ -1678,12 +1687,7 @@ impl Core {
     }
 
     async fn local_rows_since(&self, since: i64) -> Result<Vec<(Row, Value)>, RpcError> {
-        let rows = self
-            .rows_by_id(
-                &format!("SELECT id FROM endpoints WHERE remote IS NULL AND kind != 'system' AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_' AND (kind != 'agent' OR {} >= ? OR COALESCE(connections,0) > 0 OR COALESCE(wakers,0) > 0) ORDER BY created_at, id", crate::views::ACTIVE_SQL),
-                &[SqlValue::Int(since)],
-            )
-            .await?;
+        let rows = self.rows_by_id(&MIRROR_IDS, &[SqlValue::Int(since)]).await?;
         let mut out = Vec::new();
         for row in rows {
             let row = std::sync::Arc::unwrap_or_clone(row);
@@ -1734,6 +1738,73 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{Engine, schema::migrate};
+
+    #[tokio::test]
+    async fn mirror_cutoff_searches_the_activity_index() {
+        let core = crate::endpoints::tests::fixture().await.unwrap();
+        let query = format!("EXPLAIN QUERY PLAN {}", *MIRROR_IDS);
+        let plan = core.store.all(&query, &[SqlValue::Int(5)]).await.unwrap();
+        let mut steps = plan.iter().filter_map(|row| text(row, "detail"));
+        assert!(
+            steps.any(|op| op.starts_with("SEARCH ") && op.contains("INDEX endpoints_mirror ")),
+            "{plan:?}"
+        );
+        let dir = core.paths.dir.clone();
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn indexed_mirror_preserves_ids_and_order_at_cutoff_boundaries() {
+        const OLD: &str = "SELECT id FROM endpoints WHERE remote IS NULL AND kind != 'system'
+            AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_'
+            AND (kind != 'agent' OR MAX(created_at, COALESCE(last_seen,0), COALESCE(hook_seen,0), COALESCE(last_received_at,0), COALESCE(mail_at,0)) >= ?
+                 OR COALESCE(connections,0) > 0 OR COALESCE(wakers,0) > 0)
+            ORDER BY created_at, id";
+        for engine in [
+            Engine::Sqlite,
+            #[cfg(feature = "turso")]
+            Engine::Turso,
+        ] {
+            let dir =
+                std::env::temp_dir().join(format!("scp-mirror-{:032x}", rand::random::<u128>()));
+            std::fs::create_dir(&dir).unwrap();
+            let store = engine.open(&dir.join("relay.db")).unwrap();
+            migrate(store.as_ref(), 1).await.unwrap();
+            store
+                .all(
+                    "INSERT INTO endpoints (id, handle, kind, created_at, remote, connections, wakers,
+                                            last_seen, hook_seen, last_received_at, mail_at) VALUES
+                     ('z', 'z', 'agent', 5, NULL, 0, 0, NULL, NULL, NULL, NULL),
+                     ('a', 'a', 'agent', 5, NULL, 0, 0, NULL, NULL, NULL, NULL),
+                     ('seen', 'seen', 'agent', 2, NULL, 0, 0, 6, NULL, NULL, NULL),
+                     ('hook', 'hook', 'agent', 2, NULL, 0, 0, NULL, 7, NULL, NULL),
+                     ('read', 'read', 'agent', 2, NULL, 0, 0, NULL, NULL, 8, NULL),
+                     ('mail', 'mail', 'agent', 2, NULL, 0, 0, NULL, NULL, NULL, 9),
+                     ('live', 'live', 'agent', 0, NULL, 1, 0, NULL, NULL, NULL, NULL),
+                     ('wake', 'wake', 'agent', 0, NULL, 0, 1, NULL, NULL, NULL, NULL),
+                     ('gone', 'gone:x', 'agent', 3, NULL, 1, 0, NULL, NULL, NULL, NULL),
+                     ('old', '_gone_x', 'agent', 3, NULL, 0, 1, NULL, NULL, NULL, NULL),
+                     ('away', 'away', 'agent', 3, 'm/x', 1, 0, NULL, NULL, NULL, NULL)",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let mut indexed = Vec::new();
+            for cutoff in [i64::MIN, 0, 1, 5, 6, 7, 8, 9, 10, i64::MAX] {
+                let params = [SqlValue::Int(cutoff)];
+                indexed.push((cutoff, store.all(&MIRROR_IDS, &params).await.unwrap()));
+            }
+            store.all("DROP INDEX endpoints_mirror", &[]).await.unwrap();
+            for (cutoff, new) in indexed {
+                let old = store.all(OLD, &[SqlValue::Int(cutoff)]).await.unwrap();
+                assert_eq!(new, old, "{engine:?} cutoff {cutoff}");
+            }
+            drop(store);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     #[test]
     fn sticky_caps_keep_seen_caps_and_take_only_widened_entries() {

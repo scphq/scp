@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import { describe, expect, test } from "bun:test"
-import { type Envelope, GONE_PREFIX, LIMITS, RelayError, type Sql, type SqlValue, wrapMessage } from "@scp-dev/core"
+import { type Envelope, GONE_PREFIX, LIMITS, RelayCore, RelayError, type Sql, type SqlValue, wrapMessage } from "@scp-dev/core"
 import { FederatedCore, type FederatedOptions, type RemoteView } from "./federation"
 
 const START = 1_800_000_000_000
@@ -77,6 +77,21 @@ test("dropping topic mail counts unread publishes from both inboxes and preserve
   expect(db.query("SELECT body FROM deliveries JOIN messages ON message_id = id ORDER BY seq").values()).toEqual([["read"], ["tagged"], ["virtual"]])
   expect(db.query("SELECT id FROM xinbox ORDER BY seq").values()).toEqual([["x-read"], ["x-tagged"], ["x-virtual"]])
   expect(dropped).toEqual({ deliveries: 2, subscriptions: 0 })
+})
+
+test("the plain core gains the local mirror index when it migrates to federation", () => {
+  const db = new Database(":memory:")
+  const sql: Sql = { all: <T>(query: string, ...params: SqlValue[]) => db.query(query).all(...params) as T[] }
+  const options: FederatedOptions = { now: () => START, hash: (value) => value, transaction: (fn) => db.transaction(fn)() }
+  const mirror = () => db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'endpoints_mirror'").values()
+  new RelayCore(sql, options).migrate()
+  expect(mirror()).toEqual([])
+  const core = new FederatedCore(sql, options)
+  core.migrate()
+  expect(mirror()).toEqual([["endpoints_mirror"]])
+  core.migrate()
+  expect(mirror()).toEqual([["endpoints_mirror"]])
+  db.close()
 })
 
 test("mirror candidates read local agents in the history window, plus live agents", () => {

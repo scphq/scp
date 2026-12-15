@@ -163,6 +163,16 @@ const HOT_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS endpoints_harness_session ON endpoints (harness_session) WHERE harness_session IS NOT NULL",
 ];
 
+// Live rows must pass even the largest history cutoff.
+pub(crate) fn mirror_activity_sql() -> String {
+    format!(
+        "CASE WHEN kind != 'agent' OR COALESCE(connections,0) > 0 OR COALESCE(wakers,0) > 0
+               THEN 9223372036854775807
+               ELSE {active} END",
+        active = crate::views::ACTIVE_SQL
+    )
+}
+
 const ENDPOINT_COLUMNS: &[(&str, &str)] = &[
     ("tree", "TEXT"),
     ("parent_ep", "TEXT"),
@@ -487,6 +497,7 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
             )
             .await?;
     }
+    let mirror_activity = mirror_activity_sql();
     for statement in [
         "CREATE INDEX IF NOT EXISTS endpoints_process ON endpoints (process)",
         "CREATE INDEX IF NOT EXISTS endpoints_parent ON endpoints (parent_ep)",
@@ -494,6 +505,10 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
         "CREATE INDEX IF NOT EXISTS endpoints_session_key ON endpoints (session_key)",
         "CREATE INDEX IF NOT EXISTS endpoints_seen ON endpoints (COALESCE(last_seen, created_at))",
         "CREATE UNIQUE INDEX IF NOT EXISTS endpoints_remote ON endpoints (remote) WHERE remote IS NOT NULL",
+        &format!("CREATE INDEX IF NOT EXISTS endpoints_mirror ON endpoints (
+          {mirror_activity},
+          created_at, id
+        ) WHERE remote IS NULL AND kind != 'system' AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_'"),
     ] {
         store.all(statement, &[]).await?;
     }
