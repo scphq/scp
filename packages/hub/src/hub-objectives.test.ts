@@ -1082,16 +1082,28 @@ test("a held send to an unknown member follows the original machine binding acro
   expect(core.checkObjectiveHolder(endpoint.address, legacy)).toBe(false)
 })
 
-for (const change of ["different member", "unknown member on a new binding", "missing holder record"]) {
+test("a held chat turn without a holder record reaches the unchanged endpoint", async () => {
+  const { hub, call, owner, db, sql, chat, deliveries } = await chatSetup(true)
+  await call(owner, "obj_chat_send", { chat: chat.id, text: "private turn" })
+  const id = hub.holds()[0]!.id
+  db.query("UPDATE judge_holds SET origin = json_remove(origin, '$.objHolder') WHERE id = ?").run(id)
+  const released = await hub.holdRelease(id, { by: owner.member })
+  expect(deliveries()).toEqual([released.id])
+  expect(objectiveMailDrops(sql)).toEqual([])
+})
+
+for (const change of ["different member", "unknown member on a new binding"]) {
   test(`a held chat turn is taken back once (${change})`, async () => {
     const { hub, call, owner, db, sql, chat, item } = await chatSetup(true)
     const sent = await call(owner, "obj_chat_send", { chat: chat.id, text: "private turn" })
     const id = hub.holds()[0]!.id
     if (change === "different member") db.run("UPDATE machines SET actor_id = 'n' WHERE name = 'laptop'")
-    else if (change === "unknown member on a new binding") db.run("UPDATE machines SET actor_id = '0', grant_binding = 'next' WHERE name = 'laptop'")
-    else db.query("UPDATE judge_holds SET origin = json_remove(origin, '$.objHolder') WHERE id = ?").run(id)
+    else db.run("UPDATE machines SET actor_id = '0', grant_binding = 'next' WHERE name = 'laptop'")
     const release = () => hub.holdRelease(id, { by: owner.member })
     await expect(release()).rejects.toMatchObject({ code: "not_found" })
+    expect(db.query("SELECT body FROM messages WHERE kind = 'status' AND body LIKE ?").all(`%held for review as ${id}%`)).toEqual([
+      { body: expect.stringContaining("was not delivered because the objectives recipient changed") },
+    ])
     expect(hub.holdShow(id).state).toBe("refused")
     await expect(release()).rejects.toMatchObject({ code: "not_found" })
     expect(db.query("SELECT id FROM messages WHERE thread = ?").all(`chat:${chat.id}`)).toEqual([])

@@ -410,7 +410,7 @@ impl AccountHub {
         }
     }
 
-    async fn judge_notice(&self, endpoint: &str, text: &str) {
+    pub(super) async fn judge_notice(&self, endpoint: &str, text: &str) {
         let Ok(rows) = self.endpoints().await else {
             tracing::warn!("hold notice recipient unavailable");
             return;
@@ -787,20 +787,27 @@ impl AccountHub {
         let ask = self.obj_held(id).await;
         let mut obj_holder = None;
         if origin.get("obj_holder").is_some() || ask.is_some() {
-            let prior = serde_json::from_value(origin["obj_holder"].clone()).ok();
-            let target = ask.as_ref().and_then(|v| v["to"].as_str());
             match self
-                .obj_recipient(&sent["to"], target, prior.as_ref(), true)
+                .obj_release_recipient(&sent["to"], &origin, ask.as_ref(), hold.created_at)
                 .await
             {
                 Ok(Some(current)) => obj_holder = Some(current),
                 Ok(None) => {
                     let refused = Self::resolved_hold(hold, "refused", Some(by))?;
-                    if !self.store.update_hold(&self.account_id, refused, "held").await? {
+                    if !self
+                        .store
+                        .update_hold(&self.account_id, refused, "held")
+                        .await?
+                    {
                         return Err(no_hold(id));
                     }
                     self.obj_hold_refused(id).await;
-                    return Err(Error::new("not_found", "the objectives recipient changed"));
+                    self.judge_notice(
+                        &from,
+                        &format!("relay: your message held for review as {id} was not delivered because the objectives recipient changed"),
+                    )
+                    .await;
+                    return Err(obj::recipient_changed());
                 }
                 Err(error) => return Err(error),
             }

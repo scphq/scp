@@ -2602,6 +2602,86 @@ fn delivers_of(rx: &mut mpsc::Receiver<String>) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn legacy_staged_wake_reaches_an_unchanged_holder() {
+    legacy_staged_wake(false).await;
+}
+
+#[tokio::test]
+async fn legacy_staged_wake_notifies_once_after_a_holder_change_with_an_empty_inbox() {
+    legacy_staged_wake(true).await;
+}
+
+async fn legacy_staged_wake(changed: bool) {
+    let (hub, g) = fixture().await;
+    let (account, home, sender, mut to) = two_agents(&hub, &g).await;
+    let mut local = account.lock().await;
+    let claim = |member: &str, at: i64| HubWrite {
+        claim_members: vec![(to.id.clone(), member.to_owned())],
+        holder_at: Some(at),
+        ..HubWrite::default()
+    };
+    hub.store
+        .hub_write(&g.user_id, claim("first", to.created_at))
+        .await
+        .unwrap();
+    let id = validation::new_id("msg_");
+    let mut request = json!(wake(&sender, &to));
+    request["obj"] = json!({"space":"work","item":"item","seq":1,"type":"woke"});
+    let payload = json!({"id":id,"sender":sender.id,"to":to.id,"request":request});
+    home.host.stage("request", &payload).await.unwrap();
+    home.host.stage("request", &payload).await.unwrap();
+    let later = crate::now_ms() + 1;
+    to.last_seen = Some(later);
+    hub.store.put_endpoint(&g.user_id, to.clone()).await.unwrap();
+    if changed {
+        hub.store
+            .hub_write(&g.user_id, claim("next", later))
+            .await
+            .unwrap();
+    }
+    local.obj_flush().await;
+    assert!(home.host.staged(1).await.unwrap().is_empty());
+    let mail = hub.store.deliveries(&g.user_id, &to.id, 0).await.unwrap();
+    let notices = hub
+        .store
+        .deliveries(&g.user_id, &sender.id, 0)
+        .await
+        .unwrap();
+    if !changed {
+        assert_eq!(mail.len(), 1);
+        assert_eq!(mail[0].message_id, id);
+        assert!(notices.is_empty());
+        return;
+    }
+    assert!(mail.is_empty());
+    assert_eq!(notices.len(), 1);
+    let notice = hub
+        .store
+        .message(&g.user_id, &notices[0].message_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(notice.kind, "status");
+    assert!(notice.envelope.contains(&id));
+    assert!(notice.envelope.contains("the objectives recipient changed"));
+    let events = hub
+        .store
+        .events(&g.user_id, scp_relay_store::EventLog::Audit, 0)
+        .await
+        .unwrap();
+    let mut drops = events
+        .iter()
+        .filter(|e| e.kind == "objectives_mail_dropped");
+    let drop = drops.next().unwrap();
+    assert_eq!(drop.endpoint.as_ref(), Some(&to.id));
+    assert_eq!(
+        serde_json::from_str::<Value>(&drop.detail).unwrap(),
+        json!({"deliveries":1,"reason":"carry"})
+    );
+    assert!(drops.next().is_none());
+}
+
+#[tokio::test]
 async fn staged_assignment_and_wake_drop_once_when_the_binding_changes_member() {
     let (hub, g) = fixture().await;
     let (account, _, mut rx) = objectives_bridge(&hub, &g, "laptop", true).await;
@@ -2645,6 +2725,19 @@ async fn staged_assignment_and_wake_drop_once_when_the_binding_changes_member() 
     local.obj_flush().await;
     assert!(home.host.staged(1).await.unwrap().is_empty());
     assert!(obj_delivers(&mut rx).is_empty());
+    let notices: Vec<_> = hub
+        .store
+        .messages(&g.user_id, None, 0, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.kind == "status" && m.envelope.contains("the objectives recipient changed"))
+        .collect();
+    assert_eq!(notices.len(), 2);
+    for entry in &staged {
+        let id = string(&entry.payload, "id");
+        assert!(notices.iter().any(|m| m.envelope.contains(id)));
+    }
     let endpoint = item["agent"].as_str().unwrap();
     assert!(
         hub.store

@@ -777,6 +777,10 @@ export class RelayHub {
     const released = await gate.release(id, options, (from, send, origin) => {
       if (saved && "comment" in saved && !origin.obj?.comment) origin.obj = saved
       if (!saved || !("chat" in saved) || !origin.release) return this.deliverJudged(from, send, origin)
+      if (origin.obj && !origin.objHolder) {
+        const chat = one<{ endpoint_id: string | null }>(this.deps.sql, "SELECT endpoint_id FROM obj_chats WHERE id = ?", saved.chat)
+        if (chat?.endpoint_id) origin.obj.to = chat.endpoint_id
+      }
       const { resolve } = origin.release
       let settling = false
       origin.release.resolve = () => {
@@ -2663,8 +2667,11 @@ export class RelayHub {
     )
   }
 
-  private readonly deliverJudged: Deliver = async (from, send, { machine, objHolder, ...origin }) => {
-    if (origin.obj && !this.relay.checkObjectiveHolder(send.to, objHolder, origin.obj.to)) throw new ObjectiveHolderChanged()
+  private readonly deliverJudged: Deliver = async (from, send, { machine, objHolder, heldAt, ...origin }) => {
+    if (origin.obj && !this.relay.checkObjectiveHolder(send.to, objHolder, origin.obj.to, heldAt)) {
+      if (heldAt === undefined) this.xnotice(from, "relay: your message was not delivered because the objectives recipient changed")
+      throw new ObjectiveHolderChanged()
+    }
     return isTopicAddress(send.to)
       ? ((await this.publishContacts(from, this.publishOn(machine ?? null, from, send, origin), send, origin.release?.id)) as unknown as SendResult)
       : this.deliverOn(machine ?? null, from, send, origin)

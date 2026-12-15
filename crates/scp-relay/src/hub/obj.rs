@@ -326,6 +326,20 @@ fn carry_drop(endpoint: &str) -> (scp_relay_store::EventLog, scp_relay_store::Ev
     )
 }
 
+pub(super) fn recipient_changed() -> Error {
+    Error::new(
+        "not_found",
+        "message not delivered because the objectives recipient changed",
+    )
+}
+
+/// The ordered outbox can retry its head after any recipient's notice commits.
+#[derive(Default)]
+struct StagedDrops {
+    previous: Option<String>,
+    recipients: HashSet<String>,
+}
+
 /// One delivery batch or replay page. Ordinary mail needs no objectives store or directory.
 #[derive(Default)]
 pub(super) struct MailAccess {
@@ -1954,13 +1968,79 @@ impl AccountHub {
         Ok(xacct::Dispatch::Done(result))
     }
 
-    /// Resolve again after the account lock was released. Legacy holds lack a holder.
-    pub(super) async fn obj_recipient(
+    /// Only holder changes count for old sends. Connection activity updates last_seen.
+    async fn legacy_holder(
+        &self,
+        row: &Endpoint,
+        machines: &[Machine],
+        stored_at: i64,
+    ) -> Result<bool> {
+        if row.created_at > stored_at {
+            return Ok(false);
+        }
+        if let Some(machine) = machines.iter().find(|m| m.name == row.machine) {
+            if machine.created_at > stored_at {
+                return Ok(false);
+            }
+        } else if self
+            .store
+            .tombstones(&self.account_id)
+            .await?
+            .iter()
+            .any(|t| t.name == row.machine && t.at > stored_at)
+        {
+            return Ok(false);
+        }
+        let keys = [
+            format!("obj_holder:{}", row.id),
+            format!("obj_binding:{}", row.machine),
+        ];
+        let times = self.store.states(&self.account_id, &keys).await?;
+        Ok(times
+            .values()
+            .all(|time| time.parse::<i64>().is_ok_and(|at| at <= stored_at)))
+    }
+
+    pub(super) async fn obj_release_recipient(
+        &self,
+        address: &Value,
+        origin: &Value,
+        kept: Option<&Value>,
+        stored_at: i64,
+    ) -> Result<Option<MailHolder>> {
+        let prior = origin
+            .get("obj_holder")
+            .map(|v| serde_json::from_value(v.clone()))
+            .transpose()
+            .map_err(|_| Error::new("unavailable", "invalid stored holder"))?;
+        let mut target = kept.and_then(|v| v["to"].as_str()).map(str::to_owned);
+        if prior.is_none()
+            && let Some(chat) = kept.and_then(|v| v["chat"].as_str())
+        {
+            let home = self.obj_home().await?;
+            target = sql::one(
+                home.engine.sql(),
+                "SELECT endpoint_id FROM obj_chats WHERE id = ?",
+                &sql_args![chat],
+            )
+            .await
+            .map_err(relay_error)?
+            .map(|row| row.opt_str("endpoint_id"))
+            .transpose()
+            .map_err(relay_error)?
+            .flatten();
+        }
+        self.obj_recipient(address, target.as_deref(), prior.as_ref(), Some(stored_at))
+            .await
+    }
+
+    /// Resolve again after the account lock was released.
+    async fn obj_recipient(
         &self,
         address: &Value,
         target: Option<&str>,
         prior: Option<&MailHolder>,
-        releasing: bool,
+        stored_at: Option<i64>,
     ) -> Result<Option<MailHolder>> {
         let rows = self.endpoints().await?;
         let row = self.resolve(address, "", &rows).ok();
@@ -1974,7 +2054,12 @@ impl AccountHub {
             let current =
                 MailHolder::read(Some(self.store.as_ref()), &self.account_id, row, &machines)
                     .await?;
-            if prior.map_or(!releasing, |before| before.matches(&current)) {
+            let unchanged = match (prior, stored_at) {
+                (Some(before), _) => before.matches(&current),
+                (None, Some(at)) => self.legacy_holder(row, &machines, at).await?,
+                (None, None) => true,
+            };
+            if unchanged {
                 return Ok(Some(current));
             }
         }
@@ -2016,7 +2101,7 @@ impl AccountHub {
                 &send["to"],
                 spec["to"].as_str(),
                 origin.obj_holder.as_ref(),
-                false,
+                None,
             )
             .await?
         } else {
@@ -2043,7 +2128,12 @@ impl AccountHub {
             None if chat_turn => Err(Error::new("not_found", "the chat's endpoint is gone")),
             None => Err(Error::new("not_found", "the item's agent is gone")),
             Some(_) if conn.obj_holder.is_none() => {
-                Err(Error::new("not_found", "the objectives recipient changed"))
+                self.judge_notice(
+                    from,
+                    "relay: your message was not delivered because the objectives recipient changed",
+                )
+                .await;
+                Err(recipient_changed())
             }
             Some(_) => self.judged_send(&conn, from, &send, 0).await,
         };
@@ -2336,23 +2426,49 @@ impl AccountHub {
         machines: &[Machine],
         payload: &Value,
     ) -> Result<Option<MailHolder>> {
-        let prior = serde_json::from_value::<MailHolder>(payload["holders"][&row.id].clone());
         let current =
             MailHolder::read(Some(self.store.as_ref()), &self.account_id, row, machines).await?;
-        Ok(prior
-            .is_ok_and(|h| h.can_queue(&current))
-            .then_some(current))
+        let unchanged = if let Some(holders) = payload.get("holders") {
+            serde_json::from_value::<MailHolder>(holders[&row.id].clone())
+                .is_ok_and(|h| h.can_queue(&current))
+        } else {
+            // The old outbox has no timestamp column. new_id encodes milliseconds in base 36.
+            let Some(at) = string(payload, "id")
+                .strip_prefix("msg_")
+                .and_then(|id| id.get(..9))
+                .and_then(|stamp| i64::from_str_radix(stamp, 36).ok())
+            else {
+                return Ok(None);
+            };
+            self.legacy_holder(row, machines, at).await?
+        };
+        Ok(unchanged.then_some(current))
     }
 
-    /// Ordered drain retries the head until unstage succeeds. A drop has no message id on disk.
-    async fn obj_drop_staged(&self, id: &str, mut changes: HubWrite) -> Result<()> {
+    async fn obj_drop_staged(
+        &self,
+        id: &str,
+        sender: &Endpoint,
+        to: &Endpoint,
+        drops: &mut StagedDrops,
+    ) -> Result<()> {
         let key = "obj_dropped";
-        let last = self.store.state(&self.account_id, key).await?;
-        let value = json!(id).to_string();
-        if last.as_ref() != Some(&value) {
-            changes.require_states.push((key.into(), last));
-            changes.states.push((key.into(), Some(value)));
+        drops.recipients.insert(to.id.clone());
+        let value = json!([id, drops.recipients]).to_string();
+        let changes = HubWrite {
+            require_states: vec![(key.into(), drops.previous.replace(value.clone()))],
+            states: vec![(key.into(), Some(value))],
+            events: vec![carry_drop(&to.id)],
+            ..HubWrite::default()
+        };
+        if retired(sender) {
             self.store.hub_write(&self.account_id, changes).await?;
+        } else {
+            let address = self.address(to);
+            let text = format!(
+                "relay: your message {id} to {address} was not delivered because the objectives recipient changed"
+            );
+            self.post_notice(Some(sender), false, &text, changes).await?;
         }
         Ok(())
     }
@@ -2564,22 +2680,26 @@ impl AccountHub {
         else {
             return Ok(Vec::new());
         };
-        if let Some(sent) = self.obj_written(&id).await? {
+        let mut drops = StagedDrops::default();
+        if let Some(sent) = self.obj_written(&id, &mut drops).await? {
             return Ok(sent);
         }
         let short = d.text.split(' ').next().unwrap_or_default().to_owned();
         let mut texts: Vec<(String, Vec<Endpoint>)> = Vec::new();
-        let mut changes = HubWrite::default();
         let mut holders = HashMap::new();
         for to in &d.to {
             let Some(row) = rows.iter().find(|e| &e.id == to) else {
                 continue;
             };
-            if row.kind != "agent" || retired(row) || row.id == sender.id {
+            if row.kind != "agent"
+                || retired(row)
+                || row.id == sender.id
+                || drops.recipients.contains(to)
+            {
                 continue;
             }
             let Some(holder) = self.staged_holder(row, machines, payload).await? else {
-                changes.events.push(carry_drop(to));
+                self.obj_drop_staged(&id, &sender, row, &mut drops).await?;
                 continue;
             };
             if guards::obj_refusal(
@@ -2609,10 +2729,6 @@ impl AccountHub {
                 None => texts.push((text, vec![row.clone()])),
             }
         }
-        if texts.is_empty() && !changes.events.is_empty() {
-            self.obj_drop_staged(&id, changes).await?;
-            return Ok(Vec::new());
-        }
         let expires = now + LIMITS.ttl_default_s as i64 * 1000;
         let obj = serde_json::to_value(&d.obj).unwrap_or(Value::Null);
         let thread = format!("obj:{}", d.obj.item);
@@ -2623,7 +2739,9 @@ impl AccountHub {
             } else {
                 format!("{id}_{n}")
             };
-            if let Some(sent) = self.obj_written(&id).await? {
+            if n > 0
+                && let Some(sent) = self.obj_written(&id, &mut drops).await?
+            {
                 routed.extend(sent);
                 continue;
             }
@@ -2639,6 +2757,7 @@ impl AccountHub {
                 now,
                 expires,
             );
+            let mut changes = HubWrite::default();
             for row in &accepted {
                 holders[&row.id].guard(row, &mut changes);
             }
@@ -2666,7 +2785,7 @@ impl AccountHub {
                             })
                             .collect(),
                         None,
-                        std::mem::take(&mut changes),
+                        changes,
                     )
                     .await?,
             );
@@ -2704,10 +2823,25 @@ impl AccountHub {
     }
 
     /// The deliveries still open of a message written before under this id, to route again; `None` when it was never written.
-    async fn obj_written(&self, id: &str) -> Result<Option<Vec<Delivery>>> {
+    async fn obj_written(
+        &self,
+        id: &str,
+        drops: &mut StagedDrops,
+    ) -> Result<Option<Vec<Delivery>>> {
         if self.store.message(&self.account_id, id).await?.is_none() {
-            let dropped = self.store.state(&self.account_id, "obj_dropped").await?;
-            return Ok((dropped == Some(json!(id).to_string())).then(Vec::new));
+            drops.previous = self.store.state(&self.account_id, "obj_dropped").await?;
+            if let Some(last) = &drops.previous {
+                if last == &json!(id).to_string() {
+                    return Ok(Some(Vec::new()));
+                }
+                if let Ok((message, recipients)) =
+                    serde_json::from_str::<(String, HashSet<String>)>(last)
+                    && message == id
+                {
+                    drops.recipients = recipients;
+                }
+            }
+            return Ok(None);
         }
         Ok(Some(
             self.store
@@ -2863,15 +2997,18 @@ impl AccountHub {
             to,
             request,
         } = q;
-        if let Some(sent) = self.obj_written(&id).await? {
+        let mut drops = StagedDrops::default();
+        if let Some(sent) = self.obj_written(&id, &mut drops).await? {
             return Ok(sent);
+        }
+        if drops.recipients.contains(&to.id) {
+            return Ok(Vec::new());
         }
         let gone = to.kind == "gone" || (request.obj.is_some() && retired(&to));
         let mut changes = HubWrite::default();
         if !gone && request.obj.is_some() {
             let Some(holder) = self.staged_holder(&to, machines, payload).await? else {
-                changes.events.push(carry_drop(&to.id));
-                self.obj_drop_staged(&id, changes).await?;
+                self.obj_drop_staged(&id, &sender, &to, &mut drops).await?;
                 return Ok(Vec::new());
             };
             holder.guard(&to, &mut changes);

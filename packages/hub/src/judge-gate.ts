@@ -38,6 +38,7 @@ export type Origin = {
   machine?: string | null
   obj?: ObjTag
   objHolder?: ReturnType<FederatedCore["objectiveHolder"]>
+  heldAt?: number
   objectives?: boolean
   /** Set by the broker when delivery committed the ask link with this message. */
   recordedAsk?: string
@@ -45,7 +46,7 @@ export type Origin = {
 }
 export class ObjectiveHolderChanged extends RelayError {
   constructor() {
-    super("not_found", "the objectives recipient changed")
+    super("not_found", "message not delivered because the objectives recipient changed")
   }
 }
 /** Pass the origin through to core.send or core.publish so a release commits with its delivery. */
@@ -453,6 +454,7 @@ export class JudgeGate {
         redacted = { n: applied.n, kinds: applied.kinds }
       }
       origin = JSON.parse(row.origin) as Origin
+      origin.heldAt = row.created_at
       origin.release = {
         id,
         resolve: () => this.resolve(row, "released", options.by),
@@ -481,6 +483,7 @@ export class JudgeGate {
     } catch (error) {
       if (error instanceof ObjectiveHolderChanged) {
         this.resolve(row, "refused", options.by)
+        this.tell(row, `relay: your message held for review as ${id} was not delivered because the objectives recipient changed`)
         this.o.expired?.(id)
         throw error
       }

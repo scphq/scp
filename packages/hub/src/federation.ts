@@ -472,12 +472,16 @@ export class FederatedCore extends RelayCore {
   }
 
   /** A held address must still name the same endpoint and controller. */
-  checkObjectiveHolder(address: unknown, prior: ReturnType<FederatedCore["objectiveHolder"]> | undefined, target?: string): boolean {
+  checkObjectiveHolder(address: unknown, prior: ReturnType<FederatedCore["objectiveHolder"]> | undefined, target?: string, heldAt?: number): boolean {
     const endpoint = prior?.endpoint ?? target ?? this.resolve(address).id
-    if (prior && this.objEndpointLive(endpoint) && this.addressOf(endpoint) === address) {
-      const current = this.objectiveHolder(endpoint)
-      const sameBinding = !!prior.bindingKey && prior.bindingKey === current.bindingKey && (prior.binding === null || prior.binding === current.binding)
-      if (prior.member && current.member ? prior.member === current.member : sameBinding) return true
+    if (this.objEndpointLive(endpoint) && this.addressOf(endpoint) === address) {
+      if (prior) {
+        const current = this.objectiveHolder(endpoint)
+        const sameBinding = !!prior.bindingKey && prior.bindingKey === current.bindingKey && (prior.binding === null || prior.binding === current.binding)
+        if (prior.member && current.member ? prior.member === current.member : sameBinding) return true
+      } else if (heldAt !== undefined && !one(this.sql, "SELECT 1 FROM hub_state WHERE key = ? AND value > ?", `obj_holder:${endpoint}`, heldAt)) {
+        return true
+      }
     }
     this.audit("objectives_mail_dropped", endpoint, null, { deliveries: 1, reason: "carry" })
     return false
@@ -630,15 +634,13 @@ export class FederatedCore extends RelayCore {
     // Binding changes already cleared the queue. An unchanged binding covers a missing claim member.
     const member = machine ? this.binder(machine) : null
     if (machine && !member && this.objBinder(machine)) return
+    const changed = `SELECT id FROM endpoints WHERE id IN (SELECT value FROM json_each(?)) AND (? IS NULL OR obj_controller <> ?)`
+    const args = [JSON.stringify(ids), member, member] as const
+    // A held send may be the only mail for an endpoint.
+    this.sql.all(`INSERT OR REPLACE INTO hub_state (key, value) SELECT 'obj_holder:' || id, ? FROM (${changed})`, this.now(), ...args)
     const dropped = this.sql.all<{ endpoint: string }>(
-      `DELETE FROM deliveries WHERE endpoint IN (SELECT value FROM json_each(?))
-      AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL)
-      AND NOT EXISTS (
-        SELECT 1 FROM endpoints WHERE id = deliveries.endpoint AND ? IS NOT NULL AND (obj_controller IS NULL OR obj_controller = ?)
-      ) RETURNING endpoint`,
-      JSON.stringify(ids),
-      member,
-      member,
+      `DELETE FROM deliveries WHERE endpoint IN (${changed}) AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL) RETURNING endpoint`,
+      ...args,
     )
     const counts = new Map<string, number>()
     for (const { endpoint } of dropped) counts.set(endpoint, (counts.get(endpoint) ?? 0) + 1)

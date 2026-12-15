@@ -663,6 +663,12 @@ async fn review_hold(
             println!("{}", stored_hold(store, &a, id).await?.unwrap_or_default());
             return Ok(());
         }
+        if review.action == "release" && current.state == "refused" {
+            return Err(std::io::Error::other(format!(
+                "hold {id} was refused and the message was not delivered"
+            ))
+            .into());
+        }
         if !matches!(current.state.as_str(), "held" | "releasing") {
             return Err(std::io::Error::other(format!("hold {id} is {}", current.state)).into());
         }

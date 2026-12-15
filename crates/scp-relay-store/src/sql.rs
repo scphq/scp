@@ -725,6 +725,21 @@ impl Transaction {
         now: i64,
         reason: &str,
     ) -> Result<()> {
+        // A held or staged send may be the only mail for an existing endpoint.
+        self.execute(
+            "INSERT INTO hub_state(account_id,key,payload)
+             SELECT $1,$2,$3 FROM endpoints WHERE account_id=$1 AND id=$4 AND created_at<$5
+             ON CONFLICT(account_id,key) DO UPDATE SET payload=excluded.payload
+             WHERE CAST(hub_state.payload AS BIGINT)<$5",
+            args![
+                a,
+                &format!("obj_holder:{endpoint}"),
+                &now.to_string(),
+                endpoint,
+                now
+            ],
+        )
+        .await?;
         let tag = match self {
             Self::Sqlite(_) => "json_extract(m.envelope,'$.obj')",
             Self::Postgres(_) => r"replace(m.envelope, E'\\u0000', E'\\u0001')::json->>'obj'",

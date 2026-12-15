@@ -375,7 +375,7 @@ pub struct HubWrite {
     pub machines: Vec<Machine>,
     /// Bindings to delete together with their tombstones and wake state.
     pub remove_machines: Vec<String>,
-    /// Audit time for holder changes without an adoption or tombstone timestamp.
+    /// Time of a holder change for audit and sends stored without a recipient snapshot.
     /// Defaults to the affected row's last_seen or created_at. Never gates cleanup.
     pub holder_at: Option<i64>,
     /// Tombstones to upsert after binding changes.
@@ -492,6 +492,9 @@ pub trait RelayStore: Send + Sync + 'static {
     /// Opt in only if every holder change atomically drops and audits stale objectives
     /// deliveries, including release after revocation and rebinding. This also covers
     /// the backlog retained while the relay withheld tagged mail at delivery and replay.
+    /// For legacy sends, retain the latest change time in milliseconds in hub state
+    /// under `obj_holder:<endpoint>` or `obj_binding:<machine>` even with no deliveries,
+    /// unless the machine creation time or revocation tombstone already records it.
     fn supports_objective_mail(&self) -> bool {
         false
     }
