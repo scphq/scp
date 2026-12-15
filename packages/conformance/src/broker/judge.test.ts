@@ -137,7 +137,10 @@ brokerSuite("broker judge and hold review", (start) => {
     const b = await broker.agent("b");
     const send = { to: "b", body: suspect, client_id: "retry" };
     const first = await a.request<Sent>("send", send);
-    for (const changed of [{ ...judge, mode: "off" }, { ...judge, boundaries: [{ to: "ep:nobody" }] }]) {
+    for (const changed of [
+      { ...judge, mode: "off" },
+      { ...judge, boundaries: [{ to: "ep:nobody" }] },
+    ]) {
       broker.target.writePolicy({ rules: [], judge: changed });
       expect(await a.request("send", send)).toMatchObject({ id: first.id, held: first.held!, deliveries: [] });
       expect(await refusal(a.request("send", { ...send, body: "changed" }))).toBe("invalid_params");
