@@ -4,6 +4,7 @@ import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { RESERVED_ACCOUNTS } from "@scp-dev/core";
+import { parseReviewSeed, reviewSeedUrl } from "./objectives/review-seed";
 
 const relay = resolve(import.meta.dir, "../../../apps/relay");
 type D1 = {
@@ -46,8 +47,9 @@ const judgeEnv = Object.fromEntries(
   ),
 );
 
+const reviewSeeds = judgeEnv.SCP_TEST_HOOKS === "1" && judgeEnv.SCP_TEST_HOST_WRITE_FAILS === "refuse-review-write";
 const out = await Bun.build({
-  entrypoints: [join(relay, "src/index.ts")],
+  entrypoints: [join(relay, reviewSeeds ? "test/worker/review-seed-entry.ts" : "src/index.ts")],
   target: "browser",
   format: "esm",
   conditions: ["bun"],
@@ -189,7 +191,7 @@ async function device(action: "approve" | "deny", shown: string, account?: strin
 }
 
 /** the console's judge toggle and hold review: D1 and the org's hub as the signed-in dashboard drives them */
-async function judge(body: Record<string, string | number | boolean | undefined>): Promise<Response> {
+async function judge(body: Record<string, unknown>): Promise<Response> {
   const orgId = `org_${String(body.account)}`;
   const ns = await mf.getDurableObjectNamespace("HUB");
   const hub = ns.get(ns.idFromName(`hub:${orgId}`));
@@ -213,14 +215,40 @@ async function judge(body: Record<string, string | number | boolean | undefined>
   return new Response(await res.text(), { status: res.status, headers: { "content-type": "application/json" } });
 }
 
+async function seedReview(body: Record<string, unknown>) {
+  const { account } = body;
+  const fixture = parseReviewSeed(body.fixture);
+  if (
+    Object.keys(body).length !== 3 ||
+    !fixture ||
+    typeof account !== "string" ||
+    !/^[a-z0-9][a-z0-9-]{0,31}$/.test(account) ||
+    RESERVED_ACCOUNTS.includes(account)
+  )
+    return Response.json({ error: "invalid" }, { status: 400 });
+  const orgId = `org_${account}`;
+  if (!(await db.prepare("SELECT 1 FROM orgs WHERE id = ? AND handle = ?").bind(orgId, account).first()))
+    return Response.json({ error: "unknown account" }, { status: 404 });
+  const ns = await mf.getDurableObjectNamespace("HUB");
+  const hub = ns.get(ns.idFromName(`hub:${orgId}`));
+  const res = await hub.fetch(reviewSeedUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(fixture),
+  });
+  return new Response(await res.text(), { status: res.status, headers: { "content-type": "application/json" } });
+}
+
 const admin = Bun.serve({
   hostname: host,
   port: 0,
   async fetch(req) {
     if (new URL(req.url).pathname !== "/_admin" || req.method !== "POST") return new Response("not found", { status: 404 });
     if (req.headers.get("authorization") !== `Bearer ${secret}`) return new Response("unauthorized", { status: 401 });
-    const body = (await req.json()) as Record<string, string | number | boolean | undefined>;
+    const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ error: "invalid" }, { status: 400 });
     try {
+      if (body.action === "seed-review" && reviewSeeds) return await seedReview(body);
       if (body.action === "mint" && RESERVED_ACCOUNTS.includes(String(body.account))) return Response.json({ error: "invalid" }, { status: 400 });
       if (body.action === "mint")
         return Response.json(

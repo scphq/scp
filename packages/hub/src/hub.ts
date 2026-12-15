@@ -119,6 +119,7 @@ export interface HubConn {
   parts?: boolean
   grantBinding?: string
   chatSync?: boolean
+  chatSources?: boolean
 }
 
 /** a bound machine, or a revoked token's name kept as a tombstone */
@@ -394,6 +395,9 @@ const HUB_MIGRATION = [
   `CREATE TABLE IF NOT EXISTS mcp_sessions (key TEXT PRIMARY KEY, token_id TEXT NOT NULL, harness TEXT NOT NULL, last_seen INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS machines (name TEXT PRIMARY KEY, token_id TEXT NOT NULL, kind TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen INTEGER)`,
   `CREATE TABLE IF NOT EXISTS hub_chat_binding (chat TEXT PRIMARY KEY, binding TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS hub_chat_sources (endpoint TEXT PRIMARY KEY, machine TEXT NOT NULL, binding TEXT NOT NULL,
+    link TEXT NOT NULL, remote TEXT NOT NULL, incarnation TEXT, report TEXT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS hub_chat_sources_machine ON hub_chat_sources (machine, link)`,
   `CREATE TABLE IF NOT EXISTS hub_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS machine_tombstones (name TEXT PRIMARY KEY, actor_id TEXT, user_id TEXT, at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS local_events (from_ep TEXT NOT NULL, to_ep TEXT NOT NULL, at INTEGER NOT NULL)`,
@@ -563,6 +567,7 @@ export class RelayHub {
   private directoryApplied = 0
   private directoryPending: Promise<void> | null = null
   private directoryUnavailable = false
+  private readonly chatLinks = new Map<string, HubConn>()
   /** the credentials of objectives calls over HTTP still running, each with whether it has since been revoked */
   private readonly objCredentials = new Set<{ credential: string; ended: boolean }>()
   /** the credentials ended lately, with when, so that a call the Worker vouched for just before is still refused once it arrives */
@@ -618,6 +623,8 @@ export class RelayHub {
     if (this.core && this.account === account.user) return
     if (this.deps.reviews === false) this.deps.log?.("relay_obj_review_guards_unavailable", { account: account.user })
     const core = this.buildCore(account.user, this.deps.reviews !== false)
+    this.chatLinks.clear()
+    for (const { conn } of this.deps.sockets()) if (conn.chatSources) this.chatLinks.set(conn.id, conn)
     this.core = core
     this.beforeReviews = null
     this.objRetryAt = null
@@ -664,6 +671,17 @@ export class RelayHub {
       objectivesHub: this.deps.objectives !== false,
       authoritativeDirectory: !!this.deps.objDirectory,
       reviews,
+      objChatLinked: (machine, binding, link) => {
+        const conn = this.chatLinks.get(link)
+        return (
+          conn?.role === "bridge" &&
+          conn.machine === machine &&
+          conn.grantBinding === binding &&
+          conn.chatSources === true &&
+          !this.gone.has(link) &&
+          conn.grant.expiresAt > this.now()
+        )
+      },
       objLimits: Object.fromEntries(Object.keys(OBJ_LIMITS).map((key) => [key, this.limits[key as keyof ObjLimits]])) as Partial<ObjLimits>,
       objBinder: (machine) => {
         const bound = this.boundBy(machine)
@@ -680,6 +698,8 @@ export class RelayHub {
       if (!columns.includes("topics")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN topics INTEGER`)
       if (!columns.includes("objectives")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN objectives INTEGER`)
       if (!columns.includes("grant_binding")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN grant_binding TEXT`)
+      // Keep the last reporting connection id through disconnect. NULL means legacy.
+      if (!columns.includes("chat_sources")) this.deps.sql.all(`ALTER TABLE machines ADD COLUMN chat_sources TEXT`)
       const wakeColumns = this.deps.sql.all<{ name: string }>(`PRAGMA table_info(machine_wakes)`).map((c) => c.name)
       if (!wakeColumns.includes("retry_at")) this.deps.sql.all(`ALTER TABLE machine_wakes ADD COLUMN retry_at INTEGER`)
       core.migrate()
@@ -714,6 +734,7 @@ export class RelayHub {
     this.gate = null
     this.buckets.clear()
     this.gone.clear()
+    this.chatLinks.clear()
   }
 
   /**
@@ -1079,6 +1100,7 @@ export class RelayHub {
           this.deps.sql.all(`DELETE FROM machines WHERE ${where}`, ...values)
           for (const row of rows) {
             tokens.add(row.token_id)
+            this.deps.sql.all(`DELETE FROM hub_chat_sources WHERE machine = ?`, row.name)
             this.deps.sql.all(
               `INSERT OR REPLACE INTO machine_tombstones (name, actor_id, user_id, at) VALUES (?, ?, ?, ?)`,
               row.name,
@@ -1492,18 +1514,24 @@ export class RelayHub {
         this.release(other, true)
       }
       core.record("bridge", null, machine, { machine })
+      const chats = params.objectives === true && info.capabilities.includes("objectives.chat")
+      conn.chatSync = chats && params.chat_sync === true
+      conn.chatSources = chats && params.chat_sources === true
+      this.syncs.forget(machine)
+      this.deps.sql.all(`DELETE FROM hub_chat_sources WHERE machine = ?`, machine)
       this.deps.sql.all(
-        `UPDATE machines SET topics = ?, objectives = ? WHERE name = ?`,
+        `UPDATE machines SET topics = ?, objectives = ?, chat_sources = ? WHERE name = ?`,
         params.topics === true ? 1 : 0,
         params.objectives === true ? 1 : 0,
+        conn.chatSources ? conn.id : null,
         machine,
       )
       if (params.topics !== true) core.dropTopicMail(machine)
       conn.parts = params.parts === true
-      conn.chatSync = params.objectives === true && params.chat_sync === true && info.capabilities.includes("objectives.chat")
       if (params.objectives === true && this.deps.objectives !== false)
         conn.grantBinding = one<{ grant_binding: string }>(this.deps.sql, `SELECT grant_binding FROM machines WHERE name = ?`, machine)!.grant_binding
       this.save(socket)
+      if (conn.chatSources) this.chatLinks.set(conn.id, conn)
       const views = core.remoteViews({ except: machine, reachable: true })
       const { endpoints, follow } = conn.parts ? this.helloParts(views) : { endpoints: views, follow: new Map<string, RemoteView[]>() }
       if (follow.size)
@@ -1517,6 +1545,7 @@ export class RelayHub {
         ...(follow.size ? { follow: [...follow.keys()] } : {}),
         others: this.othersOf(conn.grant, machine),
         ...(conn.chatSync ? { chat_sync: true } : {}),
+        ...(conn.chatSources ? { chat_sources: true } : {}),
         ...(this.deps.transaction && conn.grantBinding ? { grant_maps: { version: 1, binding: conn.grantBinding } } : {}),
       }
     }
@@ -1793,10 +1822,17 @@ export class RelayHub {
         // Apply holders in frame order, even while the old holder awaits the directory.
         const refresh = this.deps.objDirectory && this.deps.objectives !== false && this.holdsObjectives()
         if (refresh && !conn.grantBinding) this.checkBinding(socket)
+        const chatSources = conn.chatSources && conn.grantBinding ? { link: conn.id, binding: conn.grantBinding } : undefined
+        if (
+          conn.chatSources &&
+          (!chatSources || !one(this.deps.sql, `SELECT 1 FROM machines WHERE name = ? AND objectives = 1 AND chat_sources = ?`, machine, conn.id))
+        )
+          throw new RelayError("unauthorized", "the machine binding is no longer current")
         const sync = syncPart(params.sync)
         const taken = sync ? this.syncs.take(machine, sync) : null
         const full = taken?.closing ?? params.full === true
         const changes = core.mirror(machine, grantViews(conn.grant, params.endpoints), {
+          ...(chatSources ? { chatSources } : {}),
           full,
           auth: "account+bridge",
           syncEndpoints: SYNC_ENDPOINTS,
@@ -2826,20 +2862,33 @@ export class RelayHub {
         throw error
       }
     }
+    let sent: SendResult
     try {
       if (!spec.address) throw new RelayError("not_found", "the item's agent is gone")
-      const sent = await go()
-      if (sent.held) {
-        core.objectives.askSent(spec.comment!, { error: "held" })
-        core.objState(`hold:${sent.held.hold_id}`, JSON.stringify(obj))
-        return { ...out, message: null, pending: false, held: true }
-      }
-      return { ...out, message: sent.id }
+      sent = await go()
     } catch (error) {
       const code = error instanceof RelayError ? error.code : "unavailable"
       core.objectives.askSent(spec.comment!, { error: code })
       return { ...out, message: null, pending: false, error: code }
     }
+    const hold = sent.held
+    if (!hold) return { ...out, message: sent.id }
+    const record = (step: string, write: () => void) => {
+      try {
+        write()
+      } catch (error) {
+        this.deps.log?.("relay_obj_bookkeeping_failed", {
+          account: this.account,
+          step,
+          hold: hold.hold_id,
+          comment: spec.comment,
+          error: error instanceof Error ? error.name : "error",
+        })
+      }
+    }
+    record("hold marker", () => core.objectives.askSent(spec.comment!, { error: "held" }))
+    record("hold record", () => core.objState(`hold:${hold.hold_id}`, JSON.stringify(obj)))
+    return { ...out, message: null, pending: false, held: true }
   }
 
   /** Remember only completed publications, so the host can retry a failed callback. */
@@ -2995,7 +3044,11 @@ export class RelayHub {
   }
 
   /** Pin a negotiated start before sending. A null result skips a replay without failing the chat. */
-  private objChatBridge(machine: string | null, chat: string, launch?: { source: string; endpoint: string }): HubSocket | null | undefined {
+  private objChatBridge(
+    machine: string | null,
+    chat: string,
+    launch?: Parameters<import("@scp-dev/core").ObjHost["startChat"]>[0],
+  ): HubSocket | null | undefined {
     if (!machine) return
     const bridge = this.deps.sockets().find((s) => s.conn.role === "bridge" && s.conn.machine === machine && !this.gone.has(s.conn.id))
     if (!bridge || bridge.conn.grant.expiresAt <= this.now()) return
@@ -3015,6 +3068,16 @@ export class RelayHub {
           grant.userId,
         )
         if (!row) return
+        if (launch && (launch.source_rev || bridge.conn.chatSources)) {
+          if (
+            !launch.source_rev ||
+            launch.source_link !== bridge.conn.id ||
+            !bridge.conn.chatSources ||
+            grantBinding !== row.grant_binding ||
+            !this.relay.currentChatSource(launch.source, bridge.conn.id, launch.source_rev, launch.harness, launch.mode)
+          )
+            return
+        }
         if (launch && chatSync && row.binding === null) {
           if (!grantBinding || grantBinding !== row.grant_binding) return
           pinning = true
@@ -3079,6 +3142,7 @@ export class RelayHub {
     const bridge = this.objChatBridge(machine, chat.chat, chat)
     if (bridge === null) return
     if (!bridge) {
+      if (!one(this.deps.sql, `SELECT 1 FROM obj_chats WHERE id = ? AND state = 'starting'`, chat.chat)) return
       core.objectives.chatFailed(chat.chat, machine ? "could not dispatch the chat to the agent's machine" : "the agent runs on no bridged machine")
       return
     }
@@ -3089,6 +3153,7 @@ export class RelayHub {
       params: {
         chat: chat.chat,
         chat_endpoint: chat.endpoint,
+        ...(chat.source_rev ? { source_rev: chat.source_rev } : {}),
         endpoint: handle,
         mode: chat.mode,
         seed: chat.seed,
@@ -4093,6 +4158,7 @@ export class RelayHub {
     const conn = socket.conn
     if (this.gone.has(conn.id)) return
     this.gone.add(conn.id)
+    this.chatLinks.delete(conn.id)
     this.handshakes.delete(conn.id)
     if (conn.role === "new" || !this.core) return
     const core = this.core
@@ -4109,11 +4175,13 @@ export class RelayHub {
       this.fleet({ type: "presence", machine: conn.machine, endpoint: view.address, presence: view.presence })
       this.announceEndpoint(endpoint)
     } else if (conn.role === "bridge" && conn.machine) {
+      if (conn.chatSources) this.deps.sql.all(`DELETE FROM hub_chat_sources WHERE machine = ? AND link = ?`, conn.machine, conn.id)
       if (!replaced && !this.liveBridge(conn.machine, conn.id)) this.announce(conn.machine, core.markOffline(conn.machine), false)
     }
     if (bound) this.deps.sql.all(`UPDATE machines SET last_seen = ? WHERE name = ?`, this.now(), bound)
     conn.role = "new"
     delete conn.chatSync
+    delete conn.chatSources
     delete conn.grantBinding
     conn.endpoint = null
     conn.subscribed = false
@@ -4263,6 +4331,7 @@ export class RelayHub {
     }
     const dropped = core.identityTransaction(() => {
       const count = core.dropMachine(name, { queue: true })
+      this.deps.sql.all(`DELETE FROM hub_chat_sources WHERE machine = ?`, name)
       this.deps.sql.all(`DELETE FROM machines WHERE name = ?`, name)
       this.deps.sql.all(`DELETE FROM machine_wakes WHERE machine = ?`, name)
       this.deps.sql.all(`DELETE FROM machine_tombstones WHERE name = ?`, name)

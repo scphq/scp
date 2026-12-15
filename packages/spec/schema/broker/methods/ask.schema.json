@@ -201,6 +201,9 @@
                     "const": "grok-resume"
                   },
                   {
+                    "const": "kimi-resume"
+                  },
+                  {
                     "const": "muse-serve"
                   },
                   {

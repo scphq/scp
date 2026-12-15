@@ -32,6 +32,83 @@ test("swarm agy: the name, the pass-through arguments, the first turn as given a
   expect(resumeLaunch("agy", [], {}).first).toBeUndefined()
 })
 
+test("swarm kimi: a new session takes its agent on the turn that opens it, and a resume names the session alone", async () => {
+  const { resumeLaunch, turnArgv } = await import("./resume")
+  const launch = resumeLaunch("kimi", ["--name", "k", "--", "-m", "m", "--agent", "rev", "--agent-file=a.md", "-p", "hi"], {})
+  expect(launch.first).toEqual(["-m", "m", "--agent", "rev", "--agent-file=a.md", "-p", "hi"])
+  expect(launch.base).toEqual(["-m", "m"])
+  expect(launch.id).toBeUndefined()
+  expect(launch.env).toMatchObject({ SCP_HARNESS: "kimi", SCP_NAME: "k" })
+  expect(turnArgv(launch, "msg")).toEqual(["-m", "m", "--agent", "rev", "--agent-file", "a.md", "-p", "msg"])
+  expect(turnArgv(launch, "msg", "session_1")).toEqual(["-m", "m", "-S", "session_1", "-p", "msg"])
+
+  for (const flag of ["-S", "--session", "-r", "--resume"]) {
+    const given = resumeLaunch("kimi", [flag, "s9", "--auto"], {})
+    expect(given.id).toBe("s9")
+    expect(given.first).toBeUndefined()
+    expect(turnArgv(given, "msg")).toEqual(["--auto", "-S", "s9", "-p", "msg"])
+  }
+  expect(resumeLaunch("kimi", ["-S", "a", "--session", "b"], {}).id).toBe("b")
+  expect(resumeLaunch("kimi", ["--resume=b", "-S", "a", "-S", "c"], {}).id).toBe("c")
+  expect(resumeLaunch("kimi", ["-S", "a", "--resume=b", "-r", "c"], {}).id).toBe("a")
+  expect(resumeLaunch("kimi", ["-r", "b", "--resume", "c"], {}).id).toBe("c")
+  expect(resumeLaunch("kimi", ["--environment", "e", "--environment-cwd=/w", "-m", "m"], {}).opening).toEqual(["--environment", "e", "--environment-cwd", "/w"])
+  for (const flag of ["-c", "--continue", "-C"])
+    expect(() => resumeLaunch("kimi", [flag], {})).toThrow(
+      `swarm kimi: ${flag} continues the directory's latest session, which can change before the turn starts; pass -S <id>`,
+    )
+  for (const flag of ["-S", "--session", "-r", "--resume"]) {
+    for (const args of [[flag], [flag, "-p", "hi"], [`${flag}=`]])
+      expect(() => resumeLaunch("kimi", args, {})).toThrow(`swarm kimi: ${flag} needs the session id`)
+  }
+  expect(() => resumeLaunch("kimi", ["--agent", "rev", "-S", "s9", "-p", "hi"], {})).toThrow("--agent does not go with a session to resume")
+  expect(() => resumeLaunch("kimi", ["--prompt"], {})).toThrow("--prompt takes a value")
+})
+
+for (const worktree of [["-w", "wt1"], ["-w=wt1"], ["--worktree", "wt1"], ["--worktree=wt1"]]) {
+  test(`swarm kimi: only the opening turn takes ${worktree.join(" ")}`, async () => {
+    const { resumeLaunch, turnArgv } = await import("./resume")
+    const args = [...worktree, "-p", "hi"]
+    const launch = resumeLaunch("kimi", args, {})
+    expect(launch.first).toEqual(args)
+    expect(turnArgv(launch, "msg", "session_1")).toEqual(["-S", "session_1", "-p", "msg"])
+  })
+}
+
+test("swarm kimi: the first message opens the worktree when there is no prompt", async () => {
+  const { resumeLaunch, turnArgv } = await import("./resume")
+  const launch = resumeLaunch("kimi", ["-w", "wt1"], {})
+  expect(launch.first).toBeUndefined()
+  expect(turnArgv(launch, "msg")).toEqual(["-w", "wt1", "-p", "msg"])
+  expect(turnArgv(launch, "next", "session_1")).toEqual(["-S", "session_1", "-p", "next"])
+})
+
+test("swarm kimi refuses a worktree with a session id", async () => {
+  const { resumeLaunch } = await import("./resume")
+  expect(() => resumeLaunch("kimi", ["-w", "wt1", "-S", "s9"], {})).toThrow(
+    "swarm kimi: -w does not go with a session to resume: it keeps the agent, environment and worktree it started with",
+  )
+})
+
+test("swarm kimi refuses to start without a scp hook in Kimi's config", async () => {
+  const { kimiHooksProblem } = await import("./resume")
+  const root = mkdtempSync(join(tmpdir(), "scp-kimi-hooks-"))
+  try {
+    const env = { HOME: root, KIMI_CODE_HOME: join(root, "kimi") }
+    mkdirSync(env.KIMI_CODE_HOME)
+    const config = join(env.KIMI_CODE_HOME, "config.toml")
+    expect(kimiHooksProblem(env, root)).toContain("setup --write")
+    writeFileSync(config, '[[hooks]]\nevent = "Stop"\ncommand = "say hook kimino"\n')
+    expect(kimiHooksProblem(env, root)).toContain("setup --write")
+    writeFileSync(config, "hooks = 1\n")
+    expect(kimiHooksProblem(env, root)).toContain("setup --write")
+    writeFileSync(config, '[[hooks]]\nevent = "SessionStart"\ncommand = "/opt/bin/swarm hook kimi"\n')
+    expect(kimiHooksProblem(env, root)).toBeUndefined()
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test("swarm agy and swarm grok refuse interactive and ambiguous flags, a flag without its value and a bad name", async () => {
   const { resumeLaunch } = await import("./resume")
   for (const flag of ["-i", "--prompt-interactive", "-c", "--continue", "--input-format=stream-json", "--remote-control"])
@@ -96,7 +173,7 @@ test("swarm agy refuses to start without the scp agy hooks, project or user", as
   }
 })
 
-test("an agy hook under swarm agy records the first root conversation once, never a subagent's", async () => {
+test("an agy hook under swarm agy records the first root conversation once, never a subagent's, and a kimi hook its first session", async () => {
   const { recordAgyConversation, runHook } = await import("./hooks")
   const root = mkdtempSync(join(tmpdir(), "scp-agy-conv-"))
   try {
@@ -123,6 +200,20 @@ test("an agy hook under swarm agy records the first root conversation once, neve
       connect: () => Promise.reject(new Error("no broker")),
     })
     expect(readFileSync(hooked, "utf8")).toBe("c5")
+
+    const { recordKimiSession } = await import("./hooks")
+    const kimi = join(root, "kimi")
+    recordKimiSession({ session_id: "-flag" }, { SCP_KIMI_SESSION_FILE: kimi })
+    recordKimiSession({ session_id: "session_1" }, {})
+    expect(existsSync(kimi)).toBe(false)
+    await runHook(["kimi"], {
+      env: { SCP_KIMI_SESSION_FILE: kimi, SCP_TRANSPORT: "cloud" },
+      cwd: root,
+      stdin: Readable.from([JSON.stringify({ hook_event_name: "SessionStart", session_id: "session_1" })]),
+      connect: () => Promise.reject(new Error("no broker")),
+    })
+    recordKimiSession({ session_id: "session_2" }, { SCP_KIMI_SESSION_FILE: kimi })
+    expect(readFileSync(kimi, "utf8")).toBe("session_1")
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

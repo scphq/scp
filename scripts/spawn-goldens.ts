@@ -9,6 +9,7 @@ import { firstRun, framed, holdClaim, idleSeconds, parseHoldRef, refProblem, res
 import { steerPrompt } from "../packages/cli/src/hooks";
 import { readConversation } from "../packages/cli/src/resume";
 import { agyRules } from "../packages/cli/src/setup";
+import { BLANK, OTHER_RULES, SPAWN_RULES, UNREADABLE } from "../packages/cli/src/testing/agy";
 import {
   agyNote,
   closedStdin,
@@ -135,6 +136,8 @@ const VALUES = [
   "on = true",
 ].join("\n");
 
+const agySettings = { ...BLANK, repeatedPermissions: UNREADABLE.repeatedPermissions, repeatedAllow: UNREADABLE.repeatedAllow };
+
 /** the fixture files, by path under the fixture directory */
 const FILES: Record<string, Fixture> = {
   "codex/node/config.toml": codex('command = "node"\nargs = ["/x/cli.js", "mcp", "--harness", "codex"]'),
@@ -153,10 +156,18 @@ const FILES: Record<string, Fixture> = {
   "codex/scalar/config.toml": '[mcp_servers]\nscp = "string"\n',
   "codex/other/config.toml": '[mcp_servers.other]\ncommand = "x"\n',
   "codex/empty/config.toml": "",
+  ...Object.fromEntries(Object.entries(agySettings).map(([name, text]) => [`agy/${name}/.gemini/antigravity-cli/settings.json`, text])),
+  "agy/globs/.gemini/antigravity-cli/settings.json": line({ permissions: { allow: [...agyRules(), ...SPAWN_RULES, ...OTHER_RULES, SPAWN_RULES[0]] } }),
+  "agy/comment/.gemini/antigravity-cli/settings.json": UNREADABLE.comment,
+  "agy/bytes/.gemini/antigravity-cli/settings.json": UNREADABLE.bytes,
+  "agy/truncated/.gemini/antigravity-cli/settings.json": UNREADABLE.truncated,
   "agy/full/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules(), "other"] } }, null, 2)}\n`,
-  "agy/partial/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: agyRules().slice(1) } })}\n`,
+  "agy/partial/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: agyRules().slice(0, -1) } })}\n`,
   "agy/surrogate/.gemini/antigravity-cli/settings.json": `{"note":"\\ud83d","permissions":${JSON.stringify({ allow: agyRules() })}}\n`,
   "agy/scalar/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: "mcp(scp/relay_send)" } })}\n`,
+  "agy/stale/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules(), "mcp(scp/relay_spawn)", "mcp(scp/relay_group)", "mcp(*)", "mcp(scp/relay_spawn)"] } })}\n`,
+  "agy/partial-spawn/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules().slice(2), "mcp(scp/*)"] } })}\n`,
+  "agy/group/.gemini/antigravity-cli/settings.json": `${JSON.stringify({ permissions: { allow: [...agyRules(), "mcp(scp/relay_group)"] } })}\n`,
   "agy/invalid/.gemini/antigravity-cli/settings.json": `\ufeff${JSON.stringify({ permissions: { allow: agyRules() } })}\n`,
   "agy/array/.gemini/antigravity-cli/settings.json": "[]\n",
   "agy/null/.gemini/antigravity-cli/settings.json": "null\n",
@@ -761,7 +772,25 @@ for (const values of DEFAULTS)
 each("handbackBytes", "value", ["1", "16384", "16385", "0", "", "007", "12a", " 5", "5\n", "-1", "1.5", "1e3", "99999999999999999999999", "٣"]);
 
 const AGY = ["agy", "-p", "x"];
-for (const home of ["full", "partial", "surrogate", "scalar", "invalid", "array", "null", "missing"])
+for (const home of ["globs", "surrogate", ...Object.keys(agySettings)]) add("agyNote", { command: AGY, verb: "agy", env: { HOME: `${F}/agy/${home}` } });
+for (const home of [
+  ...Object.keys(agySettings),
+  "full",
+  "partial",
+  "partial-spawn",
+  "surrogate",
+  "scalar",
+  "stale",
+  "group",
+  "globs",
+  "comment",
+  "bytes",
+  "truncated",
+  "invalid",
+  "array",
+  "null",
+  "missing",
+])
   add("agyNote", { command: AGY, env: { HOME: `${F}/agy/${home}` } });
 for (const command of [
   ["agy"],
@@ -904,6 +933,7 @@ for (const command of [
   ["muse", "go"],
   CODEX,
   ["agy", "-p", "hi"],
+  ["kimi", "-p", "hi"],
   ["sh", "-c", "x"],
 ])
   add("firstRun", { command });
@@ -915,6 +945,16 @@ for (const [command, session] of [
   [["agy", "--conversation", "c7", "-p", "hi"], null],
   [["agy", "--conversation=c8", "-p", "hi"], "given"],
   [["agy", "hi"], null],
+  [["kimi", "-p", "hi"], null],
+  [["kimi", "-r", "s7", "-S", "s8", "-p", "hi"], null],
+  [["kimi", "-S", "s8", "--resume=s7", "-p", "hi"], null],
+  [["kimi", "-r", "s6", "--resume=s7", "-p", "hi"], null],
+  [["kimi", "-S", "-p", "hi"], null],
+  [["kimi", "--session=", "-p", "hi"], null],
+  [["kimi", "--session=s9", "--prompt", "hi"], "hooked"],
+  [["kimi", "-w", "wt1", "-p", "hi"], "hooked"],
+  [["kimi", "--worktree=wt1", "-p", "hi"], "hooked"],
+  [["kimi", "-S", "s9"], null],
   [GROK, "g1"],
   [["sh"], "x"],
   [CODEX, ""],
@@ -932,6 +972,22 @@ for (const [command, session] of [
   [GROK, "g1"],
   [["grok", "-s", "a", "-p", "hi", "--allow", "x"], "g1"],
   [["grok", "-p", "hi", "--", "y"], "g1"],
+  [["kimi", "-m", "m", "--agent", "rev", "--agent-file=a.md", "-p", "hi", "--auto"], "session_1"],
+  [["kimi", "-S", "old", "--prompt=hi"], "session_1"],
+  [["kimi", "-c", "-p", "hi"], "session_1"],
+  [["kimi", "--agent"], "session_1"],
+  [["kimi", "-S", "-p", "hi"], "session_1"],
+  [["kimi", "--session=", "-p", "hi"], "session_1"],
+  [["kimi", "-p", "hi", "-r", "--auto"], "session_1"],
+  [["kimi", "--environment", "e", "--environment-cwd=/w", "-m", "m", "-p", "hi"], "session_1"],
+  [["kimi", "-w", "wt1", "-p", "hi"], "session_1"],
+  [["kimi", "-w=wt1", "-p", "hi"], "session_1"],
+  [["kimi", "--worktree", "wt1", "-p", "hi"], "session_1"],
+  [["kimi", "--worktree=wt1", "-p", "hi"], "session_1"],
+  [["kimi", "--agent", "-w", "-p", "--worktree=wt1"], "session_1"],
+  [["kimi", "-C", "-p", "hi"], "session_1"],
+  [["kimi", "-S", "old", "--agent-file=a.md", "-p", "hi"], "session_1"],
+  [["kimi", "--auto"], "session_1"],
   [["muse", "exec", "--model", "m", "go"], "m1"],
   [["muse", "go"], "m1"],
   [["timeout", "5", "codex", "exec", "x"], "t1"],
@@ -944,6 +1000,7 @@ for (const input of [
   { harness: "codex", session: "t1", cwd: "/work", base: ["codex", "exec", "resume", "t1"], idle: 600, parent: "local/lead", env: PATHED },
   { harness: "grok", session: "g1", cwd: "/work", base: ["grok", "--resume", "g1", "-p"], idle: 0.5, parent: "local/lead", env: PATHED },
   { harness: "agy", session: "a1", cwd: "/w/x", base: ["./bin/agy", "--conversation", "a1", "-p"], parent: "local/m/lead", env: {} },
+  { harness: "kimi", session: "session_1", cwd: "/w", base: ["./kimi", "-S", "session_1", "-p"], idle: 600, parent: "local/lead", env: {} },
   { harness: "muse", session: "m1", cwd: "/w", base: ["env", "A=1", "../muse", "--session-id", "m1"], idle: 1e21, parent: "local/p", env: {} },
   { harness: "codex", session: 't"q', cwd: "/w\u2028é", base: ["codex", "-c", 'x="y"'], idle: 3, parent: "local/p", env: {} },
 ])
@@ -1121,9 +1178,17 @@ for (const [values, command, idleAfter] of [
   [[["durable", true]], ["codex", "exec", "-c", `k=${"y".repeat(500)}`, "x"], 600],
   [[["durable", true]], ["codex", "exec", "-c", "k=ghp_abcdefghijklmnopqrstuvwxyz0123456789", "x"], 600],
   [[["durable", true]], GROK, 600],
+  [[["durable", true]], ["kimi", "-p", "hi"], 600],
+  [[["durable", true]], ["kimi", "-w", "wt1", "-p", "hi"], 600],
+  [[["durable", true]], ["kimi", "--auto"], 600],
   [[["idle", "bad"]], CODEX, 600],
 ] as [unknown[], string[], number][])
-  add("durableCheck", { values, command: command.map((word) => (word === "codex" || word === "grok" ? `./${word}` : word)), cwd: "/work", idleAfter });
+  add("durableCheck", {
+    values,
+    command: command.map((word) => (word === "codex" || word === "grok" || word === "kimi" ? `./${word}` : word)),
+    cwd: "/work",
+    idleAfter,
+  });
 for (const values of [
   [],
   [
@@ -1174,6 +1239,7 @@ for (const input of [
       SCP_SPAWN_RUNNER: "{}",
       SCP_LABELS: "x=1",
       SCP_AGY_CONVERSATION_FILE: "/f",
+      SCP_KIMI_SESSION_FILE: "/k",
       KEEP: "1",
     },
     grant: { SCP_GRANT: "krt_new", SCP_NAME: "w" },

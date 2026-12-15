@@ -13,6 +13,7 @@ process.env.CODEX_HOME = join(home, ".codex")
 process.env.GEMINI_CLI_HOME = home
 /** a native `swarm` for the tests that run it, read before the SCP variables are cleared */
 export const swarmBinary = process.env.SCP_SWARM_BIN
+export const objNativeReview = process.env.SCP_OBJ_NATIVE_REVIEW
 const nativeMcp = process.env.SCP_MCP_BIN
 /** with SCP_CLI_NATIVE=1, every CLI the tests start routes the verbs the native `swarm` registers to it, logging to SCP_ROUTE_LOG */
 export const nativeCli = process.env.SCP_CLI_NATIVE === "1" && swarmBinary !== undefined

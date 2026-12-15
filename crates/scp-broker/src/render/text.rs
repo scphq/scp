@@ -1092,23 +1092,12 @@ fn agy_conversation(id: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
 }
 
-/// under `swarm agy`: records the first root conversation a hook reports, which the launcher resumes
-pub fn record_agy_conversation(payload: &Json, env: &Env, allow_write: &dyn Fn(&str) -> bool) {
-    let Some(file) = env
-        .get("SCP_AGY_CONVERSATION_FILE")
-        .filter(|f| !f.is_empty())
-    else {
+/// `id` in `file` unless the file exists: the first conversation reported is the one a launcher resumes
+fn record_first(file: Option<&String>, id: Option<&str>, allow_write: &dyn Fn(&str) -> bool) {
+    let Some(file) = file.filter(|f| !f.is_empty() && allow_write(f)) else {
         return;
     };
-    if !allow_write(file)
-        || field(payload, &["parentConversationId", "parent_conversation_id"]).is_some()
-    {
-        return;
-    }
-    let Some(id) = as_string(field(payload, &["conversationId", "conversation_id"]))
-        .or(env.get("ANTIGRAVITY_CONVERSATION_ID").map(String::as_str))
-        .filter(|id| agy_conversation(id))
-    else {
+    let Some(id) = id.filter(|id| agy_conversation(id)) else {
         return;
     };
     let _ = std::fs::OpenOptions::new()
@@ -1117,6 +1106,22 @@ pub fn record_agy_conversation(payload: &Json, env: &Env, allow_write: &dyn Fn(&
         .mode(0o600)
         .open(file)
         .and_then(|mut f| std::io::Write::write_all(&mut f, id.as_bytes()));
+}
+
+/// under `swarm agy`: records the first root conversation a hook reports, which the launcher resumes
+pub fn record_agy_conversation(payload: &Json, env: &Env, allow_write: &dyn Fn(&str) -> bool) {
+    if field(payload, &["parentConversationId", "parent_conversation_id"]).is_some() {
+        return;
+    }
+    let id = as_string(field(payload, &["conversationId", "conversation_id"]))
+        .or(env.get("ANTIGRAVITY_CONVERSATION_ID").map(String::as_str));
+    record_first(env.get("SCP_AGY_CONVERSATION_FILE"), id, allow_write);
+}
+
+/// under `swarm kimi` or a spawn: records the first session a hook reports, which is the one to resume
+pub fn record_kimi_session(payload: &Json, env: &Env, allow_write: &dyn Fn(&str) -> bool) {
+    let id = as_string(payload.get("session_id"));
+    record_first(env.get("SCP_KIMI_SESSION_FILE"), id, allow_write);
 }
 
 /// what a subagent hears with its first tool event: its own address, that its shell acts as its parent without --as, and where what reaches it after it stops goes

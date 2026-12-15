@@ -3,7 +3,7 @@ use super::query::{is_date, timestamp_ms, today_in, valid_timezone};
 use super::*;
 use crate::types::{
     ObjAccess, ObjAgentsEdit, ObjCounts, ObjCycleSettings, ObjEventType, ObjMember,
-    ObjSpaceSettings, ObjSpaceView,
+    ObjReviewPolicy, ObjSpaceSettings, ObjSpaceView,
 };
 use indexmap::IndexMap;
 
@@ -75,6 +75,7 @@ fn settings_of(
     let mut out = base.clone();
     for (k, v) in value {
         match k.as_str() {
+            "review" => out.review = Some(review::parse_policy(v)?),
             "agents_edit" => {
                 out.agents_edit = match v.as_str() {
                     Some("own") => ObjAgentsEdit::Own,
@@ -413,8 +414,19 @@ impl Objectives {
         for (space, role) in list {
             self.maintain(ctx, &space).await?;
             let view = self
-                .space_view(&self.space_fresh(&space.row.id).await?, Some(role))
+                .space_view_with_reviews(
+                    &self.space_fresh(&space.row.id).await?,
+                    Some(role),
+                    p.get("reviews") == Some(&Value::Bool(true)),
+                )
                 .await?;
+            if let Some(ObjReviewPolicy::Required {
+                default_reviewer: Some(id),
+                ..
+            }) = &view.settings.review
+            {
+                principals.push(id.clone());
+            }
             for m in view.members.iter().flatten() {
                 principals.push(m.principal.clone());
             }
@@ -428,6 +440,15 @@ impl Objectives {
     }
 
     pub async fn space_view(&self, space: &Space, role: Option<ObjRole>) -> Res<ObjSpaceView> {
+        self.space_view_with_reviews(space, role, false).await
+    }
+
+    async fn space_view_with_reviews(
+        &self,
+        space: &Space,
+        role: Option<ObjRole>,
+        reviews: bool,
+    ) -> Res<ObjSpaceView> {
         let counts_q = match self.sql.dialect() {
             Dialect::Sqlite => {
                 "SELECT COUNT(*) AS n, SUM(state_cat NOT IN ('completed', 'canceled')) AS open FROM obj_items WHERE space = ? AND archived_at IS NULL"
@@ -499,6 +520,8 @@ impl Objectives {
         } else {
             None
         };
+        let mut settings = space.set.clone();
+        settings.review = reviews.then(|| space.review.clone());
         Ok(ObjSpaceView {
             id: space.row.id.clone(),
             address: self.space_address(space),
@@ -509,7 +532,7 @@ impl Objectives {
             access: space.row.access,
             timezone: space.row.timezone.clone(),
             cycles: space.cyc.clone(),
-            settings: space.set.clone(),
+            settings,
             members,
             role,
             counts: ObjCounts {
@@ -606,6 +629,10 @@ impl Objectives {
             None => default_settings(),
             v => settings_of(v, &default_settings(), &states)?,
         };
+        if let Some(policy) = &settings.review {
+            self.review_admin(ctx, ObjRole::Admin).await?;
+            review::check_defaults(policy, &settings, &states)?;
+        }
         let now = self.host.now();
         let id = new_id("spc", now);
         let cycles_text = match &cycles {
@@ -641,14 +668,42 @@ impl Objectives {
                 .await?;
         }
         let space = self.space_fresh(&id).await?;
+        let initial = self
+            .resolve_policy(ctx, &space, space.review.clone())
+            .await?;
+        if initial != space.review {
+            self.store_policy(&space, &initial).await?;
+        }
+        if self.reviews_enabled() {
+            let write = self.review_write(ctx)?;
+            self.write_generation(&write, &id, None, &initial).await?;
+        } else {
+            self.sql
+                .all(
+                    "INSERT INTO obj_review_policy (space, generation) VALUES (?, 0)",
+                    &sql_args![&id],
+                )
+                .await?;
+        }
+        let changes = initial.required().then(|| {
+            let mut changes = Map::new();
+            changes.insert(
+                "review".into(),
+                change(json!(ObjReviewPolicy::None), json!(initial)),
+            );
+            changes
+        });
+        let summary = self
+            .policy_summary(format!("created space {slug}"), initial.required())
+            .await?;
         self.event(
             ctx,
             &space,
             None,
             ObjEventType::Space,
-            None,
+            changes,
             Some(json!({ "type": "space", "id": id })),
-            &format!("created space {slug}"),
+            &summary,
             None,
             &[],
         )
@@ -656,7 +711,11 @@ impl Objectives {
         self.maintain(ctx, &self.space_fresh(&id).await?).await?;
         to_json(
             &self
-                .space_view(&self.space_fresh(&id).await?, Some(ObjRole::Admin))
+                .space_view_with_reviews(
+                    &self.space_fresh(&id).await?,
+                    Some(ObjRole::Admin),
+                    settings.review.is_some(),
+                )
                 .await?,
         )
     }
@@ -677,6 +736,101 @@ impl Objectives {
         Ok(())
     }
 
+    async fn review_admin(&self, ctx: &Ctx, role: ObjRole) -> Res<()> {
+        if !self.reviews_enabled() {
+            return Err(invalid("unknown setting review"));
+        }
+        self.review_actor(ctx).await?;
+        self.must_admin(ctx, role, "set review policy")
+    }
+
+    async fn policy_summary(&self, mut summary: String, enabled: bool) -> Res<String> {
+        if enabled
+            && self
+                .review_facts()?
+                .human_count()
+                .await
+                .map_err(lookup_error)?
+                == 1
+        {
+            summary.push_str(". Independent review needs a second human account.");
+        }
+        Ok(summary)
+    }
+
+    async fn store_policy(&self, space: &Space, policy: &ObjReviewPolicy) -> Res<()> {
+        self.sql
+            .all(
+                "UPDATE obj_spaces SET settings = ? WHERE id = ?",
+                &sql_args![space.row.updated_review(policy)?, &space.row.id],
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn reconcile_space(&self, ctx: &mut Ctx, space: &Space) -> Res<()> {
+        if self.reviews_enabled() && space.review.required() {
+            let write = self.review_write(ctx)?;
+            Box::pin(self.reconcile_rounds(&write, ctx, Scope::Space(&space.row.id))).await?;
+        }
+        Ok(())
+    }
+
+    async fn update_policy(
+        &self,
+        ctx: &mut Ctx,
+        space: &Space,
+        role: ObjRole,
+        value: &Value,
+        reason: &Value,
+    ) -> Res<Value> {
+        let write = self.review_write(ctx)?;
+        let reason = self.review_text(reason, "reason", 1024)?;
+        let policy = self
+            .resolve_policy(ctx, space, review::parse_policy(value)?)
+            .await?;
+        review::check_defaults(&policy, &space.set, &space.st)?;
+        let before = &space.review;
+        let id = &space.row.id;
+        if before != &policy {
+            self.store_policy(space, &policy).await?;
+            self.write_generation(&write, id, Some(before), &policy)
+                .await?;
+            if !matches!((before, &policy),
+                (ObjReviewPolicy::Required { reviewer: a, .. },
+                 ObjReviewPolicy::Required { reviewer: b, .. }) if a == b)
+            {
+                Box::pin(self.reconcile_rounds(&write, ctx, Scope::Space(id))).await?;
+            }
+            let mut changes = Map::new();
+            changes.insert("review".into(), change(json!(before), json!(policy)));
+            changes.insert("reason".into(), change(Value::Null, reason.into()));
+            let summary = self
+                .policy_summary(
+                    "changed review policy".into(),
+                    !before.required() && policy.required(),
+                )
+                .await?;
+            self.event(
+                ctx,
+                space,
+                None,
+                ObjEventType::Space,
+                Some(changes),
+                Some(json!({"type":"space","id":id})),
+                &summary,
+                None,
+                &[],
+            )
+            .await?;
+        }
+        to_json(
+            &self
+                .space_view_with_reviews(&self.space_fresh(id).await?, Some(role), true)
+                .await?,
+        )
+    }
+
     pub(crate) fn space_update<'b>(
         &'b self,
         ctx: &'b mut Ctx,
@@ -693,6 +847,26 @@ impl Objectives {
         let Some(Value::Object(set)) = p.get("set") else {
             return Err(invalid("set is an object"));
         };
+        if let Some(settings) = set.get("settings").and_then(Value::as_object)
+            && let Some(value) = settings.get("review")
+        {
+            self.review_admin(ctx, role).await?;
+            if set.len() != 1
+                || settings.len() != 1
+                || p.keys()
+                    .any(|k| !matches!(k.as_str(), "space" | "set" | "reason"))
+            {
+                return Err(invalid("set only settings.review with a reason"));
+            }
+            return Box::pin(self.update_policy(
+                ctx,
+                &space,
+                role,
+                value,
+                p.get("reason").unwrap_or(&Value::Null),
+            ))
+            .await;
+        }
         let mut changes: IndexMap<String, Value> = IndexMap::new();
         let mut cols: IndexMap<&'static str, SqlValue> = IndexMap::new();
         for (k, v) in set {
@@ -727,6 +901,7 @@ impl Objectives {
                 }
                 "settings" => {
                     let s = settings_of(Some(v), &space.set, &space.st)?;
+                    review::check_defaults(&space.review, &s, &space.st)?;
                     cols.insert("settings", space.row.updated_settings(&s)?.into());
                     Value::from(space.row.settings.as_str())
                 }
@@ -766,6 +941,9 @@ impl Objectives {
             )
             .await?;
         let fresh = self.space_fresh(&space.row.id).await?;
+        if changes.contains_key("access") || changes.contains_key("archived") {
+            self.reconcile_space(ctx, &fresh).await?;
+        }
         let summary = format!(
             "changed {}",
             changes.keys().cloned().collect::<Vec<_>>().join(", ")
@@ -832,6 +1010,7 @@ impl Objectives {
                     )
                     .await?;
             }
+            self.reconcile_space(ctx, &space).await?;
             let mut changes = Map::new();
             changes.insert(
                 "member".into(),
@@ -906,6 +1085,7 @@ impl Objectives {
                 ],
             )
             .await?;
+        self.reconcile_space(ctx, &space).await?;
         let mut changes = Map::new();
         changes.insert(
             "member".into(),

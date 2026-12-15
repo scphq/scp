@@ -133,4 +133,12 @@ impl ObjSql for Counting {
     fn in_transaction(&self) -> Option<bool> {
         self.inner.in_transaction()
     }
+
+    fn in_write_transaction(&self) -> Option<bool> {
+        self.inner.in_write_transaction()
+    }
+
+    fn supports_sqlite_review_guards(&self) -> bool {
+        self.inner.supports_sqlite_review_guards()
+    }
 }

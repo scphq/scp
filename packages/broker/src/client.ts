@@ -3,7 +3,6 @@ import {
   type EndpointView,
   type Envelope,
   CLI_NAME,
-  type ErrorCode,
   type PeerView,
   LOCAL_ADDRESSES,
   PROTOCOL,
@@ -20,6 +19,7 @@ import { dirname, join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { brokerLockHeld } from "./lock"
 import { encodeLine, LineReader, LineWriter, MAX_LINE } from "./ndjson"
+import { type ObjectiveErrorData, relayError } from "./obj-route"
 import { ownPrivateDir, socketPath } from "./paths"
 import { Conn } from "./socket"
 
@@ -288,7 +288,7 @@ export class RelayClient {
         method?: string
         params?: unknown
         result?: unknown
-        error?: { message: string; data?: { code?: ErrorCode; retry_after?: number } }
+        error?: { message: string; data?: ObjectiveErrorData }
       }
       if (message.method) {
         for (const fn of this.listeners) fn(message.method, message.params)
@@ -297,7 +297,7 @@ export class RelayClient {
       const pending = message.id !== undefined ? this.pending.get(message.id) : undefined
       if (!pending) continue
       this.pending.delete(message.id!)
-      if (message.error) pending.reject(new RelayError(message.error.data?.code ?? "invalid_params", message.error.message, message.error.data?.retry_after))
+      if (message.error) pending.reject(relayError(message.error, "invalid_params"))
       else pending.resolve(message.result)
     }
   }

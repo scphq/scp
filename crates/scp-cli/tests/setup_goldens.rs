@@ -3,7 +3,10 @@
 use scp_cli::Fail;
 use scp_cli::fleet::json::Json;
 use scp_cli::fleet::mounts::mcp_file;
-use scp_cli::setup::harness::setup_skip;
+use scp_cli::setup::command::{SetupOptions, relay_setup_with_output};
+use scp_cli::setup::harness::{
+    agy_settings_file, manifest_file, read_manifest, setup_skip, write_manifest,
+};
 use scp_cli::setup::hook_cmd::{
     HookLaunch, HookOptions, agy_hook_set, hook_argv, hook_client, hook_command, hook_entries,
     merge_hooks, muse_plugin, opencode_plugin, shell_quote, shell_words,
@@ -12,6 +15,7 @@ use scp_cli::setup::hooks_install::{
     InstallOptions, hook_content, hooks_target, install_hooks, launcher_prefixes,
 };
 use scp_cli::setup::mcp_install::mcp_install;
+use scp_cli::setup::plan::{AgyRules, Ctx, Line, Plan, plan_agy_rules};
 use scp_cli::spawn::argv::{Mount, mount_vars, mount_with, pin_mode};
 use scp_mcp::client::CallError;
 use scp_mcp::ps::Env;
@@ -339,6 +343,156 @@ fn rand_suffix() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn agy_bytes(value: &Value, home: &str) -> Option<Vec<u8>> {
+    match value {
+        Value::Null => None,
+        Value::String(text) => Some(text.replace("<root>", home).into_bytes()),
+        _ => Some(serde_json::from_value(value.clone()).unwrap()),
+    }
+}
+
+fn agy_binaries(env: &Env, home: &str, installed: bool) {
+    let executable = |name: &str, script: &str| {
+        let path = Path::new(home).join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    executable("swarm", "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
+    if installed {
+        executable(
+            "agy",
+            "#!/bin/sh\necho \"scp: $HOME/swarm mcp --harness agy\"\n",
+        );
+        let mcp = mcp_file("agy", env);
+        std::fs::create_dir_all(Path::new(&mcp).parent().unwrap()).unwrap();
+        let entry = serde_json::json!({
+            "command": Path::new(home).join("swarm"),
+            "args": ["mcp", "--harness", "agy"],
+        });
+        let config = serde_json::json!({"mcpServers": {"scp": entry}});
+        std::fs::write(mcp, config.to_string()).unwrap();
+        let hooks = hooks_target("agy", "user", env, home);
+        let content = hook_content("agy", None, false, &HookLaunch::default()).unwrap();
+        std::fs::write(hooks, content).unwrap();
+    }
+}
+
+fn agy_command(env: &Env, home: &str, now_s: i64, name: &Value, case: &Value) {
+    let options = SetupOptions {
+        write: case["mode"] != "plan",
+        from_up: case["mode"] == "up",
+        ..SetupOptions::default()
+    };
+    let stdout = std::cell::RefCell::new(String::new());
+    let stderr = std::cell::RefCell::new(String::new());
+    let capture = |stream: &std::cell::RefCell<String>, line: &str| {
+        let mut text = stream.borrow_mut();
+        text.push_str(&line.replace(home, "<root>"));
+        text.push('\n');
+    };
+    let code = relay_setup_with_output(
+        &options,
+        env.clone(),
+        home,
+        now_s,
+        &|line| capture(&stdout, line),
+        &|line| capture(&stderr, line),
+    );
+    let mode = &case["mode"];
+    assert_eq!(case["code"], code.unwrap(), "{name} {mode}");
+    assert_eq!(case["stdout"], stdout.into_inner(), "{name} {mode}");
+    assert_eq!(case["stderr"], stderr.into_inner(), "{name} {mode}");
+}
+
+fn agy_run(env: &Env, home: &str, now_s: i64, name: &Value, case: &Value) {
+    let mode = match case["mode"].as_str().unwrap() {
+        "write" => AgyRules::Write,
+        "undo" => AgyRules::Undo,
+        other => panic!("unknown mode {other}"),
+    };
+    let ctx = Ctx {
+        env: env.clone().into(),
+        cwd: home.to_owned(),
+        now_s,
+        found: Default::default(),
+        added: read_manifest(env).unwrap(),
+        wanted: vec!["agy"],
+        block_stop: false,
+        native: None,
+        hook_launch: None,
+    };
+    let mut plan = Plan::default();
+    plan_agy_rules(&mut plan, &ctx, mode);
+    assert_eq!(case["problems"], plan.problems);
+    let strip = |text: &str| text.replace(home, "<root>");
+    let mut lines = Vec::new();
+    for (_, line) in &plan.lines {
+        match line {
+            Line::Text(text) => lines.push(strip(text)),
+            Line::Step(at) => {
+                lines.extend(plan.steps[*at].plan.iter().map(|line| strip(line)));
+            }
+        }
+    }
+    assert_eq!(lines, strs(&case["lines"]), "{name} {}", case["mode"]);
+    for step in plan.steps {
+        (step.apply)().unwrap();
+        if let Some(change) = step.manifest {
+            write_manifest(env, now_s, &change).unwrap();
+        }
+    }
+}
+
+#[test]
+fn agy_setup_plans_settings_and_manifests_match() {
+    let g = goldens();
+    let now_s = g["now"].as_i64().unwrap() / 1000;
+    for spec in g["agySetup"].as_array().unwrap() {
+        let root = scratch();
+        let home = root.to_str().unwrap();
+        let env = Env::from([
+            ("HOME".to_owned(), home.to_owned()),
+            ("PATH".to_owned(), home.to_owned()),
+            ("SCP_NATIVE".to_owned(), "0".to_owned()),
+            ("SCP_ENGINE".to_owned(), "ts".to_owned()),
+        ]);
+        let paths = [
+            ("settings", agy_settings_file(&env)),
+            ("manifest", manifest_file(&env)),
+        ];
+        for (key, path) in &paths {
+            if let Some(bytes) = agy_bytes(&spec["before"][*key], home) {
+                std::fs::create_dir_all(Path::new(path).parent().unwrap()).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            }
+        }
+        let runs = spec["runs"].as_array().unwrap();
+        if runs.iter().any(|case| case.get("stdout").is_some()) {
+            agy_binaries(&env, home, spec["installed"].as_bool() == Some(true));
+        }
+        for case in runs {
+            if case.get("stdout").is_some() {
+                agy_command(&env, home, now_s, &spec["name"], case);
+            } else {
+                agy_run(&env, home, now_s, &spec["name"], case);
+            }
+            for (key, path) in &paths {
+                let got = Path::new(path)
+                    .exists()
+                    .then(|| std::fs::read(path).unwrap());
+                assert_eq!(
+                    got,
+                    agy_bytes(&case[*key], home),
+                    "{} {} {key}",
+                    spec["name"],
+                    case["mode"]
+                );
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 #[test]

@@ -1,5 +1,67 @@
 # @scp-dev/broker
 
+## 0.19.0
+
+### Minor Changes
+
+- 572a67f: A hub could start a side chat without usable history or show the wrong launch mode. With `chat_sources`, the agent's broker now reports which modes it can launch and checks the source again before starting. Session IDs and transcript paths stay on the machine.
+- 535bc05: Independent review before Done (SPEC 21.13). The TypeScript broker advertises `objectives.reviews` for its built-in local home. A space can require one independent approval before an editor closes an issue, project or initiative. `obj_review_request` names the reviewer, `obj_review_decide` approves or sends the work back and `obj_reviews` lists the rounds. A new PR head invalidates approval, while a priority edit or a refresh of PR checks leaves it in place. Review is off by default. A local human and their agents share one identity for independence, so they cannot approve one another's work.
+
+  When the TypeScript broker heals a split session, pending reviews, unused approvals and reviewer defaults follow the surviving endpoint, and wakes for its earlier items reach it.
+
+  Upgrade every writer before enabling required review. This permanently requires review support for client writes to the store, even after review is turned off. Triggers in the local SQLite file apply to every engine that opens it, including the Turso-backed native broker. Hub and PostgreSQL stores get no triggers in this release.
+
+  In a required space, older brokers cannot create completed items, move canceled or archived items to Done or write settings without a `review` object. Other moves to Done require an unused approval for the item or one marked used for the resulting version. A refusal rolls back the entire write or batch and returns a generic error. The triggers do not check material, contributors or the child epoch, so a stale approval can close changed work. Request fresh review after a downgrade.
+
+- e187f9c: Kimi Code is now a supported harness. Run `kimi` once before `swarm setup`, which configures Kimi Code only when its home directory (`$KIMI_CODE_HOME` or `~/.kimi-code`) exists. The Python kimi-cli is not supported.
+
+  In that directory, setup mounts the MCP shim in `mcp.json` and adds `[[hooks]]` tables to `config.toml`. Both `hooks install` and `mcp install` accept `--harness kimi`. New messages reach Kimi with each prompt. Only interactive Kimi sessions continue a held stop, once per turn. In print mode (`kimi -p`), Kimi drops a denied stop. Messages stay unread until the next prompt. Kimi stops never wait for running workers. The hook cannot tell the modes apart and a wait would hang `kimi -p`.
+
+  Upgrade the hooks and broker together. An older broker can repeat a message after a held stop or leave a worker result in the inbox without showing it on the next prompt.
+
+- 19255ac: A TypeScript broker can now use its org hub's independent review once the link has synced. If a bare short id could name an item in either home, qualify the item or pass `home` to `obj_review_request`, `obj_review_decide` or `obj_reviews`.
+
+  If a call returns `unavailable`, check the round's history before repeating the call with the same `client_id`.
+
+### Patch Changes
+
+- 1379c2d: Peers see the latest session state after a reconnect, and the native broker keeps queued local delivery events across a relink. Both brokers honor longer and unlimited history windows for offline sessions. If extended history exceeds the hub's endpoint limit, the broker retries with one day of history and keeps that window across reconnects until the limit increases. Retired sessions stop advertising broker wakes to peers even if they aged out while disconnected. Their local wake settings stay unchanged.
+- c3f48b3: The CLI and MCP tools now reconnect once when a stopping broker refuses a request before running it. If the reply is lost, they retry reads, idempotent writes and writes with a deduplication key. This keeps inbox messages visible after a lost acknowledgement and prevents duplicate sends, asks and replies across a reconnect. For other writes they report that the outcome is unknown, so a dropped reply cannot cause a second change. A new spawn also retries installing its resume hold for up to ten seconds across a broker restart.
+
+  The broker client reports a local close immediately so the MCP server can reconnect before the next request. If reconnecting changes the endpoint, the MCP server retries only reads.
+
+  If shutdown interrupts an `ask`, the tools now say the message may have been sent. When `swarm ack` retries after losing a reply, it reports an unknown count (`null` in JSON) because the retry cannot recover the original count.
+
+- 2c10dea: Tests can now shorten the `chat_sync` launch grace period on both brokers. The default remains 60 seconds.
+- f3cdbc3: The broker now queues each external Objectives ask's registration with its local request, so immediate replies count as answers even after review or a broker restart.
+- 86d94ad: The local broker now records Objectives asks with their requests so immediate replies count as answers, including after review. If recording fails, the request stays unsent and can be retried.
+- 3c09b3c: A delayed assignment or closure event from an external provider could make an agent's current objective disappear. Both brokers now check the assignment and open state with the provider. They clear the objective if the provider refuses the read or reports no assignee. During a temporary outage or rate limit, the objective stays visible and repeated events share one pending retry.
+- 5ec6160: Session repair now waits while a local Objectives ask targeting either endpoint is under review or on hold. After delivery, the original tool endpoint can still answer the ask even if the item has closed.
+- 8d91238: An Objectives chat turn or ask now saves its identifying details with the message, including when a judge releases it. A storage failure can no longer leave an untagged turn that the chat launcher skips. A hold missing its Objectives record can still be refused or expire.
+
+  The broker and hub retry failed live Objectives notifications without repeating completed ones. They log and drop an entry only after 20 failures at least one second apart. The hub retries each recipient independently, so a failed route cannot hold up other recipients. New requests do not delay a pending hub retry. The native broker skips pending retries during shutdown.
+
+  The hosted relay retries failed live deliveries, dashboard events and chat messages, and chat starts and stops, at most once per second, logging and dropping each notification after 20 failures. It retried only dashboard updates, and only twice.
+
+- a49368d: Keep a Claude Code session on the same endpoint across time zone changes and restore its inbox wake when the broker can verify an earlier split.
+- Updated dependencies [1379c2d]
+- Updated dependencies [c3f48b3]
+- Updated dependencies [572a67f]
+- Updated dependencies [29431f3]
+- Updated dependencies [535bc05]
+- Updated dependencies [e187f9c]
+- Updated dependencies [375ce6b]
+- Updated dependencies [937a06e]
+- Updated dependencies [f3cdbc3]
+- Updated dependencies [86d94ad]
+- Updated dependencies [6f3d9ab]
+- Updated dependencies [5ec6160]
+- Updated dependencies [8d91238]
+- Updated dependencies [c901397]
+- Updated dependencies [a49368d]
+  - @scp-dev/hub@0.20.0
+  - @scp-dev/core@0.26.0
+
 ## 0.18.0
 
 ### Minor Changes

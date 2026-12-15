@@ -1,9 +1,15 @@
 #[path = "fixtures/store_support.rs"]
 mod support;
 
-use scp_broker::store::{
-    Engine, SqlValue,
-    schema::{migrate, prune_audit},
+use scp_broker::{
+    core::Core,
+    paths::Paths,
+    proto::Limits,
+    store::{
+        Engine, Row, SqlValue, Storage,
+        schema::{migrate, prune_audit},
+        sqlite::SqliteStore,
+    },
 };
 use serde_json::{Value, json};
 use support::{TempStore, json_rows};
@@ -21,21 +27,7 @@ const FEDERATED: [(&str, &str); 8] = [
     ("mirrored_active", "INTEGER"),
 ];
 
-const TS_ONLY_OBJECTS: &[(&str, &str)] = &[
-    // Until the native objectives engine runs independent review.
-    ("table", "obj_review_policy"),
-    ("index", "sqlite_autoindex_obj_review_policy_1"),
-    ("table", "obj_review_items"),
-    ("index", "sqlite_autoindex_obj_review_items_1"),
-    ("table", "obj_reviews"),
-    ("index", "sqlite_autoindex_obj_reviews_1"),
-    ("index", "sqlite_autoindex_obj_reviews_2"),
-    ("index", "obj_reviews_item"),
-    ("index", "obj_reviews_open"),
-    ("index", "obj_reviews_reviewer"),
-    ("index", "obj_reviews_space"),
-    ("index", "obj_items_last_agent"),
-];
+const TS_ONLY_OBJECTS: &[(&str, &str)] = &[];
 
 const TS_ONLY_COLUMNS: &[(&str, &str)] = &[
     // Until the native broker sends with provider operation IDs.
@@ -43,15 +35,6 @@ const TS_ONLY_COLUMNS: &[(&str, &str)] = &[
     ("grants", "obj_provider TEXT"),
     ("obj_idem", "op_id TEXT"),
     ("obj_idem", "send_state TEXT"),
-    // Until the native objectives engine runs independent review.
-    (
-        "obj_items",
-        "review_contributors TEXT NOT NULL DEFAULT '[]'",
-    ),
-    (
-        "obj_items",
-        "child_epoch INTEGER NOT NULL DEFAULT 0 CHECK(child_epoch >= 0)",
-    ),
 ];
 
 fn reference_schema() -> Vec<Value> {
@@ -260,6 +243,78 @@ async fn fresh_schema_matches_reference_with_judge_tables() {
             {"handle": "_human", "kind": "human", "harness": "human", "labels": "{}", "created_at": NOW}
         ])
     );
+    temp.close().await;
+}
+
+#[tokio::test]
+async fn recovered_review_schema_matches_marked_reference() {
+    const MARKER: &str = "SELECT space, generation FROM obj_review_policy WHERE space = ''";
+    const GUARDS: &str = "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'
+                          AND name GLOB 'obj_review_guard_*' ORDER BY name";
+    let temp = TempStore::new().await;
+    let path = temp.dir.join("marked.sqlite");
+    std::fs::write(
+        &path,
+        include_bytes!("../../scp-objectives/tests/fixtures/review/marked.sqlite"),
+    )
+    .unwrap();
+    let reference = SqliteStore::open(&path).unwrap();
+    let marker = reference.all(MARKER, &[]).await.unwrap();
+    let guards = reference.all(GUARDS, &[]).await.unwrap();
+    assert_eq!(marker.len(), 1);
+    assert_eq!(guards.len(), 3);
+
+    migrate(temp.store.as_ref(), NOW).await.unwrap();
+    temp.store
+        .all("INSERT INTO obj_review_policy VALUES ('work', 1)", &[])
+        .await
+        .unwrap();
+    let core = Core::new(
+        temp.store.clone(),
+        Limits::default(),
+        Paths::new(temp.dir.clone()),
+        temp.dir.join("policy.json"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        core.obj
+            .capabilities()
+            .contains(&"objectives.reviews".into()),
+        support::engine() == Engine::Sqlite && !cfg!(feature = "turso")
+    );
+    drop(core);
+
+    // Turso normalizes table DDL.
+    let names = |rows: Vec<Row>| {
+        rows.into_iter()
+            .map(|row| row["name"].clone())
+            .collect::<Vec<_>>()
+    };
+    for table in [
+        "obj_items",
+        "obj_review_items",
+        "obj_review_policy",
+        "obj_reviews",
+    ] {
+        let query = format!("PRAGMA table_info({table})");
+        assert_eq!(
+            names(temp.store.all(&query, &[]).await.unwrap()),
+            names(reference.all(&query, &[]).await.unwrap()),
+            "{table}"
+        );
+    }
+    assert_eq!(temp.store.all(MARKER, &[]).await.unwrap(), marker);
+    let installed = temp.store.all(GUARDS, &[]).await.unwrap();
+    if support::engine() == Engine::Sqlite {
+        assert_eq!(
+            objectives_flat(json_rows(installed)),
+            objectives_flat(json_rows(guards))
+        );
+    } else {
+        assert!(installed.is_empty());
+    }
+    reference.close().await.unwrap();
     temp.close().await;
 }
 

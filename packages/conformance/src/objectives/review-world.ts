@@ -7,11 +7,44 @@ import { type ReviewFixture, seedReviewFixture } from "./review-fixtures";
 import { httpTarget, result } from "./targets";
 
 export const marker = "refuse-review-write";
-export type Adapter = "in-process" | "hub" | "hosted";
+export type Adapter = "in-process" | "hub" | "hosted" | "bridge";
 type Socket = Pick<Wire, "call" | "close" | "frames" | "closeCode">;
-type Session = { client: ObjectivesClient; socket: Socket; parts: string[] };
-type Device = { name: string; token: string; id: string; credentialId: string };
+export type Session = { client: ObjectivesClient; socket: Socket; parts: string[] };
+export type Device = { name: string; token: string; id: string; credentialId: string };
 type Dashboard = { frames: Record<string, unknown>[]; close(): void };
+export type Delivery = {
+  endpoint: string;
+  message: { obj?: { item: string; type: string }; body: { text: string } };
+};
+
+export interface ReviewMachine {
+  readonly machine: string;
+  readonly device: Device;
+  readonly closeCode: number | undefined;
+  address(from?: string): string;
+  as(from?: string): ObjectivesClient;
+  mirror(...endpoints: object[]): Promise<unknown>;
+  deliveries(): Delivery[];
+  close(): Promise<void>;
+}
+
+export interface ReviewMachines {
+  personalDevice?(): Promise<Device>;
+  probe(device: Device): Promise<{ parts: string[]; brokerParts: string[] }>;
+  bind(device: Device, machine: string, endpoints: object[]): Promise<ReviewMachine>;
+  member(device: Device): Promise<ObjectivesClient>;
+  observer(machine: ReviewMachine, lineage?: string): Promise<ObjectivesClient>;
+  raw(client: ObjectivesClient, method: string, params: Record<string, unknown>): Promise<unknown>;
+  subscribeItem(client: ObjectivesClient, topic: string): Promise<{ topic: string; replayed: number; events?: unknown[] }>;
+  beforeRetire(machine: string): Promise<void>;
+  beforeRevoke(device: Device): Promise<void>;
+  assertNoLocalWork(): Promise<void>;
+  disconnect(): Promise<void>;
+  restart(): Promise<void>;
+  close(): Promise<void>;
+}
+
+export type ReviewMachinesFactory = (world: ReviewWorld) => ReviewMachines;
 
 function embedded(account: string, personal = false) {
   const db = new Database(":memory:");
@@ -187,13 +220,19 @@ export function agent(handle: string, fields: Record<string, unknown> = {}) {
   };
 }
 
-export class Bridge {
+export class Bridge implements ReviewMachine {
   constructor(
     readonly account: string,
     readonly machine: string,
     readonly device: Device,
-    readonly socket: Socket,
+    private readonly socket: Socket,
   ) {}
+  get closeCode() {
+    return this.socket.closeCode;
+  }
+  close() {
+    return this.socket.close();
+  }
   address(from = "me") {
     return `${this.account}/${this.machine}/${from}`;
   }
@@ -209,28 +248,36 @@ export class Bridge {
     return result(await this.socket.call("subscribe", { after: 0 }));
   }
   deliveries() {
-    return this.socket.frames.filter((f) => f.method === "deliver").map((f) => f.params!) as {
-      endpoint: string;
-      message: { obj?: { item: string; type: string }; body: { text: string } };
-    }[];
+    return this.socket.frames.filter((f) => f.method === "deliver").map((f) => f.params!) as Delivery[];
   }
 }
 
 export class ReviewWorld {
   readonly account = `rev-${crypto.randomUUID().slice(0, 10)}`;
+  readonly relay: "ts" | "hosted" | "in-process";
+  private readonly machines: ReviewMachines | undefined;
   private readonly local;
   private readonly sockets: Socket[] = [];
   private readonly dashboards: Dashboard[] = [];
   constructor(
     readonly adapter: Adapter,
-    private readonly target?: ProcessTarget,
-    personal = false,
+    readonly target?: ProcessTarget,
+    readonly personal = false,
+    factory?: ReviewMachinesFactory,
   ) {
-    this.local = target ? undefined : embedded(this.account, personal);
+    if ((adapter === "bridge") !== !!factory) throw new Error("Only the bridge adapter requires a machine factory");
+    if (adapter === "bridge" && !personal && target?.name !== "ts" && target?.name !== "hosted") throw new Error("Missing review relay");
+    this.relay = target?.name === "hosted" ? "hosted" : target ? "ts" : "in-process";
+    this.local = target || factory ? undefined : embedded(this.account, personal);
+    this.machines = factory?.(this);
   }
   async device(name: string, scoped = false): Promise<Device> {
+    if (this.personal && this.machines) {
+      if (!this.machines.personalDevice) throw new Error("Missing personal review grant");
+      return this.machines.personalDevice();
+    }
     const { token, credentialId } = this.local ? this.local.mint(name, scoped) : await this.target!.mint(this.account, name, { device: !scoped });
-    return { name, token, credentialId, id: this.adapter === "hosted" ? `mb_user_${this.account}_${name}` : `mb_${name}` };
+    return { name, token, credentialId, id: this.relay === "hosted" ? `mb_user_${this.account}_${name}` : `mb_${name}` };
   }
   async session(device: Device, params: object): Promise<Session> {
     const socket = this.local ? this.local.connect(device.token) : await Wire.connect(this.target!.url, device.token);
@@ -240,20 +287,25 @@ export class ReviewWorld {
     return { socket, parts: hello.capabilities, client };
   }
   async member(device: Device) {
-    if (this.adapter === "hosted") return (await httpTarget(this.target!.url, device.token)).client;
+    if (this.machines) return this.machines.member(device);
+    if (this.relay === "hosted") return (await httpTarget(this.target!.url, device.token)).client;
     return (await this.session(device, { machine: "desk", human: true, tty: true })).client;
   }
   async probe() {
     const device = await this.device("m");
-    const { parts } = await this.session(device, { observe: true });
+    const probe = this.machines ? await this.machines.probe(device) : await this.session(device, { observe: true });
     const boot = this.local
       ? ((await this.local.bootstrap(device.token)).capabilities as string[])
-      : this.adapter === "hosted"
+      : this.relay === "hosted"
         ? (await httpTarget(this.target!.url, device.token)).parts
         : undefined;
-    return { parts, boot };
+    return { parts: probe.parts, boot, brokerParts: "brokerParts" in probe ? probe.brokerParts : undefined };
   }
-  async bind(device: Device, machine: string, endpoints: object[] = [agent("root")]) {
+  async bind(device: Device, machine: string, endpoints: object[] = [agent("root")]): Promise<ReviewMachine> {
+    if (this.machines) return this.machines.bind(device, machine, endpoints);
+    return this.bindRaw(device, machine, endpoints);
+  }
+  private async bindRaw(device: Device, machine: string, endpoints: object[]) {
     const { socket } = await this.session(device, { machine, bridge: true, topics: true, objectives: true });
     const bridge = new Bridge(this.account, machine, device, socket);
     result(await socket.call("mirror", { endpoints: [human, ...endpoints], full: true }));
@@ -261,15 +313,37 @@ export class ReviewWorld {
     await bridge.subscribe();
     return bridge;
   }
+  async observer(machine: ReviewMachine, lineage?: string) {
+    if (this.machines) return this.machines.observer(machine, lineage);
+    if (lineage && machine instanceof Bridge) return machine.as(lineage, true);
+    return (await this.session(machine.device, { observe: true })).client;
+  }
+  async unknownSender(machine: ReviewMachine) {
+    return (await this.bindRaw(machine.device, "control", [])).as("system");
+  }
+  async invalidPlacement(machine: ReviewMachine, ...endpoints: object[]) {
+    const control = await this.bindRaw(machine.device, "broken", []);
+    await control.mirror(...endpoints);
+    return control;
+  }
+  raw(client: ObjectivesClient, method: string, params: Record<string, unknown>) {
+    return this.machines ? this.machines.raw(client, method, params) : client.call(method, params);
+  }
+  subscribeItem(client: ObjectivesClient, topic: string) {
+    if (this.machines) return this.machines.subscribeItem(client, topic);
+    return client.call<{ subscribed: boolean; events?: unknown[] }>("obj_subscribe", { topic, replay: true });
+  }
   async revoke(device: Device) {
+    await this.machines?.beforeRevoke(device);
     if (this.local) this.local.revoke(device);
     else await this.target!.revoke(device.credentialId);
   }
   async retire(machine: string, admin: Device) {
+    await this.machines?.beforeRetire(machine);
     const { socket } = await this.session(admin, { observe: true });
     result(await socket.call("machines_rm", { name: machine }));
   }
-  async rebind(bridge: Bridge, admin: Device, next: Device, endpoints?: object[]) {
+  async rebind(bridge: ReviewMachine, admin: Device, next: Device, endpoints?: object[]) {
     await this.retire(bridge.machine, admin);
     return this.bind(next, bridge.machine, endpoints);
   }
@@ -277,7 +351,8 @@ export class ReviewWorld {
     if (this.local) this.local.membership(device.name, role);
     else await this.target!.membership(this.account, device.name, role);
   }
-  async seed(fixture: ReviewFixture) {
+  async seed(fixture: ReviewFixture, quiesce?: ReviewMachine) {
+    if (this.machines) await quiesce?.close();
     if (this.local) this.local.seed(fixture);
     else await this.target!.seedReview(this.account, fixture);
   }
@@ -310,19 +385,32 @@ export class ReviewWorld {
     await waitFor(() => ws.readyState === WebSocket.OPEN, "dashboard open");
     return frames;
   }
+  async assertNoLocalWork() {
+    await this.machines?.assertNoLocalWork();
+  }
+  private async disconnectMachines() {
+    try {
+      await this.assertNoLocalWork();
+    } finally {
+      await this.machines?.disconnect();
+    }
+  }
   private async disconnect() {
-    for (const dashboard of this.dashboards.splice(0)) dashboard.close();
-    await Promise.all(this.sockets.splice(0).map((s) => s.close()));
+    const connections = [...this.dashboards.splice(0), ...this.sockets.splice(0)];
+    const closed = await Promise.allSettled([this.disconnectMachines(), ...connections.map(async (connection) => connection.close())]);
+    for (const result of closed) if (result.status === "rejected") throw result.reason;
   }
   async restart() {
     await this.disconnect();
     if (this.local) this.local.restart();
     else await this.target!.restart();
+    await this.machines?.restart();
   }
   async close() {
     try {
       await this.disconnect();
     } finally {
+      await this.machines?.close();
       this.local?.close();
     }
   }
@@ -334,6 +422,7 @@ export class ReviewWorld {
     const y = await this.bind(await this.device("m"), "y");
     const z = await this.bind(n, "z", [agent("root"), agent("peer")]);
     const w = await this.bind(t, "w");
-    return { m, n, t, x, y, z, w, owner: await this.member(m), peer: await this.member(n), third: await this.member(t) };
+    const owner = this.machines ? y.as() : await this.member(m);
+    return { m, n, t, x, y, z, w, owner, peer: await this.member(n), third: await this.member(t) };
   }
 }

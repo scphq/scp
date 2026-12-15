@@ -123,6 +123,7 @@ export interface FederatedOptions extends CoreOptions {
   reviews?: boolean
   /** on an objectives hub: the member who bound a machine (`actor` null for a personal account's owner), undefined for no binding */
   objBinder?: (machine: string) => { actor: string | null } | undefined
+  objChatLinked?: (machine: string, binding: string, link: string) => boolean
   /** on an objectives hub: its objectives limits over the defaults */
   objLimits?: Partial<ObjLimits>
 }
@@ -218,6 +219,38 @@ interface ParsedScope {
   incarnation?: string | null
 }
 
+type MirrorOptions = {
+  full?: boolean
+  auth?: RelayAuth
+  seen?: Set<string>
+  views?: number
+  syncEndpoints?: number
+  chatSources?: { binding: string; link: string }
+}
+
+type ChatReport = Exclude<ObjEndpointState["chatSource"], { unknown: true } | undefined>
+
+function chatReport(value: unknown, kind: EndpointKind, incarnation?: string | null): ChatReport | undefined {
+  if (value === undefined) return
+  if (kind !== "agent") throw new RelayError("invalid_params", "only an agent reports a chat source")
+  if (value === null) return null
+  const { rev, harness, modes } = value as Record<string, unknown>
+  if (
+    incarnation === null ||
+    (incarnation !== undefined && incarnation.indexOf(".") < 1) ||
+    typeof value !== "object" ||
+    Object.keys(value).length !== 3 ||
+    typeof rev !== "string" ||
+    !/^[0-9a-f]{32}$/.test(rev) ||
+    typeof harness !== "string" ||
+    !validHarness(harness) ||
+    !Array.isArray(modes) ||
+    !((modes.length === 1 && (modes[0] === "fork" || modes[0] === "seeded")) || (modes.length === 2 && modes[0] === "fork" && modes[1] === "seeded"))
+  )
+    throw new RelayError("invalid_params", "invalid chat source or missing holder")
+  return { rev, harness, modes }
+}
+
 type ParsedView = {
   handle: string
   kind: EndpointKind
@@ -231,6 +264,7 @@ type ParsedView = {
   activeAt: number | null
   scope: ParsedScope
   was: string | null
+  chatSource?: ChatReport | undefined
 }
 
 const UNKNOWN: Placement = { tree: null, parent_ep: null, depth: null }
@@ -364,6 +398,7 @@ export class FederatedCore extends RelayCore {
     this.reviewGuards = options.reviews !== false
     this.reviewReady = !!options.transaction && !!options.objBinder && this.reviewGuards
     this.objBinder = options.objBinder ?? (() => undefined)
+    this.objChatLinked = options.objChatLinked
     this.objLimitsSet = options.objLimits ?? {}
   }
 
@@ -378,6 +413,7 @@ export class FederatedCore extends RelayCore {
   private readonly reviewReady: boolean
   private readonly authoritativeDirectory: boolean
   private readonly objBinder: (machine: string) => { actor: string | null } | undefined
+  private readonly objChatLinked: FederatedOptions["objChatLinked"]
 
   protected override objHome(): string {
     return this.objHub ? this.user : super.objHome()
@@ -656,14 +692,36 @@ export class FederatedCore extends RelayCore {
     return this.objPrincipal(id)?.id ?? null
   }
 
-  /** on a hub: an agent whose session is not mirrored has it on its machine, when that machine serves objectives and its launcher can read it */
+  /** Only a legacy machine implies a session. A reporting link must still own the mirrored incarnation. */
   protected override objEndpoint(id: string): ObjEndpointState | null {
     const state = super.objEndpoint(id)
-    if (!this.objHub || !state || state.session || state.transcript) return state
+    if (!this.objHub || !state) return state
     const machine = this.machineOf(id)
-    const row =
-      machine === null ? undefined : one<{ kind: string; objectives: number | null }>(this.sql, `SELECT kind, objectives FROM machines WHERE name = ?`, machine)
+    if (machine === null) return state
+    const row = one<{ kind: string; objectives: number | null; grant_binding: string; chat_sources: string | null; report: string | null }>(
+      this.sql,
+      `SELECT m.kind, m.objectives, m.grant_binding, m.chat_sources, s.report FROM machines m
+       JOIN endpoints e ON e.id = ?
+       LEFT JOIN hub_chat_sources s ON s.endpoint = e.id AND s.remote = e.remote AND s.incarnation IS e.incarnation
+         AND s.machine = m.name AND s.binding = m.grant_binding AND s.link = m.chat_sources
+       WHERE m.name = ?`,
+      id,
+      machine,
+    )
+    if (row?.chat_sources) {
+      if (!row.report || !this.objChatLinked?.(machine, row.grant_binding, row.chat_sources)) return { ...state, chatSource: { unknown: true } }
+      return { ...state, chatSource: JSON.parse(row.report) as ChatReport, chatSourceLink: row.chat_sources }
+    }
+    if (state.session || state.transcript) return state
     return row && (row.kind === "client" || row.objectives === 1) ? { ...state, session: "on its machine" } : state
+  }
+
+  currentChatSource(id: string, link: string, rev: string, harness: string | null, mode: string): boolean {
+    const state = this.objEndpoint(id)
+    const report = state?.chatSource
+    return (
+      !!report && "rev" in report && state.chatSourceLink === link && report.rev === rev && report.harness === harness && report.modes.some((m) => m === mode)
+    )
   }
 
   /** on a hub: a member's agents are those on the machines it bound, an agent's its spawn subtree */
@@ -1446,21 +1504,13 @@ export class FederatedCore extends RelayCore {
    * frames: each frame adds its own, and the closing `full` one counts every remote in it as listed.
    */
   /** {@link applyMirror}, then on a hub with topics the subscriptions a change of placement, rules or caps ended are dropped */
-  mirror(
-    machine: string,
-    views: unknown,
-    options: { full?: boolean; auth?: RelayAuth; seen?: Set<string>; views?: number; syncEndpoints?: number } = {},
-  ): MirrorChange[] {
+  mirror(machine: string, views: unknown, options: MirrorOptions = {}): MirrorChange[] {
     const changes = this.applyMirror(machine, views, options)
     if (this.topicMachines && changes.length) this.pruneTopics()
     return changes
   }
 
-  private applyMirror(
-    machine: string,
-    views: unknown,
-    options: { full?: boolean; auth?: RelayAuth; seen?: Set<string>; views?: number; syncEndpoints?: number } = {},
-  ): MirrorChange[] {
+  private applyMirror(machine: string, views: unknown, options: MirrorOptions = {}): MirrorChange[] {
     this.checkMachine(machine)
     if (!Array.isArray(views)) throw new RelayError("invalid_params", "endpoints must be a list")
     if (this.endpointCap !== null && views.length > this.endpointCap)
@@ -1470,7 +1520,8 @@ export class FederatedCore extends RelayCore {
       )
     const most = options.views ?? (this.endpointCap === null ? PART_VIEWS : Infinity)
     if (views.length > most) throw new RelayError("too_large", `at most ${most} endpoints`)
-    const parsed = [...new Map(views.map((view) => this.parseView(view)).map((view) => [view.handle, view])).values()]
+    const all = views.map((view) => this.parseView(view, !!options.chatSources))
+    const parsed = [...new Map(all.map((view) => [view.handle, view])).values()]
     if (options.syncEndpoints !== undefined) {
       const seen = options.seen ?? new Set<string>()
       const listed = seen.size + parsed.filter((view) => !seen.has(`${machine}/${view.handle}`)).length
@@ -1492,7 +1543,17 @@ export class FederatedCore extends RelayCore {
           (view) => !this.byRemote(`${machine}/${view.handle}`) && (view.was === null || this.byRemote(`${machine}/${view.was}`)?.token_hash !== null),
         ).length
         if (added) this.checkCap(added)
-        const moves = [...this.renames(machine, parsed)].map(([handle, row]) => ({ row, to: `${machine}/${handle}`, children: this.childrenOf(row.remote!) }))
+        const renames = this.renames(machine, parsed)
+        if (options.chatSources) {
+          const leaving = new Set([...renames.values()].map((row) => row.remote))
+          for (const view of all) {
+            if (!view.chatSource || view.scope.incarnation !== undefined) continue
+            const remote = `${machine}/${view.handle}`
+            const before = renames.get(view.handle) ?? (leaving.has(remote) ? undefined : this.byRemote(remote))
+            if (!before?.incarnation || before.incarnation.indexOf(".") < 1) throw new RelayError("invalid_params", "missing chat source holder")
+          }
+        }
+        const moves = [...renames].map(([handle, row]) => ({ row, to: `${machine}/${handle}`, children: this.childrenOf(row.remote!) }))
         for (const { row, children } of moves) {
           affected.add(row.id)
           for (const child of children) affected.add(child)
@@ -1554,6 +1615,25 @@ export class FederatedCore extends RelayCore {
             (!before || columns.some(([k]) => ["auth", "incarnation", "parent_ep", "parent_addr", "depth", "tree", "obj_controller", "labels"].includes(k)))
           )
             affected.add(id)
+          if (options.chatSources) {
+            if (view.chatSource === undefined) this.sql.all(`DELETE FROM hub_chat_sources WHERE endpoint = ?`, id)
+            else
+              this.sql.all(
+                `INSERT INTO hub_chat_sources (endpoint, machine, binding, link, remote, incarnation, report)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(endpoint) DO UPDATE SET binding = excluded.binding, link = excluded.link, remote = excluded.remote,
+                 incarnation = excluded.incarnation, report = excluded.report
+               WHERE binding != excluded.binding OR link != excluded.link OR remote != excluded.remote
+                 OR incarnation IS NOT excluded.incarnation OR report != excluded.report`,
+                id,
+                machine,
+                options.chatSources.binding,
+                options.chatSources.link,
+                `${machine}/${view.handle}`,
+                next.incarnation ?? null,
+                JSON.stringify(view.chatSource),
+              )
+          }
           const was = renamed.get(id)
           if (!columns.length && was === undefined) continue
           if (columns.length) {
@@ -1569,6 +1649,10 @@ export class FederatedCore extends RelayCore {
           else if (change) changes.push(change)
         }
         if (options.full) {
+          if (options.chatSources) {
+            const reports = this.sql.all<{ endpoint: string; remote: string }>(`SELECT endpoint, remote FROM hub_chat_sources WHERE machine = ?`, machine)
+            for (const report of reports) if (!seen.has(report.remote)) this.sql.all(`DELETE FROM hub_chat_sources WHERE endpoint = ?`, report.endpoint)
+          }
           const missing = this.sql
             .all<FederatedRow>(
               `SELECT * FROM endpoints INDEXED BY endpoints_remote WHERE remote >= ? AND remote < ? AND token_hash IS NULL
@@ -2763,9 +2847,9 @@ export class FederatedCore extends RelayCore {
     return { createdAt, expiresAt }
   }
 
-  private parseView(value: unknown): ParsedView {
+  private parseView(value: unknown, sources: boolean): ParsedView {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new RelayError("invalid_params", "an endpoint is an object")
-    const view = value as Partial<MirrorView>
+    const view = value as Partial<MirrorView> & { chat_source?: unknown }
     if (typeof view.address !== "string") throw new RelayError("invalid_params", "an endpoint needs an address")
     const handle = view.address.slice(view.address.lastIndexOf("/") + 1)
     const kind = view.kind
@@ -2799,7 +2883,7 @@ export class FederatedCore extends RelayCore {
     }
     const leaked = [handle, out.model, out.cwd, out.labels, status?.note, out.scope.title].map((v) => (v ? findSecret(v) : null)).find(Boolean)
     if (leaked) throw new RelayError("secret_refused", `an endpoint looks like it carries a credential (${leaked})`)
-    return out
+    return sources ? { ...out, chatSource: chatReport(view.chat_source, kind, out.scope.incarnation) } : out
   }
 
   private diff(before: FederatedRow | undefined, after: EndpointRow): MirrorChange | null {

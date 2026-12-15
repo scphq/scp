@@ -3,7 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::mem::MaybeUninit;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use tokio::io::AsyncReadExt;
@@ -92,19 +92,16 @@ async fn pump(read: OwnedFd) {
 
 /// opens the self-pipe, both ends close-on-exec and the write end nonblocking, and starts its reader
 fn start_pump() {
-    let mut fds = [0; 2];
-    // SAFETY: a fresh pipe; its write end stays open for the process, for the handler
-    unsafe {
-        if libc::pipe(fds.as_mut_ptr()) < 0 {
-            return;
-        }
-        for fd in fds {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
-        libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK);
-        WAKE.store(fds[1], Ordering::Relaxed);
-        tokio::task::spawn_local(pump(OwnedFd::from_raw_fd(fds[0])));
+    let Ok((read, write)) = std::io::pipe() else {
+        return;
+    };
+    // SAFETY: sets the flags of the fresh write end before publishing it to the handler
+    if unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return;
     }
+    // The handler needs the write end for the life of the process.
+    WAKE.store(write.into_raw_fd(), Ordering::Relaxed);
+    tokio::task::spawn_local(pump(read.into()));
 }
 
 /// signals caught for as long as this lives; needs a LocalSet

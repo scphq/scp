@@ -1,5 +1,50 @@
 # @scp-dev/spec
 
+## 0.13.0
+
+### Minor Changes
+
+- 572a67f: A hub could start a side chat without usable history or show the wrong launch mode. With `chat_sources`, the agent's broker now reports which modes it can launch and checks the source again before starting. Session IDs and transcript paths stay on the machine.
+- 535bc05: Independent review before Done (SPEC 21.13). The TypeScript broker advertises `objectives.reviews` for its built-in local home. A space can require one independent approval before an editor closes an issue, project or initiative. `obj_review_request` names the reviewer, `obj_review_decide` approves or sends the work back and `obj_reviews` lists the rounds. A new PR head invalidates approval, while a priority edit or a refresh of PR checks leaves it in place. Review is off by default. A local human and their agents share one identity for independence, so they cannot approve one another's work.
+
+  When the TypeScript broker heals a split session, pending reviews, unused approvals and reviewer defaults follow the surviving endpoint, and wakes for its earlier items reach it.
+
+  Upgrade every writer before enabling required review. This permanently requires review support for client writes to the store, even after review is turned off. Triggers in the local SQLite file apply to every engine that opens it, including the Turso-backed native broker. Hub and PostgreSQL stores get no triggers in this release.
+
+  In a required space, older brokers cannot create completed items, move canceled or archived items to Done or write settings without a `review` object. Other moves to Done require an unused approval for the item or one marked used for the resulting version. A refusal rolls back the entire write or batch and returns a generic error. The triggers do not check material, contributors or the child epoch, so a stale approval can close changed work. Request fresh review after a downgrade.
+
+- e187f9c: Kimi Code is now a supported harness. Run `kimi` once before `swarm setup`, which configures Kimi Code only when its home directory (`$KIMI_CODE_HOME` or `~/.kimi-code`) exists. The Python kimi-cli is not supported.
+
+  In that directory, setup mounts the MCP shim in `mcp.json` and adds `[[hooks]]` tables to `config.toml`. Both `hooks install` and `mcp install` accept `--harness kimi`. New messages reach Kimi with each prompt. Only interactive Kimi sessions continue a held stop, once per turn. In print mode (`kimi -p`), Kimi drops a denied stop. Messages stay unread until the next prompt. Kimi stops never wait for running workers. The hook cannot tell the modes apart and a wait would hang `kimi -p`.
+
+  Upgrade the hooks and broker together. An older broker can repeat a message after a held stop or leave a worker result in the inbox without showing it on the next prompt.
+
+- 375ce6b: `swarm kimi` runs Kimi Code headless with wake on: a `-p` prompt is its first turn and each new message resumes the same session as a turn (wake `kimi-resume`). A `kimi -p` worker under `swarm spawn` stays resumable like the other headless harnesses unless it opens a worktree (`-w` or `--worktree`), in which case it runs once. Kimi's hooks report the session to resume through `SCP_KIMI_SESSION_FILE`.
+- c901397: Hosted and embedded TypeScript hubs now support independent review before Done. A member and the agents on all machines they bind share one identity for review. Removing and rejoining an organization invalidates outstanding reviews bound to the old membership.
+
+  Upgrade every writer before enabling required review. SQLite hubs install persistent guards against older writers, and enabling review permanently fences clients of engines without review support. Request fresh review after a downgrade.
+
+- a49368d: Keep a Claude Code session on the same endpoint across time zone changes and restore its inbox wake when the broker can verify an earlier split.
+
+### Patch Changes
+
+- a76d398: `swarm setup` now pre-approves 14 relay tools for agy, including read receipts.
+
+  - Setup still allows `relay_send`, `relay_ask`, `relay_ask_wait`, `relay_reply`, `relay_inbox`, `relay_list`, `relay_peers`, `relay_publish`, `relay_subscribe`, `relay_whoami`, `relay_set_status`, `relay_set_now`, `relay_set_title` and `relay_status`.
+  - Setup no longer pre-approves `relay_join`, `relay_link_accept`, `relay_leave`, `relay_rules`, `relay_group`, `relay_topics`, `relay_objectives`, `relay_peek`, `relay_set_peek` and `relay_spawn`.
+
+  On upgrade, `swarm setup` marks pending removals with `!`. Pending removals never cause `swarm up` to fail. It keeps all agy rules and lists pending removals on stderr on every run. Only `swarm setup --write` removes and names the obsolete rules setup added. Setup keeps your rules.
+
+  Without a matching rule, interactive agy prompts before running a tool and headless `agy -p` refuses it. To allow a tool after upgrading, add `mcp(scp/<tool>)` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`. Setup notes extra relay tool rules in the plan. Setup, `swarm agy` and `swarm spawn -- agy -p` warn about a rule you add only if it allows `relay_spawn`, which lets agy run any command without a prompt.
+
+  If the settings file repeats the `permissions` or `allow` key, setup names the file and leaves it untouched. `swarm setup --undo` restores a blank settings file byte for byte.
+
+- 1379c2d: Peers see the latest session state after a reconnect, and the native broker keeps queued local delivery events across a relink. Both brokers honor longer and unlimited history windows for offline sessions. If extended history exceeds the hub's endpoint limit, the broker retries with one day of history and keeps that window across reconnects until the limit increases. Retired sessions stop advertising broker wakes to peers even if they aged out while disconnected. Their local wake settings stay unchanged.
+- 29431f3: The native broker now tells watchers that a spawned worker's handback arrived: a `fleet` `message` event with its id, thread, kind, sender, recipient and hop, never its text, filtered for scoped viewers like a send between the same endpoints. For a worker that joined, watchers then get its `done` status event and a linked broker updates the worker's mirrored row. When local traffic reporting is on (the default) and both endpoints are mirrored, a linked broker also reports the handback to the hub as local traffic of kind `handback`, so watchers on other machines and the dashboard see it too; a handback from the system endpoint, for a worker that never joined, is never reported. The native broker now also runs the spawner's waker at once and releases the root session's waiters when a handback arrives. The TypeScript broker already did all of this. The issuer still reads the output from its inbox. Both brokers now refuse `spawn_exit` with `not_found` for a grant minted without `spawn`, spent or not, which never hands back; an unknown grant, another caller and a revoked grant that was spent are refused first, as before.
+- 19255ac: A TypeScript broker can now use its org hub's independent review once the link has synced. If a bare short id could name an item in either home, qualify the item or pass `home` to `obj_review_request`, `obj_review_decide` or `obj_reviews`.
+
+  If a call returns `unavailable`, check the round's history before repeating the call with the same `client_id`.
+
 ## 0.12.0
 
 ### Minor Changes

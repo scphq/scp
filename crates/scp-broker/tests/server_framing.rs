@@ -171,6 +171,8 @@ async fn hello_authorization_notifications_and_malformed_order() {
 
 #[tokio::test]
 async fn observer_hello_limits_and_line_cap() {
+    const LINE_CAP: usize = 256 * 1024;
+
     let broker = Broker::start("600").await;
     let mut wire = broker.wire().await;
     let hello = wire.observe().await;
@@ -180,28 +182,33 @@ async fn observer_hello_limits_and_line_cap() {
     let capabilities = hello["result"]["capabilities"]
         .as_array()
         .expect("capabilities");
-    assert_eq!(capabilities.len(), 17);
+    let reviews = !cfg!(feature = "turso");
+    assert_eq!(capabilities.len(), if reviews { 18 } else { 17 });
     assert!(capabilities.contains(&json!("decisions")));
     assert!(capabilities.contains(&json!("hook")));
     assert!(capabilities.contains(&json!("objectives")));
+    assert_eq!(capabilities.contains(&json!("objectives.reviews")), reviews);
+    assert!(!capabilities.contains(&json!("objectives.reviews.org")));
     assert!(
         !hello["result"]["preamble"]
             .as_str()
             .expect("preamble")
             .is_empty()
     );
-    let frame = wire
-        .call(
-            json!("under"),
-            "cloud_status",
-            json!({"pad":"x".repeat(250 * 1024)}),
-        )
-        .await;
+    let mut request = json!({"id":"limit","method":"cloud_status","params":{"pad":""}});
+    let padding = LINE_CAP - request.to_string().len();
+    request["params"]["pad"] = json!("x".repeat(padding));
+    let mut line = request.to_string();
+    assert_eq!(line.len(), LINE_CAP);
+    line.push('\n');
+    wire.raw(line.as_bytes()).await;
+    let frame = wire.next().await.expect("response at line cap");
+    assert_eq!(frame["id"], "limit");
     assert_eq!(frame["result"], json!({"enabled":false}));
     wire.raw(
         format!(
             "{{\"id\":\"before\",\"method\":\"cloud_status\"}}\n{}\n",
-            "x".repeat(256 * 1024 + 1)
+            "x".repeat(LINE_CAP + 1)
         )
         .as_bytes(),
     )

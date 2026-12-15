@@ -31,7 +31,7 @@ type Env = Record<string, string | undefined>
 export const SPAWN_IDLE_S = 600
 
 /** the harnesses whose headless session spawn resumes */
-export type Resumable = "codex" | "agy" | "grok" | "muse"
+export type Resumable = "codex" | "agy" | "grok" | "muse" | "kimi"
 
 /**
  * a durable spawn's hibernation ref: the harness, its session, the directory it runs in, the resumed run's words before its prompt (which
@@ -63,18 +63,31 @@ export function idleSeconds(value: string): number {
 export function resumable(command: string[]): Resumable | undefined {
   const program = command[programAt(command)]
   const name = program === undefined ? "" : basename(program)
-  return name === "codex" || name === "agy" || name === "grok" || name === "muse" ? name : undefined
+  return name === "codex" || name === "agy" || name === "grok" || name === "muse" || name === "kimi" ? name : undefined
 }
 
-/** a headless agy or grok command (a prompt flag, no `--`) as its launch reads it, with the words before its arguments */
-function headless(harness: "agy" | "grok", command: string[], uuid?: () => string) {
+function parsedLaunch(harness: "agy" | "grok" | "kimi", command: string[], uuid?: () => string) {
   const at = programAt(command)
   try {
     const launch = resumeLaunch(harness, ["--", ...command.slice(at + 1)], {}, uuid)
-    return launch.first && !launch.base.includes("--") ? { prefix: command.slice(0, at + 1), launch } : undefined
+    const worktree = harness === "kimi" && launch.opening.some((flag, i) => i % 2 === 0 && (flag === "-w" || flag === "--worktree"))
+    return { prefix: command.slice(0, at + 1), launch, worktree }
   } catch {
     return undefined
   }
+}
+
+export function kimiWorktree(command: string[]): boolean {
+  return resumable(command) === "kimi" && parsedLaunch("kimi", command)?.worktree === true
+}
+
+/**
+ * a headless agy, grok or kimi command (a prompt flag, no `--` and not a kimi worktree) as its launch reads it,
+ * with the words before its arguments
+ */
+function headless(harness: "agy" | "grok" | "kimi", command: string[], uuid?: () => string) {
+  const found = parsedLaunch(harness, command, uuid)
+  return found?.launch.first && !found.launch.base.includes("--") && !found.worktree ? found : undefined
 }
 
 /**
@@ -89,16 +102,24 @@ export function firstRun(command: string[], uuid: () => string = randomUUID): { 
   return { command: [...found.prefix, ...found.launch.first!], session: found.launch.id }
 }
 
-/** the session a resumed run of `command` names: codex's from its hooks or its output, agy's from the conversation file, grok's and muse's the one it was given */
+/**
+ * the session a resumed run of `command` names: codex's from its hooks or its output, agy's and kimi's from the file their hooks report it in,
+ * grok's and muse's the one it was given
+ */
 export function resumeSession(command: string[], session: string | null | undefined): string | undefined {
-  if (resumable(command) === "agy") session ??= headless("agy", command)?.launch.id
+  const harness = resumable(command)
+  if (harness === "kimi") {
+    const found = headless(harness, command)
+    if (!found) return undefined
+    session ??= found.launch.id
+  } else if (harness === "agy") session ??= headless(harness, command)?.launch.id
   return session && SESSION.test(session) ? session : undefined
 }
 
 /**
  * a resumed run's words before its prompt, which goes last: `codex exec [opts] resume [opts] <session>`, `agy [args] --conversation <id> -p`,
  * `grok [args] --resume <id> -p` (its messaging allow rules added at launch, as for any headless grok, so they stay out of a durable ref),
- * `muse [opts] exec [opts] --session-id <id>`; undefined for any other command, an ephemeral codex, a muse without a session log, or one that
+ * `kimi [args] -S <id> -p`, `muse [opts] exec [opts] --session-id <id>`; undefined for any other command, an ephemeral codex, a muse without a session log, or one that
  * is not headless
  */
 export function resumeBase(command: string[], session: string): string[] | undefined {
@@ -106,10 +127,10 @@ export function resumeBase(command: string[], session: string): string[] | undef
   const harness = resumable(command)
   if (harness === "codex") return resumeArgv(command, session, "")?.slice(0, -1)
   if (harness === "muse") return museResumeBase(command, session)
-  if (harness !== "agy" && harness !== "grok") return undefined
+  if (harness !== "agy" && harness !== "grok" && harness !== "kimi") return undefined
   const found = headless(harness, command)
   if (!found) return undefined
-  const conversation = harness === "agy" ? ["--conversation", session] : ["--resume", session]
+  const conversation = [harness === "agy" ? "--conversation" : harness === "kimi" ? "-S" : "--resume", session]
   return [...found.prefix, ...found.launch.base, ...conversation, "-p"]
 }
 
@@ -137,7 +158,7 @@ export function parseHoldRef(text: string | undefined): HoldRef | undefined {
   const ref = value as Partial<HoldRef> | null
   if (!ref || typeof ref !== "object") return undefined
   const { harness, session, cwd, argv, idle_s, parent } = ref
-  if (harness !== "codex" && harness !== "agy" && harness !== "grok" && harness !== "muse") return undefined
+  if (harness !== "codex" && harness !== "agy" && harness !== "grok" && harness !== "muse" && harness !== "kimi") return undefined
   if (typeof session !== "string" || !SESSION.test(session) || typeof cwd !== "string" || !isAbsolute(cwd)) return undefined
   if (!Array.isArray(argv) || !argv.length || !argv.every((word) => typeof word === "string") || resumable(argv) !== harness) return undefined
   if (idle_s !== null && (typeof idle_s !== "number" || !(idle_s > 0))) return undefined

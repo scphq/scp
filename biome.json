@@ -1,7 +1,7 @@
 {
   "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
   "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
-  "files": { "includes": ["**", "!**/bun.lock", "!apps/web/public", "!packages/conformance/compat"] },
+  "files": { "includes": ["**", "!**/bun.lock", "!apps/web/public", "!packages/conformance/compat", "!crates/scp-cli/tests/fixtures/spawn/agy/{bytes,comment,empty,truncated,unicodeSpace,whitespace}"] },
   "assist": { "enabled": false },
   "formatter": { "indentStyle": "space", "lineWidth": 160 },
   "json": { "formatter": { "enabled": false } },

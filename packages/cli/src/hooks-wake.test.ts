@@ -48,6 +48,15 @@ for (const mode of hookModes)
     }
 
     describe("OpenCode wake hooks", () => {
+      test("the wake deadline uses one clock reading when no start time is given", async () => {
+        const { clock, deadlines, run, send } = await setup()
+        let reads = 0
+        send()
+        await run(true, { now: () => clock.now + reads++ })
+        expect(deadlines).toEqual([3000])
+        expect(reads).toBe(1)
+      })
+
       test("prints and confirms a waiting message once before the next tool hook", async () => {
         const { broker, printed, deadlines, run, send } = await setup()
         send()

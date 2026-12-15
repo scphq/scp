@@ -365,6 +365,8 @@ pub struct ObjItemsQuery {
     pub spaces: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<bool>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -407,6 +409,8 @@ pub struct SpacesPage {
 pub struct SpacesQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_archived: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -478,6 +482,14 @@ pub struct SpaceSet {
     pub archived: Option<bool>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpaceUpdateOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpaceMember {
     pub space: String,
@@ -499,6 +511,12 @@ wire_enum!(ObjInclude, OBJ_INCLUDES {
     Events = "events",
 });
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GetOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<bool>,
+}
+
 /// `obj_get`: the item with its body, its principals, and the lists it was asked to include.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObjItemDetail {
@@ -513,6 +531,94 @@ pub struct ItemsPage {
     pub cursor: Option<String>,
     pub total: Option<u64>,
     pub principals: ObjPrincipals,
+}
+
+/// All three pins must come from the same read. `None` asserts there was no prior round.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewRequestOptions {
+    pub if_version: u64,
+    pub if_material: String,
+    pub if_review: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReviewDecideOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReviewsQuery {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nullable"
+    )]
+    pub cursor: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewsPage {
+    pub reviews: Vec<ObjReview>,
+    pub cursor: Option<String>,
+    pub principals: ObjPrincipals,
+    pub version: u64,
+    pub material: String,
+    pub latest_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewRequestResult {
+    pub review: ObjReview,
+    pub principals: ObjPrincipals,
+}
+
+wire_enum!(ObjReviewWakeOutcome, OBJ_REVIEW_WAKE_OUTCOMES {
+    Live = "live",
+    Waking = "waking",
+    Queued = "queued",
+    Fresh = "fresh",
+    Throttled = "throttled",
+    Skipped = "skipped",
+});
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewWake {
+    pub target: Option<String>,
+    pub outcome: ObjReviewWakeOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewDecideResult {
+    pub review: ObjReview,
+    pub principals: ObjPrincipals,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<ReviewWake>,
+}
+
+wire_enum!(ObjReviewRefusal, OBJ_REVIEW_REFUSALS {
+    Ineligible = "review_ineligible",
+    Stale = "review_stale",
+    Required = "review_required",
+    CloseFirst = "close_first",
+    ReopenFirst = "reopen_first",
+});
+
+impl ObjReviewRefusal {
+    pub fn from_error(error: &RelayError) -> Option<Self> {
+        if error.code != ErrorCode::ScopeRefused {
+            return None;
+        }
+        error.detail.as_ref()?.get("reason")?.as_str()?.parse().ok()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -719,6 +825,16 @@ pub struct ObjContextAgent {
     pub wakeable: ObjWakeable,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContextOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviews: Option<bool>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ObjContext {
     pub item: ObjItemView,
@@ -908,8 +1024,20 @@ impl<T: ObjTransport> ObjectivesClient<T> {
         space: &str,
         set: &SpaceSet,
     ) -> Result<ObjSpaceView, RelayError> {
-        self.send("obj_space_update", &json!({"space": space, "set": set}))
+        self.space_update_with_options(space, set, &SpaceUpdateOptions::default())
             .await
+    }
+
+    pub async fn space_update_with_options(
+        &self,
+        space: &str,
+        set: &SpaceSet,
+        options: &SpaceUpdateOptions,
+    ) -> Result<ObjSpaceView, RelayError> {
+        let mut params = object(options)?;
+        params.insert("space".into(), space.into());
+        params.insert("set".into(), Value::Object(object(set)?));
+        self.call("obj_space_update", params).await
     }
 
     pub async fn space_member(&self, params: &SpaceMember) -> Result<ObjSpaceView, RelayError> {
@@ -947,7 +1075,17 @@ impl<T: ObjTransport> ObjectivesClient<T> {
         item: &str,
         include: &[ObjInclude],
     ) -> Result<ObjItemDetail, RelayError> {
-        let mut params = Map::new();
+        self.get_with_options(item, include, &GetOptions::default())
+            .await
+    }
+
+    pub async fn get_with_options(
+        &self,
+        item: &str,
+        include: &[ObjInclude],
+        options: &GetOptions,
+    ) -> Result<ObjItemDetail, RelayError> {
+        let mut params = object(options)?;
         params.insert("item".into(), item.into());
         if !include.is_empty() {
             params.insert(
@@ -960,6 +1098,42 @@ impl<T: ObjTransport> ObjectivesClient<T> {
 
     pub async fn items(&self, query: &ObjItemsQuery) -> Result<ItemsPage, RelayError> {
         self.send("obj_items", query).await
+    }
+
+    pub async fn review_request(
+        &self,
+        item: &str,
+        reviewer: &str,
+        options: &ReviewRequestOptions,
+    ) -> Result<ReviewRequestResult, RelayError> {
+        let mut params = object(options)?;
+        params.insert("item".into(), item.into());
+        params.insert("reviewer".into(), reviewer.into());
+        self.call("obj_review_request", params).await
+    }
+
+    pub async fn review_decide(
+        &self,
+        item: &str,
+        review: &str,
+        decision: ObjReviewDecision,
+        options: &ReviewDecideOptions,
+    ) -> Result<ReviewDecideResult, RelayError> {
+        let mut params = object(options)?;
+        params.insert("item".into(), item.into());
+        params.insert("review".into(), review.into());
+        params.insert("decision".into(), decision.as_str().into());
+        self.call("obj_review_decide", params).await
+    }
+
+    pub async fn reviews(
+        &self,
+        item: &str,
+        query: &ReviewsQuery,
+    ) -> Result<ReviewsPage, RelayError> {
+        let mut params = object(query)?;
+        params.insert("item".into(), item.into());
+        self.call("obj_reviews", params).await
     }
 
     pub async fn claim(
@@ -1199,14 +1373,24 @@ impl<T: ObjTransport> ObjectivesClient<T> {
         events: Option<u64>,
         related: Option<u64>,
     ) -> Result<ObjContext, RelayError> {
-        let mut params = Map::new();
+        self.context_with_options(
+            item,
+            &ContextOptions {
+                events,
+                related,
+                reviews: None,
+            },
+        )
+        .await
+    }
+
+    pub async fn context_with_options(
+        &self,
+        item: &str,
+        options: &ContextOptions,
+    ) -> Result<ObjContext, RelayError> {
+        let mut params = object(options)?;
         params.insert("item".into(), item.into());
-        if let Some(e) = events {
-            params.insert("events".into(), e.into());
-        }
-        if let Some(r) = related {
-            params.insert("related".into(), r.into());
-        }
         self.call("obj_context", params).await
     }
 

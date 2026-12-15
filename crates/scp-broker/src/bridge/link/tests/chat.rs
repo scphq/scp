@@ -3,6 +3,8 @@ use crate::objectives::chat_sync::HubChat;
 use crate::objectives::{code_of, locked};
 use crate::state::Mode;
 
+mod sources;
+
 const CHAT: &str = "chat_fullabcdef";
 
 fn start() -> Map<String, Value> {
