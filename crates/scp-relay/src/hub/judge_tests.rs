@@ -146,7 +146,9 @@ impl Judged {
         } else {
             request(3, "forward", json!({"from":"sender","params":params}))
         };
-        self.hub.call(&self.account, &self.bridge, call, false).await
+        self.hub
+            .call(&self.account, &self.bridge, call, false)
+            .await
     }
     async fn agent_call(&self, method: &str, params: Value) -> Value {
         let response = self
