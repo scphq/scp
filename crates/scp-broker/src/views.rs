@@ -1323,7 +1323,8 @@ mod tests {
             .await?;
         let worker = core.must_endpoint("worker").await?;
         let conn = core.state.connect();
-        core.state.bind(conn, Some("worker".into()), Mode::Transient);
+        core.state
+            .bind(conn, Some("worker".into()), Mode::Transient);
         let caller = core.state.connections.get_mut(&conn).unwrap();
         caller.process = Some("pid:1:other".into());
         let params = json!({"to":"worker","body":"check"});
