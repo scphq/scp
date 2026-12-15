@@ -10,8 +10,10 @@ import { hookEntries } from "./hooks"
 import { codexBinary, codexVersion, nativeCli, requireCodex, swarmBinary } from "./test-setup"
 
 const cli = join(import.meta.dir, "cli.ts")
-const bin = codexBinary || join(import.meta.dir, "..", "node_modules", ".bin", "codex")
+const codexDir = ".github/codex-e2e/0.159.0"
+const bin = codexBinary || join(import.meta.dir, "../../..", codexDir, "node_modules", ".bin", "codex")
 const skip = !requireCodex && !existsSync(bin)
+if (skip) console.warn(`codex e2e skipped: no Codex binary at ${bin}. Run bun install --cwd ${codexDir} or set SCP_TEST_CODEX_BIN.`)
 
 function checkBinary() {
   if (!existsSync(bin)) return `Codex executable not found: ${bin}`
@@ -113,7 +115,7 @@ function offlineCommand() {
   if (command && spawnSync(command[0]!, [...command.slice(1), "true"], { timeout: 5000 }).status === 0) return command
 }
 
-const offline = offlineCommand()
+const offline = skip ? undefined : offlineCommand()
 const requireOffline = requireCodex && process.platform === "linux"
 test.skipIf(skip || (!binaryError && !offline && !requireOffline))(
   "codex reports trusted, modified and untrusted hooks without network access",
