@@ -168,7 +168,7 @@ export interface BridgeStatus {
 export type LauncherOrigin = { link: ChatLink; verify?: () => void }
 type ObjectiveOrigin = { tty?: boolean; narrow?: boolean; launcher?: LauncherOrigin; verify?: () => void }
 
-/** A forward can leave the broker before its reply arrives. Only a definite refusal releases the claim. */
+/** Returns a way to restore the hold if every attempt definitely failed. */
 type BeforeForward = () => () => void
 
 export interface Bridge {
@@ -231,6 +231,8 @@ const idHash = (id: string): string => createHash("sha256").update(id).digest("h
 export type WebSocketWithHeaders = new (url: string, options: { headers: Record<string, string> }) => WebSocket
 
 type Pending = { socket: WebSocket; method: string; resolve: (value: unknown) => void; reject: (error: Error) => void }
+class LostReply extends RelayError {}
+
 type Frame = {
   id?: number
   method?: string
@@ -419,7 +421,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     for (const [id, waiter] of pending) {
       if (waiter.socket !== epoch.socket) continue
       pending.delete(id)
-      waiter.reject(unavailable())
+      waiter.reject(unavailable(LostReply))
     }
   }
 
@@ -431,7 +433,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!pending.delete(id)) return
-        reject(new RelayError("unavailable", `the hub did not answer ${method} within ${replyTimeoutMs / 1000} s`))
+        reject(new LostReply("unavailable", `the hub did not answer ${method} within ${replyTimeoutMs / 1000} s`))
         if (currentEpoch === epoch) {
           hungUp = socket
           disconnect()
@@ -1375,8 +1377,8 @@ export function startBridge(options: BridgeOptions): Bridge {
     })
   }
 
-  function unavailable(): RelayError {
-    return new RelayError("unavailable", `the hub is not connected${lastError ? ` (${lastError})` : ""}; try again`, 5)
+  function unavailable(ErrorType = RelayError): RelayError {
+    return new ErrorType("unavailable", `the hub is not connected${lastError ? ` (${lastError})` : ""}; try again`, 5)
   }
 
   /** a message to another account: one recipient, no fan-out, a short body, nothing private or attached; never stripped to fit */
@@ -1418,11 +1420,11 @@ export function startBridge(options: BridgeOptions): Bridge {
       throw new RelayError("policy_refused", `${sender} is not mirrored to the hub (the bridge's mirror selectors), so it can't message other machines`)
     if (!currentEpoch?.published) {
       if (updating && outbox) {
-        const refused = beforeSend?.()
+        const restore = beforeSend?.()
         try {
           return keep(from, params, origin)
         } catch (error) {
-          if (error instanceof RelayError && error.code === "rate_limited") refused?.()
+          restore?.()
           throw error
         }
       }
@@ -1432,31 +1434,35 @@ export function startBridge(options: BridgeOptions): Bridge {
     const clientId = params.client_id ?? newId("fwd")
     const sent = routed({ ...params, client_id: clientId })
     const deadline = Date.now() + forwardWaitMs
-    let refused = beforeSend?.()
-    for (let tries = 0; ; ) {
-      try {
-        const result = await request<SendResult>("forward", {
-          from: handle,
-          params: sent,
-          hop_floor: core.causalHop(from),
-          ...(origin.tty === undefined ? {} : { tty: origin.tty }),
-        })
-        core.recordForward(from, { ...params, client_id: clientId }, result, origin)
-        return result
-      } catch (error) {
-        if (!(error instanceof RelayError && error.code === "unavailable")) {
-          if (error instanceof RelayError && fromHub.has(error)) refused?.()
-          throw error
+    let restore = beforeSend?.()
+    let result: SendResult
+    try {
+      for (let tries = 0; ; ) {
+        try {
+          result = await request<SendResult>("forward", {
+            from: handle,
+            params: sent,
+            hop_floor: core.causalHop(from),
+            ...(origin.tty === undefined ? {} : { tty: origin.tty }),
+          })
+          break
+        } catch (error) {
+          if (error instanceof LostReply) restore = undefined
+          if (!(error instanceof RelayError && error.code === "unavailable")) throw error
+          if (fromHub.has(error)) {
+            const base = Math.min(maxMs, minMs * 2 ** tries++)
+            const wait = Math.max(base / 2 + Math.random() * (base / 2), (error.retryAfterS ?? 0) * 1000)
+            if (Date.now() + wait >= deadline) throw error
+            await new Promise((resolve) => setTimeout(resolve, wait))
+          } else if (Date.now() >= deadline || !(await linkUp(deadline - Date.now()))) throw unavailable()
         }
-        refused = undefined
-        if (fromHub.has(error)) {
-          const base = Math.min(maxMs, minMs * 2 ** tries++)
-          const wait = Math.max(base / 2 + Math.random() * (base / 2), (error.retryAfterS ?? 0) * 1000)
-          if (Date.now() + wait >= deadline) throw error
-          await new Promise((resolve) => setTimeout(resolve, wait))
-        } else if (Date.now() >= deadline || !(await linkUp(deadline - Date.now()))) throw unavailable()
       }
+    } catch (error) {
+      restore?.()
+      throw error
     }
+    core.recordForward(from, { ...params, client_id: clientId }, result, origin)
+    return result
   }
 
   /** what the hub is sent for a send: recipients routed to `<machine>/<handle>`, no wait or attachments */

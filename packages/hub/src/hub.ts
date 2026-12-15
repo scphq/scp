@@ -220,7 +220,7 @@ export interface HubDeps {
   sql: Sql
   /** synchronous sha256 hex */
   hash: (value: string) => string
-  /** runs fn in one synchronous storage transaction */
+  /** runs fn in one synchronous storage transaction, required to release holds */
   transaction?: <T>(fn: () => T) => T
   now?: () => number
   /** every live socket of this account (rebuilt from persisted state when the host restarts) */
@@ -760,6 +760,7 @@ export class RelayHub {
   /** delivers a held message as its sender, every send check run again */
   async holdRelease(id: string, options: { redacted?: boolean; by: string }): Promise<SendResult> {
     const gate = this.judged()
+    if (!this.deps.transaction) throw new RelayError("unavailable", "this host cannot release holds atomically")
     const core = this.relay
     const kept = core.objState(`hold:${id}`)
     const saved = kept ? (JSON.parse(kept) as ObjTag | { chat: string; seq: number }) : null
@@ -1737,7 +1738,7 @@ export class RelayHub {
         delete (send as Params).wait_s
         if (method === "ask") send.kind = "request"
         const origin = conn.tty === undefined ? {} : { tty: conn.tty }
-        const gate = this.judgeGate()
+        const gate = this.judgeGate(send.client_id)
         const result = gate
           ? await gate.send(me, send, { ...origin, machine: conn.machine }, this.deliverJudged)
           : this.deliverOn(conn.machine, me, send, origin)
@@ -1863,7 +1864,7 @@ export class RelayHub {
         delete send.attachments
         const floor = Math.min(asked as number, core.rates.hopMax + 1)
         if (floor > 0) core.markReceived(sender, floor - 1)
-        const gate = this.judgeGate()
+        const gate = this.judgeGate(send.client_id)
         const origin = { tty: params.tty === true }
         if (gate) return gate.send(sender, send as unknown as SendParams, { ...origin, machine }, this.deliverJudged)
         return this.deliverOn(machine, sender, send as unknown as SendParams, origin)
@@ -2570,9 +2571,8 @@ export class RelayHub {
 
   // judge
 
-  /** Only a configured judge sees new sends. */
-  private judgeGate(): JudgeGate | null {
-    return this.judgeConfig ? this.reviewGate() : null
+  private judgeGate(clientId?: unknown): JudgeGate | null {
+    return this.judgeConfig || typeof clientId === "string" ? this.reviewGate() : null
   }
 
   private reviewGate(): JudgeGate | null {
@@ -3416,7 +3416,7 @@ export class RelayHub {
         const { topic, ...rest } = params
         const send = { ...(rest as unknown as Omit<SendParams, "to">), to: String(topic) } as SendParams
         const at = { ...origin, ...(row.kind === "human" && origin.tty !== true ? { unverified: true } : {}) }
-        const gate = this.judgeGate()
+        const gate = this.judgeGate(send.client_id)
         if (!gate) return publishWire(await this.publishContacts(me, this.publishOn(machine, me, send, at), send), String(topic))
         const audience = core.within(machine, () => core.topicAudience(me, topic, at.unverified === true))
         const judged: Deliver = async (from, sent, at) =>

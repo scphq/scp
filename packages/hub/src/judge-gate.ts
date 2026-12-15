@@ -158,18 +158,20 @@ export class JudgeGate {
       `CREATE TABLE IF NOT EXISTS judge_holds (id TEXT PRIMARY KEY, from_ep TEXT NOT NULL, params TEXT NOT NULL, origin TEXT NOT NULL, verdict TEXT NOT NULL,
        created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, by TEXT, resolved_at INTEGER, claim TEXT)`,
     )
+    if (!JudgeGate.hasClaim(o.sql)) o.sql.all("ALTER TABLE judge_holds ADD COLUMN claim TEXT")
     o.sql.all(
       `CREATE TABLE IF NOT EXISTS judge_sent (from_ep TEXT NOT NULL, client_id TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL,
        PRIMARY KEY (from_ep, client_id))`,
     )
   }
 
+  private static hasClaim(sql: Sql): boolean {
+    return sql.all<{ name: string }>("PRAGMA table_info(judge_holds)").some((c) => c.name === "claim")
+  }
+
   /** Once per store startup. Older claims and interrupted forwards have no proof of rollback. */
   static recover(sql: Sql): void {
-    const columns = sql.all<{ name: string }>("PRAGMA table_info(judge_holds)")
-    if (!columns.length) return
-    if (!columns.some((c) => c.name === "claim")) sql.all("ALTER TABLE judge_holds ADD COLUMN claim TEXT")
-    else sql.all("UPDATE judge_holds SET state = 'held', claim = NULL WHERE state = 'releasing' AND claim IS NOT NULL")
+    if (JudgeGate.hasClaim(sql)) sql.all("UPDATE judge_holds SET state = 'held', claim = NULL WHERE state = 'releasing' AND claim IS NOT NULL")
   }
 
   /** the policy's judge section; a model client only when its key is readable, else the prefilter alone */
@@ -206,8 +208,11 @@ export class JudgeGate {
     notifyAfterSend(committedAsk, this.o.log, notify)
   }
 
-  /** a send or ask through the judge; an unjudged one goes straight to `deliver` */
   async send(from: string, params: SendParams, origin: Origin, deliver: Deliver): Promise<SendResult> {
+    if (typeof params.client_id === "string") {
+      const held = this.heldRetry(from, params)
+      if (held) return held
+    }
     const policy = this.policy
     const body = params.body
     if (!policy || policy.mode === "off" || typeof body !== "string" || new TextEncoder().encode(body).length > LIMITS.bodyBytes || findSecret(body))
@@ -312,28 +317,29 @@ export class JudgeGate {
     } catch {}
   }
 
-  /** an earlier judged send or waiting hold under the send's client_id: the same message is answered as before, another one refused as core refuses it */
-  private seen(from: string, params: SendParams): SendResult | undefined {
-    const clientId = params.client_id!
+  private heldRetry(from: string, params: SendParams): SendResult | undefined {
     const held = one<{ id: string; params: string }>(
       this.o.sql,
-      `SELECT id, params FROM judge_holds WHERE from_ep = ? AND json_extract(params, '$.client_id') = ? AND state IN ('held', 'releasing')`,
+      `SELECT id, params FROM judge_holds WHERE from_ep = ? AND state IN ('held', 'releasing') AND json_extract(params, '$.client_id') = ?`,
       from,
-      clientId,
+      params.client_id!,
     )
-    const sent = held
-      ? undefined
-      : one<{ fingerprint: string; result: string }>(
-          this.o.sql,
-          `SELECT fingerprint, result FROM judge_sent WHERE from_ep = ? AND client_id = ? AND created_at > ?`,
-          from,
-          clientId,
-          this.o.now() - LIMITS.idempotencyS * 1000,
-        )
-    const before = held ? fingerprint(JSON.parse(held.params) as SendParams) : sent?.fingerprint
-    if (before === undefined) return undefined
-    if (before !== fingerprint(params)) throw new RelayError("invalid_params", `client_id ${clientId} was already used for a different message`)
-    return held ? heldResult(held.id, params) : { ...(JSON.parse(sent!.result) as SendResult), duplicate: true }
+    if (!held) return undefined
+    checkRetry(params, fingerprint(JSON.parse(held.params) as SendParams))
+    return heldResult(held.id, params)
+  }
+
+  private seen(from: string, params: SendParams): SendResult | undefined {
+    const sent = one<{ fingerprint: string; result: string }>(
+      this.o.sql,
+      `SELECT fingerprint, result FROM judge_sent WHERE from_ep = ? AND client_id = ? AND created_at > ?`,
+      from,
+      params.client_id!,
+      this.o.now() - LIMITS.idempotencyS * 1000,
+    )
+    if (!sent) return undefined
+    checkRetry(params, sent.fingerprint)
+    return { ...(JSON.parse(sent.result) as SendResult), duplicate: true }
   }
 
   private remember(from: string, params: SendParams, result: SendResult | Published): void {
@@ -420,7 +426,7 @@ export class JudgeGate {
       id,
       this.o.now(),
     )
-    if (!row) throw new RelayError("not_found", `no held message ${id}`)
+    if (!row) throw this.notHeld(id)
     let params: SendParams
     let verdict: StoredVerdict
     let redacted: { n: number; kinds: string[] } | undefined
@@ -487,7 +493,7 @@ export class JudgeGate {
   refuse(id: string, reason: string, by: string): HoldView {
     this.expire(this.o.now())
     const row = one<HoldRow>(this.o.sql, `SELECT * FROM judge_holds WHERE id = ? AND state = 'held'`, id)
-    if (!row) throw new RelayError("not_found", `no held message ${id}`)
+    if (!row) throw this.notHeld(id)
     const verdict = JSON.parse(row.verdict) as StoredVerdict
     this.resolve(row, "refused", by)
     this.o.core.auditJudge("judge_override", row.from_ep, id, { ...this.storedDetail(row, verdict), by, action: "refuse", reason })
@@ -659,6 +665,11 @@ export class JudgeGate {
     }
   }
 
+  private notHeld(id: string): RelayError {
+    const row = one<{ expires_at: number }>(this.o.sql, "SELECT expires_at FROM judge_holds WHERE id = ? AND state = 'releasing'", id)
+    return new RelayError("not_found", row ? `delivery of ${id} is unconfirmed (expires at ${iso(row.expires_at)})` : `no held message ${id}`)
+  }
+
   private row(id: string): HoldRow {
     const row = one<HoldRow>(this.o.sql, `SELECT * FROM judge_holds WHERE id = ?`, id)
     if (!row) throw new RelayError("not_found", `no held message ${id}`)
@@ -702,6 +713,10 @@ const fingerprint = (p: SendParams): string =>
       p.require_reply ?? null,
     ]),
   )
+
+function checkRetry(params: SendParams, before: string): void {
+  if (before !== fingerprint(params)) throw new RelayError("invalid_params", `client_id ${params.client_id} was already used for a different message`)
+}
 
 function heldResult(id: string, params: SendParams): SendResult {
   return { id, thread: params.thread ?? "", hop: 0, deliveries: [], held: { hold_id: id, side: "local" } }
