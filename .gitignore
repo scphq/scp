@@ -8,6 +8,3 @@ dist
 crates/target
 crates/*/target
 .cargo-target*
-
-# local credentials
-.env

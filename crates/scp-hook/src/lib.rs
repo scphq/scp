@@ -926,7 +926,7 @@ pub fn session_start(args: &[String], payload: &Value, env: &HashMap<String, Str
 
 /// the event a hook runs for, as the broker's renderer reads it: the payload's name, else the second positional word; its ASCII
 /// letters, lowercase
-pub fn event_of(args: &[String], payload: &Value) -> String {
+fn event_of(args: &[String], payload: &Value) -> String {
     let positional: Vec<_> = args
         .iter()
         .enumerate()
@@ -965,7 +965,7 @@ pub fn event_of(args: &[String], payload: &Value) -> String {
 
 /// the hook frame of a permission request: its payload never shrunk and `--whole` added to its args, or None when that line would
 /// be over the limit, as then no request is sent (SPEC 8.10)
-pub fn whole_frame(mut params: Value) -> Option<Value> {
+fn whole_frame(mut params: Value) -> Option<Value> {
     if let Some(args) = params["args"].as_array_mut() {
         args.push(json!("--whole"));
     }
