@@ -373,8 +373,17 @@ pub type Edit = Rc<dyn Fn(&Json) -> Result<Option<Json>, String>>;
 /// what a step does when it is applied: the backup it made, if any
 pub type Apply = Box<dyn Fn() -> Result<Option<String>, String>>;
 
-/// the new text of a JSON file after `edit`, or None when it would not change
-fn edited_json(file: &str, edit: &Edit) -> Result<Option<String>, String> {
+enum JsonChange {
+    Write(String),
+    Remove,
+}
+
+/// the JSON write or removal after `edit`, or None for no change
+fn edited_json(
+    file: &str,
+    edit: &Edit,
+    remove_if: Option<&Json>,
+) -> Result<Option<JsonChange>, String> {
     let target = resolved(file)?;
     let original = if exists(&target) {
         Some(rewritable_text(&target)?)
@@ -384,23 +393,45 @@ fn edited_json(file: &str, edit: &Edit) -> Result<Option<String>, String> {
     let config = original
         .as_deref()
         .map_or_else(|| Ok(Json::Obj(Vec::new())), json_object)?;
-    let Some(next) = edit(&config)? else {
+    let next = edit(&config)?;
+    if original.is_some() && remove_if == Some(next.as_ref().unwrap_or(&config)) {
+        return Ok(Some(JsonChange::Remove));
+    }
+    let Some(next) = next else {
         return Ok(None);
     };
     let content = json_text(original.as_deref(), &next);
-    Ok((original.as_deref() != Some(content.as_str())).then_some(content))
+    Ok((original.as_deref() != Some(content.as_str())).then_some(JsonChange::Write(content)))
 }
 
-/// a planned JSON edit; applying it reads the file again, so a write made since the plan is kept
-pub fn json_edit(file: &str, edit: Edit, now_s: i64) -> Result<Option<Apply>, String> {
-    if edited_json(file, &edit)?.is_none() {
+pub struct JsonEdit {
+    pub remove: bool,
+    pub apply: Apply,
+}
+
+/// recheck the edit and the exact empty shape at apply time, so later writes are kept
+pub fn json_edit(
+    file: &str,
+    edit: Edit,
+    now_s: i64,
+    remove_if: Option<Json>,
+) -> Result<Option<JsonEdit>, String> {
+    let Some(planned) = edited_json(file, &edit, remove_if.as_ref())? else {
         return Ok(None);
-    }
+    };
     let file = file.to_owned();
-    Ok(Some(Box::new(move || match edited_json(&file, &edit)? {
-        Some(content) => write_file(&file, &content, now_s, WriteOptions::default()),
-        None => Ok(None),
-    })))
+    Ok(Some(JsonEdit {
+        remove: matches!(planned, JsonChange::Remove),
+        apply: Box::new(
+            move || match edited_json(&file, &edit, remove_if.as_ref())? {
+                Some(JsonChange::Remove) => remove_with_backup(&resolved(&file)?, now_s),
+                Some(JsonChange::Write(text)) => {
+                    write_file(&file, &text, now_s, WriteOptions::default())
+                }
+                None => Ok(None),
+            },
+        ),
+    }))
 }
 
 /// a fresh directory `<prefix>XXXXXX`, as `mkdtempSync` makes it

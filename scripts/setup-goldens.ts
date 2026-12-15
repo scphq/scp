@@ -41,6 +41,7 @@ import {
   planAgyRules,
   readManifest,
   relaySetup,
+  type SetupOptions,
   setupSkip,
   writeManifest,
 } from "../packages/cli/src/setup";
@@ -581,6 +582,55 @@ const vars = VARS.flatMap((saved) =>
 );
 const pins = VARS.flatMap((saved) => MOUNT_ENVS.map((env) => ({ vars: JSON.stringify(saved), env, out: JSON.stringify(pinMode(saved, env)) })));
 
+function setupCommand(env: { HOME: string; PATH: string }, options: SetupOptions) {
+  const strip = (line: string) => line.replaceAll(env.HOME, "<root>");
+  let stdout = "";
+  let stderr = "";
+  const code = relaySetup(options, {
+    env,
+    now: new Date(NOW),
+    cwd: env.HOME,
+    out: (line) => {
+      stdout += `${strip(line)}\n`;
+    },
+    err: (line) => {
+      stderr += `${strip(line)}\n`;
+    },
+  });
+  return { code, stdout, stderr };
+}
+
+function kimiUndo(name: string, before: Record<string, string>, edit?: { file: string; from: string; to: string }) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "kimi-goldens-")));
+  const env = { HOME: root, PATH: root, SCP_ENGINE: "ts", SCP_NATIVE: "0" };
+  const dir = join(root, ".kimi-code");
+  const manifest = manifestFile(env);
+  const strip = (text: string) => text.replaceAll(root, "<root>");
+  try {
+    mkdirSync(dir);
+    writeFileSync(join(root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o755 });
+    writeFileSync(join(root, "kimi"), "#!/bin/sh\n", { mode: 0o755 });
+    for (const [file, text] of Object.entries(before)) {
+      writeFileSync(join(dir, file), text);
+      chmodSync(join(dir, file), 0o644);
+    }
+    const runs = ["write", "undo"].map((mode) => {
+      if (mode === "undo" && edit) {
+        const file = join(dir, edit.file);
+        writeFileSync(file, readFileSync(file, "utf8").replace(edit.from, edit.to));
+      }
+      const harness = "kimi";
+      const output = setupCommand(env, { harness, write: true, undo: mode === "undo" });
+      const { files, modes } = snapshot(dir);
+      for (const [file, text] of Object.entries(files)) files[file] = strip(text);
+      return { mode, harness, ...output, files, modes, manifest: existsSync(manifest) ? strip(readFileSync(manifest, "utf8")) : null };
+    });
+    return { name, before, edit, runs };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 type AgyCase = {
   installed?: boolean;
   settings?: string | Buffer;
@@ -625,20 +675,8 @@ function agySetup(name: string, { installed, settings, record, modes = ["write",
     }
     const runs = modes.map((mode) => {
       if (mode === "plan" || mode === "up" || (mode === "write" && command)) {
-        let stdout = "";
-        let stderr = "";
-        const code = relaySetup(mode === "up" ? UP_SETUP : { write: mode === "write" }, {
-          env,
-          now,
-          cwd: root,
-          out: (line) => {
-            stdout += `${strip(line)}\n`;
-          },
-          err: (line) => {
-            stderr += `${strip(line)}\n`;
-          },
-        });
-        return { mode, code, stdout, stderr, ...files() };
+        const output = setupCommand(env, mode === "up" ? UP_SETUP : { write: mode === "write" });
+        return { mode, ...output, ...files() };
       }
       const plan: Parameters<typeof planAgyRules>[0] = { steps: [], lines: [], problems: 0, warnings: new Set(), hooks: new Map() };
       planAgyRules(plan, { env, now, added: readManifest(env) }, mode);
@@ -765,23 +803,8 @@ function codexSetup() {
         writeFileSync(file, json(config));
       }
       const before = { hooks: read(file), manifest: read(manifest) };
-      let stdout = "";
-      let stderr = "";
-      const code = relaySetup(
-        { harness: "codex", write: mode !== "plan", undo: mode === "undo" },
-        {
-          env,
-          now: new Date(NOW),
-          cwd: root,
-          out: (line) => {
-            stdout += `${strip(line)}\n`;
-          },
-          err: (line) => {
-            stderr += `${strip(line)}\n`;
-          },
-        },
-      );
-      return { mode, before, code, stdout, stderr, hooks: read(file), manifest: read(manifest) };
+      const output = setupCommand(env, { harness: "codex", write: mode !== "plan", undo: mode === "undo" });
+      return { mode, before, ...output, hooks: read(file), manifest: read(manifest) };
     });
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -806,6 +829,13 @@ function goldens(): string {
     scenarios: SCENARIOS.map(scenario),
     codexSetup: codexSetup(),
     kimiSetup,
+    kimiUndo: [
+      kimiUndo("fresh install", {}),
+      kimiUndo("existing mcp.json", { "mcp.json": '{"mcpServers":{}}' }),
+      kimiUndo("existing config.toml", { "config.toml": "" }),
+      kimiUndo("edited config.toml", {}, { file: "config.toml", from: "", to: 'default_model = "k"\n' }),
+      kimiUndo("edited mcp.json", {}, { file: "mcp.json", from: "{", to: '{\n  "keep": true,' }),
+    ],
     mcp,
     mounts,
     vars,
