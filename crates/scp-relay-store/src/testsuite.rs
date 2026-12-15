@@ -2319,9 +2319,14 @@ async fn credential_counts_suite(s: Arc<dyn RelayStore>) {
 }
 
 async fn check_open_keys(s: &dyn RelayStore, from: &str, expected: &[&str]) {
-    match s.waiting_hold_keys("a", from).await {
-        Err(StoreError::Backend(reason)) => assert_eq!(reason, OPEN_HOLD_KEYS_UNAVAILABLE),
-        keys => assert_eq!(keys.unwrap(), expected),
+    let keys = s.waiting_hold_keys("a", from).await;
+    if s.lists_waiting_hold_keys() {
+        assert_eq!(keys.unwrap(), expected);
+    } else {
+        assert!(matches!(
+            keys,
+            Err(StoreError::Backend(reason)) if reason == OPEN_HOLD_KEYS_UNAVAILABLE
+        ));
     }
 }
 
@@ -2625,6 +2630,10 @@ async fn topics_suite(s: Arc<dyn RelayStore>) {
         idempotency_results: vec![("p".into(), "post".into(), result.into())],
         ..HubWrite::default()
     };
+    assert!(matches!(
+        s.hub_write(a, settle("{}")).await,
+        Err(StoreError::Conflict)
+    ));
     let current = r#"{"id":"m1","reached":4}"#;
     s.hub_write(a, settle(current)).await.unwrap();
     assert_eq!(
@@ -3306,6 +3315,7 @@ mod tests {
         task.unwrap();
     }
     async fn sql_suite(s: Arc<dyn RelayStore>) {
+        assert!(s.lists_waiting_hold_keys());
         assert!(s.atomic_hold_release());
         assert!(s.atomic_judge_fingerprint());
         run_suite(s).await;

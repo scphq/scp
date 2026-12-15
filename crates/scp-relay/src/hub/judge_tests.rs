@@ -349,6 +349,42 @@ async fn store_defaults_block_equivalent_hold_keys_even_with_judging_off() {
 }
 
 #[tokio::test]
+async fn store_defaults_unblock_keyed_sends_when_an_unconfirmed_release_expires() {
+    let j = legacy_store().await;
+    j.topic().await;
+    let peer = j.contact_subscriber().await;
+    let hold = j
+        .unconfirmed(&json!({"to":"direct/agent","body":"plan"}))
+        .await;
+    let expiry = hold.expires_at;
+    let account = &j.grant.user_id;
+    let due = j.hub.store.due_holds(account, expiry).await.unwrap();
+    assert!(due.is_empty());
+    let mut local = j.account.lock().await;
+    local.judge_setup = None;
+    local.judge_sweep(expiry - 1).await.unwrap();
+    drop(local);
+
+    let params = json!({"to":"direct/agent","body":"other","client_id":"zzz"});
+    for send in [
+        params.clone(),
+        json!({"topic":"acme/#news","body":"other","client_id":"post"}),
+        json!({"to":"peer/desk/reader","body":"other","client_id":"forward"}),
+    ] {
+        let error = j.send(send).await;
+        assert_eq!(error["error"]["data"]["code"], "unavailable", "{error}");
+    }
+    assert!(j.inbox().await.is_empty());
+    assert!(j.hub.store.xinbox(&peer).await.unwrap().is_empty());
+
+    j.account.lock().await.judge_sweep(expiry).await.unwrap();
+    assert_eq!(j.stored_hold(&hold.id).await.state, "expired");
+    let sent = j.send(params).await;
+    assert!(sent["result"]["id"].is_string(), "{sent}");
+    assert_eq!(j.inbox().await.len(), 1);
+}
+
+#[tokio::test]
 async fn store_defaults_keep_an_exact_retry_held_and_refuse_release() {
     let j = legacy_store().await;
     let mut params = json!({"to":"direct/agent","body":"plan"});

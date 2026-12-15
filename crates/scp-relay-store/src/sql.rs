@@ -2455,6 +2455,9 @@ impl<T: Backend> RelayStore for T {
             .map(hold)
             .transpose()
     }
+    fn lists_waiting_hold_keys(&self) -> bool {
+        true
+    }
     async fn waiting_hold_keys(&self, a: &str, from: &str) -> Result<Vec<String>> {
         self.db()
             .rows(

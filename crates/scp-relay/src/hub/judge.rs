@@ -871,7 +871,16 @@ impl AccountHub {
     }
 
     async fn expire_holds(&mut self, now: i64) -> Result<()> {
-        for hold in self.store.due_holds(&self.account_id, now).await? {
+        let mut due = self.store.due_holds(&self.account_id, now).await?;
+        // Older stores omit unconfirmed releases from due_holds, blocking all new keys.
+        if !self.store.lists_waiting_hold_keys() && !due.iter().any(|h| h.state == "releasing") {
+            due.extend(
+                self.store
+                    .holds(&self.account_id, Some("releasing"), 1000)
+                    .await?,
+            );
+        }
+        for hold in due {
             if hold.expires_at > now {
                 continue;
             }

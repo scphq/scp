@@ -11,6 +11,12 @@ macro_rules! delegate {
                 self.0.grant_store()
             }
 
+            async fn due_holds(&self, a: &str, now: i64) -> Result<Vec<Hold>> {
+                let mut due = self.0.due_holds(a, now).await?;
+                due.retain(|hold| hold.state == "held");
+                Ok(due)
+            }
+
             $(
                 async fn $method(&self, $($arg: $ty),*) -> Result<$out> {
                     self.0.$method($($arg),*).await
@@ -146,7 +152,6 @@ delegate! {
     hold(a: &str, id: &str) -> Option<Hold>;
     holds(a: &str, state: Option<&str>, limit: i64) -> Vec<Hold>;
     waiting_hold(a: &str, from: &str, client_id: &str) -> Option<Hold>;
-    due_holds(a: &str, now: i64) -> Vec<Hold>;
     update_hold(a: &str, hold: Hold, expect: &str) -> bool;
     hold_accounts(now: i64) -> Vec<Account>;
     purge_holds(a: &str, resolved_before: i64, sent_before: i64) -> ();
