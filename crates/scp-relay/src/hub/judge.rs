@@ -810,9 +810,8 @@ impl AccountHub {
         let machine = string(&origin, "machine");
         let from = hold.from_ep.clone();
         let kept = self.obj_held(id).await?;
-        let recorded = kept.is_some()
-            || origin.get("obj_holder").is_some()
-            || origin.get("obj_tag").is_some();
+        let recorded =
+            kept.is_some() || origin.get("obj_holder").is_some() || origin.get("obj_tag").is_some();
         let (recipient, obj_holder) = if recorded || legacy_objective_hold(&sent) {
             let (expected, holder) = self
                 .obj_release_recipient(
