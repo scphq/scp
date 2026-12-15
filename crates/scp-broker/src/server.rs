@@ -1085,7 +1085,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(2100)).await;
         let warning = lines.try_recv().expect("warning at two seconds");
         assert!(warning.contains("the core has been held for 2 s, last taken by bridge:snapshot"));
-        assert_eq!(shutdown_holder(&guard.state.holder), "bridge:snapshot, 2 s ago");
+        assert_eq!(
+            shutdown_holder(&guard.state.holder),
+            "bridge:snapshot, 2 s ago"
+        );
         drop(guard);
         let unnamed = core.lock().await;
         tokio::time::sleep(Duration::from_secs(2)).await;

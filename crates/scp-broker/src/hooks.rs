@@ -611,7 +611,8 @@ impl Drop for HookClient {
         {
             let core = self.core.clone();
             let conn = self.conn;
-            runtime.spawn(async move { core.named("hook:disconnect").await.disconnect(conn).await });
+            runtime
+                .spawn(async move { core.named("hook:disconnect").await.disconnect(conn).await });
         }
     }
 }
