@@ -1,8 +1,7 @@
 import type { ActivityRow, EndpointView } from "@scp-dev/core";
 import type { IdentifiedGraph } from "./identity";
 import type { User } from "./env";
-import { hubGraph, hubHolds, hubOverview, hubTopics, judgeEnabled, type Overview } from "./hub/routes";
-import { judgeSetup } from "./hub/judge";
+import { hubGraph, hubHolds, hubOverview, hubTopics, type Overview } from "./hub/routes";
 import { type Html, html } from "./html";
 import { canManage, type Membership, orgTab, requireMember } from "./orgs";
 import {
@@ -117,11 +116,10 @@ export interface Side {
 }
 
 async function sideOf(ctx: Ctx, m: Membership, user: User): Promise<Side> {
-  const judging = canManage(m.role) && judgeSetup(ctx.env) !== null && (await judgeEnabled(ctx.env.DB, m.org.id));
   const [devices, tokens, holds] = await Promise.all([
     listDevices(ctx.env.DB, m, user),
     listTokens(ctx.env.DB, m.org.id),
-    judging ? hubHolds(ctx.env, m.org.id) : Promise.resolve(null),
+    canManage(m.role) ? hubHolds(ctx.env, m.org.id) : null,
   ]);
   return { devices: devices.length, tokens: tokens.length, holds: holds ? holds.length : null };
 }

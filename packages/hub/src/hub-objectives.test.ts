@@ -1010,6 +1010,18 @@ for (const held of [false, true]) {
   })
 }
 
+test("releasing a held chat turn after disabling the judge makes it visible once", async () => {
+  const { hub, call, owner, chat } = await chatSetup(true)
+  const sent = await call(owner, "obj_chat_send", { chat: chat.id, text: "internal numbers" })
+  const messages = () => call(owner, "obj_chat_messages", { chat: chat.id })
+  const id = hub.holds()[0]!.id
+  hub.configureJudge(undefined)
+  expect((await messages()).messages).toEqual([])
+  await hub.holdRelease(id, { by: owner.member })
+  await expect(hub.holdRelease(id, { by: owner.member })).rejects.toMatchObject({ code: "not_found" })
+  expect((await messages()).messages).toMatchObject([{ seq: sent.seq, from: "human", text: "internal numbers" }])
+})
+
 test("a held chat turn whose hold expires unreviewed is taken back, as a refused one is", async () => {
   const { hub, call, owner, db, clock, chat } = await chatSetup(true)
   const sent = await call(owner, "obj_chat_send", { chat: chat.id, text: "internal numbers" })

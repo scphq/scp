@@ -168,9 +168,12 @@ export interface BridgeStatus {
 export type LauncherOrigin = { link: ChatLink; verify?: () => void }
 type ObjectiveOrigin = { tty?: boolean; narrow?: boolean; launcher?: LauncherOrigin; verify?: () => void }
 
+/** A forward can leave the broker before its reply arrives. Only a definite refusal releases the claim. */
+type BeforeForward = () => () => void
+
 export interface Bridge {
   /** a send whose recipients are all on other machines, on behalf of the local endpoint `from` */
-  forward(from: string, params: SendParams, origin?: { tty?: boolean }): Promise<SendResult>
+  forward(from: string, params: SendParams, origin?: { tty?: boolean }, beforeSend?: BeforeForward): Promise<SendResult>
   /** a local endpoint was claimed, let go or changed its status: mirrored as a delta */
   changed(endpoint: string): void
   sourceChanged?(view: EndpointView): void
@@ -1388,7 +1391,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (params.data_class === "private") throw new RelayError("data_class_refused", "a private message stays in this account")
   }
 
-  async function forward(from: string, params: SendParams, origin: { tty?: boolean } = {}): Promise<SendResult> {
+  async function forward(from: string, params: SendParams, origin: { tty?: boolean } = {}, beforeSend?: BeforeForward): Promise<SendResult> {
     const sender = core.addressOf(from)
     const targets = Array.isArray(params.to) ? params.to : [params.to]
     if (targets.some((to) => core.foreignAccount(to) !== null)) crossAccount(params, targets)
@@ -1414,13 +1417,22 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (handle === null)
       throw new RelayError("policy_refused", `${sender} is not mirrored to the hub (the bridge's mirror selectors), so it can't message other machines`)
     if (!currentEpoch?.published) {
-      if (updating && outbox) return keep(from, params, origin)
+      if (updating && outbox) {
+        const refused = beforeSend?.()
+        try {
+          return keep(from, params, origin)
+        } catch (error) {
+          if (error instanceof RelayError && error.code === "rate_limited") refused?.()
+          throw error
+        }
+      }
       throw unavailable()
     }
     if (flushing) await flushing
     const clientId = params.client_id ?? newId("fwd")
     const sent = routed({ ...params, client_id: clientId })
     const deadline = Date.now() + forwardWaitMs
+    let refused = beforeSend?.()
     for (let tries = 0; ; ) {
       try {
         const result = await request<SendResult>("forward", {
@@ -1432,7 +1444,11 @@ export function startBridge(options: BridgeOptions): Bridge {
         core.recordForward(from, { ...params, client_id: clientId }, result, origin)
         return result
       } catch (error) {
-        if (!(error instanceof RelayError && error.code === "unavailable")) throw error
+        if (!(error instanceof RelayError && error.code === "unavailable")) {
+          if (error instanceof RelayError && fromHub.has(error)) refused?.()
+          throw error
+        }
+        refused = undefined
         if (fromHub.has(error)) {
           const base = Math.min(maxMs, minMs * 2 ** tries++)
           const wait = Math.max(base / 2 + Math.random() * (base / 2), (error.retryAfterS ?? 0) * 1000)

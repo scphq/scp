@@ -447,6 +447,12 @@ export interface LocalAgent {
 
 const OBJ_FLUSH_ATTEMPTS = 20
 
+/** A held delivery consumes its claim and records the result in the send transaction. */
+export interface HoldRelease {
+  resolve(): void
+  remember(result: SendResult | Published): void
+}
+
 /** Trusted Objectives metadata for a chat turn or an ask to its original target. */
 export interface ObjTag {
   via: string | null
@@ -4910,7 +4916,7 @@ export class RelayCore {
   send(
     from: string,
     params: SendParams,
-    origin: { tty?: boolean; unverified?: boolean; link?: "session" | "self"; objectives?: boolean; obj?: ObjTag } = {},
+    origin: { tty?: boolean; unverified?: boolean; link?: "session" | "self"; objectives?: boolean; obj?: ObjTag; release?: HoldRelease } = {},
   ): SendResult {
     if ("link" in params) throw new RelayError("invalid_params", "link is set by the relay, not the sender")
     const { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
@@ -4990,7 +4996,9 @@ export class RelayCore {
       )
       if (seen && seen.created_at >= now - LIMITS.idempotencyS * 1000) {
         if (seen.payload_hash !== payloadHash) throw new RelayError("invalid_params", `client_id ${clientId} was already used for a different message`)
-        return { ...(JSON.parse(seen.result) as SendResult), duplicate: true }
+        const duplicate = { ...(JSON.parse(seen.result) as SendResult), duplicate: true }
+        if (origin.release) this.tx(origin.release.resolve)
+        return duplicate
       }
     }
     const addressed = [...recipients.map((row) => this.address(row)), ...pending.map((p) => p.address)]
@@ -5032,6 +5040,7 @@ export class RelayCore {
     }
 
     const result = this.tx(() => {
+      origin.release?.resolve()
       const id = newId("msg", now)
       const expires = now + ttl * 1000
       const to = targets.length === 1 ? String(targets[0]) : targets.join(",")
@@ -5120,6 +5129,7 @@ export class RelayCore {
           parent: this.address(sender),
         })
       for (const recipient of recipients) this.detectPingPong(sender, recipient)
+      origin.release?.remember(sent)
       return sent
     })
     return result
@@ -9257,7 +9267,12 @@ export class RelayCore {
    * one message to every unmuted subscriber of a topic but the publisher: the send's own checks once, then scope, pair limits, policy and
    * inbox capacity per subscriber, where a refusal counts for that subscriber alone
    */
-  publish(from: string, params: SendParams, origin: { tty?: boolean; unverified?: boolean } = {}, admit: (to: string) => boolean = () => true): Published {
+  publish(
+    from: string,
+    params: SendParams,
+    origin: { tty?: boolean; unverified?: boolean; release?: HoldRelease } = {},
+    admit: (to: string) => boolean = () => true,
+  ): Published {
     if ("link" in params) throw new RelayError("invalid_params", "link is set by the relay, not the sender")
     if (Array.isArray(params.to)) throw new RelayError("invalid_params", "a publish goes to one topic")
     const { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
@@ -9293,9 +9308,9 @@ export class RelayCore {
         if (seen.payload_hash !== payloadHash) throw new RelayError("invalid_params", `client_id ${clientId} was already used for a different message`)
         const stored = JSON.parse(seen.result) as Published & { pending_at?: number; pending_contacts?: number }
         const { pending_at: pendingAt, pending_contacts: waiting, ...result } = stored
-        if (pendingAt === undefined) return { ...result, duplicate: true }
-        if (pendingAt > now - PUBLISH_SETTLE_MS)
+        if (pendingAt !== undefined && pendingAt > now - PUBLISH_SETTLE_MS)
           throw new RelayError("rate_limited", `the publish under client_id ${clientId} is still reaching subscribers of other accounts`, 1)
+        if (origin.release) this.tx(origin.release.resolve)
         return { ...result, refused: result.refused + (waiting ?? 0), duplicate: true }
       }
     }
@@ -9320,7 +9335,6 @@ export class RelayCore {
     }
     const accepted: EndpointRow[] = []
     const refusals: { row: EndpointRow; code: RelayError["code"] }[] = []
-    const external = this.topicContacts(topic, sender)
     for (const row of this.subscribersOf(topic, sender)) {
       if (this.topicScopeRefusal(sender, row, unverified) !== null) {
         refusals.push({ row, code: sender.kind === "agent" && this.authority(sender, row) ? "scope_refused" : "not_found" })
@@ -9335,6 +9349,8 @@ export class RelayCore {
       else accepted.push(row)
     }
     return this.tx(() => {
+      origin.release?.resolve()
+      const external = this.topicContacts(topic, sender)
       const id = newId("msg", now)
       const expires = now + ttl * 1000
       const seq = topic.seq + 1
@@ -9432,6 +9448,7 @@ export class RelayCore {
         ...(refusals.length ? { codes: [...new Set(refusals.map((r) => r.code))] } : {}),
       })
       for (const recipient of accepted) this.detectPingPong(sender, recipient)
+      origin.release?.remember(result)
       return result
     })
   }

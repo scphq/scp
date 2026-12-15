@@ -544,6 +544,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     core.sweep()
     objFlush()
     core.hibernateHeld()
+    JudgeGate.recover(sql)
     judge = new JudgeGate({
       sql,
       core,
@@ -2182,13 +2183,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const deliver: Deliver = async (from, send, at) => {
     const { tty, unverified, machine, obj } = at
     const origin = compact({ tty, unverified, machine })
-    if (isTopicAddress(send.to)) return publishNow(from, send, origin) as unknown as SendResult
+    if (isTopicAddress(send.to)) return publishNow(from, send, at) as unknown as SendResult
     let result: SendResult
     const remote = remoteSend(core, send.to)
     if (remote) {
       if (!bridge)
         throw new RelayError("not_found", `no endpoint ${[send.to].flat().join(", ")}: this broker is not linked to a hub (${CLI_NAME} cloud enable)`)
-      result = await bridge.forward(from, send, origin)
+      result = await bridge.forward(from, send, origin, at.release?.forwarding)
+      at.release?.resolve()
     } else {
       try {
         result = core.send(from, send, at)
@@ -2251,7 +2253,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   /** a publish to a local topic: the core fans it out, then each subscriber is woken and the watchers told */
   /** `audience`, the subscribers the judge saw: another one across a boundary it enforces is refused, as it was never judged for */
-  function publishNow(from: string, send: SendParams, origin: { tty?: boolean; unverified?: boolean }, audience?: Set<string>): Published {
+  function publishNow(from: string, send: SendParams, origin: JudgeOrigin, audience?: Set<string>): Published {
     const result = core.publish(from, send, origin, audience ? (to) => audience.has(to) || !judge.crosses(from, to) : undefined)
     if (!result.duplicate) {
       for (const delivery of result.deliveries) wake(delivery.endpoint)

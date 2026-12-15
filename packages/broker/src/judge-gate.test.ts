@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite"
 import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -20,7 +21,7 @@ async function setup(judge: Record<string, unknown> | null, script: (string | Er
   writeFileSync(policyPath, JSON.stringify({ rules: [], ...(judge ? { judge } : {}) }))
   const fake = new FakeJudgeClient(script, options.delayMs === undefined ? {} : { delayMs: options.delayMs })
   const made: string[] = []
-  const broker = await startBroker({
+  const config: BrokerOptions = {
     dir: join(root, "state"),
     policyPath,
     idleMs: 0,
@@ -30,10 +31,11 @@ async function setup(judge: Record<string, unknown> | null, script: (string | Er
       return fake
     },
     ...options,
-  })
+  }
+  const broker = await startBroker(config)
   cleanups.push(() => rmSync(root, { recursive: true, force: true }))
   cleanups.push(() => broker.stop())
-  return { broker, fake, made, policyPath }
+  return { broker, fake, made, policyPath, config }
 }
 
 async function connect(broker: Broker, hello: Parameters<RelayClient["hello"]>[0]) {
@@ -179,6 +181,36 @@ describe("judge gate", () => {
     const rows = await judgeLog(me)
     expect(rows.map((r) => r.event)).toEqual(["judge_hold", "judge_override"])
     expect(JSON.stringify(rows)).not.toContain("quarterly")
+  })
+
+  test("a failed release rolls back and a broker restart cannot repeat a committed delivery", async () => {
+    let now = Date.now()
+    const { broker, config } = await setup({ mode: "enforce", model: MODEL, boundaries: [{}] }, [answer({ verdict: "hold" })], {
+      now: () => now,
+      log: () => {},
+    })
+    const sender = await agent(broker, "source")
+    await agent(broker, "target")
+    const reviewer = await human(broker)
+    const { held } = await sender.client.request<SendResult>("send", { to: "target", body: "one delivery" })
+    const id = held!.hold_id
+    const db = new Database(join(config.dir, "relay.db"))
+    cleanups.push(() => db.close())
+    db.exec("CREATE TRIGGER reject_release BEFORE UPDATE ON judge_holds WHEN NEW.state = 'released' BEGIN SELECT RAISE(ABORT, 'no decision'); END")
+    await failure(reviewer.client.request("hold_release", { id }))
+    db.exec("DROP TRIGGER reject_release")
+    await broker.stop()
+    now += 25 * 3_600_000
+    const restarted = await startBroker(config)
+    cleanups.push(() => restarted.stop())
+    const next = await human(restarted)
+    const sent = await next.client.request<SendResult>("hold_release", { id })
+    await restarted.stop()
+    now += 25 * 3_600_000
+    const final = await startBroker(config)
+    cleanups.push(() => final.stop())
+    expect((await failure((await human(final)).client.request("hold_release", { id }))).code).toBe("not_found")
+    expect(db.query("SELECT id FROM messages WHERE body = 'one delivery'").all()).toEqual([{ id: sent.id }])
   })
 
   test("the human may refuse a hold, and the sender hears why", async () => {

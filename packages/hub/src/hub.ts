@@ -623,6 +623,7 @@ export class RelayHub {
     if (this.core && this.account === account.user) return
     if (this.deps.reviews === false) this.deps.log?.("relay_obj_review_guards_unavailable", { account: account.user })
     const core = this.buildCore(account.user, this.deps.reviews !== false)
+    if (!this.core) JudgeGate.recover(this.deps.sql)
     this.chatLinks.clear()
     for (const { conn } of this.deps.sockets()) if (conn.chatSources) this.chatLinks.set(conn.id, conn)
     this.core = core
@@ -739,7 +740,7 @@ export class RelayHub {
 
   /**
    * judges this account's own sends (client send and ask, bridge forward) before delivery; sends to other accounts are left to the
-   * cross-account gate. Without a policy, or with mode off, the hub holds no judge and creates no judge tables
+   * cross-account gate. Turning off judging leaves stored holds available for review
    */
   configureJudge(policy: JudgePolicy | undefined, options: HubJudgeOptions = { env: {} }): void {
     this.gate = null
@@ -1210,7 +1211,7 @@ export class RelayHub {
       this.xcounters?.prune()
       this.deps.sql.all(`DELETE FROM wake_limits WHERE since <= ?`, now - WAKE_HOUR_MS)
       this.deps.sql.all(`DELETE FROM machine_wakes WHERE machine NOT IN (SELECT name FROM machines)`)
-      this.judgeGate()?.sweep()
+      this.reviewGate()?.sweep()
       this.setState("last_sweep", now)
     } else if (retry) {
       this.objFlush()
@@ -2569,26 +2570,30 @@ export class RelayHub {
 
   // judge
 
-  /** the judge, made on first use once configured; null when it is not */
+  /** Only a configured judge sees new sends. */
   private judgeGate(): JudgeGate | null {
-    if (!this.judgeConfig) return null
+    return this.judgeConfig ? this.reviewGate() : null
+  }
+
+  private reviewGate(): JudgeGate | null {
     if (this.gate) return this.gate
+    if (!this.judgeConfig && !one(this.deps.sql, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'judge_holds'")) return null
     const hub = this
-    const { policy, options } = this.judgeConfig
+    const options = this.judgeConfig?.options
     const gate = new JudgeGate({
       sql: this.deps.sql,
       get core() {
         return hub.relay
       },
       now: this.now,
-      env: options.env,
-      client: options.client,
+      env: options?.env ?? {},
+      client: options?.client,
       limits: {
         endpointPerMinute: this.limits.pairPerMinute,
         endpointPerHour: this.limits.pairPerHour,
         treePerMinute: this.limits.treePerMinute,
         treePerHour: this.limits.treePerHour,
-        ...options.limits,
+        ...options?.limits,
       },
       log: (line) => this.deps.log?.("relay_judge", { account: this.account, line }),
       wake: (endpoint) => this.wake(endpoint),
@@ -2596,13 +2601,13 @@ export class RelayHub {
       within: (origin, fn) => this.relay.within(origin.machine ?? null, fn),
       expired: (id) => this.objHoldDropped(id),
     })
-    gate.configure(policy)
+    gate.configure(this.judgeConfig?.policy)
     this.gate = gate
     return gate
   }
 
   private judged(): JudgeGate {
-    const gate = this.judgeGate()
+    const gate = this.reviewGate()
     if (!gate) throw new RelayError("not_found", "this relay has no judge")
     return gate
   }
@@ -2627,13 +2632,7 @@ export class RelayHub {
       : this.deliverOn(machine ?? null, from, send, origin)
 
   /** a publish to a topic of this account: one stored message, a delivery to each subscriber routed to its machine */
-  private publishOn(
-    machine: string | null,
-    from: string,
-    send: SendParams,
-    origin: { tty?: boolean; unverified?: boolean },
-    admit?: (to: string) => boolean,
-  ): Published {
+  private publishOn(machine: string | null, from: string, send: SendParams, origin: Origin, admit?: (to: string) => boolean): Published {
     const core = this.relay
     const bytes = this.room(from, send.body)
     const result = core.within(machine, () => core.publish(from, send, origin, admit))

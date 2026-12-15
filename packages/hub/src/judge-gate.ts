@@ -2,6 +2,7 @@ import {
   applyRedactions,
   DEFAULT_JUDGE_BUDGET,
   findSecret,
+  type HoldRelease,
   HttpJudgeClient,
   JUDGE_PROMPT_VERSION,
   isTopicAddress,
@@ -16,6 +17,7 @@ import {
   newJudgeStats,
   type ObjTag,
   one,
+  type Published,
   RelayError,
   runJudge,
   type SendParams,
@@ -38,8 +40,9 @@ export type Origin = {
   objectives?: boolean
   /** Set by the broker when delivery committed the ask link with this message. */
   recordedAsk?: string
+  release?: HoldRelease & { forwarding(): () => void }
 }
-/** sends as `from` through the same path an unjudged send takes, waking recipients */
+/** Pass the origin through to core.send or core.publish so a release commits with its delivery. */
 export type Deliver = (from: string, params: SendParams, origin: Origin) => Promise<SendResult>
 
 /** A committed ask can already have an answer. Reporting a refusal now would invite a second send. */
@@ -103,6 +106,7 @@ interface HoldRow {
   created_at: number
   expires_at: number
   state: "held" | "releasing" | "released" | "refused" | "expired"
+  claim: string | null
   by: string | null
   resolved_at: number | null
 }
@@ -152,13 +156,20 @@ export class JudgeGate {
     this.limits = { ...JUDGE_LIMITS, ...o.limits }
     o.sql.all(
       `CREATE TABLE IF NOT EXISTS judge_holds (id TEXT PRIMARY KEY, from_ep TEXT NOT NULL, params TEXT NOT NULL, origin TEXT NOT NULL, verdict TEXT NOT NULL,
-       created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, by TEXT, resolved_at INTEGER)`,
+       created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, by TEXT, resolved_at INTEGER, claim TEXT)`,
     )
     o.sql.all(
       `CREATE TABLE IF NOT EXISTS judge_sent (from_ep TEXT NOT NULL, client_id TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL,
        PRIMARY KEY (from_ep, client_id))`,
     )
-    o.sql.all(`UPDATE judge_holds SET state = 'held' WHERE state = 'releasing'`)
+  }
+
+  /** Once per store startup. Older claims and interrupted forwards have no proof of rollback. */
+  static recover(sql: Sql): void {
+    const columns = sql.all<{ name: string }>("PRAGMA table_info(judge_holds)")
+    if (!columns.length) return
+    if (!columns.some((c) => c.name === "claim")) sql.all("ALTER TABLE judge_holds ADD COLUMN claim TEXT")
+    else sql.all("UPDATE judge_holds SET state = 'held', claim = NULL WHERE state = 'releasing' AND claim IS NOT NULL")
   }
 
   /** the policy's judge section; a model client only when its key is readable, else the prefilter alone */
@@ -283,12 +294,16 @@ export class JudgeGate {
         this.logDeliveryFailure("audit", result.id, error)
       }
     }
+    this.rememberDelivered(from, params, result)
+    return result
+  }
+
+  private rememberDelivered(from: string, params: SendParams, result: SendResult): void {
     try {
       this.remember(from, params, result)
     } catch (error) {
       this.logDeliveryFailure("judge_sent", result.id, error)
     }
-    return result
   }
 
   private logDeliveryFailure(step: string, id: string, error: unknown): void {
@@ -321,7 +336,7 @@ export class JudgeGate {
     return held ? heldResult(held.id, params) : { ...(JSON.parse(sent!.result) as SendResult), duplicate: true }
   }
 
-  private remember(from: string, params: SendParams, result: SendResult): SendResult {
+  private remember(from: string, params: SendParams, result: SendResult | Published): void {
     if (params.client_id !== undefined && !result.duplicate) {
       this.o.sql.all(
         `INSERT OR REPLACE INTO judge_sent (from_ep, client_id, fingerprint, result, created_at) VALUES (?, ?, ?, ?, ?)`,
@@ -332,7 +347,6 @@ export class JudgeGate {
         this.o.now(),
       )
     }
-    return result
   }
 
   /**
@@ -398,37 +412,62 @@ export class JudgeGate {
 
   /** delivers a held message as its sender, as stored or redacted: scope, policy and limits are checked again by the send itself */
   async release(id: string, options: { redacted?: boolean; by: string }, deliver: Deliver): Promise<SendResult> {
+    const claim = newId("claim", this.o.now())
     const row = one<HoldRow>(
       this.o.sql,
-      `UPDATE judge_holds SET state = 'releasing' WHERE id = ? AND state = 'held' AND expires_at > ? RETURNING *`,
+      `UPDATE judge_holds SET state = 'releasing', claim = ? WHERE id = ? AND state = 'held' AND expires_at > ? RETURNING *`,
+      claim,
       id,
       this.o.now(),
     )
     if (!row) throw new RelayError("not_found", `no held message ${id}`)
-    const params = JSON.parse(row.params) as SendParams
-    const verdict = JSON.parse(row.verdict) as StoredVerdict
-    let sent = params
+    let params: SendParams
+    let verdict: StoredVerdict
     let redacted: { n: number; kinds: string[] } | undefined
-    if (options.redacted) {
-      const applied = applyRedactions(params.body, verdict.redactions)
-      if (!applied.n) {
-        this.o.sql.all(`UPDATE judge_holds SET state = 'held' WHERE id = ?`, id)
-        throw new RelayError("invalid_params", `hold ${id} has no redactions: release it as it is or refuse it`)
-      }
-      sent = { ...params, body: applied.text }
-      redacted = { n: applied.n, kinds: applied.kinds }
-    }
     let result: SendResult
     let origin: Origin
+    let remembered = false
     try {
+      params = JSON.parse(row.params) as SendParams
+      verdict = JSON.parse(row.verdict) as StoredVerdict
+      let sent = params
+      if (options.redacted) {
+        const applied = applyRedactions(params.body, verdict.redactions)
+        if (!applied.n) throw new RelayError("invalid_params", `hold ${id} has no redactions: release it as it is or refuse it`)
+        sent = { ...params, body: applied.text }
+        redacted = { n: applied.n, kinds: applied.kinds }
+      }
       origin = JSON.parse(row.origin) as Origin
+      origin.release = {
+        resolve: () => this.resolve(row, "released", options.by),
+        remember: (delivery) => {
+          // Ask receipts are best effort. A contact publish still needs its settled counts.
+          if (origin.obj?.comment || ("contacts" in delivery && delivery.contacts?.length)) return
+          this.remember(row.from_ep, params, redacted ? { ...delivery, redacted } : delivery)
+          remembered = true
+        },
+        forwarding: () => {
+          const updated = one(
+            this.o.sql,
+            `UPDATE judge_holds SET claim = NULL WHERE id = ? AND state = 'releasing' AND claim = ? AND expires_at > ? RETURNING id`,
+            id,
+            claim,
+            this.o.now(),
+          )
+          if (!updated) throw new RelayError("not_found", `no held message ${id}`)
+          row.claim = null
+          return () => {
+            this.o.sql.all(`UPDATE judge_holds SET state = 'held' WHERE id = ? AND state = 'releasing' AND claim IS NULL`, id)
+          }
+        },
+      }
       result = await deliver(row.from_ep, sent, origin)
     } catch (error) {
-      this.o.sql.all(`UPDATE judge_holds SET state = 'held' WHERE id = ?`, id)
+      this.o.sql.all(`UPDATE judge_holds SET state = 'held', claim = NULL WHERE id = ? AND state = 'releasing' AND claim = ?`, id, claim)
       throw error
     }
-    this.notifyAfterSend(!!origin.recordedAsk, () => this.remember(row.from_ep, params, { ...result, ...(redacted ? { redacted } : {}) }))
-    this.resolve(row, "released", options.by)
+    if (redacted) result = { ...result, redacted }
+    if (!remembered) this.rememberDelivered(row.from_ep, params, result)
     notifyAfterSend(!!origin.obj?.comment, this.o.log, () => {
       this.o.core.auditJudge("judge_override", row.from_ep, id, {
         ...this.storedDetail(row, verdict),
@@ -441,7 +480,7 @@ export class JudgeGate {
         `relay: your message held for review as ${id} was released by your human${redacted ? " with redactions" : ""} and delivered as ${result.id}`,
       )
     })
-    return { ...result, ...(redacted ? { redacted } : {}) }
+    return result
   }
 
   /** refuses a held message: it is never delivered, and its sender hears the human's reason */
@@ -466,11 +505,12 @@ export class JudgeGate {
   }
 
   private expire(now: number): void {
-    for (const row of this.o.sql.all<HoldRow>(`SELECT * FROM judge_holds WHERE state = 'held' AND expires_at <= ?`, now)) {
+    for (const row of this.o.sql.all<HoldRow>(`SELECT * FROM judge_holds WHERE state IN ('held', 'releasing') AND expires_at <= ?`, now)) {
       const verdict = JSON.parse(row.verdict) as StoredVerdict
       this.resolve(row, "expired", null)
       this.o.core.auditJudge("judge_expire", row.from_ep, row.id, this.storedDetail(row, verdict))
-      this.tell(row.from_ep, `relay: your message held for review as ${row.id} expired without review and was not delivered`)
+      const outcome = row.state === "releasing" && row.claim === null ? "with delivery unconfirmed" : "without review and was not delivered"
+      this.tell(row.from_ep, `relay: your message held for review as ${row.id} expired ${outcome}`)
       this.o.expired?.(row.id)
     }
   }
@@ -588,15 +628,23 @@ export class JudgeGate {
     const verdict = JSON.parse(row.verdict) as StoredVerdict
     const purged = { ...params, bytes: new TextEncoder().encode(body).length, sha256: sha256Hex(body) }
     const kinds = { ...verdict, redactions: verdict.redactions.map((r) => ({ kind: r.kind })) }
-    this.o.sql.all(
-      `UPDATE judge_holds SET state = ?, by = ?, resolved_at = ?, params = ?, verdict = ? WHERE id = ?`,
+    const now = this.o.now()
+    const updated = one(
+      this.o.sql,
+      `UPDATE judge_holds SET state = ?, by = ?, resolved_at = ?, params = ?, verdict = ?, claim = NULL
+       WHERE id = ? AND state = ? AND claim IS ? AND (? != 'released' OR expires_at > ?) RETURNING id`,
       state,
       by,
-      this.o.now(),
+      now,
       JSON.stringify(purged),
       JSON.stringify(kinds),
       row.id,
+      row.state,
+      row.claim,
+      state,
+      now,
     )
+    if (!updated) throw new RelayError("not_found", `no held message ${row.id}`)
   }
 
   private tell(endpoint: string, text: string): void {

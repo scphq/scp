@@ -2,7 +2,7 @@
 import { Database } from "bun:sqlite"
 import { describe, expect, test } from "bun:test"
 import { FakeJudgeClient, type JudgePolicy, PROTOCOL, RelayError, type Sql, type SqlValue } from "@scp-dev/core"
-import { type HubConn, RelayHub, type HubSocket } from "./hub"
+import { type HubConn, type HubDeps, RelayHub, type HubSocket } from "./hub"
 
 const START = 1_800_000_000_000
 
@@ -33,24 +33,31 @@ const POLICY: JudgePolicy = {
 }
 const answer = (verdict: string) => JSON.stringify({ verdict, categories: verdict === "pass" ? [] : ["private"], reason: "test", redactions: [] })
 
-function setup(reviews = true) {
+function setup(reviews = true, crossAccount?: HubDeps["crossAccount"]) {
   const db = new Database(":memory:")
   const sql: Sql = { all: <T>(query: string, ...params: SqlValue[]) => db.query(query).all(...params) as T[] }
   const live = new Set<FakeSocket>()
   const judgeLogs: string[] = []
-  const hub = new RelayHub({
+  const clock = { now: START }
+  const deps: HubDeps = {
     sql,
     reviews,
+    ...(crossAccount ? { crossAccount } : {}),
     log: (event, fields) => {
       if (event === "relay_judge") judgeLogs.push(String(fields.line))
     },
     hash: (value) => new Bun.CryptoHasher("sha256").update(value).digest("hex"),
     transaction: (fn) => db.transaction(fn)(),
-    now: () => START,
+    now: () => clock.now,
     sockets: () => [...live],
     save: () => {},
-  })
-  hub.init({ user: "ada" })
+  }
+  function start() {
+    const hub = new RelayHub(deps)
+    hub.init({ user: "ada" })
+    return hub
+  }
+  const hub = start()
   let nextId = 1
 
   function connect(): FakeSocket {
@@ -72,7 +79,7 @@ function setup(reviews = true) {
 
   async function bridge(machine: string, handle: string): Promise<FakeSocket> {
     const socket = connect()
-    await ok(socket, "hello", { protocol: PROTOCOL, machine, bridge: true })
+    await ok(socket, "hello", { protocol: PROTOCOL, machine, bridge: true, topics: true })
     await ok(socket, "mirror", {
       full: true,
       endpoints: [{ address: `local/${handle}`, kind: "agent", harness: "test-harness", presence: "online", parent_ep: null, depth: 0 }],
@@ -82,7 +89,49 @@ function setup(reviews = true) {
   }
 
   const tables = () => db.query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'judge_%'`).all()
-  return { hub, connect, ok, bridge, tables, sql, judgeLogs }
+  return { hub, connect, ok, bridge, tables, sql, judgeLogs, clock, start }
+}
+
+async function waiting(count = 1) {
+  const fixture = setup()
+  const { hub, bridge, ok } = fixture
+  const fake = new FakeJudgeClient(Array(count).fill(answer("hold")))
+  hub.configureJudge(POLICY, { env: { JUDGE_API_KEY: "k" }, client: () => fake })
+  const sender = await bridge("laptop", "impl")
+  const recipient = await bridge("desk", "review")
+  const send = (body: string, client_id?: string) => ok(sender, "forward", { from: "impl", params: { to: "desk/review", body, client_id } })
+  const ids = await Promise.all(Array.from({ length: count }, async (_, i) => (await send(`review ${i}`)).held.hold_id as string))
+  const delivered = () => recipient.pushes("deliver").map((p) => p.message.body.text)
+  return { ...fixture, fake, ids, send, delivered }
+}
+
+async function heldPublish() {
+  const contact = Promise.withResolvers<null>()
+  let lookups = 0
+  const { hub, bridge, ok, sql } = setup(true, {
+    self: { id: "org", handle: "ada" },
+    contactByHandle: () => {
+      lookups++
+      return contact.promise
+    },
+    contactById: async () => null,
+    contacts: async () => [],
+    list: async () => [],
+    deliver: async () => {
+      throw new Error("unexpected send")
+    },
+    deliverTopic: async () => ({ reached: 0, queued: 0, refused: 0 }),
+    gate: { egress: async () => ({ verdict: "pass" }), ingress: async () => ({ verdict: "pass" }) },
+  })
+  const sender = await bridge("laptop", "impl")
+  const recipient = await bridge("desk", "review")
+  const topic = "ada/#updates"
+  await ok(sender, "topic_forward", { from: "impl", method: "topic_create", params: { topic, open: "all", subscribe: false } })
+  await ok(recipient, "topic_forward", { from: "review", method: "subscribe", params: { topic } })
+  sql.all("INSERT INTO topic_xsubs SELECT id, 'peer', 'remote', 'peer/far/reader', 0, 0, ? FROM topics WHERE name = 'updates'", START)
+  hub.configureJudge(POLICY, { env: { JUDGE_API_KEY: "k" }, client: () => new FakeJudgeClient([answer("hold")]) })
+  const held = await ok(sender, "topic_forward", { from: "impl", method: "publish", params: { topic, body: "news" } })
+  return { hub, sql, recipient, contact, lookups: () => lookups, id: held.held.hold_id as string }
 }
 
 function code(fn: () => unknown): string | undefined {
@@ -187,6 +236,151 @@ describe("hub judge", () => {
       expect(tables()).toEqual([])
       expect(code(() => hub.holds())).toBe("not_found")
     }
+  })
+
+  for (const mode of ["off", "absent", "restart"] as const) {
+    test(`stored holds stay reviewable and expire without a judge (${mode})`, async () => {
+      const { hub, clock, start, ids, delivered, send, fake } = await waiting(3)
+      const review = mode === "restart" ? start() : hub
+      review.configureJudge(mode === "off" ? { ...POLICY, mode } : undefined)
+      const listed = review.holds("held").map((h) => h.id)
+      expect(listed.sort()).toEqual([...ids].sort())
+      expect(review.holdShow(ids[0]!).body).toBe("review 0")
+      await review.holdRelease(ids[0]!, { by: "owner" })
+      expect(review.holdRefuse(ids[1]!, "keep it here", "admin").state).toBe("refused")
+      if (mode !== "restart") {
+        await send("unjudged")
+        expect(fake.calls).toBe(3)
+      }
+      clock.now += 8 * 86_400_000
+      await review.alarm(async () => true)
+      expect(review.holdShow(ids[2]!).state).toBe("expired")
+      for (const id of ids) expect(review.holdShow(id).body).toBeUndefined()
+      expect(delivered()).toEqual(mode === "restart" ? ["review 0"] : ["review 0", "unjudged"])
+    })
+  }
+
+  test("a release consumes the hold even if an unjudged retry already delivered it", async () => {
+    const { hub, ids, delivered, send } = await waiting()
+    const id = ids[0]!
+    hub.configureJudge(undefined)
+    const retry = await send("review 0", id)
+    expect(await hub.holdRelease(id, { by: "owner" })).toMatchObject({ id: retry.id, duplicate: true })
+    expect(hub.holdShow(id).state).toBe("released")
+    expect(delivered()).toEqual(["review 0"])
+  })
+
+  for (const target of ["UPDATE OF state ON judge_holds WHEN NEW.state = 'released'", "INSERT ON judge_sent"]) {
+    test(`a failed release rolls back the delivery and allows one retry (${target})`, async () => {
+      const { hub, sql, clock, ids, delivered } = await waiting()
+      const id = ids[0]!
+      const release = () => hub.holdRelease(id, { by: "owner" })
+      sql.all(`CREATE TRIGGER reject_release BEFORE ${target} BEGIN SELECT RAISE(ABORT, 'decision unavailable'); END`)
+      await expect(release()).rejects.toThrow("decision unavailable")
+      expect(delivered()).toEqual([])
+      expect(sql.all("SELECT id FROM messages WHERE body = 'review 0'")).toEqual([])
+      expect(sql.all("SELECT * FROM deliveries")).toEqual([])
+      expect(sql.all("SELECT * FROM idempotency")).toEqual([])
+      expect(sql.all("SELECT * FROM judge_sent")).toEqual([])
+      expect(hub.holdShow(id)).toMatchObject({ state: "held", body: "review 0" })
+      sql.all("DROP TRIGGER reject_release")
+      hub.configureJudge(POLICY)
+      await release()
+      expect(hub.holdShow(id).body).toBeUndefined()
+      clock.now += 25 * 3_600_000
+      hub.configureJudge(POLICY)
+      await expect(release()).rejects.toMatchObject({ code: "not_found" })
+      expect(delivered()).toEqual(["review 0"])
+    })
+  }
+
+  test("a failed push after a release cannot reopen the hold", async () => {
+    const { hub, ids, clock, sql } = await waiting()
+    const id = ids[0]!
+    const all = sql.all
+    sql.all = (query, ...values) => {
+      if (query.includes("SELECT m.*, d.seq AS seq, d.endpoint AS recipient")) throw new Error("push failed")
+      return all(query, ...values)
+    }
+    await expect(hub.holdRelease(id, { by: "owner" })).rejects.toThrow("push failed")
+    clock.now += 25 * 3_600_000
+    hub.configureJudge(POLICY)
+    expect(hub.holdShow(id).state).toBe("released")
+    await expect(hub.holdRelease(id, { by: "admin" })).rejects.toMatchObject({ code: "not_found" })
+    expect(sql.all("SELECT id FROM messages WHERE body = 'review 0'")).toHaveLength(1)
+  })
+
+  test("only startup recovers a local claim left behind by a rollback", async () => {
+    const { hub, ids, start, sql, delivered } = await waiting()
+    const id = ids[0]!
+    sql.all("CREATE TRIGGER interrupt BEFORE UPDATE ON judge_holds WHEN OLD.state = 'releasing' BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+    await expect(hub.holdRelease(id, { by: "owner" })).rejects.toThrow("interrupted")
+    sql.all("DROP TRIGGER interrupt")
+    hub.configureJudge(POLICY)
+    expect(hub.holdShow(id).state).toBe("releasing")
+    expect(delivered()).toEqual([])
+    const restarted = start()
+    expect(restarted.holdShow(id).state).toBe("held")
+    await restarted.holdRelease(id, { by: "admin" })
+    expect(delivered()).toEqual(["review 0"])
+  })
+
+  test("a legacy claim with unknown delivery cannot be retried and loses its body at expiry", async () => {
+    const { start, ids, sql, clock, delivered } = await waiting()
+    const id = ids[0]!
+    sql.all("ALTER TABLE judge_holds RENAME TO original")
+    sql.all(
+      `CREATE TABLE judge_holds AS SELECT id, from_ep, params, origin, verdict, created_at, expires_at, 'releasing' AS state, by, resolved_at FROM original`,
+    )
+    const restarted = start()
+    restarted.configureJudge(POLICY)
+    await expect(restarted.holdRelease(id, { by: "owner" })).rejects.toMatchObject({ code: "not_found" })
+    expect(delivered()).toEqual([])
+    clock.now += 8 * 86_400_000
+    await restarted.alarm(async () => true)
+    expect(restarted.holdShow(id).body).toBeUndefined()
+  })
+
+  test("a claim that expires before the send transaction cannot deliver", async () => {
+    const { hub, ids, sql, delivered } = await waiting()
+    const id = ids[0]!
+    sql.all("CREATE TRIGGER expire AFTER UPDATE ON judge_holds WHEN NEW.state = 'releasing' BEGIN UPDATE judge_holds SET expires_at = 0 WHERE id = NEW.id; END")
+    await expect(hub.holdRelease(id, { by: "owner" })).rejects.toMatchObject({ code: "not_found" })
+    expect(delivered()).toEqual([])
+    await hub.alarm(async () => true)
+    expect(hub.holdShow(id).state).toBe("expired")
+  })
+
+  test("rebuilding the judge while a released publish waits on contacts excludes another reviewer", async () => {
+    const { hub, recipient, id, contact, lookups } = await heldPublish()
+    const pending = hub.holdRelease(id, { by: "owner" })
+    expect(lookups()).toBe(1)
+    hub.configureJudge(POLICY)
+    try {
+      await expect(hub.holdRelease(id, { by: "admin" })).rejects.toMatchObject({ code: "not_found" })
+      expect(hub.holdShow(id)).toMatchObject({ state: "released", by: "owner" })
+    } finally {
+      contact.resolve(null)
+      await pending
+    }
+    expect(lookups()).toBe(1)
+    expect(recipient.pushes("deliver")).toHaveLength(1)
+  })
+
+  test("a failed publish decision rolls back the topic and never starts contact delivery", async () => {
+    const { hub, recipient, id, sql, contact, lookups } = await heldPublish()
+    contact.resolve(null)
+    sql.all("CREATE TRIGGER reject_release BEFORE UPDATE ON judge_holds WHEN NEW.state = 'released' BEGIN SELECT RAISE(ABORT, 'no decision'); END")
+    await expect(hub.holdRelease(id, { by: "owner" })).rejects.toThrow("no decision")
+    expect(lookups()).toBe(0)
+    expect(recipient.pushes("deliver")).toEqual([])
+    expect(sql.all("SELECT seq FROM topics WHERE name = 'updates'")).toEqual([{ seq: 0 }])
+    expect(sql.all("SELECT cursor FROM topic_xsubs")).toEqual([{ cursor: 0 }])
+    expect(hub.holdShow(id).state).toBe("held")
+    sql.all("DROP TRIGGER reject_release")
+    await hub.holdRelease(id, { by: "admin" })
+    expect(lookups()).toBe(1)
+    expect(recipient.pushes("deliver")).toHaveLength(1)
   })
 
   test("a pass delivers, a hold waits until released, and a refused hold is never delivered", async () => {

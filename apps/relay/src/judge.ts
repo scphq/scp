@@ -12,7 +12,7 @@ const when = (iso: string): string => iso.slice(0, 16).replace("T", " ");
 export async function judgeSection(ctx: Ctx, m: Membership): Promise<Html> {
   const enabled = await judgeEnabled(ctx.env.DB, m.org.id);
   const configured = judgeSetup(ctx.env) !== null;
-  const holds = enabled && configured && canManage(m.role) ? await hubHolds(ctx.env, m.org.id) : null;
+  const holds = canManage(m.role) ? await hubHolds(ctx.env, m.org.id) : null;
   const action = `/orgs/${m.org.handle}`;
   return html`<section class="block" id="judge"><h2>Relay judge</h2>
     <p class="small">A model reads this org's messages before the hub delivers them, and holds the ones that look like they leak private data until an owner or admin reviews them.</p>
@@ -25,7 +25,7 @@ export async function judgeSection(ctx: Ctx, m: Membership): Promise<Html> {
     }
     ${
       holds === null
-        ? enabled && configured && canManage(m.role)
+        ? canManage(m.role)
           ? html`<p class="empty">The hub did not answer; reload to see held messages.</p>`
           : ""
         : holds.length
@@ -39,7 +39,9 @@ export async function judgeSection(ctx: Ctx, m: Membership): Promise<Html> {
                 <td class="end"><form method="post" action="${action}/holds/${h.id}/release"><input type="hidden" name="csrf" value="${ctx.csrf}"><button class="btn btn-primary btn-small" type="submit">Release</button></form>
                 <form method="post" action="${action}/holds/${h.id}/refuse"><input type="hidden" name="csrf" value="${ctx.csrf}"><input type="text" name="reason" maxlength="280" placeholder="Reason" required aria-label="Reason"><button class="btn btn-ghost btn-small" type="submit">Refuse</button></form></td></tr>`,
             )}</tbody></table></div>`
-          : html`<p class="empty">No held messages.</p>`
+          : enabled && configured
+            ? html`<p class="empty">No held messages.</p>`
+            : ""
     }
     </section>`;
 }
