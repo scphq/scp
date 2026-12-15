@@ -336,6 +336,10 @@ impl Database {
                     "0009_pair_tree",
                     include_str!("../migrations/sqlite/0009_pair_tree.sql"),
                 ),
+                (
+                    "0010_claim_member",
+                    include_str!("../migrations/sqlite/0010_claim_member.sql"),
+                ),
             ],
             Self::Postgres(_) => [
                 (
@@ -373,6 +377,10 @@ impl Database {
                 (
                     "0009_pair_tree",
                     include_str!("../migrations/postgres/0009_pair_tree.sql"),
+                ),
+                (
+                    "0010_claim_member",
+                    include_str!("../migrations/postgres/0010_claim_member.sql"),
                 ),
             ],
         };
@@ -511,7 +519,57 @@ impl Transaction {
             .map(|d| seqs.get(&d.endpoint).copied().ok_or(StoreError::NotFound))
             .collect()
     }
-    async fn hub_write(&mut self, a: &str, changes: HubWrite) -> Result<()> {
+    async fn adopt_claim(
+        &mut self,
+        a: &str,
+        endpoint: &str,
+        token: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        let rows = self
+            .rows(
+                "SELECT e.token_hash,e.claim_member,m.actor_id FROM endpoints e
+                 LEFT JOIN machines m ON m.account_id=e.account_id AND m.name=e.machine AND m.kind='bridge'
+                 WHERE e.account_id=$1 AND e.id=$2",
+                args![a, endpoint],
+            )
+            .await?;
+        let row = rows.first().ok_or(StoreError::Conflict)?;
+        if row.optional_text("token_hash")?.as_deref() != token {
+            return Err(StoreError::Conflict);
+        }
+        if !claim_changed(
+            row.optional_text("claim_member")?.as_deref(),
+            row.optional_text("actor_id")?.as_deref(),
+        ) {
+            return Ok(());
+        }
+        let tag = match self {
+            Self::Sqlite(_) => "json_extract(m.envelope,'$.obj')",
+            Self::Postgres(_) => r"replace(m.envelope, E'\\u0000', E'\\u0001')::json->>'obj'",
+        };
+        let deliveries = self
+            .execute(
+                &format!(
+                    "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND EXISTS (
+                       SELECT 1 FROM messages m WHERE m.account_id=deliveries.account_id
+                       AND m.id=deliveries.message_id AND {tag} IS NOT NULL)"
+                ),
+                args![a, endpoint],
+            )
+            .await?;
+        if deliveries > 0 {
+            let detail = serde_json::json!({"deliveries":deliveries,"reason":"adoption"});
+            self.execute(
+                "INSERT INTO audit(account_id,at,kind,endpoint,reference,detail)
+                 VALUES($1,$2,'objectives_mail_dropped',$3,NULL,$4)",
+                args![a, now, endpoint, &json(&detail)?],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    async fn hub_write(&mut self, a: &str, mut changes: HubWrite) -> Result<()> {
         for (name, token) in &changes.require_machines {
             let bound = match token {
                 Some(token) => {
@@ -654,15 +712,6 @@ impl Transaction {
                 .await?;
             }
         }
-        for endpoint in changes.clear_inboxes {
-            let ids = self.texts("SELECT DISTINCT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2", args![a, &endpoint], "id").await?;
-            self.execute(
-                "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2",
-                args![a, &endpoint],
-            )
-            .await?;
-            self.drop_orphans(a, &ids).await?;
-        }
         for endpoint in changes.drop_xinbox {
             self.execute(
                 "DELETE FROM xinbox WHERE account_id=$1 AND endpoint=$2",
@@ -729,6 +778,22 @@ impl Transaction {
         for v in changes.tombstones {
             self.execute("INSERT INTO machine_tombstones(account_id,name,at,payload,actor_id,user_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id,name) DO UPDATE SET at=excluded.at,payload=excluded.payload,actor_id=excluded.actor_id,user_id=excluded.user_id",args![a,&v.name,v.at,&json(&v)?,&v.actor_id,&v.user_id]).await?;
         }
+        for (endpoint, token, now) in changes.adopt_claims {
+            self.adopt_claim(a, &endpoint, token.as_deref(), now)
+                .await?;
+            if token.is_some() {
+                changes.renew_deliveries.push((endpoint, now));
+            }
+        }
+        for endpoint in changes.clear_inboxes {
+            let ids = self.texts("SELECT DISTINCT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2", args![a, &endpoint], "id").await?;
+            self.execute(
+                "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2",
+                args![a, &endpoint],
+            )
+            .await?;
+            self.drop_orphans(a, &ids).await?;
+        }
         // Free names before upserts so a transaction can swap them.
         for e in &changes.endpoints {
             self.execute(
@@ -740,6 +805,18 @@ impl Transaction {
         for e in changes.endpoints {
             valid(&e.fields)?;
             self.execute("INSERT INTO endpoints(account_id,id,machine,handle,kind,token_hash,created_at,last_seen,payload,fields) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(account_id,id) DO UPDATE SET machine=excluded.machine,handle=excluded.handle,kind=excluded.kind,token_hash=excluded.token_hash,created_at=excluded.created_at,last_seen=excluded.last_seen,payload=excluded.payload,fields=excluded.fields",args![a,&e.id,&e.machine,&e.handle,&e.kind,&e.token_hash,e.created_at,e.last_seen,&json(&e)?,&e.fields]).await?;
+        }
+        for (endpoint, member) in changes.claim_members {
+            if self
+                .execute(
+                    "UPDATE endpoints SET claim_member=$1 WHERE account_id=$2 AND id=$3",
+                    args![&member, a, &endpoint],
+                )
+                .await?
+                == 0
+            {
+                return Err(StoreError::NotFound);
+            }
         }
         for d in changes.deliveries {
             valid(&d.state)?;
@@ -1675,6 +1752,17 @@ impl<T: Backend> RelayStore for T {
         valid(&e.fields)?;
         self.db().execute("INSERT INTO endpoints(account_id,id,machine,handle,kind,token_hash,created_at,last_seen,payload,fields) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(account_id,id) DO UPDATE SET machine=excluded.machine,handle=excluded.handle,kind=excluded.kind,token_hash=excluded.token_hash,created_at=excluded.created_at,last_seen=excluded.last_seen,payload=excluded.payload,fields=excluded.fields",args![a,&e.id,&e.machine,&e.handle,&e.kind,&e.token_hash,e.created_at,e.last_seen,&json(&e)?,&e.fields]).await?;
         Ok(())
+    }
+    async fn claim_member(&self, a: &str, endpoint: &str) -> Result<Option<String>> {
+        self.db()
+            .rows(
+                "SELECT claim_member FROM endpoints WHERE account_id=$1 AND id=$2",
+                args![a, endpoint],
+            )
+            .await?
+            .first()
+            .ok_or(StoreError::NotFound)?
+            .optional_text("claim_member")
     }
     async fn endpoints(&self, a: &str, m: Option<&str>) -> Result<Vec<Endpoint>> {
         match m {Some(m)=>self.db().all("SELECT payload FROM endpoints WHERE account_id=$1 AND machine=$2 ORDER BY machine,handle,id",args![a,m]).await,None=>self.db().all("SELECT payload FROM endpoints WHERE account_id=$1 ORDER BY machine,handle,id",args![a]).await}

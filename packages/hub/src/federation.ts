@@ -566,13 +566,25 @@ export class FederatedCore extends RelayCore {
     this.changed(ids, before)
   }
 
-  private dropObjectiveMail(ids: string[]): void {
+  private dropObjectiveMail(ids: string[], adopting?: string): void {
     if (!ids.length) return
-    this.sql.all(
-      `DELETE FROM deliveries WHERE endpoint IN (SELECT value FROM json_each(?))
-      AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL)`,
+    const drop = `DELETE FROM deliveries WHERE endpoint IN (SELECT value FROM json_each(?))
+      AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL)`
+    if (!adopting) {
+      this.sql.all(drop, JSON.stringify(ids))
+      return
+    }
+    // A released claim still records its controller even though its token is gone.
+    const dropped = this.sql.all<{ endpoint: string }>(
+      `${drop} AND NOT EXISTS (
+        SELECT 1 FROM endpoints WHERE id = deliveries.endpoint AND auth = 'account' AND obj_controller = ?
+      ) RETURNING endpoint`,
       JSON.stringify(ids),
+      this.binder(adopting),
     )
+    const counts = new Map<string, number>()
+    for (const { endpoint } of dropped) counts.set(endpoint, (counts.get(endpoint) ?? 0) + 1)
+    for (const [endpoint, deliveries] of counts) this.audit("objectives_mail_dropped", endpoint, null, { deliveries, reason: "adoption" })
   }
 
   private changeMembers(updates: MemberRow[]): void {
@@ -1553,12 +1565,15 @@ export class FederatedCore extends RelayCore {
         ).length
         if (added) this.checkCap(added)
         const renames = this.renames(machine, parsed)
+        const leaving = new Set([...renames.values()].map((row) => row.remote))
+        const beforeMove = (view: ParsedView) => {
+          const remote = `${machine}/${view.handle}`
+          return renames.get(view.handle) ?? (leaving.has(remote) ? undefined : this.byRemote(remote))
+        }
         if (options.chatSources) {
-          const leaving = new Set([...renames.values()].map((row) => row.remote))
           for (const view of all) {
             if (!view.chatSource || view.scope.incarnation !== undefined) continue
-            const remote = `${machine}/${view.handle}`
-            const before = renames.get(view.handle) ?? (leaving.has(remote) ? undefined : this.byRemote(remote))
+            const before = beforeMove(view)
             if (!before?.incarnation || before.incarnation.indexOf(".") < 1) throw new RelayError("invalid_params", "missing chat source holder")
           }
         }
@@ -1569,11 +1584,11 @@ export class FederatedCore extends RelayCore {
         }
         if (this.objHub) {
           const ids = parsed.flatMap((view) => {
-            const row = this.byRemote(`${machine}/${view.handle}`)
+            const row = beforeMove(view)
             return row && auth && row.auth !== auth && row.token_hash === null && row.kind === "agent" ? [row.id] : []
           })
           previous = this.changing(ids)
-          this.dropObjectiveMail(ids)
+          this.dropObjectiveMail(ids, auth === "account+bridge" ? machine : undefined)
           if (affected.size) previous.push(...this.objDescendants([...affected]))
         }
         for (const { row } of moves) this.sql.all(`UPDATE endpoints SET remote = NULL WHERE id = ?`, row.id)
@@ -2063,13 +2078,13 @@ export class FederatedCore extends RelayCore {
             .map((r) => r.id)
         : []
       const prior = this.changing(ids)
+      this.dropObjectiveMail(ids, machine)
       const rows = this.sql.all<{ id: string }>(
         `UPDATE endpoints SET token_hash = NULL, depth = CASE WHEN parent_ep IS NULL THEN COALESCE(depth, 0) ELSE depth END
          WHERE remote >= ? AND remote < ? AND token_hash IS NOT NULL AND connections = 0 ${endpoint ? "AND id = ?" : ""} RETURNING id`,
         ...[...prefixRange(`${machine}/`), ...(endpoint ? [endpoint] : [])],
       )
       this.changed(ids, prior)
-      this.dropObjectiveMail(ids)
       const adopted: { seq: number; endpoint: string }[] = []
       for (const { id } of rows) {
         const unread = this.sql.all<{ seq: number; message_id: string; expires_at: number }>(
