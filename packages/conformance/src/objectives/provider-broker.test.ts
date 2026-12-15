@@ -836,8 +836,8 @@ test("a provider ask returns with its registration queued while a grant blocks t
   expect(calls).toEqual(["obj_grant_map", "obj_ask_sent"]);
 });
 
-test("a provider ask release prevents a late held failure from queuing a stale report", async () => {
-  const { ask, release, provider, jobs } = await providerAsk(true);
+test.each(["origin", "side record"])("a provider ask release prevents a late held failure from queuing a stale report (tag in %s)", async (tag) => {
+  const { ask, release, provider, jobs, db } = await providerAsk(true);
   const paused = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
   cleanups.push(resume.resolve);
@@ -849,6 +849,7 @@ test("a provider ask release prevents a late held failure from queuing a stale r
   };
   const asking = ask();
   await paused.promise;
+  if (tag === "side record") db.exec("UPDATE judge_holds SET origin = json_remove(origin, '$.obj', '$.objectives')");
   const sent = await release();
   resume.resolve();
   expect((await asking).held).toBe(true);
@@ -890,6 +891,28 @@ test("a provider ask release drops the pending held report for just that comment
   };
   await release();
   expect(pending).toEqual([{ comment: "other" }]);
+});
+
+test("releasing an ask tagged only in the hold side record drops its queued held report", async () => {
+  const s = await providerAsk(true);
+  s.provider.failHostCalls = true;
+  const result = await s.ask();
+  s.provider.failHostCalls = false;
+  expect(result.held).toBe(true);
+  const errors = () => s.db.query("SELECT json_extract(payload, '$.error') AS error FROM obj_host_jobs WHERE kind='obj_ask_sent'").all();
+  expect(errors()).toEqual([{ error: "held" }]);
+  s.db.exec("UPDATE judge_holds SET origin = json_remove(origin, '$.obj', '$.objectives')");
+  const reports: unknown[] = [];
+  s.provider.barriers.before = ({ method, params }) => {
+    if (method === "obj_ask_sent") reports.push(params);
+  };
+  const sent = await s.release();
+  const pending = errors();
+  s.db.exec("UPDATE obj_host_jobs SET next_at = 0 WHERE kind='obj_ask_sent'");
+  s.core.send(s.lead.id, { to: "local/", kind: "reply", reply_to: sent.id, body: "B" });
+  await s.linked(result.ask.id);
+  expect(reports).toEqual([{ comment: result.ask.id, message: sent.id, to: s.lead.id }]);
+  expect(pending).toEqual([]);
 });
 
 for (const providerOps of [false, true]) {
