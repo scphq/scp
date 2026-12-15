@@ -1,0 +1,1 @@
+{ "telegram": { "command": ["swarm", "notify-telegram"], "after_s": 30 } }

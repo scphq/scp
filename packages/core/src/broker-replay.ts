@@ -4,6 +4,7 @@ import { brokerStopping, RelayError, stripControl } from "./protocol"
 const READS = new Set([
   "agents",
   "cloud_status",
+  "decisions",
   "hold_show",
   "holds",
   "list",

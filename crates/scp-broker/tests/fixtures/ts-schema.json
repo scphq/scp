@@ -139,6 +139,12 @@
   },
   {
     "type": "index",
+    "name": "messages_open_decisions",
+    "tbl_name": "messages",
+    "sql": "CREATE INDEX messages_open_decisions ON messages (id) WHERE decision IS NOT NULL AND answered_at IS NULL"
+  },
+  {
+    "type": "index",
     "name": "messages_reply_to",
     "tbl_name": "messages",
     "sql": "CREATE INDEX messages_reply_to ON messages (reply_to)"
@@ -451,6 +457,12 @@
   },
   {
     "type": "index",
+    "name": "sqlite_autoindex_decision_notices_1",
+    "tbl_name": "decision_notices",
+    "sql": null
+  },
+  {
+    "type": "index",
     "name": "sqlite_autoindex_endpoints_1",
     "tbl_name": "endpoints",
     "sql": null
@@ -757,6 +769,12 @@
   },
   {
     "type": "table",
+    "name": "decision_notices",
+    "tbl_name": "decision_notices",
+    "sql": "CREATE TABLE decision_notices (message_id TEXT NOT NULL, notifier TEXT NOT NULL, notified_at INTEGER, tried_at INTEGER, fails INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (message_id, notifier))"
+  },
+  {
+    "type": "table",
     "name": "deliveries",
     "tbl_name": "deliveries",
     "sql": "CREATE TABLE deliveries (\n    seq INTEGER PRIMARY KEY AUTOINCREMENT,\n    message_id TEXT NOT NULL,\n    endpoint TEXT NOT NULL,\n    acked_at INTEGER,\n    expires_at INTEGER NOT NULL,\n    offered_until INTEGER,\n    offered_hold TEXT,\n    injected_at INTEGER,\n    nudged_at INTEGER,\n    deferred_at INTEGER,\n    deferred_ack INTEGER\n  , restated_at INTEGER)"
@@ -795,7 +813,7 @@
     "type": "table",
     "name": "messages",
     "tbl_name": "messages",
-    "sql": "CREATE TABLE messages (\n    id TEXT PRIMARY KEY,\n    thread TEXT NOT NULL,\n    reply_to TEXT,\n    kind TEXT NOT NULL,\n    from_ep TEXT NOT NULL,\n    to_addr TEXT NOT NULL,\n    body TEXT NOT NULL,\n    mime TEXT NOT NULL,\n    data_class TEXT NOT NULL,\n    attachments TEXT NOT NULL,\n    hop INTEGER NOT NULL,\n    created_at INTEGER NOT NULL,\n    expires_at INTEGER NOT NULL,\n    sender_tty INTEGER,\n    require_reply INTEGER\n  , link_parent TEXT, via TEXT, topic_seq INTEGER, obj TEXT)"
+    "sql": "CREATE TABLE messages (\n    id TEXT PRIMARY KEY,\n    thread TEXT NOT NULL,\n    reply_to TEXT,\n    kind TEXT NOT NULL,\n    from_ep TEXT NOT NULL,\n    to_addr TEXT NOT NULL,\n    body TEXT NOT NULL,\n    mime TEXT NOT NULL,\n    data_class TEXT NOT NULL,\n    attachments TEXT NOT NULL,\n    hop INTEGER NOT NULL,\n    created_at INTEGER NOT NULL,\n    expires_at INTEGER NOT NULL,\n    sender_tty INTEGER,\n    require_reply INTEGER\n  , link_parent TEXT, via TEXT, topic_seq INTEGER, obj TEXT, decision TEXT, choice TEXT, answered_at INTEGER)"
   },
   {
     "type": "table",

@@ -146,6 +146,7 @@ const MIGRATION: &[&str] = &[
     r#"CREATE INDEX IF NOT EXISTS topic_subs_endpoint ON topic_subs (endpoint)"#,
     r#"CREATE TABLE IF NOT EXISTS topic_retained (topic TEXT NOT NULL, seq INTEGER NOT NULL, message_id TEXT NOT NULL, PRIMARY KEY (topic, seq))"#,
     r#"CREATE INDEX IF NOT EXISTS topic_retained_message ON topic_retained (message_id)"#,
+    r#"CREATE TABLE IF NOT EXISTS decision_notices (message_id TEXT NOT NULL, notifier TEXT NOT NULL, notified_at INTEGER, tried_at INTEGER, fails INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (message_id, notifier))"#,
     r#"CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT, 'audit is append-only'); END"#,
     AUDIT_NO_DELETE,
 ];
@@ -349,10 +350,19 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
             ("via", "TEXT"),
             ("topic_seq", "INTEGER"),
             ("obj", "TEXT"),
+            ("decision", "TEXT"),
+            ("choice", "TEXT"),
+            ("answered_at", "INTEGER"),
         ],
         &columns(store, "messages").await?,
     )
     .await?;
+    store
+        .all(
+            "CREATE INDEX IF NOT EXISTS messages_open_decisions ON messages (id) WHERE decision IS NOT NULL AND answered_at IS NULL",
+            &[],
+        )
+        .await?;
     migrate_objectives(store).await?;
     let endpoints = columns(store, "endpoints").await?;
     add_columns(

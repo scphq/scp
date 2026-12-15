@@ -82,7 +82,7 @@ function setup(reviews = true) {
   }
 
   const tables = () => db.query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'judge_%'`).all()
-  return { hub, connect, ok, bridge, tables, sql, judgeLogs }
+  return { hub, connect, ok, bridge, tables, db, sql, judgeLogs }
 }
 
 function code(fn: () => unknown): string | undefined {
@@ -237,5 +237,21 @@ describe("hub judge", () => {
     expect(hub.holds()[0]!.to).toEqual(["ada/ci/helper"])
     await hub.holdRelease(asked.held.hold_id, { by: "owner@example.com" })
     expect((await ok(helper, "inbox")).messages.map((m: any) => [m.kind, m.body.text])).toEqual([["request", "the roadmap?"]])
+  })
+
+  test("a hold of a client's send or a bridge's forward never stores a decision or a choice", async () => {
+    const { hub, connect, ok, bridge, db } = setup()
+    const fake = new FakeJudgeClient([answer("hold"), answer("hold")])
+    hub.configureJudge(POLICY, { env: { JUDGE_API_KEY: "k" }, client: () => fake })
+    const laptop = await bridge("laptop", "impl")
+    await bridge("desk", "review")
+    const client = connect()
+    await ok(client, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "cli" } })
+    const raw = { decision: { title: "Pick", options: [{ id: "x", label: "X" }] }, choice: "x" }
+    const sent = await ok(client, "send", { to: "desk/review", body: "client", ...raw })
+    const forwarded = await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "bridge", ...raw } })
+    const stored = db.query("SELECT id, params FROM judge_holds ORDER BY created_at, id").all() as { id: string; params: string }[]
+    expect(stored.map((row) => row.id).sort()).toEqual([sent.held.hold_id, forwarded.held.hold_id].sort())
+    for (const row of stored) expect(Object.keys(JSON.parse(row.params)).sort()).toEqual(["body", "client_id", "to"])
   })
 })

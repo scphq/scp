@@ -126,10 +126,10 @@ Keyword limits: map keys are constrained in descriptions only (there is no `prop
 
 ## agy-tools.json
 
-`options` maps each preset name to an ordered list of relay tools. `active` selects `B+status`, the 13 messaging tools
+`options` maps each preset name to an ordered list of relay tools. `active` selects `B+status`, the 14 messaging tools
 in `B` plus `relay_status` for read receipts. TypeScript (`packages/cli/src/setup.ts`) and Rust
 (`crates/scp-cli/src/spawn/text.rs`) embed the file at build time. Setup and the headless launch checks use the
-same 14 tools. When switching presets, regenerate the setup and spawn goldens and update the agy permissions docs.
+same 15 tools. When switching presets, regenerate the setup and spawn goldens and update the agy permissions docs.
 
 ## setup-manifest
 
@@ -166,6 +166,25 @@ same 14 tools. When switching presets, regenerate the setup and spawn goldens an
 - Reader: the broker (TypeScript `parseWakers`, Rust `parse_wakers`), again whenever its mtime or size changes. A malformed file configures
   no waker, logged; the built-in wakers (`spawn`, `codex-queue`, `claude-bg`) stay unless the file names their provider.
 - Invariants: providers `^[a-z0-9][a-z0-9-]{0,31}$`; `command` nonempty words; `timeout_s` whole seconds 1 to 3600, null or absent 60.
+
+## notifiers
+
+- Path: policy directory `notifiers.json`. User written; no variable moves it.
+- Reader: the native broker (`parse_notifiers`), again whenever its mtime or size changes. A malformed file configures no notifier,
+  logged. No TypeScript reader.
+- Invariants: names `^[a-z0-9][a-z0-9-]{0,31}$`; `command` nonempty words, required but for `telegram`, whose entry without one (or with
+  null) is the built-in `notify-telegram`; `after_s` whole seconds 60 to 86400, null or absent 300; `timeout_s` whole seconds 1 to 300,
+  null or absent 60.
+
+## telegram
+
+- Path: config directory `telegram.json`. User written, mode 0600.
+- Reader: `swarm notify-telegram`, natively only, opening it once with `O_NOFOLLOW | O_NONBLOCK` and refusing it, with a message, unless it
+  is a regular file owned by the effective uid with no access for group or others; it then reads that same descriptor.
+- Invariants: values taken as written. `bot_token` `<digits>:<secret>`; `chat_id` an integer, a string of up to 20 digits with an
+  optional leading `-`, or `@` and 1 to 32 letters, digits and `_`; `details` true, false or null (false); `api_url` https, or http to
+  localhost. `SCP_TELEGRAM_BOT_TOKEN`, `SCP_TELEGRAM_CHAT_ID` and `SCP_TELEGRAM_API_URL` win over `bot_token`, `chat_id` and `api_url`;
+  the file is read whenever it exists.
 
 ## hold-ref
 

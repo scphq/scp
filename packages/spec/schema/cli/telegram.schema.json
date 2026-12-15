@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "telegram",
+  "title": "The Telegram bot swarm notify-telegram posts with",
+  "description": "$XDG_CONFIG_HOME/scp/telegram.json (else ~/.config/scp/telegram.json), a regular file of its user with mode 0600. bot_token and chat_id are needed unless SCP_TELEGRAM_BOT_TOKEN and SCP_TELEGRAM_CHAT_ID give them; other fields are ignored",
+  "type": "object",
+  "properties": {
+    "bot_token": {
+      "description": "as BotFather gives it",
+      "type": "string",
+      "pattern": "^[0-9]+:[A-Za-z0-9_-]+$"
+    },
+    "chat_id": {
+      "description": "an integer chat id, as a number or a string, or @ and a channel's name",
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "string",
+          "pattern": "^(-?[0-9]{1,20}|@[A-Za-z0-9_]{1,32})$"
+        }
+      ]
+    },
+    "details": {
+      "description": "true adds who asks, the title and the options; by default the message carries no text an agent wrote",
+      "type": ["boolean", "null"]
+    },
+    "api_url": {
+      "description": "the Bot API's origin in place of https://api.telegram.org: https, or http to localhost",
+      "type": "string",
+      "pattern": "^(https://|http://(localhost|127\\.0\\.0\\.1|\\[::1\\])([:/]|$))"
+    }
+  }
+}

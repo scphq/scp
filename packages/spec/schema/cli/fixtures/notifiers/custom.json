@@ -1,0 +1,4 @@
+{
+  "pager": { "command": ["/opt/scp/bin/page-me", "--quiet"], "after_s": 600, "timeout_s": 120 },
+  "telegram": { "command": ["/usr/local/bin/swarm", "notify-telegram"], "after_s": null, "timeout_s": null, "note": "ignored" }
+}

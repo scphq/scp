@@ -116,6 +116,7 @@ impl Broker {
         if let Some(cli) = &cli {
             core.wakers
                 .set_builtin(crate::wake::Wakers::builtin_for(cli));
+            core.notifiers.set_cli(cli);
         }
         let task = cli
             .or_else(|| crate::launch::path_cli(&options.env))
@@ -281,8 +282,8 @@ impl Broker {
     }
 }
 
-/// The broker's timed passes: due wakes, the judge sweep and retention. They take the core lock off the accept loop, so a busy core
-/// never keeps a connection waiting in the listen backlog.
+/// The broker's timed passes: due wakes and notifiers, the judge sweep and retention. They take the core lock off the accept loop, so a
+/// busy core never keeps a connection waiting in the listen backlog.
 async fn chores(core: SharedCore, mut stopping: watch::Receiver<bool>) {
     let mut sweeper = tokio::time::interval(SWEEP_INTERVAL);
     sweeper.tick().await;
@@ -299,14 +300,17 @@ async fn chores(core: SharedCore, mut stopping: watch::Receiver<bool>) {
                 }
             },
             _ = presence.tick() => {
-                let core = core.lock().await;
-                if let Err(error) = core.store.flush().await {
-                    tracing::error!(%error, "touch write failed");
+                {
+                    let core = core.lock().await;
+                    if let Err(error) = core.store.flush().await {
+                        tracing::error!(%error, "touch write failed");
+                    }
+                    match core.wakeable().await {
+                        Ok(ids) => for id in ids { core.wakers.kick(&id); },
+                        Err(error) => tracing::error!(%error, "wake pass failed"),
+                    }
                 }
-                match core.wakeable().await {
-                    Ok(ids) => for id in ids { core.wakers.kick(&id); },
-                    Err(error) => tracing::error!(%error, "wake pass failed"),
-                }
+                crate::notify::pass(&core, 0).await;
             },
             _ = judge.tick() => {
                 if let Err(error) = core.lock().await.judge_sweep().await {
@@ -394,8 +398,8 @@ pub struct Request {
     pub params: Map<String, Value>,
 }
 
-/// a line whose unpaired surrogate escapes, which JSON allows and serde refuses, read as U+0000, so the objectives engine refuses the
-/// string as invalid_params; pairs are kept
+/// a line whose unpaired surrogate escapes, which JSON allows and serde refuses, read as U+0000, so the objectives engine or a send's
+/// decision or choice refuses the string as invalid_params; pairs are kept
 fn mend_surrogates(line: &str) -> Option<String> {
     let hex = |at: usize| {
         line.get(at..at + 6)
@@ -467,7 +471,15 @@ pub fn parse_request(line: &str) -> Result<Request, Value> {
     let parsed = serde_json::from_str::<Value>(line).or_else(|error| {
         mend_surrogates(line)
             .and_then(|mended| serde_json::from_str::<Value>(&mended).ok())
-            .filter(|v| v["method"].as_str().is_some_and(|m| m.starts_with("obj_")))
+            .filter(|v| {
+                v["method"].as_str().is_some_and(|m| {
+                    m.starts_with("obj_")
+                        || (matches!(m, "send" | "ask")
+                            && ["decision", "choice"]
+                                .iter()
+                                .any(|k| v["params"].get(k).is_some_and(|v| !v.is_null())))
+                })
+            })
             .ok_or(error)
     });
     let value: Value = parsed.map_err(|error| unparsable(line, &error))?;

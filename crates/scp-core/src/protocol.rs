@@ -124,7 +124,7 @@ pub struct ScopeCap {
 }
 
 pub const CAPABILITIES: [&str; 4] = ["inbox.wait", "ask", "scopes", "groups"];
-pub const BROKER_CAPABILITIES: [&str; 8] = [
+pub const BROKER_CAPABILITIES: [&str; 9] = [
     "inbox.wait",
     "ask",
     "scopes",
@@ -133,6 +133,7 @@ pub const BROKER_CAPABILITIES: [&str; 8] = [
     "judge",
     "holds",
     "topics",
+    "decisions",
 ];
 
 macro_rules! limits {
@@ -826,6 +827,7 @@ pub struct StopNudge {
     pub unread: bool,
 }
 
+/// Like `via` and `obj`, a decision's `decision` and `choice` (SPEC 7.14) are not typed here: the broker handles them as JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1030,6 +1032,7 @@ pub struct EventParams {
     pub stop_hook_active: bool,
 }
 
+/// A plain send: one carrying a decision or a choice (SPEC 7.14), which may lack `body`, is handled as JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SendParams {
     pub to: SendTo,

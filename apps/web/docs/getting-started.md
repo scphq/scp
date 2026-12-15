@@ -20,7 +20,7 @@ swarm cloud status
 
 `swarm up` logs in if needed, links this machine's broker to the org hub and applies the setup plan. It then prints the wake-enabled launch command for each installed harness.
 
-For agy, setup pre-approves [14 relay tools](/docs/harnesses#agy-permissions), including `relay_status` for read receipts. If an upgrade leaves rules pending removal, each `swarm up` keeps all agy rules and lists pending removals on stderr. Run `swarm setup --write` to remove them. It names each rule it removes and keeps your own rules.
+For agy, setup pre-approves [15 relay tools](/docs/harnesses#agy-permissions), including `relay_status` for read receipts. If an upgrade leaves rules pending removal, each `swarm up` keeps all agy rules and lists pending removals on stderr. Run `swarm setup --write` to remove them. It names each rule it removes and keeps your own rules.
 
 The login opens the relay's device page in your browser and prints a code. Check that the page shows the same code and approve it. The credential goes in `~/.config/scp/credentials.json`. Run `swarm up` before you start any agent session. A broker that was already running stays local-only until it exits.
 

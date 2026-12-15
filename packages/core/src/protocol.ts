@@ -5,7 +5,7 @@ export const CLI_NAME = "swarm"
 
 export const CAPABILITIES = ["inbox.wait", "ask", "scopes", "groups"] as const
 /** the local broker serves the peek, judge and hold review methods the hosted hub does not */
-export const BROKER_CAPABILITIES = [...CAPABILITIES, "peek", "judge", "holds", "topics"] as const
+export const BROKER_CAPABILITIES = [...CAPABILITIES, "peek", "judge", "holds", "topics", "decisions"] as const
 
 export const LIMITS = {
   bodyBytes: 64 * 1024,
@@ -425,13 +425,16 @@ const FREE_TEXT = new Set([
 ])
 const legacyAddress = (text: string): string => (RENDERED_LOCAL.test(text) ? `me/${text.slice(6)}` : text)
 
-/** `value` as a connection without {@link LOCAL_ADDRESSES} reads it: every local address `local/<handle>` and `local/`, as a value or a key, as `me/`; free text and ids untouched */
+/** `value` as a connection without {@link LOCAL_ADDRESSES} reads it: every local address `local/<handle>` and `local/`, as a value or a key, as `me/`; free text, ids and a decision untouched */
 export function legacyAddresses(value: unknown): unknown {
   if (typeof value === "string") return legacyAddress(value)
   if (Array.isArray(value)) return value.map(legacyAddresses)
   if (typeof value !== "object" || value === null) return value
   return Object.fromEntries(
-    Object.entries(value).map(([key, member]) => [legacyAddress(key), typeof member === "string" && FREE_TEXT.has(key) ? member : legacyAddresses(member)]),
+    Object.entries(value).map(([key, member]) => [
+      legacyAddress(key),
+      (typeof member === "string" && FREE_TEXT.has(key)) || key === "decision" ? member : legacyAddresses(member),
+    ]),
   )
 }
 
@@ -756,6 +759,28 @@ export interface Envelope {
   via?: string
   /** an objectives event this message tells of: its space, item, the space's event seq and the event type; a side chat's turn also names its chat */
   obj?: { space: string; item: string; seq: number; type: string; chat?: string }
+  /** on a request to the local human: the options it asks the human to choose from */
+  decision?: Decision
+  /** on a reply to a decision: the id of the option it picks */
+  choice?: string
+}
+
+/** what a decision asks (SPEC 7.14), as the broker stores it: `type` defaults to `choice` and nothing interprets it */
+export interface Decision {
+  type: string
+  title: string
+  context?: string
+  options: { id: string; label: string; effect?: string; recommended?: true }[]
+  refs?: string[]
+}
+
+/** a decision as a sender writes it: `type` optional, `null` as absent; the broker cleans it into a {@link Decision} */
+export interface DecisionInput {
+  type?: string | null
+  title: string
+  context?: string | null
+  options: { id: string; label: string; effect?: string | null; recommended?: boolean | null }[]
+  refs?: string[] | null
 }
 
 /** a message in a thread the caller sent or got a message in, as `message` with `member` finds it: enough to reply to it, never its body */
@@ -834,9 +859,8 @@ export interface EventParams {
   stop_hook_active?: boolean
 }
 
-export interface SendParams {
+interface SendFields {
   to: string | string[]
-  body: string
   kind?: MessageKind
   thread?: string
   reply_to?: string
@@ -850,6 +874,17 @@ export interface SendParams {
   /** refuse `not_live`, queueing nothing, when an agent recipient has no live session */
   live?: boolean
 }
+
+/**
+ * a send: a body, else a decision (a request to the local human only, whose body the broker writes) or a choice (a reply to a decision,
+ * the option it picks, its body the human's optional note)
+ */
+export type SendParams = SendFields &
+  (
+    | { body: string; decision?: DecisionInput | null; choice?: string | null }
+    | { body?: string; decision: DecisionInput; choice?: string | null }
+    | { body?: string; decision?: DecisionInput | null; choice: string }
+  )
 
 /** what ask and ask_wait answer: the reply; or pending, with `ended` once every recipient present at the send went offline without replying; or expired */
 export interface AskResult {

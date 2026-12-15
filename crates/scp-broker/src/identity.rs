@@ -69,7 +69,7 @@ impl Core {
                 "an agent renames only itself",
             ));
         }
-        if text(&target, "kind") != Some("agent") {
+        if text(&target, "kind") != Some("agent") || !Self::is_local_row(&target) {
             return Err(RpcError::invalid_params(
                 "only a local agent endpoint can be renamed",
             ));
@@ -493,6 +493,12 @@ impl Core {
         id: &str,
         retired: &str,
     ) -> Result<(), RpcError> {
+        self.store
+            .all(
+                "UPDATE messages SET from_ep = ? WHERE from_ep = ? AND decision IS NOT NULL AND expires_at > ?",
+                &[opt(Some(id)), opt(Some(retired)), SqlValue::Int(now_ms())],
+            )
+            .await?;
         for column in ["issuer", "under", "used_by"] {
             self.store
                 .all(

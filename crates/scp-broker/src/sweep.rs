@@ -76,6 +76,12 @@ impl Core {
             .await?;
         self.store
             .all(
+                "DELETE FROM decision_notices WHERE message_id NOT IN (SELECT id FROM messages)",
+                &[],
+            )
+            .await?;
+        self.store
+            .all(
                 "DELETE FROM idempotency WHERE created_at <= ?",
                 &[SqlValue::Int(
                     now - seconds(self, "idempotencyS", LIMITS.idempotency_s) * 1000,

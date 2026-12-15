@@ -32,6 +32,7 @@ pub struct Core {
     pub noise: std::sync::Mutex<std::collections::HashMap<String, i64>>,
     pub federation: crate::bridge::Federation,
     pub wakers: crate::wake::Wakers,
+    pub notifiers: crate::notify::Notifiers,
     pub runners: Arc<crate::runners::Service>,
     pub runner_job: Option<crate::runners::Job>,
     pub hub_job: Option<crate::bridge::HubJob>,
@@ -87,6 +88,10 @@ impl Core {
             ),
             crate::wake::Wakers::builtin(),
         );
+        let notifiers = crate::notify::Notifiers::new(policy_file.parent().map_or_else(
+            || PathBuf::from("notifiers.json"),
+            |dir| dir.join("notifiers.json"),
+        ));
         let runners = Arc::new(crate::runners::Service::from_env(&policy_file));
         let obj = crate::objectives::Obj::new(store.clone(), paths.dir.clone());
         let mut core = Self {
@@ -105,6 +110,7 @@ impl Core {
             noise: Default::default(),
             federation: Default::default(),
             wakers,
+            notifiers,
             runners,
             runner_job: None,
             hub_job: None,
@@ -302,6 +308,7 @@ impl Core {
                     .await
             }
             "message" => self.message_rpc(&endpoint, params).await,
+            "decisions" => self.decisions(&endpoint, params).await,
             "receipts" => self.receipts(&endpoint, params).await,
             "watch" => self.watch(conn).await,
             "status" => {
@@ -901,6 +908,7 @@ impl Core {
             noise: Default::default(),
             federation,
             wakers: self.wakers.detached(),
+            notifiers: self.notifiers.detached(),
             runners: self.runners.clone(),
             runner_job: None,
             hub_job: None,

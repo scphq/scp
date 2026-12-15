@@ -243,6 +243,8 @@ impl Core {
         sent.insert("to".into(), Value::Array(routes));
         sent.remove("wait_s");
         sent.remove("attachments");
+        sent.remove("decision");
+        sent.remove("choice");
         let mut request =
             json!({"from": handle, "params": sent, "hop_floor": self.causal_hop(from).await?});
         if let Some(tty) = origin.tty {

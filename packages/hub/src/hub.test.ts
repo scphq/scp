@@ -351,6 +351,27 @@ describe("machines", () => {
 })
 
 describe("bridges", () => {
+  test("a forward, a client's send or a client's ask carrying a decision or a choice stores and pushes neither", async () => {
+    const { bridge, connect, ok } = setup()
+    const laptop = await bridge("laptop", [{ address: "local/impl" }])
+    const desk = await bridge("desk", [{ address: "local/review" }])
+    const client = connect()
+    await ok(client, "hello", { protocol: PROTOCOL, machine: "ci", claim: { handle: "cli" } })
+    const junk = { decision: { type: "PERMISSION <x>", title: "t", options: [{ id: "NOT AN ID", label: 7 }] }, choice: "not valid!" }
+    const ids = [
+      (await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "plain body", ...junk }, hop_floor: 0 })).id,
+      (await ok(laptop, "forward", { from: "impl", params: { to: "desk/review", body: "empty", decision: {} }, hop_floor: 0 })).id,
+      (await ok(client, "send", { to: "desk/review", body: "client send", ...junk })).id,
+      (await ok(client, "ask", { to: "desk/review", body: "client ask", ...junk })).id,
+    ]
+    const pushes = desk.pushes("deliver")
+    expect(pushes.map((p) => p.message.id)).toEqual(ids)
+    for (const { message } of pushes) {
+      expect(message).not.toHaveProperty("decision")
+      expect(message).not.toHaveProperty("choice")
+    }
+  })
+
   test("a forward from one machine is pushed to the other's bridge, acked once, and not replayed", async () => {
     const { bridge, connect, ok, disconnect } = setup()
     const laptop = await bridge("laptop", [{ address: "local/impl" }])

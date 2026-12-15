@@ -194,6 +194,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     expect(tools.map((t) => t.name).sort()).toEqual([
       "relay_ask",
       "relay_ask_wait",
+      "relay_decide",
       "relay_group",
       "relay_inbox",
       "relay_join",
@@ -249,7 +250,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     expect(s.messages().some((m) => (m as { id?: unknown }).id === true)).toBe(false)
     s.close()
     await s.done
-    expect(TOOLS).toHaveLength(24)
+    expect(TOOLS).toHaveLength(25)
   })
 
   // the membership here follows the session marker as it changes; the native server only takes a fixed one

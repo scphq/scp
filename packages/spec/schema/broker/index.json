@@ -8,6 +8,7 @@
     "ask_wait",
     "bridge_relink",
     "cloud_status",
+    "decisions",
     "event",
     "grant",
     "group",

@@ -130,11 +130,12 @@ Use `--under ADDR` on any launcher to request placement through the session's ow
 
 ## agy permissions
 
-`swarm setup --write` pre-approves 14 relay tools for agy.
+`swarm setup --write` pre-approves 15 relay tools for agy.
 
 | Purpose | Tools |
 | --- | --- |
 | Send and receive messages | `relay_send`, `relay_ask`, `relay_ask_wait`, `relay_reply` and `relay_inbox` |
+| Ask your human to decide | `relay_decide` |
 | Identify yourself and find peers | `relay_list`, `relay_peers` and `relay_whoami` |
 | Follow and publish to topics | `relay_publish` and `relay_subscribe` |
 | Update your presence | `relay_set_status`, `relay_set_now` and `relay_set_title` |
@@ -146,7 +147,7 @@ On upgrade, `swarm setup` marks pending removals with `!`. Each `swarm up` leave
 
 Without a rule for a tool, interactive agy prompts before running it and headless `agy -p` refuses it. To allow one after upgrading, add `mcp(scp/<tool>)` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`. For example, `mcp(scp/relay_peek)` lets agy request another agent's recent turns. Setup keeps the rule and notes it in the plan.
 
-Allowing `mcp(scp/relay_spawn)` lets agy run any command without a prompt. Setup, `swarm agy` and `swarm spawn -- agy -p` warn about a rule you added only if it allows `relay_spawn`, even through a wildcard. Both launchers also warn if any of the 14 tools lack permission.
+Allowing `mcp(scp/relay_spawn)` lets agy run any command without a prompt. Setup, `swarm agy` and `swarm spawn -- agy -p` warn about a rule you added only if it allows `relay_spawn`, even through a wildcard. Both launchers also warn if any of the 15 tools lack permission.
 
 ## Any other harness
 
