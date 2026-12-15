@@ -1743,11 +1743,11 @@ describe("bridge", () => {
     expect(failed).toBe(2)
   })
 
-  async function heldForward(options: { webSocket?: WebSocketWithHeaders; forwardWaitMs?: number; replyTimeoutMs?: number } = {}) {
-    const fake = hubServer()
+  async function heldForward(options: { webSocket?: WebSocketWithHeaders; forwardWaitMs?: number; replyTimeoutMs?: number; now?: () => number } = {}) {
+    const fake = hubServer(options.now)
     const root = mkdtempSync(join(tmpdir(), "relay-claim-"))
     const a = await machine(fake, "a", { root, forwardWaitMs: 0, ...options, policy: { rules: [], judge: { mode: "enforce", boundaries: [{}] } } })
-    const b = await machine(fake, "b")
+    const b = await machine(fake, "b", options.now ? { now: options.now } : {})
     const sender = await agent(a, "impl")
     const recipient = await agent(b, "review")
     await waitFor(
@@ -1830,6 +1830,39 @@ describe("bridge", () => {
     }
     expect(await code(release())).toBe("inbox_full")
     await dropped
+    expect(a.judge.show(id).state).toBe("releasing")
+    await expect(release()).rejects.toThrow(`delivery of ${id} is unconfirmed`)
+  })
+
+  test("a held forward stays unconfirmed after an internal error following delivery", async () => {
+    let now = Date.now()
+    const { a, hub, id, release, delivered, body } = await heldForward({ now: () => now })
+    const dispatch = hub.bridgeMethod.bind(hub)
+    hub.bridgeMethod = async (socket, method, params) => {
+      const result = await dispatch(socket, method, params)
+      if (method === "forward") throw new Error("storage hiccup after commit")
+      return result
+    }
+    expect(await code(release())).toBe("unavailable")
+    expect(await delivered()).toEqual([body])
+    hub.bridgeMethod = dispatch
+    const state = a.judge.show(id).state
+    now += 25 * 3_600_000
+    const retry = await code(release())
+    expect({ state, retry, messages: await delivered() }).toEqual({ state: "releasing", retry: "not_found", messages: [body] })
+  })
+
+  test("a held forward stays unconfirmed after a generic internal error and a later refusal", async () => {
+    const { a, hub, id, release } = await heldForward({ forwardWaitMs: 1000 })
+    const dispatch = hub.bridgeMethod.bind(hub)
+    let calls = 0
+    hub.bridgeMethod = async (socket, method, params) => {
+      if (method !== "forward") return dispatch(socket, method, params)
+      if (++calls === 1) throw new RelayError("unavailable", "internal error")
+      throw new RelayError("too_large", "storage full")
+    }
+    expect(await code(release())).toBe("too_large")
+    expect(calls).toBe(2)
     expect(a.judge.show(id).state).toBe("releasing")
     await expect(release()).rejects.toThrow(`delivery of ${id} is unconfirmed`)
   })

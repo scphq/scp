@@ -6,6 +6,7 @@ import {
   type ActivityRow,
   type EndpointView,
   type Envelope,
+  ERROR_CODES,
   findSecret,
   jitterMs,
   LIMITS,
@@ -238,7 +239,12 @@ type Frame = {
   method?: string
   params?: unknown
   result?: unknown
-  error?: { message: string; data?: ObjectiveErrorData }
+  error?: { code?: number; message: string; data?: ObjectiveErrorData }
+}
+
+function definiteRefusal({ code, message, data }: NonNullable<Frame["error"]>): boolean {
+  if (message === "internal error" || (code !== -32000 && code !== -32601 && code !== -32602)) return false
+  return data?.code !== undefined && (ERROR_CODES.includes(data.code) || data.code === "not_live")
 }
 
 const CONNECT_TIMEOUT_MS = 15_000
@@ -343,7 +349,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   let ackedMax = 0
   const inflight = new Set<number>()
   const injectFailures = new Map<number, number>()
-  const fromHub = new WeakSet<Error>()
+  const fromHub = new WeakMap<Error, "refused" | "unknown">()
   const mirrorLocal = options.mirrorLocal !== false
   const localFlushMs = options.localFlushMs ?? 1000
   let localQueue: object[] = []
@@ -1208,7 +1214,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     if ((code === "rate_limited" || code === "unavailable") && error.retryAfterS !== undefined && error.retryAfterS > 0) {
       epoch.retryAt = Math.max(epoch.retryAt, now() + error.retryAfterS * 1000)
     }
-    fromHub.add(error)
+    fromHub.set(error, definiteRefusal(frame.error) ? "refused" : "unknown")
     waiter.reject(error)
     // The handshake can retry an oversized mirror before it publishes a route.
     if (waiter.method === "mirror" && epoch.published) epoch.fail(error)
@@ -1447,7 +1453,7 @@ export function startBridge(options: BridgeOptions): Bridge {
           })
           break
         } catch (error) {
-          if (error instanceof LostReply) restore = undefined
+          if (error instanceof LostReply || (error instanceof RelayError && fromHub.get(error) === "unknown")) restore = undefined
           if (!(error instanceof RelayError && error.code === "unavailable")) throw error
           if (fromHub.has(error)) {
             const base = Math.min(maxMs, minMs * 2 ** tries++)

@@ -582,12 +582,14 @@ export class RelayHub {
   /** frames a bridge gets right after its hello's response: the machines that hello named in `follow`, then any announcement made meanwhile */
   private readonly followUps = new Map<HubSocket, string[]>()
   private stored: number | null = null
+  private retryAt: number | null = null
   private denied: Map<string, number> | null = null
   private xcounters: XCounters | null = null
   private xkey: string | null = null
   private readonly limits: Readonly<HubLimits>
   private judgeConfig: { policy: JudgePolicy; options: HubJudgeOptions } | null = null
-  private gate: JudgeGate | null = null
+  /** undefined until checked, null when the store has no holds table */
+  private gate: JudgeGate | null | undefined
   private readonly wakeOptions: Readonly<HubWakeOptions>
   /** machine waker calls and queued-mail scans still running, whose waking deadline or retry storage does not hold yet */
   private wakeCalls = 0
@@ -629,7 +631,7 @@ export class RelayHub {
     this.core = core
     this.beforeReviews = null
     this.objRetryAt = null
-    this.gate = null
+    this.gate = undefined
     this.account = account.user
     if (this.deps.crossAccount) {
       this.xkey = core.xstate("key", () => randomHex(32))
@@ -651,7 +653,7 @@ export class RelayHub {
       user,
       limits: this.limits,
       ...(this.deps.hostWriteFails ? { hostWriteFails: this.deps.hostWriteFails } : {}),
-      now: this.now,
+      now: () => this.retryAt ?? this.now(),
       hash: this.deps.hash,
       ...(this.deps.transaction ? { transaction: this.deps.transaction } : {}),
       auth: "account",
@@ -732,7 +734,7 @@ export class RelayHub {
     this.denied = null
     this.xcounters = null
     this.xkey = null
-    this.gate = null
+    this.gate = undefined
     this.buckets.clear()
     this.gone.clear()
     this.chatLinks.clear()
@@ -743,8 +745,8 @@ export class RelayHub {
    * cross-account gate. Turning off judging leaves stored holds available for review
    */
   configureJudge(policy: JudgePolicy | undefined, options: HubJudgeOptions = { env: {} }): void {
-    this.gate = null
     this.judgeConfig = policy && policy.mode !== "off" ? { policy, options } : null
+    if (this.judgeConfig || this.gate) this.gate = undefined
   }
 
   /** the held messages, newest first, without bodies */
@@ -2576,8 +2578,11 @@ export class RelayHub {
   }
 
   private reviewGate(): JudgeGate | null {
-    if (this.gate) return this.gate
-    if (!this.judgeConfig && !one(this.deps.sql, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'judge_holds'")) return null
+    if (this.gate !== undefined) return this.gate
+    if (!this.judgeConfig && !one(this.deps.sql, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'judge_holds'")) {
+      this.gate = null
+      return null
+    }
     const hub = this
     const options = this.judgeConfig?.options
     const gate = new JudgeGate({
@@ -2612,16 +2617,11 @@ export class RelayHub {
     return gate
   }
 
-  /** a send of this account as it runs unjudged: room for the body, the core send on the sender's machine, then push */
   private deliverOn(machine: string | null, from: string, send: SendParams, origin: Origin): SendResult {
     const core = this.relay
-    const bytes = this.room(from, send.body)
-    const result = core.within(machine, () => core.send(from, send, origin.obj ? { ...origin, objectives: true } : origin))
-    if (!result.duplicate) {
-      this.stash(bytes)
-      notifyAfterSend(!!origin.obj?.comment, this.logAskError, () => this.delivered(from, result, send.kind ?? "message"))
-    }
-    return result
+    return this.storeMessage(from, send, origin.obj?.comment ? "obj_ask" : "send", () =>
+      core.within(machine, () => core.send(from, send, origin.obj ? { ...origin, objectives: true } : origin)),
+    )
   }
 
   private readonly logAskError = (error: string) => this.deps.log?.("relay_internal_error", { account: this.account, method: "obj_ask", error })
@@ -2634,13 +2634,7 @@ export class RelayHub {
   /** a publish to a topic of this account: one stored message, a delivery to each subscriber routed to its machine */
   private publishOn(machine: string | null, from: string, send: SendParams, origin: Origin, admit?: (to: string) => boolean): Published {
     const core = this.relay
-    const bytes = this.room(from, send.body)
-    const result = core.within(machine, () => core.publish(from, send, origin, admit))
-    if (!result.duplicate) {
-      this.stash(bytes)
-      this.delivered(from, result as unknown as SendResult, send.kind ?? "message")
-    }
-    return result
+    return this.storeMessage(from, send, "publish", () => core.within(machine, () => core.publish(from, send, origin, admit)))
   }
 
   /** an account member as an objectives caller (SPEC 21.1): owners and admins are stewards; a scoped session only reads */
@@ -3433,7 +3427,7 @@ export class RelayHub {
 
   // push and wait
 
-  private delivered(from: string, result: SendResult, kind: string): void {
+  private delivered(from: string, result: SendResult | Published, kind: string): void {
     const core = this.relay
     core.observe(from)
     for (const delivery of result.deliveries) core.observe(delivery.endpoint)
@@ -3497,11 +3491,25 @@ export class RelayHub {
     return recorded
   }
 
-  /** the body's bytes when the account can hold them; refuses a send past the `storedBytes` limit */
-  private room(sender: string, body: unknown): number {
-    if (typeof body !== "string") return 0
-    const bytes = new TextEncoder().encode(body).length
+  private storeMessage<T extends SendResult | Published>(sender: string, send: SendParams, method: string, commit: () => T): T {
+    const bytes = typeof send.body === "string" ? new TextEncoder().encode(send.body).length : 0
     const cap = this.limits.storedBytes
+    if (send.client_id && (this.stored === null || this.stored + bytes > cap)) {
+      const key = cleanText(send.client_id, "client_id", 128)
+      const now = this.now()
+      // Core checks the payload and resolves duplicate releases. Use one instant so the key cannot expire between checks.
+      if (
+        key &&
+        one(this.deps.sql, "SELECT 1 FROM idempotency WHERE from_ep = ? AND client_id = ? AND created_at >= ?", sender, key, now - LIMITS.idempotencyS * 1000)
+      ) {
+        this.retryAt = now
+        try {
+          return commit()
+        } finally {
+          this.retryAt = null
+        }
+      }
+    }
     if (this.storedNow() + bytes > cap) {
       this.relay.record("refuse", sender, null, { code: "too_large" })
       throw new RelayError(
@@ -3509,7 +3517,20 @@ export class RelayHub {
         `the account relay holds its cap of ${cap} bytes of message bodies; ack or let messages expire, or release a machine with ${CLI_NAME} machines rm`,
       )
     }
-    return bytes
+    const result = commit()
+    if (!result.duplicate) {
+      this.stash(bytes)
+      this.afterCommit(method, () => this.delivered(sender, result, send.kind ?? "message"))
+    }
+    return result
+  }
+
+  private afterCommit(method: string, notify: () => void): void {
+    try {
+      notify()
+    } catch (error) {
+      this.deps.log?.("relay_internal_error", { account: this.account, method, error: error instanceof Error ? error.name : "error" })
+    }
   }
 
   /** bytes of message bodies held, and of the messages from other accounts */
@@ -4457,7 +4478,8 @@ export class RelayHub {
 
   /** a status message from the relay to one of this account's endpoints (a held message's sender), pushed to its bridge */
   xnotice(endpoint: string, text: string): void {
-    this.route(this.relay.judgeNoticeTo(endpoint, text), endpoint)
+    const seq = this.relay.judgeNoticeTo(endpoint, text)
+    this.afterCommit("judge_notice", () => this.route(seq, endpoint))
   }
 }
 

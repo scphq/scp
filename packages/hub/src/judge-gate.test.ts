@@ -238,6 +238,47 @@ describe("hub judge", () => {
     }
   })
 
+  test("keyed sends cache an absent hold table until the judge is configured", async () => {
+    const { hub, bridge, ok, tables, sql } = setup()
+    const sender = await bridge("laptop", "impl")
+    await bridge("desk", "review")
+    const all = sql.all
+    let probes = 0
+    sql.all = (query, ...values) => {
+      if (query.includes("sqlite_master") && query.includes("judge_holds")) probes++
+      return all(query, ...values)
+    }
+    const send = (client_id: string) => ok(sender, "forward", { from: "impl", params: { to: "desk/review", body: "news", client_id } })
+    for (const key of ["a", "b", "c"]) await send(key)
+    expect(tables()).toEqual([])
+    expect(probes).toBeLessThanOrEqual(1)
+    hub.configureJudge(POLICY, { env: { JUDGE_API_KEY: "k" }, client: () => new FakeJudgeClient([answer("hold")]) })
+    const { held } = await send("d")
+    hub.configureJudge(undefined)
+    expect((await send("d")).held.hold_id).toBe(held.hold_id)
+  })
+
+  test("keyed sends search the open holds index on existing stores", async () => {
+    const { hub, sql, send } = await waiting()
+    sql.all("DROP INDEX IF EXISTS judge_holds_open")
+    hub.configureJudge(undefined)
+    const all = sql.all
+    const plans: string[] = []
+    sql.all = (query, ...values) => {
+      if (query.includes("FROM judge_holds") && (query.includes("json_extract") || query.includes("ORDER BY created_at"))) {
+        plans.push(...all<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, ...values).map((row) => row.detail))
+      }
+      return all(query, ...values)
+    }
+    await send("news", "retry")
+    expect(plans.join(" ")).toMatch(/SEARCH judge_holds USING INDEX judge_holds_open/)
+    for (const state of ["held", "releasing"]) {
+      plans.length = 0
+      hub.holds(state)
+      expect(plans.join(" ")).toContain("USING INDEX judge_holds_open")
+    }
+  })
+
   for (const mode of ["off", "absent", "restart"] as const) {
     test(`stored holds stay reviewable and expire without a judge (${mode})`, async () => {
       const { hub, clock, start, ids, delivered, send, fake } = await waiting(3)
@@ -378,7 +419,7 @@ describe("hub judge", () => {
       if (query.includes("SELECT m.*, d.seq AS seq, d.endpoint AS recipient")) throw new Error("push failed")
       return all(query, ...values)
     }
-    await expect(hub.holdRelease(id, { by: "owner" })).rejects.toThrow("push failed")
+    expect((await hub.holdRelease(id, { by: "owner" })).id).toBeString()
     clock.now += 25 * 3_600_000
     hub.configureJudge(POLICY)
     expect(hub.holdShow(id).state).toBe("released")

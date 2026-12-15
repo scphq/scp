@@ -179,6 +179,34 @@ describe("relay judge", () => {
     expect(provider.calls.length - before).toBe(3);
   });
 
+  test("the dashboard shows unconfirmed delivery and expiry without review actions", async () => {
+    const instance = await startRelay({
+      entry: join(import.meta.dir, "worker/judge-entry.ts"),
+      bindings: { JUDGE_MODEL: "test/judge", JUDGE_API_KEY: "test-key" },
+      outbound: provider.outbound,
+    });
+    relays.push(instance);
+    const { owner, send } = await org(instance, "pendingco", true);
+    const pending = (await send(`${MARKER} private draft`)).held!.hold_id;
+    const held = (await send(`${MARKER} revised draft`)).held!.hold_id;
+    const db = await instance.mf.getD1Database("DB");
+    const id = await db.prepare("SELECT id FROM orgs WHERE handle = 'pendingco'").first<string>("id");
+    const ns = await instance.mf.getDurableObjectNamespace("HUB");
+    const hub = ns.get(ns.idFromName(`hub:${id}`));
+    const expiry = await hub.fetch("https://hub.internal/test/unconfirmed", { method: "POST", body: pending });
+    expect(expiry.ok).toBe(true);
+    expect((await owner.post("/orgs/pendingco/judge", { enabled: "0" })).status).toBe(303);
+    const page = await (await owner.get("/orgs/pendingco/members")).text();
+    const row = page.match(/<tr>[\s\S]*?<\/tr>/g)?.find((tr) => tr.includes("Delivery unconfirmed"));
+    expect(row).toBeDefined();
+    expect(row).toContain((await expiry.text()).slice(0, 16).replace("T", " "));
+    expect(row).not.toContain("<form");
+    expect(page).not.toContain(`/holds/${pending}/`);
+    expect(page).not.toContain("private draft");
+    expect(page).toContain(`/holds/${held}/release`);
+    expect(page).toContain(`/holds/${held}/refuse`);
+  });
+
   test("an org that never turned the judge on asks no model and delivers everything", async () => {
     const before = provider.calls.length;
     const { send, received } = await org(relay, "plainco", false);
