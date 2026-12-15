@@ -962,6 +962,11 @@ enum AskState {
     RolledBack,
 }
 
+pub(crate) enum ReleaseRegistration {
+    New(Registration, Value),
+    AlreadyQueued,
+}
+
 impl<'a> ProviderAsk<'a> {
     pub(crate) fn target(tag: &Value) -> Option<&str> {
         tag["to"].as_str().filter(|to| !to.is_empty())
@@ -1012,6 +1017,11 @@ impl<'a> ProviderAsk<'a> {
         }
         let payload = Self::payload(self.tag, message);
         let job = core.obj_job_add("obj_ask_sent", &payload, 0).await?;
+        self.resolve_release(core).await?;
+        Ok(job)
+    }
+
+    async fn resolve_release(&self, core: &Core) -> Result<(), RpcError> {
         if let Some((row, by)) = self.release {
             let hold = text(row, "id").ok_or_else(RpcError::internal)?;
             let comment = self.tag["comment"]
@@ -1025,7 +1035,7 @@ impl<'a> ProviderAsk<'a> {
             })
             .await?;
         }
-        Ok(job)
+        Ok(())
     }
 
     pub(crate) fn committed(&self, message: String, job: i64) {
@@ -1049,20 +1059,56 @@ impl<'a> ProviderAsk<'a> {
         self,
         core: &Core,
         sent: &Value,
-    ) -> Result<Option<(Registration, Value)>, RpcError> {
+    ) -> Result<Option<ReleaseRegistration>, RpcError> {
         // A forwarded or duplicate request skipped the local message transaction.
         let sending = matches!(*locked(&self.state), AskState::Sending(_));
         if sending && let Some(message) = sent["id"].as_str() {
-            let job = crate::store::transaction(core.store.clone(), self.queue(core, message))
-                .await
-                .map_err(|_| self.rolled_back())?;
+            let job = crate::store::transaction(core.store.clone(), async {
+                if core.obj_ask_registering(message).await? {
+                    self.resolve_release(core).await?;
+                    return Ok(None);
+                }
+                self.queue(core, message).await.map(Some)
+            })
+            .await
+            .map_err(|_| self.rolled_back())?;
+            let Some(job) = job else {
+                return Ok(Some(ReleaseRegistration::AlreadyQueued));
+            };
             self.committed(message.to_owned(), job);
         }
         let tag = self.tag;
         let AskState::Committed(message, registration) = self.into_state() else {
             return Ok(None);
         };
-        Ok(Some((registration, Self::payload(tag, &message))))
+        let payload = Self::payload(tag, &message);
+        Ok(Some(ReleaseRegistration::New(registration, payload)))
+    }
+
+    // The hub confirmed delivery but the local release transaction failed.
+    pub(crate) async fn recover_forward(
+        core: &Core,
+        external: &Arc<External>,
+        tag: &Value,
+        hold: &str,
+        message: &str,
+    ) -> Result<ReleaseRegistration, RpcError> {
+        let registration = if core.obj_ask_registering(message).await? {
+            ReleaseRegistration::AlreadyQueued
+        } else {
+            let payload = Self::payload(tag, message);
+            let job = core.obj_job_add("obj_ask_sent", &payload, 0).await?;
+            ReleaseRegistration::New(external.reserve_ask(job, true), payload)
+        };
+        if let Some(comment) = tag["comment"].as_str()
+            && let Err(error) = core.obj_drop_ask_errors(comment).await
+        {
+            tracing::warn!(%error, %hold, "could not drop stale ask errors");
+        }
+        if let Err(error) = core.obj_state(&format!("hold:{hold}"), Some("")).await {
+            tracing::warn!(%error, %hold, "could not clear the released ask");
+        }
+        Ok(registration)
     }
 }
 

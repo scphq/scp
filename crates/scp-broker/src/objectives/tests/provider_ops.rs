@@ -2879,53 +2879,56 @@ async fn a_failed_ask_finish_leaves_only_the_plan() {
     }
 }
 
-#[tokio::test]
-async fn releasing_an_inline_ask_registers_the_forwarded_message() {
+async fn hold_forwarded_ask(core: &mut Core) -> String {
     use crate::bridge::{Bridge, BridgeConfig};
 
-    for engine in engines() {
-        let p = Provider::new(None);
-        let (host, _, human) = connected(broker(engine, &p).await).await;
-        let mut core = host.lock().await;
-        let config = BridgeConfig::new("https://hub.example", "desk", None);
-        Bridge::attach(config, &mut core);
-        let views = json!([{
-            "address": "local/tool", "kind": "agent", "presence": "online",
-            "tree": "tool", "parent_ep": null, "depth": 0
-        }]);
-        core.mirror("lab", &views, true).await.unwrap();
-        let target = core.remote_endpoint("lab", "tool").await.unwrap();
-        let from = core.human_id().await.unwrap().unwrap();
-        let sender = core.must_endpoint(&from).await.unwrap();
-        let send = json!({
-            "to": "lab/tool", "kind": "request", "body": "ready?", "client_id": "fwd"
-        });
-        let forwarded = json!({"id": "msg_hub", "thread": "obj:1"});
-        core.record_forward(
-            &sender,
-            &params(send.clone()),
-            &forwarded,
-            crate::messages::Origin::default(),
+    let config = BridgeConfig::new("https://hub.example", "desk", None);
+    Bridge::attach(config, core);
+    let views = json!([{
+        "address": "local/tool", "kind": "agent", "presence": "online",
+        "tree": "tool", "parent_ep": null, "depth": 0
+    }]);
+    core.mirror("lab", &views, true).await.unwrap();
+    let target = core.remote_endpoint("lab", "tool").await.unwrap();
+    let from = core.human_id().await.unwrap().unwrap();
+    let sender = core.must_endpoint(&from).await.unwrap();
+    let send = json!({
+        "to": "lab/tool", "kind": "request", "body": "ready?", "client_id": "fwd"
+    });
+    let forwarded = json!({"id": "msg_hub", "thread": "obj:1"});
+    core.record_forward(
+        &sender,
+        &params(send.clone()),
+        &forwarded,
+        crate::messages::Origin::default(),
+    )
+    .await
+    .unwrap();
+    let origin = json!({
+        "tty": true, "objectives": true, "obj": {"comment": "c", "to": target}
+    });
+    core.store
+        .all(
+            "INSERT INTO judge_holds (id, from_ep, params, origin, verdict, created_at, expires_at, state)
+             VALUES ('hld_1', ?, ?, ?, '{}', 1, ?, 'held')",
+            &[
+                s(from),
+                s(send.to_string()),
+                s(origin.to_string()),
+                SqlValue::Int(now_ms() + 60_000),
+            ],
         )
         .await
         .unwrap();
-        let origin = json!({
-            "tty": true, "objectives": true, "obj": {"comment": "c", "to": target}
-        });
-        core.store
-            .all(
-                "INSERT INTO judge_holds (id, from_ep, params, origin, verdict, created_at, expires_at, state)
-                 VALUES ('hld_1', ?, ?, ?, '{}', 1, ?, 'held')",
-                &[
-                    s(from),
-                    s(send.to_string()),
-                    s(origin.to_string()),
-                    SqlValue::Int(now_ms() + 60_000),
-                ],
-            )
-            .await
-            .unwrap();
-        drop(core);
+    target
+}
+
+#[tokio::test]
+async fn releasing_an_inline_ask_registers_the_forwarded_message() {
+    for engine in engines() {
+        let p = Provider::new(None);
+        let (host, _, human) = connected(broker(engine, &p).await).await;
+        let target = hold_forwarded_ask(&mut *host.lock().await).await;
         let (sent, gate) =
             gated_registration(&host, &p, human, "hold_release", json!({"id": "hld_1"})).await;
         assert_eq!(sent["id"], "msg_hub");
@@ -2936,6 +2939,101 @@ async fn releasing_an_inline_ask_registers_the_forwarded_message() {
             p.calls("obj_ask_sent"),
             vec![json!({"comment": "c", "message": "msg_hub", "to": target})]
         );
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_forward_recovers_its_registration_when_cleanup_fails() {
+    for engine in engines() {
+        for existing in [false, true] {
+            let p = Provider::new(None);
+            let (store, core) = failing_broker(engine, &p).await;
+            let (host, _, human) = connected(core).await;
+            let mut core = host.lock().await;
+            let target = hold_forwarded_ask(&mut core).await;
+            let payload = json!({"comment": "c", "message": "msg_hub", "to": target});
+            if existing {
+                let id = core.obj_job_add("obj_ask_sent", &payload, 0).await.unwrap();
+                core.obj_job_done(id, true, 0, 60_000).await.unwrap();
+            }
+            let queued = jobs(&core, "obj_ask_sent").await;
+            let held = json!({"comment": "c", "error": "held"});
+            core.obj_job_add("obj_ask_sent", &held, 0).await.unwrap();
+            *locked(&store.once) = Some(("INSERT OR REPLACE INTO obj_host_state", s("hold:hld_1")));
+            drop(core);
+
+            let release = json!({"id": "hld_1"});
+            let sent = if existing {
+                let sent = super::request(&host, human, "hold_release", release.clone())
+                    .await
+                    .unwrap();
+                assert!(p.calls("obj_ask_sent").is_empty());
+                sent
+            } else {
+                let (sent, gate) =
+                    gated_registration(&host, &p, human, "hold_release", release.clone()).await;
+                gate.release.notify_one();
+                wait_for_settlement(&host, "obj_ask_sent").await;
+                assert_eq!(p.calls("obj_ask_sent"), vec![payload]);
+                sent
+            };
+            assert_eq!(sent["id"], "msg_hub");
+            assert!(locked(&store.once).is_none());
+            let shown = super::request(&host, human, "hold_show", release)
+                .await
+                .unwrap();
+            assert_eq!(shown["state"], "released");
+            let core = host.lock().await;
+            let kept = core.obj_state("hold:hld_1", None).await.unwrap();
+            assert_eq!(kept.as_deref(), Some(""));
+            assert_eq!(jobs(&core, "obj_ask_sent").await, queued);
+        }
+    }
+}
+
+#[tokio::test]
+async fn releasing_a_forwarded_ask_preserves_a_registration_in_backoff() {
+    for engine in engines() {
+        let p = Provider::new(None);
+        let (host, external, human) = connected(broker(engine, &p).await).await;
+        let mut core = host.lock().await;
+        let target = hold_forwarded_ask(&mut core).await;
+        let tag = json!({"comment": "c", "to": target});
+        core.obj_state("hold:hld_1", Some(&tag.to_string()))
+            .await
+            .unwrap();
+        let payload = json!({"comment": "c", "message": "msg_hub"});
+        let id = core.obj_job_add("obj_ask_sent", &payload, 0).await.unwrap();
+        core.obj_job_done(id, true, 0, 60_000).await.unwrap();
+        let queued = jobs(&core, "obj_ask_sent").await;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(integer(&queued[0], "attempts"), Some(1));
+        assert!(integer(&queued[0], "next_at").unwrap() > now_ms());
+        let held = json!({"comment": "c", "error": "held"});
+        core.obj_job_add("obj_ask_sent", &held, 0).await.unwrap();
+        drop(core);
+
+        let release = json!({"id": "hld_1"});
+        let sent = super::request(&host, human, "hold_release", release.clone())
+            .await
+            .unwrap();
+        assert_eq!(sent["id"], "msg_hub");
+        assert_eq!(sent["duplicate"], true);
+        assert!(p.calls("obj_ask_sent").is_empty());
+        let shown = super::request(&host, human, "hold_show", release)
+            .await
+            .unwrap();
+        assert_eq!(shown["state"], "released");
+        let core = host.lock().await;
+        let kept = core.obj_state("hold:hld_1", None).await.unwrap();
+        assert_eq!(kept.as_deref(), Some(""));
+        assert_eq!(jobs(&core, "obj_ask_sent").await, queued);
+        due_now(&core).await;
+        drop(core);
+
+        external.jobs(&host).await;
+        assert_eq!(p.calls("obj_ask_sent"), vec![payload]);
+        assert!(jobs(&*host.lock().await, "obj_ask_sent").await.is_empty());
     }
 }
 

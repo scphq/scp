@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::core::{Core, SharedCore, integer, now_ms, text, timestamp};
-use crate::objectives::ProviderAsk;
+use crate::objectives::{ProviderAsk, ReleaseRegistration};
 use crate::proto::RpcError;
 use crate::scrub::strip_control;
 use crate::state::ConnectionId;
@@ -440,7 +440,7 @@ impl Core {
             restore_hold(self.store.as_ref(), id, &claim).await?;
         }
         reset.store = None;
-        let (mut result, registration) = delivery?;
+        let (mut result, mut registration) = delivery?;
         let mut settle = remote && registration.is_none();
         if !remote && result["duplicate"] != true {
             match self.hold_row(id).await {
@@ -488,7 +488,22 @@ impl Core {
         if let Err(error) = self.judge_notice(from, &notice).await {
             tracing::warn!(%error, "release notice failed");
         }
-        if let Some((registration, payload)) = registration {
+        if let Some((external, tag)) = provider
+            && remote
+            && registration.is_none()
+        {
+            match ProviderAsk::recover_forward(self, external, tag, id, message).await {
+                Ok(recovered) => registration = Some(recovered),
+                Err(error) => {
+                    tracing::warn!(%error, %id, "could not queue the confirmed ask");
+                    return Ok((result, None));
+                }
+            }
+        }
+        if let Some(registration) = registration {
+            let ReleaseRegistration::New(registration, payload) = registration else {
+                return Ok((result, None));
+            };
             if let Some(shared) = shared {
                 return Ok((result, Some(registration.dispatch(shared, payload))));
             }
