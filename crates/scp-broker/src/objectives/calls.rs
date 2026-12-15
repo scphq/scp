@@ -1,7 +1,7 @@
 //! The `obj_*` methods on the broker socket: this machine's spaces in the local engine or at the external provider, the org's
 //! through the hub; an ask's or chat turn's message sent through the ordinary send path; waits held by the broker.
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use scp_core::protocol::{BROKER_STOPPING, CLI_NAME, ErrorCode, LIMITS};
@@ -12,8 +12,9 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::chat_sync::{self, HubChat};
 use super::engine::ForHostExt;
-use super::external::{Attempt, External, boot, system};
-use super::{ReviewPolicy, Watch, code_of, rpc};
+use super::external::{Attempt, External, Registration, boot};
+use super::provider_sends::{Plan, ProviderSend};
+use super::{ReviewPolicy, Watch, code_of, locked, rpc};
 use crate::authority::Actor;
 use crate::bridge::link::ChatState;
 use crate::core::{Core, SharedCore, text};
@@ -21,13 +22,13 @@ use crate::messages::Origin;
 use crate::proto::RpcError;
 use crate::state::ConnectionId;
 use crate::state::Mode;
+use crate::store::Row;
 
 const JUDGE_ROUNDS: usize = 3;
 /// how many pages of comments one poll of an ask's answer reads; the next poll goes on from where it stopped
 const ANSWER_PAGES: usize = 5;
 
-/// a send of a caller's `client_id` in progress on the local engine: a retry while it runs is refused, so it never answers the
-/// result stored before the send
+/// Refuse concurrent retries while a send for the same caller and key is in progress.
 pub(super) struct Sending {
     set: super::Shared<HashSet<(String, String)>>,
     key: (String, String),
@@ -219,7 +220,8 @@ async fn objectives(
             result,
             &params,
             &caller.principal,
-            Sink::Local(ask),
+            &Sink::Local,
+            ask,
         )
         .await;
         drop(sending);
@@ -771,13 +773,92 @@ fn ask_sent_payload(comment: &str, outcome: AskSent) -> Value {
     payload
 }
 
-/// where an objectives send reports back: the local engine, or the external provider through its host calls
-enum Sink {
-    Local(Option<Attempt>),
-    Provider(Arc<External>),
+/// A local request may commit before the judge finishes, including a shadow round off the core.
+pub struct ProviderAsk<'a> {
+    external: &'a Arc<External>,
+    tag: &'a Value,
+    release: Option<(&'a Row, &'a str)>,
+    state: Mutex<AskState>,
 }
 
-impl Sink {
+enum AskState {
+    Sending(Option<Attempt>),
+    Committed(String, Registration),
+    RolledBack,
+}
+
+impl<'a> ProviderAsk<'a> {
+    fn new(external: &'a Arc<External>, tag: &'a Value, attempt: Option<Attempt>) -> Self {
+        Self {
+            external,
+            tag,
+            release: None,
+            state: Mutex::new(AskState::Sending(attempt)),
+        }
+    }
+
+    pub(crate) fn release(
+        external: &'a Arc<External>,
+        tag: &'a Value,
+        row: &'a Row,
+        by: &'a str,
+    ) -> Self {
+        let attempt = external.attempts.begin("obj_ask_sent", tag.clone());
+        Self {
+            release: Some((row, by)),
+            ..Self::new(external, tag, Some(attempt))
+        }
+    }
+
+    fn payload(tag: &Value, message: &str) -> Value {
+        ask_sent_payload(
+            tag["comment"].as_str().unwrap_or_default(),
+            AskSent::Sent {
+                message: message.to_owned(),
+                to: tag["to"].as_str().map(str::to_owned),
+            },
+        )
+    }
+
+    pub(crate) async fn queue(&self, core: &Core, message: &str) -> Result<i64, RpcError> {
+        let payload = Self::payload(self.tag, message);
+        let job = core.obj_job_add("obj_ask_sent", &payload, 0).await?;
+        if let Some((row, by)) = self.release {
+            let hold = text(row, "id").ok_or_else(RpcError::internal)?;
+            core.obj_atomic(async {
+                core.resolve_hold(row, "released", Some(by)).await?;
+                core.obj_state(&format!("hold:{hold}"), Some("")).await?;
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(job)
+    }
+
+    pub(crate) fn committed(&self, message: String, job: i64) {
+        *locked(&self.state) = AskState::Committed(message, self.external.reserve_ask(job));
+    }
+
+    pub(crate) fn rolled_back(&self) -> RpcError {
+        *locked(&self.state) = AskState::RolledBack;
+        RpcError::new(
+            ErrorCode::Unavailable,
+            "could not commit the ask registration",
+        )
+    }
+
+    pub(crate) fn registered(&self) -> bool {
+        matches!(*locked(&self.state), AskState::Committed(..))
+    }
+}
+
+/// where an objectives send reports back: the local engine, or the external provider through its host calls
+enum Sink<'a> {
+    Local,
+    Provider(Arc<External>, Option<&'a ProviderSend>),
+}
+
+impl Sink<'_> {
     async fn ask_sent(
         &self,
         shared: &SharedCore,
@@ -785,13 +866,13 @@ impl Sink {
         outcome: AskSent,
     ) -> Result<(), RpcError> {
         match self {
-            Sink::Local(_) => {
+            Sink::Local => {
                 let core = shared.lock().await;
                 core.lend(core.obj.engine.for_host().ask_sent(comment, outcome))
                     .await
                     .map_err(rpc)
             }
-            Sink::Provider(external) => {
+            Sink::Provider(external, _) => {
                 external
                     .job(shared, "obj_ask_sent", ask_sent_payload(comment, outcome))
                     .await;
@@ -807,14 +888,14 @@ impl Sink {
         seq: &Value,
     ) -> Result<(), RpcError> {
         match self {
-            Sink::Local(_) => {
+            Sink::Local => {
                 let seq = seq.as_f64().unwrap_or(f64::NAN);
                 let core = shared.lock().await;
                 core.lend(core.obj.engine.for_host().chat_unsend(chat, seq))
                     .await
                     .map_err(rpc)
             }
-            Sink::Provider(external) => {
+            Sink::Provider(external, _) => {
                 external
                     .job(shared, "obj_chat_unsend", json!({"chat": chat, "seq": seq}))
                     .await;
@@ -830,14 +911,14 @@ impl Sink {
         seq: &Value,
     ) -> Result<(), RpcError> {
         match self {
-            Sink::Local(_) => {
+            Sink::Local => {
                 let seq = seq.as_f64().unwrap_or(f64::NAN);
                 let core = shared.lock().await;
                 core.lend(core.obj.engine.for_host().chat_sent(chat, seq))
                     .await
                     .map_err(rpc)
             }
-            Sink::Provider(external) => {
+            Sink::Provider(external, _) => {
                 external
                     .job(shared, "obj_chat_sent", json!({"chat": chat, "seq": seq}))
                     .await;
@@ -857,13 +938,19 @@ impl Sink {
             return Ok(());
         };
         match self {
-            Sink::Local(_) => {
+            Sink::Local => {
                 let core = shared.lock().await;
                 core.lend(core.obj.engine.for_host().idem_store(caller, key, result))
                     .await
                     .map_err(rpc)
             }
-            Sink::Provider(external) => {
+            Sink::Provider(external, Some(send)) => {
+                let core = shared.lock().await;
+                core.obj_queue_finish(caller, key, send, result).await?;
+                external.wake_jobs(core.obj.core());
+                Ok(())
+            }
+            Sink::Provider(external, None) => {
                 let core = shared.lock().await;
                 let kept = if result.is_null() {
                     json!("forgotten")
@@ -891,6 +978,7 @@ async fn judged_send_held(
     params: Map<String, Value>,
     via: Option<&str>,
     obj: &Value,
+    provider_ask: Option<&ProviderAsk<'_>>,
 ) -> Result<(Value, OwnedMutexGuard<Core>), RpcError> {
     let mut guard = shared.clone().lock_owned().await;
     guard.policy_gate().await?;
@@ -909,6 +997,7 @@ async fn judged_send_held(
         link: None,
         objectives: true,
         obj_tag: Some((via, obj)),
+        provider_ask,
     };
     let mut round = 0;
     let mut charged = Vec::new();
@@ -966,8 +1055,20 @@ pub(super) fn same_operation(kept: &Value, cached: &Value) -> bool {
     !id(kept).is_null() && id(kept) == id(cached)
 }
 
+impl External {
+    // Saving a plan or generation and running the judge can all wait off the core.
+    pub(super) fn ask_attempt(&self, method: &str, result: &Value) -> Option<Attempt> {
+        if method != "obj_ask" || result.get("duplicate").is_some_and(truthy) {
+            return None;
+        }
+        let to = result["send"]["to"].as_str()?;
+        Some(self.attempts.begin("obj_ask_sent", json!({"to": to})))
+    }
+}
+
 /// sends what an ask or a chat turn returned through the ordinary send path, as the caller's endpoint or the human, and reports it
 /// back; a retried `client_id` answers its stored result without sending again
+#[allow(clippy::too_many_arguments)]
 async fn send(
     shared: &SharedCore,
     conn: ConnectionId,
@@ -975,29 +1076,13 @@ async fn send(
     result: Value,
     params: &Map<String, Value>,
     caller: &str,
-    mut sink: Sink,
+    sink: &Sink<'_>,
+    ask: Option<Attempt>,
 ) -> Result<Value, RpcError> {
     let client_id = params.get("client_id");
-    let duplicate = result.get("duplicate").is_some_and(truthy);
-    // Both the generation write and the judge can wait without holding the core.
-    let ask = match (&mut sink, method, result["send"]["to"].as_str()) {
-        (Sink::Local(ask), _, _) => ask.take(),
-        (Sink::Provider(external), "obj_ask", Some(to)) if !duplicate => {
-            Some(external.attempts.begin("obj_ask_sent", json!({"to": to})))
-        }
-        _ => None,
-    };
-    if let Sink::Provider(_) = sink {
-        if let Some(Value::String(key)) = client_id {
-            shared.lock().await.obj_idem_gen(caller, key, true).await?;
-        }
-        if !result.is_object() {
-            return Ok(result);
-        }
-    }
-    if duplicate {
+    if result.get("duplicate").is_some_and(truthy) {
         let cached = without(&result, &["duplicate", "send"]);
-        let (Sink::Provider(_), Some(Value::String(key))) = (&sink, client_id) else {
+        let (Sink::Provider(_, None), Some(Value::String(key))) = (sink, client_id) else {
             return Ok(cached);
         };
         let kept = shared
@@ -1056,7 +1141,8 @@ async fn send(
             Some(to) => {
                 body.insert("to".into(), json!(to));
                 async {
-                    let (sent, guard) = judged_send_held(shared, conn, body, None, &obj).await?;
+                    let (sent, guard) =
+                        judged_send_held(shared, conn, body, None, &obj, None).await?;
                     if let Some(hold) = sent["held"]["hold_id"].as_str() {
                         let turn = json!({"chat": chat, "seq": out["seq"], "obj": obj});
                         guard
@@ -1087,6 +1173,11 @@ async fn send(
         let to = spec["to"].as_str().map(str::to_owned);
         let via = spec["via"].as_str().map(str::to_owned);
         let obj = spec.get("obj").cloned().unwrap_or(Value::Null);
+        let mut ask = ask;
+        let provider = match sink {
+            Sink::Provider(external, _) => Some(ProviderAsk::new(external, &spec, ask.take())),
+            Sink::Local => None,
+        };
         let sent = match &address {
             None => Err(RpcError::new(
                 ErrorCode::NotFound,
@@ -1095,11 +1186,44 @@ async fn send(
             Some(address) => {
                 body.insert("to".into(), json!(address));
                 body.insert("kind".into(), json!("request"));
-                judged_send_held(shared, conn, body, via.as_deref(), &obj).await
+                judged_send_held(shared, conn, body, via.as_deref(), &obj, provider.as_ref()).await
             }
         };
-        // A successful send holds the core through registration.
-        drop(ask);
+        if let Some(provider) = provider {
+            let state = provider
+                .state
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner());
+            match state {
+                AskState::Sending(attempt) => ask = attempt,
+                AskState::RolledBack => {}
+                AskState::Committed(message, registration) => {
+                    match sent {
+                        Ok((_, guard)) => drop(guard),
+                        Err(error) => {
+                            tracing::warn!(%error, "objectives: ask judge bookkeeping failed");
+                        }
+                    }
+                    let payload = ProviderAsk::payload(provider.tag, &message);
+                    final_["message"] = json!(message);
+                    register_delay().await;
+                    if let Err(error) = sink
+                        .idem_store(shared, caller, client_id, final_.clone())
+                        .await
+                    {
+                        tracing::warn!(%error, "objectives: could not save the committed ask");
+                    }
+                    if let Err(error) = provider
+                        .external
+                        .try_registration(shared, registration, payload)
+                        .await
+                    {
+                        tracing::warn!(%error, "objectives: could not settle the ask registration");
+                    }
+                    return Ok(final_);
+                }
+            }
+        }
         let sent = match sent {
             Ok((sent, guard)) if !sent["held"].is_object() => {
                 register_delay().await;
@@ -1108,18 +1232,19 @@ async fn send(
                     message: id.clone(),
                     to: to.clone(),
                 };
-                match &sink {
-                    Sink::Local(_) => guard
-                        .lend(guard.obj.engine.for_host().ask_sent(&comment, outcome))
-                        .await
-                        .map_err(rpc)?,
-                    Sink::Provider(external) => {
-                        external
-                            .job_held(&guard, "obj_ask_sent", ask_sent_payload(&comment, outcome))
+                match sink {
+                    Sink::Local => {
+                        guard
+                            .lend(guard.obj.engine.for_host().ask_sent(&comment, outcome))
                             .await
+                            .map_err(rpc)?;
+                        drop(ask);
+                    }
+                    Sink::Provider(external, _) => {
+                        let payload = ask_sent_payload(&comment, outcome);
+                        external.register_ask(shared, guard, payload, ask).await?;
                     }
                 }
-                drop(guard);
                 final_["message"] = json!(id);
                 None
             }
@@ -1129,11 +1254,15 @@ async fn send(
                 guard
                     .obj_state(&format!("hold:{hold}"), Some(&kept.to_string()))
                     .await?;
+                drop(ask);
                 drop(guard);
                 register_delay().await;
                 Some(Ok(()))
             }
-            Err(error) => Some(Err(error)),
+            Err(error) => {
+                drop(ask);
+                Some(Err(error))
+            }
         };
         match sent {
             None => {}
@@ -1188,100 +1317,50 @@ pub(super) async fn provider_call(
     let key = params
         .get("client_id")
         .and_then(Value::as_str)
-        .filter(|_| method == "obj_ask" || method == "obj_chat_send")
-        .map(str::to_owned);
-    let (pcaller, forgotten) = {
-        let core = shared.lock().await;
-        // A repair during principal sync may have rebound the connection.
-        let pcaller = if key.is_some() && matches!(actor, Some(Actor::Endpoint { .. })) {
-            let live = core.obj_live_actor(conn).await?;
-            core.obj_provider_caller(live.as_ref()).await?
-        } else {
-            core.obj_provider_caller(actor.as_ref()).await?
-        };
-        let forgotten = if let Some(key) = &key {
-            let kept = core.obj_idem_local(&pcaller.principal, key, None).await?;
-            let object = kept.as_ref().filter(|k| k.is_object());
-            if object.is_some_and(|k| k["result"].is_null() && k["boot"] == boot()) {
-                let mut error = RpcError::new(
-                    ErrorCode::Unavailable,
-                    format!("the first call with client_id {key} is still running"),
-                );
-                if let Some(data) = error.data.as_mut() {
-                    data.extra.insert("retry_after".into(), json!(1));
-                }
-                return Err(error);
-            }
-            let mut pending = json!({"result": null, "boot": boot()});
-            if let Some(prior) = object.map(|k| &k["result"]).filter(|r| !r.is_null()) {
-                pending["prior"] = prior.clone();
-            }
-            core.obj_idem_local(&pcaller.principal, key, Some(&pending))
-                .await?;
-            kept.as_ref().is_some_and(|k| k == "forgotten")
-        } else {
-            false
-        };
-        (pcaller, forgotten)
-    };
-    let principal = pcaller.principal.clone();
-    if let Some(key) = &key
-        && forgotten
-    {
-        let mut forget = Map::new();
-        forget.insert("caller".into(), json!(principal));
-        forget.insert("key".into(), json!(key));
-        forget.insert("result".into(), Value::Null);
-        if let Err(error) = external
-            .provider
-            .call(&system(), "obj_idem_store", forget)
-            .await
-        {
-            shared
-                .lock()
-                .await
-                .obj_idem_local(&principal, key, Some(&json!("forgotten")))
-                .await?;
-            return Err(rpc(error));
-        }
-        let core = shared.lock().await;
-        core.obj_job_drop("obj_idem_store", &principal, key).await?;
-        core.obj_idem_gen(&principal, key, true).await?;
+        .filter(|_| method == "obj_ask" || method == "obj_chat_send");
+    if key.is_some() && !external.ready(shared).await {
+        return Err(RpcError::new(
+            ErrorCode::Unavailable,
+            "provider capabilities unavailable",
+        ));
     }
-    let mut out = match external
-        .provider
-        .call(&pcaller, method, local.clone())
-        .await
-    {
-        Ok(out) => out,
-        Err(error) => {
-            if let Some(key) = &key {
-                let core = shared.lock().await;
-                let pending = core.obj_idem_local(&principal, key, None).await?;
-                if let Some(pending) = pending.filter(|p| p.is_object() && p["result"].is_null()) {
-                    let restored = match pending.get("prior") {
-                        Some(prior) => json!({"result": prior}),
-                        None => Value::Null,
-                    };
-                    core.obj_idem_local(&principal, key, Some(&restored))
-                        .await?;
-                }
-            }
-            return Err(rpc(error));
-        }
+    let core = shared.lock().await;
+    // Principal sync and capability discovery can both outlive a session repair.
+    let pcaller = if key.is_some() && matches!(actor, Some(Actor::Endpoint { .. })) {
+        let live = core.obj_live_actor(conn).await?;
+        core.obj_provider_caller(live.as_ref()).await?
+    } else {
+        core.obj_provider_caller(actor.as_ref()).await?
     };
-    if method == "obj_ask" || method == "obj_chat_send" {
+    let mut sending = None;
+    let plan = if let (Some(key), Some(home)) = (key, external.home()) {
+        sending = Some(Sending::begin(&core.obj.sending, &pcaller.principal, key)?);
+        drop(core);
+        external
+            .provider_plan(shared, &pcaller, key, home, method, &local)
+            .await?
+    } else {
+        legacy_call(shared, core, &external, &pcaller, method, &local, key).await?
+    };
+    let (mut out, operation, ask, replay) = match plan {
+        Plan::First(op, result, ask) => (result, Some(op), ask, false),
+        Plan::Replay(result) => (result, None, None, true),
+        Plan::Legacy(result, ask) => (result, None, ask, false),
+    };
+    if !replay && matches!(method, "obj_ask" | "obj_chat_send") && out.is_object() {
         out = send(
             shared,
             conn,
             method,
             out,
             params,
-            &principal,
-            Sink::Provider(external.clone()),
+            &pcaller.principal,
+            &Sink::Provider(external.clone(), operation.as_ref()),
+            ask,
         )
         .await?;
     }
+    drop(sending);
     shared.lock().await.obj_flush().await;
     if wait > 0.0 && method == "obj_ask" && truthy(&out["pending"]) && out["message"].is_string() {
         let item = out["ask"]["item"].as_str().unwrap_or_default().to_owned();
@@ -1327,6 +1406,84 @@ pub(super) async fn provider_call(
         }
     }
     Ok(out)
+}
+
+async fn legacy_call(
+    shared: &SharedCore,
+    core: tokio::sync::MutexGuard<'_, Core>,
+    external: &External,
+    pcaller: &scp_objectives::ObjProviderCaller,
+    method: &str,
+    local: &Map<String, Value>,
+    key: Option<&str>,
+) -> Result<Plan, RpcError> {
+    let principal = pcaller.principal.as_str();
+    let forgotten = if let Some(key) = key {
+        core.prior_provider_send(external, principal, key).await?;
+        let kept = core.obj_idem_local(principal, key, None).await?;
+        let object = kept.as_ref().filter(|k| k.is_object());
+        if object.is_some_and(|k| k["result"].is_null() && k["boot"] == boot()) {
+            let mut error = RpcError::new(
+                ErrorCode::Unavailable,
+                format!("the first call with client_id {key} is still running"),
+            );
+            if let Some(data) = error.data.as_mut() {
+                data.extra.insert("retry_after".into(), json!(1));
+            }
+            return Err(error);
+        }
+        let mut pending = json!({"result": null, "boot": boot()});
+        if let Some(prior) = object.map(|k| &k["result"]).filter(|r| !r.is_null()) {
+            pending["prior"] = prior.clone();
+        }
+        core.obj_idem_local(principal, key, Some(&pending)).await?;
+        kept.as_ref().is_some_and(|k| k == "forgotten")
+    } else {
+        false
+    };
+    drop(core);
+    if let Some(key) = key
+        && forgotten
+    {
+        if let Err(error) = external.legacy_forget(principal, key).await {
+            shared
+                .lock()
+                .await
+                .obj_idem_local(principal, key, Some(&json!("forgotten")))
+                .await?;
+            return Err(error);
+        }
+        let core = shared.lock().await;
+        core.obj_job_drop("obj_idem_store", principal, key).await?;
+        core.obj_idem_gen(principal, key, true).await?;
+    }
+    match external.provider.call(pcaller, method, local.clone()).await {
+        Ok(out) => {
+            let ask = external.ask_attempt(method, &out);
+            if let Some(key) = key {
+                shared
+                    .lock()
+                    .await
+                    .obj_idem_gen(principal, key, true)
+                    .await?;
+            }
+            Ok(Plan::Legacy(out, ask))
+        }
+        Err(error) => {
+            if let Some(key) = key {
+                let core = shared.lock().await;
+                let pending = core.obj_idem_local(principal, key, None).await?;
+                if let Some(pending) = pending.filter(|p| p.is_object() && p["result"].is_null()) {
+                    let restored = match pending.get("prior") {
+                        Some(prior) => json!({"result": prior}),
+                        None => Value::Null,
+                    };
+                    core.obj_idem_local(principal, key, Some(&restored)).await?;
+                }
+            }
+            Err(rpc(error))
+        }
+    }
 }
 
 /// an ask's answer comment at the provider, read from the item's comments from where the last read stopped
@@ -1669,7 +1826,7 @@ impl Core {
                             "obj_chat_unsend",
                             json!({"chat": chat, "seq": turn["seq"]}),
                         )
-                        .await;
+                        .await?;
                 }
                 None => {
                     let seq = turn["seq"].as_f64().unwrap_or(f64::NAN);
@@ -1688,22 +1845,19 @@ impl Core {
     pub(crate) async fn obj_hold_released(
         &mut self,
         hold: &str,
+        ask: &Value,
         released: &Value,
     ) -> Result<(), RpcError> {
-        let Some(kept) = self.obj_state(&format!("hold:{hold}"), None).await? else {
+        let Some(id) = released["id"].as_str() else {
             return Ok(());
         };
-        let Some(id) = released["id"].as_str().filter(|_| !kept.is_empty()) else {
-            return Ok(());
-        };
-        let ask: Value = serde_json::from_str(&kept).unwrap_or(Value::Null);
         if let Some(chat) = ask["chat"].as_str() {
             let seq = &ask["seq"];
             match self.obj.external.clone() {
                 Some(external) => {
                     external
                         .job_held(self, "obj_chat_sent", json!({"chat": chat, "seq": seq}))
-                        .await;
+                        .await?;
                 }
                 None => {
                     let seq = seq.as_f64().unwrap_or(f64::NAN);
@@ -1725,7 +1879,7 @@ impl Core {
             Some(external) => {
                 external
                     .job_held(self, "obj_ask_sent", ask_sent_payload(comment, outcome))
-                    .await;
+                    .await?;
             }
             None => {
                 self.lend(self.obj.engine.for_host().ask_sent(comment, outcome))

@@ -2385,6 +2385,7 @@ flag   := blocked | blocking | subscribed | archived | needs_human | mine
   - `held: true` means the judge held the message.
 - A `reply` to it from the target is stored as a comment of kind `answer` replying to the ask, with an `answered` event. It is returned as `answer` when it comes within `wait_s` (at most `waitMaxS`) and the caller still sees the item.
 - A refused send keeps the ask, with its error in the comment's `error` and the result's `error`, and `pending: false`.
+- If the host cannot store the request (together with its registration where a provider is configured), it refuses the send with `unavailable`, keeps the ask with that error and `pending: false`, and returns the result stored with the provider for a retried `client_id`.
 - An ask's message takes answers for 7 days. The host's first report that the ask was sent wins: a later report, a failure reported after it, a report on an answered ask and one more than 7 days after the ask was made change nothing.
 
 **Wake.** `obj_wake {item, note?, fresh?}` answers `{outcome, target, message?, to?}`, where `outcome` is `live`, `waking`, `queued`, `fresh` or `throttled`.

@@ -1,7 +1,7 @@
 //! An external objectives provider in place of the broker's own storage (SPEC Appendix I): its binding from the environment, the
 //! principals it is sent, the host calls kept and retried until they reach it, the host's copy of idempotent results, grant mapping,
 //! and the frames it reports.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -18,6 +18,7 @@ use scp_objectives::{
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, mpsc};
 
+use super::provider_grants::ProviderGrant;
 use super::{Shared, Watch, locked, rpc};
 use crate::authority::Actor;
 use crate::core::{Core, SharedCore, integer, now_ms, text};
@@ -44,8 +45,28 @@ pub(crate) fn boot() -> &'static str {
     BOOT.get_or_init(|| crate::claims::token("boot"))
 }
 
+fn registration_fault() -> Option<&'static str> {
+    static FAULT: OnceLock<Option<String>> = OnceLock::new();
+    FAULT
+        .get_or_init(|| super::test_hook("SCP_TEST_ASK_REGISTER_FAULT"))
+        .as_deref()
+}
+
 const RETRY_MS: u64 = 30_000;
 const PRINCIPALS_EVERY: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static PROVIDER_NOW: i64;
+}
+
+pub(super) fn provider_now() -> i64 {
+    #[cfg(test)]
+    if let Ok(now) = PROVIDER_NOW.try_with(|now| *now) {
+        return now;
+    }
+    now_ms()
+}
 
 /// An external objectives provider from the environment: `SCP_OBJECTIVES_URL`, with its secret read from the file
 /// `SCP_OBJECTIVES_SECRET_FILE` or the variable `SCP_OBJECTIVES_SECRET_ENV` names; the secret is never printed.
@@ -82,15 +103,18 @@ pub fn provider_from_env(
 /// The provider and the host's state around it.
 pub(crate) struct External {
     pub provider: Arc<dyn ObjectivesProvider>,
+    pub(super) target: String,
     /// the principal stamp the provider holds the records of
     stamp: std::sync::Mutex<String>,
     /// principal syncs run one after another, so an older snapshot never lands after a newer one
     sync: Mutex<()>,
+    /// Ask registrations currently being attempted by the sender.
+    registering: std::sync::Mutex<HashSet<i64>>,
     running: AtomicBool,
     /// a pass was asked for while one ran: the running pass reads the due calls again before it ends
-    again: AtomicBool,
+    pub(super) again: AtomicBool,
     pub retry_ms: u64,
-    /// First attempts have no host job until they need a retry.
+    /// Calls in flight can outlive their durable records.
     pub(super) attempts: Attempts,
     cursor: Shared<Option<String>>,
     subscription: std::sync::Mutex<Option<Subscription>>,
@@ -111,7 +135,11 @@ impl HostJob {
         match self.method {
             "obj_grant_map" => either(&job["endpoint"]) || either(&job["granter"]),
             "grant_recheck" => either(&job["endpoint"]),
-            "obj_idem_store" => either(&job["caller"]),
+            "provider_grant_map" => {
+                either(&job["endpoint"])
+                    || (job["mapping"].is_null() && either(&job["spend"]["granter"]))
+            }
+            "obj_idem_store" | "provider_idem_store" => either(&job["caller"]),
             "obj_ask" => either(&job["to"]),
             "obj_ask_sent" => job["to"] == tool,
             "obj_answered" => job["from"] == tool,
@@ -133,7 +161,7 @@ impl Attempts {
         }
     }
 
-    fn binds(&self, tool: &str, hook: &str) -> bool {
+    pub(super) fn binds(&self, tool: &str, hook: &str) -> bool {
         locked(&self.0).iter().any(|job| job.binds(tool, hook))
     }
 }
@@ -151,8 +179,16 @@ impl Drop for Attempt {
 
 #[derive(Clone, Copy)]
 enum GrantCheck<'a> {
-    Map(&'a Value),
+    Map(&'a Value, Option<(i64, &'a ProviderGrant)>),
     Recheck(i64),
+}
+
+pub(super) struct Registration(Arc<External>, i64);
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        locked(&self.0.registering).remove(&self.1);
+    }
 }
 
 struct Cursor(Shared<Option<String>>, mpsc::UnboundedSender<Event>, u64);
@@ -185,9 +221,11 @@ fn obj_ref(value: &Value) -> Option<ObjRef> {
 impl External {
     pub fn new(provider: Arc<dyn ObjectivesProvider>, retry_ms: Option<u64>) -> Self {
         Self {
+            target: crate::claims::hash(&provider.destination()),
             provider,
             stamp: std::sync::Mutex::default(),
             sync: Mutex::new(()),
+            registering: std::sync::Mutex::default(),
             running: AtomicBool::new(false),
             again: AtomicBool::new(false),
             retry_ms: retry_ms.unwrap_or(RETRY_MS),
@@ -199,8 +237,44 @@ impl External {
         }
     }
 
-    fn closing(&self) -> bool {
+    pub(super) fn closing(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn home(&self) -> Option<String> {
+        self.provider
+            .provider_ops()
+            .filter(|ops| ops.version == 1)
+            .map(|ops| ops.home)
+    }
+
+    pub(super) async fn ready(&self, shared: &SharedCore) -> bool {
+        let served = shared.lock().await.obj.served.clone();
+        if !served.load(Ordering::SeqCst) && self.start().await {
+            served.store(true, Ordering::SeqCst);
+        }
+        served.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn binding_change(&self, target: &str, home: &str) -> Option<&'static str> {
+        if target != self.target {
+            return Some("binding_changed");
+        }
+        match self.home().as_deref() {
+            None => Some("downgraded"),
+            Some(current) if current != home => Some("binding_changed"),
+            Some(_) => None,
+        }
+    }
+
+    pub(super) fn require_binding(&self, target: &str, home: &str) -> Result<(), RpcError> {
+        if self.binding_change(target, home).is_some() {
+            return Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "the original provider binding is not available",
+            ));
+        }
+        Ok(())
     }
 
     /// starts the provider: whether it answered its capabilities
@@ -256,13 +330,11 @@ impl External {
         loop {
             tokio::select! {
                 _ = principals.tick() => {
-                    let _ = self.sync_principals(&shared, true).await;
+                    if self.sync_principals(&shared, true).await {
+                        self.jobs(&shared).await;
+                    }
                 }
                 _ = retry.tick() => {
-                    let served = shared.lock().await.obj.served.clone();
-                    if !served.load(Ordering::SeqCst) && self.start().await {
-                        served.store(true, Ordering::SeqCst);
-                    }
                     self.jobs(&shared).await;
                 }
             }
@@ -380,14 +452,6 @@ impl External {
         }
     }
 
-    /// [`External::job`] for a caller that holds the core: it registers before another request takes the core
-    pub async fn job_held(&self, core: &Core, method: &'static str, payload: Value) {
-        let attempt = self.attempts.begin(method, payload);
-        if self.try_job(&attempt.job).await {
-            self.retry_job(core, &attempt.job).await;
-        }
-    }
-
     /// True when the first call needs a durable retry.
     async fn try_job(&self, job: &HostJob) -> bool {
         let Value::Object(params) = job.payload.clone() else {
@@ -415,6 +479,74 @@ impl External {
         }
     }
 
+    pub(super) fn reserve_ask(self: &Arc<Self>, id: i64) -> Registration {
+        locked(&self.registering).insert(id);
+        Registration(self.clone(), id)
+    }
+
+    /// A forward or duplicate has no new local message transaction.
+    pub(super) async fn register_ask(
+        self: &Arc<Self>,
+        shared: &SharedCore,
+        core: tokio::sync::OwnedMutexGuard<Core>,
+        payload: Value,
+        ask: Option<Attempt>,
+    ) -> Result<(), RpcError> {
+        let id = core.obj_job_add("obj_ask_sent", &payload, 0).await?;
+        drop(ask);
+        let registration = self.reserve_ask(id);
+        drop(core);
+        self.try_registration(shared, registration, payload).await
+    }
+
+    pub(super) async fn try_registration(
+        self: &Arc<Self>,
+        shared: &SharedCore,
+        registration: Registration,
+        payload: Value,
+    ) -> Result<(), RpcError> {
+        let Value::Object(params) = payload else {
+            return Err(RpcError::internal());
+        };
+        let retry = self
+            .provider
+            .call(&system(), "obj_ask_sent", params)
+            .await
+            .is_err_and(|e| e.code == ErrorCode::Unavailable);
+        if !self.closing() {
+            shared
+                .lock()
+                .await
+                .obj_job_done(registration.1, retry, 0, self.retry_ms)
+                .await?;
+            drop(registration);
+            self.wake_jobs(Some(shared.clone()));
+        }
+        Ok(())
+    }
+
+    /// Hold reports wait for the caller to release the core and commit.
+    pub async fn job_held(
+        self: &Arc<Self>,
+        core: &Core,
+        method: &'static str,
+        payload: Value,
+    ) -> Result<(), RpcError> {
+        let attempt = self.attempts.begin(method, payload);
+        core.obj_job_add(method, &attempt.job.payload, 0).await?;
+        self.wake_jobs(core.obj.core());
+        Ok(())
+    }
+
+    pub(crate) fn wake_jobs(self: &Arc<Self>, shared: Option<SharedCore>) {
+        if let Some(shared) = shared {
+            let external = self.clone();
+            tokio::spawn(async move {
+                external.jobs(&shared).await;
+            });
+        }
+    }
+
     /// retries the host calls that are due, one pass at a time
     pub async fn jobs(&self, shared: &SharedCore) {
         self.again.store(true, Ordering::SeqCst);
@@ -427,6 +559,10 @@ impl External {
     }
 
     async fn jobs_due(&self, shared: &SharedCore) {
+        if self.closing() {
+            return;
+        }
+        let ready = self.ready(shared).await;
         let due = match shared.lock().await.obj_jobs_due(50).await {
             Ok(due) => due,
             Err(_) => return,
@@ -435,10 +571,21 @@ impl External {
             if self.closing() {
                 return;
             }
+            if kind == "provider_grant_map" {
+                self.grant_job(shared, id, payload, attempts, ready).await;
+                continue;
+            }
+            if kind == "provider_idem_store" {
+                self.finish_job(shared, id, payload, attempts, ready).await;
+                continue;
+            }
             let outcome: Result<(), RpcError> = async {
                 self.principals_fresh(shared).await?;
                 {
                     let core = shared.lock().await;
+                    if locked(&self.registering).contains(&id) {
+                        return Ok(());
+                    }
                     if !core.obj_job_live(id).await? {
                         return Ok(());
                     }
@@ -448,7 +595,7 @@ impl External {
                     {
                         return Ok(());
                     }
-                    if !core.obj_idem_current(&kind, &payload).await? {
+                    if kind == "obj_idem_store" && !core.obj_idem_current(&kind, &payload).await? {
                         core.obj_job_done(id, false, attempts, self.retry_ms)
                             .await?;
                         return Ok(());
@@ -535,10 +682,20 @@ impl External {
         endpoint: &str,
         mapped: &Value,
     ) -> Result<(), RpcError> {
+        self.confirm_grant(shared, endpoint, mapped, None).await
+    }
+
+    pub(super) async fn confirm_grant(
+        &self,
+        shared: &SharedCore,
+        endpoint: &str,
+        mapped: &Value,
+        grant: Option<(i64, &ProviderGrant)>,
+    ) -> Result<(), RpcError> {
         let Some(item) = mapped["item"].as_str() else {
             return Ok(());
         };
-        self.check_grant(shared, endpoint, item, GrantCheck::Map(mapped))
+        self.check_grant(shared, endpoint, item, GrantCheck::Map(mapped, grant))
             .await
     }
 
@@ -550,14 +707,21 @@ impl External {
         item: &str,
         check: GrantCheck<'_>,
     ) -> Result<(), RpcError> {
-        let mapped = match check {
-            GrantCheck::Map(value) => Some(value),
-            GrantCheck::Recheck(_) => None,
+        let (mapped, grant) = match check {
+            GrantCheck::Map(value, grant) => (Some(value), grant),
+            GrantCheck::Recheck(_) => (None, None),
         };
         for _ in 0..5 {
             let (caller, before) = {
                 let core = shared.lock().await;
-                if has_org_spend(&core, endpoint).await? {
+                if let Some((id, job)) = grant {
+                    if !core.obj_provider_grant_live(job).await? {
+                        return core.obj_provider_grant_done(id, job, false).await;
+                    }
+                } else if core.endpoint(endpoint).await?.is_some_and(|row| {
+                    text(&row, "obj_spend").is_some()
+                        || (mapped.is_some() && text(&row, "obj_provider").is_some())
+                }) {
                     return Ok(());
                 }
                 let caller = core
@@ -583,7 +747,9 @@ impl External {
                     return Err(RpcError::new(ErrorCode::Unavailable, error.message));
                 }
                 Err(error) if error.code == ErrorCode::Unavailable => return Err(rpc(error)),
-                Err(error) if mapped.is_none() || error.code == ErrorCode::NotFound => {
+                Err(error)
+                    if mapped.is_none() || grant.is_some() || error.code == ErrorCode::NotFound =>
+                {
                     json!({"agent": null})
                 }
                 Err(error) => return Err(rpc(error)),
@@ -611,11 +777,11 @@ impl External {
                 && category != Some("completed")
                 && category != Some("canceled")
                 && now["archived_at"].is_null();
+            if let Some((id, job)) = grant {
+                return core.obj_provider_grant_done(id, job, current).await;
+            }
             match (mapped, current) {
-                (Some(mapped), true) if !has_org_spend(&core, endpoint).await? => {
-                    advance_grant_revision(&core, item).await?;
-                    core.obj_set_objective(endpoint, Some(mapped)).await?;
-                }
+                (Some(mapped), true) => core.obj_set_objective(endpoint, item, mapped).await?,
                 (None, false) => {
                     core.store
                         .all(
@@ -806,11 +972,12 @@ impl External {
 impl Core {
     pub(crate) async fn obj_host_bound(&self, tool: &str, hook: &str) -> Result<bool, RpcError> {
         if self.obj.ask_attempts.binds(tool, hook)
-            || self
-                .obj
-                .external
-                .as_ref()
-                .is_some_and(|external| external.attempts.binds(tool, hook))
+            || self.obj.external.as_ref().is_some_and(|external| {
+                locked(&self.obj.sending)
+                    .iter()
+                    .any(|(caller, _)| caller == tool || caller == hook)
+                    || external.attempts.binds(tool, hook)
+            })
         {
             return Ok(true);
         }
@@ -854,7 +1021,8 @@ impl Core {
                 .store
                 .all(
                     "SELECT 1 FROM obj_bridge_grants WHERE worker IN (?, ?)
-                     OR json_extract(CASE WHEN json_valid(spend) THEN spend END, '$.granter') IN (?, ?) LIMIT 1",
+                     OR json_extract(CASE WHEN json_valid(spend) THEN spend END, '$.granter')
+                        IN (?, ?) LIMIT 1",
                     &[s(tool), s(hook), s(tool), s(hook)],
                 )
                 .await?
@@ -894,14 +1062,14 @@ impl Core {
         {
             return Ok(true);
         }
-        // A store opened after the TypeScript broker can still have live provider operations.
         if has("obj_host_sends")
             && !self
                 .store
                 .all(
                     "SELECT 1 FROM obj_host_sends WHERE caller IN (?, ?)
-                     AND json_extract(CASE WHEN json_valid(value) THEN value END, '$.expires') > ? LIMIT 1",
-                    &[s(tool), s(hook), SqlValue::Int(now)],
+                     AND json_extract(CASE WHEN json_valid(value) THEN value END, '$.expires')
+                         > ? LIMIT 1",
+                    &[s(tool), s(hook), SqlValue::Int(provider_now())],
                 )
                 .await?
                 .is_empty()
@@ -945,55 +1113,86 @@ impl Core {
         Ok(!self
             .store
             .all(
-                "WITH pair(tool, hook) AS (VALUES (?, ?)),
-                 jobs AS (SELECT kind, CASE WHEN json_valid(payload) THEN payload END AS payload FROM obj_host_jobs)
-                 SELECT 1 FROM pair, jobs WHERE (
-                   (kind IN ('obj_idem_store', 'provider_idem_store') AND json_extract(payload, '$.caller') IN (tool, hook))
-                   OR (kind IN ('obj_grant_map', 'provider_grant_map', 'grant_recheck') AND json_extract(payload, '$.endpoint') IN (tool, hook))
-                   OR (kind = 'obj_grant_map' AND json_extract(payload, '$.granter') IN (tool, hook))
-                   OR (kind = 'provider_grant_map' AND json_extract(payload, '$.mapping') IS NULL
-                     AND json_extract(payload, '$.spend.granter') IN (tool, hook))
-                   OR (kind = 'obj_release' AND tool IN (json_extract(payload, '$.agent'), json_extract(payload, '$.to')))
-                   OR (kind = 'obj_ask_sent' AND json_extract(payload, '$.to') = tool)
-                   OR (kind = 'obj_answered' AND json_extract(payload, '$.from') = tool)
-                 ) LIMIT 1",
+                "WITH pair(tool, hook) AS (VALUES (?, ?))
+                 SELECT 1 FROM pair, obj_host_jobs WHERE
+                   (kind IN ('obj_idem_store', 'provider_idem_store')
+                     AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.caller')
+                         IN (tool, hook))
+                   OR (kind IN ('obj_grant_map', 'provider_grant_map', 'grant_recheck')
+                     AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.endpoint')
+                         IN (tool, hook))
+                   OR (kind = 'obj_grant_map'
+                     AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.granter')
+                         IN (tool, hook))
+                   OR (kind = 'provider_grant_map'
+                     AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.mapping')
+                         IS NULL
+                     AND json_extract(CASE WHEN json_valid(payload) THEN payload END,
+                                      '$.spend.granter') IN (tool, hook))
+                   OR (kind = 'obj_release' AND tool IN (
+                     json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.agent'),
+                     json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.to')))
+                   OR (kind = 'obj_ask_sent'
+                     AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.to') = tool)
+                   OR (kind = 'obj_answered'
+                     AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.from') = tool)
+                 LIMIT 1",
                 &[s(tool), s(hook)],
             )
             .await?
             .is_empty())
     }
 
-    async fn obj_host_table(&self) -> Result<(), RpcError> {
+    pub(super) async fn obj_host_table(&self) -> Result<(), RpcError> {
         for statement in [
             "CREATE TABLE IF NOT EXISTS obj_host_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS obj_host_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS obj_host_seen (id TEXT PRIMARY KEY, at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS obj_host_idem (caller TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (caller, key))",
+            "CREATE TABLE IF NOT EXISTS obj_host_sends (
+                caller TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+                PRIMARY KEY (caller, key))",
         ] {
             self.store.all(statement, &[]).await?;
         }
         Ok(())
     }
 
-    /// a host call for the external provider that failed, retried until it reaches it
+    /// A later operation can reuse the same key, so finishes retire by job id.
     pub(crate) async fn obj_job_add(
         &self,
         kind: &str,
         payload: &Value,
         delay_ms: u64,
-    ) -> Result<(), RpcError> {
+    ) -> Result<i64, RpcError> {
         self.obj_host_table().await?;
+        if kind == "obj_ask_sent"
+            && payload["message"].is_string()
+            && let Some(fault) = registration_fault()
+        {
+            static FIRED: AtomicBool = AtomicBool::new(false);
+            if !FIRED.swap(true, Ordering::SeqCst) {
+                match fault {
+                    "fail" => return Err(RpcError::internal()),
+                    "crash" => std::process::exit(86),
+                    _ => {}
+                }
+            }
+        }
         self.store
             .all(
-                "INSERT INTO obj_host_jobs (kind, payload, attempts, next_at) VALUES (?, ?, 0, ?)",
+                "INSERT INTO obj_host_jobs (kind, payload, attempts, next_at)
+                 VALUES (?, ?, 0, ?) RETURNING id",
                 &[
                     s(kind),
                     s(payload.to_string()),
-                    SqlValue::Int(now_ms() + delay_ms as i64),
+                    SqlValue::Int(provider_now() + delay_ms as i64),
                 ],
             )
-            .await?;
-        Ok(())
+            .await?
+            .first()
+            .and_then(|row| integer(row, "id"))
+            .ok_or_else(RpcError::internal)
     }
 
     /// drops the queued host calls of `kind` for one caller's `client_id` key, which a newer call for that key replaces
@@ -1015,7 +1214,7 @@ impl Core {
         Ok(())
     }
 
-    /// whether an ask's `obj_ask_sent` waits for a retry: its answer goes to the provider only after it
+    /// Answers must wait for the first registration attempt as well as retries.
     pub(crate) async fn obj_ask_registering(&self, message: &str) -> Result<bool, RpcError> {
         self.obj_host_table().await?;
         Ok(!self
@@ -1046,11 +1245,61 @@ impl Core {
         limit: i64,
     ) -> Result<Vec<(i64, String, Value, i64)>, RpcError> {
         self.obj_host_table().await?;
+        let now = SqlValue::Int(provider_now());
+        let binding = self
+            .obj
+            .external
+            .as_ref()
+            .filter(|_| self.obj.served.load(Ordering::SeqCst));
+        let home = binding.and_then(|external| external.home());
+        // A known binding change makes the forget deadline take precedence over backoff.
+        // Guard each JSON input since Turso can evaluate a subquery outside an enclosing CASE.
+        const DUE: &str = "SELECT id, kind, payload, attempts FROM obj_host_jobs j
+         WHERE (next_at <= ?
+           OR (kind = 'provider_grant_map'
+             AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.mapping') IS NULL
+             AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.expires') <= ?)
+           OR (kind = 'provider_idem_store'
+             AND json_type(CASE WHEN json_valid(payload) THEN payload END, '$.result') = 'null'
+             AND (?
+               OR json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.target') != ?
+               OR json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.home') != ?)
+             AND EXISTS (
+               SELECT 1 FROM obj_host_sends
+               WHERE caller = json_extract(CASE WHEN json_valid(j.payload) THEN j.payload END,
+                                           '$.caller')
+                 AND key = json_extract(CASE WHEN json_valid(j.payload) THEN j.payload END, '$.key')
+                 AND json_extract(CASE WHEN json_valid(value) THEN value END, '$.state') = 'forget'
+                 AND json_extract(CASE WHEN json_valid(value) THEN value END, '$.job') = j.id
+                 AND json_extract(CASE WHEN json_valid(value) THEN value END, '$.op_id')
+                   = json_extract(CASE WHEN json_valid(j.payload) THEN j.payload END,
+                                  '$.expected_op')
+                 AND json_extract(CASE WHEN json_valid(value) THEN value END, '$.home')
+                   = json_extract(CASE WHEN json_valid(j.payload) THEN j.payload END, '$.home')
+                 AND json_extract(CASE WHEN json_valid(value) THEN value END, '$.target')
+                   = json_extract(CASE WHEN json_valid(j.payload) THEN j.payload END, '$.target')
+                 AND json_extract(CASE WHEN json_valid(value) THEN value END, '$.expires') <= ?
+             )))
+         AND (kind != 'provider_grant_map' OR NOT EXISTS (
+           SELECT 1 FROM obj_host_jobs e WHERE e.kind = j.kind AND e.id < j.id
+             AND json_extract(CASE WHEN json_valid(e.payload) THEN e.payload END, '$.endpoint')
+               = json_extract(CASE WHEN json_valid(j.payload) THEN j.payload END, '$.endpoint')
+             AND json_extract(CASE WHEN json_valid(e.payload) THEN e.payload END, '$.target')
+               = json_extract(CASE WHEN json_valid(j.payload) THEN j.payload END, '$.target')))
+         ORDER BY CASE WHEN kind = 'obj_answered' THEN 1 ELSE 0 END, id LIMIT ?";
         Ok(self
             .store
             .all(
-                "SELECT id, kind, payload, attempts FROM obj_host_jobs WHERE next_at <= ? ORDER BY CASE WHEN kind = 'obj_answered' THEN 1 ELSE 0 END, id LIMIT ?",
-                &[SqlValue::Int(now_ms()), SqlValue::Int(limit)],
+                DUE,
+                &[
+                    now.clone(),
+                    now.clone(),
+                    SqlValue::Int(i64::from(binding.is_some() && home.is_none())),
+                    binding.map_or(SqlValue::Null, |external| s(&external.target)),
+                    home.map_or(SqlValue::Null, s),
+                    now,
+                    SqlValue::Int(limit),
+                ],
             )
             .await?
             .iter()
@@ -1058,7 +1307,8 @@ impl Core {
                 (
                     integer(r, "id").unwrap_or(0),
                     text(r, "kind").unwrap_or_default().to_owned(),
-                    serde_json::from_str(text(r, "payload").unwrap_or("null")).unwrap_or(Value::Null),
+                    serde_json::from_str(text(r, "payload").unwrap_or("null"))
+                        .unwrap_or(Value::Null),
                     integer(r, "attempts").unwrap_or(0),
                 )
             })
@@ -1087,7 +1337,7 @@ impl Core {
                 "UPDATE obj_host_jobs SET attempts = ?, next_at = ? WHERE id = ?",
                 &[
                     SqlValue::Int(attempts + 1),
-                    SqlValue::Int(now_ms() + backoff as i64),
+                    SqlValue::Int(provider_now() + backoff as i64),
                     SqlValue::Int(id),
                 ],
             )
@@ -1286,18 +1536,24 @@ impl Core {
     async fn obj_set_objective(
         &self,
         endpoint: &str,
-        objective: Option<&Value>,
+        item: &str,
+        objective: &Value,
     ) -> Result<(), RpcError> {
-        self.store
-            .all(
-                "UPDATE endpoints SET objective = ? WHERE id = ? AND obj_spend IS NULL",
-                &[
-                    objective.map_or(SqlValue::Null, |o| s(o.to_string())),
-                    s(endpoint),
-                ],
-            )
-            .await?;
-        Ok(())
+        self.obj_atomic(async {
+            let installed = self
+                .store
+                .all(
+                    "UPDATE endpoints SET objective = ? WHERE id = ?
+                     AND obj_spend IS NULL AND obj_provider IS NULL RETURNING id",
+                    &[s(objective.to_string()), s(endpoint)],
+                )
+                .await?;
+            if !installed.is_empty() {
+                advance_grant_revision(self, item).await?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// delivers a message the provider asked for, past the per-recipient checks, once per frame id; a refused one is dropped
@@ -1398,19 +1654,12 @@ impl Core {
     }
 }
 
-async fn has_org_spend(core: &Core, endpoint: &str) -> Result<bool, RpcError> {
-    Ok(core
-        .endpoint(endpoint)
-        .await?
-        .is_some_and(|row| text(&row, "obj_spend").is_some()))
-}
-
 /// A grant read must retry if a frame moved the item or a new mapping landed during the read.
 async fn grant_marks(core: &Core, item: &str) -> Result<Option<String>, RpcError> {
     core.obj_state(&format!("rev:{item}"), None).await
 }
 
-async fn advance_grant_revision(core: &Core, item: &str) -> Result<(), RpcError> {
+pub(super) async fn advance_grant_revision(core: &Core, item: &str) -> Result<(), RpcError> {
     let rev = grant_marks(core, item)
         .await?
         .and_then(|r| r.parse::<u64>().ok())
@@ -1501,10 +1750,12 @@ mod tests {
     use crate::proto::Limits;
     use crate::state::Mode;
     use crate::store::sqlite::SqliteStore;
+    use scp_objectives::provider::ProviderOps;
     use tokio::sync::Notify;
 
     #[derive(Default)]
     struct Gate {
+        ops: bool,
         entered: Notify,
         resume: Notify,
     }
@@ -1513,6 +1764,12 @@ mod tests {
     impl ObjectivesProvider for Gate {
         fn name(&self) -> String {
             "gate".into()
+        }
+        fn provider_ops(&self) -> Option<ProviderOps> {
+            self.ops.then(|| ProviderOps {
+                version: 1,
+                home: "h_0123456789abcdef0123456789abcdef".into(),
+            })
         }
         fn capabilities(&self) -> Vec<String> {
             Vec::new()
@@ -1531,11 +1788,21 @@ mod tests {
             }
             self.entered.notify_one();
             self.resume.notified().await;
-            if method == "obj_ask" {
-                return Ok(json!({"send":{
+            if matches!(method, "obj_ask" | "provider_send") {
+                let ask = json!({"send":{
                     "to":"a", "address":"local/tool", "comment":"cmt_1",
                     "text":"question", "thread":"ask:1"
-                }}));
+                }});
+                if method == "obj_ask" {
+                    return Ok(ask);
+                }
+                let chat = params.get("method") == Some(&json!("obj_chat_send"));
+                return Ok(json!({
+                    "op_id": "s_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "expires_at": crate::core::timestamp(now_ms() + 86_400_000),
+                    "state": if chat { "stored" } else { "planned" },
+                    "result": if chat { json!({"duplicate":true,"id":caller.principal}) } else { ask }
+                }));
             }
             if params.get("message") == Some(&json!("msg_retry")) {
                 return Err(scp_core::protocol::RelayError::new(
@@ -1547,7 +1814,7 @@ mod tests {
         }
     }
 
-    async fn fixture() -> (PathBuf, SharedCore, Arc<External>, Arc<Gate>) {
+    async fn fixture(ops: bool) -> (PathBuf, SharedCore, Arc<External>, Arc<Gate>) {
         let dir = std::env::temp_dir().join(format!("scp-host-{:032x}", rand::random::<u128>()));
         tokio::fs::create_dir(&dir).await.expect("directory");
         let paths = Paths::new(dir.clone());
@@ -1559,7 +1826,10 @@ mod tests {
         )
         .await
         .expect("core");
-        let gate = Arc::new(Gate::default());
+        let gate = Arc::new(Gate {
+            ops,
+            ..Gate::default()
+        });
         let external = Arc::new(External::new(gate.clone(), None));
         core.obj.external = Some(external.clone());
         let shared = Arc::new(Mutex::new(core));
@@ -1569,7 +1839,12 @@ mod tests {
 
     #[tokio::test]
     async fn keyed_send_uses_the_rebound_endpoint_for_the_pending_record_and_call() {
-        let (dir, shared, external, gate) = fixture().await;
+        rebound_send(false).await;
+        rebound_send(true).await;
+    }
+
+    async fn rebound_send(ops: bool) {
+        let (dir, shared, external, gate) = fixture(ops).await;
         let mut core = shared.lock().await;
         core.store
             .all(
@@ -1605,15 +1880,32 @@ mod tests {
         }
         let core = shared.lock().await;
         assert_eq!(core.obj_idem_local("a", "key", None).await.unwrap(), None);
-        let pending = core
-            .obj_idem_local("b", "key", None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(pending, json!({"result": null, "boot": boot()}));
+        if ops {
+            let rows = core
+                .store
+                .all("SELECT caller FROM obj_host_sends WHERE key = 'key'", &[])
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(text(&rows[0], "caller"), Some("b"));
+            PROVIDER_NOW
+                .scope(now_ms() + 86_400_001, async {
+                    assert!(!core.obj_host_bound("a", "other").await.unwrap());
+                    assert!(core.obj_host_bound("other", "b").await.unwrap());
+                })
+                .await;
+        } else {
+            let pending = core
+                .obj_idem_local("b", "key", None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(pending, json!({"result": null, "boot": boot()}));
+        }
         drop(core);
         gate.resume.notify_one();
         assert_eq!(send.await.expect("sent")["id"], "b");
+        assert!(locked(&shared.lock().await.obj.sending).is_empty());
         drop(shared);
         tokio::fs::remove_dir_all(dir).await.expect("cleanup");
     }
@@ -1621,8 +1913,8 @@ mod tests {
     #[tokio::test]
     async fn provider_ask_binds_the_tool_before_the_send_takes_the_core() {
         let keyed = Map::from_iter([("client_id".to_owned(), json!("key"))]);
-        for params in [Map::new(), keyed] {
-            let (dir, shared, external, gate) = fixture().await;
+        for (params, ops) in [(Map::new(), false), (keyed.clone(), false), (keyed, true)] {
+            let (dir, shared, external, gate) = fixture(ops).await;
             let conn = shared.lock().await.state.connect();
             let mut send = Box::pin(provider_call(
                 &shared,
@@ -1654,7 +1946,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_ask_binds_only_its_target_until_expiry() {
-        let (dir, shared, _, _) = fixture().await;
+        let (dir, shared, _, _) = fixture(false).await;
         let mut core = shared.lock().await;
         core.obj.external = None;
         core.store
@@ -1679,7 +1971,7 @@ mod tests {
 
     #[tokio::test]
     async fn held_provider_ask_binds_either_target_until_release_or_refusal() {
-        let (dir, shared, external, gate) = fixture().await;
+        let (dir, shared, external, gate) = fixture(false).await;
         let mut core = shared.lock().await;
         let expires = now_ms() + 60_000;
         core.store
@@ -1710,12 +2002,25 @@ mod tests {
             let bound = core.obj_host_bound("a", "b").await.unwrap();
             assert_eq!(bound, state == "releasing", "{state}");
         }
-        gate.resume.notify_one();
-        core.obj_hold_released("ask", &json!({"id":"msg_1"}))
+        let tag = core.obj_held("ask").await.unwrap();
+        core.obj_hold_released("ask", &tag, &json!({"id":"msg_1"}))
             .await
             .unwrap();
-        assert!(!core.obj_host_bound("a", "b").await.unwrap());
+        assert!(core.obj_host_bound("a", "b").await.unwrap());
+        assert!(!core.obj_host_bound("b", "a").await.unwrap());
+        drop(core);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            gate.entered.notified().await;
+            assert!(shared.lock().await.obj_host_bound("a", "b").await.unwrap());
+            gate.resume.notify_one();
+            while shared.lock().await.obj_host_bound("a", "b").await.unwrap() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("release reported");
 
+        let mut core = shared.lock().await;
         core.obj_state("hold:next", Some(&ask)).await.unwrap();
         assert!(core.obj_host_bound("a", "b").await.unwrap());
         core.obj_hold_refused("next").await.unwrap();
@@ -1727,7 +2032,7 @@ mod tests {
 
     #[tokio::test]
     async fn first_ask_reports_bind_the_tool_until_each_attempt_ends() {
-        let (dir, shared, external, gate) = fixture().await;
+        let (dir, shared, external, gate) = fixture(false).await;
         let core = shared.lock().await;
         let report = || external.job(&shared, "obj_ask_sent", json!({"to":"a"}));
         let mut first = Box::pin(report());
@@ -1742,11 +2047,15 @@ mod tests {
         assert!(!core.obj_host_bound("a", "b").await.unwrap());
 
         let payload = json!({"to":"a","message":"msg_retry"});
-        let mut held = Box::pin(external.job_held(&core, "obj_ask_sent", payload));
-        assert!(futures_util::poll!(&mut held).is_pending());
+        let mut retry = Box::pin(external.job(&shared, "obj_ask_sent", payload));
+        assert!(futures_util::poll!(&mut retry).is_pending());
         assert!(core.obj_host_bound("a", "b").await.unwrap());
         gate.resume.notify_one();
-        held.await;
+        assert!(futures_util::poll!(&mut retry).is_pending());
+        assert!(core.obj_host_bound("a", "b").await.unwrap());
+        drop(core);
+        retry.await;
+        let core = shared.lock().await;
         assert!(core.obj_ask_registering("msg_retry").await.unwrap());
         assert!(core.obj_host_bound("a", "b").await.unwrap());
         core.store

@@ -12,6 +12,10 @@ use crate::store::{Row, SqlValue};
 pub(crate) const REFRESH_MS: i64 = 45_000;
 pub(crate) const VISIBLE_MS: i64 = 60_000;
 
+pub(super) fn spend_id(now: i64) -> String {
+    format!("g_{now}_{:032x}", rand::random::<u128>())
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Spend {
     pub granter: String,
@@ -131,7 +135,7 @@ impl Core {
                 .unwrap_or(handle)
         };
         let now = bridge.grant_now();
-        let op_id = format!("g_{now}_{:032x}", rand::random::<u128>());
+        let op_id = spend_id(now);
         let spend = Spend {
             granter: text(grant, "issuer")
                 .ok_or_else(RpcError::internal)?
@@ -160,7 +164,8 @@ impl Core {
                 .await?;
             self.store
                 .all(
-                    "UPDATE endpoints SET objective = NULL, obj_spend = ? WHERE id = ?",
+                    "UPDATE endpoints SET objective = NULL, obj_spend = ?, obj_provider = NULL
+                     WHERE id = ?",
                     &[s(&op_id), s(worker)],
                 )
                 .await?;
