@@ -1742,11 +1742,7 @@ mod tests {
     use super::*;
     use crate::store::{Engine, Storage, schema::migrate};
 
-    async fn assert_mirror_search(store: &dyn Storage, engine: Engine) {
-        // Turso is checked for result equality only.
-        if engine == Engine::Turso {
-            return;
-        }
+    async fn assert_mirror_search(store: &dyn Storage) {
         let query = format!("EXPLAIN QUERY PLAN {}", *MIRROR_IDS);
         let plan = store.all(&query, &[SqlValue::Int(5)]).await.unwrap();
         let mut steps = plan.iter().filter_map(|row| text(row, "detail"));
@@ -1759,7 +1755,7 @@ mod tests {
     #[tokio::test]
     async fn mirror_cutoff_searches_the_activity_index() {
         let core = crate::endpoints::tests::fixture().await.unwrap();
-        assert_mirror_search(core.store.as_ref(), Engine::Sqlite).await;
+        assert_mirror_search(core.store.as_ref()).await;
         let dir = core.paths.dir.clone();
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1812,7 +1808,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_mirror_search(store.as_ref(), engine).await;
+            assert_mirror_search(store.as_ref()).await;
             let mut indexed = Vec::new();
             for step in [
                 "INSERT INTO endpoints (id, handle, kind, created_at) VALUES ('moving', 'moving', 'agent', 1)",
@@ -1849,7 +1845,7 @@ mod tests {
 
             let before = mirror_at_cutoffs(store.as_ref(), OLD).await;
             migrate(store.as_ref(), 2).await.unwrap();
-            assert_mirror_search(store.as_ref(), engine).await;
+            assert_mirror_search(store.as_ref()).await;
             for (cutoff, old) in before {
                 let params = [SqlValue::Int(cutoff)];
                 let new = store.all(&MIRROR_IDS, &params).await.unwrap();
