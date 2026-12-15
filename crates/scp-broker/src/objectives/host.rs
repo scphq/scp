@@ -377,17 +377,13 @@ impl Core {
             Ok(())
         })
         .await?;
-        outbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .deliveries
-            .push(Delivery {
-                id,
-                from: address(&sender),
-                endpoints,
-                addresses: accepted.iter().map(address).collect(),
-                via: Some(d.via.clone()),
-            });
+        locked(outbox).deliveries.push(Delivery::status(
+            id,
+            address(&sender),
+            endpoints,
+            accepted.iter().map(address).collect(),
+            Some(d.via.clone()),
+        ));
         Ok(true)
     }
 
@@ -467,17 +463,13 @@ impl Core {
             Ok(())
         })
         .await?;
-        outbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .deliveries
-            .push(Delivery {
-                id: id.clone(),
-                from: address(&sender),
-                endpoints: vec![to],
-                addresses: vec![address(&row)],
-                via: d.via.clone(),
-            });
+        locked(outbox).deliveries.push(Delivery::status(
+            id.clone(),
+            address(&sender),
+            vec![to],
+            vec![address(&row)],
+            d.via.clone(),
+        ));
         Ok(id)
     }
 
