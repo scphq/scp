@@ -156,13 +156,13 @@ console.log(JSON.stringify(await codexHookTrust({ env: process.env, bin: ${JSON.
       return isolated(...command, "hooks", "install", "--harness", "codex", "--scope", "user", flag)
     }
     const skipped = `! Codex is skipping the swarm hooks for UserPromptSubmit, PostToolUse, Stop, SubagentStop, SessionEnd in ${file}: they are not trusted.`
-    expect(install("--print")).toContain("# Codex hook trust not checked")
+    expect(install("--print")).not.toContain("# Codex hook trust")
     expect(install("--write")).toContain(skipped)
     const cache = JSON.parse(readFileSync(join(root, "state", "codex-trust.json"), "utf8"))
     if (codexVersion) expect(cache.version).toBe(codexVersion)
     for (const native of nativeCli ? [true, false] : [false]) {
       const printed = install("--print", native)
-      expect(printed).toContain("# Codex hook trust (cached less than a minute ago)")
+      expect(printed).not.toContain("# Codex hook trust")
       expect(printed).toContain(`# ${skipped}`)
     }
     expect(probe().map((hook) => hook.status)).toEqual(["trusted", "modified", "untrusted", "untrusted", "untrusted", "untrusted"])
@@ -521,7 +521,7 @@ wire_api = "responses"
       const active = state === "trusted" || state === "legacy cleanup"
       const status = await swarm("status", "--all", "--json")
       expect(JSON.parse(status.stdout)).toHaveProperty("endpoints")
-      expect(status.stderr.includes(warning)).toBe(!active)
+      expect(status.stderr).toBe(active ? "" : `${skipped}\n`)
       const cached = JSON.parse(readFileSync(join(dir, "codex-trust.json"), "utf8")) as { hooks: { status: string }[] }
       expect(cached.hooks.map((hook) => hook.status)).toEqual(Array(6).fill(active ? "trusted" : state))
       if (state === "untrusted") {

@@ -218,31 +218,31 @@ fn codex_trust_is_on_user_install_stdout_and_status_stderr() {
     };
     let user = ["hooks", "install", "--harness", "codex", "--scope", "user"];
     let absent = run(&user);
-    assert!(text(&absent.stdout).contains("# SCP's Codex hooks are not installed."));
+    assert!(!text(&absent.stdout).contains("# SCP's Codex hooks are not installed."));
+    assert!(text(&absent.stdout).contains("# --write: Codex will skip"));
     assert!(!root.join("calls").exists());
     let install = run(&[&user[..], &["--write"]].concat());
     assert!(install.stderr.is_empty());
     let stdout = text(&install.stdout);
-    let action = stdout
-        .lines()
-        .find_map(|s| s.strip_prefix("# Run "))
-        .unwrap();
     assert_eq!(stdout.matches("Run `codex` interactively").count(), 1);
-    let warning = &stdout[stdout.find("! Codex has disabled").unwrap()..];
-    assert!(
-        warning.contains("! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit")
+    let warning = format!(
+        "! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit in {}/.codex/hooks.json: they are not trusted.",
+        root.display()
     );
+    assert!(stdout.contains(&warning));
+    assert!(stdout.contains("! Codex has disabled"));
     let printed = run(&[&user[..], &["--print"]].concat());
-    let notes = text(&printed.stdout);
-    assert!(notes.contains("\n# Codex hook trust (cached less than a minute ago)."));
-    assert!(notes.contains("\n# ! Codex has disabled"));
-    assert!(notes.contains("\n# ! Codex is skipping"));
-    assert!(notes.contains("\n# Run `codex` interactively"));
-    assert_eq!(notes.matches("Run `codex` interactively").count(), 1);
+    assert!(!text(&printed.stdout).contains("Run `codex` interactively"));
     let change = run(&[&user[..], &["--push-wait", "0"]].concat());
     let notes = text(&change.stdout);
     assert!(notes.contains("# --write: Codex will skip"));
     assert_eq!(notes.matches("Run `codex` interactively").count(), 1);
+    for notes in [text(&printed.stdout), notes] {
+        assert!(notes.ends_with(&format!("# {warning}\n")));
+        assert_eq!(notes.matches("Codex is skipping").count(), 1);
+        assert!(!notes.contains("Codex hook trust"));
+        assert!(!notes.contains("! Codex has disabled"));
+    }
     let project = run(&["hooks", "install", "--harness", "codex", "--print"]);
     assert!(!text(&project.stdout).contains("! Codex"));
     let cache = root.join("r/codex-trust.json");
@@ -286,15 +286,10 @@ fn codex_trust_is_on_user_install_stdout_and_status_stderr() {
             json!({"endpoints":[],"mcp":{"mode":"all","mounts":[]}})
         );
         if corrupt {
-            assert!(text(&status.stderr).starts_with("Codex hook trust not checked."));
+            assert!(status.stderr.is_empty());
             assert_eq!(fs::read_to_string(&cache).unwrap(), "{");
         } else {
-            assert_eq!(
-                text(&status.stderr),
-                format!(
-                    "Codex hook trust (cached less than a minute ago).\n{warning}Run {action}\n"
-                )
-            );
+            assert_eq!(text(&status.stderr), format!("{warning}\n"));
         }
     }
     server.join().unwrap();

@@ -1888,6 +1888,12 @@
       "stderr": ""
     },
     {
+      "mode": "up",
+      "code": 0,
+      "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: up to date in ~/.codex/hooks.json\n\neverything is in place; nothing to do\n\nverify:\n  codex: configured (codex mcp list lists it; codex does not start servers to check them)\n  codex hooks: in place in ~/.codex/hooks.json\n! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit in <root>/.codex/hooks.json: they are not trusted.\n",
+      "stderr": ""
+    },
+    {
       "mode": "unsupported",
       "code": 0,
       "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: up to date in ~/.codex/hooks.json\n\neverything is in place; nothing to do\n\nverify:\n  codex: configured (codex mcp list lists it; codex does not start servers to check them)\n  codex hooks: in place in ~/.codex/hooks.json\n! Codex hooks are disabled by features.hooks = false in config.toml.\nCannot tell whether Codex trusts the swarm hooks (hooks/list failed or is unsupported).\n",

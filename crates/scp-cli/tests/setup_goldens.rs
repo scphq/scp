@@ -420,7 +420,7 @@ fn setup_command(
 }
 
 #[test]
-fn codex_trust_matches_on_write_plan_and_no_op_write() {
+fn codex_trust_matches_on_write_plan_up_and_no_op_write() {
     let g = goldens();
     let now_s = g["now"].as_i64().unwrap() / 1000;
     let root = scratch();
@@ -446,6 +446,7 @@ fn codex_trust_matches_on_write_plan_and_no_op_write() {
         let options = SetupOptions {
             harness: Some("codex".into()),
             write: case["mode"] != "plan",
+            from_up: case["mode"] == "up",
             ..SetupOptions::default()
         };
         let calls = || std::fs::read_to_string(root.join("calls")).unwrap_or_default();
@@ -453,6 +454,8 @@ fn codex_trust_matches_on_write_plan_and_no_op_write() {
         setup_command(&env, home, now_s, "codex trust", case, options);
         if case["mode"] == "plan" {
             assert_eq!(calls(), before);
+        } else if case["mode"] == "up" {
+            assert_eq!(calls(), format!("{before}mcp list\n"));
         } else {
             assert_eq!(calls(), format!("{before}mcp list\napp-server\n"));
         }

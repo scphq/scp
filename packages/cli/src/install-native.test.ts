@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { startBroker } from "@scp-dev/broker"
+import { codexTrustKey } from "./codex-trust"
 import { harnessPath, swarmBinary } from "./test-setup"
 
 setDefaultTimeout(60_000)
@@ -104,9 +105,11 @@ for (const engine of ["ts", "native"] as const) {
         const result = swarm(engine, dir, args)
         expect(result.code, result.stderr).toBe(0)
         expect(existsSync(ran)).toBe(false)
-        expect(result.stdout).toContain("Codex hook trust not checked")
-        expect(result.stdout).toContain("swarm hooks install --harness codex --scope user --write")
-        expect(result.stdout).toContain("installs or updates")
+        if (args[0] === "setup") {
+          expect(result.stdout).toContain("Codex hook trust not checked")
+          expect(result.stdout).toContain("swarm hooks install --harness codex --scope user --write")
+          expect(result.stdout).toContain("installs or updates")
+        } else expect(result.stdout).not.toContain("Codex hook trust")
         expect(readFileSync(file, "utf8")).toBe(before)
       }
       for (const args of [
@@ -130,7 +133,7 @@ for (const engine of ["ts", "native"] as const) {
         expect(result.code, result.stderr).toBe(0)
         expect(result.stdout).toContain("Cannot tell whether Codex trusts")
         expect(readFileSync(ran, "utf8")).toBe("codex app-server\n".repeat(count))
-        expect(swarm(engine, dir, user).stdout).toContain("# Codex hook trust not checked")
+        expect(swarm(engine, dir, user).stdout).not.toContain("# Codex hook trust")
         expect(readFileSync(ran, "utf8")).toBe("codex app-server\n".repeat(count))
       }
     })
@@ -143,25 +146,79 @@ for (const engine of ["ts", "native"] as const) {
       expect(result.code, result.stderr).toBe(0)
       expect(result.stdout).toContain("Cannot tell whether Codex trusts the swarm hooks (timed out after 5 s).")
       expect(Date.now() - start).toBeLessThan(8000)
-      expect(swarm(engine, dir, user).stdout).toContain("# Codex hook trust not checked")
+      expect(swarm(engine, dir, user).stdout).not.toContain("# Codex hook trust")
       expect(readFileSync(ran, "utf8")).toBe("codex app-server\n")
       expect(existsSync(join(root, "relay", "codex-trust.json"))).toBe(false)
     })
 
-    test("status with a corrupt cache starts no harness and keeps JSON clean", async () => {
-      const { root, dir, ran } = owned()
+    test("status and watch only warn about untrusted or modified hooks in a matching cache and start no harness", async () => {
+      const { root, dir, ran, file } = owned()
       const env = environment(engine, dir)
       const broker = await startBroker({ dir: env.SCP_DIR!, idleMs: 0, policyPath: join(root, "policy.json") })
-      try {
-        const cache = join(env.SCP_DIR!, "codex-trust.json")
-        writeFileSync(cache, "{")
-        const child = Bun.spawn([process.execPath, "--no-env-file", entry, "status", "--all", "--json"], { env, cwd: dir, stdout: "pipe", stderr: "pipe" })
+      const status = async (PATH = env.PATH!, ...args: string[]) => {
+        const child = Bun.spawn([process.execPath, "--no-env-file", entry, "status", ...args], {
+          env: { ...env, PATH },
+          cwd: dir,
+          stdout: "pipe",
+          stderr: "pipe",
+        })
         const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()])
         expect(code, stderr).toBe(0)
-        expect(JSON.parse(stdout)).toHaveProperty("endpoints")
         expect(existsSync(ran)).toBe(false)
-        expect(stderr).toContain("Codex hook trust not checked")
+        return { stdout, stderr }
+      }
+      const watch = async () => {
+        const child = Bun.spawn([process.execPath, "--no-env-file", entry, "watch"], { env, cwd: dir, stdout: "ignore", stderr: "pipe" })
+        const timer = setTimeout(() => child.kill(), 10000)
+        let notes = ""
+        try {
+          for await (const chunk of child.stderr) {
+            notes += new TextDecoder().decode(chunk)
+            if (notes.includes("watching the fleet (Ctrl-C to stop)\n")) break
+          }
+        } finally {
+          clearTimeout(timer)
+          child.kill()
+          await child.exited
+        }
+        expect(existsSync(ran)).toBe(false)
+        return notes
+      }
+      const watching = "swarm: watching the fleet (Ctrl-C to stop)\n"
+      try {
+        const cache = join(env.SCP_DIR!, "codex-trust.json")
+        const baseline = await status(harnessPath())
+        expect(baseline.stderr).toBe("")
+        expect(await status()).toEqual(baseline)
+        expect(await watch()).toBe(watching)
+        expect(existsSync(cache)).toBe(false)
+        writeFileSync(cache, "{")
+        const corrupt = await status(env.PATH, "--all", "--json")
+        expect(JSON.parse(corrupt.stdout)).toHaveProperty("endpoints")
+        expect(corrupt.stderr).toBe("")
         expect(readFileSync(cache, "utf8")).toBe("{")
+
+        const bin = join(root, "bin", "codex")
+        const { size, mtimeNs, ino, ctimeNs } = statSync(bin, { bigint: true })
+        const version = "0.177.1"
+        const key = codexTrustKey(file, readFileSync(file), undefined, bin, { size, mtimeNs, ino, ctimeNs, packageHash: null }, version)
+        const warning = `! Codex is skipping the swarm hooks for Stop in ${file}: they are not trusted.\n`
+        for (const state of ["trusted", "managed", "disabled", "untrusted", "modified"]) {
+          const hooks = [{ event: "Stop", key: `${file}:stop:0:0`, status: state }]
+          const saved = JSON.stringify({ key, version, checkedAt: 1, disabled: false, hooks })
+          writeFileSync(cache, saved)
+          const stderr = state === "modified" || state === "untrusted" ? warning : ""
+          expect(await status()).toEqual({ stdout: baseline.stdout, stderr })
+          expect(readFileSync(cache, "utf8")).toBe(saved)
+        }
+        const json = await status(env.PATH, "--json")
+        expect(JSON.parse(json.stdout)).toHaveProperty("endpoints")
+        expect(json.stderr).toBe(warning)
+        expect(await watch()).toBe(warning + watching)
+        writeFileSync(file, `${readFileSync(file, "utf8")}\n`)
+        expect(await status()).toEqual(baseline)
+        rmSync(file)
+        expect(await status()).toEqual(baseline)
       } finally {
         await broker.stop()
       }
@@ -194,7 +251,7 @@ describe.skipIf(!swarmBinary)("hooks install and mcp install, TypeScript against
         written[first] = { stdout: wrote.stdout, files: after }
         if (args[1] === "codex" && args.includes("user")) {
           const preview = swarm(second, dir, ["hooks", "install", ...args], log)
-          expect(preview.stdout).toContain("# Codex hook trust not checked")
+          expect(preview.stdout).not.toContain("# Codex hook trust")
         }
         const again = swarm(second, dir, ["hooks", "install", ...args, "--write"], log)
         expect({ args, second, code: again.code, stdout: again.stdout.split("\n")[0] }).toEqual({
@@ -218,7 +275,7 @@ describe.skipIf(!swarmBinary)("hooks install and mcp install, TypeScript against
       mkdirSync(join(dir, ".codex"))
       writeFileSync(join(dir, ".codex", "hooks.json"), "{")
       expect(swarm(engine, dir, [...user, "--write"], log).code).toBe(125)
-      expect(swarm(engine, dir, user, log).stdout).toContain("# Codex hook trust not checked")
+      expect(swarm(engine, dir, user, log).stdout).not.toContain("# Codex hook trust")
       expect(existsSync(ran)).toBe(false)
     }
     const seeded = (text: string | Buffer) => {
@@ -286,7 +343,7 @@ describe.skipIf(!swarmBinary)("hooks install and mcp install, TypeScript against
     const log = join(root, "print.log")
     for (const engine of ["ts", "native"] as const) {
       const preview = swarm(engine, dir, user, log)
-      expect(preview.stdout).toContain("# SCP's Codex hooks are not installed.")
+      expect(preview.stdout).not.toContain("# SCP's Codex hooks are not installed.")
       expect(preview.stdout).not.toContain("Codex hook trust not checked")
     }
     for (const args of cases) {

@@ -174,7 +174,7 @@ export async function installHooksWithTrust(options: InstallOptions): Promise<nu
   const reviewShown = applyHooks(options)
   if (options.harness === "codex" && options.scope === "user") {
     const { installedCodexTrust } = await import("./codex-trust")
-    for (const line of await installedCodexTrust(options.env, options.cwd, !options.write, reviewShown, options.now))
+    for (const line of await installedCodexTrust(options.env, options.cwd, options.write ? "write" : "warning", reviewShown, options.now))
       options.out(options.write ? line : `# ${line}`)
   }
   return 0

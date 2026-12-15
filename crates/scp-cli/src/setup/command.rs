@@ -1,6 +1,7 @@
 //! `swarm setup`: the plan, and with `--write` its application and a check per harness.
 
 use super::codex_hooks;
+use super::codex_trust::{self, Mode};
 use super::cowork::cowork_setup;
 use super::desktop::{claude_desktop_setup, parse_claude_desktop_args};
 use super::files::{exists, fs_error, make_temp_dir, read_json, read_text, rewritable_text};
@@ -551,7 +552,7 @@ pub fn relay_setup_with_output(
             && *harness == "codex"
             && let Some(target) = plan.hooks.get(harness)
         {
-            super::codex_trust::setup(&env, target, true, plan.codex_review, now, print);
+            codex_trust::setup(&env, target, Mode::Plan, plan.codex_review, now, print);
         }
         if options.undo && mine.is_empty() {
             out("  nothing setup added");
@@ -720,14 +721,12 @@ pub fn relay_setup_with_output(
                 &format!("{harness} hooks: {status} in {}", target.file),
             );
             if *harness == "codex" {
-                super::codex_trust::setup(
-                    &env,
-                    target,
-                    options.from_up,
-                    plan.codex_review,
-                    now,
-                    print,
-                );
+                let mode = if options.from_up {
+                    Mode::Warning
+                } else {
+                    Mode::Write
+                };
+                codex_trust::setup(&env, target, mode, plan.codex_review, now, print);
             }
             if *harness == "claude" && in_place {
                 cache_claude_version(cli, &env, &run_neutral);

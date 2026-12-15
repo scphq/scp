@@ -840,12 +840,12 @@ async function codexTrust() {
     mkdirSync(dirname(config), { recursive: true });
     writeFileSync(config, `[features]\nhooks = false\n[mcp_servers.scp]\ncommand = "${root}/swarm"\nargs = ["mcp", "--harness", "codex"]\n`);
     const runs = [];
-    for (const mode of ["write", "plan", "unsupported"]) {
+    for (const mode of ["write", "plan", "up", "unsupported"]) {
       writeFileSync(join(root, "mode"), mode === "unsupported" ? "unsupported\n" : "setup\n");
       let stdout = "";
       let stderr = "";
       const code = await setupWithTrust(
-        { harness: "codex", write: mode !== "plan" },
+        { harness: "codex", write: mode !== "plan", fromUp: mode === "up" },
         {
           env,
           now: new Date(NOW),

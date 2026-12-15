@@ -143,7 +143,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
           .map((line) => JSON.parse(line))
       : []
   const starts = () => calls().filter((item) => item.pid)
-  return { root, home, file, bin, config, state, env, calls, starts }
+  return { root, home, file, bin, config, state, env, calls, starts, mode: "write" as const }
 }
 
 function snapshot(dir: string) {
@@ -214,7 +214,7 @@ test("no binary, invalid config, ambiguous paths and absent hooks never start a 
   expect(await codexHookTrust({ ...f, bin: join(f.root, "missing") })).toMatchObject({ reason: "codex not found" })
   writeFileSync(f.config, "[")
   expect(await codexTrustLines(f)).toEqual(["Cannot tell whether Codex trusts the swarm hooks (could not parse config.toml)."])
-  expect(await codexTrustLines({ ...f, cached: true })).toEqual([unchecked])
+  expect(await codexTrustLines({ ...f, mode: "plan" })).toEqual([unchecked])
   for (const bad of ['enabled = "true"', "trusted_hash = false", 'trusted_hash = "saved"\ntrusted_content_hash = 42']) {
     writeFileSync(f.config, `[hooks.state."${f.file}:stop:1:1"]\n${bad}\n`)
     expect(await codexHookTrust(f)).toMatchObject({ reason: "invalid hooks.state in config.toml" })
@@ -271,18 +271,18 @@ for (const mode of [
 test("only successful probes cache results, outside CODEX_HOME", async () => {
   const f = fixture("unsupported")
   expect(await codexTrustLines(f)).toEqual(["Cannot tell whether Codex trusts the swarm hooks (hooks/list failed or is unsupported)."])
-  expect(await codexTrustLines({ ...f, cached: true })).toEqual([unchecked])
+  expect(await codexTrustLines({ ...f, mode: "plan" })).toEqual([unchecked])
   expect(f.starts()).toHaveLength(1)
   expect(existsSync(join(f.state, "scp", "codex-trust.json"))).toBe(false)
   const unknown = fixture("versionless")
   expect(await codexTrustLines(unknown)).toEqual([])
-  expect(await codexTrustLines({ ...unknown, cached: true })).toEqual([unchecked])
+  expect(await codexTrustLines({ ...unknown, mode: "plan" })).toEqual([unchecked])
   expect(existsSync(join(unknown.state, "scp", "codex-trust.json"))).toBe(false)
   const g = fixture()
   const before = snapshot(g.home)
   const opts = { ...g, env: { ...g.env, SCP_DIR: g.home } }
   expect(await codexTrustLines(opts)).toEqual([])
-  expect(await codexTrustLines({ ...opts, cached: true })).toEqual([unchecked])
+  expect(await codexTrustLines({ ...opts, mode: "plan" })).toEqual([unchecked])
   expect(snapshot(g.home)).toEqual(before)
 })
 
@@ -295,21 +295,21 @@ test("a symlink into CODEX_HOME above SCP_DIR prevents both cache writes and rea
   expect(existsSync(join(f.home, "scp"))).toBe(false)
   expect(await codexTrustLines(f)).toEqual([])
   renameSync(join(f.state, "scp"), join(f.home, "scp"))
-  expect(await codexTrustLines({ ...opts, cached: true })).toEqual([unchecked])
+  expect(await codexTrustLines({ ...opts, mode: "plan" })).toEqual([unchecked])
   expect(f.starts()).toHaveLength(2)
 })
 
-test("status distinguishes absent, unrelated and installed user hooks and requires Codex on PATH", async () => {
+test("the setup plan distinguishes absent, unrelated and installed user hooks and requires Codex on PATH", async () => {
   const f = fixture()
-  const status = () => installedCodexTrust(f.env, f.root, true)
-  expect(await status()).toEqual([unchecked])
+  const plan = () => installedCodexTrust(f.env, f.root, "plan")
+  expect(await plan()).toEqual([unchecked])
   writeFileSync(f.file, '{"hooks":{"Stop":[{"hooks":[{"command":"echo swarm hook codex"}]}]}}')
-  expect(await status()).toEqual([absent])
+  expect(await plan()).toEqual([absent])
   rmSync(f.file)
-  expect(await status()).toEqual([absent])
+  expect(await plan()).toEqual([absent])
   mkdirSync(join(f.root, ".local/bin"), { recursive: true })
   symlinkSync(f.bin, join(f.root, ".local/bin/codex"))
-  expect(await installedCodexTrust({ ...f.env, PATH: "" }, f.root, true)).toEqual([])
+  expect(await installedCodexTrust({ ...f.env, PATH: "" }, f.root, "plan")).toEqual([])
   expect(f.starts()).toHaveLength(0)
 })
 
@@ -348,7 +348,7 @@ test("the saved key uses the full nanosecond timestamps from stat", async () => 
   expect(await codexTrustLines(f)).toEqual([])
   const saved = JSON.parse(readFileSync(join(f.state, "scp", "codex-trust.json"), "utf8"))
   expect(saved.key).toBe(fixtureKey(f, f.bin))
-  expect(await installedCodexTrust(f.env, f.root, true)).toEqual([trusted])
+  expect(await installedCodexTrust(f.env, f.root, "plan")).toEqual([trusted])
   expect(f.starts()).toHaveLength(1)
 })
 
@@ -372,9 +372,9 @@ for (const [entry, target] of [
     renameSync(f.bin, binary)
     if (bin !== binary) symlinkSync(binary, bin)
     writeFileSync(cache, JSON.stringify({ ...saved, key: fixtureKey(f, binary) }))
-    const printed = await installedCodexTrust(f.env, f.root, true)
+    const printed = await installedCodexTrust(f.env, f.root, "plan")
     rmSync(cache)
-    const live = await installedCodexTrust(f.env, f.root, false)
+    const live = await installedCodexTrust(f.env, f.root, "write")
     expect({ printed, live, saved: existsSync(cache) }).toEqual({ printed: [unchecked], live: [], saved: false })
     expect(f.starts()).toHaveLength(2)
   })
@@ -386,12 +386,12 @@ test.skipIf(process.getuid?.() === 0)("an unreadable package.json prevents cachi
   mkdirSync(f.env.PATH)
   renameSync(f.bin, join(f.env.PATH, "codex"))
   const cache = join(f.state, "scp", "codex-trust.json")
-  expect(await installedCodexTrust(f.env, f.root, false)).toEqual([])
-  expect(await installedCodexTrust(f.env, f.root, true)).toEqual([trusted])
+  expect(await installedCodexTrust(f.env, f.root, "write")).toEqual([])
+  expect(await installedCodexTrust(f.env, f.root, "plan")).toEqual([trusted])
   writeFileSync(join(f.root, "package.json"), "{}", { mode: 0o000 })
-  expect(await installedCodexTrust(f.env, f.root, true)).toEqual([unchecked])
+  expect(await installedCodexTrust(f.env, f.root, "plan")).toEqual([unchecked])
   rmSync(cache)
-  expect(await installedCodexTrust(f.env, f.root, false)).toEqual([])
+  expect(await installedCodexTrust(f.env, f.root, "write")).toEqual([])
   expect(existsSync(cache)).toBe(false)
   expect(f.starts()).toHaveLength(2)
 })
@@ -400,9 +400,9 @@ test("status matches the exact file bytes, binary path, size, mtime and version 
   const f = fixture("mixed")
   const time = new Date(1700000000000)
   for (const path of [f.file, f.config, f.bin]) utimesSync(path, time, time)
-  const live = await codexTrustLines(f)
-  const status = () => installedCodexTrust(f.env, f.root, true)
-  const hit = ["Codex hook trust (cached less than a minute ago).", ...live]
+  await codexTrustLines(f)
+  const status = () => installedCodexTrust(f.env, f.root, "warning")
+  const hit = [`! Codex is skipping the swarm hooks for Stop, UserPromptSubmit in ${f.file}: they are not trusted.`]
   expect(await status()).toEqual(hit)
   const cache = join(f.state, "scp", "codex-trust.json")
   const text = readFileSync(cache, "utf8")
@@ -415,26 +415,26 @@ test("status matches the exact file bytes, binary path, size, mtime and version 
     expect(changed).not.toBe(original)
     writeFileSync(path, changed)
     utimesSync(path, time, time)
-    expect(await status()).toEqual([unchecked])
+    expect(await status()).toEqual([])
     writeFileSync(path, original)
     expect(await status()).toEqual(hit)
   }
   rmSync(f.config)
-  expect(await status()).toEqual([unchecked])
+  expect(await status()).toEqual([])
   await codexHookTrust(f)
   expect(await status()).toEqual(hit)
   writeFileSync(f.config, "")
-  expect(await status()).toEqual([unchecked])
+  expect(await status()).toEqual([])
   rmSync(f.config)
   const next = join(f.root, "codex.js")
   copyFileSync(f.bin, next)
   utimesSync(next, time, time)
-  expect(await codexTrustLines({ ...f, bin: next, cached: true })).toEqual([unchecked])
+  expect(await codexTrustLines({ ...f, bin: next, mode: "plan" })).toEqual([unchecked])
   utimesSync(f.bin, time, new Date(time.getTime() + 1000))
-  expect(await status()).toEqual([unchecked])
+  expect(await status()).toEqual([])
   appendFileSync(f.bin, "\n")
   utimesSync(f.bin, time, time)
-  expect(await status()).toEqual([unchecked])
+  expect(await status()).toEqual([])
   expect(f.starts()).toHaveLength(2)
 })
 
@@ -442,15 +442,15 @@ test("replacing Codex with identical bytes and mtime invalidates cached trust", 
   const f = fixture()
   const time = new Date(1700000000000)
   utimesSync(f.bin, time, time)
-  const status = () => installedCodexTrust(f.env, f.root, true)
+  const plan = () => installedCodexTrust(f.env, f.root, "plan")
   expect(await codexTrustLines(f)).toEqual([])
-  expect(await status()).toEqual([trusted])
+  expect(await plan()).toEqual([trusted])
   const next = join(f.root, "next")
   copyFileSync(f.bin, next)
   utimesSync(next, time, time)
   expect(statSync(next).ino).not.toBe(statSync(f.bin).ino)
   renameSync(next, f.bin)
-  expect(await status()).toEqual([unchecked])
+  expect(await plan()).toEqual([unchecked])
   expect(f.starts()).toHaveLength(1)
 })
 
@@ -462,11 +462,11 @@ test("changing only package.json above the canonical bin directory invalidates c
   renameSync(f.bin, bin)
   symlinkSync(bin, f.bin)
   writeFileSync(manifest, '{"version":"0.177.1"}')
-  const status = () => installedCodexTrust(f.env, f.root, true)
+  const plan = () => installedCodexTrust(f.env, f.root, "plan")
   expect(await codexTrustLines(f)).toEqual([])
-  expect(await status()).toEqual([trusted])
+  expect(await plan()).toEqual([trusted])
   writeFileSync(manifest, '{"version":"0.177.2"}')
-  expect(await status()).toEqual([unchecked])
+  expect(await plan()).toEqual([unchecked])
   expect(f.starts()).toHaveLength(1)
 })
 
@@ -483,12 +483,12 @@ test("corrupt and malformed cache entries are never used or repaired on a read",
     ),
   ]) {
     writeFileSync(cache, data)
-    expect(await installedCodexTrust(f.env, f.root, true)).toEqual([unchecked])
+    expect(await installedCodexTrust(f.env, f.root, "plan")).toEqual([unchecked])
     expect(readFileSync(cache, "utf8")).toBe(data)
   }
   rmSync(cache)
   symlinkSync(f.config, cache)
-  expect(await installedCodexTrust(f.env, f.root, true)).toEqual([unchecked])
+  expect(await installedCodexTrust(f.env, f.root, "plan")).toEqual([unchecked])
   expect(f.starts()).toHaveLength(1)
 })
 
@@ -509,7 +509,7 @@ test("setup plans never launch Codex, skipping undo, no-hooks and undetected Cod
   expect(f.starts()).toHaveLength(0)
 })
 
-test("setup plans and up use the age of the last successful setup write", async () => {
+test("setup plans show cache age and up keeps the merge review but only warns on skipped hooks", async () => {
   const f = fixture()
   rmSync(f.file)
   writeFileSync(f.bin, readFileSync(join(import.meta.dir, "../../../crates/scp-cli/tests/fixtures/codex-trust.sh")))
@@ -522,14 +522,32 @@ test("setup plans and up use the age of the last successful setup write", async 
     expect(code, lines.join("\n")).toBe(0)
     return lines
   }
+  const up = { write: true, fromUp: true }
+  const first = await run(new Date(1700000000000), up)
+  const review = "Codex will skip new or changed swarm hooks until reviewed."
+  expect(first).toContain("  hooks: merge the swarm hooks into ~/codex-home/hooks.json")
+  expect(first).toContain("      SessionStart: new -> 0:0")
+  expect(first).toContain(`      ${review}`)
+  expect(first.filter((line) => line.includes("Run `codex` interactively"))).toHaveLength(1)
+  expect(first).toContain(review)
+  expect(first.join("\n")).not.toMatch(/Codex hook trust|Codex is skipping/)
+  expect(existsSync(join(f.root, "starts"))).toBe(false)
   await run(new Date(1700000000000), { write: true })
-  for (const options of [{}, { write: true, fromUp: true }]) {
-    expect(await run(new Date(1700000120000), options)).toContain("Codex hook trust (cached 2 min ago). All swarm hooks are trusted or managed.")
-  }
-  expect(readFileSync(join(f.root, "starts"), "utf8").trim().split("\n")).toHaveLength(1)
+  const now = new Date(1700000120000)
+  expect(await run(now)).toContain("Codex hook trust (cached 2 min ago). All swarm hooks are trusted or managed.")
+  const quiet = await run(now, up)
+  expect(quiet.join("\n")).not.toContain("Codex hook trust")
+  writeFileSync(join(f.root, "mode"), "setup\n")
+  await run(now, { write: true })
+  const expected = [...quiet]
+  const at = expected.findIndex((line) => line.includes("codex hooks: in place"))
+  expect(at).toBeGreaterThan(-1)
+  expected.splice(at + 1, 0, `! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit in ${f.file}: they are not trusted.`)
+  expect(await run(now, up)).toEqual(expected)
+  expect(readFileSync(join(f.root, "starts"), "utf8").trim().split("\n")).toHaveLength(2)
 })
 
-test("user hooks install comments print notes and shows the review action once", () => {
+test("user hooks install keeps the merge preview and adds one cached warning", () => {
   const f = fixture()
   rmSync(f.file)
   writeFileSync(f.bin, readFileSync(join(import.meta.dir, "../../../crates/scp-cli/tests/fixtures/codex-trust.sh")))
@@ -538,16 +556,20 @@ test("user hooks install comments print notes and shows the review action once",
     const argv = ["--no-env-file", join(import.meta.dir, "cli.ts"), "hooks", "install", "--harness", "codex", "--scope", "user", ...args]
     const { status, stdout, stderr } = spawnSync(process.execPath, argv, { env: f.env, cwd: f.root, encoding: "utf8", timeout: 5000 })
     expect(status, stderr).toBe(0)
-    expect(stdout.match(/Run `codex` interactively/g)).toHaveLength(1)
     return stdout
   }
   const written = install("--write")
-  expect(written).toContain("\n! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit")
+  const warning = `! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit in ${f.file}: they are not trusted.`
+  expect(written).toContain(`\n${warning}`)
+  expect(written.match(/Run `codex` interactively/g)).toHaveLength(1)
   const printed = install("--print")
-  expect(printed).toContain("\n# Codex hook trust (cached less than a minute ago).")
-  expect(printed).toContain("\n# ! Codex has disabled")
-  expect(printed).toContain("\n# ! Codex is skipping")
-  expect(printed).toContain("\n# Run `codex` interactively")
-  expect(install("--push-wait", "0")).toContain("# --write: Codex will skip")
+  expect(printed).not.toContain("Run `codex` interactively")
+  const changed = install("--push-wait", "0")
+  expect(changed).toContain("# --write: Codex will skip")
+  expect(changed.match(/Run `codex` interactively/g)).toHaveLength(1)
+  for (const preview of [printed, changed]) {
+    expect(preview).not.toMatch(/Codex hook trust|! Codex has disabled/)
+    expect(preview.split("\n").filter((line) => line.includes("Codex is skipping"))).toEqual([`# ${warning}`])
+  }
   expect(readFileSync(join(f.root, "starts"), "utf8").trim().split("\n")).toHaveLength(1)
 }, 20000)

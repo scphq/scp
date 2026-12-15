@@ -129,7 +129,12 @@ impl Fixture {
     }
 
     fn lines(&self, cached: bool) -> Vec<String> {
-        installed_lines(&self.env, &self.root.0, cached, false)
+        let mode = if cached { Mode::Plan } else { Mode::Write };
+        installed_lines(&self.env, &self.root.0, mode, false)
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        installed_lines(&self.env, &self.root.0, Mode::Warning, false)
     }
 
     fn assert_clean(&self) {
@@ -347,6 +352,7 @@ fn status_never_retries_failures_or_caches_in_the_codex_home() {
     let f = fixture("unsupported");
     assert!(f.lines(false)[0].contains("hooks/list failed or is unsupported"));
     assert_eq!(f.lines(true), [UNCHECKED]);
+    assert!(f.warnings().is_empty());
     assert_eq!(f.starts(), 1);
     assert!(!exists(&f.path("state/scp/codex-trust.json")));
 
@@ -355,6 +361,7 @@ fn status_never_retries_failures_or_caches_in_the_codex_home() {
     f.env.insert("SCP_DIR".into(), f.home.clone());
     assert!(f.lines(false).is_empty());
     assert_eq!(f.lines(true), [UNCHECKED]);
+    assert!(f.warnings().is_empty());
     assert_eq!(f.snapshot(), before);
 }
 
@@ -430,7 +437,7 @@ fn shims_ignore_matching_cache_entries_and_never_save() {
         assert_eq!(f.lines(true), [UNCHECKED], "{entry} -> {target}");
         fs::remove_file(&cache).unwrap();
         f.env.insert("PATH".into(), dir.clone());
-        let live = super::lines(&f.env, &f.file, &bin, &[], false, false, now_s());
+        let live = super::lines(&f.env, &f.file, &bin, &[], Mode::Write, false, now_s());
         assert!(live.is_empty(), "{entry} -> {target}: {live:?}");
         assert!(!exists(&cache), "{entry} -> {target}");
         let starts = fs::read_to_string(join(&[&dir, "starts"])).unwrap();
@@ -509,6 +516,7 @@ fn status_shares_the_js_cache_format_and_invalidates_each_key_input() {
     }
     let before = f.snapshot();
     assert_eq!(f.lines(true), [UNCHECKED]);
+    assert!(f.warnings().is_empty());
     let live = f.lines(false);
     let lines = f.lines(true);
     assert_eq!(
@@ -516,6 +524,7 @@ fn status_shares_the_js_cache_format_and_invalidates_each_key_input() {
         "Codex hook trust (cached less than a minute ago)."
     );
     assert_eq!(&lines[1..], live.as_slice());
+    assert_eq!(f.warnings().as_slice(), &live[..1]);
     assert_eq!(f.starts(), 1);
     assert_eq!(f.snapshot(), before);
     let cache = f.path("state/scp/codex-trust.json");
@@ -545,7 +554,7 @@ fn status_shares_the_js_cache_format_and_invalidates_each_key_input() {
             &f.file,
             &f.bin,
             &[],
-            true,
+            Mode::Plan,
             false,
             saved["checkedAt"].as_i64().unwrap() + 120,
         )[0],
@@ -553,6 +562,7 @@ fn status_shares_the_js_cache_format_and_invalidates_each_key_input() {
     );
     fs::write(&cache, "{").unwrap();
     assert_eq!(f.lines(true), [UNCHECKED]);
+    assert!(f.warnings().is_empty());
     let mut unsafe_time = saved.clone();
     unsafe_time["checkedAt"] = json!(9_007_199_254_740_992_i64);
     fs::write(&cache, unsafe_time.to_string()).unwrap();

@@ -599,19 +599,27 @@ fn check(
     Ok(hooks)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Write,
+    Plan,
+    Warning,
+}
+
 fn lines(
     env: &Env,
     file: &str,
     bin: &str,
     prefixes: &[String],
-    cached: bool,
+    mode: Mode,
     review_shown: bool,
     now: i64,
 ) -> Vec<String> {
     let mut report = Report::default();
+    let cached = mode != Mode::Write;
     let result = check(env, file, bin, prefixes, cached, now, &mut report);
     let mut lines = Vec::new();
-    if cached {
+    if mode == Mode::Plan {
         let Ok(hooks) = &result else {
             return vec![format!(
                 "Codex hook trust not checked. `{CLI_NAME} hooks install --harness codex --scope user --write` installs or updates SCP's Codex hooks, then checks trust."
@@ -634,11 +642,12 @@ fn lines(
         };
         lines.push(format!("Codex hook trust (cached {age} ago).{summary}"));
     }
-    if report.disabled {
+    if mode != Mode::Warning && report.disabled {
         lines.push("! Codex hooks are disabled by features.hooks = false in config.toml.".into());
     }
     let hooks = match result {
         Ok(hooks) => hooks,
+        Err(_) if mode == Mode::Warning => return lines,
         Err(reason) => {
             lines.push(format!(
                 "Cannot tell whether Codex trusts the {CLI_NAME} hooks ({reason})."
@@ -657,7 +666,7 @@ fn lines(
             .join(", ")
     };
     let disabled = events(&["disabled"]);
-    if !disabled.is_empty() {
+    if mode != Mode::Warning && !disabled.is_empty() {
         lines.push(format!(
             "! Codex has disabled the {CLI_NAME} hooks for {disabled} in {file}."
         ));
@@ -667,7 +676,7 @@ fn lines(
         lines.push(format!(
             "! Codex is skipping the {CLI_NAME} hooks for {skipped} in {file}: they are not trusted."
         ));
-        if !review_shown {
+        if mode != Mode::Warning && !review_shown {
             lines.push(super::codex_hooks::review_action());
         }
     }
@@ -677,7 +686,7 @@ fn lines(
 pub(super) fn setup(
     env: &Env,
     target: &super::plan::HookTarget,
-    cached: bool,
+    mode: Mode,
     review_shown: bool,
     now: i64,
     out: &dyn Fn(&str),
@@ -691,7 +700,7 @@ pub(super) fn setup(
         &target.file,
         &bin,
         &prefixes,
-        cached,
+        mode,
         review_shown,
         now,
     ) {
@@ -702,7 +711,7 @@ pub(super) fn setup(
 pub(crate) fn installed_lines(
     env: &Env,
     cwd: &str,
-    cached: bool,
+    mode: Mode,
     review_shown: bool,
 ) -> Vec<String> {
     let file = hooks_target("codex", "user", env, cwd);
@@ -719,7 +728,7 @@ pub(crate) fn installed_lines(
         &file,
         &bin,
         &launcher_prefixes(&launch),
-        cached,
+        mode,
         review_shown,
         super::command::now_s(),
     )

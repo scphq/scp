@@ -2,6 +2,7 @@
 //! files setup brings up to date.
 
 use super::codex_hooks::{self, Snapshot};
+use super::codex_trust::{Mode, installed_lines};
 use super::files::{read_bytes, read_text};
 use super::hook_cmd::{
     AGY_HOOK_SET, AGY_UNVERIFIED, BLOCK_STOP, HookLaunch, HookOptions, PUSH_WAIT,
@@ -806,8 +807,12 @@ pub fn hooks(call: &Call) -> Done {
     let cwd = safe_cwd();
     let review_shown = apply_hooks(&options, call.env, &cwd, now_s(), &mut |line| out(&line))?;
     if options.harness.as_deref() == Some("codex") && options.scope.as_deref() == Some("user") {
-        let cached = !options.write;
-        for line in super::codex_trust::installed_lines(call.env, &cwd, cached, review_shown) {
+        let mode = if options.write {
+            Mode::Write
+        } else {
+            Mode::Warning
+        };
+        for line in installed_lines(call.env, &cwd, mode, review_shown) {
             if options.write {
                 out(&line);
             } else {

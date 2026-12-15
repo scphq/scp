@@ -14,14 +14,15 @@ import { launcher } from "./launcher"
 import { launcherPrefixes, relaySetup, type SetupDeps, type SetupOptions, whichOnPath } from "./setup"
 
 type Json = Record<string, unknown>
+type Mode = "write" | "plan" | "warning"
 type Options = {
   env: NodeJS.ProcessEnv
   file: string
   bin: string | undefined
   prefixes?: string[]
   now?: Date | undefined
-  cached?: boolean
 }
+type LineOptions = Options & { mode: Mode }
 type Installed = { event: string; suffix: string; command: string }
 const statuses = ["trusted", "modified", "untrusted", "managed"] as const
 type Hook = { event: string; key: string; status: (typeof statuses)[number] | "disabled"; currentHash?: string }
@@ -276,7 +277,7 @@ function saveCache(cache: string, key: string, version: string, checkedAt: numbe
   } catch {}
 }
 
-export async function codexHookTrust({ env, file, bin, prefixes = [], cached, now }: Options): Promise<Trust> {
+export async function codexHookTrust({ env, file, bin, prefixes = [], cached, now }: Options & { cached?: boolean }): Promise<Trust> {
   const deadline = Date.now() + 5000
   const seconds = () => Math.floor((now?.getTime() ?? Date.now()) / 1000)
   let disabled = false
@@ -351,10 +352,12 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached, no
   }
 }
 
-export async function codexTrustLines(options: Options, reviewShown = false): Promise<string[]> {
-  const result = await codexHookTrust(options)
+export async function codexTrustLines(options: LineOptions, reviewShown = false): Promise<string[]> {
+  const result = await codexHookTrust({ ...options, cached: options.mode !== "write" })
   const lines: string[] = []
-  if (options.cached) {
+  const warning = options.mode === "warning"
+  if (warning && "reason" in result) return []
+  if (options.mode === "plan") {
     if ("reason" in result)
       return [
         `Codex hook trust not checked. \`${CLI_NAME} hooks install --harness codex --scope user --write\` installs or updates SCP's Codex hooks, then checks trust.`,
@@ -364,32 +367,39 @@ export async function codexTrustLines(options: Options, reviewShown = false): Pr
     const trusted = result.hooks.every(({ status }) => status === "trusted" || status === "managed")
     lines.push(`Codex hook trust (cached ${age} ago).${trusted ? ` All ${CLI_NAME} hooks are trusted or managed.` : ""}`)
   }
-  if (result.disabled) lines.push("! Codex hooks are disabled by features.hooks = false in config.toml.")
+  if (!warning && result.disabled) lines.push("! Codex hooks are disabled by features.hooks = false in config.toml.")
   if ("reason" in result) {
     lines.push(`Cannot tell whether Codex trusts the ${CLI_NAME} hooks (${result.reason}).`)
     return lines
   }
   const events = (...states: Hook["status"][]) => [...new Set(result.hooks.filter((hook) => states.includes(hook.status)).map((hook) => hook.event))].join(", ")
   const disabled = events("disabled")
-  if (disabled) lines.push(`! Codex has disabled the ${CLI_NAME} hooks for ${disabled} in ${options.file}.`)
+  if (!warning && disabled) lines.push(`! Codex has disabled the ${CLI_NAME} hooks for ${disabled} in ${options.file}.`)
   const skipped = events("modified", "untrusted")
   if (skipped) {
     lines.push(`! Codex is skipping the ${CLI_NAME} hooks for ${skipped} in ${options.file}: they are not trusted.`)
-    if (!reviewShown) lines.push(CODEX_ACTION)
+    if (!warning && !reviewShown) lines.push(CODEX_ACTION)
   }
   return lines
 }
 
 export async function setupWithTrust(options: SetupOptions, deps: SetupDeps): Promise<number> {
   const following: string[] = []
-  let check: Options | undefined
+  let check: LineOptions | undefined
   let reviewShown = false
   const code = relaySetup(options, {
     ...deps,
     out: (line) => (check ? following.push(line) : deps.out(line)),
     checkCodex(bin, target, review) {
       reviewShown = review
-      check = { env: deps.env, file: target.file, bin, prefixes: launcherPrefixes(target.launch), cached: !options.write || !!options.fromUp, now: deps.now }
+      check = {
+        env: deps.env,
+        file: target.file,
+        bin,
+        prefixes: launcherPrefixes(target.launch),
+        mode: options.fromUp ? "warning" : options.write ? "write" : "plan",
+        now: deps.now,
+      }
     },
   })
   if (check) for (const line of await codexTrustLines(check, reviewShown)) deps.out(line)
@@ -397,12 +407,12 @@ export async function setupWithTrust(options: SetupOptions, deps: SetupDeps): Pr
   return code
 }
 
-export async function installedCodexTrust(env: NodeJS.ProcessEnv, cwd: string, cached: boolean, reviewShown = false, now?: Date): Promise<string[]> {
+export async function installedCodexTrust(env: NodeJS.ProcessEnv, cwd: string, mode: Mode, reviewShown = false, now?: Date): Promise<string[]> {
   const file = hooksTarget("codex", "user", env, cwd)
   const which = (name: string) => whichOnPath(name, env)
   const bin = which("codex")
   if (!bin) return []
   const swarm = which(CLI_NAME)
   const prefixes = swarm ? launcherPrefixes({ launcher: launcher(swarm, env, which).argv }) : []
-  return codexTrustLines({ env, file, bin, cached, prefixes, now }, reviewShown)
+  return codexTrustLines({ env, file, bin, mode, prefixes, now }, reviewShown)
 }
