@@ -47,3 +47,57 @@ test.skipIf(process.platform !== "win32")("finds a Windows executable without it
     rmSync(root, { recursive: true, force: true })
   }
 })
+test("returns undefined when PATH is missing or empty", () => {
+  expect(whichOnPath("claude", {})).toBeUndefined()
+  expect(whichOnPath("claude", { PATH: "" })).toBeUndefined()
+})
+
+test("preserves PATH order and handles paths containing spaces", () => {
+  const root = mkdtempSync(join(tmpdir(), "scp-path-"))
+
+  try {
+    const first = join(root, "first directory")
+    const second = join(root, "second directory")
+
+    mkdirSync(first)
+    mkdirSync(second)
+
+    const name = process.platform === "win32" ? "claude.exe" : "claude"
+
+    writeFileSync(join(first, name), "", { mode: 0o755 })
+    writeFileSync(join(second, name), "", { mode: 0o755 })
+
+    expect(
+      whichOnPath("claude", {
+        PATH: [first, second].join(delimiter),
+      }),
+    ).toBe(join(first, name))
+
+    expect(
+      whichOnPath("claude", {
+        PATH: [second, first].join(delimiter),
+      }),
+    ).toBe(join(second, name))
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("rejects directories and missing executables", () => {
+  const root = mkdtempSync(join(tmpdir(), "scp-path-"))
+
+  try {
+    mkdirSync(join(root, "claude"))
+    mkdirSync(join(root, "claude.exe"))
+
+    expect(
+      whichOnPath("claude", { PATH: root }),
+    ).toBeUndefined()
+
+    expect(
+      whichOnPath("missing", { PATH: root }),
+    ).toBeUndefined()
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
