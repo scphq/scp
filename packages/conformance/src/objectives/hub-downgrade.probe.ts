@@ -494,7 +494,8 @@ function hasFence(build: Binary) {
 function reviewRefusal(build: Binary, store: Store, test: Attempt) {
   if (build.sha !== pins["2.2.0"] || (store !== "bare" && store !== "trigger")) return;
   // Only the probe leaves review enabled without host support, so the 2.2.0 engine
-  // requires review for completed creates and reports a storage failure for closes.
+  // requires review for completed creates and reports a storage failure for closes,
+  // refusing batches at the first op.
   switch (test.name) {
     case "completed-create":
       return "review-required";
@@ -578,8 +579,8 @@ async function exercise(candidate: Binary, build: Binary, fixture: Fixture, stor
           }
           if (expected === "store-failure") {
             assert.equal(frame.error.data?.retry_after, 1);
-            assert.equal(frame.error.message, `${test.op === undefined ? "" : `op ${test.op}: `}the objectives store failed`);
-            if (test.op !== undefined) assert.equal(frame.error.data?.op, test.op);
+            assert.equal(frame.error.message, `${test.op === undefined ? "" : "op 0: "}the objectives store failed`);
+            if (test.op !== undefined) assert.equal(frame.error.data?.op, 0);
           }
           if (expected === "fence") assert.equal(frame.error.message, "this home requires review support");
           if (expected === "trigger") {
