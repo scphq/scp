@@ -1201,7 +1201,7 @@ describe("swarm, scopes", () => {
     expect(spawn.code).toBe(0)
     expect(spawn.stderr).toBe("")
     const lines = spawn.stdout.trim().split("\n")
-    expect(lines.map((line) => line.split("=")[0]).sort()).toEqual(["SCP_GRANT", "SCP_NAME"])
+    expect(lines.map((line) => line.split("=")[0]).sort()).toEqual(["SCP_GRANT", "SCP_NAME", "SCP_ROOT"])
     expect(lines).toContain("SCP_NAME=kid")
     const grant = Object.fromEntries(lines.map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]))
     expect(grant.SCP_GRANT).toMatch(/^krt_[0-9a-f]{64}$/)
@@ -1273,9 +1273,10 @@ describe("swarm, scopes", () => {
     const spawned = await swarm(["spawn-env", "--name", "kid-quoted", "--title", title, "--ttl", "1h"], env)
     expect([spawned.code, spawned.stderr]).toEqual([0, ""])
     const token = /^SCP_GRANT=(krt_[0-9a-f]{64})\n/.exec(spawned.stdout)?.[1]
-    expect(spawned.stdout).toBe(`SCP_GRANT=${token}\nSCP_NAME=kid-quoted\n`)
-    const split = Bun.spawnSync(["sh", "-c", "exec env -i $(cat) /usr/bin/env"], { stdin: new TextEncoder().encode(spawned.stdout) })
-    expect(split.stdout.toString().split("\n").filter(Boolean).sort()).toEqual([`SCP_GRANT=${token}`, "SCP_NAME=kid-quoted"])
+    expect(spawned.stdout).toBe(`SCP_GRANT=${token}\nSCP_NAME=kid-quoted\nSCP_ROOT=\n`)
+    // a root mark the caller inherited is cleared: only a start grant carries one
+    const split = Bun.spawnSync(["sh", "-c", "exec env -i SCP_ROOT=1 $(cat) /usr/bin/env"], { stdin: new TextEncoder().encode(spawned.stdout) })
+    expect(split.stdout.toString().split("\n").filter(Boolean).sort()).toEqual([`SCP_GRANT=${token}`, "SCP_NAME=kid-quoted", "SCP_ROOT="])
     const whoami = await swarm(["whoami"], { ...env, SCP_GRANT: token!, SCP_NAME: "kid-quoted" })
     expect(whoami.stdout.split("\n")[0]).toBe("local/kid-quoted (agent, cli)")
     expect(whoami.stdout).toMatch(/^title +say "hi" to \$HOME's ünï 😀 next$/m)
@@ -1309,7 +1310,7 @@ describe("swarm, scopes", () => {
       const rules = (await swarm(["rules", "show"], env)).stdout
       const before = await addresses()
       const grant = await spawnEnv("--scope", "parent")
-      expect(Object.keys(grant)).toEqual(["SCP_GRANT"])
+      expect(Object.keys(grant)).toEqual(["SCP_GRANT", "SCP_ROOT"])
       for (const args of [["whoami"], ["list"], ["send", "onlooker", "from the spawner's shell"]]) {
         const result = await swarm(args, { ...env, ...grant })
         expect(result.code).not.toBe(0)

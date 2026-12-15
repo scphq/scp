@@ -791,6 +791,46 @@ fn a_session_started_with_a_start_grants_env_is_recorded_as_a_root() {
 }
 
 #[test]
+fn the_foreground_launcher_consumes_the_root_mark_and_gives_claude_a_resumed_id_in_lower_case() {
+    let temp = Temp::new();
+    let bin = temp.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let seen = temp.0.join("seen");
+    fs::write(
+        bin.join("claude"),
+        format!(
+            "#!/bin/sh\n[ \"$1\" = agents ] && {{ echo '[]'; exit 0; }}\n{{ env; echo \"ARGS $*\"; }} > '{}'\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        temp.0.join(".claude.json"),
+        r#"{"mcpServers": {"scp": {"type": "stdio", "command": "swarm", "args": ["mcp", "--harness", "claude", "--channels"]}}}"#,
+    )
+    .unwrap();
+    let mut command = temp.swarm(&[
+        "claude",
+        "--root",
+        "-r",
+        "0F0F0F0F-0000-4000-8000-000000000000",
+    ]);
+    command
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("SCP_ROOT", "1")
+        .env("SCP_HARNESS_DETECT", "0");
+    let ran = output(command);
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    let seen = fs::read_to_string(&seen).unwrap();
+    assert!(!seen.contains("SCP_ROOT="), "{seen}");
+    assert!(
+        seen.contains("ARGS -r 0f0f0f0f-0000-4000-8000-000000000000 "),
+        "{seen}"
+    );
+}
+
+#[test]
 fn a_permission_request_waits_for_the_operator_that_started_its_agent() {
     const ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
     const DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this."}}}"#;

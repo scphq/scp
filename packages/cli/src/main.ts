@@ -1186,7 +1186,8 @@ export async function runVerb(
     case "spawn-env": {
       if (positionals.length) throw new RelayUsage(`${CLI_NAME} spawn-env takes only flags`)
       const { env } = await localClient(client, broker, verb).grant(grantParams(values))
-      for (const [key, value] of Object.entries(env)) out(`${key}=${value}`)
+      // an empty root mark, so env $(...) clears one the caller inherited: the mark is a start grant's own
+      for (const [key, value] of Object.entries({ ...env, SCP_ROOT: env.SCP_ROOT ?? "" })) out(`${key}=${value}`)
       return 0
     }
     case "peers": {

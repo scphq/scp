@@ -546,7 +546,8 @@ export async function claudeCommand(
     bin,
     claudeLaunchArgs(args, namePrompt(name, args, launchEnv, cwd)),
     {
-      ...Object.fromEntries(Object.entries(launchEnv).filter(([key]) => !CLAUDE_SESSION_ENV.includes(key))),
+      // the root mark is consumed here: only a launcher that records a session keeps it
+      ...Object.fromEntries(Object.entries(launchEnv).filter(([key]) => !CLAUDE_SESSION_ENV.includes(key) && key !== "SCP_ROOT")),
       ...(name !== undefined ? { SCP_NAME: name } : {}),
       [CHANNELS_ENV]: String(process.pid),
     },

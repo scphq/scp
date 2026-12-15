@@ -1119,6 +1119,8 @@ pub fn claude(call: &Call, argv: &[String]) -> Done {
     let launch_env = attributed(&env, attribution.as_ref());
     let added = name_prompt(parsed.name.as_deref(), args, &launch_env, &launch.cwd);
     let mut run_env = without(&launch_env, &CLAUDE_SESSION_ENV);
+    // the root mark is consumed here: only a launcher that records a session keeps it
+    run_env.remove("SCP_ROOT");
     if let Some(name) = &parsed.name {
         run_env.insert("SCP_NAME".into(), name.clone());
     }

@@ -53,10 +53,12 @@ describe("swarm claude", () => {
   test("starts claude with the scp channel, its name and the launcher's pid, and returns its exit code", async () => {
     const f = fixture(["mcp", "--harness", "claude", "--channels"])
     const lines: string[] = []
-    expect(await claudeCommand(["--name", "lead", "-c"], f.env, (line) => lines.push(line))).toBe(7)
+    expect(await claudeCommand(["--name", "lead", "-c"], { ...f.env, SCP_ROOT: "1" }, (line) => lines.push(line))).toBe(7)
     expect(f.args()).toBe(`${["-c", ...CHANNEL_FLAGS].join("\n")}\n`)
     expect(f.vars()).toBe(`lead\n${process.pid}\n\n`)
     expect(lines).toEqual([])
+    // the root mark is consumed by a launcher that records its session: a foreground one never passes it on
+    expect(f.allEnv()).not.toContain("SCP_ROOT=")
   })
 
   test("without --name, claude is asked to name itself with swarm name; --name, a system prompt of its own or manual join mode skip it", async () => {
