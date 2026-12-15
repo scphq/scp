@@ -453,7 +453,14 @@ for (const engine of providerOpsEngines) {
       if (method === "obj_ask_sent" && params.message) reports.push(params);
     };
     await target.start();
-    const sent = await (await broker.human()).request<{ id: string }>("hold_release", { id });
+    const reviewer = await broker.human();
+    if (engine === "rust-turso") {
+      expect(await refusal(reviewer.request("hold_release", { id }))).toBe("unavailable");
+      expect(await reviewer.request("hold_show", { id })).toMatchObject({ state: "held" });
+      expect(reports).toEqual([]);
+      return;
+    }
+    const sent = await reviewer.request<{ id: string }>("hold_release", { id });
     await waitFor(() => reports.length, "the released ask registration");
     expect(reports).toEqual([{ comment: answer.ask.id, message: sent.id, to: lead.id }]);
   });

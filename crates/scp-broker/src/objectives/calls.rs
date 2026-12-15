@@ -963,6 +963,17 @@ enum AskState {
 }
 
 impl<'a> ProviderAsk<'a> {
+    pub(crate) fn target(tag: &Value) -> Option<&str> {
+        tag["to"].as_str().filter(|to| !to.is_empty())
+    }
+
+    fn missing_target() -> RpcError {
+        RpcError::new(
+            ErrorCode::Unavailable,
+            "the provider omitted the ask target",
+        )
+    }
+
     fn new(external: &'a Arc<External>, tag: &'a Value, attempt: Option<Attempt>) -> Self {
         Self {
             external,
@@ -996,6 +1007,7 @@ impl<'a> ProviderAsk<'a> {
     }
 
     pub(crate) async fn queue(&self, core: &Core, message: &str) -> Result<i64, RpcError> {
+        Self::target(self.tag).ok_or_else(Self::missing_target)?;
         let payload = Self::payload(self.tag, message);
         let job = core.obj_job_add("obj_ask_sent", &payload, 0).await?;
         if let Some((row, by)) = self.release {
@@ -1236,7 +1248,7 @@ impl External {
         if method != "obj_ask" || result.get("duplicate").is_some_and(truthy) {
             return None;
         }
-        let to = result["send"]["to"].as_str()?;
+        let to = ProviderAsk::target(&result["send"])?;
         Some(self.attempts.begin("obj_ask_sent", json!({"to": to})))
     }
 }
@@ -1354,6 +1366,9 @@ async fn send(
             Sink::Local => None,
         };
         let sent = match &address {
+            _ if provider.is_some() && ProviderAsk::target(&spec).is_none() => {
+                Err(ProviderAsk::missing_target())
+            }
             None => Err(RpcError::new(
                 ErrorCode::NotFound,
                 "the item's agent is gone",
