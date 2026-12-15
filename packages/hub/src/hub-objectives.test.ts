@@ -2838,10 +2838,30 @@ test("objectives adoption after grant revocation starts with no queued objective
   expect(queued()).toHaveLength(2)
   hub.revoke({ tokenId: "grant" })
   expect(queued()).toEqual([])
+  expect(objectiveMailDrops(sql)).toEqual([{ endpoint, deliveries: 2, reason: "reclaim" }])
   expect((await rpc(next, "hello", adoptionHello)).error.data.code).toBe("unauthorized")
   const replacement = connect("fresh", "m", { role: "owner" })
   await ok(replacement, "hello", adoptionHello)
   expect((await ok(replacement, "subscribe")).replayed).toBe(0)
+  expect(objectiveMailDrops(sql)).toHaveLength(1)
+})
+
+test("a direct re-claim on an unchanged binding audits the dropped objectives mail once", async () => {
+  const { hub, direct, sql, endpoint, connect, ok } = await queuedObjectiveMail()
+  direct.close()
+  hub.closed(direct)
+  const next = connect("grant", "m", { role: "owner" })
+  const claimed = await ok(next, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
+  expect(claimed.endpoint.id).toBe(endpoint)
+  expect((await ok(next, "inbox")).messages).toEqual([])
+  expect(objectiveMailDrops(sql)).toEqual([{ endpoint, deliveries: 2, reason: "reclaim" }])
+})
+
+test("ending membership audits objectives mail before revoking the member's bindings", async () => {
+  const { hub, sql, endpoint } = await queuedObjectiveMail()
+  hub.revoke({ actorId: "m" })
+  expect(sql.all("SELECT seq FROM deliveries WHERE endpoint = ?", endpoint)).toEqual([])
+  expect(objectiveMailDrops(sql)).toEqual([{ endpoint, deliveries: 2, reason: "member_ended" }])
 })
 
 async function adoptObjectiveMail(path: (typeof adoptionPaths)[number], controller: "m" | "n", removeAgent = false) {

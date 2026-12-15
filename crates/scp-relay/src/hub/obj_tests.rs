@@ -4272,6 +4272,177 @@ async fn an_objectives_wait_over_a_socket_runs_to_the_websocket_limit_and_over_h
     assert!(wait.until() < tokio::time::Instant::now() + Duration::from_secs(26));
 }
 
+#[test]
+fn removing_a_member_out_of_band_withholds_private_mail_without_deleting_it() {
+    deep(async {
+        let dir = std::env::temp_dir().join(crate::random("scp-member-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite://{}", dir.join("relay.db").display());
+        check_removed_member(&url).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        with_postgres(|url| async move { check_removed_member(&url).await }).await;
+    });
+}
+
+async fn check_removed_member(url: &str) {
+    let (hub, g) = fixture_at(url, crate::http::Limits::default(), None).await;
+    let a = account(&hub, &g).await;
+    let (local, id, _rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let mut sleeper = super::tests::view("impl");
+    sleeper["presence"] = json!("hibernated");
+    sleeper["wake"] = json!("hook:vm");
+    hub.execute(&local, &id, "mirror", &json!({"endpoints":[sleeper]}))
+        .await
+        .unwrap();
+    local.lock().await.closed(&id, false).await;
+    let owner = member("other", Role::Owner, false);
+    let item = chat_item(&hub, &a, &owner).await;
+    let endpoint = item["agent"].as_str().unwrap();
+    let ask = async |text: &str| {
+        let result = call(
+            &hub,
+            &a,
+            &owner,
+            "obj_ask",
+            json!({"item":item["id"],"text":text}),
+        )
+        .await
+        .unwrap();
+        assert!(result["message"].is_string(), "{result}");
+        result["message"].clone()
+    };
+    let first = ask("Private question").await;
+    let (_, sender, _source) = objectives_bridge(&hub, &g, "source", true).await;
+    let ordinary = async |body: &str| {
+        let sent = hub
+            .execute(
+                &local,
+                &sender,
+                "forward",
+                &json!({"from":"","params":{"to":"laptop/impl","body":body}}),
+            )
+            .await
+            .unwrap();
+        sent["id"].clone()
+    };
+    let plain = ordinary("ordinary").await;
+    let queued = hub.store.deliveries(&a.id, endpoint, 0).await.unwrap();
+    assert_eq!(queued.len(), 3);
+    // A mirrored agent has no direct socket. Exercise its client reads by endpoint id.
+    let client = Connection {
+        endpoint: endpoint.into(),
+        ..Connection::default()
+    };
+    let read = async |method: &str, params: Value| {
+        local
+            .lock()
+            .await
+            .client_method("reader", &client, method, &params)
+            .await
+            .unwrap()
+    };
+    let before = read("inbox", json!({})).await;
+    assert_eq!(before["messages"][0]["obj"]["type"], "assigned");
+    assert_eq!(before["messages"][1]["id"], first);
+    assert_eq!(before["messages"][2]["id"], plain);
+
+    remove_fixture_member(url, &g.actor_id).await;
+    let retained = hub.store.deliveries(&a.id, endpoint, 0).await.unwrap();
+    assert_eq!(retained, queued);
+
+    // The scan stops at its first wake. Both private deliveries precede the ordinary one.
+    assert_eq!(first_queued_wake(&local, &g).await, plain);
+    let (_, _, mut rx) = objectives_bridge(&hub, &g, "laptop", true).await;
+    let replay = delivers_of(&mut rx);
+    assert_eq!(replay.len(), 1, "{replay:?}");
+    assert_eq!(replay[0]["message"]["id"], plain);
+    let second = ask("Another private question").await;
+    let live = ordinary("live").await;
+    let pushed = delivers_of(&mut rx);
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    assert_eq!(pushed[0]["message"]["id"], live);
+
+    let inbox = read("inbox", json!({})).await;
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(inbox["messages"][0]["id"], plain);
+    assert_eq!(inbox["messages"][1]["id"], live);
+    for id in [&before["messages"][0]["id"], &first, &second] {
+        let result = read("message", json!({"id":id})).await;
+        assert_eq!(result, json!({"message":null}));
+    }
+    let visible = read("message", json!({"id":plain})).await;
+    assert_eq!(visible["message"]["id"], plain);
+    let kept = hub.store.deliveries(&a.id, endpoint, 0).await.unwrap();
+    assert_eq!(kept.len(), 5);
+    assert_eq!(&kept[..3], queued.as_slice());
+    assert_eq!(second, kept[3].message_id);
+    assert_eq!(live, kept[4].message_id);
+    let events = hub
+        .store
+        .events(&a.id, scp_relay_store::EventLog::Audit, 0)
+        .await
+        .unwrap();
+    assert!(events.iter().all(|e| e.kind != "objectives_mail_dropped"));
+}
+
+async fn remove_fixture_member(url: &str, member: &str) {
+    // The relay has no account membership removal API.
+    macro_rules! remove_member {
+        ($pool:expr) => {{
+            let pool = $pool;
+            let mut tx = pool.begin().await.unwrap();
+            for sql in [
+                "DELETE FROM credentials WHERE member_id=$1",
+                "DELETE FROM members WHERE id=$1",
+            ] {
+                let result = sqlx::query(sql)
+                    .bind(member)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                assert_eq!(result.rows_affected(), 1);
+            }
+            tx.commit().await.unwrap();
+            pool.close().await;
+        }};
+    }
+    if url.starts_with("sqlite:") {
+        remove_member!(sqlx::SqlitePool::connect(url).await.unwrap());
+    } else {
+        remove_member!(sqlx::PgPool::connect(url).await.unwrap());
+    }
+}
+
+async fn first_queued_wake(local: &Mutex<AccountHub>, g: &Grant) -> Value {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/wake", listener.local_addr().unwrap());
+    let (tx, mut wakes) = mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/wake",
+        axum::routing::post(move |axum::Json(event): axum::Json<Value>| async move {
+            tx.send(event["message"]["id"].clone()).unwrap();
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    {
+        let account = local.lock().await;
+        account
+            .set_machine_wake(
+                "laptop",
+                Some(&g.token_id),
+                &json!({"url":url,"secret":"wake-test-secret"}),
+            )
+            .await
+            .unwrap();
+        account.wake_queued("laptop", false).await.unwrap();
+    }
+    let woke = tokio::time::timeout(Duration::from_secs(3), wakes.recv())
+        .await
+        .unwrap();
+    server.abort();
+    woke.unwrap()
+}
+
 #[tokio::test]
 async fn a_bridge_that_serves_no_objectives_counts_as_replayed_only_what_it_was_sent() {
     let (hub, g) = fixture().await;

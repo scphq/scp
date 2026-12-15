@@ -1212,6 +1212,64 @@ async fn adoption_suite(s: &dyn RelayStore, base: &Endpoint) {
     }
 }
 
+async fn reclaim_suite(s: &dyn RelayStore, base: &Endpoint) {
+    let a = "hub";
+    let id = "reclaimed";
+    let claim = |member: &str, now: i64| HubWrite {
+        endpoints: vec![Endpoint {
+            id: id.into(),
+            handle: id.into(),
+            token_hash: Some(format!("token-{now}")),
+            last_seen: Some(now),
+            ..base.clone()
+        }],
+        claim_members: vec![(id.into(), member.into())],
+        ..HubWrite::default()
+    };
+    s.hub_write(a, claim("first", 100)).await.unwrap();
+    for (name, envelope) in [
+        ("reclaim-assignment", r#"{"obj":{"type":"assigned"}}"#),
+        ("reclaim-ask", r#"{"obj":{"type":"asked"}}"#),
+        ("reclaim-plain", r#"{"obj":null}"#),
+    ] {
+        let mut mail = message(name);
+        mail.envelope = envelope.into();
+        let delivery = NewDelivery {
+            endpoint: id.into(),
+            expires_at: mail.expires_at,
+            state: "{}".into(),
+        };
+        s.store_message(a, mail, vec![delivery], None).await.unwrap();
+    }
+    s.hub_write(a, claim("first", 200)).await.unwrap();
+    let mut stale = claim("second", 250);
+    stale.claim_members.push(("missing".into(), "second".into()));
+    assert!(matches!(
+        s.hub_write(a, stale).await,
+        Err(StoreError::NotFound)
+    ));
+    assert_eq!(s.deliveries(a, id, 0).await.unwrap().len(), 3);
+    s.hub_write(a, claim("second", 300)).await.unwrap();
+    s.hub_write(a, claim("third", 400)).await.unwrap();
+    let kept = s.deliveries(a, id, 0).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].message_id, "reclaim-plain");
+    let rows: Vec<_> = s
+        .events(a, EventLog::Audit, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "objectives_mail_dropped" && e.endpoint.as_deref() == Some(id))
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].at, 300);
+    assert_eq!(rows[0].reference, None);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&rows[0].detail).unwrap(),
+        serde_json::json!({"deliveries":2,"reason":"reclaim"})
+    );
+}
+
 async fn hub_suite(s: Arc<dyn RelayStore>) {
     s.create_account(Account {
         id: "hub".into(),
@@ -1688,6 +1746,7 @@ async fn hub_suite(s: Arc<dyn RelayStore>) {
     assert!(s.state("hub", "denied:future").await.unwrap().is_some());
     assert!(s.messages("hub", None, 0, 100).await.unwrap().is_empty());
     adoption_suite(s.as_ref(), &endpoint).await;
+    reclaim_suite(s.as_ref(), &endpoint).await;
     s.hub_write(
         "hub",
         HubWrite {

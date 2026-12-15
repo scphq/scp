@@ -154,11 +154,40 @@ for (const name of targetNames) {
         result(await bridge.call("subscribe", { after: 0 }));
         const replay = bridge.frames.filter((frame) => frame.method === "deliver").map((frame) => (frame.params as Delivery).message.id);
         expect({ direct: messages.map((m) => m.id), bridge: replay }).toEqual({ direct: [plain.id], bridge: [plain.id] });
-        expect(await mailDrops(observer)).toEqual([]);
+        expect(await mailDrops(observer)).toEqual([{ endpoint: address, detail: { deliveries: 2, reason: "reclaim" } }]);
       } finally {
         await world.close();
       }
     }, 20000);
+
+    // Only the TypeScript and hosted fixtures expose account membership changes.
+    if (name === "ts" || name === "hosted") {
+      test("ending membership drops private objectives mail even if the member rejoins", async () => {
+        const world = worldForTest();
+        try {
+          const owner = await world.device("m");
+          const member = await world.device("n");
+          const { socket: bridge } = await world.session(member, hello);
+          result(await bridge.call("mirror", { endpoints: [agent("lead")], full: true }));
+          const { client, socket: sender } = await world.session(owner, { machine: "source", human: true, tty: true });
+          const { item, address } = await assignAndAsk(world, client);
+          const plain = result(await sender.call("send", { to: "desk/lead", body: "ordinary" })) as { id: string };
+          expect(result(await sender.call("snapshot"))).toMatchObject({ unread: { [address]: 3 } });
+          await world.membership(member, null);
+          await client.get(item.id);
+          const drops = await mailDrops(sender);
+          await world.membership(member, "member");
+          await client.get(item.id);
+          expect(result(await bridge.call("subscribe", { after: 0 }))).toMatchObject({ replayed: 1 });
+          const replay = bridge.frames.filter((frame) => frame.method === "deliver").map((frame) => (frame.params as Delivery).message.id);
+          expect(replay).toEqual([plain.id]);
+          expect(drops).toEqual([{ endpoint: address, detail: { deliveries: 2, reason: "member_ended" } }]);
+          expect(await mailDrops(sender)).toEqual(drops);
+        } finally {
+          await world.close();
+        }
+      }, 20000);
+    }
 
     test("a removed agent gets neither private mail nor summaries until access returns", async () => {
       const world = worldForTest();
