@@ -658,8 +658,70 @@ async function chatSetup(held: boolean) {
   db.query("UPDATE endpoints SET harness_session = 's1' WHERE id = ?").run(item.agent)
   const chat = await human.request<{ id: string }>("obj_chat_start", { item: item.id })
   db.query("UPDATE obj_chats SET state = 'ready', endpoint_id = ? WHERE id = ?").run(item.agent, chat.id)
-  return { broker, human, connect, db, clock, chat, item, logs }
+  const send = () => human.request<{ id: string; seq: number }>("obj_chat_send", { chat: chat.id, text: "a turn", client_id: "turn" })
+  const turns = () => db.query("SELECT seq, from_kind, text FROM obj_chat_messages WHERE chat = ? ORDER BY seq").all(chat.id)
+  const deliveries = () =>
+    db
+      .query<{ id: string }, [string, string]>(
+        "SELECT m.id FROM messages m JOIN deliveries d ON d.message_id = m.id WHERE m.thread = ? AND d.endpoint = ? ORDER BY d.seq",
+      )
+      .all(`chat:${chat.id}`, item.agent)
+  return { broker, human, connect, db, clock, chat, item, logs, send, turns, deliveries }
 }
+
+for (const state of ["unsent", "pending"]) {
+  const failure = state === "pending" ? "the link write and take-back fail" : "the link write fails"
+  for (const decision of ["refused", "expired"] as const) {
+    test(`after ${failure}, the broker blocks release and the chat turn stays ${state} when the hold is ${decision}`, async () => {
+      const { broker, human, db, clock, send, turns, deliveries } = await chatSetup(true)
+      broker.core.objState("hold:") // The host state table is created on first use.
+      db.exec("CREATE TRIGGER no_link BEFORE INSERT ON obj_host_state WHEN NEW.key LIKE 'hold:%' BEGIN SELECT RAISE(FAIL, 'link failed'); END")
+      if (state === "pending") {
+        db.exec("CREATE TRIGGER no_unsend BEFORE UPDATE ON obj_chat_messages WHEN NEW.from_kind = 'unsent' BEGIN SELECT RAISE(FAIL, 'unsend failed'); END")
+      }
+      await expect(send()).rejects.toMatchObject({ code: "invalid_params", message: "internal error" })
+      db.exec("DROP TRIGGER no_link; DROP TRIGGER IF EXISTS no_unsend")
+      const id = broker.judge.holds()[0]!.id
+      expect(broker.judge.show(id).state).toBe("held")
+      expect(broker.core.objState(`hold:${id}`)).toBeNull()
+      const expected = [{ seq: 1, from_kind: state, text: state === "pending" ? "a turn" : "" }]
+      expect(turns()).toEqual(expected)
+      expect(deliveries()).toEqual([])
+      await expect(human.request("hold_release", { id })).rejects.toMatchObject({
+        code: "unavailable",
+        message: expect.stringContaining("Objectives record is missing"),
+      })
+      expect(broker.judge.show(id).state).toBe("held")
+      expect(deliveries()).toEqual([])
+      expect(turns()).toEqual(expected)
+      if (decision === "refused") await human.request("hold_refuse", { id, reason: "declined" })
+      else {
+        clock.now += 8 * 86_400_000
+        broker.judge.sweep()
+      }
+      expect(broker.judge.show(id).state).toBe(decision)
+      expect(deliveries()).toEqual([])
+      expect(turns()).toEqual(expected)
+    })
+  }
+}
+
+test("a failed chatSent marks a delivered turn unsent and a retry with the same client_id delivers again", async () => {
+  const { db, send, turns, deliveries } = await chatSetup(false)
+  db.exec("CREATE TRIGGER no_sent BEFORE UPDATE ON obj_chat_messages WHEN NEW.from_kind = 'human' BEGIN SELECT RAISE(FAIL, 'sent failed'); END")
+  await expect(send()).rejects.toMatchObject({ code: "invalid_params", message: "internal error" })
+  const first = deliveries()
+  expect(first).toHaveLength(1)
+  const unsent = { seq: 1, from_kind: "unsent", text: "" }
+  expect(turns()).toEqual([unsent])
+  expect(db.query("SELECT client_id FROM obj_idem WHERE client_id = 'turn'").all()).toEqual([])
+  db.exec("DROP TRIGGER no_sent")
+  const retry = await send()
+  expect(retry.seq).toBe(2)
+  expect(retry.id).not.toBe(first[0]!.id)
+  expect(deliveries()).toEqual([...first, { id: retry.id }])
+  expect(turns()).toEqual([unsent, { seq: 2, from_kind: "human", text: "a turn" }])
+})
 
 for (const held of [false, true]) {
   test(`a ${held ? "released" : "direct"} ask writes its topic and event with the request`, async () => {

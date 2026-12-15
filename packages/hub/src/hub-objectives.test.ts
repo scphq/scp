@@ -873,7 +873,7 @@ test("hub alarms count spaced failures without sockets and drop only the event t
 })
 
 async function chatSetup(held: boolean) {
-  const { hub, bridge, member, call, db, clock } = setup()
+  const { hub, bridge, member, call, db, clock, sql } = setup()
   const judge = new FakeJudgeClient([JSON.stringify({ verdict: "hold", categories: ["private"], reason: "test", redactions: [] })])
   if (held)
     hub.configureJudge(
@@ -887,7 +887,7 @@ async function chatSetup(held: boolean) {
       },
       { env: { JUDGE_API_KEY: "k" }, client: () => judge },
     )
-  await bridge("laptop", true, "tok_l", "ana")
+  const link = await bridge("laptop", true, "tok_l", "ana")
   const owner = member("ana", "owner")
   await call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
   await call(owner, "obj_space_member", { space: "scp", principal: "ada/laptop/impl", role: "member" })
@@ -895,7 +895,87 @@ async function chatSetup(held: boolean) {
   db.query("UPDATE endpoints SET harness_session = 's1' WHERE id = ?").run(item.agent)
   const chat = await call(owner, "obj_chat_start", { item: item.id })
   db.query("UPDATE obj_chats SET state = 'ready', endpoint_id = ? WHERE id = ?").run(item.agent, chat.id)
-  return { hub, call, owner, db, clock, chat, item }
+  const send = () => call(owner, "obj_chat_send", { chat: chat.id, text: "a turn", client_id: "turn" })
+  const turns = () => sql.all("SELECT seq, from_kind, text FROM obj_chat_messages WHERE chat = ? ORDER BY seq", chat.id)
+  const deliveries = () =>
+    link
+      .pushes("deliver")
+      .filter((d) => d.message.thread === `chat:${chat.id}`)
+      .map((d) => d.message.id)
+  const record = (id: string) => sql.all<{ value: string }>("SELECT value FROM obj_host_state WHERE key = ?", `hold:${id}`)[0]?.value
+  return { hub, call, owner, db, clock, chat, item, sql, send, turns, deliveries, record }
+}
+
+for (const state of ["unsent", "pending"]) {
+  const failure = state === "pending" ? "the link write and take-back fail" : "the link write fails"
+  for (const decision of ["released", "refused", "expired"] as const) {
+    test(`after ${failure}, the chat turn stays ${state} when the hold is ${decision}`, async () => {
+      const { hub, owner, clock, db, sql, send, turns, deliveries, record } = await chatSetup(true)
+      failOnce(sql, "INSERT OR REPLACE INTO obj_host_state")
+      if (state === "pending") {
+        db.exec("CREATE TRIGGER no_unsend BEFORE UPDATE ON obj_chat_messages WHEN NEW.from_kind = 'unsent' BEGIN SELECT RAISE(FAIL, 'unsend failed'); END")
+      }
+      await expect(send()).rejects.toMatchObject({ code: "unavailable", message: "internal error" })
+      db.exec("DROP TRIGGER IF EXISTS no_unsend")
+      const id = hub.holds()[0]!.id
+      expect(hub.holdShow(id).state).toBe("held")
+      expect(record(id)).toBeUndefined()
+      const expected = [{ seq: 1, from_kind: state, text: state === "pending" ? "a turn" : "" }]
+      expect(turns()).toEqual(expected)
+      expect(deliveries()).toEqual([])
+      if (decision === "released") {
+        const released = await hub.holdRelease(id, { by: owner.member })
+        expect(deliveries()).toEqual([released.id])
+      } else if (decision === "refused") hub.holdRefuse(id, "declined", owner.member)
+      else {
+        clock.now += 8 * 86_400_000
+        await hub.alarm(async () => true)
+      }
+      expect(hub.holdShow(id).state).toBe(decision)
+      if (decision !== "released") expect(deliveries()).toEqual([])
+      expect(turns()).toEqual(expected)
+    })
+  }
+}
+
+test("a failed chatSent marks a delivered turn unsent and a retry with the same client_id delivers again", async () => {
+  const { sql, send, turns, deliveries } = await chatSetup(false)
+  failOnce(sql, "UPDATE obj_chat_messages SET from_kind = 'human'")
+  await expect(send()).rejects.toMatchObject({ code: "unavailable", message: "internal error" })
+  const first = deliveries()
+  expect(first).toHaveLength(1)
+  const unsent = { seq: 1, from_kind: "unsent", text: "" }
+  expect(turns()).toEqual([unsent])
+  expect(sql.all("SELECT client_id FROM obj_idem WHERE client_id = 'turn'")).toEqual([])
+  const retry = await send()
+  expect(retry.seq).toBe(2)
+  expect(retry.id).not.toBe(first[0])
+  expect(deliveries()).toEqual([...first, retry.id])
+  expect(turns()).toEqual([unsent, { seq: 2, from_kind: "human", text: "a turn" }])
+})
+
+for (const decision of ["released", "refused", "expired"] as const) {
+  const release = decision === "released"
+  test(`a ${decision} hold clears its link before ${release ? "chatSent" : "chatUnsend"} fails and leaves the turn pending`, async () => {
+    const { hub, owner, clock, db, chat, send, turns, deliveries, record } = await chatSetup(true)
+    const { id, seq } = await send()
+    expect(JSON.parse(record(id)!)).toEqual({ chat: chat.id, seq })
+    db.exec(`
+      CREATE TRIGGER no_report BEFORE UPDATE ON obj_chat_messages
+      WHEN NEW.from_kind = '${release ? "human" : "unsent"}' AND EXISTS (SELECT 1 FROM obj_host_state WHERE key LIKE 'hold:%' AND value = '')
+      BEGIN SELECT RAISE(FAIL, 'storage failure'); END
+    `)
+    if (release) await expect(hub.holdRelease(id, { by: owner.member })).rejects.toThrow("storage failure")
+    else if (decision === "refused") expect(() => hub.holdRefuse(id, "declined", owner.member)).toThrow("storage failure")
+    else {
+      clock.now += 8 * 86_400_000
+      await expect(hub.alarm(async () => true)).rejects.toThrow("storage failure")
+    }
+    expect(hub.holdShow(id).state).toBe(decision)
+    expect(deliveries()).toHaveLength(release ? 1 : 0)
+    expect(record(id)).toBe("")
+    expect(turns()).toEqual([{ seq, from_kind: "pending", text: "a turn" }])
+  })
 }
 
 for (const held of [false, true]) {
