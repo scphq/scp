@@ -520,8 +520,10 @@ impl AccountHub {
                 let changed = !matches!(string(&f, "presence"), "hibernated" | "offline");
                 if changed {
                     f["presence"] = json!("offline");
+                    e.fields = f.to_string();
+                } else if !direct {
+                    continue;
                 }
-                e.fields = f.to_string();
                 if direct
                     && e.token_hash.is_some()
                     && self
@@ -534,9 +536,7 @@ impl AccountHub {
                         .push((e.id.clone(), e.token_hash.take(), crate::now_ms()));
                     adopted.push(e.id.clone());
                 }
-                if changed || direct {
-                    e.last_seen = Some(crate::now_ms());
-                }
+                e.last_seen = Some(crate::now_ms());
                 if changed {
                     updated.push(self.view(&e));
                 }

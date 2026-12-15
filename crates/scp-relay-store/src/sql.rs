@@ -43,6 +43,8 @@ macro_rules! tx_impl {
     ($db:ty) => {
         impl Tx<$db> {
             async fn begin(pool: &sqlx::Pool<$db>, statement: &'static str) -> Result<Self> {
+                #[cfg(test)]
+                testsuite::record_sql(statement);
                 let mut tx = Self {
                     conn: pool.acquire().await.map_err(err)?,
                     open: true,
@@ -54,6 +56,8 @@ macro_rules! tx_impl {
                 Ok(tx)
             }
             async fn commit(mut self) -> std::result::Result<(), sqlx::Error> {
+                #[cfg(test)]
+                testsuite::record_sql("COMMIT");
                 sqlx::query("COMMIT").execute(&mut *self.conn).await?;
                 self.open = false;
                 Ok(())
@@ -132,6 +136,64 @@ fn valid(v: &str) -> Result<()> {
     serde_json::from_str::<serde_json::Value>(v)
         .map(|_| ())
         .map_err(|_| StoreError::Conflict)
+}
+fn placeholders(first: usize, count: usize) -> String {
+    (first..first + count)
+        .map(|i| format!("${i}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+// At most 991 parameters, including the account.
+const ENDPOINT_BATCH: usize = 90;
+
+/// Existing rows can take new metadata in one statement. Misses need the
+/// locked replacement path, including when previously removed ids are reused.
+fn refresh_endpoints(sqlite: bool, a: &str, rows: &[Endpoint]) -> Result<(String, Vec<Bind>)> {
+    let mut args = args![a];
+    let mut values = Vec::with_capacity(rows.len());
+    for e in rows {
+        let fields: serde_json::Value =
+            serde_json::from_str(&e.fields).map_err(|_| StoreError::Conflict)?;
+        values.push(format!("({})", placeholders(args.len() + 1, 11)));
+        args.extend(args![
+            &e.id,
+            &e.machine,
+            &e.handle,
+            &e.kind,
+            &e.token_hash,
+            e.created_at,
+            e.last_seen,
+            &json(e)?,
+            &e.fields,
+            &json(&fields["auth"])?,
+            &json(&fields["incarnation"])?,
+        ]);
+    }
+    // SQLite takes the first duplicate key, serde takes the last. Leave ambiguous
+    // keys and escapes to serde. PostgreSQL's JSON operators cannot decode NUL.
+    let same = if sqlite {
+        r"instr(fields,'\u')=0
+         AND COALESCE(fields -> '$.auth','null')=new_auth
+         AND COALESCE(fields -> '$.incarnation','null')=new_incarnation
+         AND json_type(json_remove(fields,'$.auth'),'$.auth') IS NULL
+         AND json_type(json_remove(fields,'$.incarnation'),'$.incarnation') IS NULL"
+    } else {
+        r"CASE WHEN strpos(fields,E'\\u0000')=0 THEN
+           COALESCE((fields::json->'auth')::text,'null')=new_auth
+           AND COALESCE((fields::json->'incarnation')::text,'null')=new_incarnation
+         ELSE false END"
+    };
+    let sql = format!(
+        "WITH incoming(new_id,new_machine,new_handle,new_kind,new_token,new_created,
+                       new_seen,new_payload,new_fields,new_auth,new_incarnation) AS (VALUES {})
+         UPDATE endpoints SET last_seen=CAST(new_seen AS BIGINT),payload=new_payload,fields=new_fields
+         FROM incoming WHERE account_id=$1 AND id=new_id AND machine=new_machine
+         AND handle=new_handle AND kind=new_kind AND created_at=CAST(new_created AS BIGINT)
+         AND (token_hash=new_token OR (token_hash IS NULL AND new_token IS NULL))
+         AND (fields=new_fields OR ({same}))",
+        values.join(",")
+    );
+    Ok((sql, args))
 }
 fn parse<T: DeserializeOwned>(s: &str) -> Result<T> {
     serde_json::from_str(s).map_err(|e| StoreError::Backend(e.to_string()))
@@ -227,6 +289,8 @@ impl DataRow {
 }
 macro_rules! bound_query {
     ($sql:expr, $args:expr) => {{
+        #[cfg(test)]
+        testsuite::record_sql($sql);
         let mut q = sqlx::query($sql);
         for a in $args {
             q = match a {
@@ -537,6 +601,66 @@ impl Transaction {
             .map(|d| seqs.get(&d.endpoint).copied().ok_or(StoreError::NotFound))
             .collect()
     }
+    async fn endpoint_replacements<'e>(
+        &mut self,
+        a: &str,
+        rows: &'e [Endpoint],
+        unique: bool,
+    ) -> Result<Vec<&'e Endpoint>> {
+        if !unique {
+            for e in rows {
+                valid(&e.fields)?;
+            }
+            return Ok(rows.iter().collect());
+        }
+        let mut replacements = Vec::new();
+        for chunk in rows.chunks(ENDPOINT_BATCH) {
+            let (mut sql, args) = refresh_endpoints(matches!(self, Self::Sqlite(_)), a, chunk)?;
+            if let [e] = chunk {
+                if self.execute(&sql, args).await? == 0 {
+                    replacements.push(e);
+                }
+                continue;
+            }
+            sql.push_str(" RETURNING id");
+            let updated: std::collections::HashSet<_> =
+                self.texts(&sql, args, "id").await?.into_iter().collect();
+            replacements.extend(chunk.iter().filter(|e| !updated.contains(&e.id)));
+        }
+        Ok(replacements)
+    }
+    async fn upsert_endpoints(&mut self, a: &str, rows: &[&Endpoint], unique: bool) -> Result<()> {
+        // PostgreSQL cannot update the same id twice in a single INSERT.
+        for chunk in rows.chunks(if unique { ENDPOINT_BATCH } else { 1 }) {
+            let mut args = Vec::with_capacity(chunk.len() * 10);
+            let mut values = Vec::with_capacity(chunk.len());
+            for e in chunk {
+                values.push(format!("({})", placeholders(args.len() + 1, 10)));
+                args.extend(args![
+                    a,
+                    &e.id,
+                    &e.machine,
+                    &e.handle,
+                    &e.kind,
+                    &e.token_hash,
+                    e.created_at,
+                    e.last_seen,
+                    &json(e)?,
+                    &e.fields,
+                ]);
+            }
+            let sql = format!(
+                "INSERT INTO endpoints(account_id,id,machine,handle,kind,token_hash,created_at,last_seen,payload,fields)
+                 VALUES {} ON CONFLICT(account_id,id) DO UPDATE SET machine=excluded.machine,
+                 handle=excluded.handle,kind=excluded.kind,token_hash=excluded.token_hash,
+                 created_at=excluded.created_at,last_seen=excluded.last_seen,payload=excluded.payload,
+                 fields=excluded.fields",
+                values.join(",")
+            );
+            self.execute(&sql, args).await?;
+        }
+        Ok(())
+    }
     /// All holder writes run under the account lock, before any general inbox cleanup.
     async fn change_holders(&mut self, a: &str, changes: &HubWrite) -> Result<HolderChanges> {
         if changes.purge {
@@ -563,18 +687,29 @@ impl Transaction {
             }
         }
         for m in &changes.machines {
-            let held = self
-                .rows(
-                    "SELECT 1 FROM machines WHERE account_id=$1 AND name=$2
-                     AND token_id=$3 AND actor_id=$4 AND user_id=$5",
-                    args![a, &m.name, &m.token_id, &m.actor_id, &m.user_id],
+            let payload = json(m)?;
+            let refreshed = self
+                .execute(
+                    "UPDATE machines SET kind=$1,created_at=$2,last_seen=$3,payload=$4
+                     WHERE account_id=$5 AND name=$6 AND token_id=$7 AND actor_id=$8 AND user_id=$9",
+                    args![
+                        &m.kind,
+                        m.created_at,
+                        m.last_seen,
+                        &payload,
+                        a,
+                        &m.name,
+                        &m.token_id,
+                        &m.actor_id,
+                        &m.user_id,
+                    ],
                 )
                 .await?;
-            if held.is_empty() {
+            if refreshed == 0 {
                 let at = changes.holder_at.or(m.last_seen).unwrap_or(m.created_at);
                 bindings.entry(&m.name).or_insert(at);
+                self.execute("INSERT INTO machines(account_id,name,token_id,actor_id,user_id,kind,created_at,last_seen,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(account_id,name) DO UPDATE SET token_id=excluded.token_id,actor_id=excluded.actor_id,user_id=excluded.user_id,kind=excluded.kind,created_at=excluded.created_at,last_seen=excluded.last_seen,payload=excluded.payload",args![a,&m.name,&m.token_id,&m.actor_id,&m.user_id,&m.kind,m.created_at,m.last_seen,&payload]).await?;
             }
-            self.execute("INSERT INTO machines(account_id,name,token_id,actor_id,user_id,kind,created_at,last_seen,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(account_id,name) DO UPDATE SET token_id=excluded.token_id,actor_id=excluded.actor_id,user_id=excluded.user_id,kind=excluded.kind,created_at=excluded.created_at,last_seen=excluded.last_seen,payload=excluded.payload",args![a,&m.name,&m.token_id,&m.actor_id,&m.user_id,&m.kind,m.created_at,m.last_seen,&json(m)?]).await?;
             self.execute(
                 "DELETE FROM machine_tombstones WHERE account_id=$1 AND name=$2",
                 args![a, &m.name],
@@ -604,26 +739,63 @@ impl Transaction {
                 .await?
                 > 0;
         }
+        let mut ids = std::collections::HashSet::new();
+        let unique =
+            changes.endpoints.len() < 2 || changes.endpoints.iter().all(|e| ids.insert(&e.id));
+        let replacements = self
+            .endpoint_replacements(a, &changes.endpoints, unique)
+            .await?;
+        if replacements.is_empty()
+            && changes.claim_members.is_empty()
+            && changes.adopt_claims.is_empty()
+            && drops.is_empty()
+        {
+            return Ok(result);
+        }
         let claims: std::collections::HashSet<_> =
             changes.claim_members.iter().map(|(id, _)| id).collect();
         let mut implicit = Vec::new();
         let adopting: std::collections::HashSet<_> =
             changes.adopt_claims.iter().map(|(id, _, _)| id).collect();
         // Free names before upserts so a transaction can swap them.
-        for e in &changes.endpoints {
-            let next: serde_json::Value =
-                serde_json::from_str(&e.fields).map_err(|_| StoreError::Conflict)?;
-            let rows = self
-                .rows(
-                    "UPDATE endpoints SET handle=$1 WHERE account_id=$2 AND id=$3
-                     RETURNING machine,kind,token_hash,fields",
-                    args![&format!("\u{1}{}", e.id), a, &e.id],
-                )
-                .await?;
+        let mut previous = BTreeMap::new();
+        for chunk in replacements.chunks(500) {
+            let marks = placeholders(3, chunk.len());
+            let mut args = args![a, "\u{1}"];
+            args.extend(chunk.iter().map(|e| Bind::from(&e.id)));
+            let sql = format!(
+                "UPDATE endpoints SET handle=$2 || id WHERE account_id=$1 AND id IN ({marks})
+                 RETURNING id,machine,kind,token_hash,fields"
+            );
+            for row in self.rows(&sql, args).await? {
+                previous.insert(row.text("id")?, row);
+            }
+        }
+        // Deliveries have no foreign key to endpoints. Only reused ids with
+        // mail need cleanup when a mirror inserts a whole part at once.
+        let missing: Vec<_> = replacements
+            .iter()
+            .filter(|e| !previous.contains_key(&e.id))
+            .map(|e| &e.id)
+            .collect();
+        let mut queued = std::collections::HashSet::new();
+        if missing.len() > 1 {
+            for chunk in missing.chunks(500) {
+                let marks = placeholders(2, chunk.len());
+                let mut args = args![a];
+                args.extend(chunk.iter().copied().map(Bind::from));
+                let sql = format!(
+                    "SELECT DISTINCT endpoint FROM deliveries WHERE account_id=$1 AND endpoint IN ({marks})"
+                );
+                queued.extend(self.texts(&sql, args, "endpoint").await?);
+            }
+        }
+        for e in &replacements {
             let at = changes.holder_at.or(e.last_seen).unwrap_or(e.created_at);
-            let Some(row) = rows.first() else {
-                // Deliveries have no foreign key to endpoints.
-                drops.push((e.id.clone(), at, "reclaim"));
+            let Some(row) = previous.get(&e.id) else {
+                if missing.len() == 1 || queued.contains(&e.id) {
+                    drops.push((e.id.clone(), at, "reclaim"));
+                }
                 continue;
             };
             if e.machine.is_empty()
@@ -632,6 +804,7 @@ impl Transaction {
             {
                 continue;
             }
+            let next: serde_json::Value = parse(&e.fields)?;
             let old: serde_json::Value = parse(&row.text("fields")?)?;
             let token = row.optional_text("token_hash")?;
             let replaced = mirror_holder(&old)
@@ -682,9 +855,7 @@ impl Transaction {
                 drops.push((endpoint.clone(), *now, "adoption"));
             }
         }
-        for e in &changes.endpoints {
-            self.execute("INSERT INTO endpoints(account_id,id,machine,handle,kind,token_hash,created_at,last_seen,payload,fields) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(account_id,id) DO UPDATE SET machine=excluded.machine,handle=excluded.handle,kind=excluded.kind,token_hash=excluded.token_hash,created_at=excluded.created_at,last_seen=excluded.last_seen,payload=excluded.payload,fields=excluded.fields",args![a,&e.id,&e.machine,&e.handle,&e.kind,&e.token_hash,e.created_at,e.last_seen,&json(e)?,&e.fields]).await?;
-        }
+        self.upsert_endpoints(a, &replacements, unique).await?;
         for (endpoint, member) in &changes.claim_members {
             let rows = self
                 .rows(
@@ -894,7 +1065,19 @@ impl Transaction {
                 .await?;
             }
         }
-        let mut holders = self.change_holders(a, &changes).await?;
+        let mut holders = if changes.purge
+            || !changes.remove_machines.is_empty()
+            || !changes.machines.is_empty()
+            || !changes.tombstones.is_empty()
+            || !changes.remove_endpoints.is_empty()
+            || !changes.endpoints.is_empty()
+            || !changes.adopt_claims.is_empty()
+            || !changes.claim_members.is_empty()
+        {
+            self.change_holders(a, &changes).await?
+        } else {
+            HolderChanges::default()
+        };
         for (key, value) in changes.states {
             if let Some(value) = value {
                 valid(&value)?;
@@ -1959,6 +2142,14 @@ impl<T: Backend> RelayStore for T {
             > 0)
     }
     async fn put_endpoint(&self, a: &str, e: Endpoint) -> Result<()> {
+        let (sql, args) = refresh_endpoints(
+            matches!(self.db(), Database::Sqlite(_)),
+            a,
+            std::slice::from_ref(&e),
+        )?;
+        if self.db().execute(&sql, args).await? > 0 {
+            return Ok(());
+        }
         self.hub_write(
             a,
             HubWrite {
@@ -1999,10 +2190,7 @@ impl<T: Backend> RelayStore for T {
     async fn endpoints_named(&self, a: &str, m: &str, handles: &[String]) -> Result<Vec<Endpoint>> {
         let mut rows = Vec::new();
         for chunk in handles.chunks(500) {
-            let marks = (0..chunk.len())
-                .map(|i| format!("${}", i + 3))
-                .collect::<Vec<_>>()
-                .join(",");
+            let marks = placeholders(3, chunk.len());
             let mut binds = args![a, m];
             binds.extend(chunk.iter().map(Bind::from));
             rows.extend(
