@@ -157,10 +157,10 @@ mod tests {
             added_item, agy_settings_file, manifest_file, owning, write_manifest,
         };
         use crate::setup::hooks_install::{hook_content, hooks_target};
+        use crate::support::write_executable;
         use scp_mcp::ps::{Env, dirname, join};
         use std::cell::RefCell;
         use std::fs;
-        use std::os::unix::fs::PermissionsExt;
 
         let home = make_temp_dir(&join(&[&std::env::temp_dir().to_string_lossy(), "up-"])).unwrap();
         let env = Env::from([
@@ -170,8 +170,7 @@ mod tests {
             ("SCP_ENGINE".to_owned(), "ts".to_owned()),
         ]);
         let swarm = join(&[&home, "swarm"]);
-        fs::write(&swarm, "#!/bin/sh\necho 'swarm mcp swarm hook'\n").unwrap();
-        fs::set_permissions(&swarm, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&swarm, "#!/bin/sh\necho 'swarm mcp swarm hook'\n", 0o755);
         let file = agy_settings_file(&env);
         fs::create_dir_all(dirname(&file)).unwrap();
         let original = r#"{"permissions":{"allow":["command(git)","mcp(scp/relay_spawn)"]}}"#;
@@ -181,12 +180,11 @@ mod tests {
         write_manifest(&env, 1_800_000_000, &change).unwrap();
         let manifest = fs::read(manifest_file(&env)).unwrap();
         let agy = join(&[&home, "agy"]);
-        fs::write(
+        write_executable(
             &agy,
             "#!/bin/sh\necho \"scp: $HOME/swarm mcp --harness agy\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let mcp = mcp_file("agy", &env);
         fs::create_dir_all(dirname(&mcp)).unwrap();
         let entry = serde_json::json!({"command": swarm, "args": ["mcp", "--harness", "agy"]});

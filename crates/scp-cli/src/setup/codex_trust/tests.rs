@@ -26,8 +26,7 @@ struct Fixture {
 }
 
 fn executable(path: &str, script: &str) {
-    fs::write(path, script).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    crate::support::write_executable(path, script, 0o700);
 }
 
 fn fixture(mode: &str) -> Fixture {
@@ -514,7 +513,7 @@ fn replacing_codex_with_identical_bytes_and_mtime_invalidates_cached_trust() {
     assert!(f.lines(false).is_empty());
     assert_eq!(f.lines(true), [TRUSTED]);
     let next = f.path("next");
-    fs::copy(&f.bin, &next).unwrap();
+    executable(&next, SERVER);
     set_time(&next, time);
     assert_ne!(
         fs::metadata(&next).unwrap().ino(),
@@ -716,10 +715,10 @@ fn status_shares_the_js_cache_format_and_invalidates_each_key_input() {
     }
     set_time(&f.bin, time - Duration::from_secs(10));
     assert_eq!(f.lines(true), [UNCHECKED]);
-    fs::write(&f.bin, format!("{SERVER}\n")).unwrap();
+    executable(&f.bin, &format!("{SERVER}\n"));
     set_time(&f.bin, time);
     assert_eq!(f.lines(true), [UNCHECKED]);
-    fs::write(&f.bin, SERVER).unwrap();
+    executable(&f.bin, SERVER);
     set_time(&f.bin, time);
     let next = f.path("codex.js");
     fs::rename(&f.bin, &next).unwrap();

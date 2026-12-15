@@ -485,6 +485,21 @@ pub async fn spawn_detached(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn write_executable(path: impl AsRef<Path>, script: &str, mode: u32) {
+        let path = path.as_ref();
+        // Only the child opens the script for writing. A concurrent fork inheriting
+        // a writer can make exec fail with ETXTBSY even after we close it.
+        let status = Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh", script])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "writing {}: {status}", path.display());
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
 
     fn words(text: &[&str]) -> Vec<String> {
         text.iter().map(|w| w.to_string()).collect()
@@ -641,17 +656,16 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let script = dir.join("cli.sh");
         let seen = dir.join("seen");
-        fs::write(
+        write_executable(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\n{{ echo \"$*\"; env | sort; }} > '{}.tmp' && mv '{}.tmp' '{}'\n",
                 seen.display(),
                 seen.display(),
                 seen.display()
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let mut env = Env::new();
         env.insert(
             CLI_ARGV.into(),
@@ -740,12 +754,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("scp-mcp-spawn-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let script = dir.join("cli.sh");
-        fs::write(
+        write_executable(
             &script,
             "#!/bin/sh\ncase \"$SCP_TEST_REPLY\" in\n  ok) printf '{\"name\":\"w1\",\"pid\":%s}\\n' $$ >&3;;\n  err) printf '{\"error\":\"nope\",\"usage\":true}\\n' >&3;;\n  *) exit 3;;\nesac\n",
-        )
-        .unwrap();
-        fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            0o755,
+        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

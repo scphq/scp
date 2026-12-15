@@ -1,5 +1,7 @@
 //! The native hooks install and mcp install against goldens the TypeScript generators wrote (`bun scripts/setup-goldens.ts`).
 
+mod support;
+
 use scp_cli::Fail;
 use scp_cli::fleet::json::Json;
 use scp_cli::fleet::mounts::mcp_file;
@@ -363,9 +365,7 @@ fn setup_env(home: &str) -> Env {
 }
 
 fn executable(home: &str, name: &str, script: &str) {
-    let path = Path::new(home).join(name);
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable(Path::new(home).join(name), script, 0o755);
 }
 
 fn agy_binaries(env: &Env, home: &str, installed: bool) {
