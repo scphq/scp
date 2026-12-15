@@ -332,7 +332,13 @@ fn status_shares_the_js_cache_format_and_invalidates_each_key_input() {
     assert_eq!(fs::metadata(&cache).unwrap().mode() & 0o777, 0o600);
     let saved: Value = serde_json::from_str(&fs::read_to_string(&cache).unwrap()).unwrap();
     let stamp = |path: &str| json!([fs::metadata(path).unwrap().len(), 1_700_000_000_123.456_8]);
-    let key = json!([f.file, stamp(&f.file), stamp(&f.config), f.bin, stamp(&f.bin)]);
+    let key = json!([
+        f.file,
+        stamp(&f.file),
+        stamp(&f.config),
+        f.bin,
+        stamp(&f.bin)
+    ]);
     assert_eq!(
         saved,
         json!({"key": key.to_string(), "hooks": [
@@ -419,7 +425,8 @@ fn setup_probes_fresh_and_skips_undo_no_hooks_and_undetected_codex() {
         output.into_inner().join("\n")
     };
     assert!(
-        run(false, false).contains("! Codex is skipping the swarm hooks for Stop, UserPromptSubmit")
+        run(false, false)
+            .contains("! Codex is skipping the swarm hooks for Stop, UserPromptSubmit")
     );
     assert!(!run(true, false).contains("! Codex"));
     assert!(!run(false, true).contains("! Codex"));

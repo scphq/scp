@@ -217,7 +217,13 @@ fn codex_trust_is_on_user_install_stdout_and_status_stderr() {
         result
     };
     let install = run(&[
-        "hooks", "install", "--harness", "codex", "--scope", "user", "--write",
+        "hooks",
+        "install",
+        "--harness",
+        "codex",
+        "--scope",
+        "user",
+        "--write",
     ]);
     assert!(install.stderr.is_empty());
     let stdout = text(&install.stdout);
