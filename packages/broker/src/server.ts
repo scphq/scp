@@ -2200,6 +2200,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (obj && send.kind === "request" && !result.held) {
       const { comment, to } = obj
       const existing = remote || result.duplicate
+      let queued = !existing
       // The bridge has already sent the request even if local registration fails.
       if (remote && comment) at.recordedAsk = result.id
       // A forward or an older broker can leave an existing request without its tag or ask.
@@ -2212,14 +2213,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
             result.id,
           )
           if (!comment) return
-          if (objProvider) core.objDropAskErrors(comment)
+          if (objProvider) queued = core.objQueueDeliveredAsk(comment, result.id, to)
           else core.objectives.askSent(comment, { message: result.id, to })
         })
       if (!remote && comment) at.recordedAsk = result.id
       if (objProvider && comment) {
         cancelAskErrorRetries(comment)
-        if (!existing) dispatchAsk(result.id)
-        else if (!core.objAskRegistering(result.id)) await registerAsk(result.id, () => objSink().askSent(comment, { message: result.id, to }))
+        if (queued) dispatchAsk(result.id)
       }
     }
     if (!result.duplicate && !remote)
@@ -2330,8 +2330,10 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return {
       askSent: (comment, r) => {
         if ("message" in r) {
-          core.objDropAskErrors(comment)
+          const queued = core.objQueueDeliveredAsk(comment, r.message, r.to)
           cancelAskErrorRetries(comment)
+          if (queued) dispatchAsk(r.message)
+          return registrationWaiters.get(r.message)?.promise
         }
         return providerJob("obj_ask_sent", { comment, ...r })
       },
@@ -2572,7 +2574,6 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     void providerJobs()
   }
 
-  /** Forwarded and duplicate sends have no new local transaction to queue the registration. */
   const asksRegistering = new Map<string, Promise<unknown>>()
 
   /** registers an ask's message; a reply that arrives meanwhile is reported once the registration is done */

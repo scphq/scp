@@ -5059,8 +5059,10 @@ export class RelayCore {
       )
       if (origin.obj?.comment) {
         const { comment, to } = origin.obj
-        if (this.objExternal) this.objQueueAsk(comment, id, to)
-        else this.objectives.askSent(comment, { message: id, to })
+        if (this.objExternal) {
+          if (!to) throw new RelayError("unavailable", "the provider omitted the ask target")
+          this.objQueueAsk(comment, id, to)
+        } else this.objectives.askSent(comment, { message: id, to })
       }
       if (parent) this.sql.all(`UPDATE deliveries SET acked_at = ? WHERE message_id = ? AND endpoint = ? AND acked_at IS NULL`, now, parent.id, from)
       if (parent && kind === "reply" && parent.thread.startsWith("obj:")) {
@@ -10408,9 +10410,20 @@ export class RelayCore {
   }
 
   private objQueueAsk(comment: string, message: string, to: string | undefined): void {
-    if (!to) throw new RelayError("unavailable", "the provider omitted the ask target")
     this.objJobAdd("obj_ask_sent", { comment, message, to }, 0)
     this.objDropAskErrors(comment)
+  }
+
+  /** An already delivered request may have a registration in backoff or a saved hold without a target. */
+  objQueueDeliveredAsk(comment: string, message: string, to: string | undefined): boolean {
+    return this.tx(() => {
+      if (this.objAskRegistering(message)) {
+        this.objDropAskErrors(comment)
+        return false
+      }
+      this.objQueueAsk(comment, message, to)
+      return true
+    })
   }
 
   /** A delivered request supersedes earlier error reports for its ask. */
