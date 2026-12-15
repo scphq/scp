@@ -483,7 +483,14 @@ fn agy_setup_plans_settings_and_manifests_match() {
                     from_up: case["mode"] == "up",
                     ..SetupOptions::default()
                 };
-                setup_command(&env, home, now_s, spec["name"].as_str().unwrap(), case, options);
+                setup_command(
+                    &env,
+                    home,
+                    now_s,
+                    spec["name"].as_str().unwrap(),
+                    case,
+                    options,
+                );
             } else {
                 agy_run(&env, home, now_s, &spec["name"], case);
             }
@@ -547,8 +554,15 @@ fn codex_setup_plans_hooks_and_manifests_match() {
         };
         setup_command(&env, home, now_s, "codex", case, options);
         for (key, path) in &paths {
-            let got = Path::new(path).exists().then(|| std::fs::read(path).unwrap());
-            assert_eq!(got, fixture_bytes(&case[*key], home), "{} {key}", case["mode"]);
+            let got = Path::new(path)
+                .exists()
+                .then(|| std::fs::read(path).unwrap());
+            assert_eq!(
+                got,
+                fixture_bytes(&case[*key], home),
+                "{} {key}",
+                case["mode"]
+            );
         }
         std::fs::remove_dir_all(&root).unwrap();
     }

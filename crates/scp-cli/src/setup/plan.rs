@@ -1204,7 +1204,10 @@ fn plan_codex_hooks(plan: &mut Plan, file: &str, ctx: &Ctx, action: CodexAction)
                 return;
             }
             let record = (!report.had_hooks).then(|| remember(added_item(harness, "hooks", file)));
-            (format!("merge the {CLI_NAME} hooks into {file}{held}"), record)
+            (
+                format!("merge the {CLI_NAME} hooks into {file}{held}"),
+                record,
+            )
         }
         CodexAction::Undo(forget) => {
             let head = if report.replacement.is_some() {
@@ -1288,10 +1291,7 @@ pub fn plan_hooks(plan: &mut Plan, harness: &'static str, ctx: &Ctx) -> Result<(
             vec![hooks_target("codex", "project", env, cwd)]
         };
         for (at, other) in others.iter().enumerate() {
-            if !others[..at].contains(other)
-                && *other != file
-                && has_hooks(kind, other, &launch)
-            {
+            if !others[..at].contains(other) && *other != file && has_hooks(kind, other, &launch) {
                 plan.note(
                     harness,
                     format!(

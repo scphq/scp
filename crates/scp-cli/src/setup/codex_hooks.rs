@@ -55,7 +55,11 @@ fn declaration(event: &str, group: &Json, handler: &Json) -> Json {
         Some(Json::Num(n)) => Json::Num(n.clamp(1.0, if short { 3.0 } else { f64::INFINITY })),
         Some(other) => other.clone(),
     };
-    let command = if cfg!(windows) { windows(handler) } else { None };
+    let command = if cfg!(windows) {
+        windows(handler)
+    } else {
+        None
+    };
     let get = |key| field(handler, key).cloned().unwrap_or(Json::Null);
     let matcher = if uses_matcher(event) {
         field(group, "matcher").cloned().unwrap_or(Json::Null)
@@ -73,11 +77,16 @@ fn declaration(event: &str, group: &Json, handler: &Json) -> Json {
         ("event", Json::str(event)),
         ("matcher", matcher),
         ("type", get("type")),
-        ("command", command.cloned().unwrap_or_else(|| get("command"))),
+        (
+            "command",
+            command.cloned().unwrap_or_else(|| get("command")),
+        ),
         ("timeout", timeout),
         (
             "async",
-            field(handler, "async").cloned().unwrap_or(Json::Bool(false)),
+            field(handler, "async")
+                .cloned()
+                .unwrap_or(Json::Bool(false)),
         ),
         ("statusMessage", get("statusMessage")),
         ("onFailure", get("onFailure")),
@@ -257,7 +266,9 @@ fn merge_event(
             .filter(|(slot, fields)| slot.fields != **fields);
         let matcher = update
             .is_some_and(|(slot, fields)| slot.fields.get("matcher") != fields.get("matcher"));
-        let shifts = mine.iter().any(|slot| slot.index < len && Some(slot) != kept);
+        let shifts = mine
+            .iter()
+            .any(|slot| slot.index < len && Some(slot) != kept);
         if shifts || (matcher && len > 1) {
             manual.push(g);
             continue;
@@ -313,7 +324,11 @@ fn changes(before: &[Slot], after: &[Slot], manual: &[usize]) -> (bool, Vec<Stri
     }
     let breaking = !details.is_empty();
     if !old.is_empty() {
-        let removed = old.into_iter().map(Slot::key).collect::<Vec<_>>().join(", ");
+        let removed = old
+            .into_iter()
+            .map(Slot::key)
+            .collect::<Vec<_>>()
+            .join(", ");
         details.push(format!("removed {removed}"));
     }
     for g in manual {
@@ -431,7 +446,9 @@ pub(super) fn merge(
     if breaking {
         report.review = vec![
             format!("Codex will skip new or changed {CLI_NAME} hooks until reviewed."),
-            format!(r#"Run `codex` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the {CLI_NAME} hooks in /hooks)."#),
+            format!(
+                r#"Run `codex` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the {CLI_NAME} hooks in /hooks)."#
+            ),
         ];
     }
     Ok(report)
@@ -496,9 +513,9 @@ pub(super) fn read_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Fail;
     use crate::setup::files::make_temp_dir;
     use crate::setup::hooks_install::{InstallOptions, install_hooks};
-    use crate::Fail;
     use scp_mcp::ps::Env;
     use serde_json::{Value, json};
     use std::fs;
@@ -524,10 +541,17 @@ mod tests {
         let want = entries();
         let mut hooks = want.to_value();
         let mut expected = hooks.clone();
-        let legacy = json!({"matcher":"*", "hooks":[{"type":"command","command":"/old/swarm hook codex"}]});
+        let legacy =
+            json!({"matcher":"*", "hooks":[{"type":"command","command":"/old/swarm hook codex"}]});
         for (event, _) in want.entries() {
-            hooks[event].as_array_mut().unwrap().insert(0, legacy.clone());
-            expected[event].as_array_mut().unwrap().insert(0, json!({"hooks":[]}));
+            hooks[event]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, legacy.clone());
+            expected[event]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, json!({"hooks":[]}));
         }
         let report = run(&hooks, &want);
         assert_eq!(written(&report), expected);
@@ -565,10 +589,13 @@ mod tests {
             {}, {"hooks":[foreign, stop, foreign]}, {"hooks":[foreign]}, {"hooks":[]}
         ]);
         assert!(run(&hooks, &want).replacement.is_none());
-        let next = hook_entries("codex", &HookOptions {
-            push_wait: Some(15),
-            ..HookOptions::default()
-        });
+        let next = hook_entries(
+            "codex",
+            &HookOptions {
+                push_wait: Some(15),
+                ..HookOptions::default()
+            },
+        );
         let report = run(&hooks, &next);
         hooks["Stop"][1]["hooks"][1] = next.to_value()["Stop"][0]["hooks"][0].clone();
         assert_eq!(written(&report), hooks);
@@ -584,14 +611,25 @@ mod tests {
         let post = hooks["PostToolUse"][0]["hooks"][0].clone();
         let stop = hooks["Stop"][0]["hooks"][0].clone();
         hooks["PostToolUse"] = json!([{"matcher":"Bash","hooks":[foreign, post]}]);
-        hooks["Stop"].as_array_mut().unwrap().push(json!({"hooks":[stop, foreign]}));
+        hooks["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"hooks":[stop, foreign]}));
         let report = run(&hooks, &want);
         assert!(report.replacement.is_none());
         assert!(report.review.is_empty());
         assert!(report.manual());
         assert_eq!(report.lines.len(), 2);
-        assert!(report.lines[0].text.contains("manual review needed for group 0"));
-        assert!(report.lines[1].text.contains("manual review needed for group 1"));
+        assert!(
+            report.lines[0]
+                .text
+                .contains("manual review needed for group 0")
+        );
+        assert!(
+            report.lines[1]
+                .text
+                .contains("manual review needed for group 1")
+        );
     }
 
     #[test]
@@ -610,7 +648,10 @@ mod tests {
             let report = run(&hooks, &want);
             let result = written(&report);
             assert!(!report.manual());
-            assert_eq!(result["PostToolUse"][0], json!({"matcher":"Bash","hooks":[other]}));
+            assert_eq!(
+                result["PostToolUse"][0],
+                json!({"matcher":"Bash","hooks":[other]})
+            );
             assert_eq!(
                 result["PostToolUse"][1]["hooks"][siblings.len()],
                 want.to_value()["PostToolUse"][0]["hooks"][0]
@@ -630,7 +671,11 @@ mod tests {
         assert!(report.manual());
         assert_eq!(written(&report)["Stop"][0], mixed);
         assert!(report.lines[0].text.starts_with("Stop: 1:0 -> 1:0"));
-        assert!(report.lines[0].text.contains("manual review needed for group 0"));
+        assert!(
+            report.lines[0]
+                .text
+                .contains("manual review needed for group 0")
+        );
         assert_eq!(report.review.len(), 2);
     }
 
@@ -654,20 +699,37 @@ mod tests {
                 group["hooks"][0][key] = value;
             }
             let report = run(&hooks, &want);
-            assert_eq!(report.lines[0].text, format!("PostToolUse: 0:0 -> 0:0 ({key})"));
+            assert_eq!(
+                report.lines[0].text,
+                format!("PostToolUse: 0:0 -> 0:0 ({key})")
+            );
             assert_eq!(report.review.len(), 2);
             assert_eq!(written(&report), want.to_value());
         }
         let group = &want.get("PostToolUse").unwrap().items()[0];
         let fields = declaration("PostToolUse", group, &handlers(group)[0]);
-        let before = [Slot { group: 2, index: 1, fields: fields.clone() }];
-        let mut after = [Slot { group: 1, index: 0, fields }];
-        assert_eq!(changes(&before, &after, &[]), (true, vec!["2:1 -> 1:0".to_owned()]));
+        let before = [Slot {
+            group: 2,
+            index: 1,
+            fields: fields.clone(),
+        }];
+        let mut after = [Slot {
+            group: 1,
+            index: 0,
+            fields,
+        }];
+        assert_eq!(
+            changes(&before, &after, &[]),
+            (true, vec!["2:1 -> 1:0".to_owned()])
+        );
         after[0].fields.set("event", Json::str("Stop"));
         after[0].fields.set("type", Json::str("prompt"));
         after[0].group = 2;
         after[0].index = 1;
-        assert_eq!(changes(&before, &after, &[]).1, ["2:1 -> 2:1 (event, type)"]);
+        assert_eq!(
+            changes(&before, &after, &[]).1,
+            ["2:1 -> 2:1 (event, type)"]
+        );
     }
 
     #[test]
@@ -678,7 +740,11 @@ mod tests {
             ]}]})
         };
         let hooks = interrupt(5);
-        assert!(run(&hooks, &Json::from(&interrupt(3))).replacement.is_none());
+        assert!(
+            run(&hooks, &Json::from(&interrupt(3)))
+                .replacement
+                .is_none()
+        );
         let report = run(&hooks, &Json::from(&interrupt(2)));
         assert_eq!(written(&report), interrupt(2));
         assert_eq!(report.lines[0].text, "Interrupt: 0:0 -> 0:0 (timeout)");
@@ -747,7 +813,11 @@ mod tests {
         let config = settings(Some(text)).unwrap();
         let commands = commands(&config, &launcher_prefixes(&launch)).unwrap();
         assert_eq!(commands.len(), 6);
-        assert!(commands.iter().any(|c| c.contains(" hook codex --block-stop-on-unread")));
+        assert!(
+            commands
+                .iter()
+                .any(|c| c.contains(" hook codex --block-stop-on-unread"))
+        );
         let undo = setup_merge(Some(text), None, &launch).unwrap();
         assert_eq!(undo.replacement.as_deref(), Some("{\n  \"hooks\": {}\n}\n"));
         assert!(undo.review.is_empty());
@@ -758,7 +828,10 @@ mod tests {
         for (command, reason) in [
             ("swarm hook codex && notify", "swarm hook codex && notify"),
             ("swarm hook codex --push-wait x", "--push-wait x"),
-            ("[ -x /old/scp-hook ] && exec /old/scp-hook swarm hook codex || exec notify", "exec notify"),
+            (
+                "[ -x /old/scp-hook ] && exec /old/scp-hook swarm hook codex || exec notify",
+                "exec notify",
+            ),
         ] {
             let handler = json!({"type":"command","command":command});
             let error = owned(&Json::from(&handler), &[], "Stop 0:1").unwrap_err();
@@ -766,17 +839,33 @@ mod tests {
             assert!(error.ends_with(reason));
         }
         for (key, value, reason) in [
-            ("commandWindows", "notify", "swarm hook codex (commandWindows: notify)"),
-            ("command_windows", "swarm hook codex && notify", "swarm hook codex && notify"),
+            (
+                "commandWindows",
+                "notify",
+                "swarm hook codex (commandWindows: notify)",
+            ),
+            (
+                "command_windows",
+                "swarm hook codex && notify",
+                "swarm hook codex && notify",
+            ),
         ] {
             let mut handler = json!({"type":"command","command":"swarm hook codex"});
             handler[key] = json!(value);
             let error = owned(&Json::from(&handler), &[], "Stop 0:0").unwrap_err();
-            assert_eq!(error, format!("ambiguous swarm hook ownership at Stop 0:0: {reason}"));
+            assert_eq!(
+                error,
+                format!("ambiguous swarm hook ownership at Stop 0:0: {reason}")
+            );
         }
         for group in [json!(null), json!({"hooks":"bad"}), json!({"hooks":[null]})] {
             let text = json!({"hooks":{"Stop":[group]}}).to_string();
-            assert!(merge(Some(&text), &entries(), &[]).unwrap_err().message().contains("invalid"));
+            assert!(
+                merge(Some(&text), &entries(), &[])
+                    .unwrap_err()
+                    .message()
+                    .contains("invalid")
+            );
         }
     }
 
@@ -785,7 +874,10 @@ mod tests {
         for (text, key) in [
             (r#"{"hooks":{},"hooks":{}}"#, "hooks"),
             (r#"{"hooks":{"Stop":[],"Stop":[]}}"#, "Stop"),
-            (r#"{"hooks":{"Stop":[{"hooks":[{"command":"one","command":"two"}]}]}}"#, "command"),
+            (
+                r#"{"hooks":{"Stop":[{"hooks":[{"command":"one","command":"two"}]}]}}"#,
+                "command",
+            ),
             (r#"{"other":[{"a":1,"\u0061":2}]}"#, "a"),
         ] {
             let error = merge(Some(text), &entries(), &[]).unwrap_err();
@@ -794,7 +886,10 @@ mod tests {
         let ok = r#"{"other":[{"a":"\"a\": } {"},{"a":2}]}"#;
         assert!(merge(Some(ok), &entries(), &[]).is_ok());
         for text in ["{/* comment */}", r#"{"hooks":{},}"#, "\u{feff}{}"] {
-            assert!(matches!(merge(Some(text), &entries(), &[]), Err(HookError::Syntax(_))));
+            assert!(matches!(
+                merge(Some(text), &entries(), &[]),
+                Err(HookError::Syntax(_))
+            ));
         }
     }
 
@@ -889,7 +984,10 @@ mod tests {
         let Err(Fail::Usage(message)) = result else {
             panic!("expected drift refusal");
         };
-        assert_eq!(message, format!("{file} changed after planning. Rerun swarm hooks install"));
+        assert_eq!(
+            message,
+            format!("{file} changed after planning. Rerun swarm hooks install")
+        );
         assert_eq!(fs::read_to_string(&file).unwrap(), "changed");
         assert_eq!(fs::read_dir(format!("{home}/.codex")).unwrap().count(), 1);
         fs::remove_dir_all(home).unwrap();

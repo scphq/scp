@@ -643,7 +643,11 @@ pub fn install_hooks(
     if let Some((_, report)) = &codex {
         let prefix = if options.write { "# " } else { "# --write: " };
         for line in &report.lines {
-            let mark = if options.write && line.manual { "! " } else { "" };
+            let mark = if options.write && line.manual {
+                "! "
+            } else {
+                ""
+            };
             out(format!("{prefix}{mark}{}", line.text));
         }
         for line in &report.review {
