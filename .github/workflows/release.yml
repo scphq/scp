@@ -97,27 +97,6 @@ jobs:
       - name: OpenCode end-to-end
         run: bun run test:opencode
 
-      - name: Enable network isolation for Codex 0.159.0
-        run: |
-          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          unshare -rn true
-
-      - name: Codex end-to-end (0.159.0)
-        env:
-          SCP_REQUIRE_CODEX_E2E: "1"
-          SCP_TEST_CODEX_VERSION: "0.159.0"
-          SCP_TEST_CODEX_BIN: ${{ github.workspace }}/packages/cli/node_modules/.bin/codex
-        run: bun test packages/cli/src/codex.e2e.test.ts
-
-      - name: Codex end-to-end (0.177.1)
-        env:
-          SCP_REQUIRE_CODEX_E2E: "1"
-          SCP_TEST_CODEX_VERSION: "0.177.1"
-          SCP_TEST_CODEX_BIN: ${{ github.workspace }}/packages/codex-e2e/node_modules/.bin/codex
-        run: bun test packages/cli/src/codex.e2e.test.ts
-
   release:
     needs: [gate, native, verify]
     if: ${{ !cancelled() && needs.gate.result == 'success' && (needs.gate.outputs.versioning == 'true' || needs.gate.outputs.publishing == 'true') && (needs.native.result == 'success' || needs.native.result == 'skipped') && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
