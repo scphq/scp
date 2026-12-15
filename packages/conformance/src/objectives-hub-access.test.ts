@@ -214,6 +214,35 @@ describe.each(targetNames)("%s hub objectives access", (name) => {
     });
   });
 
+  test("a bridge holds replayed and live objectives mail until its agent regains space access", async () => {
+    await fixture(target, async ({ account, owner, connect }) => {
+      const bridge = await connect(owner.token);
+      await bridge.hello({ machine: "desk", bridge: true, topics: true, objectives: true });
+      await bridge.result("mirror", { endpoints: [agent("lead")], full: true });
+      const subscribe = () => bridge.result("subscribe", { after: 0 });
+      const deliveries = () => bridge.notifications("deliver") as Delivery[];
+      const space = `${account}/work`;
+      const principal = `${account}/desk/lead`;
+      await owner.call("", "obj_space_create", { slug: "work", key: "WORK", access: "private" });
+      await owner.call("", "obj_space_member", { space, principal, role: "member" });
+      const item = await owner.call<{ id: string }>("", "obj_create", { space, kind: "issue", title: "Private", agent: principal });
+      await owner.wire.result("forward", { from: "", params: { to: "desk/lead", body: "plain" } });
+      await owner.call("", "obj_space_member", { space, principal, remove: true });
+      expect(await subscribe()).toMatchObject({ replayed: 1 });
+      expect(deliveries()).toMatchObject([{ message: { body: { text: "plain" } } }]);
+      const ask = await owner.call<{ message: string | null }>("", "obj_ask", { item: item.id, text: "Private question" });
+      expect(ask.message).toBeString();
+      await bridge.result("ack", { seqs: [deliveries()[0]!.seq] });
+      expect(deliveries()).toHaveLength(1);
+      await owner.call("", "obj_space_member", { space, principal, role: "member" });
+      expect(await subscribe()).toMatchObject({ replayed: 2 });
+      expect(deliveries().slice(1)).toMatchObject([
+        { message: { obj: { type: "assigned", item: item.id } } },
+        { message: { id: ask.message, obj: { type: "asked", item: item.id } } },
+      ]);
+    });
+  });
+
   test("a bridge without objectives never gets an objectives message, live or replayed", async () => {
     await fixture(target, async ({ account, owner, bind }) => {
       const c = await bind("plain", "c", ["old"], false);

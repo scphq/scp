@@ -81,7 +81,6 @@ async function adoption(world: ReviewWorld, path: (typeof paths)[number], mode: 
 }
 
 for (const name of targetNames) {
-  if (name === "docker") continue;
   describe(`${name} objectives adoption`, () => {
     if (!enabled(name)) {
       test.skip("requires SCP_RELAY_BIN");
@@ -92,7 +91,8 @@ for (const name of targetNames) {
     const worldForTest = () => new ReviewWorld(name === "hosted" ? "hosted" : "hub", target);
     beforeAll(() => target.start({}, {}, [], { SCP_TEST_HOOKS: "1", SCP_TEST_HOST_WRITE_FAILS: marker }), 20000);
     afterAll(() => target.stop());
-    for (const path of paths) {
+    // The container has no access to the claim and binding fixtures.
+    for (const path of name === "docker" ? [] : paths) {
       for (const [mode, drop, outcome] of [
         ["same", false, "delivers the assignment and ask once for the same controller"],
         ["changed", true, "withholds private mail from a different controller"],
@@ -116,26 +116,21 @@ for (const name of targetNames) {
       }
     }
 
-    // Native replay does not yet recheck the agent's current space access.
-    test.skipIf(native)(
-      "a removed agent gets neither private mail nor summaries until access returns",
-      async () => {
-        const world = worldForTest();
-        try {
-          const { socket, deliveries, messages, plain, subscribe, owner, space, address, drops } = await adoption(world, "hello", "removed");
-          expect(drops).toEqual([]);
-          expect(deliveries().map((d) => d.message.id)).toEqual([plain.id]);
-          const inbox = result(await socket.call("obj_forward", { from: "lead", method: "obj_inbox", params: {} }));
-          expect(inbox).toMatchObject({ notifications: [], unread: 0 });
-          result(await socket.call("ack", { seqs: [deliveries()[0]!.seq] }));
-          await owner.spaceMember({ space: space.id, principal: address, role: "member" });
-          await subscribe();
-          expect(deliveries().map((d) => d.message.id)).toEqual([plain.id, ...messages.map((message) => message.id)]);
-        } finally {
-          await world.close();
-        }
-      },
-      20000,
-    );
+    test("a removed agent gets neither private mail nor summaries until access returns", async () => {
+      const world = worldForTest();
+      try {
+        const { socket, deliveries, messages, plain, subscribe, owner, space, address, drops } = await adoption(world, "hello", "removed");
+        expect(drops).toEqual([]);
+        expect(deliveries().map((d) => d.message.id)).toEqual([plain.id]);
+        const inbox = result(await socket.call("obj_forward", { from: "lead", method: "obj_inbox", params: {} }));
+        expect(inbox).toMatchObject({ notifications: [], unread: 0 });
+        result(await socket.call("ack", { seqs: [deliveries()[0]!.seq] }));
+        await owner.spaceMember({ space: space.id, principal: address, role: "member" });
+        await subscribe();
+        expect(deliveries().map((d) => d.message.id)).toEqual([plain.id, ...messages.map((message) => message.id)]);
+      } finally {
+        await world.close();
+      }
+    }, 20000);
   });
 }
