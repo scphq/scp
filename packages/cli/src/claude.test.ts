@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { bgMount, bgDir, CHANNEL_FLAGS, claudeArgv, claudeCommand, claudeLaunchArgs, mountHint, resumeTarget } from "./claude"
@@ -178,6 +178,16 @@ describe("swarm claude", () => {
     expect(await claudeCommand(["attach", "0f0f0f0f", "--name", "x"], env, (line) => lines.push(line), f.home, { rename })).toBe(7)
     expect(lines.at(-1)).toContain("was not started by swarm claude --bg --name")
     expect(existsSync(join(bgDir(env), "0f0f0f0f.json"))).toBe(false)
+    // a session named like an id is attached by that name as typed, and the record of the lower-cased id is not touched
+    writeFileSync(join(f.home, "agents.json"), JSON.stringify([{ id: "1a2b3c4d", name: "DEADBEEF", state: "working" }]))
+    writeFileSync(join(bgDir(env), "deadbeef.json"), JSON.stringify({ mcpServers: { scp: { env: { SCP_NAME: "other" } } } }))
+    expect(await claudeCommand(["attach", "DEADBEEF", "--name", "lead2"], env, () => {}, f.home, { rename })).toBe(7)
+    expect(f.args()).toBe("attach\nDEADBEEF\n")
+    expect(renamed.at(-1)).toEqual(["lead", "lead2"])
+    // an id in upper case that names no session is its short id, passed on as typed
+    expect(await claudeCommand(["attach", "1A2B3C4D", "--name", "lead3"], env, () => {}, f.home, { rename })).toBe(7)
+    expect(f.args()).toBe("attach\n1A2B3C4D\n")
+    expect(renamed.at(-1)).toEqual(["lead2", "lead3"])
     await expect(claudeCommand(["attach"], env, () => {}, f.home)).rejects.toThrow("takes a background session")
   })
 
@@ -231,36 +241,57 @@ describe("swarm claude", () => {
     expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead" })
     await claudeCommand(["--bg", "--resume", "0F0F0F0F"], caller, () => {}, f.home, { out: () => {} })
     expect(mountOf()).toEqual({ SCP_NAME: "w2", SCP_GRANT: "krt_w2", SCP_UNDER: "" })
+    // a session listed under a short id that is not its first characters, as a forking resume is: that record's mount, root mark included,
+    // and claude gets the id in lower case, so the session's claims carry the origin its mount records
+    const fork = "7a7a7a7a-0000-4000-8000-000000000000"
+    const listed = [{ id: "0f0f0f0f", sessionId: "0f0f0f0f-0000-4000-8000-000000000000", state: "stopped" }]
+    writeFileSync(join(f.home, "agents.json"), JSON.stringify([...listed, { id: "0e0e0e0e", sessionId: fork, state: "stopped" }]))
+    await claudeCommand(["--bg", "--resume", fork.toUpperCase()], caller, () => {}, f.home, { out: () => {} })
+    expect(mountOf()).toEqual({ SCP_NAME: "lead", SCP_GRANT: "krt_start", SCP_UNDER: "", SCP_ROOT: "1", SCP_HARNESS_ORIGIN: fork })
+    expect(f.args().split("\n").slice(0, 2)).toEqual(["--resume", fork])
+    writeFileSync(join(f.home, "agents.json"), JSON.stringify(listed))
     // a full id the listing leaves out whose first characters name a recorded mount: that mount may be its own, so no resume
     const stops = (target: string) =>
       expect(claudeCommand(["--bg", "--resume", target], caller, () => {}, f.home, { out: () => {} })).rejects.toThrow(
         "cannot tell which background session --resume names",
       )
     for (const other of ["/home/u/.claude/projects/p/0f0f0f0f-1111-4000-8000-000000000000.jsonl", "0f0f0f0f-1111-4000-8000-000000000000"]) await stops(other)
-    // a full id with no recorded mount at all is a fresh session
-    await claudeCommand(["--bg", "--resume", "0d0d0d0d-1111-4000-8000-000000000000"], caller, () => {}, f.home, { out: () => {} })
-    expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead" })
-    // a record that exists but cannot be read, as while a rename rewrites it, is no absent record: the resume stops
+    // a full id the listing leaves out with no record under its first characters is a fresh session; a path not ending in .jsonl is no id
+    for (const target of ["0d0d0d0d-1111-4000-8000-000000000000", "/tmp/0f0f0f0f-0000-4000-8000-000000000000/"]) {
+      await claudeCommand(["--bg", "--resume", target], caller, () => {}, f.home, { out: () => {} })
+      expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead" })
+    }
+    // a record that exists but cannot be read, as while a rename rewrites it or a link whose target is gone, is no absent record: the resume stops
+    symlinkSync("gone.json", join(bgDir(caller), "09090909.json"))
     for (const [short, text] of [
       ["0c0c0c0c", ""],
       ["0b0b0b0b", '{"mcpServers": {"scp": {"env"'],
+      ["09090909", undefined],
     ] as const) {
-      writeFileSync(join(bgDir(caller), `${short}.json`), text)
+      if (text !== undefined) writeFileSync(join(bgDir(caller), `${short}.json`), text)
       for (const target of [`${short}-1111-4000-8000-000000000000`, short]) await stops(target)
     }
-    // a listing that fails stops the resume of a recorded session rather than giving it the caller's mount: no JSON list, or a list with an
-    // unsuccessful exit
-    writeFileSync(join(f.home, "agents.status"), "1")
-    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000"]) await stops(target)
-    // with no mount recorded under its first characters there is nothing to protect: a fresh session, and the listing is never run
+    // with records here, a listing that fails stops the resume of a full id rather than giving it the caller's mount: no JSON list, or a list
+    // with an unsuccessful exit
     const listing = join(f.home, "record.agents-env")
     rmSync(listing, { force: true })
-    await claudeCommand(["--bg", "--resume", "0a0a0a0a-1111-4000-8000-000000000000"], caller, () => {}, f.home, { out: () => {} })
-    expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead", SCP_HARNESS_ORIGIN: "0a0a0a0a-1111-4000-8000-000000000000" })
-    expect(existsSync(listing)).toBe(false)
+    writeFileSync(join(f.home, "agents.status"), "1")
+    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000", "0a0a0a0a-1111-4000-8000-000000000000"]) await stops(target)
+    expect(existsSync(listing)).toBe(true)
     writeFileSync(join(f.home, "agents.status"), "0")
     writeFileSync(join(f.home, "agents.json"), "not json")
     for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000"]) await stops(target)
+    // with no record at all there is nothing to protect: a fresh session, and the listing, which would fail, is never run
+    const empty = fixture(["mcp", "--harness", "claude", "--channels"])
+    writeFileSync(join(empty.home, "agents.status"), "1")
+    const fresh = { ...empty.env, SCP_NAME: "lead", SCP_GRANT: "krt_lead", SCP_CLAUDE_BG_CONFIRM_S: "0" }
+    await claudeCommand(["--bg", "--resume", "0a0a0a0a-1111-4000-8000-000000000000"], fresh, () => {}, empty.home, { out: () => {} })
+    expect(JSON.parse(readFileSync(join(bgDir(fresh), "1a2b3c4d.json"), "utf8")).mcpServers.scp.env).toMatchObject({
+      SCP_NAME: "lead",
+      SCP_GRANT: "krt_lead",
+      SCP_HARNESS_ORIGIN: "0a0a0a0a-1111-4000-8000-000000000000",
+    })
+    expect(existsSync(join(empty.home, "record.agents-env"))).toBe(false)
   })
 
   test("--resume of a live background session attaches to it instead of starting a second claude", async () => {
@@ -271,7 +302,8 @@ describe("swarm claude", () => {
     expect(await claudeCommand(["--", "--resume", session], f.env, (line) => lines.push(line), f.home)).toBe(7)
     expect(f.args()).toBe("attach\n1a2b3c4d\n")
     expect(lines).toEqual([expect.stringContaining("already woken through claude-inbox; attaching to it (claude attach 1a2b3c4d)")])
-    expect(await claudeCommand(["--name", "lead", "-r", "0f0f0f0f-0000-4000-8000-000000000000"], f.env, () => {}, f.home)).toBe(7)
+    // claude gets a resumed id in the lower case it lists, which its claims then carry as their origin
+    expect(await claudeCommand(["--name", "lead", "-r", "0F0F0F0F-0000-4000-8000-000000000000"], f.env, () => {}, f.home)).toBe(7)
     expect(f.args()).toBe(`${["-r", "0f0f0f0f-0000-4000-8000-000000000000", ...CHANNEL_FLAGS].join("\n")}\n`)
     expect(resumeTarget(["--resume=abc"])).toBe("abc")
     expect(resumeTarget(["--resume", "--model", "x"])).toBeUndefined()

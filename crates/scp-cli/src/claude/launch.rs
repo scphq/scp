@@ -483,10 +483,10 @@ fn listed_short(bin: &str, env: &Env, session: &str) -> Result<Option<String>, S
 
 /// the name, grant, parent request and root mark the scp mount of the background session `--resume` names ran with, from
 /// `<short id>.json`: a resumed session, or a fork of it under a new id, claims them again rather than the caller's. Anything longer
-/// than a short id names a session only by its full id, given or as a `<id>.jsonl` transcript path. A full id with no mount recorded
-/// under its first characters is a fresh session, and no listing is read; otherwise its short id is the one `short_of` looks up, never
-/// its first characters. Err when that lookup failed, or when the listing leaves out a full id whose first characters name a recorded
-/// mount, which may be that session's
+/// than a short id names a session only by its full id, given or as a `<id>.jsonl` transcript path, and its short id is the one
+/// `short_of` looks up, never its first characters; with no record at all there is nothing to protect and no lookup is made. Err when
+/// that lookup failed, or when the listing leaves out a full id whose first characters name a recorded mount, which may be that
+/// session's
 fn prior_mount(
     args: &[String],
     env: &Env,
@@ -498,18 +498,32 @@ fn prior_mount(
     if short_id(&target) {
         return recorded_mount(env, &target);
     }
-    let Some(session) = resumed_session(args) else {
+    let Some(session) = resumed_session(args).filter(|_| any_record(env)) else {
         return Ok(None);
     };
-    let prefix = &session[..8];
-    if recorded_mount(env, prefix)?.is_none() {
-        return Ok(None);
+    if let Some(short) = short_of(&session)?.filter(|short| short_id(short)) {
+        return recorded_mount(env, &short);
     }
-    match short_of(&session)?.filter(|short| short_id(short)) {
-        Some(short) => recorded_mount(env, &short),
-        None => Err(format!(
+    let prefix = &session[..8];
+    match recorded_mount(env, prefix)? {
+        Some(_) => Err(format!(
             "claude agents --json --all does not list {session}, and a background session recorded here as {prefix} may be it"
         )),
+        None => Ok(None),
+    }
+}
+
+/// whether a `<short id>.json` record exists, or may: a directory that cannot be listed counts
+fn any_record(env: &Env) -> bool {
+    match std::fs::read_dir(bg_dir(env)) {
+        Ok(entries) => entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .is_some_and(short_id)
+        }),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -517,9 +531,16 @@ fn prior_mount(
 /// be read, as while a rename rewrites it
 fn recorded_mount(env: &Env, short: &str) -> Result<Option<[(&'static str, String); 4]>, String> {
     let unreadable = || format!("the background session record {short}.json cannot be read");
-    let bytes = match std::fs::read(bg_dir(env).join(format!("{short}.json"))) {
+    let file = bg_dir(env).join(format!("{short}.json"));
+    let bytes = match std::fs::read(&file) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // a link whose target is gone is a record that cannot be read, not an absent one
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(&file).is_err() =>
+        {
+            return Ok(None);
+        }
         Err(_) => return Err(unreadable()),
     };
     let vars = Json::parse(String::from_utf8_lossy(&bytes).as_bytes())
@@ -577,8 +598,24 @@ pub fn resumed_session(args: &[String]) -> Option<String> {
 /// what `--resume` names with a `<id>.jsonl` transcript path read as its id
 fn resume_name(args: &[String]) -> Option<String> {
     let target = resume_target(args)?;
-    let base = basename(&target);
-    Some(base.strip_suffix(".jsonl").unwrap_or(base).to_owned())
+    Some(match target.strip_suffix(".jsonl") {
+        Some(path) => basename(path).to_owned(),
+        None => target,
+    })
+}
+
+/// claude's arguments with the id `--resume` or `-r` names in lower case, so the session's claims carry the origin its mount records
+fn resume_case(args: &[String]) -> Vec<String> {
+    let options = options_before(args).len();
+    args.iter()
+        .enumerate()
+        .map(|(i, arg)| match arg.strip_prefix("--resume=") {
+            _ if i >= options => arg.clone(),
+            Some(target) => format!("--resume={}", id_case(target)),
+            None if i > 0 && matches!(args[i - 1].as_str(), "--resume" | "-r") => id_case(arg),
+            None => arg.clone(),
+        })
+        .collect()
 }
 
 /// `128 + n` for the signals Node numbers here, else 129
@@ -870,7 +907,7 @@ impl Launch<'_> {
             } else if arg.starts_with("--name=") || arg.starts_with("--as=") {
                 rename = Some(arg[arg.find('=').unwrap_or(0) + 1..].to_owned());
             } else if target.is_none() {
-                target = Some(id_case(arg));
+                target = Some(arg.clone());
             } else {
                 return Err(usage(format!(
                     "{CLI_NAME} claude attach takes one session: <id|name> [--name N]"
@@ -898,20 +935,24 @@ impl Launch<'_> {
     }
 
     /// renames the endpoint of the background session `target` (its short id, or its name) to `to`, and the name its scp mount claims
-    /// on resume
+    /// on resume; an id in upper case is its short id unless a session has that exact name
     fn rename_background(&self, target: &str, to: &str, env: &Env) -> Result<(), Fail> {
-        let short = short_id(target);
-        let id = if short {
-            Some(target.to_owned())
+        let key = id_case(target);
+        let agent = if short_id(target) {
+            None
         } else {
-            live_agents(&self.bin, env)
-                .into_iter()
-                .find(|agent| {
-                    field(agent, "name") == Some(target)
-                        || field(agent, "sessionId") == Some(target)
-                })
-                .and_then(|agent| field(&agent, "id").map(str::to_owned))
+            live_agents(&self.bin, env).into_iter().find(|agent| {
+                field(agent, "name") == Some(target)
+                    || field(agent, "sessionId") == Some(key.as_str())
+            })
         };
+        let short =
+            short_id(&key) && agent.as_ref().and_then(|agent| field(agent, "name")) != Some(target);
+        let id = agent
+            .as_ref()
+            .and_then(|agent| field(agent, "id"))
+            .map(str::to_owned)
+            .or_else(|| short.then(|| key.clone()));
         let link = id.map(|id| bg_dir(env).join(format!("{id}.json")));
         let mut config = link
             .as_ref()
@@ -997,7 +1038,7 @@ pub fn claude(call: &Call, argv: &[String]) -> Done {
     let parsed = claude_argv(argv)?;
     let bin = bin.ok_or_else(|| usage("claude is not on PATH"))?;
     let launch = launch(bin);
-    let args = &parsed.args;
+    let args = &resume_case(&parsed.args);
     let lane = if parsed.bg {
         spawn_objective(&Parsed::default(), None, "project", call.env)?
     } else {
@@ -1298,11 +1339,49 @@ mod tests {
             "/home/u/.claude/projects/p/0e0e0e0e-1111-4000-8000-000000000000.jsonl",
         ] {
             assert_eq!(
-                prior_mount(&w(&["--resume", target]), &marked, |_| panic!(
-                    "no listing without a record to protect"
-                )),
+                prior_mount(&w(&["--resume", target]), &marked, listed),
                 Ok(None),
-                "{target} with no recorded mount at all is a fresh session"
+                "{target}, unlisted with no record under its first characters, is a fresh session"
+            );
+            assert!(
+                prior_mount(
+                    &w(&["--resume", target]),
+                    &marked,
+                    |_| Err("no list".into())
+                )
+                .is_err(),
+                "with records here, a failed listing stops the resume of {target}"
+            );
+        }
+        // a session listed under a short id that is not its first characters: that record's mount
+        let forked = |session: &str| match session {
+            "7a7a7a7a-0000-4000-8000-000000000000" => Ok(Some("1a2b3c4d".to_owned())),
+            _ => listed(session),
+        };
+        let prior = prior_mount(
+            &w(&["--resume", "7A7A7A7A-0000-4000-8000-000000000000"]),
+            &env,
+            forked,
+        );
+        assert_eq!(prior.unwrap().unwrap()[3], ("SCP_ROOT", "1".to_owned()));
+        // with no record at all there is nothing to protect: a fresh session, and no listing
+        let empty = env_of(&[("SCP_DIR", dir.join("none").to_str().unwrap())]);
+        assert_eq!(
+            prior_mount(
+                &w(&["--resume", "0e0e0e0e-1111-4000-8000-000000000000"]),
+                &empty,
+                |_| panic!("no listing without a record to protect")
+            ),
+            Ok(None)
+        );
+        // a link whose target is gone is a record that cannot be read
+        let dangling = bg_dir(&env).join("09090909.json");
+        let _ = std::fs::remove_file(&dangling);
+        std::os::unix::fs::symlink("gone.json", &dangling).unwrap();
+        for target in ["09090909", "09090909-1111-4000-8000-000000000000"] {
+            assert!(
+                prior_mount(&w(&["--resume", target]), &marked, listed).is_err(),
+                "{target}"
             );
         }
         // an id in upper case is the one Claude Code lists in lower case
@@ -1476,6 +1555,38 @@ mod tests {
             Some("Lead-Run")
         );
         assert_eq!(resumed_session(&w(&["-r", "1a2b3c4d"])), None);
+        // a path names a session only by a `<id>.jsonl` file
+        assert_eq!(
+            resumed_session(&w(&["-r", "/tmp/1a2b3c4d-0000-4000-8000-000000000000/"])),
+            None
+        );
+        // the id claude is given is the lower-cased one, before any `--` and nothing else
+        assert_eq!(
+            resume_case(&w(&[
+                "-r",
+                session,
+                "--resume=0F0F0F0F",
+                "--model",
+                "ABCDEF12",
+                "--",
+                "--resume",
+                "0F0F0F0F"
+            ])),
+            w(&[
+                "-r",
+                "1a2b3c4d-0000-4000-8000-000000000000",
+                "--resume=0f0f0f0f",
+                "--model",
+                "ABCDEF12",
+                "--",
+                "--resume",
+                "0F0F0F0F"
+            ])
+        );
+        assert_eq!(
+            resume_case(&w(&["-r", "/T/X.jsonl", "-r", "Lead-Run"])),
+            w(&["-r", "/T/X.jsonl", "-r", "Lead-Run"])
+        );
         assert!(resumes(&w(&["--from-pr"])));
         assert!(resumes(&w(&["--resume=x"])));
         assert!(!resumes(&w(&["--", "-c"])));

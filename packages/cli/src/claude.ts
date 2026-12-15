@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { existsSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
 import { privateDir, relayDir } from "@scp-dev/broker"
 import { CLI_NAME, validHandle } from "@scp-dev/core"
@@ -212,19 +212,19 @@ type Mount = Record<"SCP_NAME" | "SCP_GRANT" | "SCP_UNDER" | "SCP_ROOT", string>
 /**
  * the name, grant, parent request and root mark the scp mount of the background session `--resume` names ran with, from `<short id>.json`: a resumed
  * session, or a fork of it under a new id, claims them again rather than the caller's. Anything longer than a short id names a session only by its full
- * id, given or as a `<id>.jsonl` transcript path. A full id with no mount recorded under its first characters is a fresh session, and no listing is
- * read; otherwise Claude Code's listing gives its short id, never its first characters. Throws when the listing leaves out a full id whose first
- * characters name a recorded mount, which may be that session's
+ * id, given or as a `<id>.jsonl` transcript path, and Claude Code's listing gives its short id, never its first characters; with no record at all there
+ * is nothing to protect and no listing is read. Throws when the listing leaves out a full id whose first characters name a recorded mount, which may
+ * be that session's
  */
 function priorMount(args: string[], env: Env, bin: string): Mount | undefined {
   const target = resumeTarget(args) ?? ""
   const session = resumedSession(args)
   if (SHORT_ID.test(target)) return recordedMount(env, target)
-  if (session === undefined) return undefined
-  const prefix = session.slice(0, 8)
-  if (!recordedMount(env, prefix)) return undefined
+  if (session === undefined || !anyRecord(env)) return undefined
   const short = listedShort(bin, env, session)
   if (short) return recordedMount(env, short)
+  const prefix = session.slice(0, 8)
+  if (!recordedMount(env, prefix)) return undefined
   throw new Error(
     `${CLI_NAME} claude: cannot tell which background session --resume names (claude agents --json --all does not list ${session}, and a background session recorded here as ${prefix} may be it), so it is not resumed under this shell's name and grant`,
   )
@@ -239,11 +239,13 @@ function recordedMount(env: Env, short: string): Mount | undefined {
     new Error(
       `${CLI_NAME} claude: cannot tell which background session --resume names (the background session record ${short}.json cannot be read), so it is not resumed under this shell's name and grant`,
     )
+  const file = join(bgDir(env), `${short}.json`)
   let text: string
   try {
-    text = readFileSync(join(bgDir(env), `${short}.json`), "utf8")
+    text = readFileSync(file, "utf8")
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+    // a link whose target is gone is a record that cannot be read, not an absent one
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && !lstatSync(file, { throwIfNoEntry: false })) return undefined
     throw unreadable()
   }
   let vars: unknown
@@ -256,6 +258,15 @@ function recordedMount(env: Env, short: string): Mount | undefined {
   const record = vars as Record<string, unknown>
   const of = (key: string) => (typeof record[key] === "string" ? (record[key] as string) : "")
   return { SCP_NAME: of("SCP_NAME"), SCP_GRANT: of("SCP_GRANT"), SCP_UNDER: of("SCP_UNDER"), SCP_ROOT: of("SCP_ROOT") }
+}
+
+/** whether a `<short id>.json` record exists, or may: a directory that cannot be listed counts */
+function anyRecord(env: Env): boolean {
+  try {
+    return readdirSync(bgDir(env)).some((name) => name.endsWith(".json") && SHORT_ID.test(name.slice(0, -".json".length)))
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT"
+  }
 }
 
 /** whether claude's options resume or continue a stored session */
@@ -277,6 +288,20 @@ const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 /** a short id or a session id typed in any case, in the lower case Claude Code lists it in; anything else as given */
 const idCase = (text: string): string => (SHORT_ID.test(text.toLowerCase()) || SESSION_ID.test(text) ? text.toLowerCase() : text)
 
+/** claude's arguments with the id `--resume` or `-r` names in lower case, so the session's claims carry the origin its mount records */
+function resumeCase(args: string[]): string[] {
+  const options = optionsOf(args).length
+  return args.map((arg, i) =>
+    i >= options
+      ? arg
+      : arg.startsWith("--resume=")
+        ? `--resume=${idCase(arg.slice("--resume=".length))}`
+        : args[i - 1] === "--resume" || args[i - 1] === "-r"
+          ? idCase(arg)
+          : arg,
+  )
+}
+
 /**
  * the session id `--resume` names, by id or `<id>.jsonl` transcript path: Claude Code may resume a background session under a new id, whose claims
  * then carry it as their origin; in lower case, as the broker matches it
@@ -289,7 +314,7 @@ export function resumedSession(args: string[]): string | undefined {
 /** what `--resume` names, a `<id>.jsonl` transcript path read as its id */
 function resumeName(args: string[]): string | undefined {
   const target = resumeTarget(args)
-  return target === undefined ? undefined : basename(target).replace(/\.jsonl$/, "")
+  return target?.endsWith(".jsonl") ? basename(target.slice(0, -".jsonl".length)) : target
 }
 
 /**
@@ -432,7 +457,7 @@ async function attachCommand(argv: string[], env: Env, err: (line: string) => vo
       rename = argv[++i]
       if (rename === undefined) throw new RelayUsage(`${CLI_NAME} claude attach ${arg} takes a handle`)
     } else if (arg.startsWith("--name=") || arg.startsWith("--as=")) rename = arg.slice(arg.indexOf("=") + 1)
-    else if (target === undefined) target = idCase(arg)
+    else if (target === undefined) target = arg
     else throw new RelayUsage(`${CLI_NAME} claude attach takes one session: <id|name> [--name N]`)
   }
   if (target === undefined) throw new RelayUsage(`${CLI_NAME} claude attach takes a background session: <id|name> [--name N]`)
@@ -444,16 +469,21 @@ async function attachCommand(argv: string[], env: Env, err: (line: string) => vo
   return runClaude(bin, ["attach", target], env, cwd)
 }
 
-/** renames the endpoint of the background session `target` (its short id, or its name) to `to`, and the name its scp mount claims on resume */
+/**
+ * renames the endpoint of the background session `target` (its short id, or its name) to `to`, and the name its scp mount claims on resume; an id
+ * in upper case is its short id unless a session has that exact name
+ */
 async function renameBackground(target: string, to: string, env: Env, err: (line: string) => void, bin: string, deps: ClaudeDeps): Promise<void> {
-  const agent = SHORT_ID.test(target) ? undefined : liveAgents(bin, env).find((a) => a.name === target || a.sessionId === target)
-  const id = SHORT_ID.test(target) ? target : agent?.id
+  const key = idCase(target)
+  const agent = SHORT_ID.test(target) ? undefined : liveAgents(bin, env).find((a) => a.name === target || a.sessionId === key)
+  const short = SHORT_ID.test(key) && agent?.name !== target
+  const id = agent?.id ?? (short ? key : undefined)
   const link = id ? join(bgDir(env), `${id}.json`) : undefined
   let config: { mcpServers?: { scp?: { env?: Record<string, string> } } } | undefined
   try {
     config = link ? JSON.parse(readFileSync(link, "utf8")) : undefined
   } catch {}
-  const from = config?.mcpServers?.scp?.env?.SCP_NAME ?? (SHORT_ID.test(target) ? undefined : target)
+  const from = config?.mcpServers?.scp?.env?.SCP_NAME ?? (short ? undefined : target)
   if (!link || !config?.mcpServers?.scp?.env || from === undefined) {
     err(`${CLI_NAME} claude: ${target} was not started by ${CLI_NAME} claude --bg --name, so its name is unknown; run ${CLI_NAME} name ${to} in it`)
     return
@@ -491,7 +521,8 @@ export async function claudeCommand(
     return attachCommand(argv.slice(1), env, err, cwd, bin, deps)
   }
   if (argv[0] === "ls" || argv[0] === "prune") return (await import("./claude-bg")).claudeBgCommand(argv[0], argv.slice(1), env, out, deps.bg)
-  const { name, bg, root, under, args } = claudeArgv(argv)
+  const { name, bg, root, under, args: typed } = claudeArgv(argv)
+  const args = resumeCase(typed)
   if (!bin) throw new RelayUsage("claude is not on PATH")
   if (bg) {
     const objective = spawnObjective({}, undefined, "project", env)
