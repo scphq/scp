@@ -148,6 +148,81 @@ async fn terminal_releases_as_sender_and_resolved_hold_purges_body() {
     test.close().await;
 }
 
+async fn failed_decision(to: &str) {
+    let mut test = TestCore::new().await;
+    enable(&mut test).await;
+    if to == "local/#news" {
+        let owner = test.core.state.connect();
+        test.core
+            .state
+            .bind(owner, Some("recipient".into()), Mode::Agent);
+        test.core
+            .topic_change(
+                owner,
+                "topic_create",
+                &params(json!({"topic":to,"open":"all"})),
+            )
+            .await
+            .expect("topic");
+    }
+    let send = json!({"to":to,"client_id":"atomic"});
+    let held = hold(&mut test, send.clone()).await;
+    let review = params(json!({"id":held["id"]}));
+    let human = reviewer(&mut test, true).await;
+    test.store
+        .all(
+            "CREATE TRIGGER reject_release BEFORE UPDATE ON judge_holds
+             WHEN NEW.state = 'released' BEGIN SELECT RAISE(ABORT, 'decision failed'); END",
+            &[],
+        )
+        .await
+        .expect("reject decision");
+    test.core
+        .review_hold(human, "hold_release", &review)
+        .await
+        .expect_err("release failed");
+    for table in ["messages", "deliveries", "idempotency", "judge_sent"] {
+        let rows = test
+            .store
+            .all(&format!("SELECT * FROM {table}"), &[])
+            .await
+            .expect("rolled back");
+        assert!(rows.is_empty(), "{table}");
+    }
+    let pending = test
+        .core
+        .review_hold(human, "hold_show", &review)
+        .await
+        .expect("pending");
+    assert_eq!(pending["state"], "held");
+    assert_eq!(pending["body"], SUSPECT);
+    test.store
+        .all("DROP TRIGGER reject_release", &[])
+        .await
+        .expect("allow release");
+    let released = test
+        .core
+        .review_hold(human, "hold_release", &review)
+        .await
+        .expect("retry");
+    let retry = hold(&mut test, send).await;
+    assert_eq!(retry["id"], released["id"]);
+    assert_eq!(retry["duplicate"], true);
+    let delivered = test
+        .store
+        .all("SELECT * FROM deliveries WHERE endpoint = 'recipient'", &[])
+        .await
+        .expect("delivery");
+    assert_eq!(delivered.len(), 1);
+    test.close().await;
+}
+
+#[tokio::test]
+async fn a_failed_release_decision_rolls_back_the_delivery_and_receipt() {
+    failed_decision("recipient").await;
+    failed_decision("local/#news").await;
+}
+
 #[tokio::test]
 async fn policy_reload_preserves_pending_hold_and_refusal_purges_it() {
     let mut test = TestCore::new().await;
@@ -200,15 +275,16 @@ async fn policy_reload_preserves_pending_hold_and_refusal_purges_it() {
 }
 
 #[tokio::test]
-async fn restart_recovers_releasing_holds_and_sweep_expires_them() {
+async fn restart_only_recovers_a_claim_whose_local_delivery_did_not_commit() {
     let mut test = TestCore::new().await;
     enable(&mut test).await;
-    let held = hold(&mut test, json!({})).await;
-    let id = held["id"].as_str().expect("id").to_owned();
+    let local = hold(&mut test, json!({"client_id":"local"})).await;
+    let unknown = hold(&mut test, json!({"client_id":"unknown"})).await;
     test.store
         .all(
-            "UPDATE judge_holds SET state = 'releasing', expires_at = ? WHERE id = ?",
-            &[SqlValue::Int(now_ms() - 1), SqlValue::Text(id.clone())],
+            "UPDATE judge_holds SET state = 'releasing',
+             claim = CASE WHEN id = ? THEN 'claim_local' END",
+            &[SqlValue::Text(local["id"].as_str().expect("id").into())],
         )
         .await
         .expect("interrupted release");
@@ -220,15 +296,37 @@ async fn restart_recovers_releasing_holds_and_sweep_expires_them() {
     )
     .await
     .expect("restart");
-    test.core.judge_sweep().await.expect("sweep");
     let human = reviewer(&mut test, true).await;
-    let shown = test
-        .core
-        .review_hold(human, "hold_show", &params(json!({"id":id})))
+    for (hold, state) in [(local, "held"), (unknown, "releasing")] {
+        let review = params(json!({"id":hold["id"]}));
+        let shown = test
+            .core
+            .review_hold(human, "hold_show", &review)
+            .await
+            .expect("show");
+        assert_eq!(shown["state"], state);
+        assert_eq!(shown["body"], SUSPECT);
+        if state == "releasing" {
+            test.core
+                .review_hold(human, "hold_release", &review)
+                .await
+                .expect_err("unknown outcome");
+        }
+    }
+    let claims = test
+        .store
+        .all("SELECT id FROM judge_holds WHERE claim IS NOT NULL", &[])
         .await
-        .expect("show");
-    assert_eq!(shown["state"], "expired");
-    assert!(shown.get("body").is_none());
+        .expect("claims");
+    assert!(claims.is_empty());
+    test.store
+        .all(
+            "UPDATE judge_holds SET expires_at = ? WHERE state = 'held'",
+            &[SqlValue::Int(now_ms())],
+        )
+        .await
+        .expect("expire recovered hold");
+    test.core.judge_sweep().await.expect("sweep");
     let notice = test
         .core
         .inbox("sender", &params(json!({})))
@@ -238,7 +336,7 @@ async fn restart_recovers_releasing_holds_and_sweep_expires_them() {
         notice["messages"][0]["body"]["text"]
             .as_str()
             .expect("text")
-            .contains("expired")
+            .ends_with("expired without review and was not delivered")
     );
     test.close().await;
 }

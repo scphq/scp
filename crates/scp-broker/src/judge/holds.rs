@@ -13,6 +13,71 @@ use super::runtime::hash;
 use super::verdict::apply_redactions;
 use super::{new_id, no_hold, required, stored, stored_detail, string, verdict};
 
+// Send and publish insert their receipt on the delivery writer before waking readers.
+// One release owns the core. Its pending decision is private to that writer.
+const RELEASE_TABLE: &str = "CREATE TEMP TABLE IF NOT EXISTS judge_release (
+    slot INTEGER PRIMARY KEY, id TEXT, claim TEXT, from_ep TEXT, client_id TEXT, by TEXT,
+    params TEXT, verdict TEXT, fingerprint TEXT, redacted TEXT
+)";
+
+const RELEASE_TRIGGER: &str = "CREATE TEMP TRIGGER IF NOT EXISTS judge_release_receipt
+AFTER INSERT ON main.idempotency
+WHEN EXISTS (SELECT 1 FROM judge_release
+             WHERE from_ep = NEW.from_ep AND client_id = NEW.client_id)
+BEGIN
+    INSERT OR REPLACE INTO judge_sent (from_ep, client_id, fingerprint, result, created_at)
+        SELECT from_ep, json_extract(params, '$.client_id'), fingerprint,
+               CASE WHEN redacted IS NULL THEN NEW.result
+                    ELSE json_set(NEW.result, '$.redacted', json(redacted)) END, NEW.created_at
+        FROM judge_release WHERE json_extract(params, '$.client_id') IS NOT NULL;
+    UPDATE judge_holds SET state = 'released', claim = NULL,
+        resolved_at = CAST(unixepoch('subsec') * 1000 AS INTEGER),
+        (by, params, verdict) = (SELECT by, params, verdict FROM judge_release)
+    WHERE id = (SELECT id FROM judge_release) AND state = 'releasing'
+      AND claim = (SELECT claim FROM judge_release) AND from_ep = NEW.from_ep
+      AND expires_at > CAST(unixepoch('subsec') * 1000 AS INTEGER);
+    SELECT RAISE(ABORT, 'lost release claim') WHERE changes() != 1;
+END";
+
+const RELEASE_CLEANUP: &str = "CREATE TEMP TRIGGER IF NOT EXISTS judge_release_cleanup
+AFTER UPDATE OF state ON main.judge_holds
+WHEN OLD.state = 'releasing' AND OLD.claim IS NOT NULL AND NEW.state != 'releasing'
+BEGIN
+    DELETE FROM judge_release WHERE claim = OLD.claim;
+END";
+
+fn purged(row: &Row) -> Result<(String, String), RpcError> {
+    let mut params = stored(row, "params")?;
+    let body = params
+        .as_object_mut()
+        .ok_or_else(RpcError::internal)?
+        .remove("body")
+        .unwrap_or(Value::Null);
+    let body = body.as_str().unwrap_or("");
+    params["bytes"] = json!(body.len());
+    params["sha256"] = json!(hash(body));
+    let mut verdict = stored(row, "verdict")?;
+    verdict["redactions"] = json!(
+        verdict["redactions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| json!({"kind":r["kind"]}))
+            .collect::<Vec<_>>()
+    );
+    Ok((params.to_string(), verdict.to_string()))
+}
+
+fn definite_refusal(error: &RpcError) -> bool {
+    // The bridge also returns unavailable when it lost the reply.
+    matches!(error.code, -32000 | -32601 | -32602)
+        && error.message != "internal error"
+        && error
+            .data
+            .as_ref()
+            .is_some_and(|data| data.code != ErrorCode::Unavailable)
+}
+
 impl Core {
     pub async fn review_hold(
         &mut self,
@@ -93,145 +158,234 @@ impl Core {
         }
     }
 
+    async fn claim_hold(
+        &self,
+        row: &Row,
+        claim: &SqlValue,
+        decision: Option<&[SqlValue]>,
+    ) -> Result<Row, RpcError> {
+        let id = text(row, "id").ok_or_else(RpcError::internal)?;
+        let unavailable = || {
+            RpcError::new(
+                ErrorCode::Unavailable,
+                "cannot commit a hold with its delivery",
+            )
+        };
+        if crate::store::has_active() {
+            return Err(unavailable());
+        }
+        crate::store::transaction(self.store.clone(), async {
+            if let Some(decision) = decision {
+                for statement in [RELEASE_TABLE, RELEASE_TRIGGER, RELEASE_CLEANUP] {
+                    self.store.all(statement, &[]).await?;
+                }
+                self.store
+                    .all(
+                        "INSERT OR REPLACE INTO judge_release
+                         (slot, id, claim, from_ep, client_id, by, params, verdict,
+                          fingerprint, redacted) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        decision,
+                    )
+                    .await?;
+            }
+            let rows = self
+                .store
+                .all(
+                    "UPDATE judge_holds SET state = 'releasing', claim = ?
+                     WHERE id = ? AND state = 'held' AND expires_at > ? AND from_ep = ?
+                     AND params = ? AND origin = ? AND verdict = ? RETURNING *",
+                    &[
+                        claim.clone(),
+                        string(id),
+                        SqlValue::Int(now_ms()),
+                        row["from_ep"].clone(),
+                        row["params"].clone(),
+                        row["origin"].clone(),
+                        row["verdict"].clone(),
+                    ],
+                )
+                .await?;
+            rows.into_iter().next().ok_or_else(|| no_hold(id))
+        })
+        .await
+        .map_err(|error| {
+            if error.data.is_none() {
+                unavailable()
+            } else {
+                error
+            }
+        })
+    }
+
     async fn release_hold(
         &mut self,
         conn: ConnectionId,
         id: &str,
         redacted: bool,
     ) -> Result<Value, RpcError> {
-        let rows=self.store.all("UPDATE judge_holds SET state = 'releasing' WHERE id = ? AND state = 'held' AND expires_at > ? RETURNING *",&[string(id),SqlValue::Int(now_ms())]).await?;
-        let row = rows.first().ok_or_else(|| no_hold(id))?;
-        let from = text(row, "from_ep").ok_or_else(RpcError::internal)?;
-        let params = stored(row, "params")?;
+        let row = self.hold_row(id).await?;
+        if text(&row, "state") != Some("held")
+            || integer(&row, "expires_at").is_none_or(|at| at <= now_ms())
+        {
+            return Err(no_hold(id));
+        }
+        let from = text(&row, "from_ep").ok_or_else(RpcError::internal)?;
+        let params = stored(&row, "params")?;
         let original = params.as_object().ok_or_else(RpcError::internal)?;
-        let verdict = stored(row, "verdict")?;
         let mut sent = original.clone();
-        let mut redactions = None;
+        let mut detail = stored_detail(&row)?;
+        let by = self
+            .address_of(self.connection(conn)?.endpoint.as_deref().unwrap_or(""))
+            .await?;
+        detail["by"] = json!(by);
+        detail["action"] = json!(if redacted { "release_redacted" } else { "release" });
         if redacted {
+            let verdict = stored(&row, "verdict")?;
             let spans =
                 serde_json::from_value::<Vec<verdict::Redaction>>(verdict["redactions"].clone())
                     .map_err(|_| RpcError::internal())?;
             let applied = apply_redactions(params["body"].as_str().unwrap_or(""), &spans);
             if applied.n == 0 {
-                self.store
-                    .all(
-                        "UPDATE judge_holds SET state = 'held' WHERE id = ?",
-                        &[string(id)],
-                    )
-                    .await?;
                 return Err(RpcError::invalid_params(format!(
                     "hold {id} has no redactions: release it as it is or refuse it"
                 )));
             }
             sent.insert("body".into(), json!(applied.text));
-            redactions = Some(json!({"n":applied.n,"kinds":applied.kinds}));
+            detail["redacted"] = json!({"n":applied.n,"kinds":applied.kinds});
         }
-        let origin = stored(row, "origin")?;
-        let mut reviewer = None;
-        let delivery = async {
-            let external = self.obj.external.clone();
-            let kept = if origin["objectives"] != true {
-                None
-            } else if external.is_some() && origin["obj"]["comment"].is_string() {
-                Some(origin["obj"].clone())
-            } else {
-                Some(self.obj_held(id).await?)
-            };
-            let ask = if let (Some(provider), Some(tag)) = (&external, &kept)
-                && sent.get("kind").and_then(Value::as_str) == Some("request")
-                && !tag["chat"].is_string()
-            {
-                let by = self
-                    .address_of(self.connection(conn)?.endpoint.as_deref().unwrap_or(""))
-                    .await?;
-                Some(ProviderAsk::release(
-                    provider,
-                    tag,
-                    row,
-                    reviewer.insert(by),
-                ))
-            } else {
-                None
-            };
-            let result = self
-                .send_message(
-                    from,
-                    &sent,
-                    crate::messages::Origin {
-                        tty: origin["tty"].as_bool(),
-                        unverified: origin["unverified"] == true,
-                        link: origin["link"].as_str().map(|_| "session"),
-                        objectives: kept.is_some(),
-                        obj_tag: kept.as_ref().map(|k| (k["via"].as_str(), &k["obj"])),
-                        provider_ask: ask.as_ref(),
-                    },
-                )
-                .await?;
-            let registered = ask.is_some_and(|ask| ask.registered());
-            Ok::<_, RpcError>((result, registered, kept))
+        let origin = stored(&row, "origin")?;
+        let external = self.obj.external.clone();
+        let kept = if origin["objectives"] != true {
+            None
+        } else if external.is_some() && origin["obj"]["comment"].is_string() {
+            Some(origin["obj"].clone())
+        } else {
+            Some(self.obj_held(id).await?)
+        };
+        let topic = super::topic_of(sent.get("to")).is_some();
+        let remote = !topic && self.remote_send(sent.get("to")).await?;
+        let provider = external
+            .as_ref()
+            .zip(kept.as_ref())
+            .filter(|(_, tag)| !topic && params["kind"] == "request" && !tag["chat"].is_string());
+        let client_id = crate::session::clean_text(sent.get("client_id"), "client_id", 128)?
+            .unwrap_or_else(|| {
+                sent.insert("client_id".into(), json!(id));
+                id.to_owned()
+            });
+        if remote
+            && let Some(bridge) = self.bridge()
+            && matches!(bridge.forward_mode(), crate::bridge::link::ForwardMode::Down)
+            && self.forwarded(from, &sent).await?.is_none()
+            && self.outbox_kept(from, &client_id).await?.is_none()
+        {
+            return Err(bridge.unavailable());
         }
-        .await;
-        let (mut result, registered, kept) = match delivery {
+
+        let claim = if remote {
+            SqlValue::Null
+        } else {
+            string(new_id("claim"))
+        };
+        // A provider ask consumes its claim in ProviderAsk::queue.
+        let decision = if remote || provider.is_some() {
+            None
+        } else {
+            let (params, verdict) = purged(&row)?;
+            let ttl = self.limits.get("ttlDefaultS").unwrap_or(604800);
+            Some(vec![
+                string(id),
+                claim.clone(),
+                string(from),
+                string(client_id),
+                string(&by),
+                string(params),
+                string(verdict),
+                string(super::fingerprint(original, ttl)),
+                detail
+                    .get("redacted")
+                    .map_or(SqlValue::Null, |v| string(v.to_string())),
+            ])
+        };
+        let claimed = self.claim_hold(&row, &claim, decision.as_deref()).await?;
+        let ask =
+            provider.map(|(external, tag)| ProviderAsk::release(external, tag, &claimed, &by));
+        let delivery = self
+            .send_message(
+                from,
+                &sent,
+                crate::messages::Origin {
+                    tty: origin["tty"].as_bool(),
+                    unverified: origin["unverified"] == true,
+                    link: origin["link"].as_str().map(|_| "session"),
+                    objectives: kept.is_some(),
+                    obj_tag: kept.as_ref().map(|k| (k["via"].as_str(), &k["obj"])),
+                    provider_ask: ask.as_ref(),
+                },
+            )
+            .await;
+        let registered = ask.is_some_and(|ask| ask.registered());
+        let delivery = match delivery {
+            Ok(result) if !remote && result["duplicate"] == true => self
+                .resolve_hold(&claimed, "released", Some(&by))
+                .await
+                .map(|()| result),
+            other => other,
+        };
+        let mut result = match delivery {
             Ok(result) => result,
             Err(error) => {
-                self.store
-                    .all(
-                        "UPDATE judge_holds SET state = 'held' WHERE id = ?",
-                        &[string(id)],
-                    )
-                    .await?;
+                if !remote || definite_refusal(&error) {
+                    self.store
+                        .all(
+                            "UPDATE judge_holds SET state = 'held', claim = NULL
+                             WHERE id = ? AND state = 'releasing' AND claim IS ?",
+                            &[string(id), claim],
+                        )
+                        .await?;
+                }
                 return Err(error);
             }
         };
-        if let Some(redactions) = &redactions {
-            result["redacted"] = redactions.clone();
+        if remote {
+            if result["id"].as_str().is_none_or(str::is_empty) {
+                return Err(RpcError::new(
+                    ErrorCode::Unavailable,
+                    "the hub did not confirm delivery",
+                ));
+            }
+            self.resolve_hold(&claimed, "released", Some(&by)).await?;
         }
-        let bookkeeping = async {
-            self.judge_remember(from, original, &result).await?;
-            let by = match reviewer {
-                Some(by) => by,
-                None => {
-                    self.address_of(self.connection(conn)?.endpoint.as_deref().unwrap_or(""))
-                        .await?
-                }
-            };
-            let mut detail = stored_detail(row)?;
-            detail["by"] = json!(by);
-            detail["action"] = json!(if redactions.is_some() {
-                "release_redacted"
-            } else {
-                "release"
-            });
-            if let Some(redactions) = redactions {
-                detail["redacted"] = redactions;
-            }
-            if !registered {
-                self.resolve_hold(row, "released", Some(&by)).await?;
-            }
-            self.audit("judge_override", Some(from), Some(id), detail)
-                .await?;
-            let how = if redacted { " with redactions" } else { "" };
-            let message = result["id"].as_str().unwrap_or("");
-            self.judge_notice(
-                from,
-                &format!("relay: your message held for review as {id} was released by your human{how} and delivered as {message}"),
-            )
+        if redacted {
+            result["redacted"] = detail["redacted"].clone();
+        }
+        if decision.is_none()
+            && let Err(error) = self.judge_remember(from, original, &result).await
+        {
+            tracing::warn!(%error, "released message receipt failed");
+        }
+        if let Err(error) = self
+            .audit("judge_override", Some(from), Some(id), detail)
             .await
+        {
+            tracing::warn!(%error, "release audit failed");
         }
-        .await;
+        let how = if redacted { " with redactions" } else { "" };
+        let message = result["id"].as_str().unwrap_or("");
+        let notice = format!(
+            "relay: your message held for review as {id} was released by your human{how} \
+             and delivered as {message}"
+        );
+        if let Err(error) = self.judge_notice(from, &notice).await {
+            tracing::warn!(%error, "release notice failed");
+        }
         if registered {
-            if let Err(error) = bookkeeping {
-                tracing::warn!(%error, "objectives: released ask bookkeeping failed");
-            }
             if let Some(external) = &self.obj.external {
                 external.wake_jobs(self.obj.core());
             }
             Box::pin(self.obj_flush()).await;
-        } else {
-            bookkeeping?;
-            if let Some(tag) = kept {
-                Box::pin(self.obj_hold_released(id, &tag, &result)).await?;
-            }
+        } else if let Some(tag) = kept {
+            Box::pin(self.obj_hold_released(id, &tag, &result)).await?;
         }
         Ok(result)
     }
@@ -259,25 +413,32 @@ impl Core {
         state: &str,
         by: Option<&str>,
     ) -> Result<(), RpcError> {
-        let mut params = stored(row, "params")?;
-        let body = params
-            .as_object_mut()
-            .ok_or_else(RpcError::internal)?
-            .remove("body")
-            .unwrap_or(Value::Null);
-        let body = body.as_str().unwrap_or("");
-        params["bytes"] = json!(body.len());
-        params["sha256"] = json!(hash(body));
-        let mut verdict = stored(row, "verdict")?;
-        verdict["redactions"] = json!(
-            verdict["redactions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|r| json!({"kind":r["kind"]}))
-                .collect::<Vec<_>>()
-        );
-        self.store.all("UPDATE judge_holds SET state = ?,by = ?,resolved_at = ?,params = ?,verdict = ? WHERE id = ?",&[string(state),by.map_or(SqlValue::Null,string),SqlValue::Int(now_ms()),string(params.to_string()),string(verdict.to_string()),string(text(row,"id").unwrap_or(""))]).await?;
+        let (params, verdict) = purged(row)?;
+        let id = text(row, "id").ok_or_else(RpcError::internal)?;
+        let now = now_ms();
+        let updated = self
+            .store
+            .all(
+                "UPDATE judge_holds SET state = ?, by = ?, resolved_at = ?, params = ?,
+                 verdict = ?, claim = NULL WHERE id = ? AND state = ? AND claim IS ?
+                 AND (? != 'released' OR expires_at > ?) RETURNING id",
+                &[
+                    string(state),
+                    by.map_or(SqlValue::Null, string),
+                    SqlValue::Int(now),
+                    string(params),
+                    string(verdict),
+                    string(id),
+                    string(text(row, "state").ok_or_else(RpcError::internal)?),
+                    text(row, "claim").map_or(SqlValue::Null, string),
+                    string(state),
+                    SqlValue::Int(now),
+                ],
+            )
+            .await?;
+        if updated.is_empty() {
+            return Err(no_hold(id));
+        }
         Ok(())
     }
 
@@ -286,7 +447,8 @@ impl Core {
         for row in self
             .store
             .all(
-                "SELECT * FROM judge_holds WHERE state = 'held' AND expires_at <= ?",
+                "SELECT * FROM judge_holds
+                 WHERE state IN ('held', 'releasing') AND expires_at <= ?",
                 &[SqlValue::Int(now)],
             )
             .await?
@@ -297,7 +459,17 @@ impl Core {
             self.resolve_hold(&row, "expired", None).await?;
             self.audit("judge_expire", Some(from), Some(id), detail)
                 .await?;
-            self.judge_notice(from,&format!("relay: your message held for review as {id} expired without review and was not delivered")).await?;
+            let unknown = text(&row, "state") == Some("releasing") && text(&row, "claim").is_none();
+            let outcome = if unknown {
+                "with delivery unconfirmed"
+            } else {
+                "without review and was not delivered"
+            };
+            self.judge_notice(
+                from,
+                &format!("relay: your message held for review as {id} expired {outcome}"),
+            )
+            .await?;
             if let Err(error) = Box::pin(self.obj_hold_refused(id)).await {
                 tracing::warn!(%error, "an expired hold's chat turn was not taken back");
             }

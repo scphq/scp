@@ -179,6 +179,9 @@ impl Core {
             .await?
             .filter(|row| !crate::world::is_gone(row))
             .ok_or_else(|| RpcError::new(ErrorCode::Unauthorized, "endpoint released"))?;
+        if let Some(result) = self.held_retry(endpoint, params).await? {
+            return Ok(result);
+        }
         let Some(policy) = self.judge.policy.clone().filter(|p| p["mode"] != "off") else {
             return self.send_message(endpoint, params, origin).await;
         };
@@ -378,17 +381,28 @@ impl Core {
         .await
     }
 
-    async fn judge_seen(
-        &self,
+    async fn held_retry(
+        &mut self,
         from: &str,
         params: &Map<String, Value>,
     ) -> Result<Option<Value>, RpcError> {
         let Some(client_id) = params.get("client_id").and_then(Value::as_str) else {
             return Ok(None);
         };
-        let held=self.store.all("SELECT id,params FROM judge_holds WHERE from_ep = ? AND json_extract(params,'$.client_id') = ? AND state IN ('held','releasing')",&[string(from),string(client_id)]).await?;
-        let default_ttl = self.limits.get("ttlDefaultS").unwrap_or(604800);
+        let held = self
+            .store
+            .all(
+                "SELECT id, params, expires_at FROM judge_holds WHERE from_ep = ?
+                 AND state IN ('held','releasing') AND json_extract(params,'$.client_id') = ?",
+                &[string(from), string(client_id)],
+            )
+            .await?;
         if let Some(held) = held.first() {
+            if integer(held, "expires_at").is_some_and(|at| at <= now_ms()) {
+                self.judge_sweep().await?;
+                return Ok(None);
+            }
+            let default_ttl = self.limits.get("ttlDefaultS").unwrap_or(604800);
             let before = stored(held, "params")?;
             if fingerprint(
                 before.as_object().ok_or_else(RpcError::internal)?,
@@ -401,6 +415,18 @@ impl Core {
             }
             return Ok(Some(held_result(text(held, "id").unwrap_or(""), params)));
         }
+        Ok(None)
+    }
+
+    async fn judge_seen(
+        &self,
+        from: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Option<Value>, RpcError> {
+        let Some(client_id) = params.get("client_id").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let default_ttl = self.limits.get("ttlDefaultS").unwrap_or(604800);
         let sent=self.store.all("SELECT fingerprint,result FROM judge_sent WHERE from_ep = ? AND client_id = ? AND created_at > ?",&[string(from),string(client_id),SqlValue::Int(now_ms()-self.limits.get("idempotencyS").unwrap_or(86400) as i64*1000)]).await?;
         if let Some(sent) = sent.first() {
             if text(sent, "fingerprint") != Some(fingerprint(params, default_ttl).as_str()) {
@@ -492,6 +518,206 @@ mod tests {
     use super::runtime::{Admission, JudgeBreaker, VerdictCache};
     use super::verdict::{Redaction, parse_verdict, prefilter};
     use super::*;
+    use crate::endpoints::tests::{fixture, terminal};
+
+    async fn seed_hold(core: &Core, from: &str, to: &str, state: &str) -> Map<String, Value> {
+        let send = json!({"to":to, "body":"check", "client_id":"retry"});
+        core.store
+            .all(
+                "INSERT INTO judge_holds (id, from_ep, params, origin, verdict,
+                 created_at, expires_at, state) VALUES ('h', ?, ?, '{}', '{}', 1, ?, ?)",
+                &[
+                    string(from),
+                    string(send.to_string()),
+                    SqlValue::Int(now_ms() + 60_000),
+                    string(state),
+                ],
+            )
+            .await
+            .unwrap();
+        send.as_object().unwrap().clone()
+    }
+
+    async fn only_hold(core: &Core) -> Row {
+        let mut rows = core
+            .store
+            .all("SELECT * FROM judge_holds", &[])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        rows.pop().unwrap()
+    }
+
+    #[tokio::test]
+    async fn startup_preserves_a_release_without_proof_of_rollback() {
+        let core = fixture().await.unwrap();
+        seed_hold(&core, "parent", "worker", "releasing").await;
+        let core = Core::new(core.store, core.limits, core.paths, core.policy_file)
+            .await
+            .unwrap();
+        assert_eq!(text(&only_hold(&core).await, "state"), Some("releasing"));
+        std::fs::remove_dir_all(&core.paths.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_read_only_store_refuses_before_claiming() {
+        let mut core = fixture().await.unwrap();
+        seed_hold(&core, "parent", "worker", "held").await;
+        let human = terminal(&mut core);
+        core.load_policy().await.unwrap();
+        core.store.all("PRAGMA query_only = ON", &[]).await.unwrap();
+        let review = json!({"id":"h"});
+        let error = core
+            .review_hold(human, "hold_release", review.as_object().unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable);
+        assert_eq!(text(&only_hold(&core).await, "state"), Some("held"));
+        std::fs::remove_dir_all(&core.paths.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unknown_release_expires_once_with_delivery_unconfirmed() {
+        let mut core = fixture().await.unwrap();
+        seed_hold(&core, "parent", "worker", "releasing").await;
+        core.store
+            .all(
+                "UPDATE judge_holds SET expires_at = ?",
+                &[SqlValue::Int(now_ms())],
+            )
+            .await
+            .unwrap();
+        core.judge_sweep().await.unwrap();
+        core.judge_sweep().await.unwrap();
+        let row = only_hold(&core).await;
+        assert_eq!(text(&row, "state"), Some("expired"));
+        assert!(stored(&row, "params").unwrap().get("body").is_none());
+        let inbox = core.inbox("parent", &Map::new()).await.unwrap();
+        let messages = inbox["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["from"]["address"], "local/relay");
+        assert_eq!(messages[0]["kind"], "status");
+        assert_eq!(
+            messages[0]["body"]["text"],
+            "relay: your message held for review as h expired with delivery unconfirmed"
+        );
+        std::fs::remove_dir_all(&core.paths.dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_keyed_retry_checks_open_holds_before_the_judge_policy() {
+        for state in ["held", "releasing"] {
+            let mut core = fixture().await.unwrap();
+            let send = seed_hold(&core, "parent", "worker", state).await;
+            for policy in [
+                json!({"mode":"off","boundaries":[{}]}),
+                json!({"mode":"enforce","boundaries":[{"to":"ep:nobody"}]}),
+            ] {
+                core.judge.configure(Some(&parse_policy(&policy).unwrap()));
+                let retry = core
+                    .judged_send("parent", &send, Origin::default())
+                    .await
+                    .unwrap();
+                assert_eq!(retry, held_result("h", &send));
+                let mut changed = send.clone();
+                changed.insert("body".into(), json!("other"));
+                let error = core
+                    .judged_send("parent", &changed, Origin::default())
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.data.unwrap().code, ErrorCode::InvalidParams);
+            }
+            let rows = core
+                .store
+                .all("SELECT * FROM deliveries", &[])
+                .await
+                .unwrap();
+            assert!(rows.is_empty());
+            std::fs::remove_dir_all(&core.paths.dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_forward_can_retry_but_a_lost_reply_keeps_the_release_open() {
+        use crate::bridge::{Bridge, BridgeConfig};
+        use futures_util::{SinkExt, StreamExt};
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hub = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut refused = false;
+            while let Some(Ok(message)) = socket.next().await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+                if !frame["id"].is_u64() {
+                    continue;
+                }
+                let mut reply = json!({"jsonrpc":"2.0", "id":frame["id"]});
+                match frame["method"].as_str() {
+                    Some("hello") => {
+                        reply["result"] = json!({"account":"acct","others":[],"endpoints":[]});
+                    }
+                    Some("forward") if refused => return,
+                    Some("forward") => {
+                        refused = true;
+                        reply["error"] = json!({
+                            "code":-32000, "message":"refused", "data":{"code":"policy_refused"}
+                        });
+                    }
+                    _ => reply["result"] = json!({}),
+                }
+                socket.send(Message::text(reply.to_string())).await.unwrap();
+            }
+            panic!("expected two forwards");
+        });
+        let mut core = fixture().await.unwrap();
+        let human = terminal(&mut core);
+        let from = core.human_id().await.unwrap().unwrap();
+        seed_hold(&core, &from, "lab/tool", "held").await;
+        let mut config = BridgeConfig::new(&url, "desk", Some("test".into()));
+        config.forward_wait = Duration::from_secs(5);
+        let bridge = Bridge::attach(config, &mut core);
+        let shared = Arc::new(tokio::sync::Mutex::new(core));
+        bridge.spawn(shared.clone());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !bridge.connected() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            bridge.outbox_flushed().await.unwrap();
+        })
+        .await
+        .expect("linked");
+        let mut core = shared.lock().await;
+        let views = json!([{
+            "address":"local/tool", "kind":"agent", "presence":"online",
+            "tree":"tool", "parent_ep":null, "depth":0
+        }]);
+        core.mirror("lab", &views, true).await.unwrap();
+        let review = json!({"id":"h"});
+        for (code, state) in [
+            (ErrorCode::PolicyRefused, "held"),
+            (ErrorCode::Unavailable, "releasing"),
+        ] {
+            let error = core
+                .review_hold(human, "hold_release", review.as_object().unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(error.data.unwrap().code, code);
+            let row = only_hold(&core).await;
+            assert_eq!(text(&row, "state"), Some(state));
+            assert!(text(&row, "claim").is_none());
+        }
+        hub.await.unwrap();
+        bridge.stop();
+        std::fs::remove_dir_all(&core.paths.dir).unwrap();
+    }
 
     #[test]
     fn prefilter_detects_injection_code_secrets_and_personal_data() {
