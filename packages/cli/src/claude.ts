@@ -209,22 +209,22 @@ type Mount = Record<"SCP_NAME" | "SCP_GRANT" | "SCP_UNDER" | "SCP_ROOT", string>
 /**
  * the name, grant, parent request and root mark the scp mount of the background session `--resume` names ran with, from `<short id>.json`: a resumed
  * session, or a fork of it under a new id, claims them again rather than the caller's. Anything longer than a short id names a session only by its full
- * id, given or as a `<id>.jsonl` transcript path, which Claude Code lists under its short id: never by its first characters. Throws when the listing
- * leaves out a full id whose first characters name a recorded mount, which may be that session's
+ * id, given or as a `<id>.jsonl` transcript path. A full id with no mount recorded under its first characters is a fresh session, and no listing is
+ * read; otherwise Claude Code's listing gives its short id, never its first characters. Throws when the listing leaves out a full id whose first
+ * characters name a recorded mount, which may be that session's
  */
 function priorMount(args: string[], env: Env, bin: string): Mount | undefined {
   const target = resumeTarget(args) ?? ""
   const session = resumedSession(args)
   if (SHORT_ID.test(target)) return recordedMount(env, target)
   if (session === undefined) return undefined
+  const prefix = session.slice(0, 8)
+  if (!recordedMount(env, prefix)) return undefined
   const short = listedShort(bin, env, session)
   if (short) return recordedMount(env, short)
-  const prefix = session.slice(0, 8).toLowerCase()
-  if (recordedMount(env, prefix))
-    throw new Error(
-      `${CLI_NAME} claude: cannot tell which background session --resume names (claude agents --json --all does not list ${session}, and a background session recorded here as ${prefix} may be it), so it is not resumed under this shell's name and grant`,
-    )
-  return undefined
+  throw new Error(
+    `${CLI_NAME} claude: cannot tell which background session --resume names (claude agents --json --all does not list ${session}, and a background session recorded here as ${prefix} may be it), so it is not resumed under this shell's name and grant`,
+  )
 }
 
 /**
@@ -259,25 +259,28 @@ function recordedMount(env: Env, short: string): Mount | undefined {
 export const resumes = (args: string[]): boolean =>
   optionsOf(args).some((arg) => ["-c", "--continue", "-r", "--resume", "--from-pr"].includes(arg) || arg.startsWith("--resume="))
 
-/** the session `--resume`/`-r` names among claude's options */
+/** the session `--resume`/`-r` names among claude's options, an id in lower case */
 export function resumeTarget(args: string[]): string | undefined {
   const options = optionsOf(args)
   for (const [i, arg] of options.entries()) {
-    if (arg.startsWith("--resume=")) return arg.slice("--resume=".length)
-    if ((arg === "--resume" || arg === "-r") && options[i + 1] && !options[i + 1]!.startsWith("-")) return options[i + 1]
+    if (arg.startsWith("--resume=")) return idCase(arg.slice("--resume=".length))
+    if ((arg === "--resume" || arg === "-r") && options[i + 1] && !options[i + 1]!.startsWith("-")) return idCase(options[i + 1]!)
   }
   return undefined
 }
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+/** a short id or a session id typed in any case, in the lower case Claude Code lists it in; anything else as given */
+const idCase = (text: string): string => (SHORT_ID.test(text.toLowerCase()) || SESSION_ID.test(text) ? text.toLowerCase() : text)
+
 /**
  * the session id `--resume` names, by id or `<id>.jsonl` transcript path: Claude Code may resume a background session under a new id, whose claims
- * then carry it as their origin
+ * then carry it as their origin; in lower case, as the broker matches it
  */
 export function resumedSession(args: string[]): string | undefined {
   const id = resumeName(args)
-  return id !== undefined && SESSION_ID.test(id) ? id : undefined
+  return id !== undefined && SESSION_ID.test(id) ? id.toLowerCase() : undefined
 }
 
 /** what `--resume` names, a `<id>.jsonl` transcript path read as its id */
@@ -288,8 +291,7 @@ function resumeName(args: string[]): string | undefined {
 
 /**
  * the short id Claude Code lists the background session `session` under, from `claude agents --json --all` run without the launcher's identity, so that
- * the caller's grant and root mark never reach it; throws when that listing did not exit successfully or printed no JSON list. Session ids compare
- * without regard to case
+ * the caller's grant and root mark never reach it; throws when that listing did not exit successfully or printed no JSON list
  */
 function listedShort(bin: string, env: Env, session: string): string | undefined {
   const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !LAUNCHER_IDENTITY.includes(key)))
@@ -305,7 +307,7 @@ function listedShort(bin: string, env: Env, session: string): string | undefined
       `${CLI_NAME} claude: cannot tell which background session --resume names (claude agents --json --all failed or printed no JSON list), so it is not resumed under this shell's name and grant`,
     )
   }
-  const agent = (listed as Agent[]).find((agent) => typeof agent?.sessionId === "string" && agent.sessionId.toLowerCase() === session.toLowerCase())
+  const agent = (listed as Agent[]).find((agent) => agent?.sessionId === session)
   return typeof agent?.id === "string" && SHORT_ID.test(agent.id) ? agent.id : undefined
 }
 
@@ -427,7 +429,7 @@ async function attachCommand(argv: string[], env: Env, err: (line: string) => vo
       rename = argv[++i]
       if (rename === undefined) throw new RelayUsage(`${CLI_NAME} claude attach ${arg} takes a handle`)
     } else if (arg.startsWith("--name=") || arg.startsWith("--as=")) rename = arg.slice(arg.indexOf("=") + 1)
-    else if (target === undefined) target = arg
+    else if (target === undefined) target = idCase(arg)
     else throw new RelayUsage(`${CLI_NAME} claude attach takes one session: <id|name> [--name N]`)
   }
   if (target === undefined) throw new RelayUsage(`${CLI_NAME} claude attach takes a background session: <id|name> [--name N]`)

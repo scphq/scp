@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { bgMount, bgDir, CHANNEL_FLAGS, claudeArgv, claudeCommand, claudeLaunchArgs, mountHint, resumeTarget } from "./claude"
@@ -214,9 +214,13 @@ describe("swarm claude", () => {
       await claudeCommand(["--bg", "--resume", other], caller, () => {}, f.home, { out: () => {} })
       expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead" })
     }
-    // an id in upper case is the listed session
+    // an id in upper case is the listed session, and the origin the broker matches is written in lower case
     await claudeCommand(["--bg", "--resume", "0F0F0F0F-0000-4000-8000-000000000000"], caller, () => {}, f.home, { out: () => {} })
-    expect(mountOf()).toMatchObject({ SCP_NAME: "w2", SCP_GRANT: "krt_w2", SCP_UNDER: "" })
+    expect(mountOf()).toEqual({ SCP_NAME: "w2", SCP_GRANT: "krt_w2", SCP_UNDER: "", SCP_HARNESS_ORIGIN: "0f0f0f0f-0000-4000-8000-000000000000" })
+    await claudeCommand(["--bg", "--resume", "deadbeef"], caller, () => {}, f.home, { out: () => {} })
+    expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead" })
+    await claudeCommand(["--bg", "--resume", "0F0F0F0F"], caller, () => {}, f.home, { out: () => {} })
+    expect(mountOf()).toEqual({ SCP_NAME: "w2", SCP_GRANT: "krt_w2", SCP_UNDER: "" })
     // a full id the listing leaves out whose first characters name a recorded mount: that mount may be its own, so no resume
     const stops = (target: string) =>
       expect(claudeCommand(["--bg", "--resume", target], caller, () => {}, f.home, { out: () => {} })).rejects.toThrow(
@@ -234,14 +238,19 @@ describe("swarm claude", () => {
       writeFileSync(join(bgDir(caller), `${short}.json`), text)
       for (const target of [`${short}-1111-4000-8000-000000000000`, short]) await stops(target)
     }
-    // a listing that fails stops the resume rather than giving it the caller's mount: no JSON list, or a list with an unsuccessful exit
+    // a listing that fails stops the resume of a recorded session rather than giving it the caller's mount: no JSON list, or a list with an
+    // unsuccessful exit
     writeFileSync(join(f.home, "agents.status"), "1")
-    // a full id with no recorded mount stops too: the listing, not the records, says which session it is
-    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000", "0d0d0d0d-1111-4000-8000-000000000000"]) await stops(target)
+    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000"]) await stops(target)
+    // with no mount recorded under its first characters there is nothing to protect: a fresh session, and the listing is never run
+    const listing = join(f.home, "record.agents-env")
+    rmSync(listing, { force: true })
+    await claudeCommand(["--bg", "--resume", "0a0a0a0a-1111-4000-8000-000000000000"], caller, () => {}, f.home, { out: () => {} })
+    expect(mountOf()).toMatchObject({ SCP_NAME: "lead", SCP_GRANT: "krt_lead", SCP_HARNESS_ORIGIN: "0a0a0a0a-1111-4000-8000-000000000000" })
+    expect(existsSync(listing)).toBe(false)
     writeFileSync(join(f.home, "agents.status"), "0")
     writeFileSync(join(f.home, "agents.json"), "not json")
-    // a full id with no recorded mount stops too: the listing, not the records, says which session it is
-    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000", "0d0d0d0d-1111-4000-8000-000000000000"]) await stops(target)
+    for (const target of [transcript, "0f0f0f0f-0000-4000-8000-000000000000"]) await stops(target)
   })
 
   test("--resume of a live background session attaches to it instead of starting a second claude", async () => {

@@ -351,6 +351,15 @@ fn session_id(text: &str) -> bool {
             .all(|(part, len)| part.len() == len && part.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// a short id or a session id typed in any case, in the lower case Claude Code lists it in; anything else as given
+fn id_case(text: &str) -> String {
+    if short_id(&text.to_ascii_lowercase()) || session_id(text) {
+        text.to_ascii_lowercase()
+    } else {
+        text.to_owned()
+    }
+}
+
 /// `bin args` as `spawnSync` runs it, with stdin closed and stderr dropped: its stdout whatever its exit, what it printed before the
 /// timeout's SIGTERM, or the first `max` bytes once it printed more, which ends it too; and whether it exited successfully
 fn stdout_of(
@@ -445,7 +454,7 @@ fn field<'a>(agent: &'a Json, key: &str) -> Option<&'a str> {
 
 /// the short id Claude Code lists the background session `session` under, from `claude agents --json --all` run without the
 /// launcher's identity, so that the caller's grant and root mark never reach it; Err when that listing did not exit successfully or
-/// printed no JSON list. Session ids compare without regard to case
+/// printed no JSON list
 fn listed_short(bin: &str, env: &Env, session: &str) -> Result<Option<String>, String> {
     let listed = stdout_of(
         bin,
@@ -460,9 +469,9 @@ fn listed_short(bin: &str, env: &Env, session: &str) -> Result<Option<String>, S
     let Some(Json::Arr(agents)) = parsed else {
         return Err("claude agents --json --all failed or printed no JSON list".into());
     };
-    let agent = agents.iter().find(|agent| {
-        field(agent, "sessionId").is_some_and(|listed| listed.eq_ignore_ascii_case(session))
-    });
+    let agent = agents
+        .iter()
+        .find(|agent| field(agent, "sessionId") == Some(session));
     Ok(agent
         .and_then(|agent| field(agent, "id"))
         .map(str::to_owned))
@@ -470,9 +479,10 @@ fn listed_short(bin: &str, env: &Env, session: &str) -> Result<Option<String>, S
 
 /// the name, grant, parent request and root mark the scp mount of the background session `--resume` names ran with, from
 /// `<short id>.json`: a resumed session, or a fork of it under a new id, claims them again rather than the caller's. Anything longer
-/// than a short id names a session only by its full id, given or as a `<id>.jsonl` transcript path, whose short id `short_of` looks
-/// up: never by its first characters. Err when that lookup failed, or when the listing leaves out a full id whose first characters
-/// name a recorded mount, which may be that session's
+/// than a short id names a session only by its full id, given or as a `<id>.jsonl` transcript path. A full id with no mount recorded
+/// under its first characters is a fresh session, and no listing is read; otherwise its short id is the one `short_of` looks up, never
+/// its first characters. Err when that lookup failed, or when the listing leaves out a full id whose first characters name a recorded
+/// mount, which may be that session's
 fn prior_mount(
     args: &[String],
     env: &Env,
@@ -487,15 +497,15 @@ fn prior_mount(
     let Some(session) = resumed_session(args) else {
         return Ok(None);
     };
-    if let Some(short) = short_of(&session)?.filter(|short| short_id(short)) {
-        return recorded_mount(env, &short);
+    let prefix = &session[..8];
+    if recorded_mount(env, prefix)?.is_none() {
+        return Ok(None);
     }
-    let prefix = session[..8].to_ascii_lowercase();
-    match recorded_mount(env, &prefix)? {
-        Some(_) => Err(format!(
+    match short_of(&session)?.filter(|short| short_id(short)) {
+        Some(short) => recorded_mount(env, &short),
+        None => Err(format!(
             "claude agents --json --all does not list {session}, and a background session recorded here as {prefix} may be it"
         )),
-        None => Ok(None),
     }
 }
 
@@ -534,28 +544,30 @@ pub fn resumes(args: &[String]) -> bool {
     })
 }
 
-/// the session `--resume`/`-r` names among claude's options
+/// the session `--resume`/`-r` names among claude's options, an id in lower case
 pub fn resume_target(args: &[String]) -> Option<String> {
     let options = options_before(args);
     for (i, arg) in options.iter().enumerate() {
         if let Some(target) = arg.strip_prefix("--resume=") {
-            return Some(target.to_owned());
+            return Some(id_case(target));
         }
         if (arg == "--resume" || arg == "-r")
             && let Some(next) = options
                 .get(i + 1)
                 .filter(|next| !next.is_empty() && !next.starts_with('-'))
         {
-            return Some(next.clone());
+            return Some(id_case(next));
         }
     }
     None
 }
 
 /// the session id `--resume` names, by id or `<id>.jsonl` transcript path: Claude Code may resume a background session under a new id,
-/// whose claims then carry it as their origin
+/// whose claims then carry it as their origin; in lower case, as the broker matches it
 pub fn resumed_session(args: &[String]) -> Option<String> {
-    resume_name(args).filter(|id| session_id(id))
+    resume_name(args)
+        .filter(|id| session_id(id))
+        .map(|id| id.to_ascii_lowercase())
 }
 
 /// what `--resume` names with a `<id>.jsonl` transcript path read as its id
@@ -839,7 +851,7 @@ impl Launch<'_> {
 
     /// `swarm claude attach <id|name> [--name N]`: `claude attach`, renaming the session's endpoint first
     fn attach(&self, argv: &[String], env: &Env) -> Done {
-        let mut target: Option<&String> = None;
+        let mut target: Option<String> = None;
         let mut rename: Option<String> = None;
         let mut i = 0;
         while let Some(arg) = argv.get(i) {
@@ -854,7 +866,7 @@ impl Launch<'_> {
             } else if arg.starts_with("--name=") || arg.starts_with("--as=") {
                 rename = Some(arg[arg.find('=').unwrap_or(0) + 1..].to_owned());
             } else if target.is_none() {
-                target = Some(arg);
+                target = Some(id_case(arg));
             } else {
                 return Err(usage(format!(
                     "{CLI_NAME} claude attach takes one session: <id|name> [--name N]"
@@ -875,9 +887,9 @@ impl Launch<'_> {
                     crate::args::js_string(&rename)
                 )));
             }
-            self.rename_background(target, &rename, env)?;
+            self.rename_background(&target, &rename, env)?;
         }
-        let attach = ["attach".to_owned(), target.clone()];
+        let attach = ["attach".to_owned(), target];
         Ok(run_claude(&self.bin, &attach, env, &self.cwd, false)?.code)
     }
 
@@ -1152,11 +1164,6 @@ mod tests {
             );
         }
         assert_eq!(
-            listed_short(bin_path, &caller, &session.to_ascii_uppercase()),
-            Ok(Some("0f0f0f0f".into())),
-            "an id in upper case is the same session"
-        );
-        assert_eq!(
             listed_short(bin_path, &caller, "0f0f0f0f-1111-4000-8000-000000000000"),
             Ok(None)
         );
@@ -1263,15 +1270,23 @@ mod tests {
                 "{other}"
             );
         }
-        assert_eq!(
-            prior_mount(
-                &w(&["--resume", "0e0e0e0e-1111-4000-8000-000000000000"]),
-                &marked,
-                listed
-            ),
-            Ok(None),
-            "a full id with no recorded mount at all is a fresh session"
-        );
+        for target in [
+            "0e0e0e0e-1111-4000-8000-000000000000",
+            "/home/u/.claude/projects/p/0e0e0e0e-1111-4000-8000-000000000000.jsonl",
+        ] {
+            assert_eq!(
+                prior_mount(&w(&["--resume", target]), &marked, |_| panic!(
+                    "no listing without a record to protect"
+                )),
+                Ok(None),
+                "{target} with no recorded mount at all is a fresh session"
+            );
+        }
+        // an id in upper case is the one Claude Code lists in lower case
+        for target in ["0F0F0F0F", "0F0F0F0F-0000-4000-8000-000000000000"] {
+            let prior = prior_mount(&w(&["--resume", target]), &marked, listed).unwrap();
+            assert_eq!(prior.unwrap()[0], ("SCP_NAME", "w1".to_owned()), "{target}");
+        }
         // a record that exists but cannot be read, as while a rename rewrites it, is no absent record: the resume stops
         for (short, text) in [
             ("0c0c0c0c", ""),
@@ -1424,9 +1439,18 @@ mod tests {
         assert_eq!(resume_target(&w(&["--", "--resume", "abc"])), None);
         assert_eq!(resume_target(&w(&["-r", ""])), None);
         let session = "1A2B3C4D-0000-4000-8000-000000000000";
+        // the origin a resume writes is the id in lower case, as the broker matches it
         assert_eq!(
             resumed_session(&w(&["-r", &format!("/t/{session}.jsonl")])).as_deref(),
-            Some(session)
+            Some("1a2b3c4d-0000-4000-8000-000000000000")
+        );
+        assert_eq!(
+            resume_target(&w(&["-r", "0F0F0F0F"])).as_deref(),
+            Some("0f0f0f0f")
+        );
+        assert_eq!(
+            resume_target(&w(&["--resume=Lead-Run"])).as_deref(),
+            Some("Lead-Run")
         );
         assert_eq!(resumed_session(&w(&["-r", "1a2b3c4d"])), None);
         assert!(resumes(&w(&["--from-pr"])));
