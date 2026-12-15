@@ -430,6 +430,139 @@ async fn a_reprepared_statement_reports_its_new_columns() {
     tokio::fs::remove_dir_all(dir).await.expect("cleanup");
 }
 
+const INSERT_T: &str = "INSERT INTO t (a) VALUES (?)";
+
+async fn scratch_table() -> (PathBuf, TursoStore) {
+    let dir = temp_dir().await;
+    let store = TursoStore::open(&dir.join("relay.db")).expect("turso");
+    store
+        .all("CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT)", &[])
+        .await
+        .expect("create t");
+    store.all(INSERT_T, &[text("one")]).await.expect("seed t");
+    (dir, store)
+}
+
+async fn close_scratch(dir: PathBuf, store: TursoStore) {
+    store.close().await.expect("close");
+    tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn pragma_table_info_sees_added_column() {
+    let (dir, store) = scratch_table().await;
+    let sql = "PRAGMA table_info(t)";
+    let before = store.all(sql, &[]).await.expect("before");
+    assert_eq!(before.len(), 2, "{before:?}");
+    store
+        .all("ALTER TABLE t ADD COLUMN b TEXT", &[])
+        .await
+        .expect("add column");
+    let rows = store.all(sql, &[]).await.expect("after");
+    close_scratch(dir, store).await;
+    assert!(
+        rows.iter().any(|row| row.get("name") == Some(&text("b"))),
+        "{rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn select_star_sees_added_column() {
+    let (dir, store) = scratch_table().await;
+    let sql = "SELECT * FROM t";
+    let before = store.all(sql, &[]).await.expect("before");
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_eq!(before[0].len(), 2, "{before:?}");
+    store
+        .all("ALTER TABLE t ADD COLUMN b TEXT DEFAULT 'd'", &[])
+        .await
+        .expect("add column");
+    let rows = store.all(sql, &[]).await.expect("after");
+    close_scratch(dir, store).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].get("b"), Some(&text("d")), "{rows:?}");
+}
+
+#[tokio::test]
+async fn insert_prepared_before_alter_keeps_new_column_default() {
+    let (dir, store) = scratch_table().await;
+    store
+        .all("ALTER TABLE t ADD COLUMN b TEXT NOT NULL DEFAULT 'd'", &[])
+        .await
+        .expect("add column");
+    store
+        .all(INSERT_T, &[text("two")])
+        .await
+        .expect("insert after alter");
+    let rows = store
+        .read("SELECT a, b FROM t ORDER BY id", &[])
+        .await
+        .expect("read inserts");
+    close_scratch(dir, store).await;
+    assert_eq!(
+        rows,
+        [
+            Row::from([("a".into(), text("one")), ("b".into(), text("d"))]),
+            Row::from([("a".into(), text("two")), ("b".into(), text("d"))]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn select_named_columns_after_alter() {
+    let (dir, store) = scratch_table().await;
+    let sql = "SELECT id, a FROM t WHERE id = ?";
+    let params = [SqlValue::Int(1)];
+    let before = store.all(sql, &params).await.expect("before");
+    let expected = Row::from([("id".into(), SqlValue::Int(1)), ("a".into(), text("one"))]);
+    assert_eq!(before, [expected]);
+    store
+        .all("ALTER TABLE t ADD COLUMN b TEXT", &[])
+        .await
+        .expect("add column");
+    let rows = store.all(sql, &params).await.expect("after");
+    close_scratch(dir, store).await;
+    assert_eq!(rows, before);
+}
+
+#[tokio::test]
+async fn update_prepared_before_alter() {
+    let (dir, store) = scratch_table().await;
+    let sql = "UPDATE t SET a = ? WHERE id = ?";
+    store
+        .all(sql, &[text("before"), SqlValue::Int(1)])
+        .await
+        .expect("update before alter");
+    store
+        .all("ALTER TABLE t ADD COLUMN b TEXT DEFAULT 'd'", &[])
+        .await
+        .expect("add column");
+    store
+        .all(sql, &[text("after"), SqlValue::Int(1)])
+        .await
+        .expect("update after alter");
+    let rows = store.read("SELECT a, b FROM t", &[]).await.expect("read");
+    close_scratch(dir, store).await;
+    let expected = Row::from([("a".into(), text("after")), ("b".into(), text("d"))]);
+    assert_eq!(rows, [expected]);
+}
+
+#[tokio::test]
+async fn create_index_after_prepare() {
+    let (dir, store) = scratch_table().await;
+    let sql = "SELECT a FROM t WHERE a = ?";
+    let params = [text("one")];
+    let before = store.all(sql, &params).await.expect("before");
+    assert_eq!(before, [Row::from([("a".into(), text("one"))])]);
+    store
+        .all("CREATE INDEX t_a ON t(a)", &[])
+        .await
+        .expect("create index");
+    let rows = store.all(sql, &params).await.expect("after");
+    close_scratch(dir, store).await;
+    assert_eq!(rows, before);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_transactions_and_readers_see_whole_commits() {
     use scp_broker::store::{StoreError, transaction};
