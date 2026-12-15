@@ -1052,7 +1052,10 @@ impl Core {
             && text(row, "status_state") != Some("done")
             && !Self::mid_turn(row, now)
         {
-            for wait in self.state.waiting_calls(text(row, "id").unwrap_or_default()) {
+            for wait in self
+                .state
+                .waiting_calls(text(row, "id").unwrap_or_default())
+            {
                 if (!wait.stop || self.pushes_left(row) > 0)
                     && self.would_hold(row, &wait.hook).await
                 {
@@ -1340,7 +1343,8 @@ mod tests {
         };
         crate::procs::with_observer(observe, async {
             assert_eq!(
-                core.delivery_note(&worker, now, "human", true, true).await?,
+                core.delivery_note(&worker, now, "human", true, true)
+                    .await?,
                 Some("possible_split")
             );
             assert_eq!(
@@ -1385,7 +1389,8 @@ mod tests {
             grace.insert("waker_left".into(), SqlValue::Int(now));
             grace.insert("hook_seen".into(), SqlValue::Int(now - HOOK_IDLE_MS - 1));
             assert_eq!(
-                core.delivery_note(&grace, now, "human", true, false).await?,
+                core.delivery_note(&grace, now, "human", true, false)
+                    .await?,
                 None
             );
             Ok::<_, RpcError>(())
