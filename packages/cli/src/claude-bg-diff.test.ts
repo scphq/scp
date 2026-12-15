@@ -15,7 +15,7 @@ import {
 import { createServer, type Server, type Socket } from "node:net"
 import { join, resolve } from "node:path"
 import { deadPid } from "@scp-dev/broker/testing"
-import { swarmBinary } from "./test-setup"
+import { harnessPath, swarmBinary } from "./test-setup"
 
 // Runs each scenario on the TypeScript CLI and on the native swarm with a fake claude and ps on PATH and a fake broker on the socket, and
 // compares what each printed, ran, asked the broker and left on disk.
@@ -273,7 +273,7 @@ async function run(scenario: Scenario, engine: "ts" | "native"): Promise<Seen> {
       const direct = on === "native" && argv[0] !== "claude"
       const env: Record<string, string> = {
         HOME: root,
-        PATH: `${bin}:/usr/bin:/bin`,
+        PATH: harnessPath(bin),
         SCP_DIR: state,
         XDG_CONFIG_HOME: join(root, "config"),
         CLAUDE_CONFIG_DIR: join(root, "claude"),

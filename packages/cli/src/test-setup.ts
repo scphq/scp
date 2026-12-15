@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -28,3 +28,19 @@ process.env.SCP_NATIVE = "0"
 if (nativeMcp) Object.assign(process.env, { SCP_NATIVE: "1", SCP_MCP_BIN: nativeMcp })
 if (nativeCli) Object.assign(process.env, { SCP_NATIVE: "1", SCP_SWARM_BIN: swarmBinary, ...(routeLog ? { SCP_ROUTE_LOG: routeLog } : {}) })
 process.on("exit", () => rmSync(home, { recursive: true, force: true }))
+
+let tools: string | undefined
+
+/** Only the fixture supplies harnesses, even when one is installed in /usr/bin. */
+export function harnessPath(bin?: string): string {
+  if (!tools) {
+    const dir = mkdtempSync(join(home, "tools-"))
+    for (const name of ["sh", "env", "ps", "cat", "grep", "sort", "touch", "sleep"]) {
+      const path = Bun.which(name, { PATH: "/usr/bin:/bin" })
+      if (!path) throw new Error(`Missing system tool: ${name}`)
+      symlinkSync(path, join(dir, name))
+    }
+    tools = dir
+  }
+  return bin ? `${bin}:${tools}` : tools
+}
