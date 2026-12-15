@@ -4169,7 +4169,12 @@ export class RelayHub {
     const core = this.relay
     const deadline = Date.now() + ms
     for (;;) {
-      const reply = core.replyTo(me, request)
+      let reply = core.replyTo(me, request)
+      if (this.deps.objDirectory && reply && core.isObjectiveMessage(reply)) {
+        await this.objListMembers()
+        this.checkBinding(socket)
+        reply = core.replyTo(me, request)
+      }
       if (reply && core.canReceiveObjective(me, reply)) {
         core.ack(me, [reply.seq])
         return { ...sent, id: request, reply }

@@ -2428,8 +2428,8 @@ test("item replies reach a machine human through its member until that member lo
   expect(delivered()).toEqual([])
 })
 
-test("ask_wait leaves an item reply unread until the agent regains space access", async () => {
-  const { link, connect, ok, asM, create, sql } = await reviewHub("private")
+async function queuedItemReply() {
+  const { link, connect, ok, asM, create, sql, deps, members } = await reviewHub("private")
   const server = await link("server", "m")
   const client = connect("client", "n")
   await ok(client, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
@@ -2441,6 +2441,23 @@ test("ask_wait leaves an item reply unread until the agent regains space access"
   const { id } = await ok(client, "ask", { to: "server/impl", body: "Ready?", thread })
   const reply = await ok(server, "forward", { from: "impl", params: { to: "desk/lead", kind: "reply", reply_to: id, body: "Yes" } })
   const unread = () => sql.all("SELECT seq FROM deliveries WHERE message_id = ? AND acked_at IS NULL", reply.id)
+  return { ok, client, id, reply, thread, unread, asM, membership, deps, members }
+}
+
+test("ask_wait refreshes the directory before returning an item reply", async () => {
+  const { ok, client, id, deps, members, unread } = await queuedItemReply()
+  let reads = 0
+  deps.objDirectory = () => {
+    reads++
+    return members.filter((m) => m.id !== "n")
+  }
+  expect(await ok(client, "ask_wait", { id })).toEqual({ id, pending: true })
+  expect(reads).toBe(1)
+  expect(unread()).toHaveLength(1)
+})
+
+test("ask_wait leaves an item reply unread until the agent regains space access", async () => {
+  const { ok, client, id, reply, thread, unread, asM, membership } = await queuedItemReply()
   await asM("obj_space_member", { ...membership, remove: true })
   expect(await ok(client, "ask_wait", { id })).toEqual({ id, pending: true })
   expect(unread()).toHaveLength(1)
@@ -2719,12 +2736,14 @@ test("a timed-out directory read holds publication until recovery and cannot ove
   ])
 }, 1000)
 
-test("plain inbox, message and subscribe need no directory even on a hub with objectives", async () => {
+test("plain inbox, message, ask_wait and subscribe need no directory even on a hub with objectives", async () => {
   const { deps, connect, ok, link } = await reviewHub()
   const x = await link("x", "m")
   const y = connect("client", "n")
   await ok(y, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
   const { id } = await ok(x, "forward", { from: "impl", params: { to: "desk/lead", body: "plain" } })
+  const ask = await ok(y, "ask", { to: "x/impl", body: "Ready?" })
+  const reply = await ok(x, "forward", { from: "impl", params: { to: "desk/lead", kind: "reply", reply_to: ask.id, body: "Yes" } })
   x.conn.subscribed = false
   const back = await ok(y, "send", { to: "x/impl", body: "back" })
   let reads = 0
@@ -2732,6 +2751,7 @@ test("plain inbox, message and subscribe need no directory even on a hub with ob
     reads++
     throw new Error("offline")
   }
+  expect((await ok(y, "ask_wait", { id: ask.id })).reply.id).toBe(reply.id)
   expect((await ok(y, "inbox")).messages).toMatchObject([{ id }])
   expect((await ok(y, "message", { id })).message.id).toBe(id)
   expect((await ok(x, "subscribe")).replayed).toBe(1)
