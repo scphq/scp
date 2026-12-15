@@ -1008,9 +1008,7 @@ impl Core {
                 &[id(), SqlValue::Int(now), SqlValue::Int(now)],
             )
             .await?;
-        let (shown, envelopes, offered) = self
-            .injection_page(&me, now, prompt_only, wake)
-            .await?;
+        let (shown, envelopes, offered) = self.injection_page(&me, now, prompt_only, wake).await?;
         let hold = self.hold_seqs(&offered, now, None).await?;
         self.received(endpoint, &shown, now).await?;
         let mut out = json!({"messages":envelopes,"offered":offered,"hold":hold,"more":waiting - shown.len() as i64,"unread":unread,"block":false});

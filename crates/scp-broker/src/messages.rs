@@ -2001,7 +2001,10 @@ mod tests {
             ("hook_turn".into(), SqlValue::Int(at)),
         ]);
         let until = at + LIMITS.hook_idle_s as i64 * 1000;
-        assert!(Core::mid_turn(&row, at + LIMITS.hook_online_s as i64 * 1000 + 1));
+        assert!(Core::mid_turn(
+            &row,
+            at + LIMITS.hook_online_s as i64 * 1000 + 1
+        ));
         assert!(Core::mid_turn(&row, until));
         assert!(!Core::mid_turn(&row, until + 1));
     }
