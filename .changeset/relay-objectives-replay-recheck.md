@@ -11,3 +11,5 @@
 - The relay now deletes read and unread objectives deliveries tagged with `obj` on credential revocation and again when the machine is rebound. On a direct re-claim or bridge adoption, both hubs keep the remaining objectives mail for the same member and delete it for a different member.
 - After a relay upgrade, an unrecorded claim member stays unknown until the next claim records it, so queued objectives mail survives that first re-claim if the machine binding (credential, member and user) is unchanged and is deleted if the binding changed or is missing.
 - Both hubs log one `objectives_mail_dropped` row per endpoint with deletions on a holder change. The hosted and TypeScript hubs also log deletions when an agent's controller leaves the account.
+- Custom `scp-relay-store` backends must route every holder change through one atomic cleanup and audit step equivalent to `Transaction::change_holders`.
+- Unless a backend opts in through `RelayStore::supports_objective_mail`, the relay withholds queued objectives mail and replies and drops new, held and deferred objectives sends.

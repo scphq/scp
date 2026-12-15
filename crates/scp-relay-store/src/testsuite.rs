@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Exercise every store method, cross-account isolation, rollback, ordering,
 /// expiry boundaries and concurrent single-use redemption on an empty store.
+/// Stores that opt into objectives mail also run the holder change checks.
 pub async fn run_suite(s: Arc<dyn RelayStore>) {
     let a = s
         .create_account(Account {
@@ -1117,7 +1118,7 @@ async fn adoption_suite(s: &dyn RelayStore, base: &Endpoint) {
             ..HubWrite::default()
         };
         if let Some(member) = actor {
-            claim.claim_members.push((e.id.clone(), member.into(), 1));
+            claim.claim_members.push((e.id.clone(), member.into()));
         }
         s.hub_write(a, claim).await.unwrap();
         e.fields = r#"{"auth":"account","presence":"offline"}"#.into();
@@ -1216,7 +1217,8 @@ async fn reclaim_suite(s: &dyn RelayStore, base: &Endpoint) {
             last_seen: Some(now - 1),
             ..base.clone()
         }],
-        claim_members: vec![(id.into(), member.into(), now)],
+        claim_members: vec![(id.into(), member.into())],
+        holder_at: Some(now),
         ..HubWrite::default()
     };
     s.put_endpoint(a, claim("first", 100).endpoints.remove(0))
@@ -1251,9 +1253,7 @@ async fn reclaim_suite(s: &dyn RelayStore, base: &Endpoint) {
     s.hub_write(a, claim("second", 200)).await.unwrap();
     assert_eq!(s.deliveries(a, id, 0).await.unwrap(), queued);
     let mut stale = claim("third", 250);
-    stale
-        .claim_members
-        .push(("missing".into(), "third".into(), 250));
+    stale.claim_members.push(("missing".into(), "third".into()));
     assert!(matches!(
         s.hub_write(a, stale).await,
         Err(StoreError::NotFound)
@@ -1452,7 +1452,7 @@ async fn holder_suite(s: &dyn RelayStore, base: &Endpoint, machine: &Machine) {
             ..HubWrite::default()
         };
         if direct && !legacy {
-            setup.claim_members.push((id.clone(), member.into(), 10));
+            setup.claim_members.push((id.clone(), member.into()));
         }
         s.hub_write(a, setup).await.unwrap();
         let tomb = Tombstone {
@@ -1498,6 +1498,9 @@ async fn holder_suite(s: &dyn RelayStore, base: &Endpoint, machine: &Machine) {
         m.last_seen = Some(200);
         if !unbound {
             s.put_machine(a, m.clone()).await.unwrap();
+        }
+        if case == "claim" {
+            e.last_seen = Some(200);
         }
         if !direct && case != "human" {
             e.fields = r#"{"auth":"account+bridge","incarnation":"first.2"}"#.into();
@@ -1592,11 +1595,12 @@ async fn holder_suite(s: &dyn RelayStore, base: &Endpoint, machine: &Machine) {
                 e.token_hash = Some("replacement".into());
                 s.put_endpoint(a, e).await.unwrap();
             }
-            "claim" => change.claim_members.push((id.clone(), "next".into(), 300)),
+            "claim" => change.claim_members.push((id.clone(), "next".into())),
             "unbound-claim" => {
                 e.token_hash = Some(format!("replacement-{id}"));
+                e.last_seen = None;
                 change.endpoints.push(e);
-                change.claim_members.push((id.clone(), "next".into(), 300));
+                change.claim_members.push((id.clone(), "next".into()));
             }
             "unbound-adopt" => {
                 change
@@ -1645,6 +1649,11 @@ async fn holder_suite(s: &dyn RelayStore, base: &Endpoint, machine: &Machine) {
         assert_eq!(drops.len(), 1, "{case}");
         assert_eq!(drops[0].kind, "objectives_mail_dropped");
         assert_eq!(drops[0].endpoint.as_ref(), Some(&id));
+        if case == "claim" {
+            assert_eq!(drops[0].at, 200);
+        } else if case == "unbound-claim" {
+            assert_eq!(drops[0].at, base.created_at);
+        }
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&drops[0].detail).unwrap(),
             serde_json::json!({"deliveries":3,"reason":reason}),
@@ -2129,9 +2138,11 @@ async fn hub_suite(s: Arc<dyn RelayStore>) {
     assert!(s.state("hub", "denied:future").await.unwrap().is_some());
     assert!(s.messages("hub", None, 0, 100).await.unwrap().is_empty());
     adoption_suite(s.as_ref(), &endpoint).await;
-    reclaim_suite(s.as_ref(), &endpoint).await;
-    revocation_suite(s.as_ref(), &endpoint).await;
-    holder_suite(s.as_ref(), &endpoint, &machine).await;
+    if s.supports_objective_mail() {
+        reclaim_suite(s.as_ref(), &endpoint).await;
+        revocation_suite(s.as_ref(), &endpoint).await;
+        holder_suite(s.as_ref(), &endpoint, &machine).await;
+    }
     s.hub_write(
         "hub",
         HubWrite {
@@ -3406,6 +3417,7 @@ mod tests {
     }
     macro_rules! check_upgrade {
         ($pool:expr, $s:expr) => {{
+            assert!($s.supports_objective_mail());
             assert_eq!(
                 sqlx::query_scalar::<_, String>("SELECT role FROM members WHERE id='legacy'")
                     .fetch_one($pool)

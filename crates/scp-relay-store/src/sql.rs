@@ -609,7 +609,7 @@ impl Transaction {
                 > 0;
         }
         let claims: std::collections::HashSet<_> =
-            changes.claim_members.iter().map(|(id, _, _)| id).collect();
+            changes.claim_members.iter().map(|(id, _)| id).collect();
         let clearing: std::collections::HashSet<_> = changes.clear_inboxes.iter().collect();
         let mut implicit = Vec::new();
         let adopting: std::collections::HashSet<_> =
@@ -693,10 +693,11 @@ impl Transaction {
         for e in &changes.endpoints {
             self.execute("INSERT INTO endpoints(account_id,id,machine,handle,kind,token_hash,created_at,last_seen,payload,fields) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(account_id,id) DO UPDATE SET machine=excluded.machine,handle=excluded.handle,kind=excluded.kind,token_hash=excluded.token_hash,created_at=excluded.created_at,last_seen=excluded.last_seen,payload=excluded.payload,fields=excluded.fields",args![a,&e.id,&e.machine,&e.handle,&e.kind,&e.token_hash,e.created_at,e.last_seen,&json(e)?,&e.fields]).await?;
         }
-        for (endpoint, member, now) in &changes.claim_members {
+        for (endpoint, member) in &changes.claim_members {
             let rows = self
                 .rows(
-                    "SELECT e.claim_member,m.name FROM endpoints e
+                    "SELECT e.claim_member,m.name,COALESCE(e.last_seen,e.created_at) AS claim_at
+                     FROM endpoints e
                      LEFT JOIN machines m ON m.account_id=e.account_id AND m.name=e.machine
                      WHERE e.account_id=$1 AND e.id=$2",
                     args![a, endpoint],
@@ -708,7 +709,8 @@ impl Transaction {
                 Some(member),
                 row.optional_text("name")?.is_some(),
             ) {
-                drops.push((endpoint.clone(), *now, "reclaim"));
+                let at = changes.holder_at.unwrap_or(row.int("claim_at")?);
+                drops.push((endpoint.clone(), at, "reclaim"));
             }
             self.execute(
                 "UPDATE endpoints SET claim_member=$1 WHERE account_id=$2 AND id=$3",
@@ -1476,6 +1478,10 @@ impl GrantStore for Database {
 impl<T: Backend> RelayStore for T {
     fn grant_store(&self) -> Option<&dyn GrantStore> {
         Some(self.db())
+    }
+
+    fn supports_objective_mail(&self) -> bool {
+        true
     }
 
     async fn create_account(&self, a: Account) -> Result<Account> {

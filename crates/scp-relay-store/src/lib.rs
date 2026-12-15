@@ -349,8 +349,8 @@ pub struct HubWrite {
     pub denied_before: Option<i64>,
     /// Endpoint rows to upsert after removals.
     pub endpoints: Vec<Endpoint>,
-    /// Newly issued direct claims only (endpoint id, member id, write time in ms).
-    pub claim_members: Vec<(String, String, i64)>,
+    /// Endpoint and member ids for newly issued direct claims only.
+    pub claim_members: Vec<(String, String)>,
     /// Endpoint ids to delete together with all their deliveries.
     pub remove_endpoints: Vec<String>,
     /// Delete every delivery for these endpoints. A change of mirror holder records a mirror_reset.
@@ -366,10 +366,11 @@ pub struct HubWrite {
     pub machines: Vec<Machine>,
     /// Bindings to delete together with their tombstones and wake state.
     pub remove_machines: Vec<String>,
-    /// Explicit objectives cleanup (machine, now). Revocation and new bindings always clean up.
+    /// Explicit objectives cleanup (machine, now). The relay leaves this empty.
+    /// Revocation and new bindings must clean up even without an explicit request.
     pub drop_machine_objective_mail: Vec<(String, i64)>,
-    /// Time of a holder change without a claim, adoption or tombstone timestamp.
-    /// Defaults to the affected row's last_seen or created_at.
+    /// Audit time for holder changes without an adoption or tombstone timestamp.
+    /// Defaults to the affected row's last_seen or created_at. Never gates cleanup.
     pub holder_at: Option<i64>,
     /// Tombstones to upsert after binding changes.
     pub tombstones: Vec<Tombstone>,
@@ -464,7 +465,8 @@ pub trait GrantStore: Send + Sync {
 ///
 /// # Hub machines and endpoints
 /// All keys are account-local. Machine binding also clears its tombstone and idle
-/// state. Endpoint JSON is opaque to the backend and round-trips unchanged.
+/// state. Endpoint JSON round-trips unchanged. Holder checks inspect `auth` and
+/// `incarnation` before replacing a row.
 ///
 /// # Hub messages and deliveries
 /// Message insertion, delivery allocation and idempotency insertion commit as a
@@ -479,6 +481,13 @@ pub trait RelayStore: Send + Sync + 'static {
     /// Only stores with a cross-process authority guard can serve bridge grants.
     fn grant_store(&self) -> Option<&dyn GrantStore> {
         None
+    }
+
+    /// Opt in only if every holder write atomically drops and audits stale objectives
+    /// deliveries, including revocations and rebindings. Clear any unverifiable
+    /// backlog before opting in. Otherwise the relay withholds objectives mail.
+    fn supports_objective_mail(&self) -> bool {
+        false
     }
 
     // Host accounts and members.
