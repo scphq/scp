@@ -475,7 +475,8 @@ describe("bridges", () => {
       expect(first.error).toBeUndefined()
       expect(sql.all("SELECT message_id FROM deliveries")).toEqual([{ message_id: first.result.id }])
       expect((await send()).result).toMatchObject({ id: first.result.id, duplicate: true })
-      expect(logs.filter((l) => l.event === "relay_internal_error").map((l) => l.fields.error)).toEqual(["TypeError"])
+      expect(logs.filter((l) => l.event === "relay_after_commit_error").map((l) => l.fields.error)).toEqual(["TypeError"])
+      expect(logs.some((l) => l.event === "relay_internal_error")).toBe(false)
       expect(JSON.stringify(logs)).not.toContain("news")
     })
 

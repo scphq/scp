@@ -38,7 +38,7 @@ function setup(reviews = true, crossAccount?: HubDeps["crossAccount"]) {
   const sql: Sql = { all: <T>(query: string, ...params: SqlValue[]) => db.query(query).all(...params) as T[] }
   const live = new Set<FakeSocket>()
   const judgeLogs: string[] = []
-  const internalErrors: Record<string, unknown>[] = []
+  const afterCommitErrors: Record<string, unknown>[] = []
   const clock = { now: START }
   const deps: HubDeps = {
     sql,
@@ -46,7 +46,7 @@ function setup(reviews = true, crossAccount?: HubDeps["crossAccount"]) {
     ...(crossAccount ? { crossAccount } : {}),
     log: (event, fields) => {
       if (event === "relay_judge") judgeLogs.push(String(fields.line))
-      if (event === "relay_internal_error") internalErrors.push(fields)
+      if (event === "relay_after_commit_error") afterCommitErrors.push(fields)
     },
     hash: (value) => new Bun.CryptoHasher("sha256").update(value).digest("hex"),
     now: () => clock.now,
@@ -90,7 +90,7 @@ function setup(reviews = true, crossAccount?: HubDeps["crossAccount"]) {
   }
 
   const tables = () => db.query(`SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'judge_%'`).all()
-  return { hub, connect, ok, bridge, tables, sql, judgeLogs, internalErrors, clock, start }
+  return { hub, connect, ok, bridge, tables, sql, judgeLogs, afterCommitErrors, clock, start }
 }
 
 async function waiting(count = 1) {
@@ -124,7 +124,7 @@ async function topicPublish() {
     deliverTopic: async () => ({ reached: 0, queued: 0, refused: 0 }),
     gate: { egress: async () => ({ verdict: "pass" }), ingress: async () => ({ verdict: "pass" }) },
   }
-  const { hub, bridge, ok, sql, internalErrors } = setup(true, link)
+  const { hub, bridge, ok, sql, afterCommitErrors, clock } = setup(true, link)
   const sender = await bridge("laptop", "impl")
   const recipient = await bridge("desk", "review")
   const topic = "ada/#updates"
@@ -132,7 +132,7 @@ async function topicPublish() {
   await ok(recipient, "topic_forward", { from: "review", method: "subscribe", params: { topic } })
   sql.all("INSERT INTO topic_xsubs SELECT id, 'peer', 'remote', 'peer/far/reader', 0, 0, ? FROM topics WHERE name = 'updates'", START)
   const publish = () => ok(sender, "topic_forward", { from: "impl", method: "publish", params: { topic, body: "news", client_id: "post" } })
-  return { hub, sql, recipient, link, contact, publish, internalErrors, lookups: () => lookups }
+  return { hub, sql, recipient, link, contact, publish, afterCommitErrors, clock, lookups: () => lookups }
 }
 
 async function heldPublish() {
@@ -286,6 +286,23 @@ describe("hub judge", () => {
     expect(sql.all("SELECT name FROM sqlite_master WHERE name = 'judge_holds_open'")).toHaveLength(1)
   })
 
+  test("hold lists and expiry search the state index without sorting", async () => {
+    const { hub, sql } = await waiting()
+    const all = sql.all
+    const plans: string[] = []
+    sql.all = (query, ...values) => {
+      if (query.startsWith("SELECT * FROM judge_holds WHERE state")) {
+        const plan = all<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, ...values)
+        plans.push(plan.map((row) => row.detail).join(" "))
+      }
+      return all(query, ...values)
+    }
+    hub.holds("held")
+    await hub.alarm(async () => true)
+    const search = "SEARCH judge_holds USING INDEX judge_holds_state (state=?)"
+    expect(plans).toEqual([search, search])
+  })
+
   for (const mode of ["off", "absent", "restart"] as const) {
     test(`stored holds stay reviewable and expire without a judge (${mode})`, async () => {
       const { hub, clock, start, ids, delivered, send, fake } = await waiting(3)
@@ -420,7 +437,7 @@ describe("hub judge", () => {
 
   for (const step of ["observe", "surface", "route", "judge notice push"] as const) {
     test(`a direct forward keeps its committed result on a RelayError during ${step}`, async () => {
-      const { hub, bridge, ok, sql, internalErrors } = setup()
+      const { hub, bridge, ok, sql, afterCommitErrors } = setup()
       const sender = await bridge("laptop", "impl")
       const recipient = await bridge("desk", "review")
       const notice = step === "judge notice push"
@@ -453,7 +470,9 @@ describe("hub judge", () => {
       expect(sent.id).toBeString()
       expect(sent.deliveries).toHaveLength(1)
       const methods = notice ? ["judge_notice"] : step === "surface" ? ["send", "surface"] : ["send"]
-      expect(internalErrors).toEqual(methods.map((method) => ({ account: "ada", method, error: error.name })))
+      expect(afterCommitErrors).toEqual(
+        methods.map((method) => ({ account: "ada", method, error: error.name, ...(notice ? { hold: first.held.hold_id } : {}) })),
+      )
       expect(await forward()).toMatchObject({ id: sent.id, duplicate: true })
       expect(sql.all("SELECT id FROM messages WHERE body = 'news'")).toEqual([{ id: sent.id }])
       if (notice) expect(recipient.pushes("deliver").map((p) => p.message.id)).toEqual([sent.id])
@@ -532,7 +551,7 @@ describe("hub judge", () => {
 
   for (const step of ["lookup", "egress", "cleanup"] as const) {
     test(`a failed contact ${step} settles a committed publish and leaves other subscribers reachable`, async () => {
-      const { sql, link, recipient, publish, internalErrors } = await topicPublish()
+      const { sql, link, recipient, publish, afterCommitErrors } = await topicPublish()
       sql.all("INSERT INTO topic_xsubs SELECT id, 'other', 'second', 'other/far/reader', 0, 0, ? FROM topics WHERE name = 'updates'", START + 1)
       link.contactByHandle = async (account) => {
         if (account === "peer" && step === "lookup") throw new TypeError("news")
@@ -555,26 +574,50 @@ describe("hub judge", () => {
       expect(reached).toEqual(["other"])
       expect(sql.all("SELECT id FROM messages WHERE body = 'news'")).toEqual([{ id: sent.id }])
       expect(recipient.pushes("deliver").map((p) => p.message.id)).toEqual([sent.id])
-      expect(internalErrors).toEqual([{ account: "ada", method: "publish", error: step === "cleanup" ? "SQLiteError" : "TypeError" }])
+      expect(afterCommitErrors).toEqual([{ account: "ada", method: "publish", error: step === "cleanup" ? "SQLiteError" : "TypeError" }])
     })
   }
 
   test("a failed settlement write still answers the committed publish", async () => {
-    const { sql, contact, publish, internalErrors } = await topicPublish()
+    const { sql, contact, publish, afterCommitErrors } = await topicPublish()
     contact.resolve(null)
     sql.all("CREATE TRIGGER reject_counts BEFORE UPDATE ON idempotency BEGIN SELECT RAISE(ABORT, 'news'); END")
     const sent = await publish()
     expect(sent).toMatchObject({ reached: 1, refused: 1 })
+    expect(await publish()).toEqual({ ...sent, duplicate: true })
     expect(sql.all("SELECT id FROM messages WHERE body = 'news'")).toEqual([{ id: sent.id }])
-    expect(internalErrors).toEqual([{ account: "ada", method: "publish", error: "SQLiteError" }])
+    expect(afterCommitErrors).toEqual([{ account: "ada", method: "publish", error: "SQLiteError" }])
+  })
+
+  test("a keyed retry after a failed settlement restores the contact counts without delivering again", async () => {
+    const { sql, link, recipient, publish, clock, afterCommitErrors } = await topicPublish()
+    link.contactByHandle = async (account) => ({ peerHandle: account, peerId: account, dir: "both", allow: [{ machine: "*", sel: "tree:root" }], limits: null })
+    let deliveries = 0
+    link.deliverTopic = async () => {
+      deliveries++
+      return { reached: 1, queued: 0, refused: 0 }
+    }
+    sql.all("CREATE TRIGGER reject_counts BEFORE UPDATE ON idempotency BEGIN SELECT RAISE(ABORT, 'news'); END")
+    const sent = await publish()
+    expect(sent).toMatchObject({ reached: 2, queued: 0, refused: 0 })
+    sql.all("DROP TRIGGER reject_counts")
+    expect(await publish()).toEqual({ ...sent, duplicate: true })
+    const saved = sql.all<{ result: string }>("SELECT result FROM idempotency WHERE client_id = 'post'")
+    expect(JSON.parse(saved[0]!.result)).toEqual({ ...sent, deliveries: [] })
+    clock.now += 11 * 60_000
+    expect(await publish()).toEqual({ ...sent, duplicate: true })
+    expect(deliveries).toBe(1)
+    expect(recipient.pushes("deliver").map((p) => p.message.id)).toEqual([sent.id])
+    expect(afterCommitErrors).toEqual([{ account: "ada", method: "publish", error: "SQLiteError" }])
   })
 
   test("a failed contact lookup after a held publish still returns the released message", async () => {
-    const { hub, recipient, id, contact, sql, publish } = await heldPublish()
+    const { hub, recipient, id, contact, sql, publish, afterCommitErrors } = await heldPublish()
     const pending = hub.holdRelease(id, { by: "owner" })
     contact.reject(new TypeError("news"))
     const sent = await pending
     expect(sent).toMatchObject({ reached: 1, refused: 1 })
+    expect(afterCommitErrors).toEqual([{ account: "ada", method: "publish", hold: id, error: "TypeError" }])
     expect(hub.holdShow(id)).toMatchObject({ state: "released", by: "owner" })
     hub.configureJudge(undefined)
     expect(await publish()).toMatchObject({ id: sent.id, duplicate: true, reached: 1, refused: 1 })
@@ -583,14 +626,14 @@ describe("hub judge", () => {
   })
 
   test("a failed release audit still returns the committed publish and notifies the sender", async () => {
-    const { hub, id, contact, sql, internalErrors } = await heldPublish()
+    const { hub, id, contact, sql, afterCommitErrors } = await heldPublish()
     contact.resolve(null)
     sql.all("CREATE TRIGGER reject_audit BEFORE INSERT ON audit WHEN NEW.event = 'judge_override' BEGIN SELECT RAISE(ABORT, 'news'); END")
     const sent = await hub.holdRelease(id, { by: "owner" })
     expect(hub.holdShow(id).state).toBe("released")
     expect(sql.all("SELECT id FROM messages WHERE body = 'news'")).toEqual([{ id: sent.id }])
     expect(sql.all("SELECT body FROM messages WHERE kind = 'status' AND body LIKE ?", `%${sent.id}%`)).toHaveLength(1)
-    expect(internalErrors).toEqual([{ account: "ada", method: "holdRelease", error: "SQLiteError" }])
+    expect(afterCommitErrors).toEqual([{ account: "ada", method: "holdRelease", hold: id, error: "SQLiteError" }])
   })
 
   test("rebuilding the judge while a released publish waits on contacts excludes another reviewer", async () => {

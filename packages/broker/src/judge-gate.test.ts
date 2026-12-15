@@ -183,6 +183,29 @@ describe("judge gate", () => {
     expect(JSON.stringify(rows)).not.toContain("quarterly")
   })
 
+  for (const step of ["auditJudge", "judgeNotice"] as const) {
+    test(`a failed ${step} after release keeps the committed broker delivery`, async () => {
+      const logs: string[] = []
+      const { broker } = await setup({ mode: "enforce", model: MODEL, boundaries: [{}] }, [answer({ verdict: "hold" })], {
+        log: (line) => logs.push(line),
+      })
+      const sender = await agent(broker, "source")
+      const recipient = await agent(broker, "target")
+      const reviewer = await human(broker)
+      const { held } = await sender.client.request<SendResult>("send", { to: "target", body: "one delivery" })
+      const id = held!.hold_id
+      broker.core[step] = () => {
+        throw new TypeError("one delivery from local/source to local/target")
+      }
+      const sent = await reviewer.client.request<SendResult>("hold_release", { id })
+      expect(broker.judge.show(id).state).toBe("released")
+      expect((await failure(reviewer.client.request("hold_release", { id }))).code).toBe("not_found")
+      expect((await inbox(recipient)).map((m) => m.id)).toEqual([sent.id])
+      expect(await inbox(sender)).toHaveLength(step === "auditJudge" ? 1 : 0)
+      expect(logs).toEqual([`relay_after_commit_error holdRelease ${id} (TypeError)`])
+    })
+  }
+
   test("a failed release rolls back and a broker restart cannot repeat a committed delivery", async () => {
     let now = Date.now()
     const { broker, config } = await setup({ mode: "enforce", model: MODEL, boundaries: [{}] }, [answer({ verdict: "hold" })], {

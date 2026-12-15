@@ -560,6 +560,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       },
       log,
       wake,
+      afterRelease: (notify, hold) => {
+        try {
+          notify()
+        } catch (error) {
+          try {
+            log(`relay_after_commit_error holdRelease ${hold} (${error instanceof Error ? error.name : "error"})`)
+          } catch {}
+        }
+      },
       holdAsk: (id, tag, insert) =>
         db.transaction(() => {
           insert()

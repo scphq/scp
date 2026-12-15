@@ -607,7 +607,7 @@ for (const step of ["push", "judge audit", "dashboard"]) {
 }
 
 test("a failed release notice preserves the committed message and the original held result", async () => {
-  const { ask, hub, sql } = await askFixture("hold")
+  const { ask, hub, sql, logs } = await askFixture("hold")
   const result = await ask()
   const id = hub.holds()[0]!.id
   hub.xnotice = () => {
@@ -615,6 +615,7 @@ test("a failed release notice preserves the committed message and the original h
   }
   const released = await hub.holdRelease(id, { by: "ana" })
   expect(hub.holdShow(id).state).toBe("released")
+  expect(logs).toContainEqual({ event: "relay_after_commit_error", account: "ada", method: "holdRelease", hold: id, error: "Error" })
   expect(await ask()).toEqual(result)
   expect(sql.all("SELECT message FROM obj_asks")).toEqual([{ message: released.id }])
 })
@@ -873,7 +874,7 @@ test("hub alarms count spaced failures without sockets and drop only the event t
 })
 
 async function chatSetup(held: boolean) {
-  const { hub, bridge, member, call, db, clock, sql } = setup()
+  const { hub, bridge, member, call, db, clock, sql, frames } = setup()
   const judge = new FakeJudgeClient([JSON.stringify({ verdict: "hold", categories: ["private"], reason: "test", redactions: [] })])
   if (held)
     hub.configureJudge(
@@ -903,7 +904,7 @@ async function chatSetup(held: boolean) {
       .filter((d) => d.message.thread === `chat:${chat.id}`)
       .map((d) => d.message.id)
   const record = (id: string) => sql.all<{ value: string }>("SELECT value FROM obj_host_state WHERE key = ?", `hold:${id}`)[0]?.value
-  return { hub, call, owner, db, clock, chat, item, sql, send, turns, deliveries, record }
+  return { hub, call, owner, db, clock, chat, item, sql, frames, send, turns, deliveries, record }
 }
 
 for (const state of ["unsent", "pending"]) {
@@ -961,7 +962,7 @@ test("a failed chatSent marks a delivered turn unsent and a retry with the same 
 for (const decision of ["released", "refused", "expired"] as const) {
   const release = decision === "released"
   const title = release
-    ? "the hub delivers on release but chatSent fails and the turn stays pending with its link cleared"
+    ? "the hub marks a released turn sent before clearing its hold link"
     : `a ${decision} hold clears its link before chatUnsend fails and leaves the turn pending`
   test(title, async () => {
     const { hub, owner, clock, db, chat, send, turns, deliveries, record } = await chatSetup(true)
@@ -972,7 +973,7 @@ for (const decision of ["released", "refused", "expired"] as const) {
       WHEN NEW.from_kind = '${release ? "human" : "unsent"}' AND EXISTS (SELECT 1 FROM obj_host_state WHERE key LIKE 'hold:%' AND value = '')
       BEGIN SELECT RAISE(FAIL, 'storage failure'); END
     `)
-    if (release) await expect(hub.holdRelease(id, { by: owner.member })).rejects.toThrow("storage failure")
+    if (release) await expect(hub.holdRelease(id, { by: owner.member })).resolves.toMatchObject({ id: expect.any(String) })
     else if (decision === "refused") expect(() => hub.holdRefuse(id, "declined", owner.member)).toThrow("storage failure")
     else {
       clock.now += 8 * 86_400_000
@@ -981,7 +982,7 @@ for (const decision of ["released", "refused", "expired"] as const) {
     expect(hub.holdShow(id).state).toBe(decision)
     expect(deliveries()).toHaveLength(release ? 1 : 0)
     expect(record(id)).toBe("")
-    expect(turns()).toEqual([{ seq, from_kind: "pending", text: "a turn" }])
+    expect(turns()).toEqual([{ seq, from_kind: release ? "human" : "pending", text: "a turn" }])
   })
 }
 
@@ -1020,6 +1021,41 @@ test("releasing a held chat turn after disabling the judge makes it visible once
   await hub.holdRelease(id, { by: owner.member })
   await expect(hub.holdRelease(id, { by: owner.member })).rejects.toMatchObject({ code: "not_found" })
   expect((await messages()).messages).toMatchObject([{ seq: sent.seq, from: "human", text: "internal numbers" }])
+})
+
+test("a failed chatSent write retries the release without a second delivery", async () => {
+  const { hub, call, owner, chat, sql, frames } = await chatSetup(true)
+  const turn = await call(owner, "obj_chat_send", { chat: chat.id, text: "one turn" })
+  const id = hub.holds()[0]!.id
+  const all = sql.all
+  failOnce(sql, "UPDATE obj_chat_messages SET from_kind = 'human'")
+  const released = await hub.holdRelease(id, { by: owner.member })
+  expect(sql.all).toBe(all)
+  expect(hub.holdShow(id).state).toBe("released")
+  expect(await call(owner, "obj_chat_messages", { chat: chat.id })).toMatchObject({
+    messages: [{ seq: turn.seq, from: "human", text: "one turn" }],
+    next: turn.seq,
+  })
+  expect(sql.all("SELECT value FROM obj_host_state WHERE key = ? AND value != ''", `hold:${id}`)).toEqual([])
+  expect(sql.all("SELECT id FROM messages WHERE thread = ?", `chat:${chat.id}`)).toEqual([{ id: released.id }])
+  expect(frames.filter(({ frame }) => frame.type === "obj_chat")).toHaveLength(1)
+})
+
+test("a failed chat link clear rolls back the release and its watcher notification", async () => {
+  const { hub, call, owner, chat, sql, frames } = await chatSetup(true)
+  await call(owner, "obj_chat_send", { chat: chat.id, text: "one turn" })
+  const id = hub.holds()[0]!.id
+  sql.all("CREATE TRIGGER keep_link BEFORE INSERT ON obj_host_state WHEN NEW.value = '' BEGIN SELECT RAISE(ABORT, 'link unavailable'); END")
+  await expect(hub.holdRelease(id, { by: owner.member })).rejects.toThrow("link unavailable")
+  hub.objFlush()
+  expect(hub.holdShow(id).state).toBe("held")
+  expect(sql.all("SELECT from_kind FROM obj_chat_messages WHERE chat = ?", chat.id)).toEqual([{ from_kind: "pending" }])
+  expect(sql.all("SELECT value FROM obj_host_state WHERE key = ? AND value != ''", `hold:${id}`)).toHaveLength(1)
+  expect(sql.all("SELECT id FROM messages WHERE thread = ?", `chat:${chat.id}`)).toEqual([])
+  expect(frames.filter(({ frame }) => frame.type === "obj_chat")).toHaveLength(0)
+  sql.all("DROP TRIGGER keep_link")
+  await hub.holdRelease(id, { by: owner.member })
+  expect(frames.filter(({ frame }) => frame.type === "obj_chat")).toHaveLength(1)
 })
 
 test("a held chat turn whose hold expires unreviewed is taken back, as a refused one is", async () => {

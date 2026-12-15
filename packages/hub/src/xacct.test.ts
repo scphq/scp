@@ -106,7 +106,7 @@ const root = (handle: string, extra: Record<string, unknown> = {}) => ({
 })
 
 /** two accounts, alice and bob, each a hub on its own database, linked as contacts through a fake link that calls the other hub */
-type Options = { link?: boolean; storedBytes?: number; limits?: HubDeps["limits"]; machineWake?: HubDeps["machineWake"]; wake?: HubDeps["wake"] }
+type Options = Pick<HubDeps, "limits" | "machineWake" | "wake" | "log"> & { link?: boolean; storedBytes?: number }
 
 function setup(options: Options = {}) {
   const clock = { now: START }
@@ -161,6 +161,7 @@ function setup(options: Options = {}) {
         ...options.limits,
       },
       ...(options.link === false ? {} : { crossAccount: link }),
+      ...(options.log ? { log: options.log } : {}),
       ...(options.machineWake ? { machineWake: options.machineWake } : {}),
       ...(options.wake ? { wake: options.wake } : {}),
     }
@@ -253,6 +254,22 @@ const fromAlice = (id: string, extra: Partial<XMessage> = {}, from: Partial<XMes
 
 describe("cross-account messages between two account relays", () => {
   for (const step of ["write", "wake"] as const) {
+    test(`a failed ${step} after an ingress release logs only the hold and error metadata`, async () => {
+      const errors: Record<string, unknown>[] = []
+      const { alice, bob } = await linked({
+        log: (event, fields) => {
+          if (event === "relay_after_commit_error") errors.push(fields)
+        },
+      })
+      bob.hub[step] = () => {
+        throw new TypeError("hello from alice/laptop/impl")
+      }
+      const hold_id = "hold_0000000held1"
+      const message = fromAlice("msg_released01")
+      expect(await bob.hub.xrelease({ side: "ingress", hold_id, from_account: alice.id, message })).toMatchObject({ id: message.id })
+      expect(errors).toEqual([{ account: "bob", method: "xreceive", hold: hold_id, error: "TypeError" }])
+    })
+
     test(`a failed ${step} after xreceive stores the message still answers the sending hub`, async () => {
       const { alice, bob, laptop, desk } = await linked()
       let failures = 0

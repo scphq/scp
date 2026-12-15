@@ -40,7 +40,7 @@ export type Origin = {
   objectives?: boolean
   /** Set by the broker when delivery committed the ask link with this message. */
   recordedAsk?: string
-  release?: HoldRelease & { forwarding(): () => void }
+  release?: HoldRelease & { id?: string; forwarding(): () => void }
 }
 /** Pass the origin through to core.send or core.publish so a release commits with its delivery. */
 export type Deliver = (from: string, params: SendParams, origin: Origin) => Promise<SendResult>
@@ -66,8 +66,8 @@ export interface JudgeGateOptions {
   /** an endpoint got a notice */
   wake: (endpoint: string) => void
   /** a status notice to a hold's sender; default core.judgeNotice, then wake */
-  notice?: ((endpoint: string, text: string) => void) | undefined
-  afterRelease?: (notify: () => void) => void
+  notice?: ((endpoint: string, text: string, hold: string) => void) | undefined
+  afterRelease?: (notify: () => void, hold: string) => void
   /** runs fn where the sender's unqualified addresses resolve (default: as it is) */
   within?: (<T>(origin: Origin, fn: () => T) => T) | undefined
   /** the reader of a model's key_file; without one a key_file model judges with the prefilter only */
@@ -161,6 +161,7 @@ export class JudgeGate {
     )
     if (!JudgeGate.hasClaim(o.sql)) o.sql.all("ALTER TABLE judge_holds ADD COLUMN claim TEXT")
     o.sql.all("CREATE INDEX IF NOT EXISTS judge_holds_sender ON judge_holds(from_ep, state)")
+    o.sql.all("CREATE INDEX IF NOT EXISTS judge_holds_state ON judge_holds(state, created_at)")
     o.sql.all(
       `CREATE TABLE IF NOT EXISTS judge_sent (from_ep TEXT NOT NULL, client_id TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL,
        PRIMARY KEY (from_ep, client_id))`,
@@ -447,6 +448,7 @@ export class JudgeGate {
       }
       origin = JSON.parse(row.origin) as Origin
       origin.release = {
+        id,
         resolve: () => this.resolve(row, "released", options.by),
         remember: (delivery) => {
           // Ask receipts are best effort. A contact publish still needs its settled counts.
@@ -475,8 +477,12 @@ export class JudgeGate {
       throw error
     }
     if (redacted) result = { ...result, redacted }
-    if (!remembered) this.rememberDelivered(row.from_ep, params, result)
-    const afterRelease = this.o.afterRelease ?? ((notify) => notifyAfterSend(!!origin.obj?.comment, this.o.log, notify))
+    const afterRelease = (notify: () => void) =>
+      this.o.afterRelease ? this.o.afterRelease(notify, id) : notifyAfterSend(!!origin.obj?.comment, this.o.log, notify)
+    if (!remembered) {
+      if (this.o.afterRelease) afterRelease(() => this.remember(row.from_ep, params, result))
+      else this.rememberDelivered(row.from_ep, params, result)
+    }
     afterRelease(() =>
       this.o.core.auditJudge("judge_override", row.from_ep, id, {
         ...this.storedDetail(row, verdict),
@@ -487,8 +493,9 @@ export class JudgeGate {
     )
     afterRelease(() =>
       this.tell(
-        row.from_ep,
+        row,
         `relay: your message held for review as ${id} was released by your human${redacted ? " with redactions" : ""} and delivered as ${result.id}`,
+        !!this.o.afterRelease,
       ),
     )
     return result
@@ -502,7 +509,7 @@ export class JudgeGate {
     const verdict = JSON.parse(row.verdict) as StoredVerdict
     this.resolve(row, "refused", by)
     this.o.core.auditJudge("judge_override", row.from_ep, id, { ...this.storedDetail(row, verdict), by, action: "refuse", reason })
-    this.tell(row.from_ep, `relay: your message held for review as ${id} was refused by your human: ${reason}`)
+    this.tell(row, `relay: your message held for review as ${id} was refused by your human: ${reason}`)
     return this.view(this.row(id))
   }
 
@@ -521,7 +528,7 @@ export class JudgeGate {
       this.resolve(row, "expired", null)
       this.o.core.auditJudge("judge_expire", row.from_ep, row.id, this.storedDetail(row, verdict))
       const outcome = row.state === "releasing" && row.claim === null ? "with delivery unconfirmed" : "without review and was not delivered"
-      this.tell(row.from_ep, `relay: your message held for review as ${row.id} expired ${outcome}`)
+      this.tell(row, `relay: your message held for review as ${row.id} expired ${outcome}`)
       this.o.expired?.(row.id)
     }
   }
@@ -658,15 +665,15 @@ export class JudgeGate {
     if (!updated) throw new RelayError("not_found", `no held message ${row.id}`)
   }
 
-  private tell(endpoint: string, text: string): void {
+  private tell({ from_ep: endpoint, id }: HoldRow, text: string, reportFailure = false): void {
     try {
-      if (this.o.notice) this.o.notice(endpoint, text)
+      if (this.o.notice) this.o.notice(endpoint, text, id)
       else {
         this.o.core.judgeNotice(endpoint, text)
         this.o.wake(endpoint)
       }
     } catch (error) {
-      if (!(error instanceof RelayError)) throw error
+      if (reportFailure || !(error instanceof RelayError)) throw error
     }
   }
 

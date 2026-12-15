@@ -6209,6 +6209,7 @@ export class RelayCore {
       now - LIMITS.purgeAfterS * 1000,
     )
     this.sql.all(`DELETE FROM idempotency WHERE created_at <= ?`, now - LIMITS.idempotencyS * 1000)
+    for (const [id, entry] of this.unsettledPublishes) if (entry.at <= now - LIMITS.idempotencyS * 1000) this.unsettledPublishes.delete(id)
     this.sql.all(`DELETE FROM obj_grant_receipts WHERE expires_at <= ?`, now)
     for (const job of this.sql.all<{ worker: string; op_id: string }>(
       `SELECT worker, op_id FROM obj_bridge_grants WHERE spend IS NOT NULL AND expires_at <= ?`,
@@ -9209,17 +9210,27 @@ export class RelayCore {
     return { topic: address, muted: params.muted }
   }
 
+  private readonly unsettledPublishes = new Map<string, { at: number; counts: Pick<Published, "reached" | "queued" | "refused"> }>()
+
   /** records a publish's final counts under its client_id, once its hub delivered to contacts, so a repeat answers them */
   settlePublish(from: string, raw: string, result: Published): void {
     const clientId = cleanText(raw, "client_id", 128)
     if (!clientId) return
     const { deliveries: _, contacts: __, ...counts } = result
-    this.sql.all(
-      `UPDATE idempotency SET result = ? WHERE from_ep = ? AND client_id = ?`,
-      JSON.stringify({ ...counts, deliveries: [], duplicate: undefined }),
-      from,
-      clientId,
-    )
+    try {
+      this.sql.all(
+        `UPDATE idempotency SET result = ? WHERE from_ep = ? AND client_id = ? AND json_extract(result, '$.id') = ?`,
+        JSON.stringify({ ...counts, deliveries: [], duplicate: undefined }),
+        from,
+        clientId,
+        result.id,
+      )
+      this.unsettledPublishes.delete(result.id)
+    } catch (error) {
+      const { reached, queued, refused } = result
+      this.unsettledPublishes.set(result.id, { at: this.now(), counts: { reached, queued, refused } })
+      throw error
+    }
   }
 
   /** the ids of the subscribers a publish from `from` would reach now, as a judge sees them */
@@ -9308,10 +9319,19 @@ export class RelayCore {
         if (seen.payload_hash !== payloadHash) throw new RelayError("invalid_params", `client_id ${clientId} was already used for a different message`)
         const stored = JSON.parse(seen.result) as Published & { pending_at?: number; pending_contacts?: number }
         const { pending_at: pendingAt, pending_contacts: waiting, ...result } = stored
-        if (pendingAt !== undefined && pendingAt > now - PUBLISH_SETTLE_MS)
-          throw new RelayError("rate_limited", `the publish under client_id ${clientId} is still reaching subscribers of other accounts`, 1)
+        const settled = this.unsettledPublishes.get(result.id)
+        if (settled) {
+          Object.assign(result, settled.counts)
+          try {
+            this.settlePublish(from, clientId, result)
+          } catch {}
+        } else {
+          if (pendingAt !== undefined && pendingAt > now - PUBLISH_SETTLE_MS)
+            throw new RelayError("rate_limited", `the publish under client_id ${clientId} is still reaching subscribers of other accounts`, 1)
+          result.refused += waiting ?? 0
+        }
         if (origin.release) this.tx(origin.release.resolve)
-        return { ...result, refused: result.refused + (waiting ?? 0), duplicate: true }
+        return { ...result, duplicate: true }
       }
     }
     const { thread, hop } = this.chain(sender, senderTty, undefined, requestedThread, now, [address], { topic: address })
