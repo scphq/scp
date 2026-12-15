@@ -198,17 +198,17 @@ impl Core {
         decision: Option<&[SqlValue]>,
     ) -> Result<Row, RpcError> {
         let id = text(row, "id").ok_or_else(RpcError::internal)?;
-        let unavailable = || {
-            RpcError::new(
-                ErrorCode::Unavailable,
-                "cannot commit a hold with its delivery",
-            )
-        };
-        if crate::store::has_active()
-            || (claim != &SqlValue::Null
-                && self.store.origin() != StorageOrigin::Builtin(Engine::Sqlite))
-        {
+        let unavailable = || RpcError::new(ErrorCode::Unavailable, "cannot claim the hold");
+        if crate::store::has_active() {
             return Err(unavailable());
+        }
+        if claim != &SqlValue::Null && self.store.origin() != StorageOrigin::Builtin(Engine::Sqlite)
+        {
+            return Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "this store cannot commit a release together with its delivery, \
+                 so local hold releases need the built-in SQLite store",
+            ));
         }
         crate::store::transaction(self.store.clone(), async {
             if let Some(decision) = decision {

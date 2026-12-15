@@ -13,6 +13,11 @@ type Inbox = { messages: { from: { address: string }; kind: string; body: { text
 const inbox = async (wire: BrokerWire) => (await wire.request<Inbox>("inbox")).messages;
 const rows = async (wire: BrokerWire) => (await wire.request<{ rows: { event: string }[] }>("log", { judge: true })).rows;
 
+async function expectReleaseUnavailable(human: BrokerWire, id: string) {
+  expect(await refusal(human.request("hold_release", { id }))).toBe("unavailable");
+  expect(await human.request("hold_show", { id })).toMatchObject({ state: "held", body: suspect });
+}
+
 async function restartWith(broker: BrokerFixture, seed: (db: Database) => void) {
   await broker.closeWires();
   await broker.target.stop();
@@ -57,6 +62,15 @@ brokerSuite("broker judge and hold review", (start) => {
       ] as const)
         expect(await refusal(wire.request(method, params))).toBe("unauthorized");
     }
+    if (broker.target.name === "rust-turso") {
+      await expectReleaseUnavailable(human, id);
+      expect(await inbox(b)).toEqual([]);
+      expect(await inbox(a)).toEqual([]);
+      const audit = await rows(human);
+      expect(audit.map((row) => row.event)).toEqual(["judge_hold"]);
+      expect(JSON.stringify(audit)).not.toContain(suspect);
+      return;
+    }
     const released = await human.request<Sent>("hold_release", { id });
     expect(released.deliveries.map((delivery) => delivery.address)).toEqual(["local/b"]);
     expect((await inbox(b)).map((message) => [message.from.address, message.body.text])).toEqual([["local/a", suspect]]);
@@ -78,6 +92,22 @@ brokerSuite("broker judge and hold review", (start) => {
     const b = await broker.agent("b");
     const send = { to: "b", body: suspect, client_id: "release" };
     const id = (await a.request<Sent>("send", send)).held!.hold_id;
+    const checkRollback = (db: Database) => {
+      expect(db.query("SELECT id FROM messages WHERE body = ?").all(suspect)).toEqual([]);
+      expect(db.query("SELECT client_id FROM idempotency WHERE from_ep = ?").all(a.id)).toEqual([]);
+    };
+    if (broker.target.name === "rust-turso") {
+      await expectReleaseUnavailable(await broker.human(), id);
+      await restartWith(broker, checkRollback);
+      await expectReleaseUnavailable(await broker.human(), id);
+      const sender = await broker.wire();
+      const recipient = await broker.wire();
+      await sender.hello({ resume: a.hello.token });
+      await recipient.hello({ resume: b.hello.token });
+      expect(await sender.request("send", send)).toMatchObject({ id, held: { hold_id: id }, deliveries: [] });
+      expect(await inbox(recipient)).toEqual([]);
+      return;
+    }
     await restartWith(broker, (db) => {
       db.exec("CREATE TRIGGER reject_release BEFORE UPDATE ON judge_holds WHEN NEW.state = 'released' BEGIN SELECT RAISE(ABORT, 'no decision'); END");
     });
@@ -85,8 +115,7 @@ brokerSuite("broker judge and hold review", (start) => {
     expect((await reviewer.call("hold_release", { id })).error).toBeDefined();
     expect(await reviewer.request("hold_show", { id })).toMatchObject({ state: "held", body: suspect });
     await restartWith(broker, (db) => {
-      expect(db.query("SELECT id FROM messages WHERE body = ?").all(suspect)).toEqual([]);
-      expect(db.query("SELECT client_id FROM idempotency WHERE from_ep = ?").all(a.id)).toEqual([]);
+      checkRollback(db);
       db.exec("DROP TRIGGER reject_release");
     });
     const released = await (await broker.human()).request<Sent>("hold_release", { id });
@@ -212,7 +241,7 @@ brokerSuite("broker judge and hold review", (start) => {
     const id = (await a.request<Sent>("send", { to: "b", body: suspect })).held!.hold_id;
     await b.request("rules_set", { in: [] });
     const human = await broker.human();
-    expect(await refusal(human.request("hold_release", { id }))).toBe("not_found");
+    expect(await refusal(human.request("hold_release", { id }))).toBe(broker.target.name === "rust-turso" ? "unavailable" : "not_found");
     expect(await human.request("hold_show", { id })).toMatchObject({ state: "held", body: suspect });
     expect(await inbox(b)).toEqual([]);
   });
