@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use scp_core::protocol::{BROKER_STOPPING, CLI_NAME, ErrorCode, LIMITS};
-use scp_objectives::engine::{AskSent, OBJ_MUTATING, check_unserved_reviews};
+use scp_objectives::engine::query::query_has_review_filter;
+use scp_objectives::engine::{AskSent, OBJ_MUTATING};
 use scp_objectives::types::ObjCaller;
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
@@ -540,6 +541,10 @@ pub(super) fn call_home<'a>(
                 let name = op
                     .get("method")
                     .map_or_else(|| "undefined".to_owned(), scp_objectives::engine::js_string);
+                if name == "obj_batch" {
+                    homes.push(None);
+                    continue;
+                }
                 let mut inner = op
                     .get("params")
                     .and_then(Value::as_object)
@@ -584,13 +589,8 @@ pub(super) fn call_home<'a>(
                     "a batch is on this machine's spaces or on the org's, not both",
                 ));
             }
-            return Ok(if homes.contains(&Some(Home::Org)) {
-                Some(Home::Org)
-            } else if homes.contains(&Some(Home::Local)) {
-                Some(Home::Local)
-            } else {
-                None
-            });
+            let fallback = home.map(|h| if h == "org" { Home::Org } else { Home::Local });
+            return Ok(homes.into_iter().flatten().next().or(fallback));
         }
         let mut homes = Vec::new();
         for value in call_refs(method, params) {
@@ -633,6 +633,89 @@ async fn verify_launcher(
     Ok(())
 }
 
+fn has_review_filter(filter: Option<&Value>) -> Result<bool, RpcError> {
+    let Some(filter) = filter else {
+        return Ok(false);
+    };
+    if let Some(text) = filter.as_str() {
+        return query_has_review_filter(text).map_err(rpc);
+    }
+    let mut pending = vec![filter];
+    while let Some(node) = pending.pop() {
+        if node.get("and").is_some() || node.get("or").is_some() {
+            let children = node
+                .get("and")
+                .filter(|v| !v.is_null())
+                .or_else(|| node.get("or"));
+            if let Some(Value::Array(children)) = children {
+                pending.extend(children);
+            }
+        } else if let Some(child) = node.get("not") {
+            pending.push(child);
+        } else if matches!(node["field"].as_str(), Some("review" | "reviewer")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_legacy_input(method: &str, params: &Map<String, Value>) -> Result<(), RpcError> {
+    if matches!(
+        method,
+        "obj_reviews" | "obj_review_request" | "obj_review_decide"
+    ) {
+        return Err(RpcError::new(
+            ErrorCode::MethodNotFound,
+            format!("the hub does not serve {method}"),
+        ));
+    }
+    let settings = match method {
+        "obj_space_create" => params.get("settings"),
+        "obj_space_update" => params.get("set").and_then(|set| set.get("settings")),
+        _ => None,
+    };
+    let filter = method == "obj_items"
+        || (method == "obj_put" && params.get("type").and_then(Value::as_str) == Some("view"));
+    if params.contains_key("reviews")
+        || settings.is_some_and(|s| s.get("review").is_some())
+        || (filter && has_review_filter(params.get("filter"))?)
+    {
+        return Err(RpcError::invalid_params(
+            "the hub does not support review options",
+        ));
+    }
+    Ok(())
+}
+
+fn check_legacy_hub(method: &str, params: &Map<String, Value>) -> Result<(), RpcError> {
+    check_legacy_input(method, params)?;
+    if method == "obj_batch"
+        && let Some(Value::Array(ops)) = params.get("ops")
+    {
+        let empty = Map::new();
+        for (i, op) in ops.iter().enumerate() {
+            let Some(name) = op["method"].as_str() else {
+                continue;
+            };
+            let result = if name == "obj_batch" {
+                Err(RpcError::invalid_params(
+                    "a batch cannot contain another batch",
+                ))
+            } else {
+                check_legacy_input(name, op["params"].as_object().unwrap_or(&empty))
+            };
+            if let Err(mut error) = result {
+                error.message = format!("op {i}: {}", error.message);
+                if let Some(data) = error.data.as_mut() {
+                    data.extra.insert("op".into(), json!(i));
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// an `obj_*` call on the org's spaces, sent to the hub as the connection's endpoint once the core is released
 async fn forward(
     shared: &SharedCore,
@@ -649,7 +732,10 @@ async fn forward(
             ),
         ));
     };
-    if !bridge.objectives() {
+    let route = bridge
+        .objective_route()
+        .ok_or_else(|| bridge.unavailable())?;
+    if !route.objectives {
         return Err(RpcError::new(
             ErrorCode::Unavailable,
             "the hub does not serve objectives; local spaces are local/<space>",
@@ -670,7 +756,9 @@ async fn forward(
             ),
         ));
     }
-    check_unserved_reviews(method, params).map_err(rpc)?;
+    if !route.reviews {
+        check_legacy_hub(method, params)?;
+    }
     let handle = if text(&sender, "kind") == Some("human") {
         ""
     } else {
@@ -689,7 +777,6 @@ async fn forward(
     let launch = launcher(&guard, method, params).cloned();
     let ready = method == "obj_chat_state" && request["params"]["state"] == "ready";
     let check = ready || method == "obj_chat_reply";
-    let generation = bridge.sync_generation();
     if let Some(key) = &launch {
         verify_launcher(&guard, key, conn, &from).await?;
         if method == "obj_chat_reply" && guard.live_chat(key)?.endpoint_id.is_none() {
@@ -702,9 +789,18 @@ async fn forward(
     }
     let Some(key) = launch else {
         bridge.outbox_flushed().await?;
-        return bridge.obj_forward(request).await;
+        if bridge.objective_route() != Some(route) {
+            return Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "the objectives link changed",
+            ));
+        }
+        return bridge.obj_forward_on(request, Some(route.generation)).await;
     };
-    let generation = generation.ok_or_else(chat_sync::unavailable)?;
+    let generation = route.generation;
+    if !bridge.sync_link(generation) {
+        return Err(chat_sync::unavailable());
+    }
     let state = if check {
         Some(bridge.check_chat(shared, generation, &key).await?)
     } else {
@@ -717,7 +813,10 @@ async fn forward(
     {
         let core = shared.lock().await;
         verify_launcher(&core, &key, conn, &from).await?;
-        if !key.owns(&core) || !bridge.sync_link(generation) {
+        if !key.owns(&core)
+            || !bridge.sync_link(generation)
+            || bridge.objective_route() != Some(route)
+        {
             return Err(chat_sync::unavailable());
         }
         if state == Some(ChatState::Starting)
@@ -1312,7 +1411,6 @@ pub(super) async fn provider_call(
     local: Map<String, Value>,
     wait: f64,
 ) -> Result<Value, RpcError> {
-    check_unserved_reviews(method, &local).map_err(rpc)?;
     external.principals_fresh(shared).await?;
     let key = params
         .get("client_id")

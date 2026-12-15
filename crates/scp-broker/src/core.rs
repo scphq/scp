@@ -136,7 +136,16 @@ impl Core {
             .iter()
             .map(|c| (*c).to_owned())
             .collect();
-        capabilities.extend(self.obj.capabilities());
+        let parts = self.obj.capabilities();
+        let org_reviews = !parts.is_empty()
+            && self
+                .bridge()
+                .and_then(|bridge| bridge.objective_route())
+                .is_some_and(|route| route.reviews);
+        capabilities.extend(parts);
+        if org_reviews {
+            capabilities.push("objectives.reviews.org".into());
+        }
         let mut limits = serde_json::to_value(&self.limits).unwrap_or_else(|_| json!({}));
         if let Some(limits) = limits.as_object_mut() {
             limits.extend(self.obj.limits());

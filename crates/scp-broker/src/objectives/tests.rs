@@ -3142,14 +3142,45 @@ async fn review_native_guards_check_legacy_statements_and_batch_rollback() {
     assert_eq!(integer(&rows[1], "version"), Some(2));
 }
 
-async fn review_hub(core: &mut Core, calls: Shared<Vec<String>>) -> Arc<crate::bridge::Bridge> {
+const REVIEW_ENGINES: &[Engine] = &[
+    Engine::Sqlite,
+    #[cfg(feature = "turso")]
+    Engine::Turso,
+];
+
+struct ReviewHub {
+    client: ReviewClient,
+    bridge: Arc<crate::bridge::Bridge>,
+    calls: Shared<Vec<String>>,
+    socket: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ReviewHub {
+    fn drop(&mut self) {
+        self.bridge.stop();
+        self.socket.abort();
+    }
+}
+
+fn review_hello() -> Value {
+    json!({"capabilities":["objectives","objectives.wake","objectives.reviews"]})
+}
+
+async fn review_hub(engine: Engine, mut hello: Value) -> ReviewHub {
     use crate::bridge::{Bridge, BridgeConfig};
     use futures_util::{SinkExt, StreamExt};
+    use std::time::Duration;
     use tokio_tungstenite::tungstenite::Message;
 
+    let (_dir, mut core) = core_with(engine).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
+    hello["account"] = json!("org");
+    hello["others"] = json!([]);
+    hello["endpoints"] = json!([]);
+    let calls = Shared::<Vec<String>>::default();
+    let traffic = calls.clone();
+    let socket = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
         while let Some(Ok(frame)) = ws.next().await {
@@ -3161,14 +3192,14 @@ async fn review_hub(core: &mut Core, calls: Shared<Vec<String>>) -> Arc<crate::b
                 continue;
             }
             let result = match request["method"].as_str() {
-                Some("hello") => json!({
-                    "account":"org","others":[],"endpoints":[],
-                    "capabilities":["objectives","objectives.wake","objectives.reviews"]
-                }),
+                Some("hello") => hello.clone(),
                 Some("obj_forward") => {
-                    let method = request["params"]["method"].as_str().unwrap();
-                    super::locked(&calls).push(method.to_owned());
-                    json!({"served":"org"})
+                    let forward = &request["params"];
+                    assert_eq!(forward["from"], "");
+                    assert_eq!(forward["tty"], true);
+                    let method = forward["method"].as_str().unwrap();
+                    super::locked(&traffic).push(method.to_owned());
+                    json!({"served":"org","params":forward["params"]})
                 }
                 _ => json!({}),
             };
@@ -3176,93 +3207,10 @@ async fn review_hub(core: &mut Core, calls: Shared<Vec<String>>) -> Arc<crate::b
             ws.send(Message::text(reply.to_string())).await.unwrap();
         }
     });
-    Bridge::attach(
+    let bridge = Bridge::attach(
         BridgeConfig::new(&url, "desk", Some("fixture".into())),
-        core,
-    )
-}
-
-async fn check_review_route(client: &ReviewClient, home: &str, traffic: &Shared<Vec<String>>) {
-    let call = async |method: &str, mut args: Value| {
-        args["home"] = json!(home);
-        client.call(method, args).await
-    };
-    for method in ["obj_reviews", "obj_review_request", "obj_review_decide"] {
-        let err = call(method, json!({"item":"ALP-1"})).await.unwrap_err();
-        assert_eq!(super::code_of(&err), ErrorCode::MethodNotFound);
-    }
-    let space = format!("{home}/alpha");
-    let err = client
-        .call("obj_items", json!({"space":space,"reviews":false}))
-        .await
-        .unwrap_err();
-    assert_eq!(super::code_of(&err), ErrorCode::InvalidParams);
-    let err = call(
-        "obj_batch",
-        json!({"ops":[{"method":"obj_review_decide","params":{"item":"ALP-1"}}]}),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(super::code_of(&err), ErrorCode::MethodNotFound);
-    let tree = json!({"and":[{"not":{"or":[{"field":"reviewer","op":"null"}]}}]});
-    for (method, args) in [
-        ("obj_get", json!({"reviews":false})),
-        ("obj_space_create", json!({"settings":{"review":null}})),
-        (
-            "obj_space_update",
-            json!({"set":{"settings":{"review":{}}}}),
-        ),
-        ("obj_items", json!({"filter":"-review:approved,dismissed"})),
-        ("obj_items", json!({"filter":tree})),
-        ("obj_put", json!({"type":"view","filter":"has:reviewer"})),
-        ("obj_put", json!({"type":"view","filter":tree})),
-        (
-            "obj_batch",
-            json!({"ops":[
-                {"method":"obj_space_create","params":{"slug":"alpha","key":"ALP"}},
-                {"method":"obj_space_update","params":{"space":"$0","set":{"settings":"$0.settings"}}}
-            ]}),
-        ),
-        (
-            "obj_batch",
-            json!({"ops":[{"method":"obj_batch","params":{"ops":[
-                {"method":"obj_get","params":{"reviews":true}}
-            ]}}]}),
-        ),
-    ] {
-        let err = call(method, args).await.unwrap_err();
-        assert_eq!(super::code_of(&err), ErrorCode::InvalidParams, "{method}");
-    }
-    assert!(super::locked(traffic).is_empty());
-
-    for (method, args) in [
-        (
-            "obj_batch",
-            json!({"ops":[
-                {"method":"obj_create","params":{"space":space,"title":"review:approved","kind":"issue","body":"reviews"}},
-                {"method":"obj_update","params":{"item":"$0","set":{"state":"done"}}}
-            ]}),
-        ),
-        (
-            "obj_put",
-            json!({"space":space,"type":"view","name":"reviews","filter":"\"review:approved\""}),
-        ),
-        (
-            "obj_items",
-            json!({"space":space,"q":"review:approved","view":"viw_saved"}),
-        ),
-    ] {
-        assert_eq!(call(method, args).await.unwrap()["served"], home);
-    }
-}
-
-#[tokio::test]
-async fn review_inputs_never_reach_a_capable_hub_or_http_provider() {
-    use std::time::Duration;
-
-    let (_dir, mut core) = core().await;
-    let hub = Shared::default();
-    let bridge = review_hub(&mut core, hub.clone()).await;
+        &mut core,
+    );
     let client = ReviewClient::new(core).await;
     bridge.spawn(client.shared.clone());
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -3273,59 +3221,323 @@ async fn review_inputs_never_reach_a_capable_hub_or_http_provider() {
     })
     .await
     .expect("hub handshake");
-    assert!(bridge.objectives());
-    let hello = client.shared.lock().await.hello_result(Value::Null, None);
-    assert!(
-        !hello["capabilities"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c == "objectives.reviews.org")
-    );
-    let provider = Shared::default();
-    let external = super::external::review_provider(provider.clone()).await;
-    {
-        let mut core = client.shared.lock().await;
-        core.obj.external = Some(external);
-        no_review_offer(&core);
-        assert!(
-            core.obj
-                .capabilities()
-                .iter()
-                .any(|c| c == "objectives.wake")
-        );
+    ReviewHub {
+        client,
+        bridge,
+        calls,
+        socket,
     }
-    let err = client.call("obj_forward", json!({})).await.unwrap_err();
-    assert_eq!(super::code_of(&err), ErrorCode::Unauthorized);
-    let observer = {
-        let mut core = client.shared.lock().await;
-        let observer = core.state.connect();
-        core.state
-            .bind(observer, None, crate::state::Mode::Observer);
-        observer
-    };
-    let err = client
-        .call_as(observer, "obj_review_request", json!({"home":"org"}))
+}
+
+async fn review_parts(client: &ReviewClient) -> Vec<Value> {
+    let hello = client.shared.lock().await.hello_result(Value::Null, None);
+    hello["capabilities"].as_array().unwrap().clone()
+}
+
+async fn offers_org_reviews(client: &ReviewClient) -> bool {
+    review_parts(client)
         .await
-        .unwrap_err();
-    assert_eq!(super::code_of(&err), ErrorCode::Unauthorized);
-    check_review_route(&client, "org", &hub).await;
-    assert!(super::locked(&provider).is_empty());
-    check_review_route(&client, "local", &provider).await;
-    let watch = client.call("obj_watch", json!({})).await.unwrap();
-    assert_eq!(watch["watching"], json!(["local/alpha"]));
-    assert_eq!(
-        *super::locked(&provider),
-        [
-            "/principals",
+        .contains(&json!("objectives.reviews.org"))
+}
+
+fn review_inputs() -> Vec<(&'static str, Value)> {
+    let tree = json!({"and":[{"not":{"or":[{"field":"reviewer","op":"null"}]}}]});
+    vec![
+        ("obj_reviews", json!({"item":"ALP-1","limit":2})),
+        (
+            "obj_review_request",
+            json!({"item":"ALP-1","reviewer":"mb_peer","if_version":3,"if_material":"hash",
+                   "if_review":null,"request_note":"check this","client_id":"request"}),
+        ),
+        (
+            "obj_review_decide",
+            json!({"item":"ALP-1","review":"rev_1","decision":"approved",
+                   "comment":"checked","client_id":"decision"}),
+        ),
+        ("obj_get", json!({"reviews":false})),
+        ("obj_items", json!({"reviews":true})),
+        ("obj_context", json!({"reviews":null})),
+        ("obj_space_create", json!({"settings":{"review":null}})),
+        (
+            "obj_space_create",
+            json!({"settings":{"review":{"mode":"required","reviewer":"human"}}}),
+        ),
+        (
+            "obj_space_update",
+            json!({"set":{"settings":{"review":{"mode":"none"}}}}),
+        ),
+        ("obj_items", json!({"filter":"-review:approved,dismissed"})),
+        ("obj_items", json!({"filter":"review:pending"})),
+        ("obj_items", json!({"filter":tree})),
+        ("obj_items", json!({"filter":{"field":"review"}})),
+        ("obj_put", json!({"type":"view","filter":"has:reviewer"})),
+        ("obj_put", json!({"type":"view","filter":tree})),
+    ]
+}
+
+fn review_controls(home: &str) -> Vec<(&'static str, Value)> {
+    let space = format!("{home}/alpha");
+    vec![
+        (
             "obj_batch",
+            json!({"ops":[
+                {"method":"obj_create","params":{
+                    "space":space,"title":"review:approved","kind":"issue","body":"reviews"
+                }},
+                {"method":"obj_update","params":{"item":"$0","set":{"state":"done"}}}
+            ]}),
+        ),
+        (
+            "obj_batch",
+            json!({"ops":[
+                {"method":"obj_space_create","params":{"slug":"alpha","key":"ALP"}},
+                {"method":"obj_space_update","params":{
+                    "space":"$0","set":{"settings":"$0.settings"}
+                }}
+            ]}),
+        ),
+        (
             "obj_put",
+            json!({"space":space,"type":"view","name":"reviews","filter":"\"review:approved\""}),
+        ),
+        (
             "obj_items",
-            "obj_spaces"
-        ]
-    );
-    assert_eq!(*super::locked(&hub), ["obj_batch", "obj_put", "obj_items"]);
-    bridge.stop();
+            json!({"space":space,"q":"review:approved","view":"viw_saved"}),
+        ),
+        ("obj_put", json!({"type":"link","filter":"review:approved"})),
+        ("obj_get", json!({"settings":{"review":null}})),
+        ("obj_space_update", json!({"settings":{"review":null}})),
+        ("obj_items", json!({"filter":{"field":"$0.name"}})),
+    ]
+}
+
+async fn check_forwarded(
+    client: &ReviewClient,
+    home: &str,
+    inputs: Vec<(&'static str, Value)>,
+) -> Vec<&'static str> {
+    let mut methods = Vec::new();
+    for (method, args) in inputs {
+        let mut routed = args.clone();
+        routed["home"] = json!(home);
+        let result = client.ok(method, routed).await;
+        assert_eq!(result["served"], home, "{method}");
+        assert_eq!(result["params"], args, "{method}");
+        methods.push(method);
+    }
+    methods
+}
+
+async fn forward_reviews(client: &ReviewClient, home: &str) -> Vec<&'static str> {
+    let mut inputs = review_inputs();
+    inputs.push((
+        "obj_batch",
+        json!({"ops":[
+            {"method":"obj_review_request","params":{"item":"ALP-1","if_review":null}},
+            {"method":"obj_review_decide","params":{
+                "item":"ALP-1","review":"$0.id","decision":"approved"
+            }}
+        ]}),
+    ));
+    inputs.extend(review_controls(home));
+    check_forwarded(client, home, inputs).await
+}
+
+#[tokio::test]
+async fn a_capable_hub_receives_review_calls_and_options_unchanged() {
+    for &engine in REVIEW_ENGINES {
+        let hub = review_hub(engine, review_hello()).await;
+        let client = &hub.client;
+        assert!(hub.bridge.objectives());
+        assert!(offers_org_reviews(client).await);
+        let err = client.call("obj_forward", json!({})).await.unwrap_err();
+        assert_eq!(super::code_of(&err), ErrorCode::Unauthorized);
+        let observer = {
+            let mut core = client.shared.lock().await;
+            let observer = core.state.connect();
+            core.state.bind(observer, None, Mode::Observer);
+            observer
+        };
+        let err = client
+            .call_as(observer, "obj_review_request", json!({"home":"org"}))
+            .await
+            .unwrap_err();
+        assert_eq!(super::code_of(&err), ErrorCode::Unauthorized);
+        let methods = forward_reviews(client, "org").await;
+        assert_eq!(*super::locked(&hub.calls), methods);
+        let provider = Shared::default();
+        let external = super::external::review_provider(provider.clone(), true).await;
+        client.shared.lock().await.obj.external = Some(external);
+        let history = client
+            .ok("obj_reviews", json!({"item":"org/alpha/ALP-1"}))
+            .await;
+        assert_eq!(history["served"], "org");
+        assert!(super::locked(&provider).is_empty());
+    }
+}
+
+async fn check_hub_refusal(
+    client: &ReviewClient,
+    method: &str,
+    mut args: Value,
+    code: ErrorCode,
+    message: &str,
+    op: Option<usize>,
+) {
+    args["home"] = json!("org");
+    let error = client.call(method, args).await.expect_err(method);
+    let number = match code {
+        ErrorCode::MethodNotFound => -32601,
+        ErrorCode::InvalidParams => -32602,
+        _ => -32000,
+    };
+    assert_eq!(error.code, number, "{method}");
+    let data = error.data.unwrap();
+    assert_eq!(data.code, code, "{method}");
+    let expected = match op {
+        Some(i) => format!("op {i}: {message}"),
+        None => message.to_owned(),
+    };
+    assert_eq!(error.message, expected, "{method}");
+    let detail = op.map_or_else(|| json!({}), |i| json!({"op":i}));
+    assert_eq!(Value::Object(data.extra), detail, "{method}");
+}
+
+#[tokio::test]
+async fn a_legacy_hub_gets_no_review_inputs_and_refusals_name_the_first_batch_op() {
+    for &engine in REVIEW_ENGINES {
+        let hub = review_hub(engine, json!({"capabilities":["objectives"]})).await;
+        let client = &hub.client;
+        assert!(!offers_org_reviews(client).await);
+        for (method, args) in review_inputs() {
+            let (code, message) = if method.starts_with("obj_review") {
+                (
+                    ErrorCode::MethodNotFound,
+                    format!("the hub does not serve {method}"),
+                )
+            } else {
+                (
+                    ErrorCode::InvalidParams,
+                    "the hub does not support review options".to_owned(),
+                )
+            };
+            let batch = json!({"ops":[
+                {"method":"obj_create","params":{"space":"alpha","title":"one"}},
+                {"method":method,"params":args},
+                {"method":"obj_reviews","params":{"item":"$0"}}
+            ]});
+            check_hub_refusal(client, method, args, code, &message, None).await;
+            check_hub_refusal(client, "obj_batch", batch, code, &message, Some(1)).await;
+        }
+        check_hub_refusal(
+            client,
+            "obj_batch",
+            json!({"ops":[{"method":"obj_update"},{"method":"obj_batch","params":{"ops":[]}}]}),
+            ErrorCode::InvalidParams,
+            "a batch cannot contain another batch",
+            Some(1),
+        )
+        .await;
+        assert!(super::locked(&hub.calls).is_empty());
+        let methods = check_forwarded(client, "org", review_controls("org")).await;
+        assert_eq!(*super::locked(&hub.calls), methods);
+    }
+}
+
+#[tokio::test]
+async fn hub_review_requires_all_three_parts_and_a_valid_v1_binding() {
+    let mut malformed = review_hello();
+    malformed["grant_maps"] = json!({"version":1,"binding":"bad"});
+    for hello in [
+        json!({"capabilities":["objectives","objectives.reviews"]}),
+        json!({"capabilities":["objectives","objectives.wake"]}),
+        malformed,
+    ] {
+        let hub = review_hub(Engine::Sqlite, hello).await;
+        assert!(!offers_org_reviews(&hub.client).await);
+        check_hub_refusal(
+            &hub.client,
+            "obj_reviews",
+            json!({}),
+            ErrorCode::MethodNotFound,
+            "the hub does not serve obj_reviews",
+            None,
+        )
+        .await;
+        assert!(super::locked(&hub.calls).is_empty());
+    }
+    let parts = json!({"capabilities":["objectives.wake","objectives.reviews"]});
+    let hub = review_hub(Engine::Sqlite, parts).await;
+    assert!(!offers_org_reviews(&hub.client).await);
+    check_hub_refusal(
+        &hub.client,
+        "obj_reviews",
+        json!({}),
+        ErrorCode::Unavailable,
+        "the hub does not serve objectives; local spaces are local/<space>",
+        None,
+    )
+    .await;
+    assert!(super::locked(&hub.calls).is_empty());
+}
+
+#[tokio::test]
+async fn disconnect_drops_the_hub_parts_and_org_review_offer() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    for &engine in REVIEW_ENGINES {
+        let mut hello = review_hello();
+        hello["grant_maps"] = json!({"version":1.0,"binding":format!("b_{:032x}", 1)});
+        let hub = review_hub(engine, hello).await;
+        let served = hub.client.shared.lock().await.obj.served.clone();
+        served.store(false, Ordering::SeqCst);
+        assert!(!offers_org_reviews(&hub.client).await);
+        served.store(true, Ordering::SeqCst);
+        assert!(offers_org_reviews(&hub.client).await);
+        hub.socket.abort();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while hub.bridge.connected() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("hub disconnected");
+        assert!(!hub.bridge.objectives());
+        assert!(!offers_org_reviews(&hub.client).await);
+        let error = hub
+            .client
+            .call("obj_reviews", json!({"home":"org"}))
+            .await
+            .unwrap_err();
+        assert_eq!(super::code_of(&error), ErrorCode::Unavailable);
+        assert!(error.message.starts_with("the hub is not connected"));
+        assert_eq!(error.data.unwrap().extra["retry_after"], 5);
+    }
+}
+
+#[tokio::test]
+async fn the_http_provider_owns_review_calls_but_never_supplies_the_org_offer() {
+    for &engine in REVIEW_ENGINES {
+        for reviews in [true, false] {
+            let (_dir, mut core) = core_with(engine).await;
+            let calls = Shared::default();
+            let external = super::external::review_provider(calls.clone(), reviews).await;
+            core.obj.external = Some(external);
+            assert!(!core.obj.local_review_writer());
+            let client = ReviewClient::new(core).await;
+            let parts = review_parts(&client).await;
+            assert!(parts.contains(&json!("objectives.wake")));
+            assert_eq!(parts.contains(&json!("objectives.reviews")), reviews);
+            assert!(!parts.contains(&json!("objectives.reviews.org")));
+            let mut expected = vec!["/principals"];
+            expected.extend(forward_reviews(&client, "local").await);
+            let watch = client.ok("obj_watch", json!({})).await;
+            assert_eq!(watch["watching"], json!(["local/alpha"]));
+            expected.push("obj_spaces");
+            assert_eq!(*super::locked(&calls), expected);
+        }
+    }
 }
 
 async fn watched_items(

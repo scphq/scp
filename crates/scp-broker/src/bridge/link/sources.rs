@@ -15,7 +15,7 @@ pub(super) fn grant_binding(hello: &Value) -> Option<String> {
     let maps = &hello["grant_maps"];
     let binding = maps["binding"].as_str()?;
     let id = binding.strip_prefix("b_")?;
-    (maps["version"] == 1
+    (maps["version"].as_f64() == Some(1.0)
         && id.len() == 32
         && id
             .bytes()
