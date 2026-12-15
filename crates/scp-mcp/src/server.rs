@@ -989,8 +989,7 @@ impl Shim {
                 } else {
                     Value::Null
                 };
-                let lines =
-                    receipt_lines_with_notes(&receipts, list_of(get(&listed, "endpoints")));
+                let lines = receipt_lines_with_notes(&receipts, list_of(get(&listed, "endpoints")));
                 let mut all = vec![format!("{}:", js(get(&receipts, "id")))];
                 if lines.is_empty() {
                     all.push("no deliveries of it are kept any more".into());

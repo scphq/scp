@@ -1194,7 +1194,9 @@ impl Core {
                         .get(&pid)
                         .into_iter()
                         .flatten()
-                        .all(|(key, holder)| pair.includes(holder) || !plausible_start(key, Some(o)))
+                        .all(|(key, holder)| {
+                            pair.includes(holder) || !plausible_start(key, Some(o))
+                        })
                 {
                     if tree.is_none() {
                         tree = Some(self.session_tree(world).await?);
@@ -1341,7 +1343,8 @@ mod tests {
                 Some("no_push")
             );
             assert_eq!(
-                core.delivery_note(&worker, now + 60_000, true, false).await?,
+                core.delivery_note(&worker, now + 60_000, true, false)
+                    .await?,
                 Some("no_push")
             );
             core.store

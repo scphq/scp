@@ -972,7 +972,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             delivery_lines(listed.items().iter(), Some(snapshot.items())),
-            ["  local/one: unread mail, no push and no hook for over an hour: check this session; restarting its MCP server restores push"]
+            [
+                "  local/one: unread mail, no push and no hook for over an hour: check this session; restarting its MCP server restores push"
+            ]
         );
     }
 

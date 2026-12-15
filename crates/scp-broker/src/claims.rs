@@ -1600,7 +1600,10 @@ impl Core {
         let owning_hook = transient
             && !foreign_hook
             && accepted_process.is_none_or(|p| {
-                fields.process.as_deref().is_some_and(|s| same_harness(p, s))
+                fields
+                    .process
+                    .as_deref()
+                    .is_some_and(|s| same_harness(p, s))
             });
         let restore = if replace { ",handle = ?" } else { "" };
         let query = format!(

@@ -1444,7 +1444,14 @@ pub(crate) fn possible_split(
             || [text(row, "harness_session"), text(row, "surface")]
                 .into_iter()
                 .flatten()
-                .chain(surfaces.ids.get(id).into_iter().flatten().map(String::as_str))
+                .chain(
+                    surfaces
+                        .ids
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .map(String::as_str),
+                )
                 .any(|s| !crate::claims::harness_session(s))
         {
             return None;

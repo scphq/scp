@@ -556,7 +556,10 @@ fn status<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
             && let Some(rows) = listed.get("endpoints")
             && let Some(seen) = snapshot.get("endpoints")
         {
-            print(view::delivery_lines(rows.items().iter(), Some(seen.items())));
+            print(view::delivery_lines(
+                rows.items().iter(),
+                Some(seen.items()),
+            ));
         }
         let shown = flags.on("activity") && length(snapshot.get("activity"))? > 0;
         if shown {
