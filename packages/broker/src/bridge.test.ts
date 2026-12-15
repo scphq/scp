@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite"
-import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test"
+import { afterEach, describe, expect, jest, setDefaultTimeout, spyOn, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { createConnection } from "node:net"
@@ -172,6 +172,8 @@ async function freshParts(broker: Broker, hello: Hello = { observe: true }) {
 
 async function reviewLink(
   options: {
+    now?: () => number
+    logs?: string[]
     hold?: string[]
     hello?: Record<string, unknown>
     provider?: ObjectivesProvider | undefined
@@ -237,7 +239,8 @@ async function reviewLink(
       dir,
       policyPath: join(dir, "policy"),
       idleMs: 0,
-      log: () => {},
+      now: options.now,
+      log: (line) => options.logs?.push(line),
       user: options.user ?? "here",
       objectivesProvider: options.provider,
       bridge: options.standalone
@@ -339,6 +342,120 @@ async function legacyHuman(broker: Broker) {
   expect((await raw("hello", { protocol: PROTOCOL, human: true, tty: true })).error).toBeUndefined()
   return raw
 }
+
+describe("hub retry later", () => {
+  async function close(f: Awaited<ReturnType<typeof reviewLink>>, code: number, reason = "") {
+    const socket = f.socket()
+    const closed = new Promise<void>((resolve) => socket.addEventListener("close", () => resolve(), { once: true }))
+    f.fake.sockets("team")[0]!.close(code, reason)
+    await closed
+    return socket
+  }
+
+  function clock(random: number) {
+    const rng = spyOn(Math, "random").mockReturnValue(random)
+    jest.useFakeTimers()
+    cleanups.push(() => {
+      rng.mockRestore()
+      jest.useRealTimers()
+    })
+  }
+
+  for (const random of [0, 1]) {
+    test(`1013 after a successful link waits ${30 + 30 * random}s and logs once`, async () => {
+      const logs: string[] = []
+      const f = await reviewLink({ logs })
+      clock(random)
+      const socket = await close(f, 1013, random ? "retry in 900" : "")
+      const seconds = 30 + 30 * random
+      jest.advanceTimersByTime(seconds * 1000 - 1)
+      await Promise.resolve()
+      expect(f.socket()).toBe(socket)
+      expect(f.bridge.status()).toMatchObject({ state: "connecting", last_error: expect.stringContaining(`(1013), next attempt in ${seconds}s`) })
+      expect(logs.filter((line) => line.includes("retry later"))).toHaveLength(1)
+      jest.advanceTimersByTime(1)
+      await Promise.resolve()
+      expect(f.socket()).not.toBe(socket)
+      jest.useRealTimers()
+      await f.linked()
+    })
+  }
+
+  test("1013 honors the longest remaining hint only on its socket and relink cancels the wait", async () => {
+    let now = Date.now()
+    const f = await reviewLink({ now: () => now })
+    const refuse = async (code: string, retry_after: unknown) => {
+      f.control.error = { code, retry_after }
+      await expect(f.bridge.objForward!(f.broker.core.humanId(), "obj_reviews", { item: "W-1" })).rejects.toMatchObject({ code })
+    }
+    await refuse("unavailable", 900)
+    now += 901_000
+    await refuse("rate_limited", 120)
+    now += 10_000
+    await refuse("unavailable", 80)
+    await refuse("scope_refused", 900)
+    await refuse("rate_limited", "900")
+    clock(1)
+    const first = await close(f, 1013)
+    jest.advanceTimersByTime(114_999)
+    await Promise.resolve()
+    expect(f.socket()).toBe(first)
+    expect(f.bridge.status().last_error).toContain("(1013), next attempt in 115s")
+    f.bridge.relink()
+    expect(jest.getTimerCount()).toBe(0)
+    jest.useRealTimers()
+    await f.linked()
+    jest.useFakeTimers()
+    const second = await close(f, 1013)
+    expect(second).not.toBe(first)
+    expect(f.bridge.status().last_error).toContain("(1013), next attempt in 60s")
+    jest.advanceTimersByTime(59_999)
+    await Promise.resolve()
+    expect(f.socket()).toBe(second)
+    await f.bridge.stop()
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  test("an unavailable hint longer than one timer does not retry early", async () => {
+    const now = Date.now()
+    const f = await reviewLink({ now: () => now })
+    f.control.error = { code: "unavailable", retry_after: 2_200_000 }
+    await expect(f.bridge.objForward!(f.broker.core.humanId(), "obj_reviews", { item: "W-1" })).rejects.toMatchObject({ code: "unavailable" })
+    clock(0)
+    const socket = await close(f, 1013)
+    jest.advanceTimersByTime(2_147_483_647)
+    jest.advanceTimersByTime(2_200_000_000 - 2_147_483_647 - 1)
+    await Promise.resolve()
+    expect(f.socket()).toBe(socket)
+    expect(f.bridge.status().last_error).toContain("(1013), next attempt in 2200000s")
+    jest.advanceTimersByTime(1)
+    await Promise.resolve()
+    expect(f.socket()).not.toBe(socket)
+  })
+
+  test("1013 during hello waits, then 1008 and 4000 still park", async () => {
+    const f = await reviewLink({ hold: ["hello"] })
+    await f.take("hello")
+    f.hold.clear()
+    clock(0)
+    const first = await close(f, 1013)
+    jest.advanceTimersByTime(29_999)
+    await Promise.resolve()
+    expect(f.socket()).toBe(first)
+    expect(f.bridge.status().last_error).toContain("(1013), next attempt in 30s")
+    for (const code of [1008, 4000]) {
+      f.bridge.relink()
+      jest.useRealTimers()
+      await f.linked()
+      jest.useFakeTimers()
+      const socket = await close(f, code)
+      expect(f.bridge.status().state).toBe("parked")
+      jest.advanceTimersByTime(299_999)
+      await Promise.resolve()
+      expect(f.socket()).toBe(socket)
+    }
+  })
+})
 
 describe("review bridge", () => {
   for (const grants of [true, false]) {
@@ -444,6 +561,7 @@ describe("review bridge", () => {
       await closed
       if (code === 1013) {
         expect(f.bridge.status()).toMatchObject({ connected: false, state: "connecting", last_error: expect.stringContaining("1013") })
+        f.bridge.relink()
         await f.linked()
         expect(f.socket()).not.toBe(socket)
       } else {
@@ -1481,7 +1599,7 @@ describe("bridge", () => {
     expect(status.last_error).toContain("bound to another token")
   })
 
-  test("revalidation errors past the grace period close the bridge with 1013 and it reconnects; a revoke's 1008 parks it", async () => {
+  test("revalidation errors past the grace period allow relink after 1013; a revoke's 1008 parks it", async () => {
     let now = Date.now()
     const fake = hubServer(() => now)
     const a = await machine(fake, "a")
@@ -1502,7 +1620,8 @@ describe("bridge", () => {
     })
     await hub.alarm(down)
     await closed
-    expect(a.bridge!.status().last_error).toContain("1013")
+    expect(a.bridge!.status().last_error).toContain("(1013), next attempt in")
+    a.bridge!.relink()
     await waitFor(() => a.bridge!.status().since !== before && a.bridge!.status().connected, "a to reconnect")
     hub.revoke({ tokenId: "tok_1" })
     const stopped = await waitFor(() => (a.bridge!.status().connected ? null : a.bridge!.status()), "the revoke")
