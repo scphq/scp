@@ -251,7 +251,9 @@ async fn idle_subagent() -> (TestCore, u64) {
         .await
         .expect("subagent");
     let root = test.core.state.connect();
-    test.core.state.bind(root, Some("sender".into()), Mode::Agent);
+    test.core
+        .state
+        .bind(root, Some("sender".into()), Mode::Agent);
     test.core
         .dispatch(root, "wake", &params(json!({"via":"channels"})))
         .await
