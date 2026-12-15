@@ -52,7 +52,7 @@ export async function up(positionals: string[], values: UpValues, cwd: string, b
   } else out(`already logged in to ${url}`)
   const enabled = await (await import("./remote")).cloudMain(["enable"], values.machine !== undefined ? { machine: values.machine } : {}, brokerStatus)
   if (enabled !== 0) return enabled
-  const setup = (await import("./setup")).relaySetup(UP_SETUP, { cwd, out, env: process.env, version: version ?? "0.0.0" })
+  const setup = await (await import("./codex-trust")).setupWithTrust(UP_SETUP, { cwd, out, env: process.env, version: version ?? "0.0.0" })
   if (setup !== 0) return setup
   const broker = await brokerStatus()
   if (!broker.enabled) out(`the broker is still local-only; run \`${CLI_NAME} daemon restart\` to link it to ${url}`)

@@ -195,6 +195,117 @@ fn send(reader: &mut BufReader<UnixStream>, value: Value) {
 }
 
 #[test]
+fn codex_trust_is_on_user_install_stdout_and_status_stderr() {
+    let temp = Temp::new();
+    let root = temp.0.canonicalize().unwrap();
+    let bin = root.join("codex");
+    fs::write(
+        &bin,
+        include_str!("../../scp-cli/tests/fixtures/codex-trust.sh"),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.join("mode"), "install\n").unwrap();
+    let run = |args: &[&str]| {
+        let mut command = temp.swarm(args);
+        command
+            .current_dir(&root)
+            .env("HOME", &root)
+            .env("PATH", &root);
+        let result = output(command);
+        assert!(result.status.success(), "{}", text(&result.stderr));
+        result
+    };
+    let user = ["hooks", "install", "--harness", "codex", "--scope", "user"];
+    let absent = run(&user);
+    assert!(!text(&absent.stdout).contains("# SCP's Codex hooks are not installed."));
+    assert!(text(&absent.stdout).contains("# --write: Codex will skip"));
+    assert!(!root.join("calls").exists());
+    let install = run(&[&user[..], &["--write"]].concat());
+    assert!(install.stderr.is_empty());
+    let stdout = text(&install.stdout);
+    assert_eq!(stdout.matches("Run `codex` interactively").count(), 1);
+    let warning = format!(
+        "! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit in {}/.codex/hooks.json: they are not trusted.",
+        root.display()
+    );
+    assert!(stdout.contains(&warning));
+    assert!(stdout.contains("! Codex has disabled"));
+    let printed = run(&[&user[..], &["--print"]].concat());
+    assert!(!text(&printed.stdout).contains("Run `codex` interactively"));
+    let change = run(&[&user[..], &["--push-wait", "0"]].concat());
+    let notes = text(&change.stdout);
+    assert!(notes.contains("# --write: Codex will skip"));
+    assert_eq!(notes.matches("Run `codex` interactively").count(), 1);
+    for notes in [text(&printed.stdout), notes] {
+        assert!(notes.ends_with(&format!("# {warning}\n")));
+        assert_eq!(notes.matches("Codex is skipping").count(), 1);
+        assert!(!notes.contains("Codex hook trust"));
+        assert!(!notes.contains("! Codex has disabled"));
+    }
+    let project = run(&["hooks", "install", "--harness", "codex", "--print"]);
+    assert!(!text(&project.stdout).contains("! Codex"));
+    let cache = root.join("r/codex-trust.json");
+    let saved = fs::read(&cache).unwrap();
+
+    fs::create_dir_all(root.join("r")).unwrap();
+    fs::set_permissions(root.join("r"), fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = UnixListener::bind(root.join("r/relay.sock")).unwrap();
+    let server = std::thread::spawn(move || {
+        for method in ["receipts", "snapshot", "snapshot"] {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(6)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            assert_eq!(line(&mut reader)["method"], "hello");
+            send(
+                &mut reader,
+                json!({"id":1,"result":{"broker":{},"endpoint":{"kind":"human"}}}),
+            );
+            assert_eq!(line(&mut reader)["method"], method);
+            let result = if method == "receipts" {
+                json!({"id":"msg_1","recipients":[]})
+            } else {
+                json!({"endpoints":[]})
+            };
+            send(&mut reader, json!({"id":2,"result":result}));
+        }
+    });
+    let receipt = run(&["status", "msg_1", "--json"]);
+    assert!(receipt.stderr.is_empty());
+    assert_eq!(fs::read(&cache).unwrap(), saved);
+    for corrupt in [false, true] {
+        if corrupt {
+            fs::write(&cache, "{").unwrap();
+        }
+        let status = run(&["status", "--all", "--json"]);
+        let snapshot: Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(
+            snapshot,
+            json!({"endpoints":[],"mcp":{"mode":"all","mounts":[]}})
+        );
+        if corrupt {
+            assert!(status.stderr.is_empty());
+            assert_eq!(fs::read_to_string(&cache).unwrap(), "{");
+        } else {
+            assert_eq!(text(&status.stderr), format!("{warning}\n"));
+        }
+    }
+    server.join().unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("calls")).unwrap(),
+        "app-server\n"
+    );
+    let again = run(&[&user[..], &["--write"]].concat());
+    assert!(text(&again.stdout).contains("already has the swarm hooks"));
+    assert_eq!(
+        fs::read_to_string(root.join("calls")).unwrap(),
+        "app-server\napp-server\n"
+    );
+}
+
+#[test]
 fn a_routed_hook_serves_the_routers_parent() {
     let temp = Temp::new();
     fs::create_dir(temp.0.join("r")).unwrap();

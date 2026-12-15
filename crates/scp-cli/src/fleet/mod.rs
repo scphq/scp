@@ -5,7 +5,8 @@ pub mod mounts;
 pub mod view;
 
 use crate::open::Opened;
-use crate::term::{note, out};
+use crate::setup::codex_trust::{Mode, installed_lines};
+use crate::term::{err, note, out};
 use crate::{Call, Done, Fail, Run, Verb, usage};
 use json::Json;
 use scp_core::protocol::CLI_NAME;
@@ -491,6 +492,13 @@ async fn receipts(call: &Call<'_>, opened: &Opened) -> Done {
     Ok(0)
 }
 
+fn warn_codex_hooks(call: &Call<'_>) {
+    let cwd = scp_mcp::identity::safe_cwd();
+    for line in installed_lines(call.env, &cwd, Mode::Warning, false) {
+        err(&line);
+    }
+}
+
 fn status<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
     Box::pin(async move {
         if !call.parsed.positionals.is_empty() {
@@ -509,6 +517,7 @@ fn status<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
                 .into_iter()
                 .map(|line| format!("! {line}")),
         );
+        warn_codex_hooks(call);
         let mounted = mounts::mount_engines(call.env);
         if flags.on("json") {
             if let (Some(mut broker), Some(engine)) = (broker, engine) {
@@ -644,6 +653,7 @@ fn watch<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
                 interrupted as extern "C" fn(libc::c_int) as libc::sighandler_t,
             );
         }
+        warn_codex_hooks(call);
         let json = call.parsed.on("json");
         let mut noted = false;
         let mut events = opened.client.notifications();

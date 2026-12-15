@@ -26,7 +26,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import agyTools from "../../spec/schema/cli/agy-tools.json" with { type: "json" }
 import { RelayUsage } from "./common"
-import { codexCommands, codexHooksUnchanged, mergeCodexHooks } from "./codex-hooks"
+import { codexCommands, codexHookConfig, codexHooksUnchanged, mergeCodexHooks } from "./codex-hooks"
 import {
   AGY_HOOK_SET,
   agyHookSet,
@@ -125,6 +125,7 @@ export interface SetupOptions {
 }
 
 export interface SetupDeps {
+  checkCodex?: (bin: string, target: HookTarget, reviewShown: boolean) => void
   env: Env
   cwd: string
   out: (line: string) => void
@@ -677,6 +678,7 @@ interface Plan {
   lines: { harness: SetupHarness; text?: string; step?: Step }[]
   problems: number
   warnings: Set<SetupHarness>
+  codexReview?: boolean
   fromUp?: boolean
   agyRemovals?: string[]
   hooks: Map<SetupHarness, HookTarget>
@@ -1251,7 +1253,7 @@ function planCodexHooks(plan: Plan, file: string, ctx: Ctx, action: { blockStop:
   const launch = ctxLaunch(ctx)
   const undo = "forget" in action
   try {
-    const { target, original, content, lines, manual, review } = readCodexHooks(file, launch, undo ? undefined : action.blockStop)
+    const { target, original, content, lines, manual, review: notice } = readCodexHooks(file, launch, undo ? undefined : action.blockStop)
     const details: string[] = []
     for (const line of lines) {
       if (line.manual) warn(plan, harness, `hooks: ${file}: ${line.text}`)
@@ -1272,12 +1274,14 @@ function planCodexHooks(plan: Plan, file: string, ctx: Ctx, action: { blockStop:
       head = `merge the ${CLI_NAME} hooks into ${file}${action.held}`
       if (!hasHooks(harness, file, launch)) manifest = remember({ harness, kind: "hooks", file })
     }
+    const review = notice.length && codexHookConfig(file).disabled ? [] : notice
+    plan.codexReview = review.length > 0
     addStep(plan, {
       harness,
       label: "hooks",
       file,
       plan: [head, ...details, ...review],
-      afterWrite: review,
+      afterWrite: review.slice(0, 1),
       apply: () => {
         if (resolved(file) !== target || !codexHooksUnchanged(target, original)) throw new Error(`${file} changed after planning. Rerun ${CLI_NAME} setup`)
         return edit ? writeFile(file, content!, ctx.now, { mode: 0o644 }) : undefined
@@ -1849,6 +1853,8 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       out(`  ${step.label}: ${head}`)
       for (const line of rest) deps.out(`      ${line}`)
     }
+    const target = plan.hooks.get(harness)
+    if (!options.write && harness === "codex" && target && which("codex")) deps.checkCodex?.(found.get(harness)!, target, !!plan.codexReview)
     if (options.undo && !mine.length) out("  nothing setup added")
   }
   unresolved += plan.problems
@@ -1949,6 +1955,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
         } else inPlace = desiredHooks(target.kind, target.file, target.blockStop, target.launch) === undefined
       } catch {}
       check(inPlace, `${harness} hooks: ${inPlace ? "in place" : needsReview ? "needs review" : "missing"} in ${target.file}`)
+      if (harness === "codex" && (which("codex") || codexHookConfig(target.file).disabled)) deps.checkCodex?.(cli, target, !!plan.codexReview)
       if (harness === "claude" && inPlace) cacheClaudeVersion(cli, env, runNeutral)
       if (target.kind === "muse" && inPlace) {
         const plugin = verifyMusePlugin(cli, pluginDir(target.file), runNeutral, readFileSync(resolved(target.file), "utf8"))
@@ -2020,7 +2027,7 @@ export function parseSetupArgs(args: string[]): SetupOptions | "help" {
 }
 
 /** parses setup flags before the shared command parser */
-export function relaySetupCommand(args: string[], cwd: string, out: (line: string) => void, version = "0.0.0"): number {
+export async function relaySetupCommand(args: string[], cwd: string, out: (line: string) => void, version = "0.0.0"): Promise<number> {
   if (args[0] === "claude-desktop") {
     const desktop = parseClaudeDesktopArgs(args.slice(1))
     if (desktop === "help") {
@@ -2034,5 +2041,5 @@ export function relaySetupCommand(args: string[], cwd: string, out: (line: strin
     out(SETUP_HELP)
     return 0
   }
-  return relaySetup(options, { env: process.env, cwd, out, version })
+  return (await import("./codex-trust")).setupWithTrust(options, { env: process.env, cwd, out, version })
 }

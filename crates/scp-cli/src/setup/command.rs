@@ -1,6 +1,7 @@
 //! `swarm setup`: the plan, and with `--write` its application and a check per harness.
 
 use super::codex_hooks;
+use super::codex_trust::{self, Mode};
 use super::cowork::cowork_setup;
 use super::desktop::{claude_desktop_setup, parse_claude_desktop_args};
 use super::files::{exists, fs_error, make_temp_dir, read_json, read_text, rewritable_text};
@@ -162,7 +163,7 @@ fn set_join_mode(env: &Env, mode: &str) -> Result<(), Fail> {
     write_private_json(&path, &config)
 }
 
-fn now_s() -> i64 {
+pub(super) fn now_s() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -547,6 +548,12 @@ pub fn relay_setup_with_output(
                 }
             }
         }
+        if !options.write
+            && *harness == "codex"
+            && let Some(target) = plan.hooks.get(harness)
+        {
+            codex_trust::setup(&env, target, Mode::Plan, plan.codex_review, now, print);
+        }
         if options.undo && mine.is_empty() {
             out("  nothing setup added");
         }
@@ -713,6 +720,14 @@ pub fn relay_setup_with_output(
                 in_place,
                 &format!("{harness} hooks: {status} in {}", target.file),
             );
+            if *harness == "codex" {
+                let mode = if options.from_up {
+                    Mode::Warning
+                } else {
+                    Mode::Write
+                };
+                codex_trust::setup(&env, target, mode, plan.codex_review, now, print);
+            }
             if *harness == "claude" && in_place {
                 cache_claude_version(cli, &env, &run_neutral);
             }

@@ -1,0 +1,760 @@
+//! Ask Codex about saved user hooks in a throwaway home.
+
+use super::files::{make_temp_dir, parse_toml};
+use super::harness::is_object;
+use super::hook_cmd::{HookLaunch, ours};
+use super::hooks_install::{hooks_target, launcher_prefixes};
+use crate::fleet::json::Json;
+use crate::launch::launcher;
+use crate::spawn::argv::which_on_path;
+use indexmap::IndexSet;
+use regex::Regex;
+use scp_core::protocol::CLI_NAME;
+use scp_mcp::identity::{private_dir, read_owned_file, relay_dir, safe_cwd};
+use scp_mcp::ps::{Env, dirname, join, resolve};
+use scp_mcp::tools::truthy;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const FAILED: &str = "could not check hooks.json";
+const CONFIG_ERROR: &str = "could not parse config.toml";
+const TURNED_OFF: &str = "Codex hooks are turned off in Codex's config (features.hooks = false), \
+                          so SCP's hooks will not run.";
+const AMBIGUOUS: &str = "ambiguous hooks.json path";
+const INVALID: &str = "invalid hooks.state in config.toml";
+const MALFORMED: &str = "malformed hooks/list reply";
+const MISMATCH: &str = "hooks/list did not match hooks.json";
+const TIMEOUT: &str = "timed out after 5 s";
+const READ_ERROR: &str = "could not read the Codex reply";
+const WRITE_ERROR: &str = "Codex closed its input";
+const MISS: &str = "invalid cache";
+const LIMIT: usize = 4 * 1024 * 1024;
+
+type Probe<T> = Result<T, &'static str>;
+
+struct Installed {
+    event: String,
+    suffix: String,
+    command: String,
+}
+
+struct Hook {
+    event: String,
+    key: String,
+    status: &'static str,
+}
+
+fn status(value: &Value) -> Option<&'static str> {
+    let value = value.as_str()?;
+    ["trusted", "modified", "untrusted", "managed"]
+        .into_iter()
+        .find(|&s| value == s)
+}
+
+fn installed(contents: &[u8], prefixes: &[String]) -> Probe<Vec<Installed>> {
+    let config = Json::parse(String::from_utf8_lossy(contents).as_bytes()).ok_or(FAILED)?;
+    if config == Json::Null {
+        return Err(FAILED);
+    }
+    let mut result = Vec::new();
+    let Some(hooks) = config.get("hooks") else {
+        return Ok(result);
+    };
+    let boundary = Regex::new("([a-z])([A-Z])").unwrap();
+    for (event, groups) in hooks.entries() {
+        let name = boundary.replace_all(event, "${1}_${2}").to_lowercase();
+        for (i, group) in groups.items().iter().enumerate() {
+            let Some(handlers) = group.get("hooks") else {
+                continue;
+            };
+            for (j, handler) in handlers.items().iter().enumerate() {
+                if let Some(command) = handler.get("command").and_then(Json::as_str)
+                    && ours(handler, prefixes).map_err(|_| FAILED)?
+                {
+                    result.push(Installed {
+                        event: event.to_owned(),
+                        suffix: format!(":{name}:{i}:{j}"),
+                        command: command.to_owned(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn scratch_config(config: &Json, file: &str, scratch: &str) -> Probe<String> {
+    let Some(state) = config.get("hooks").and_then(|h| h.get("state")) else {
+        return Ok(String::new());
+    };
+    if !is_object(state) {
+        return Err(INVALID);
+    }
+    let slot = Regex::new(r"^(.+):[a-z_]+:[0-9]+:[0-9]+$").unwrap();
+    let mut entries = serde_json::Map::new();
+    for (key, value) in state.entries() {
+        let key = key.trim();
+        let Some(parts) = slot.captures(key) else {
+            continue;
+        };
+        let source = &parts[1];
+        if source != file {
+            if resolve(&safe_cwd(), source) == file {
+                return Err(AMBIGUOUS);
+            }
+            continue;
+        }
+        if !is_object(value)
+            || !matches!(value.get("enabled"), None | Some(Json::Bool(_)))
+            || !matches!(value.get("trusted_hash"), None | Some(Json::Str(_)))
+            || !matches!(value.get("trusted_content_hash"), None | Some(Json::Str(_)))
+        {
+            return Err(INVALID);
+        }
+        let saved = entries
+            .entry(format!("{scratch}{}", &key[file.len()..]))
+            .or_insert_with(|| json!({}));
+        for field in ["enabled", "trusted_hash"] {
+            if let Some(v) = value.get(field) {
+                saved[field] = v.to_value();
+            }
+        }
+    }
+    toml::to_string(&json!({"hooks": {"state": entries}})).map_err(|_| FAILED)
+}
+
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        // SAFETY: the launcher and server share a private group whose leader is still unreaped.
+        if unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) } != 0 {
+            let _ = self.0.kill();
+        }
+        drop(self.0.stdout.take());
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_for(
+    pipe: &impl AsRawFd,
+    events: libc::c_short,
+    deadline: Instant,
+    error: &'static str,
+) -> Probe<()> {
+    let mut poll = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(TIMEOUT);
+        }
+        // SAFETY: one live pollfd for the pipe this call owns.
+        let ready = unsafe { libc::poll(&mut poll, 1, left.as_millis().max(1) as i32) };
+        if ready > 0 {
+            return Ok(());
+        }
+        if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn list(command: &mut Command, cwd: &str, deadline: Instant) -> Probe<(Value, Option<String>)> {
+    let child = command
+        .arg("app-server")
+        .current_dir(cwd)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "could not start codex")?;
+    let mut server = Server(child);
+    let stdin = server.0.stdin.as_mut().ok_or(FAILED)?;
+    let stdout = server.0.stdout.as_mut().ok_or(FAILED)?;
+    let mut send = |value: Value| -> Probe<()> {
+        // Stay within POSIX's minimum PIPE_BUF even with a long scratch path.
+        for part in format!("{value}\n").as_bytes().chunks(512) {
+            wait_for(stdin, libc::POLLOUT, deadline, WRITE_ERROR)?;
+            stdin.write_all(part).map_err(|_| WRITE_ERROR)?;
+        }
+        Ok(())
+    };
+    send(json!({"id": 1, "method": "initialize", "params": {
+        "clientInfo": {"name": CLI_NAME, "version": "1"}
+    }}))?;
+    let mut version = None;
+    let mut id = 1;
+    let mut chunk = vec![0; 65536];
+    let mut buffer = Vec::new();
+    let mut bytes = 0;
+    loop {
+        wait_for(stdout, libc::POLLIN, deadline, READ_ERROR)?;
+        let n = match stdout.read(&mut chunk) {
+            Ok(0) => return Err("Codex exited before replying"),
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(READ_ERROR),
+        };
+        bytes += n;
+        if bytes > LIMIT {
+            return Err("Codex reply too large");
+        }
+        for part in chunk[..n].split_inclusive(|&b| b == b'\n') {
+            buffer.extend_from_slice(part);
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            let mut reply: Value = serde_json::from_slice(&buffer).map_err(|_| MALFORMED)?;
+            buffer.clear();
+            if reply.get("id").is_none() && reply["method"].is_string() {
+                continue;
+            }
+            if reply["id"].as_f64() != Some(f64::from(id)) {
+                return Err(MALFORMED);
+            }
+            if truthy(reply.get("error")) {
+                return Err(if id == 1 {
+                    "Codex initialization failed"
+                } else {
+                    "hooks/list failed or is unsupported"
+                });
+            }
+            if !reply["result"].is_object() {
+                return Err(MALFORMED);
+            }
+            if id == 2 {
+                return Ok((reply["result"].take(), version));
+            }
+            version = reply["result"]["userAgent"]
+                .as_str()
+                .and_then(|agent| agent.split(' ').next()?.split_once('/'))
+                .filter(|(name, _)| !name.is_empty())
+                .map(|(_, version)| version.to_owned());
+            id = 2;
+            send(json!({"method": "initialized"}))?;
+            send(json!({"id": 2, "method": "hooks/list", "params": {"cwds": [cwd]}}))?;
+        }
+    }
+}
+
+fn inventory(
+    reply: &Value,
+    cwd: &str,
+    scratch: &str,
+    file: &str,
+    expected: &[Installed],
+) -> Probe<Vec<Hook>> {
+    let [entry] = reply["data"].as_array().ok_or(MALFORMED)?.as_slice() else {
+        return Err(MALFORMED);
+    };
+    let inventory = entry["hooks"].as_array().ok_or(MALFORMED)?;
+    if entry["cwd"] != cwd {
+        return Err(MALFORMED);
+    }
+    for field in ["warnings", "errors"] {
+        if !entry[field].as_array().ok_or(MALFORMED)?.is_empty() {
+            return Err("Codex reported problems loading hooks");
+        }
+    }
+    let mut by_key = HashMap::new();
+    for hook in inventory {
+        let key = hook["key"].as_str().ok_or(MALFORMED)?;
+        if by_key.insert(key, hook).is_some() {
+            return Err(MALFORMED);
+        }
+    }
+    let mut hooks = Vec::new();
+    for slot in expected {
+        let key = format!("{scratch}{}", slot.suffix);
+        let hook = by_key.get(key.as_str()).ok_or(MISMATCH)?;
+        let mut chars = slot.event.chars();
+        let event = chars.next().ok_or(FAILED)?.to_lowercase().to_string() + chars.as_str();
+        if hook["source"] != "user"
+            || hook["sourcePath"] != scratch
+            || hook["command"] != slot.command
+            || hook["eventName"] != event
+        {
+            return Err(MISMATCH);
+        }
+        let trust = status(&hook["trustStatus"]).ok_or(MALFORMED)?;
+        let enabled = hook["enabled"].as_bool().ok_or(MALFORMED)?;
+        if hook["currentHash"].as_str().is_none_or(str::is_empty) {
+            return Err(MALFORMED);
+        }
+        hooks.push(Hook {
+            event: slot.event.clone(),
+            key: format!("{file}{}", slot.suffix),
+            status: if enabled { trust } else { "disabled" },
+        });
+    }
+    Ok(hooks)
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[derive(PartialEq)]
+struct BinaryStamp {
+    size: u64,
+    mtime_ns: i128,
+    ino: u64,
+    ctime_ns: i128,
+    package_hash: Option<String>,
+}
+
+fn binary_stamp(path: &str) -> io::Result<BinaryStamp> {
+    let meta = fs::metadata(path)?;
+    let package_hash = match fs::read(join(&[&dirname(&dirname(path)), "package.json"])) {
+        Ok(bytes) => Some(sha256(&bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    Ok(BinaryStamp {
+        size: meta.len(),
+        mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+        ino: meta.ino(),
+        ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+        package_hash,
+    })
+}
+
+fn cache_stamp(bin: &str, path: &str) -> Option<BinaryStamp> {
+    let name = Path::new(path).file_name()?.to_str()?;
+    if !matches!(name, "codex" | "codex.js")
+        || bin.split('/').chain(path.split('/')).any(|s| s == "shims")
+    {
+        return None;
+    }
+    binary_stamp(path).ok()
+}
+
+fn cache_key(
+    file: &str,
+    contents: &[u8],
+    config: Option<&[u8]>,
+    binary: &str,
+    stamp: &BinaryStamp,
+    version: &str,
+) -> String {
+    let inputs = json!([
+        file,
+        sha256(contents),
+        config.map(sha256),
+        binary,
+        stamp.size.to_string(),
+        stamp.mtime_ns.to_string(),
+        stamp.ino.to_string(),
+        stamp.ctime_ns.to_string(),
+        stamp.package_hash,
+        version
+    ]);
+    sha256(inputs.to_string().as_bytes())
+}
+
+fn outside_codex_home(dir: &str, home: &str) -> bool {
+    // The cache directory may not exist until the first successful probe.
+    for path in Path::new(dir).ancestors() {
+        match fs::canonicalize(path) {
+            Ok(real) => return !real.starts_with(home),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn release(version: &str) -> bool {
+    Regex::new(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$")
+        .unwrap()
+        .is_match(version)
+}
+
+fn read_cache(path: &str, now: i64) -> Option<Value> {
+    const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+    let saved: Value = serde_json::from_str(&read_owned_file(path).ok()?).ok()?;
+    if !saved["key"].is_string()
+        || !saved["hooks"].is_array()
+        || !release(saved["version"].as_str()?)
+        || !saved["disabled"].is_boolean()
+        || !(0..=now.min(MAX_SAFE_INTEGER)).contains(&saved["checkedAt"].as_i64()?)
+    {
+        return None;
+    }
+    Some(saved)
+}
+
+fn cached_hooks(saved: &Value, key: &str, file: &str, expected: &[Installed]) -> Option<Vec<Hook>> {
+    let hooks = saved["hooks"].as_array()?;
+    if saved["key"] != key || hooks.len() != expected.len() {
+        return None;
+    }
+    hooks
+        .iter()
+        .zip(expected)
+        .map(|(hook, slot)| {
+            let key = format!("{file}{}", slot.suffix);
+            if hook["event"] != slot.event || hook["key"] != key {
+                return None;
+            }
+            Some(Hook {
+                event: slot.event.clone(),
+                key,
+                status: if hook["status"] == "disabled" {
+                    "disabled"
+                } else {
+                    status(&hook["status"])?
+                },
+            })
+        })
+        .collect()
+}
+
+fn save_cache(
+    path: &str,
+    key: &str,
+    version: &str,
+    now: i64,
+    disabled: bool,
+    hooks: &[Hook],
+) -> io::Result<()> {
+    let summary: Vec<_> = hooks
+        .iter()
+        .map(|hook| json!({"event":hook.event,"key":hook.key,"status":hook.status}))
+        .collect();
+    let saved = json!({
+        "key": key, "version": version, "checkedAt": now, "disabled": disabled, "hooks": summary
+    });
+    private_dir(&dirname(path))?;
+    let temp = format!("{path}.{}.tmp", std::process::id());
+    let mut out = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let result = out
+        .write_all(saved.to_string().as_bytes())
+        .and_then(|_| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+struct Scratch(String);
+
+impl Scratch {
+    fn remove(&mut self) -> Probe<()> {
+        let path = std::mem::take(&mut self.0);
+        for attempt in 0..=2 {
+            match fs::remove_dir_all(&path) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(_) if attempt == 2 => return Err(FAILED),
+                Err(_) => std::thread::sleep(Duration::from_millis(100 * (attempt + 1))),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            let _ = self.remove();
+        }
+    }
+}
+
+fn real(path: &str) -> Probe<String> {
+    fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|_| FAILED)
+}
+
+#[derive(Default)]
+struct Report {
+    disabled: bool,
+    age: Option<i64>,
+}
+
+struct HookConfig {
+    bytes: Probe<Option<Vec<u8>>>,
+    parsed: Probe<Json>,
+    disabled: bool,
+}
+
+fn hook_config(file: &str) -> HookConfig {
+    let bytes = match fs::read(join(&[&dirname(file), "config.toml"])) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(CONFIG_ERROR),
+    };
+    let parsed = match &bytes {
+        Ok(Some(data)) => parse_toml(&String::from_utf8_lossy(data)).map_err(|_| CONFIG_ERROR),
+        _ => Ok(Json::Null),
+    };
+    let disabled = parsed.as_ref().is_ok_and(|config| {
+        config.get("features").and_then(|f| f.get("hooks")) == Some(&Json::Bool(false))
+    });
+    HookConfig {
+        bytes,
+        parsed,
+        disabled,
+    }
+}
+
+pub(super) fn hooks_disabled(file: &str) -> bool {
+    hook_config(file).disabled
+}
+
+fn check(
+    env: &Env,
+    file: &str,
+    bin: &str,
+    prefixes: &[String],
+    cached: bool,
+    now: i64,
+    report: &mut Report,
+) -> Probe<Vec<Hook>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let config = hook_config(file);
+    if config.disabled {
+        report.disabled = true;
+        return Ok(Vec::new());
+    }
+    let contents = match fs::read(file) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(FAILED),
+    };
+    let expected = installed(&contents, prefixes)?;
+    if expected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let file = resolve(&safe_cwd(), file);
+    let canonical = real(&file)?;
+    if canonical != file {
+        return Err(AMBIGUOUS);
+    }
+    let dir = dirname(&canonical);
+    let binary = real(bin).map_err(|_| "codex not found")?;
+    let stamp = cache_stamp(bin, &binary);
+    let path = resolve(&safe_cwd(), &join(&[&relay_dir(env), "codex-trust.json"]));
+    let saved = if cached {
+        let stamp = stamp.as_ref().ok_or(MISS)?;
+        if !outside_codex_home(&dirname(&path), &dir) {
+            return Err(MISS);
+        }
+        Some((read_cache(&path, now).ok_or(MISS)?, stamp))
+    } else {
+        None
+    };
+    let bytes = config.bytes?;
+    let key = |stamp: &BinaryStamp, version: &str| {
+        cache_key(&file, &contents, bytes.as_deref(), &binary, stamp, version)
+    };
+    if let Some((saved, stamp)) = saved {
+        let key = key(stamp, saved["version"].as_str().ok_or(MISS)?);
+        let hooks = cached_hooks(&saved, &key, &file, &expected).ok_or(MISS)?;
+        report.disabled = saved["disabled"].as_bool().ok_or(MISS)?;
+        report.age = Some((now - saved["checkedAt"].as_i64().ok_or(MISS)?) / 60);
+        return Ok(hooks);
+    }
+    let config = config.parsed?;
+    let base = join(&[&std::env::temp_dir().to_string_lossy(), "scp-codex-trust-"]);
+    let mut root = Scratch(make_temp_dir(&base).map_err(|_| FAILED)?);
+    let home = real(&root.0)?;
+    let cwd = join(&[&home, "work"]);
+    let mut command = Command::new(&binary);
+    command
+        .env_clear()
+        .env("PATH", env.get("PATH").map_or("", String::as_str))
+        .env("HOME", &home);
+    let mkdir = |path: &str| {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .map_err(|_| FAILED)
+    };
+    mkdir(&cwd)?;
+    for (name, subdir) in [
+        ("CODEX_HOME", ".codex"),
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".data"),
+        ("XDG_STATE_HOME", ".state"),
+        ("XDG_CACHE_HOME", ".cache"),
+    ] {
+        let path = join(&[&home, subdir]);
+        mkdir(&path)?;
+        command.env(name, path);
+    }
+    let scratch = join(&[&home, ".codex", "hooks.json"]);
+    fs::write(&scratch, &contents).map_err(|_| FAILED)?;
+    fs::write(
+        join(&[&home, ".codex", "config.toml"]),
+        scratch_config(&config, &file, &scratch)?,
+    )
+    .map_err(|_| FAILED)?;
+    let (reply, version) = list(&mut command, &cwd, deadline)?;
+    let hooks = inventory(&reply, &cwd, &scratch, &file, &expected)?;
+    root.remove()?;
+    if let Some(stamp) = stamp
+        && let Some(version) = version.as_deref().filter(|v| release(v))
+        && binary_stamp(&binary).is_ok_and(|after| after == stamp)
+        && outside_codex_home(&dirname(&path), &dir)
+    {
+        let digest = key(&stamp, version);
+        let _ = save_cache(&path, &digest, version, now, report.disabled, &hooks);
+    }
+    Ok(hooks)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Write,
+    Plan,
+    Warning,
+}
+
+fn lines(
+    env: &Env,
+    file: &str,
+    bin: &str,
+    prefixes: &[String],
+    mode: Mode,
+    review_shown: bool,
+    now: i64,
+) -> Vec<String> {
+    let mut report = Report::default();
+    let cached = mode != Mode::Write;
+    let result = check(env, file, bin, prefixes, cached, now, &mut report);
+    let mut lines = Vec::new();
+    if report.disabled {
+        if mode == Mode::Write {
+            lines.push(TURNED_OFF.into());
+        }
+        return lines;
+    }
+    if mode == Mode::Plan {
+        let Ok(hooks) = &result else {
+            return vec![format!(
+                "Codex hook trust not checked. `{CLI_NAME} hooks install --harness codex --scope user --write` installs or updates SCP's Codex hooks, then checks trust."
+            )];
+        };
+        if hooks.is_empty() {
+            return vec!["SCP's Codex hooks are not installed.".into()];
+        }
+        let age = match report.age {
+            Some(minutes) if minutes > 0 => format!("{minutes} min"),
+            _ => "less than a minute".to_owned(),
+        };
+        let trusted = hooks
+            .iter()
+            .all(|hook| matches!(hook.status, "trusted" | "managed"));
+        let summary = if trusted {
+            format!(" All {CLI_NAME} hooks are trusted or managed.")
+        } else {
+            String::new()
+        };
+        lines.push(format!("Codex hook trust (cached {age} ago).{summary}"));
+    }
+    let hooks = match result {
+        Ok(hooks) => hooks,
+        Err(_) if mode == Mode::Warning => return lines,
+        Err(reason) => {
+            lines.push(format!(
+                "Cannot tell whether Codex trusts the {CLI_NAME} hooks ({reason})."
+            ));
+            return lines;
+        }
+    };
+    let events = |states: &[&str]| {
+        hooks
+            .iter()
+            .filter(|hook| states.contains(&hook.status))
+            .map(|hook| hook.event.as_str())
+            .collect::<IndexSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let disabled = events(&["disabled"]);
+    if mode != Mode::Warning && !disabled.is_empty() {
+        lines.push(format!(
+            "! Codex has disabled the {CLI_NAME} hooks for {disabled} in {file}."
+        ));
+    }
+    let skipped = events(&["modified", "untrusted"]);
+    if !skipped.is_empty() {
+        lines.push(format!(
+            "! Codex is skipping the {CLI_NAME} hooks for {skipped} in {file}: they are not trusted."
+        ));
+        if mode != Mode::Warning && !review_shown {
+            lines.push(super::codex_hooks::review_action());
+        }
+    }
+    lines
+}
+
+pub(super) fn setup(
+    env: &Env,
+    target: &super::plan::HookTarget,
+    mode: Mode,
+    review_shown: bool,
+    now: i64,
+    out: &dyn Fn(&str),
+) {
+    let Some(bin) = which_on_path("codex", env) else {
+        if mode == Mode::Write && hooks_disabled(&target.file) {
+            out(TURNED_OFF);
+        }
+        return;
+    };
+    let prefixes = launcher_prefixes(&target.launch);
+    for line in lines(env, &target.file, &bin, &prefixes, mode, review_shown, now) {
+        out(&line);
+    }
+}
+
+pub(crate) fn installed_lines(env: &Env, cwd: &str, mode: Mode, review_shown: bool) -> Vec<String> {
+    let file = hooks_target("codex", "user", env, cwd);
+    let which = |name: &str| which_on_path(name, env);
+    let Some(bin) = which("codex") else {
+        if mode == Mode::Write && hooks_disabled(&file) {
+            return vec![TURNED_OFF.into()];
+        }
+        return Vec::new();
+    };
+    let launch = HookLaunch {
+        launcher: which(CLI_NAME).map(|path| launcher(&path, env, &which).argv),
+        native: None,
+    };
+    lines(
+        env,
+        &file,
+        &bin,
+        &launcher_prefixes(&launch),
+        mode,
+        review_shown,
+        super::command::now_s(),
+    )
+}
+
+#[cfg(test)]
+mod tests;

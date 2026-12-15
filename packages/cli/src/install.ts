@@ -3,7 +3,7 @@ import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { CLI_NAME, LIMITS, validHandle } from "@scp-dev/core"
 import { RelayUsage } from "./common"
-import { codexHooksUnchanged, mergeCodexHooks } from "./codex-hooks"
+import { codexHookConfig, codexHooksUnchanged, mergeCodexHooks } from "./codex-hooks"
 import {
   AGY_HOOK_SET,
   AGY_UNVERIFIED,
@@ -166,6 +166,21 @@ function writeAtomic(target: string, content: string, now: Date, planned?: Codex
 
 /** `swarm hooks install`: prints the snippet and its target, and with `write` merges it in */
 export function installHooks(options: InstallOptions): number {
+  applyHooks(options)
+  return 0
+}
+
+export async function installHooksWithTrust(options: InstallOptions): Promise<number> {
+  const reviewShown = applyHooks(options)
+  if (options.harness === "codex" && options.scope === "user") {
+    const { installedCodexTrust } = await import("./codex-trust")
+    for (const line of await installedCodexTrust(options.env, options.cwd, options.write ? "write" : "warning", reviewShown, options.now))
+      options.out(options.write ? line : `# ${line}`)
+  }
+  return 0
+}
+
+function applyHooks(options: InstallOptions): boolean {
   if (options.env.SCP_TRANSPORT === "cloud") {
     throw new RelayUsage(
       `relay hooks report to the local broker, and SCP_TRANSPORT=cloud bypasses it; link the broker instead (${CLI_NAME} cloud enable) and install the hooks without it`,
@@ -207,6 +222,7 @@ export function installHooks(options: InstallOptions): number {
       const file = writeTarget(target)
       const original = existsSync(file) ? readSettingsText(file) : undefined
       codex = { ...mergeCodexHooks(original, hooks), file }
+      if (codex.review.length && codexHookConfig(hooksTarget("codex", "user", options.env, options.cwd)).disabled) codex.review = []
     } catch (error) {
       if (options.write) {
         const reason = error instanceof SyntaxError ? `is not valid JSON (${error.message})` : error instanceof Error ? error.message : String(error)
@@ -253,10 +269,10 @@ export function installHooks(options: InstallOptions): number {
       options.out("# restart sessions started before this install: harnesses read hooks only at session start")
     } else if (codex?.manual) options.out(`${target}: ${CLI_NAME} hooks need manual review (see the lines marked !)`)
     else options.out(`${target} already has the ${CLI_NAME} hooks`)
-    for (const line of codex?.review ?? []) options.out(`# ${line}`)
+    if (codex?.review.length) options.out(`# ${codex.review[0]}`)
   }
   for (const line of injectionNotes(harness, scope, target, options.blockStop === true, options.pushWait ?? PUSH_WAIT_DEFAULT_S)) options.out(`# ${line}`)
-  return 0
+  return !!codex?.review.length
 }
 
 /** how new relay messages reach each harness, and what it lacks */

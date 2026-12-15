@@ -13,6 +13,12 @@ use regex::Regex;
 use scp_core::protocol::CLI_NAME;
 use std::sync::LazyLock;
 
+pub(super) fn review_action() -> String {
+    format!(
+        r#"Run `codex` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the {CLI_NAME} hooks in /hooks)."#
+    )
+}
+
 fn uses_matcher(event: &str) -> bool {
     matches!(
         event,
@@ -446,9 +452,7 @@ pub(super) fn merge(
     if breaking {
         report.review = vec![
             format!("Codex will skip new or changed {CLI_NAME} hooks until reviewed."),
-            format!(
-                r#"Run `codex` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the {CLI_NAME} hooks in /hooks)."#
-            ),
+            review_action(),
         ];
     }
     Ok(report)
