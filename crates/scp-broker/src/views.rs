@@ -202,9 +202,9 @@ impl Core {
         let mut view = self.endpoint_view(row)?;
         if text(row, "hibernate").is_none()
             && crate::wake::wake_of(row).is_none()
-            && let Some((_, wake)) = self.root_wake(row, now_ms()).await?
+            && let Some(root) = self.root_wake(row, now_ms()).await?
         {
-            view["wake"] = json!(wake);
+            view["wake"] = json!(root.wake);
             if view["presence"] == "offline" {
                 view["presence"] = json!("idle");
             }

@@ -58,6 +58,76 @@ async fn inbox_wait_releases_core_and_wakes_on_send() {
 }
 
 #[tokio::test]
+async fn subagent_done_wakes_a_root_offer_for_mail_queued_while_working() {
+    use scp_broker::messages::Origin;
+    use scp_broker::store::Storage;
+
+    let test = TestCore::new().await;
+    test.store
+        .all(
+            "UPDATE endpoints SET parent_ep = 'sender', tree = 'sender', depth = 1,
+             session = 'sub:worker:sender', status_state = 'working' WHERE id = 'recipient'",
+            &[],
+        )
+        .await
+        .expect("working subagent");
+    let shared = Arc::new(Mutex::new(test.core));
+    let mut guard = shared.clone().lock_owned().await;
+    let root = guard.state.connect();
+    guard.state.bind(root, Some("sender".into()), Mode::Agent);
+    guard
+        .dispatch(root, "wake", &params(json!({"via":"channels"})))
+        .await
+        .expect("waker");
+    let hook = guard.state.connect();
+    guard
+        .state
+        .bind(hook, Some("recipient".into()), Mode::Transient);
+    guard
+        .send_message(
+            "sender",
+            &params(json!({"to":"recipient","body":"queued"})),
+            Origin::default(),
+        )
+        .await
+        .expect("send");
+    let waiting = tokio::spawn(Core::execute(
+        shared.clone(),
+        guard,
+        root,
+        "inbox".into(),
+        params(json!({"offer":true,"wait_s":5})),
+    ));
+    let mut guard = tokio::time::timeout(Duration::from_secs(2), shared.lock())
+        .await
+        .expect("poll released the core");
+    assert!(guard.state.waiters.contains_key("sender"));
+    guard
+        .dispatch(hook, "status", &params(json!({"state":"done"})))
+        .await
+        .expect("stop");
+    drop(guard);
+    let page = tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .expect("stop wakes the poll before the deadline")
+        .expect("task")
+        .expect("offer");
+    assert_eq!(page["messages"][0]["body"]["text"], "queued");
+    assert_eq!(page["messages"][0]["for"]["subagent"], "worker");
+    let core = Arc::try_unwrap(shared)
+        .ok()
+        .expect("sole core")
+        .into_inner();
+    TestCore {
+        core,
+        store: test.store,
+        dir: test.dir,
+    }
+    .close()
+    .await;
+}
+
+#[tokio::test]
 async fn inbox_wait_honors_configured_cap_and_disconnect() {
     let mut test = TestCore::new().await;
     test.core.limits.0.insert("waitMaxS".into(), Some(0));
