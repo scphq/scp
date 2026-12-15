@@ -2412,6 +2412,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (method === "obj_chat_send") {
       try {
         if (!spec.address) throw new RelayError("not_found", "the chat's endpoint is gone")
+        if (core.route(spec.address) !== null || (spec.to && core.machineOf(spec.to) !== null))
+          throw new RelayError("not_found", "a broker-local chat cannot be delivered to another machine")
         const sent = await send({ to: spec.address, body: spec.text, thread: spec.thread })
         const seq = (out as { seq: number }).seq
         if (sent.held) core.objState(`hold:${sent.held.hold_id}`, JSON.stringify({ chat: String(params.chat), seq }))
