@@ -686,7 +686,15 @@ pub(super) fn setup(
         return;
     };
     let prefixes = launcher_prefixes(&target.launch);
-    for line in lines(env, &target.file, &bin, &prefixes, cached, review_shown, now) {
+    for line in lines(
+        env,
+        &target.file,
+        &bin,
+        &prefixes,
+        cached,
+        review_shown,
+        now,
+    ) {
         out(&line);
     }
 }

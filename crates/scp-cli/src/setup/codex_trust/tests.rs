@@ -511,7 +511,10 @@ fn status_shares_the_js_cache_format_and_invalidates_each_key_input() {
     assert_eq!(f.lines(true), [UNCHECKED]);
     let live = f.lines(false);
     let lines = f.lines(true);
-    assert_eq!(lines[0], "Codex hook trust (cached less than a minute ago).");
+    assert_eq!(
+        lines[0],
+        "Codex hook trust (cached less than a minute ago)."
+    );
     assert_eq!(&lines[1..], live.as_slice());
     assert_eq!(f.starts(), 1);
     assert_eq!(f.snapshot(), before);
