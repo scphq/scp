@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde_json::{Map, Value, json};
 
 use crate::core::{Core, integer, now_ms, text, timestamp};
@@ -5,7 +7,7 @@ use crate::objectives::ProviderAsk;
 use crate::proto::RpcError;
 use crate::scrub::strip_control;
 use crate::state::ConnectionId;
-use crate::store::{Row, SqlValue};
+use crate::store::{Engine, Row, SqlValue, Storage, StorageOrigin};
 use crate::views::address;
 use scp_core::protocol::ErrorCode;
 
@@ -13,8 +15,7 @@ use super::runtime::hash;
 use super::verdict::apply_redactions;
 use super::{new_id, no_hold, required, stored, stored_detail, string, verdict};
 
-// Send and publish insert their receipt on the delivery writer before waking readers.
-// One release owns the core. Its pending decision is private to that writer.
+// The core lock serializes releases, so the writer needs only one slot for a pending decision.
 const RELEASE_TABLE: &str = "CREATE TEMP TABLE IF NOT EXISTS judge_release (
     slot INTEGER PRIMARY KEY, id TEXT, claim TEXT, from_ep TEXT, client_id TEXT, by TEXT,
     params TEXT, verdict TEXT, fingerprint TEXT, redacted TEXT
@@ -26,7 +27,7 @@ WHEN EXISTS (SELECT 1 FROM judge_release
              WHERE from_ep = NEW.from_ep AND client_id = NEW.client_id)
 BEGIN
     INSERT OR REPLACE INTO judge_sent (from_ep, client_id, fingerprint, result, created_at)
-        SELECT from_ep, json_extract(params, '$.client_id'), fingerprint,
+        SELECT from_ep, client_id, fingerprint,
                CASE WHEN redacted IS NULL THEN NEW.result
                     ELSE json_set(NEW.result, '$.redacted', json(redacted)) END, NEW.created_at
         FROM judge_release WHERE json_extract(params, '$.client_id') IS NOT NULL;
@@ -76,6 +77,38 @@ fn definite_refusal(error: &RpcError) -> bool {
             .data
             .as_ref()
             .is_some_and(|data| data.code != ErrorCode::Unavailable)
+}
+
+async fn restore_hold(store: &dyn Storage, id: &str, claim: &SqlValue) -> Result<(), RpcError> {
+    store
+        .all(
+            "UPDATE judge_holds SET state = 'held', claim = NULL
+             WHERE id = ? AND state = 'releasing' AND claim IS ?",
+            &[string(id), claim.clone()],
+        )
+        .await?;
+    Ok(())
+}
+
+struct RestoreOnDrop<'a> {
+    store: Option<Arc<dyn Storage>>,
+    runtime: tokio::runtime::Handle,
+    id: &'a str,
+    claim: &'a SqlValue,
+}
+
+impl Drop for RestoreOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(store) = self.store.take() {
+            let id = self.id.to_owned();
+            let claim = self.claim.clone();
+            self.runtime.spawn(async move {
+                if let Err(error) = restore_hold(store.as_ref(), &id, &claim).await {
+                    tracing::error!(%error, %id, "cancelled release could not be restored");
+                }
+            });
+        }
+    }
 }
 
 impl Core {
@@ -171,7 +204,10 @@ impl Core {
                 "cannot commit a hold with its delivery",
             )
         };
-        if crate::store::has_active() {
+        if crate::store::has_active()
+            || (claim != &SqlValue::Null
+                && self.store.origin() != StorageOrigin::Builtin(Engine::Sqlite))
+        {
             return Err(unavailable());
         }
         crate::store::transaction(self.store.clone(), async {
@@ -314,7 +350,16 @@ impl Core {
                     .map_or(SqlValue::Null, |v| string(v.to_string())),
             ])
         };
-        let claimed = self.claim_hold(&row, &claim, decision.as_deref()).await?;
+        let mut reset = RestoreOnDrop {
+            store: (!remote).then(|| self.store.clone()),
+            runtime: tokio::runtime::Handle::current(),
+            id,
+            claim: &claim,
+        };
+        let claimed = self
+            .claim_hold(&row, &claim, decision.as_deref())
+            .await
+            .inspect_err(|_| reset.store = None)?;
         let ask =
             provider.map(|(external, tag)| ProviderAsk::release(external, tag, &claimed, &by));
         let delivery = self
@@ -339,34 +384,47 @@ impl Core {
                 .map(|()| result),
             other => other,
         };
-        let mut result = match delivery {
-            Ok(result) => result,
-            Err(error) => {
-                if !remote || definite_refusal(&error) {
-                    self.store
-                        .all(
-                            "UPDATE judge_holds SET state = 'held', claim = NULL
-                             WHERE id = ? AND state = 'releasing' AND claim IS ?",
-                            &[string(id), claim],
-                        )
-                        .await?;
+        if let Err(error) = &delivery
+            && (!remote || definite_refusal(error))
+        {
+            restore_hold(self.store.as_ref(), id, &claim).await?;
+        }
+        reset.store = None;
+        let mut result = delivery?;
+        if remote && result["id"].as_str().is_none_or(str::is_empty) {
+            return Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "the hub did not confirm delivery",
+            ));
+        }
+        let mut settle = remote;
+        if !remote && result["duplicate"] != true {
+            match self.hold_row(id).await {
+                Ok(row) if text(&row, "state") == Some("releasing") && row["claim"] == claim => {
+                    tracing::error!(%id, "delivery committed without its release decision");
+                    settle = true;
                 }
-                return Err(error);
+                Err(error) => {
+                    tracing::error!(%error, %id, "could not verify the release decision");
+                    settle = true;
+                }
+                _ => {}
             }
-        };
-        if remote {
-            if result["id"].as_str().is_none_or(str::is_empty) {
-                return Err(RpcError::new(
-                    ErrorCode::Unavailable,
-                    "the hub did not confirm delivery",
-                ));
+        }
+        if settle {
+            match self
+                .try_resolve_hold(&claimed, "released", Some(&by), false)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => tracing::error!(%id, "delivered release lost its claim"),
+                Err(error) => tracing::error!(%error, %id, "could not record delivered release"),
             }
-            self.resolve_hold(&claimed, "released", Some(&by)).await?;
         }
         if redacted {
             result["redacted"] = detail["redacted"].clone();
         }
-        if decision.is_none()
+        if (decision.is_none() || settle)
             && let Err(error) = self.judge_remember(from, original, &result).await
         {
             tracing::warn!(%error, "released message receipt failed");
@@ -391,13 +449,15 @@ impl Core {
                 external.wake_jobs(self.obj.core());
             }
             Box::pin(self.obj_flush()).await;
-        } else if let Some(tag) = kept {
-            Box::pin(self.obj_hold_released(id, &tag, &result)).await?;
+        } else if let Some(tag) = kept
+            && let Err(error) = Box::pin(self.obj_hold_released(id, &tag, &result)).await
+        {
+            tracing::warn!(%error, %id, "released message objectives update failed");
         }
         Ok(result)
     }
 
-    async fn hold_row(&self, id: &str) -> Result<Row, RpcError> {
+    pub(super) async fn hold_row(&self, id: &str) -> Result<Row, RpcError> {
         self.store
             .all("SELECT * FROM judge_holds WHERE id = ?", &[string(id)])
             .await?
@@ -420,6 +480,22 @@ impl Core {
         state: &str,
         by: Option<&str>,
     ) -> Result<(), RpcError> {
+        if !self
+            .try_resolve_hold(row, state, by, state == "released")
+            .await?
+        {
+            return Err(no_hold(text(row, "id").ok_or_else(RpcError::internal)?));
+        }
+        Ok(())
+    }
+
+    async fn try_resolve_hold(
+        &self,
+        row: &Row,
+        state: &str,
+        by: Option<&str>,
+        require_live: bool,
+    ) -> Result<bool, RpcError> {
         let (params, verdict) = purged(row)?;
         let id = text(row, "id").ok_or_else(RpcError::internal)?;
         let now = now_ms();
@@ -428,7 +504,7 @@ impl Core {
             .all(
                 "UPDATE judge_holds SET state = ?, by = ?, resolved_at = ?, params = ?,
                  verdict = ?, claim = NULL WHERE id = ? AND state = ? AND claim IS ?
-                 AND (? != 'released' OR expires_at > ?) RETURNING id",
+                 AND (? = 0 OR expires_at > ?) RETURNING id",
                 &[
                     string(state),
                     by.map_or(SqlValue::Null, string),
@@ -438,15 +514,12 @@ impl Core {
                     string(id),
                     string(text(row, "state").ok_or_else(RpcError::internal)?),
                     text(row, "claim").map_or(SqlValue::Null, string),
-                    string(state),
+                    SqlValue::Int(i64::from(require_live)),
                     SqlValue::Int(now),
                 ],
             )
             .await?;
-        if updated.is_empty() {
-            return Err(no_hold(id));
-        }
-        Ok(())
+        Ok(!updated.is_empty())
     }
 
     pub async fn judge_sweep(&mut self) -> Result<(), RpcError> {
@@ -463,12 +536,17 @@ impl Core {
             let from = text(&row, "from_ep").ok_or_else(RpcError::internal)?;
             let id = text(&row, "id").ok_or_else(RpcError::internal)?;
             let detail = stored_detail(&row)?;
-            self.resolve_hold(&row, "expired", None).await?;
+            if !self.try_resolve_hold(&row, "expired", None, false).await? {
+                continue;
+            }
             self.audit("judge_expire", Some(from), Some(id), detail)
                 .await?;
-            let unknown = text(&row, "state") == Some("releasing") && text(&row, "claim").is_none();
+            let releasing = text(&row, "state") == Some("releasing");
+            let unknown = releasing && text(&row, "claim").is_none();
             let outcome = if unknown {
                 "with delivery unconfirmed"
+            } else if releasing {
+                "before delivery"
             } else {
                 "without review and was not delivered"
             };
@@ -477,7 +555,7 @@ impl Core {
                 &format!("relay: your message held for review as {id} expired {outcome}"),
             )
             .await?;
-            if let Err(error) = Box::pin(self.obj_hold_refused(id)).await {
+            if !unknown && let Err(error) = Box::pin(self.obj_hold_refused(id)).await {
                 tracing::warn!(%error, "an expired hold's chat turn was not taken back");
             }
         }

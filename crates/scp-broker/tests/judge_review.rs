@@ -1,7 +1,7 @@
 mod messages_support;
 
 use messages_support::{TestCore, params};
-use scp_broker::core::{Core, now_ms};
+use scp_broker::core::Core;
 use scp_broker::messages::Origin;
 use scp_broker::proto::Limits;
 use scp_broker::state::Mode;
@@ -297,7 +297,7 @@ async fn restart_only_recovers_a_claim_whose_local_delivery_did_not_commit() {
     .await
     .expect("restart");
     let human = reviewer(&mut test, true).await;
-    for (hold, state) in [(local, "held"), (unknown, "releasing")] {
+    for (hold, state) in [(&local, "held"), (&unknown, "releasing")] {
         let review = params(json!({"id":hold["id"]}));
         let shown = test
             .core
@@ -319,25 +319,28 @@ async fn restart_only_recovers_a_claim_whose_local_delivery_did_not_commit() {
         .await
         .expect("claims");
     assert!(claims.is_empty());
-    test.store
-        .all(
-            "UPDATE judge_holds SET expires_at = ? WHERE state = 'held'",
-            &[SqlValue::Int(now_ms())],
-        )
-        .await
-        .expect("expire recovered hold");
-    test.core.judge_sweep().await.expect("sweep");
-    let notice = test
+    let review = params(json!({"id":local["id"]}));
+    let released = test
         .core
-        .inbox("sender", &params(json!({})))
+        .review_hold(human, "hold_release", &review)
         .await
-        .expect("notice");
-    assert!(
-        notice["messages"][0]["body"]["text"]
-            .as_str()
-            .expect("text")
-            .ends_with("expired without review and was not delivered")
-    );
+        .expect("release recovered hold");
+    test.core
+        .review_hold(human, "hold_release", &review)
+        .await
+        .expect_err("already released");
+    let retry = hold(&mut test, json!({"client_id":"local"})).await;
+    assert_eq!(retry["id"], released["id"]);
+    assert_eq!(retry["duplicate"], true);
+    let inbox = test
+        .core
+        .inbox("recipient", &params(json!({})))
+        .await
+        .expect("inbox");
+    let messages = inbox["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["id"], released["id"]);
+    assert_eq!(messages[0]["body"]["text"], SUSPECT);
     test.close().await;
 }
 
