@@ -390,8 +390,10 @@ pub struct HubWrite {
     pub drop_topic_unread: Option<TopicMailDrop>,
     /// Move every unmuted contact subscription of these topics to this sequence.
     pub topic_xcursors: Vec<(String, i64)>,
-    /// Replace the stored result of a send keyed by sender and client id, as a publish settles its contact deliveries.
+    /// Settle both retry records for a publish keyed by sender and client id.
     pub idempotency_results: Vec<(String, String, String)>,
+    /// Original input fingerprint for the keyed result written by route_message.
+    pub judge_fingerprint: Option<String>,
     /// Release only a still held, unexpired message, or roll back the entire write.
     pub release: Option<Box<HoldRelease>>,
 }
@@ -880,6 +882,8 @@ pub trait RelayStore: Send + Sync + 'static {
         from_ep: &str,
         client_id: &str,
     ) -> Result<Option<Hold>>;
+    /// The sender's open hold keys, newest first, including unnormalized keys.
+    async fn waiting_hold_keys(&self, account_id: &str, from_ep: &str) -> Result<Vec<String>>;
     /// Expired held or releasing messages and held messages awaiting review, oldest first.
     async fn due_holds(&self, account_id: &str, now: i64) -> Result<Vec<Hold>>;
     /// Replace a hold's mutable fields while it is in state `expect`; false when it is not.

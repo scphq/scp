@@ -299,6 +299,12 @@ impl Review {
 }
 
 #[derive(Clone)]
+pub(super) struct JudgedSend {
+    fingerprint: Option<String>,
+    redacted: Option<Value>,
+}
+
+#[derive(Clone)]
 pub(super) struct Release {
     hold: Hold,
     fingerprint: String,
@@ -312,7 +318,13 @@ impl Connection {
             .map_or(expires, |r| expires.min(r.hold.expires_at))
     }
 
-    pub(super) fn stage_release(&self, changes: &mut HubWrite, result: &mut Value) -> Result<()> {
+    pub(super) fn stage_judgment(&self, changes: &mut HubWrite, result: &mut Value) -> Result<()> {
+        if let Some(judged) = &self.judged {
+            changes.judge_fingerprint = judged.fingerprint.clone();
+            if let Some(redacted) = &judged.redacted {
+                result["redacted"] = redacted.clone();
+            }
+        }
         let Some(release) = &self.release else {
             return Ok(());
         };
@@ -414,16 +426,19 @@ impl AccountHub {
     }
 
     pub(super) async fn held_retry(&self, from: &str, p: &Value) -> Result<Option<Value>> {
-        let Some(raw) = p["client_id"].as_str() else {
-            return Ok(None);
-        };
         let Some(key) = send::client_key(p)? else {
             return Ok(None);
         };
         let key = key.as_str();
         let mut held = self.store.waiting_hold(&self.account_id, from, key).await?;
-        if held.is_none() && raw != key {
-            held = self.store.waiting_hold(&self.account_id, from, raw).await?;
+        if held.is_none() {
+            let keys = self.store.waiting_hold_keys(&self.account_id, from).await?;
+            if let Some(raw) = keys.into_iter().find(|raw| {
+                send::client_key(&json!({"client_id":raw}))
+                    .is_ok_and(|clean| clean.as_deref() == Some(key))
+            }) {
+                held = self.store.waiting_hold(&self.account_id, from, &raw).await?;
+            }
         }
         let Some(held) = held else {
             return Ok(None);
@@ -451,7 +466,12 @@ impl AccountHub {
         else {
             return self.send_message(c, from, p, floor, false).await;
         };
-        if !self.judging().await? {
+        let client_id = send::client_key(p)?;
+        let seen = match &client_id {
+            Some(key) => self.judge_seen(from, key, p).await.transpose(),
+            None => None,
+        };
+        if seen.is_none() && !self.judging().await? {
             return self.send_message(c, from, p, floor, false).await;
         }
         if find_secret(body).is_some() {
@@ -486,19 +506,19 @@ impl AccountHub {
             Ok(()) => self.send_targets(c, from, p, kind, &sender, &rows).await,
             Err(e) => Err(e),
         };
-        let (Ok((_, _, recipients)), Ok(client_id)) = (checked, send::client_key(p)) else {
+        let Ok((_, _, recipients)) = checked else {
             return self.send_message(c, from, p, floor, false).await;
         };
-        if let Some(key) = client_id {
-            if let Some(seen) = self.judge_seen(from, &key, p).await? {
-                return Ok(seen);
-            }
-            if let Some(prior) = self.prior_send(from, &key).await? {
-                // A second lookup could miss at the retention boundary and send without judging.
-                return self
-                    .send_with_prior(c, from, p, floor, false, Some(prior))
-                    .await;
-            }
+        if let Some(result) = seen {
+            return result;
+        }
+        let prior = self.prior_send(from, client_id.as_deref(), None).await?;
+        if let Some(record) = &prior
+            && let Some(result) = self
+                .send_with_prior(c, from, p, floor, false, Some(record.clone()))
+                .await?
+        {
+            return Ok(result);
         }
         if recipients.is_empty() {
             return self.send_message(c, from, p, floor, false).await;
@@ -535,6 +555,11 @@ impl AccountHub {
                 "the relay judge answers once the account is released",
             ));
         }
+        if let Some(record) = &prior
+            && verdict.verdict != "redact"
+        {
+            return Err(reused(&record.client_id));
+        }
         let mut detail = detail(&verdict, body, &to);
         if let Some(topic) = topic_of(p) {
             detail["topic"] = json!(topic);
@@ -560,35 +585,42 @@ impl AccountHub {
                 Err(error)
             }
             "hold" => self.hold(c, from, p, &verdict, &to, ttl, detail).await,
-            "redact" => {
-                let applied = apply_redactions(body, &verdict.redactions);
-                let mut sent = p.clone();
-                sent["body"] = json!(applied.text);
-                let mut result = self.send_message(c, from, &sent, floor, false).await?;
-                let redacted = json!({"n":applied.n,"kinds":applied.kinds});
-                detail["redacted"] = redacted.clone();
-                result["redacted"] = redacted;
-                self.judge_audit(
-                    if verdict.source == "error" {
+            _ => {
+                let mut sent;
+                let params = if verdict.verdict == "redact" {
+                    let applied = apply_redactions(body, &verdict.redactions);
+                    sent = p.clone();
+                    sent["body"] = json!(applied.text);
+                    detail["redacted"] = json!({"n":applied.n,"kinds":applied.kinds});
+                    &sent
+                } else {
+                    p
+                };
+                if let Some(record) = prior {
+                    let mut result = self
+                        .send_with_prior(c, from, params, floor, false, Some(record))
+                        .await?
+                        .ok_or_else(|| reused(client_id.as_deref().unwrap_or_default()))?;
+                    result["redacted"] = detail["redacted"].clone();
+                    return Ok(result);
+                }
+                let mut conn = c.clone();
+                conn.judged = Some(Box::new(JudgedSend {
+                    fingerprint: client_id.map(|_| fingerprint(p)),
+                    redacted: detail.get("redacted").cloned(),
+                }));
+                let result = self.send_message(&conn, from, params, floor, false).await?;
+                if result["duplicate"] != true
+                    && (verdict.source == "error" || verdict.verdict == "redact")
+                {
+                    let kind = if verdict.source == "error" {
                         "judge_skipped"
                     } else {
                         "judge_redact"
-                    },
-                    from,
-                    result["id"].as_str(),
-                    detail,
-                )
-                .await?;
-                self.judge_remember(from, p, &result).await?;
-                Ok(result)
-            }
-            _ => {
-                let result = self.send_message(c, from, p, floor, false).await?;
-                if verdict.source == "error" {
-                    self.judge_audit("judge_skipped", from, result["id"].as_str(), detail)
+                    };
+                    self.judge_audit(kind, from, result["id"].as_str(), detail)
                         .await?;
                 }
-                self.judge_remember(from, p, &result).await?;
                 Ok(result)
             }
         }
@@ -675,35 +707,6 @@ impl AccountHub {
         reach
     }
 
-    /// Keeps a judged send's result under its client_id; one whose contact deliveries are still to run keeps it once they settle.
-    async fn judge_remember(&mut self, from: &str, p: &Value, result: &Value) -> Result<()> {
-        if let Some(fanout) = &mut self.topic_fanout
-            && result["duplicate"] != true
-        {
-            fanout.judged = Some(p.clone());
-            return Ok(());
-        }
-        self.judge_keep(from, p, result).await
-    }
-
-    pub(super) async fn judge_keep(&self, from: &str, p: &Value, result: &Value) -> Result<()> {
-        if let Some(client_id) = send::client_key(p)?
-            && result["duplicate"] != true
-        {
-            self.store
-                .put_judge_sent(
-                    &self.account_id,
-                    from,
-                    &client_id,
-                    &fingerprint(p),
-                    &result.to_string(),
-                    crate::now_ms(),
-                )
-                .await?;
-        }
-        Ok(())
-    }
-
     async fn reviewable(&self, id: &str) -> Result<Hold> {
         let hold = self
             .store
@@ -714,6 +717,8 @@ impl AccountHub {
         if self.judge_setup.is_none() {
             return Err(no_judge());
         }
+        #[cfg(test)]
+        Self::pause_review().await;
         Ok(hold)
     }
 
@@ -799,11 +804,9 @@ impl AccountHub {
         if result["duplicate"] == true {
             // An earlier delivery already committed, so the send skipped route_message.
             let mut changes = HubWrite::default();
-            conn.stage_release(&mut changes, &mut result)?;
+            conn.stage_judgment(&mut changes, &mut result)?;
             let write = self.store.hub_write(&self.account_id, changes).await;
             self.release_write(&conn, write, Error::from).await?;
-        } else if let Some(fanout) = &mut self.topic_fanout {
-            fanout.judged = Some(params);
         }
         if let Some(ask) = &ask {
             self.obj_held_sent(id, ask, string(&result, "id")).await;

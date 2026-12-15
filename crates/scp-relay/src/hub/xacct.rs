@@ -1412,19 +1412,16 @@ pub(super) struct Fanout {
     client_id: Option<String>,
     outs: Vec<TopicOut>,
     refused: usize,
-    /// the params of a judged publish, whose result is kept for a repeat once it is settled
-    pub(super) judged: Option<Value>,
 }
 
 impl Fanout {
-    pub(super) fn failed(from: &str, key: String) -> Self {
+    pub(super) fn empty(from: &str, key: String) -> Self {
         Self {
             result: Value::Null,
             from: from.into(),
             client_id: Some(key),
             outs: Vec::new(),
             refused: 0,
-            judged: None,
         }
     }
 }
@@ -1772,7 +1769,6 @@ impl AccountHub {
             client_id: send::client_key(p)?,
             outs,
             refused,
-            judged: None,
         }))
     }
 
@@ -2046,7 +2042,6 @@ impl Hub {
             client_id,
             outs,
             refused,
-            judged,
         } = f;
         let own = account.lock().await.account_id.clone();
         let mut add = |key: &str, n: u64| {
@@ -2106,12 +2101,9 @@ impl Hub {
         if let Some(client_id) = client_id {
             changes
                 .idempotency_results
-                .push((from.clone(), client_id, result.to_string()));
+                .push((from, client_id, result.to_string()));
         }
         hub.store.hub_write(&hub.account_id, changes).await?;
-        if let Some(p) = judged {
-            hub.judge_keep(&from, &p, &result).await?;
-        }
         Ok(result)
     }
 }

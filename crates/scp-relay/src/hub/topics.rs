@@ -926,7 +926,7 @@ impl AccountHub {
         p: &Value,
         floor: u64,
         prior: Option<Idempotency>,
-    ) -> Result<Value> {
+    ) -> Result<Option<Value>> {
         server_fields(p)?;
         for k in ["reply_to", "require_reply", "live"] {
             if p.get(k).is_some() {
@@ -1007,11 +1007,8 @@ impl AccountHub {
             ])
             .to_string(),
         );
-        if let Some(result) = self
-            .send_replay(from, client_id.as_deref(), prior, &payload, now)
-            .await?
-        {
-            return Ok(result);
+        if let Some(seen) = self.prior_send(from, client_id.as_deref(), prior).await? {
+            return send::replay(seen, &payload, now);
         }
         let sf = fields(&sender);
         let causal = if sf["received_at"]
@@ -1205,7 +1202,7 @@ impl AccountHub {
         } else {
             0
         };
-        c.stage_release(&mut changes, &mut result)?;
+        c.stage_judgment(&mut changes, &mut result)?;
         let idem = client_id.as_ref().map(|client_id| {
             let mut stored = result.clone();
             if waiting > 0 {
@@ -1262,15 +1259,16 @@ impl AccountHub {
             .topic_contacts(&sender, &t.row, &envelope, p, expires)
             .await
         {
+            Ok(None) if waiting > 0 => client_id.map(|key| xacct::Fanout::empty(from, key)),
             Ok(fanout) => fanout,
             Err(_) if c.release.is_some() => {
                 tracing::warn!("contact subscriptions unavailable after hold release");
                 result["refused"] = json!(refusals.len() + waiting);
-                client_id.map(|key| xacct::Fanout::failed(from, key))
+                client_id.map(|key| xacct::Fanout::empty(from, key))
             }
             Err(error) => return Err(error),
         };
-        Ok(result)
+        Ok(Some(result))
     }
 
     /// A call on a contact account's topic: the sender this connection acts as, checked here, then the step that reaches that account.

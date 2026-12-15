@@ -38,6 +38,14 @@ struct Judged {
 async fn judged(model: Model, enabled: bool) -> Judged {
     judged_at("sqlite::memory:", model, enabled).await
 }
+async fn judged_db() -> (Judged, sqlx::SqlitePool, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(crate::random("scp-judge-"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let url = format!("sqlite://{}", dir.join("relay.db").display());
+    let j = judged_at(&url, Model::default(), true).await;
+    let db = sqlx::SqlitePool::connect(&url).await.unwrap();
+    (j, db, dir)
+}
 async fn account_grant(store: &dyn RelayStore, handle: &str) -> Grant {
     crate::admin::account(store, handle).await.unwrap();
     let (a, m) = crate::admin::member(store, handle, "member", None, None)
@@ -106,6 +114,25 @@ async fn judged_at(url: &str, model: Model, enabled: bool) -> Judged {
     }
 }
 impl Judged {
+    fn redact(&self) {
+        self.model.answers.lock().unwrap().push_back(Ok(answer(
+            "redact",
+            &["private"],
+            &[("plan", "private")],
+        )));
+    }
+
+    async fn retry_records(&self, from: &str, key: &str) -> (Value, Value) {
+        let store = &self.hub.store;
+        let id = &self.grant.user_id;
+        let sent = store.idempotency(id, from, key).await.unwrap().unwrap();
+        let (_, judged) = store.judge_sent(id, from, key, 0).await.unwrap().unwrap();
+        (
+            serde_json::from_str(&sent.result).unwrap(),
+            serde_json::from_str(&judged).unwrap(),
+        )
+    }
+
     async fn held(&self, params: &Value) -> scp_relay_store::Hold {
         self.model.answers.lock().unwrap().push_back(Ok(answer(
             "hold",
@@ -299,12 +326,139 @@ async fn enabling_the_judge_does_not_hold_an_earlier_delivery() {
         .push_back(Ok(answer("hold", &["private"], &[])));
     params["client_id"] = json!(" c\u{200b}1 ");
     j.retry(params.clone(), first["result"].clone()).await;
+    assert_eq!(j.model.calls.load(Ordering::SeqCst), 0);
     params["body"] = json!("new plan");
     let changed = j.send(params).await;
     assert_eq!(changed["error"]["data"]["code"], "invalid_params");
-    assert_eq!(j.model.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(j.model.calls.load(Ordering::SeqCst), 1);
+    let holds = j.hub.store.holds(&j.grant.user_id, None, 1).await.unwrap();
+    assert!(holds.is_empty());
     assert!(j.audit().await.is_empty());
     assert_eq!(j.inbox().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_legacy_redacted_delivery_replays_only_after_the_redacted_hash_matches() {
+    let j = judged(Model::default(), false).await;
+    let mut params = json!({"to":"direct/agent","body":"[redacted private]","client_id":"c1"});
+    let first = j.send(params.clone()).await;
+    assert!(first["result"]["id"].is_string(), "{first}");
+    j.hub
+        .store
+        .set_judge_enabled(&j.grant.user_id, true, crate::now_ms())
+        .await
+        .unwrap();
+    params["body"] = json!("plan");
+    j.redact();
+    let mut expected = first["result"].clone();
+    expected["redacted"] = json!({"n":1,"kinds":["private"]});
+    j.retry(params.clone(), expected).await;
+    params["body"] = json!("another plan");
+    j.redact();
+    let changed = j.send(params).await;
+    assert_eq!(changed["error"]["data"]["code"], "invalid_params");
+    assert_eq!(j.model.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(j.inbox().await.len(), 1);
+    assert!(j.audit().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_judged_publish_replays_before_and_after_contact_fanout() {
+    for redact in [true, false] {
+        let j = judged(Model::default(), true).await;
+        j.topic().await;
+        let peer = j.contact_subscriber().await;
+        if redact {
+            j.redact();
+        }
+        let params = json!({"topic":"acme/#news","body":"plan","client_id":"post"});
+        let call = json!({"from":"sender","method":"publish","params":params});
+        let mut local = j.account.lock().await;
+        let step = local
+            .dispatch(&j.bridge, "post", "topic_forward", &call, true)
+            .await
+            .unwrap();
+        let xacct::Dispatch::Fanout(fanout) = step else {
+            panic!("expected a contact delivery");
+        };
+        let rows = local.endpoints().await.unwrap();
+        let sender = rows.iter().find(|e| e.handle == "sender").unwrap();
+        drop(local);
+        let retry = j.send(params.clone()).await;
+        assert_eq!(retry["error"]["data"]["code"], "rate_limited", "{retry}");
+        let (sent, judged) = j.retry_records(&sender.id, "post").await;
+        assert_eq!(judged, sent);
+        assert_eq!(judged["pending_contacts"], 1);
+        assert!(judged["pending_at"].is_number());
+        assert_eq!(judged["redacted"].is_object(), redact);
+        let settled = j.hub.fanout(&j.account, *fanout).await.unwrap();
+        assert_eq!(settled["refused"], 0);
+        assert_eq!(settled["id"], sent["id"]);
+        assert!(settled.get("pending_at").is_none());
+        assert!(settled.get("pending_contacts").is_none());
+        let (sent, judged) = j.retry_records(&sender.id, "post").await;
+        assert_eq!(sent, settled);
+        assert_eq!(judged, settled);
+        j.retry(params, settled).await;
+        assert_eq!(j.model.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(j.inbox().await.len(), 1);
+        assert_eq!(j.hub.store.xinbox(&peer).await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_redacted_send_replays_even_when_the_post_commit_audit_fails() {
+    let (j, db, dir) = judged_db().await;
+    sqlx::query(
+        "CREATE TRIGGER reject_audit BEFORE INSERT ON audit WHEN NEW.kind='judge_redact'
+         BEGIN SELECT RAISE(ABORT, 'no audit'); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let params = json!({"to":"direct/agent","body":"plan","client_id":"c1"});
+    j.redact();
+    let first = j.send(params.clone()).await;
+    assert_eq!(first["error"]["data"]["code"], "unavailable", "{first}");
+    let retry = j.send(params).await;
+    let inbox = j.inbox().await;
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0]["body"]["text"], "[redacted private]");
+    assert_eq!(retry["result"]["duplicate"], true, "{retry}");
+    assert_eq!(retry["result"]["id"], inbox[0]["id"]);
+    assert_eq!(retry["result"]["deliveries"][0]["seq"], inbox[0]["seq"]);
+    assert_eq!(retry["result"]["redacted"]["n"], 1);
+    assert_eq!(j.model.calls.load(Ordering::SeqCst), 1);
+    db.close().await;
+    drop(j);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn a_failed_judged_write_rolls_back_both_pass_and_redact() {
+    let (j, db, dir) = judged_db().await;
+    sqlx::query(
+        "CREATE TRIGGER reject_result BEFORE INSERT ON judge_sent
+         BEGIN SELECT RAISE(ABORT, 'no result'); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    for body in ["work", "plan"] {
+        if body == "plan" {
+            j.redact();
+        }
+        let sent = j
+            .send(json!({"to":"direct/agent","body":body,"client_id":body}))
+            .await;
+        assert_eq!(sent["error"]["data"]["code"], "unavailable", "{sent}");
+        assert!(j.inbox().await.is_empty());
+    }
+    assert_eq!(j.hub.store.sent_count(&j.grant.user_id, 0).await.unwrap(), 0);
+    assert!(j.audit().await.is_empty());
+    db.close().await;
+    drop(j);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -373,6 +527,74 @@ async fn a_released_publish_records_pending_contacts_before_fanout() {
     assert_eq!(j.inbox().await.len(), 1);
     assert_eq!(j.hub.store.xinbox(&peer).await.unwrap().len(), 1);
     assert_eq!(j.audit().await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_fanout_write_leaves_both_retry_records_pending() {
+    let (j, db, dir) = judged_db().await;
+    j.topic().await;
+    let peer = j.contact_subscriber().await;
+    let params = json!({"topic":"acme/#news","body":"plan","client_id":"post"});
+    let hold = j.held(&params).await;
+    let mut local = j.account.lock().await;
+    let sent = local.hold_release(&hold.id, true, "owner").await.unwrap();
+    let mut fanout = local.topic_fanout.take().unwrap();
+    fanout.result = sent;
+    drop(local);
+    let pending = j.retry_records(&hold.from_ep, "post").await;
+    assert_eq!(pending.0, pending.1);
+    assert_eq!(pending.0["pending_contacts"], 1);
+    sqlx::query(
+        "CREATE TRIGGER reject_settlement BEFORE UPDATE ON judge_sent
+         BEGIN SELECT RAISE(ABORT, 'no settlement'); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let error = j.hub.fanout(&j.account, fanout).await.unwrap_err();
+    assert_eq!(error.code, "unavailable");
+    assert_eq!(j.retry_records(&hold.from_ep, "post").await, pending);
+    assert_eq!(j.hub.store.xinbox(&peer).await.unwrap().len(), 1);
+    let retry = j.send(params).await;
+    assert_eq!(retry["error"]["data"]["code"], "rate_limited", "{retry}");
+    db.close().await;
+    drop(j);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn the_last_contact_leaving_at_commit_settles_only_local_counts() {
+    let (j, db, dir) = judged_db().await;
+    j.topic().await;
+    let peer = j.contact_subscriber().await;
+    let params = json!({"topic":"acme/#news","body":"plan","client_id":"post"});
+    let hold = j.held(&params).await;
+    sqlx::query(
+        "CREATE TRIGGER unsubscribe AFTER INSERT ON idempotency
+         WHEN json_extract(NEW.result, '$.pending_contacts')=1
+         BEGIN DELETE FROM topic_xsubs WHERE account_id=NEW.account_id; END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let sent = j
+        .hub
+        .judge_release(&j.account_ref(), &hold.id, true, "owner")
+        .await
+        .unwrap();
+    assert_eq!(sent["refused"], 0);
+    assert_eq!(sent["redacted"]["n"], 1);
+    assert!(sent.get("pending_at").is_none());
+    assert!(sent.get("pending_contacts").is_none());
+    j.retry(params, sent.clone()).await;
+    let (ordinary, judged) = j.retry_records(&hold.from_ep, "post").await;
+    assert_eq!(ordinary, sent);
+    assert_eq!(judged, sent);
+    assert_eq!(j.inbox().await.len(), 1);
+    assert!(j.hub.store.xinbox(&peer).await.unwrap().is_empty());
+    db.close().await;
+    drop(j);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -585,6 +807,36 @@ async fn startup_keeps_a_release_whose_delivery_is_unconfirmed() {
 }
 
 #[tokio::test]
+async fn redacted_sends_and_releases_replay_with_judging_off() {
+    let j = judged(Model::default(), true).await;
+    let direct = json!({"to":"direct/agent","body":"plan","client_id":"direct"});
+    let reviewed = json!({"to":"direct/agent","body":"held plan","client_id":"review"});
+    j.redact();
+    let sent = j.send(direct.clone()).await;
+    let hold = j.held(&reviewed).await;
+    let released = j
+        .hub
+        .judge_release(&j.account_ref(), &hold.id, true, "owner")
+        .await
+        .unwrap();
+    assert_eq!(sent["result"]["redacted"]["n"], 1);
+    assert_eq!(released["redacted"]["n"], 1);
+    j.hub
+        .store
+        .set_judge_enabled(&j.grant.user_id, false, crate::now_ms())
+        .await
+        .unwrap();
+    j.retry(direct, sent["result"].clone()).await;
+    j.account.lock().await.judge_setup = None;
+    j.retry(reviewed, released).await;
+    let changed = json!({"to":"direct/agent","body":"[redacted private]","client_id":"direct"});
+    let error = j.send(changed).await;
+    assert_eq!(error["error"]["data"]["code"], "invalid_params");
+    assert_eq!(j.model.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(j.inbox().await.len(), 2);
+}
+
+#[tokio::test]
 async fn a_keyed_retry_stays_held_with_judging_off() {
     let j = judged(Model::default(), true).await;
     let params = json!({"to":"direct/agent","body":"plan","client_id":"c1"});
@@ -649,8 +901,16 @@ async fn a_legacy_hold_releases_under_the_clean_key_and_old_results_still_replay
     legacy.client_id = Some(raw.into());
     legacy.params = params.to_string();
     store.put_hold(&account.id, legacy.clone()).await.unwrap();
-    let held = j.send(params.clone()).await;
-    assert_eq!(held["result"]["held"]["hold_id"], legacy.id);
+    for key in [raw, "c1 ", "c1"] {
+        params["client_id"] = json!(key);
+        let held = j.send(params.clone()).await;
+        assert_eq!(held["result"]["held"]["hold_id"], legacy.id, "{held}");
+    }
+    let mut changed = params.clone();
+    changed["body"] = json!("new plan");
+    let error = j.send(changed).await;
+    assert_eq!(error["error"]["data"]["code"], "invalid_params");
+    assert_eq!(j.model.calls.load(Ordering::SeqCst), 1);
     let sent = j
         .hub
         .judge_release(&account, &legacy.id, true, "owner")
@@ -708,32 +968,108 @@ async fn refusing_without_a_judge_does_not_expire_other_holds() {
     assert!(j.sender_notices().await.is_empty());
 }
 
-#[tokio::test]
-async fn release_racing_refusal_reports_one_decision_and_one_missing_hold() {
-    let j = judged(Model::default(), true).await;
+tokio::task_local! {
+    static REVIEW_PAUSE: (Arc<Notify>, Arc<Notify>);
+}
+
+impl AccountHub {
+    pub(in crate::hub) async fn pause_review() {
+        if let Ok((read, resume)) = REVIEW_PAUSE.try_with(Clone::clone) {
+            read.notify_one();
+            resume.notified().await;
+        }
+    }
+}
+
+async fn review_races(url: &str) {
+    let j = judged_at(url, Model::default(), true).await;
     let account = j.account_ref();
-    let hold = j
-        .held(&json!({"to":"direct/agent","body":"plan","client_id":"race"}))
-        .await;
     let other = j.hub.rebuilt(None);
     other.judge_holds(&account, None).await.unwrap();
-    let mut local = j.account.lock().await;
-    let (released, refused) = tokio::join!(
-        local.hold_release(&hold.id, false, "owner"),
-        other.judge_refuse(&account, &hold.id, "no", "reviewer"),
-    );
-    drop(local);
-    let (error, state, copies) = match (released, refused) {
-        (Err(error), Ok(_)) => (error.wire(), "refused", 0),
-        (Ok(_), Err(error)) => (error, "released", 1),
-        outcomes => panic!("expected one decision: {outcomes:?}"),
+    for (state, release_loses) in [("refused", true), ("released", false)] {
+        let body = format!("{state} plan");
+        let hold = j
+            .held(&json!({"to":"direct/agent","body":body,"client_id":state}))
+            .await;
+        let read = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let loser = REVIEW_PAUSE.scope((read.clone(), resume.clone()), async {
+            let mut local = j.account.lock().await;
+            if release_loses {
+                local.hold_release(&hold.id, false, "owner").await
+            } else {
+                local.hold_refuse(&hold.id, "no", "reviewer").await
+            }
+        });
+        let winner = async {
+            read.notified().await;
+            if release_loses {
+                other
+                    .judge_refuse(&account, &hold.id, "no", "reviewer")
+                    .await
+                    .unwrap();
+            } else {
+                other
+                    .judge_release(&account, &hold.id, false, "owner")
+                    .await
+                    .unwrap();
+            }
+            resume.notify_one();
+        };
+        let race = async { tokio::join!(loser, winner) };
+        let (lost, ()) = tokio::time::timeout(Duration::from_secs(10), race)
+            .await
+            .expect("review stalled");
+        let error = lost.unwrap_err();
+        assert_eq!(error.code, "not_found");
+        assert_eq!(error.message, format!("no held message {}", hold.id));
+        assert_eq!(j.stored_hold(&hold.id).await.state, state);
+        let overrides = j
+            .audit()
+            .await
+            .into_iter()
+            .filter(|e| e.kind == "judge_override" && e.reference.as_ref() == Some(&hold.id))
+            .count();
+        assert_eq!(overrides, 1);
+        assert_eq!(j.inbox().await.len(), usize::from(!release_loses));
+        let saved = j
+            .hub
+            .store
+            .judge_sent(&account.id, &hold.from_ep, state, 0)
+            .await
+            .unwrap();
+        assert_eq!(saved.is_some(), !release_loses);
+    }
+}
+
+#[tokio::test]
+async fn release_racing_refusal_reports_one_decision_and_one_missing_hold() {
+    review_races("sqlite::memory:").await;
+}
+
+#[tokio::test]
+async fn postgres_release_racing_refusal() {
+    let Ok(url) = std::env::var("SCP_RELAY_TEST_PG") else {
+        return;
     };
-    assert_eq!(error["data"]["code"], "not_found", "{error}");
-    assert_eq!(error["message"], format!("no held message {}", hold.id));
-    let row = j.stored_hold(&hold.id).await;
-    assert_eq!(row.state, state);
-    assert_eq!(j.audit().await.len(), 2);
-    assert_eq!(j.inbox().await.len(), copies);
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let name = format!("scp_judge_{:016x}", rand::random::<u64>());
+    let mut url = reqwest::Url::parse(&url).unwrap();
+    url.set_path(&name);
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let result = tokio::spawn(async move { review_races(url.as_str()).await }).await;
+    sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    result.unwrap();
 }
 
 #[tokio::test]
@@ -822,11 +1158,7 @@ async fn an_unconfirmed_release_can_only_expire() {
 
 #[tokio::test]
 async fn release_rolls_back_with_the_delivery_but_survives_a_failed_notice() {
-    let dir = std::env::temp_dir().join(crate::random("scp-judge-"));
-    std::fs::create_dir_all(&dir).unwrap();
-    let url = format!("sqlite://{}", dir.join("relay.db").display());
-    let j = judged_at(&url, Model::default(), true).await;
-    let db = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let (j, db, dir) = judged_db().await;
     let account = j.account_ref();
     let params = json!({"to":"direct/agent","body":"plan","client_id":"c1"});
     let hold = j.held(&params).await;

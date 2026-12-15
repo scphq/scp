@@ -1358,6 +1358,7 @@ async fn hub_suite(s: Arc<dyn RelayStore>) {
             Some(idempotency),
             HubWrite {
                 states: vec![("sent".into(), Some("true".into()))],
+                judge_fingerprint: Some("original".into()),
                 ..HubWrite::default()
             },
         )
@@ -1372,6 +1373,10 @@ async fn hub_suite(s: Arc<dyn RelayStore>) {
     )
     .unwrap();
     assert_eq!(result["deliveries"][0]["seq"], ds[0].seq);
+    assert_eq!(
+        s.judge_sent("hub", &endpoint.id, "send", 0).await.unwrap(),
+        Some(("original".into(), result.to_string()))
+    );
     assert_eq!(s.sent_count("hub", 0).await.unwrap(), 1);
     assert_eq!(s.sent_count("hub", 4).await.unwrap(), 0);
     assert_eq!(s.sent_count("b", 0).await.unwrap(), 1);
@@ -2366,6 +2371,11 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     claimed.state = "releasing".into();
     assert!(s.update_hold("a", claimed.clone(), "held").await.unwrap());
     assert!(!s.update_hold("a", claimed.clone(), "held").await.unwrap());
+    assert_eq!(
+        s.waiting_hold_keys("a", "ep1").await.unwrap(),
+        ["c-h2", "c-h1"]
+    );
+    assert!(s.waiting_hold_keys("a", "ep2").await.unwrap().is_empty());
     assert!(s.hold_accounts(109).await.unwrap().is_empty());
     assert_eq!(s.hold_accounts(110).await.unwrap()[0].id, "a");
     assert_eq!(s.due_holds("a", 110).await.unwrap(), vec![claimed.clone()]);
@@ -2395,6 +2405,7 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     );
     assert_eq!(s.hold("a", "h1").await.unwrap(), Some(resolved));
     assert!(s.waiting_hold("a", "ep1", "c-h1").await.unwrap().is_none());
+    assert_eq!(s.waiting_hold_keys("a", "ep1").await.unwrap(), ["c-h2"]);
     s.put_judge_sent("a", "ep1", "c1", "f1", "{\"id\":\"m1\"}", 40)
         .await
         .unwrap();

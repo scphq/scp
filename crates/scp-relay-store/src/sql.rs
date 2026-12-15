@@ -919,6 +919,12 @@ impl Transaction {
                 let mut stored: Idempotency = row.payload()?;
                 stored.result = result.clone();
                 self.execute("UPDATE idempotency SET result=$4,payload=$5 WHERE account_id=$1 AND from_ep=$2 AND client_id=$3", args![a, &from, &client, &result, &json(&stored)?]).await?;
+                self.execute(
+                    "UPDATE judge_sent SET result=$4
+                     WHERE account_id=$1 AND from_ep=$2 AND client_id=$3",
+                    args![a, &from, &client, &result],
+                )
+                .await?;
             }
         }
         for (topic, cursor) in changes.topic_xcursors {
@@ -1946,6 +1952,7 @@ impl<T: Backend> RelayStore for T {
         if let Some(release) = &mut changes.release {
             delivery_sequences(&mut release.result, &out);
         }
+        let fingerprint = changes.judge_fingerprint.take();
         t.hub_write(a, changes).await?;
         if let Some(mut i) = i {
             valid(&i.result)?;
@@ -1953,6 +1960,13 @@ impl<T: Backend> RelayStore for T {
             if result["deliveries"].is_array() {
                 delivery_sequences(&mut result, &out);
                 i.result = result.to_string();
+            }
+            if let Some(digest) = fingerprint {
+                t.execute(
+                    KEEP_JUDGED,
+                    args![a, &i.from_ep, &i.client_id, &digest, &i.result, i.created_at],
+                )
+                .await?;
             }
             t.execute("INSERT INTO idempotency(account_id,from_ep,client_id,created_at,payload,payload_hash,result) VALUES($1,$2,$3,$4,$5,$6,$7)",args![a,&i.from_ep,&i.client_id,i.created_at,&json(&i)?,&i.payload_hash,&i.result]).await?;
         }
@@ -2402,6 +2416,19 @@ impl<T: Backend> RelayStore for T {
     }
     async fn waiting_hold(&self, a: &str, from: &str, client_id: &str) -> Result<Option<Hold>> {
         Ok(self.db().rows(&format!("SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND from_ep=$2 AND client_id=$3 AND state IN ('held','releasing') ORDER BY created_at DESC LIMIT 1"),args![a,from,client_id]).await?.first().map(hold).transpose()?)
+    }
+    async fn waiting_hold_keys(&self, a: &str, from: &str) -> Result<Vec<String>> {
+        self.db()
+            .rows(
+                "SELECT client_id FROM judge_holds WHERE account_id=$1 AND from_ep=$2
+                 AND client_id IS NOT NULL AND state IN ('held','releasing')
+                 ORDER BY created_at DESC,id DESC",
+                args![a, from],
+            )
+            .await?
+            .iter()
+            .map(|r| r.text("client_id"))
+            .collect()
     }
     async fn due_holds(&self, a: &str, now: i64) -> Result<Vec<Hold>> {
         self.db().rows(&format!("SELECT {HOLD} FROM judge_holds WHERE account_id=$1 AND ((state IN ('held','releasing') AND expires_at<=$2) OR (state='held' AND review IS NOT NULL)) ORDER BY created_at,id"),args![a,now]).await?.iter().map(hold).collect()

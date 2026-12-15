@@ -34,39 +34,31 @@ pub(super) fn duplicate(mut result: Value, client_id: &str, now: i64) -> Result<
     Ok(result)
 }
 
+pub(super) fn replay(seen: Idempotency, payload: &str, now: i64) -> Result<Option<Value>> {
+    if seen.payload_hash != payload {
+        return Ok(None);
+    }
+    let result = serde_json::from_str(&seen.result)
+        .map_err(|_| Error::new("unavailable", "invalid stored result"))?;
+    duplicate(result, &seen.client_id, now).map(Some)
+}
+
 impl AccountHub {
-    pub(super) async fn prior_send(&self, from: &str, key: &str) -> Result<Option<Idempotency>> {
+    pub(super) async fn prior_send(
+        &self,
+        from: &str,
+        key: Option<&str>,
+        prior: Option<Idempotency>,
+    ) -> Result<Option<Idempotency>> {
+        let (None, Some(key)) = (&prior, key) else {
+            return Ok(prior);
+        };
         let since = crate::now_ms() - LIMITS.idempotency_s as i64 * 1000;
         Ok(self
             .store
             .idempotency(&self.account_id, from, key)
             .await?
             .filter(|seen| seen.created_at >= since))
-    }
-
-    pub(super) async fn send_replay(
-        &self,
-        from: &str,
-        key: Option<&str>,
-        prior: Option<Idempotency>,
-        payload: &str,
-        now: i64,
-    ) -> Result<Option<Value>> {
-        let prior = match (prior, key) {
-            (None, Some(key)) => self.prior_send(from, key).await?,
-            (prior, _) => prior,
-        };
-        let Some(seen) = prior else {
-            return Ok(None);
-        };
-        if seen.payload_hash != payload {
-            return Err(invalid(
-                "client_id was already used for a different message",
-            ));
-        }
-        let result = serde_json::from_str(&seen.result)
-            .map_err(|_| Error::new("unavailable", "invalid stored result"))?;
-        duplicate(result, &seen.client_id, now).map(Some)
     }
 
     pub(super) async fn send_message(
@@ -88,9 +80,12 @@ impl AccountHub {
                 .await;
             return Err(error);
         }
-        self.send_with_prior(c, from, p, floor, notice, None).await
+        self.send_with_prior(c, from, p, floor, notice, None)
+            .await?
+            .ok_or_else(|| invalid("client_id was already used for a different message"))
     }
 
+    /// A hash mismatch returns None so the judge can try the redacted body.
     pub(super) async fn send_with_prior(
         &mut self,
         c: &Connection,
@@ -99,7 +94,7 @@ impl AccountHub {
         floor: u64,
         notice: bool,
         prior: Option<Idempotency>,
-    ) -> Result<Value> {
+    ) -> Result<Option<Value>> {
         if !notice && p["to"].as_str().is_some_and(scp_core::topic::is_topic) {
             return self.publish(c, from, p, floor, prior).await;
         }
@@ -217,7 +212,7 @@ impl AccountHub {
         floor: u64,
         notice: bool,
         prior: Option<Idempotency>,
-    ) -> Result<Value> {
+    ) -> Result<Option<Value>> {
         if !notice {
             server_fields(p)?;
         }
@@ -351,11 +346,8 @@ impl AccountHub {
             ])
             .to_string(),
         );
-        if let Some(result) = self
-            .send_replay(from, client_id.as_deref(), prior, &payload, now)
-            .await?
-        {
-            return Ok(result);
+        if let Some(seen) = self.prior_send(from, client_id.as_deref(), prior).await? {
+            return replay(seen, &payload, now);
         }
         let sf = fields(sender);
         let causal = if sf["received_at"]
@@ -461,13 +453,6 @@ impl AccountHub {
         if !warnings.is_empty() {
             result["warnings"] = json!(warnings);
         }
-        let idem = client_id.map(|client_id| Idempotency {
-            from_ep: from.into(),
-            client_id,
-            payload_hash: payload,
-            result: result.to_string(),
-            created_at: now,
-        });
         let mut changes = HubWrite::default();
         if !notice {
             for e in &recipients {
@@ -510,7 +495,14 @@ impl AccountHub {
             .states
             .iter()
             .any(|(key, _)| key.starts_with("pause:pair:"));
-        c.stage_release(&mut changes, &mut result)?;
+        c.stage_judgment(&mut changes, &mut result)?;
+        let idem = client_id.map(|client_id| Idempotency {
+            from_ep: from.into(),
+            client_id,
+            payload_hash: payload,
+            result: result.to_string(),
+            created_at: now,
+        });
         let deliveries = self
             .store
             .route_message(
@@ -567,7 +559,7 @@ impl AccountHub {
             )?;
         }
         self.fleet(json!({"type":"message","id":id,"thread":thread,"kind":kind,"from":self.address(sender),"to":recipients.iter().map(|e|self.address(e)).collect::<Vec<_>>()}));
-        Ok(result)
+        Ok(Some(result))
     }
     pub(super) async fn inbox(&self, c: &Connection, p: &Value) -> Result<Value> {
         let after = cursor(p)?;
