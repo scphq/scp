@@ -852,7 +852,10 @@ mod tests {
             "local/a  codex  online  peekable  no swarm hook reported"
         );
         row["hook_note"] = json!("unknown");
-        assert_eq!(list_line(&row, None, None), "local/a  codex  online  peekable");
+        assert_eq!(
+            list_line(&row, None, None),
+            "local/a  codex  online  peekable"
+        );
     }
 
     #[test]

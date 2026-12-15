@@ -372,7 +372,10 @@ async fn a_stale_binding_refuses_tools_and_ignores_hooks_before_reconnect() {
             .unwrap();
         refused(&mut core, tool, ErrorCode::Unauthorized).await;
         let caller = core.connection(tool).unwrap();
-        let err = core.first_tool_call(&caller, &Map::new()).await.unwrap_err();
+        let err = core
+            .first_tool_call(&caller, &Map::new())
+            .await
+            .unwrap_err();
         assert_eq!(err.data.unwrap().code, ErrorCode::Unauthorized);
         call(&mut core, client, "prompted", json!({})).await;
         let end = json!({"kind":"session_end","session_id":"one"});
@@ -407,7 +410,10 @@ async fn a_lost_takeover_does_not_grant_ownership_or_refresh_the_socket() {
     let row = core.must_endpoint(id).await.unwrap();
     assert_eq!(row["process"], before["process"]);
     assert_eq!(receipts(&row), (1, 0));
-    assert_eq!(core.connection(taking).unwrap().report_epoch, Some(epoch(&before)));
+    assert_eq!(
+        core.connection(taking).unwrap().report_epoch,
+        Some(epoch(&before))
+    );
     let _ = std::fs::remove_dir_all(&core.paths.dir);
 }
 
@@ -429,8 +435,14 @@ async fn only_the_taking_hook_reports_on_the_new_generation() {
     assert_eq!(text(&row, "process"), next["process"].as_str());
     assert_eq!(epoch(&row), generation + 1);
     assert_eq!(receipts(&row), (0, 1));
-    assert_eq!(core.connection(taking).unwrap().report_epoch, Some(epoch(&row)));
-    assert_eq!(core.connection(stale).unwrap().report_epoch, Some(generation));
+    assert_eq!(
+        core.connection(taking).unwrap().report_epoch,
+        Some(epoch(&row))
+    );
+    assert_eq!(
+        core.connection(stale).unwrap().report_epoch,
+        Some(generation)
+    );
     refused(&mut core, tool, ErrorCode::Unauthorized).await;
     let params = json!({"resume":result["token"],"session":"env:subject","process":process()});
     let (shim, _) = hello(&mut core, params).await;
@@ -447,7 +459,15 @@ async fn only_codex_is_marked_even_with_wake_and_restart_grace() {
     let mut core = fixture().await.unwrap();
     let mut rows = Vec::new();
     for harness in [
-        "claude-code", "codex", "grok", "agy", "kimi", "opencode", "muse", "pi", "cli",
+        "claude-code",
+        "codex",
+        "grok",
+        "agy",
+        "kimi",
+        "opencode",
+        "muse",
+        "pi",
+        "cli",
     ] {
         let identity = json!({"handle":harness,"harness":harness,
             "process":process(),"session":format!("env:{harness}")});
@@ -586,7 +606,10 @@ async fn only_live_local_views_show_the_note_without_conflicts() {
     assert_eq!(report(&mut core, tool).await, marked());
     let (reader, _) = hello(&mut core, json!({"observe":true})).await;
     for method in ["list", "snapshot", "watch"] {
-        assert!(visible(&call(&mut core, reader, method, json!({})).await, id));
+        assert!(visible(
+            &call(&mut core, reader, method, json!({})).await,
+            id
+        ));
     }
     let who = call(&mut core, tool, "whoami", json!({})).await;
     assert!(who.get("hook_note").is_none());
@@ -746,7 +769,10 @@ async fn repair_moves_the_tool_receipt_and_refreshes_the_moved_connection() {
     assert_eq!(moved.report_epoch, None);
     refused(&mut core, stale, ErrorCode::Unauthorized).await;
     call(&mut core, client, "prompted", json!({})).await;
-    assert_eq!(receipts(&core.must_endpoint("worker").await.unwrap()), (1, 1));
+    assert_eq!(
+        receipts(&core.must_endpoint("worker").await.unwrap()),
+        (1, 1)
+    );
     let _ = std::fs::remove_dir_all(&core.paths.dir);
 }
 
