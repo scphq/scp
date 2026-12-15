@@ -72,6 +72,20 @@ describe.each(targetNames.filter((name) => name !== "docker"))("%s relay judge c
     test.skip("requires SCP_RELAY_BIN");
     return;
   }
+  if (name === "ts" || name === "hosted")
+    test("the dashboard still lists and releases a hold with judging off", async () => {
+      await judged(name, async ({ target, alpha, beta }) => {
+        expect(await target.holds("acme", "held")).toEqual([]);
+        await target.judge("acme", true);
+        const held = (await send(alpha, "check STUB-HOLD")).result as SendResult;
+        const id = held.held!.hold_id;
+        await target.judge("acme", false);
+        expect(await target.holds("acme", "held")).toMatchObject([{ id, state: "held" }]);
+        expect((await target.review("acme", "release", id)).status).toBe(200);
+        await waitFor(() => bodies(beta).includes("check STUB-HOLD"), "the released message");
+        expect(await target.holds("acme", "held")).toEqual([]);
+      });
+    }, 60000);
   test("an owner turns the judge on; a held message waits for review, and a release delivers it and tells the sender", async () => {
     await judged(name, async ({ target, connect, model, alpha, beta }) => {
       const before = await send(alpha, "plain work STUB-HOLD");

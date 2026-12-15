@@ -163,7 +163,7 @@ function setup(
     hub.closed(socket)
   }
 
-  return { hub, db, clock, live, logs, writes, connect, rpc, ok, fails, bridge, disconnect, restart }
+  return { hub, db, sql, clock, live, logs, writes, connect, rpc, ok, fails, bridge, disconnect, restart }
 }
 
 describe("machines", () => {
@@ -437,6 +437,71 @@ describe("bridges", () => {
     expect(second).toMatchObject({ id: first.id, duplicate: true })
     expect(desk.pushes("deliver")).toHaveLength(1)
   })
+
+  for (const method of ["forward", "publish"] as const) {
+    async function keyed(storedBytes?: number) {
+      const fixture = setup(storedBytes ? { limits: { storedBytes } } : {})
+      const { bridge, connect, ok, rpc } = fixture
+      const topic = "ada/#news"
+      const sender =
+        method === "forward"
+          ? await bridge("laptop", [{ address: "local/impl" }], "tok_a", null, { expiresAt: FAR })
+          : connect("tok_a", null, { expiresAt: FAR })
+      if (method === "forward") {
+        await bridge("desk", [{ address: "local/review" }])
+      } else {
+        await ok(sender, "hello", { protocol: PROTOCOL, machine: "laptop", human: true, tty: true })
+        await ok(sender, "topic_create", { topic, open: "org", subscribe: false })
+        const reader = connect()
+        await ok(reader, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "review" } })
+        await ok(reader, "subscribe", { topic })
+      }
+      const send = (body = "news", client_id = "key") =>
+        rpc(sender, method, method === "forward" ? { from: "impl", params: { to: "desk/review", body, client_id } } : { topic, body, client_id })
+      return { ...fixture, send }
+    }
+
+    test(`a failed push after commit still answers the ${method}`, async () => {
+      const { sql, logs, send } = await keyed()
+      const all = sql.all
+      sql.all = (query, ...values) => {
+        if (query.includes("SELECT m.*, d.seq AS seq, d.endpoint AS recipient")) {
+          sql.all = all
+          throw new TypeError("news")
+        }
+        return all(query, ...values)
+      }
+      const first = await send()
+      expect(first.error).toBeUndefined()
+      expect(sql.all("SELECT message_id FROM deliveries")).toEqual([{ message_id: first.result.id }])
+      expect((await send()).result).toMatchObject({ id: first.result.id, duplicate: true })
+      expect(logs.filter((l) => l.event === "relay_after_commit_error").map((l) => l.fields.error)).toEqual(["TypeError"])
+      expect(logs.some((l) => l.event === "relay_internal_error")).toBe(false)
+      expect(JSON.stringify(logs)).not.toContain("news")
+    })
+
+    test(`a keyed ${method} at the storage cap returns its duplicate until the key expires`, async () => {
+      const { db, sql, clock, send } = await keyed(4)
+      const first = await send()
+      expect(first.error).toBeUndefined()
+      expect(await send()).toMatchObject({ result: { id: first.result.id, duplicate: true } })
+      expect((await send("news", " key ")).result).toMatchObject({ id: first.result.id, duplicate: true })
+      expect((await send("edit")).error?.data?.code).toBe("invalid_params")
+      expect((await send("news", "another")).error?.data?.code).toBe("too_large")
+      clock.now += LIMITS.idempotencyS * 1000
+      const all = sql.all
+      sql.all = (query, ...values) => {
+        if (query.includes("FROM idempotency")) {
+          clock.now++
+          sql.all = all
+        }
+        return all(query, ...values)
+      }
+      expect((await send()).result).toMatchObject({ id: first.result.id, duplicate: true })
+      expect((await send()).error?.data?.code).toBe("too_large")
+      expect(db.query("SELECT message_id FROM deliveries").all()).toEqual([{ message_id: first.result.id }])
+    })
+  }
 
   test("hop_floor raises the hop, and a floor past a configured hopMax is a loop_guard", async () => {
     const { bridge, ok, fails } = setup({ limits: { hopMax: 64 } })

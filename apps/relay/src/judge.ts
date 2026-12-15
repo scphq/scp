@@ -12,7 +12,12 @@ const when = (iso: string): string => iso.slice(0, 16).replace("T", " ");
 export async function judgeSection(ctx: Ctx, m: Membership): Promise<Html> {
   const enabled = await judgeEnabled(ctx.env.DB, m.org.id);
   const configured = judgeSetup(ctx.env) !== null;
-  const holds = enabled && configured && canManage(m.role) ? await hubHolds(ctx.env, m.org.id) : null;
+  const manage = canManage(m.role);
+  const releasing = manage ? await hubHolds(ctx.env, m.org.id, "releasing") : null;
+  const held = manage ? await hubHolds(ctx.env, m.org.id) : null;
+  const byId = new Map(releasing?.map((h) => [h.id, h]));
+  for (const h of held ?? []) byId.set(h.id, h);
+  const holds = [...byId.values()].sort((a, b) => b.created_at.localeCompare(a.created_at));
   const action = `/orgs/${m.org.handle}`;
   return html`<section class="block" id="judge"><h2>Relay judge</h2>
     <p class="small">A model reads this org's messages before the hub delivers them, and holds the ones that look like they leak private data until an owner or admin reviews them.</p>
@@ -23,23 +28,26 @@ export async function judgeSection(ctx: Ctx, m: Membership): Promise<Html> {
         ? html`<form method="post" action="${action}/judge"><input type="hidden" name="csrf" value="${ctx.csrf}"><input type="hidden" name="enabled" value="${enabled ? "0" : "1"}"><button class="btn ${enabled ? "btn-ghost" : "btn-primary"} btn-small" type="submit">${enabled ? "Turn off" : "Turn on"}</button></form>`
         : ""
     }
+    ${manage && (!held || !releasing) ? html`<p class="empty">Reload to see all held messages. The hub did not answer.</p>` : ""}
     ${
-      holds === null
-        ? enabled && configured && canManage(m.role)
-          ? html`<p class="empty">The hub did not answer; reload to see held messages.</p>`
-          : ""
-        : holds.length
-          ? html`<h3>Held messages</h3><div class="table"><table>
-            <thead><tr><th>From</th><th>To</th><th>Categories</th><th>Reason</th><th>Held</th><th>Expires</th><th></th></tr></thead>
+      holds.length
+        ? html`<h3>Held messages</h3><div class="table"><table>
+            <thead><tr><th>From</th><th>To</th><th>Categories</th><th>Reason</th><th>Held</th><th>Expires (UTC)</th><th>Review</th></tr></thead>
             <tbody>${holds.map(
               (
                 h,
               ) => html`<tr><td class="mono">${h.from}</td><td class="mono">${h.to.join(", ")}</td><td>${h.categories.join(", ") || "none"}</td><td>${h.reason}</td>
                 <td class="mono">${when(h.created_at)}</td><td class="mono">${when(h.expires_at)}</td>
-                <td class="end"><form method="post" action="${action}/holds/${h.id}/release"><input type="hidden" name="csrf" value="${ctx.csrf}"><button class="btn btn-primary btn-small" type="submit">Release</button></form>
-                <form method="post" action="${action}/holds/${h.id}/refuse"><input type="hidden" name="csrf" value="${ctx.csrf}"><input type="text" name="reason" maxlength="280" placeholder="Reason" required aria-label="Reason"><button class="btn btn-ghost btn-small" type="submit">Refuse</button></form></td></tr>`,
+                <td class="end">${
+                  h.state === "held"
+                    ? html`<form method="post" action="${action}/holds/${h.id}/release"><input type="hidden" name="csrf" value="${ctx.csrf}"><button class="btn btn-primary btn-small" type="submit">Release</button></form>
+                <form method="post" action="${action}/holds/${h.id}/refuse"><input type="hidden" name="csrf" value="${ctx.csrf}"><input type="text" name="reason" maxlength="280" placeholder="Reason" required aria-label="Reason"><button class="btn btn-ghost btn-small" type="submit">Refuse</button></form>`
+                    : "Delivery unconfirmed"
+                }</td></tr>`,
             )}</tbody></table></div>`
-          : html`<p class="empty">No held messages.</p>`
+        : held && releasing && enabled && configured
+          ? html`<p class="empty">No held messages.</p>`
+          : ""
     }
     </section>`;
 }

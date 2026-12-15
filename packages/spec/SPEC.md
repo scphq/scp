@@ -1611,14 +1611,16 @@ A deterministic pre-filter runs first, without any model:
 | State | Transition |
 | --- | --- |
 | `held` | Created by a `hold` verdict. |
-| `releasing` | Atomically claimed by a release; returns to `held` if the release fails, or when the judge restarts. |
+| `releasing` | Atomically claimed by a release. Returns to `held` on definite failure. |
 | `released` | Delivered. |
 | `refused` | Refused by the reviewer, with a reason of at most 280 characters. |
-| `expired` | Reached the message's `expires_at` unreviewed. |
+| `expired` | Reached the message's `expires_at` while `held` or `releasing`. |
 
 - **Who reviews.** Locally only the human at a terminal (`holds`, `hold_show`, `hold_release {id, redacted?}`, `hold_refuse {id, reason}`). On the hub only a person in the console; the API and CLI list and show metadata only and never return the body. Agents cannot review holds.
+- **Retries.** While a local hold is `held` or `releasing`, the same message from the same sender under its `client_id` returns the same hold, even if the judge is off or its boundaries have changed.
 - **Release** re-runs every check except the gate: locally the normal delivery path (scope, policy, limits); on the hub the egress or ingress path as the stored sender, with the message's own `client_id` and the remaining time to live. `redacted` releases with the stored redactions and is refused when there are none. The peer's ingress gate MAY still hold an egress release.
-- **Notices.** The sender is told when its held message is released, refused (with the reason) or expired; on the hub's cross-account gates only egress senders are told; a hub's local-side judge tells its sender.
+- **Recovery.** The host MUST commit the release decision and the local delivery in one transaction. A host that cannot do so refuses the release with `unavailable` before claiming the hold. At startup the host returns a claim to `held` only if it knows the delivery did not commit. A release whose outcome is unknown, including a forward without an answer or a claim made before this rule, stays `releasing` until it expires.
+- **Notices.** The sender is told when its held message is released, refused (with the reason) or expired. If the release outcome is unknown at expiry, the notice says delivery is unconfirmed. On the hub's cross-account gates only egress senders are told. A hub's local-side judge tells its sender.
 - **Retention.** A hold keeps the body until it is resolved or expires; afterwards only its size, hash and redaction kinds remain. Resolved holds and judge events are kept 30 days. Local holds, including those of a hub's local-side judge, expire with the message and are swept periodically, as are holds of the egress and ingress gates.
 
 ---

@@ -6,6 +6,7 @@ import {
   type ActivityRow,
   type EndpointView,
   type Envelope,
+  ERROR_CODES,
   findSecret,
   jitterMs,
   LIMITS,
@@ -168,9 +169,12 @@ export interface BridgeStatus {
 export type LauncherOrigin = { link: ChatLink; verify?: () => void }
 type ObjectiveOrigin = { tty?: boolean; narrow?: boolean; launcher?: LauncherOrigin; verify?: () => void }
 
+/** Returns a way to restore the hold if every attempt definitely failed. */
+type BeforeForward = () => () => void
+
 export interface Bridge {
   /** a send whose recipients are all on other machines, on behalf of the local endpoint `from` */
-  forward(from: string, params: SendParams, origin?: { tty?: boolean }): Promise<SendResult>
+  forward(from: string, params: SendParams, origin?: { tty?: boolean }, beforeSend?: BeforeForward): Promise<SendResult>
   /** a local endpoint was claimed, let go or changed its status: mirrored as a delta */
   changed(endpoint: string): void
   sourceChanged?(view: EndpointView): void
@@ -228,12 +232,19 @@ const idHash = (id: string): string => createHash("sha256").update(id).digest("h
 export type WebSocketWithHeaders = new (url: string, options: { headers: Record<string, string> }) => WebSocket
 
 type Pending = { socket: WebSocket; method: string; resolve: (value: unknown) => void; reject: (error: Error) => void }
+class LostReply extends RelayError {}
+
 type Frame = {
   id?: number
   method?: string
   params?: unknown
   result?: unknown
-  error?: { message: string; data?: ObjectiveErrorData }
+  error?: { code?: number; message: string; data?: ObjectiveErrorData }
+}
+
+function definiteRefusal({ code, message, data }: NonNullable<Frame["error"]>): boolean {
+  if (message === "internal error" || (code !== -32000 && code !== -32601 && code !== -32602)) return false
+  return data?.code !== undefined && (ERROR_CODES.includes(data.code) || data.code === "not_live")
 }
 
 const CONNECT_TIMEOUT_MS = 15_000
@@ -338,7 +349,7 @@ export function startBridge(options: BridgeOptions): Bridge {
   let ackedMax = 0
   const inflight = new Set<number>()
   const injectFailures = new Map<number, number>()
-  const fromHub = new WeakSet<Error>()
+  const fromHub = new WeakMap<Error, "refused" | "unknown">()
   const mirrorLocal = options.mirrorLocal !== false
   const localFlushMs = options.localFlushMs ?? 1000
   let localQueue: object[] = []
@@ -416,7 +427,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     for (const [id, waiter] of pending) {
       if (waiter.socket !== epoch.socket) continue
       pending.delete(id)
-      waiter.reject(unavailable())
+      waiter.reject(unavailable(LostReply))
     }
   }
 
@@ -428,7 +439,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!pending.delete(id)) return
-        reject(new RelayError("unavailable", `the hub did not answer ${method} within ${replyTimeoutMs / 1000} s`))
+        reject(new LostReply("unavailable", `the hub did not answer ${method} within ${replyTimeoutMs / 1000} s`))
         if (currentEpoch === epoch) {
           hungUp = socket
           disconnect()
@@ -1203,7 +1214,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     if ((code === "rate_limited" || code === "unavailable") && error.retryAfterS !== undefined && error.retryAfterS > 0) {
       epoch.retryAt = Math.max(epoch.retryAt, now() + error.retryAfterS * 1000)
     }
-    fromHub.add(error)
+    fromHub.set(error, definiteRefusal(frame.error) ? "refused" : "unknown")
     waiter.reject(error)
     // The handshake can retry an oversized mirror before it publishes a route.
     if (waiter.method === "mirror" && epoch.published) epoch.fail(error)
@@ -1372,8 +1383,8 @@ export function startBridge(options: BridgeOptions): Bridge {
     })
   }
 
-  function unavailable(): RelayError {
-    return new RelayError("unavailable", `the hub is not connected${lastError ? ` (${lastError})` : ""}; try again`, 5)
+  function unavailable(ErrorType = RelayError): RelayError {
+    return new ErrorType("unavailable", `the hub is not connected${lastError ? ` (${lastError})` : ""}; try again`, 5)
   }
 
   /** a message to another account: one recipient, no fan-out, a short body, nothing private or attached; never stripped to fit */
@@ -1388,7 +1399,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (params.data_class === "private") throw new RelayError("data_class_refused", "a private message stays in this account")
   }
 
-  async function forward(from: string, params: SendParams, origin: { tty?: boolean } = {}): Promise<SendResult> {
+  async function forward(from: string, params: SendParams, origin: { tty?: boolean } = {}, beforeSend?: BeforeForward): Promise<SendResult> {
     const sender = core.addressOf(from)
     const targets = Array.isArray(params.to) ? params.to : [params.to]
     if (targets.some((to) => core.foreignAccount(to) !== null)) crossAccount(params, targets)
@@ -1414,33 +1425,50 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (handle === null)
       throw new RelayError("policy_refused", `${sender} is not mirrored to the hub (the bridge's mirror selectors), so it can't message other machines`)
     if (!currentEpoch?.published) {
-      if (updating && outbox) return keep(from, params, origin)
+      if (updating && outbox) {
+        const restore = beforeSend?.()
+        try {
+          return keep(from, params, origin)
+        } catch (error) {
+          restore?.()
+          throw error
+        }
+      }
       throw unavailable()
     }
     if (flushing) await flushing
     const clientId = params.client_id ?? newId("fwd")
     const sent = routed({ ...params, client_id: clientId })
     const deadline = Date.now() + forwardWaitMs
-    for (let tries = 0; ; ) {
-      try {
-        const result = await request<SendResult>("forward", {
-          from: handle,
-          params: sent,
-          hop_floor: core.causalHop(from),
-          ...(origin.tty === undefined ? {} : { tty: origin.tty }),
-        })
-        core.recordForward(from, { ...params, client_id: clientId }, result, origin)
-        return result
-      } catch (error) {
-        if (!(error instanceof RelayError && error.code === "unavailable")) throw error
-        if (fromHub.has(error)) {
-          const base = Math.min(maxMs, minMs * 2 ** tries++)
-          const wait = Math.max(base / 2 + Math.random() * (base / 2), (error.retryAfterS ?? 0) * 1000)
-          if (Date.now() + wait >= deadline) throw error
-          await new Promise((resolve) => setTimeout(resolve, wait))
-        } else if (Date.now() >= deadline || !(await linkUp(deadline - Date.now()))) throw unavailable()
+    let restore = beforeSend?.()
+    let result: SendResult
+    try {
+      for (let tries = 0; ; ) {
+        try {
+          result = await request<SendResult>("forward", {
+            from: handle,
+            params: sent,
+            hop_floor: core.causalHop(from),
+            ...(origin.tty === undefined ? {} : { tty: origin.tty }),
+          })
+          break
+        } catch (error) {
+          if (error instanceof LostReply || (error instanceof RelayError && fromHub.get(error) === "unknown")) restore = undefined
+          if (!(error instanceof RelayError && error.code === "unavailable")) throw error
+          if (fromHub.has(error)) {
+            const base = Math.min(maxMs, minMs * 2 ** tries++)
+            const wait = Math.max(base / 2 + Math.random() * (base / 2), (error.retryAfterS ?? 0) * 1000)
+            if (Date.now() + wait >= deadline) throw error
+            await new Promise((resolve) => setTimeout(resolve, wait))
+          } else if (Date.now() >= deadline || !(await linkUp(deadline - Date.now()))) throw unavailable()
+        }
       }
+    } catch (error) {
+      restore?.()
+      throw error
     }
+    core.recordForward(from, { ...params, client_id: clientId }, result, origin)
+    return result
   }
 
   /** what the hub is sent for a send: recipients routed to `<machine>/<handle>`, no wait or attachments */
