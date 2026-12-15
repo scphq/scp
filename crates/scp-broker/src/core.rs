@@ -653,6 +653,9 @@ impl Core {
         }
         guard.runner_job = None;
         guard.hub_job = None;
+        if method == "hold_release" {
+            return Box::pin(Self::execute_hold_release(shared, guard, conn, &params)).await;
+        }
         let (held, result) = Self::dispatch_judged(&shared, guard, conn, &method, &params).await;
         guard = held;
         Box::pin(guard.obj_flush()).await;
