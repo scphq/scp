@@ -225,6 +225,7 @@ pub(crate) struct Scope {
 pub(crate) struct Subagent {
     pub(crate) kind: Option<String>,
     pub(crate) root: String,
+    stop: bool,
 }
 pub(crate) struct Placement {
     pub parent: Option<Row>,
@@ -1556,7 +1557,9 @@ impl Core {
             fresh.is_some() && self.obj.external.is_none() && self.obj.engine.reviews_enabled();
         let restore = if replace { ",handle = ?" } else { "" };
         let query = format!(
-            "UPDATE endpoints SET harness = ?,model = {},cwd = {},parent = {},labels = {},session = ?,harness_origin = {},process = {},process_key = ?,token_hash = {},connections = connections + ?,last_seen = ?,hook_seen = CASE WHEN ? IS NOT NULL AND (hook_ended IS NULL OR hook_ended < ?) THEN ? ELSE hook_seen END,surface = CASE WHEN ? = 1 THEN ? ELSE surface END{restore} WHERE id = ?",
+            "UPDATE endpoints SET harness = ?,model = {},cwd = {},parent = {},labels = {},session = ?,harness_origin = {},process = {},process_key = ?,token_hash = {},connections = connections + ?,last_seen = ?,hook_seen = CASE WHEN ? IS NOT NULL AND (hook_ended IS NULL OR hook_ended < ?) THEN ? ELSE hook_seen END,
+             hook_turn = CASE WHEN ? THEN ? WHEN ? OR hook_seen IS NULL OR (? IS NOT NULL AND session IS NOT ?) OR hook_turn <= reset_at THEN NULL ELSE hook_turn END,
+             surface = CASE WHEN ? = 1 THEN ? ELSE surface END{restore} WHERE id = ?",
             field("model"),
             field("cwd"),
             field("parent"),
@@ -1599,6 +1602,15 @@ impl Core {
             },
             SqlValue::Int(now_ms() - 30_000),
             SqlValue::Int(now_ms()),
+            SqlValue::Int(i64::from(scope.subagent.is_some())),
+            if scope.subagent.as_ref().is_some_and(|sub| sub.stop) {
+                SqlValue::Null
+            } else {
+                SqlValue::Int(now_ms())
+            },
+            SqlValue::Int(i64::from(fresh.is_some())),
+            opt(session.as_deref()),
+            opt(session.as_deref()),
             SqlValue::Int(i64::from(
                 !transient && !scope.exact && scope.subagent.is_none(),
             )),
@@ -2055,6 +2067,7 @@ impl Core {
         scope.subagent = Some(Subagent {
             kind,
             root: root_id.clone(),
+            stop,
         });
         let claimed = self.claim_row(harness, &fields, &scope, true).await?;
         let endpoint = text(&claimed.row, "id")

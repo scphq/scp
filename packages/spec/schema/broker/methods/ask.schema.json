@@ -134,6 +134,9 @@
                   "starting"
                 ]
               },
+              "reach": {
+                "type": "string"
+              },
               "wake": {
                 "anyOf": [
                   {

@@ -146,7 +146,7 @@ usage:
                                                  unread counts; --activity adds the latest activity, --all counts offline agents
   ${CLI_NAME} status <id>                        a message you sent, a line per recipient: read at HH:MM:SS, delivered at
                                                  HH:MM:SS (a background hook handed it over; it reaches the model with its next
-                                                 request), shown by a hook at HH:MM:SS (in its context, not yet marked read), or unread
+                                                 request), shown by a hook at HH:MM:SS, or not shown yet with the message's age
   ${CLI_NAME} watch                              a live tail of the fleet: presence, messages, status, activity
   ${CLI_NAME} set-status <state> [note]          your status line: working, waiting, blocked or done
   ${CLI_NAME} set-title <text>                   what you work on, shown in list, peers and whoami ("" clears it)

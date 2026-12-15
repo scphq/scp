@@ -620,11 +620,31 @@ On success the broker stores the message once and one delivery per recipient, ac
 | Field | Meaning |
 | --- | --- |
 | `id`, `thread`, `hop` | Of the stored message. |
-| `deliveries[]` | Per recipient: `endpoint`, `address`, `seq`, `offline`, `queued?`, `last_seen`, `state?`, `wake?`, `idle?`, `hibernated?`, `wake_eta_s?`. `queued` means the recipient's presence is offline or hibernated now; `offline` means it is offline and has been gone for at least 10 s; `hibernated?` is `true` for a hibernated recipient (section 19.1), whose provider's wake hook the delivery runs, with `wake_eta_s?` its provider's announced wake time and `wake: "declined"` while its provider declined the last wake. `state`, set only for an agent recipient on this machine, says when it sees the message: `running` at its next tool call or when its turn ends, `ended` never unless it is started again (its status is `done`, and no spawn holds it (`wake` `spawn-resume` with a live waker) and it is not hibernated by a provider that has not declined), `offline` never unless it comes back, `starting` once the sender's own spawn of it joins. `wake?` is the recipient's wake (section 11.1), present only when it has one other than `none`; `idle?` is `true` when its presence is `idle`. A `running` recipient that is idle is woken by the message when it has a wake, else it sees it at its next turn. |
+| `deliveries[]` | Each delivery carries `endpoint`, `address`, `seq`, `offline`, `queued?`, `last_seen`, `state?`, `reach?`, `wake?`, `idle?`, `hibernated?` and `wake_eta_s?`. For a local agent, `state` and `reach` describe when it can see the message (below). `queued` means its presence is offline or hibernated now. `offline` means it is offline and has been gone for at least 10 s. A hibernated recipient (section 19.1) has `hibernated: true`. The delivery runs its provider's wake hook, with `wake_eta_s?` the announced wake time and `wake: "declined"` while the provider declined the last wake. |
 | `warnings?` | One line per agent recipient no live session holds (as for `live`): `queued: no live session holds <address>`. The message is queued for it. |
 | `duplicate?` | The send repeated an earlier `client_id` (section 7.7). |
 | `held?` | `{hold_id, side}`: the judge held the message; nothing was delivered. |
 | `redacted?` | `{n, kinds}`: the judge delivered it with `n` spans replaced. |
+
+**When a recipient sees the message.** Only a delivery to an agent on this machine carries `state`. The optional string `reach` refines `running`. Clients MUST ignore unknown `reach` values and use the other fields. A send predicts a delivery opportunity. The sender can check actual showings with `receipts` (section 7.13).
+
+| Delivery | When the recipient can see it |
+| --- | --- |
+| `state: "starting"` | When the sender's own spawn joins (below). |
+| `state: "ended"` | Only if started again. Its status is `done` and no wake below resumes it. |
+| `state: "offline"` | Only if it comes back. |
+| `state: "running", reach: "prompt"` | Stored for its next prompt. This takes precedence over `idle` and `wake`. |
+| `state: "running"` | Through a waiting call, a wake, its next tool call or the end of its turn. |
+
+A delivery reports `wake` when the recipient has a wake other than `none` (section 11.1). A `done` recipient reports `running` and `idle: true` if its spawn holds it with a live `spawn-resume` waker, its hibernation provider has not declined a wake for this sender, or it is an in-process subagent reached through its current root's connected waker (section 6.9). A working subagent cannot use the root's waker. An `ended` subagent's delivery omits a root wake in restart grace, even when its view still shows that wake.
+
+For other `running` recipients, the broker sets `reach: "prompt"` exactly when none of the following can show this message before the next user prompt.
+
+- A connected waker on the recipient's own endpoint, a broker wake with a harness session id, or a hibernation provider. A decline suppresses the broker or provider wake for the same sender. Another sender can trigger a retry (section 19.2).
+- An outstanding call on that endpoint that would return this message. An `inbox` poll must include its sequence, an `ask` or `ask_wait` must accept it as the reply, and an `inject` or held `stop_wait` must include it within its showing budget. A held stop with live foreground workers and pushes left can show other mail alongside the next worker result, even if no result has arrived yet.
+- An active hook turn. With hook presence, the holding harness instance's `prompted` or tool hook or a subagent's own non-stop hook claim marks the turn active. A stop clears the marker. If the stop hook's `inject` returns `block: true`, the turn continues and the broker refreshes the marker. The broker also refreshes the marker when it counts a stop hook's push or returns messages to that hook's `push_now` request. The marker lasts up to `LIMITS.hookIdleS` (1800 s, inclusive) from the last such signal. This covers a long tool call or subagent and bounds a missing stop. A session end, a fresh session start, a claim with a different non-null session id or an incarnation reset clears the marker. A compact or resume start, a claim without a session id, a non-hook prompt or tool event, and a child event reported on the root leave the marker alone.
+
+A connection, a keepalive or a waker in restart grace alone is insufficient. The broker reports `idle: true` for idle presence except when a waiting call or an active hook turn provides delivery without a wake.
 
 **Sends to a spawn that has not joined.** A recipient `<user>/<name>` that no endpoint holds, where the sender issued an unspent, unrevoked, unexpired spawn grant named `<name>` whose bound process is alive, is not `not_found`: the delivery waits under that grant, reported with an opaque `endpoint`, `queued: true`, `last_seen: null` and `state: "starting"`, and moves to the endpoint whose claim spends the grant. A delivery to an agent of that name that is `done` or offline while such a grant waits reports `state: "starting"`. When the spawn exits without joining, the waiting deliveries are dropped and counted in the handback (section 9.3).
 
@@ -775,7 +795,7 @@ If the judge holds the request, `ask` returns `held` at once without waiting.
 
 `receipts {id}` tells a sender whether the recipients of a message it sent have read it. `id` is the message's id, `last` (the newest message the caller sent), or a suffix of at least 4 characters of `[0-9a-z]`, such as its short id, that matches exactly one message the caller sent; an ambiguous suffix is `invalid_params` listing up to 5 matches, newest first. Only the sender may ask: a message the caller did not send is `not_found`, as is one that does not exist.
 
-The result (`MessageReceipts`) carries `id`, `thread` and `recipients[]`, one per delivery still kept, in `seq` order:
+The result (`MessageReceipts`) carries `id`, `thread`, `age_s?` and `recipients[]`, one per delivery still kept, in `seq` order. `age_s` is the message's age in whole seconds since creation, rounded down with a minimum of zero. Older brokers may omit it. When a recipient has no read, delivery or showing time, clients can report that the message has not been shown yet and give its age.
 
 | Field | Meaning |
 | --- | --- |

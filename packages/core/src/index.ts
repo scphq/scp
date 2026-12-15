@@ -14,6 +14,7 @@ export {
   unreachable,
   WAKE_PROVIDER,
   type CoreOptions,
+  type MailWait,
   type EndpointRow,
   type HoldRelease,
   type LocalAgent,

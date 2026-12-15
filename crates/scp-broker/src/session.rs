@@ -299,7 +299,8 @@ impl Core {
                 &[SqlValue::Text(endpoint.into())],
             )
             .await?;
-        self.turn_runs(endpoint).await?;
+        self.turn_runs(endpoint, hook.transient.then(now_ms))
+            .await?;
         self.settle(endpoint).await?;
         self.state.wake(endpoint);
         let row = self.must_endpoint(endpoint).await?;
@@ -578,6 +579,15 @@ impl Core {
 
     /// whether a caller acts for the harness process holding the endpoint; a hook of a dead holder's successor takes it over
     pub async fn holds(&self, row: &Row, hook: &HookOf) -> Result<bool, RpcError> {
+        self.check_holder(row, hook, false).await
+    }
+
+    pub(crate) async fn check_holder(
+        &self,
+        row: &Row,
+        hook: &HookOf,
+        preview: bool,
+    ) -> Result<bool, RpcError> {
         let Some(held) = text(row, "process").filter(|_| hook.transient) else {
             return Ok(true);
         };
@@ -597,6 +607,9 @@ impl Core {
         };
         if self.procs.alive(&format!("pid:{pid}")).await {
             return Ok(false);
+        }
+        if preview {
+            return Ok(true);
         }
         self.store
             .all(
@@ -928,7 +941,7 @@ impl Core {
             for row in self.store.all(&format!("SELECT d.seq AS seq, m.id AS id, m.from_ep AS from_ep, d.acked_at AS acked_at {asked} ORDER BY d.seq LIMIT ?"), &[id(), SqlValue::Int(now), SqlValue::Int(self.cap("injectMessages", 5))]).await? {
                 nudge.push(json!({"seq":integer(&row,"seq"),"from":self.address_of(text(&row,"from_ep").unwrap_or("")).await?,"id":text(&row,"id"),"unread":integer(&row,"acked_at").is_none()}));
             }
-            let workers = self.live_workers(&me, now, false).await?;
+            let workers = self.live_workers(&me, now).await?;
             let workers = workers.workers.len() as i64 + workers.starting;
             let from_workers = self.worker_unread(&me, now, true).await?;
             let late = if flag(params, "directives")
@@ -955,6 +968,15 @@ impl Core {
                         push["more"].as_i64().unwrap_or(0) + push["others"].as_i64().unwrap_or(0)
                     );
                 }
+            }
+            let pushed = out["messages"].as_array().is_some_and(|v| !v.is_empty());
+            if hook.transient && (block || pushed) {
+                self.store
+                    .all(
+                        "UPDATE endpoints SET hook_turn = ? WHERE id = ?",
+                        &[SqlValue::Int(now), id()],
+                    )
+                    .await?;
             }
             let object = out.as_object_mut().ok_or_else(RpcError::internal)?;
             if total > nudge.len() as i64 {
@@ -999,19 +1021,7 @@ impl Core {
                 &[id(), SqlValue::Int(now), SqlValue::Int(now)],
             )
             .await?;
-        let rows = self.store.all(&format!("SELECT m.*, d.seq AS seq FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE {fresh} ORDER BY d.seq LIMIT ?"), &[id(), SqlValue::Int(now), SqlValue::Int(now), SqlValue::Int(self.cap("inboxPage", 100))]).await?;
-        let (shown, envelopes, offered) = self
-            .budget(
-                &rows,
-                endpoint,
-                if prompt_only {
-                    self.cap("pushBytes", 20480)
-                } else {
-                    self.cap("injectBytes", 7168)
-                },
-                (!wake && !prompt_only).then_some((&me, now)),
-            )
-            .await?;
+        let (shown, envelopes, offered) = self.injection_page(&me, now, prompt_only, wake).await?;
         let hold = self.hold_seqs(&offered, now, None).await?;
         self.received(endpoint, &shown, now).await?;
         let mut out = json!({"messages":envelopes,"offered":offered,"hold":hold,"more":waiting - shown.len() as i64,"unread":unread,"block":false});
@@ -1019,6 +1029,28 @@ impl Core {
             .ok_or_else(RpcError::internal)?
             .extend(extra);
         Ok(out)
+    }
+
+    pub(crate) async fn injection_page(
+        &self,
+        me: &Row,
+        now: i64,
+        prompt_only: bool,
+        wake: bool,
+    ) -> Result<(Vec<Row>, Vec<Value>, Vec<i64>), RpcError> {
+        let endpoint = text(me, "id").ok_or_else(RpcError::internal)?;
+        let rows = self.store.all("SELECT m.*, d.seq AS seq FROM deliveries d JOIN messages m ON m.id = d.message_id WHERE d.endpoint = ? AND d.acked_at IS NULL AND d.expires_at > ? AND d.injected_at IS NULL AND (d.offered_until IS NULL OR d.offered_until <= ?) ORDER BY d.seq LIMIT ?", &[sv(endpoint), SqlValue::Int(now), SqlValue::Int(now), SqlValue::Int(self.cap("inboxPage", 100))]).await?;
+        self.budget(
+            &rows,
+            endpoint,
+            if prompt_only {
+                self.cap("pushBytes", 20480)
+            } else {
+                self.cap("injectBytes", 7168)
+            },
+            (!wake && !prompt_only).then_some((me, now)),
+        )
+        .await
     }
 
     async fn idle_subagents(
@@ -1428,8 +1460,8 @@ impl Core {
     }
 
     /// a turn runs, so its hooks deliver: a broker wake clears until its stop sets it again
-    pub(crate) async fn turn_runs(&self, endpoint: &str) -> Result<(), RpcError> {
-        self.store.all("UPDATE endpoints SET wake = NULL WHERE id = ? AND hibernate IS NULL AND COALESCE(wake IN ('codex-queue'), 0)", &[sv(endpoint)]).await?;
+    async fn turn_runs(&self, endpoint: &str, hook: Option<i64>) -> Result<(), RpcError> {
+        self.store.all("UPDATE endpoints SET hook_turn = COALESCE(?, hook_turn), wake = CASE WHEN hibernate IS NULL AND COALESCE(wake IN ('codex-queue'), 0) THEN NULL ELSE wake END WHERE id = ?", &[hook.map_or(SqlValue::Null, SqlValue::Int), sv(endpoint)]).await?;
         Ok(())
     }
 
@@ -1561,7 +1593,15 @@ impl Core {
         };
         if own && agent.is_none() && kind == "tool" {
             self.settle(id).await?;
-            self.turn_runs(id).await?;
+            self.turn_runs(id, hook.transient.then_some(now)).await?;
+        }
+        if own && agent.is_none() && kind == "stop" {
+            self.store
+                .all(
+                    "UPDATE endpoints SET hook_turn = NULL WHERE id = ?",
+                    &[sv(id)],
+                )
+                .await?;
         }
         if own
             && agent.is_none()
@@ -1597,7 +1637,7 @@ impl Core {
         }
         if kind == "session_end" {
             if own {
-                self.store.all("UPDATE endpoints SET hook_seen = NULL, hook_ended = ?, session = CASE WHEN connections = 0 THEN NULL ELSE session END, wake = CASE WHEN wakers = 0 AND NOT COALESCE(wake IN ('codex-queue'), 0) THEN NULL ELSE wake END WHERE id = ?", &[SqlValue::Int(now), sv(id)]).await?;
+                self.store.all("UPDATE endpoints SET hook_seen = NULL, hook_turn = NULL, hook_ended = ?, session = CASE WHEN connections = 0 THEN NULL ELSE session END, wake = CASE WHEN wakers = 0 AND NOT COALESCE(wake IN ('codex-queue'), 0) THEN NULL ELSE wake END WHERE id = ?", &[SqlValue::Int(now), sv(id)]).await?;
             }
         } else if kind == "session_start" {
             if self.awaits_ticket(&self.must_endpoint(id).await?) {
@@ -1611,14 +1651,14 @@ impl Core {
                 self.wake_done(id, "session_start").await?;
             }
             if own {
-                self.turn_runs(id).await?;
+                self.turn_runs(id, None).await?;
             }
             let fresh = own && !matches!(summary.as_deref(), Some("compact" | "resume"));
             let own = SqlValue::Int(i64::from(own));
             let fresh = SqlValue::Int(i64::from(fresh));
-            self.store.all("UPDATE endpoints SET hook_seen = COALESCE(?, hook_seen), hook_ended = NULL, stop_blocks = CASE WHEN ? THEN 0 ELSE stop_blocks END, pushes = CASE WHEN ? THEN 0 ELSE pushes END, briefed = CASE WHEN ? THEN NULL ELSE briefed END, introduced = CASE WHEN ? THEN NULL ELSE introduced END, directive_holds = CASE WHEN ? THEN NULL ELSE directive_holds END, title = CASE WHEN ? AND title = title_auto THEN NULL ELSE title END, title_auto = CASE WHEN ? THEN NULL ELSE title_auto END WHERE id = ?", &[
+            self.store.all("UPDATE endpoints SET hook_seen = COALESCE(?, hook_seen), hook_turn = CASE WHEN ? THEN NULL ELSE hook_turn END, hook_ended = NULL, stop_blocks = CASE WHEN ? THEN 0 ELSE stop_blocks END, pushes = CASE WHEN ? THEN 0 ELSE pushes END, briefed = CASE WHEN ? THEN NULL ELSE briefed END, introduced = CASE WHEN ? THEN NULL ELSE introduced END, directive_holds = CASE WHEN ? THEN NULL ELSE directive_holds END, title = CASE WHEN ? AND title = title_auto THEN NULL ELSE title END, title_auto = CASE WHEN ? THEN NULL ELSE title_auto END WHERE id = ?", &[
                 if hook.transient { SqlValue::Int(now) } else { SqlValue::Null },
-                own.clone(), own.clone(), own.clone(), own.clone(), own, fresh.clone(), fresh, sv(id),
+                fresh.clone(), own.clone(), own.clone(), own.clone(), own.clone(), own, fresh.clone(), fresh, sv(id),
             ]).await?;
         } else if hook.transient {
             self.store.all("UPDATE endpoints SET hook_seen = ? WHERE id = ? AND (hook_ended IS NULL OR hook_ended < ?)", &[SqlValue::Int(now), sv(id), SqlValue::Int(now - self.cap("hookEndedGraceS", 30) * 1000)]).await?;

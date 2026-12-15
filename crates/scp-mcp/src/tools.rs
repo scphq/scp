@@ -375,7 +375,7 @@ pub fn sent_content(result: &Value) -> Value {
             if let Some(address) = get(d, "address") {
                 recipient.insert("address".into(), address.clone());
             }
-            for key in ["state", "wake"] {
+            for key in ["state", "reach", "wake"] {
                 if let Some(value) = get(d, key).filter(|v| truthy(Some(v))) {
                     recipient.insert(key.into(), value.clone());
                 }
@@ -754,6 +754,17 @@ mod tests {
 
     fn args(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn sent_content_keeps_the_recipient_fields_in_wire_order() {
+        let sent = sent_content(&json!({"deliveries": [{
+            "address": "local/a", "state": "running", "reach": "prompt", "wake": "declined"
+        }]}));
+        assert_eq!(
+            sent["recipients"][0].to_string(),
+            r#"{"address":"local/a","state":"running","reach":"prompt","wake":"declined"}"#
+        );
     }
 
     #[test]
