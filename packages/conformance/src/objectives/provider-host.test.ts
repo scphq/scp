@@ -414,7 +414,7 @@ for (const engine of providerOpsEngines) {
         };
         const params = { item: one.id, text: "ready?", client_id: key };
         const failed = await human.request<FailedAsk>("obj_ask", params);
-        expect(failed).toEqual({ ask, message: null, answer: null, pending: false, error: "unavailable" });
+        expect(failed).toEqual({ ask: ask as FailedAsk["ask"], message: null, answer: null, pending: false, error: "unavailable" });
         const report = { comment: failed.ask.id, error: "unavailable" };
         expect(reports).toEqual([report]);
         expect(await requests(lead)).toEqual([]);
