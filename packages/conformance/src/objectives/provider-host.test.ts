@@ -326,6 +326,7 @@ for (const engine of engines)
     db.close();
     await target.start();
     await waitFor(async () => (await agent()) === null, "the deleted agent's issue released");
+    expect(await agent()).toBeNull();
   });
 
 /** The TS host uses the real socket with an independent clock and a barrier before the job sweep. */
