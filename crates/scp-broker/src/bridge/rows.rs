@@ -1740,21 +1740,38 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Engine, schema::migrate};
+    use crate::store::{Engine, Storage, schema::migrate};
 
-    #[tokio::test]
-    async fn mirror_cutoff_searches_the_activity_index() {
-        let core = crate::endpoints::tests::fixture().await.unwrap();
+    async fn assert_mirror_search(store: &dyn Storage, engine: Engine) {
+        // Turso is checked for result equality only.
+        if engine == Engine::Turso {
+            return;
+        }
         let query = format!("EXPLAIN QUERY PLAN {}", *MIRROR_IDS);
-        let plan = core.store.all(&query, &[SqlValue::Int(5)]).await.unwrap();
+        let plan = store.all(&query, &[SqlValue::Int(5)]).await.unwrap();
         let mut steps = plan.iter().filter_map(|row| text(row, "detail"));
         assert!(
             steps.any(|op| op.starts_with("SEARCH ") && op.contains("INDEX endpoints_mirror ")),
             "{plan:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn mirror_cutoff_searches_the_activity_index() {
+        let core = crate::endpoints::tests::fixture().await.unwrap();
+        assert_mirror_search(core.store.as_ref(), Engine::Sqlite).await;
         let dir = core.paths.dir.clone();
         drop(core);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    async fn mirror_at_cutoffs(store: &dyn Storage, query: &str) -> Vec<(i64, Vec<Row>)> {
+        let mut results = Vec::new();
+        for cutoff in [i64::MIN, 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, i64::MAX] {
+            let rows = store.all(query, &[SqlValue::Int(cutoff)]).await.unwrap();
+            results.push((cutoff, rows));
+        }
+        results
     }
 
     #[tokio::test]
@@ -1795,6 +1812,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            assert_mirror_search(store.as_ref(), engine).await;
             let mut indexed = Vec::new();
             for step in [
                 "INSERT INTO endpoints (id, handle, kind, created_at) VALUES ('moving', 'moving', 'agent', 1)",
@@ -1805,13 +1823,13 @@ mod tests {
                 "UPDATE endpoints SET wakers = wakers + 1 WHERE id = 'moving'",
                 "UPDATE endpoints SET wakers = MAX(wakers - 1, 0) WHERE id = 'moving'",
                 "UPDATE endpoints SET hook_seen = 5, hook_ended = NULL WHERE id = 'moving'",
+                "UPDATE endpoints SET handle = '_gone_moving' WHERE id = 'moving'",
+                "UPDATE endpoints SET handle = 'moving' WHERE id = 'moving'",
+                "UPDATE endpoints SET handle = 'gone:moving' WHERE id = 'moving'",
+                "UPDATE endpoints SET handle = 'moving' WHERE id = 'moving'",
             ] {
                 store.all(step, &[]).await.unwrap();
-                let mut results = Vec::new();
-                for cutoff in [i64::MIN, 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, i64::MAX] {
-                    let params = [SqlValue::Int(cutoff)];
-                    results.push((cutoff, store.all(&MIRROR_IDS, &params).await.unwrap()));
-                }
+                let results = mirror_at_cutoffs(store.as_ref(), &MIRROR_IDS).await;
                 indexed.push((step, results));
             }
             store.all("DROP INDEX endpoints_mirror", &[]).await.unwrap();
@@ -1827,6 +1845,15 @@ mod tests {
                     let old = store.all(OLD, &[SqlValue::Int(cutoff)]).await.unwrap();
                     assert_eq!(new, old, "{engine:?} cutoff {cutoff} after {step}");
                 }
+            }
+
+            let before = mirror_at_cutoffs(store.as_ref(), OLD).await;
+            migrate(store.as_ref(), 2).await.unwrap();
+            assert_mirror_search(store.as_ref(), engine).await;
+            for (cutoff, old) in before {
+                let params = [SqlValue::Int(cutoff)];
+                let new = store.all(&MIRROR_IDS, &params).await.unwrap();
+                assert_eq!(new, old, "{engine:?} cutoff {cutoff} after backfill");
             }
             drop(store);
             std::fs::remove_dir_all(dir).unwrap();

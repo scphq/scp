@@ -1047,12 +1047,6 @@ export class FederatedCore extends RelayCore {
     if (!columns.includes("waking_until")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN waking_until INTEGER`)
     if (!columns.includes("mirrored_active")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN mirrored_active INTEGER`)
     this.sql.all(`CREATE UNIQUE INDEX IF NOT EXISTS endpoints_remote ON endpoints (remote) WHERE remote IS NOT NULL`)
-    this.sql.all(`CREATE INDEX IF NOT EXISTS endpoints_mirror ON endpoints (
-          CASE WHEN kind != 'agent' OR COALESCE(connections,0) > 0 OR COALESCE(wakers,0) > 0
-               THEN 9223372036854775807
-               ELSE MAX(created_at, COALESCE(last_seen,0), COALESCE(hook_seen,0), COALESCE(last_received_at,0), COALESCE(mail_at,0)) END,
-          created_at, id
-        ) WHERE remote IS NULL AND kind != 'system' AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_'`)
     this.sql.all(`CREATE INDEX IF NOT EXISTS endpoints_waking ON endpoints (waking_until) WHERE waking_until IS NOT NULL`)
     this.sql.all(`CREATE INDEX IF NOT EXISTS deliveries_unacked ON deliveries (expires_at, endpoint) WHERE acked_at IS NULL`)
     if (this.topicMachines)
