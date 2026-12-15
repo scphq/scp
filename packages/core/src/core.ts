@@ -9987,7 +9987,8 @@ export class RelayCore {
   protected objController(id: string): string | null {
     if (!this.objReviews()) return null
     const row = this.byId(id)
-    return row?.kind === "human" ? id : row?.kind === "agent" ? this.humanId() : null
+    if (!row || !this.localRow(row)) return null
+    return row.kind === "human" ? id : row.kind === "agent" ? this.humanId() : null
   }
 
   protected objVerifiedRoot(id: string): boolean {

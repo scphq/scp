@@ -3028,6 +3028,106 @@ test("objectives adoption rechecks the agent's space membership on replay, route
   expect(bridge.pushes("deliver").map((d) => d.message.id)).toEqual(messages.map((m: any) => m.id))
 })
 
+test("P16 dashboard and direct human calls record members, never the shared inbox", async () => {
+  const { connect, create, ok, sql, deny, request, members } = await reviewHub()
+  members.push({ id: "t", name: "T", role: "member", since: 3 })
+  const human = connect("direct", "n", { role: "member" })
+  await ok(human, "hello", { protocol: PROTOCOL, machine: "desk", human: true, tty: true })
+  const dashboard = await create()
+  const direct = await ok(human, "obj_create", { space: "work", title: "Work", kind: "issue" })
+  for (const [item, id] of [
+    [dashboard, "mb_m"],
+    [direct, "mb_n"],
+  ]) {
+    expect(item.creator).toBe(id)
+    expect(sql.all("SELECT review_contributors FROM obj_items WHERE id = ?", item.id)).toEqual([{ review_contributors: JSON.stringify([id]) }])
+    await deny(item.id, id)
+    await request(item.id, "mb_t")
+  }
+})
+
+test("P16 old direct rows need an authenticated claim, even with a machine binder", async () => {
+  for (const auth of ["account", "account+bridge", "local-uid"]) {
+    const { connect, ok, sql, create, request, deny, members, hub } = await reviewHub()
+    members.push({ id: "t", name: "T", role: "member", since: 3 })
+    const direct = connect("direct", "n")
+    const { endpoint } = await ok(direct, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
+    sql.all("UPDATE endpoints SET auth = ?, obj_controller = NULL WHERE id = ?", auth, endpoint.id)
+    const item = await ok(direct, "obj_create", { space: "work", title: "Work", kind: "issue" })
+    expect(sql.all("SELECT review_contributors FROM obj_items WHERE id = ?", item.id)).toEqual([{ review_contributors: '["mb_n"]' }])
+    await deny(item.id, "mb_n")
+    await request(item.id, "mb_t")
+    await deny((await create()).id, endpoint.id)
+    hub.closed(direct)
+    const assigned = await create({ agent: endpoint.id })
+    expect(sql.all("SELECT review_contributors FROM obj_items WHERE id = ?", assigned.id)).toEqual([{ review_contributors: '["mb_m","!unknown-controller"]' }])
+  }
+})
+
+test("P16 a mirror tombstone supplies missing proof but never invents a personal owner", async () => {
+  for (const actor of ["n", "0", null]) {
+    const { link, create, sql, hub, members, request, deny } = await reviewHub()
+    members.push({ id: "t", name: "T", role: "member", since: 3 })
+    await link("desk", "n")
+    const item = await create({ agent: "ada/desk/impl" })
+    hub.revoke({ tokenId: "desk" })
+    sql.all("UPDATE endpoints SET obj_controller = NULL WHERE id = ?", item.agent)
+    sql.all("UPDATE machine_tombstones SET actor_id = ? WHERE name = 'desk'", actor)
+    sql.all("UPDATE obj_items SET review_contributors = '[]' WHERE id = ?", item.id)
+    if (actor === "n") await deny(item.id, "mb_n")
+    await request(item.id, "mb_t")
+    const ids = actor === "n" ? ["mb_m", "mb_n"] : ["mb_m"]
+    expect(sql.all("SELECT review_contributors FROM obj_items WHERE id = ?", item.id)).toEqual([{ review_contributors: JSON.stringify(ids) }])
+  }
+})
+
+test("P16 forgetting a mirror tombstone keeps the binder excluded through release to the parent", async () => {
+  const { link, create, ok, sql, hub, members, request, deny } = await reviewHub()
+  members.push({ id: "t", name: "T", role: "member", since: 3 })
+  await link("base", "m")
+  const desk = await link("desk", "n")
+  await ok(desk, "mirror", { endpoints: [rootView("impl", "base/impl")] })
+  const item = await create({ agent: "ada/desk/impl" })
+  const [parent] = sql.all<{ id: string }>("SELECT id FROM endpoints WHERE remote = 'base/impl'")
+  hub.revoke({ tokenId: "desk" })
+  expect(sql.all("UPDATE machine_tombstones SET at = 0 WHERE name = 'desk' RETURNING actor_id")).toEqual([{ actor_id: "n" }])
+  sql.all("UPDATE endpoints SET obj_controller = NULL WHERE id = ?", item.agent)
+  sql.all("UPDATE obj_items SET review_contributors = ? WHERE id = ?", '["mb_m"]', item.id)
+  await hub.alarm(async () => true)
+  expect(sql.all("SELECT name FROM machine_tombstones WHERE name = 'desk'")).toEqual([])
+  expect(sql.all("SELECT agent, last_agent, review_contributors FROM obj_items WHERE id = ?", item.id)).toEqual([
+    { agent: parent!.id, last_agent: item.agent, review_contributors: '["mb_m","mb_n"]' },
+  ])
+  await deny(item.id, "mb_n")
+  expect((await request(item.id, "mb_t")).state).toBe("requested")
+  // biome-ignore lint/complexity/useLiteralKeys: compare the two identity lookups on the retired row
+  const host = hub["relay"]["objHost"]()
+  expect(host.contributionController!(item.agent)).toBe("mb_n")
+  expect(host.controller!(item.agent)).toBeNull()
+  expect(host.verifiedRoot!(item.agent)).toBe(false)
+  await deny((await create()).id, item.agent)
+})
+
+test("P16 a foreign proxy is historical evidence only and cannot be assigned or review", async () => {
+  const { link, create, request, asM, sql } = await reviewHub()
+  await link("desk", "n")
+  const item = await create()
+  const [proxy] = sql.all<{ id: string }>("UPDATE endpoints SET remote = '@other/desk/impl', auth = 'contact' WHERE remote = 'desk/impl' RETURNING id")
+  sql.all("UPDATE obj_items SET last_agent = ? WHERE id = ?", proxy!.id, item.id)
+  await expect(asM("obj_update", { item: item.id, set: { agent: proxy!.id } })).rejects.toMatchObject({ code: "not_found" })
+  await expect(request(item.id, proxy!.id)).rejects.toMatchObject({ code: "not_found" })
+  await request(item.id, "mb_n")
+  expect(sql.all("SELECT review_contributors FROM obj_items WHERE id = ?", item.id)).toEqual([{ review_contributors: '["mb_m","foreign:other"]' }])
+})
+
+test("P16 missing members and system references do not contribute on a legacy request", async () => {
+  const { create, request, sql } = await reviewHub()
+  const item = await create()
+  sql.all("UPDATE obj_items SET creator = 'mb_missing', last_agent = 'system' WHERE id = ?", item.id)
+  await request(item.id, "mb_n")
+  expect(sql.all("SELECT review_contributors FROM obj_items WHERE id = ?", item.id)).toEqual([{ review_contributors: '["mb_m"]' }])
+})
+
 test("a direct claim records its new controller and precedes its binding in the audit log", async () => {
   const { connect, rpc, ok, sql } = await reviewHub()
   const socket = connect("grant", "n")

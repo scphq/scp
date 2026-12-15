@@ -56,6 +56,7 @@ function embedded(account: string, personal = false) {
   let since = Date.now();
   let clockOffsetMs = 0;
   let hold = false;
+  const actions: Record<string, unknown>[] = [];
   let pause: (() => Promise<void>) | undefined;
   function open() {
     const hub = new RelayHub({
@@ -65,6 +66,9 @@ function embedded(account: string, personal = false) {
       now: () => Date.now() + clockOffsetMs,
       sockets: () => [...live],
       save: () => {},
+      log(event, fields) {
+        if (event === "relay_action") actions.push(fields);
+      },
       hostWriteFails: marker,
       crossAccount: {
         self: { id: account, handle: account },
@@ -114,6 +118,13 @@ function embedded(account: string, personal = false) {
   }
   return {
     membership,
+    actions,
+    contributors() {
+      return db.query("SELECT id, review_contributors FROM obj_items ORDER BY id").all();
+    },
+    binding(machine: string) {
+      return (db.query("SELECT grant_binding FROM machines WHERE name = ?").get(machine) as { grant_binding: string }).grant_binding;
+    },
     get hub() {
       return hub;
     },
@@ -225,7 +236,7 @@ export class Bridge implements ReviewMachine {
     readonly account: string,
     readonly machine: string,
     readonly device: Device,
-    private readonly socket: Socket,
+    readonly socket: Socket,
   ) {}
   get closeCode() {
     return this.socket.closeCode;
@@ -270,6 +281,10 @@ export class ReviewWorld {
     this.relay = target?.name === "hosted" ? "hosted" : target ? "ts" : "in-process";
     this.local = target || factory ? undefined : embedded(this.account, personal);
     this.machines = factory?.(this);
+  }
+  get embedded() {
+    if (!this.local) throw new Error("Requires the embedded hub");
+    return this.local;
   }
   async device(name: string, scoped = false): Promise<Device> {
     if (this.personal && this.machines) {

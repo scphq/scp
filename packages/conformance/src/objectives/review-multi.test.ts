@@ -151,7 +151,7 @@ async function registerBridge() {
         test("registers every single and multi-principal review variant", () => {
           expect(ids).toEqual(["S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08", "S09", "S10", "S11", "S12", "S13"]);
           const principal = registered.filter((name) => /^P\d+ /.test(name));
-          expect(principal).toHaveLength(31);
+          expect(principal).toHaveLength(39);
           expect([...new Set(principal.map((name) => name.split(" ", 1)[0]))]).toEqual([
             "P1",
             "P2",
@@ -195,7 +195,15 @@ async function registerBridge() {
             ),
             "P15 one human gets a warning and cannot self-complete",
             "P16 partial, cyclic and truncated placement never establishes a root",
-            "P16 unbound workers add nobody and cannot review",
+            "P16 independent approvals survive revocation and same-member rebinding",
+            "P16 a revoked mirror retains its binder across restart",
+            "P16 older unused and used approvals survive a missing machine",
+            "P16 a direct claimant survives leave and restart for contributions only",
+            "P16 bridge adoption retains the offline direct claimant",
+            "P16 machine reuse alone cannot transfer a direct claim",
+            "P16 a purged creator and last agent leave their controller excluded",
+            "P16 a departed owner stays excluded after rejoining",
+            "P16 an incoming local agent without proof blocks approval",
             "P16 first successful review seeds legacy holders and retains prior ids",
             "P15 personal account binds mb_0 and warns before requiring review",
           ]);

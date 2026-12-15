@@ -1,6 +1,10 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import type { ObjectivesClient, ObjContext, ObjItemFields, ObjReviewPolicy, ObjSpaceSettings } from "@scp-dev/core";
+import { join } from "node:path";
+import { ObjectivesClient, type ObjContext, type ObjItemFields, type ObjReviewPolicy, type ObjSpaceSettings } from "@scp-dev/core";
+import { BrokerFixture } from "../broker/suite";
+import { BrokerTarget } from "../broker/target";
 import { violations } from "../broker/wire";
 import type { Connection } from "./targets";
 
@@ -20,6 +24,133 @@ function digest(title: string, body = "", links: [string, string | null][] = [],
   return createHash("sha256")
     .update(JSON.stringify(["review-v1", title, body, links, String(epoch)]))
     .digest("hex");
+}
+
+export function registerBrokerReviewHistory(label: string, engine: string, serves: boolean) {
+  describe(`contributor history [${label}]`, () => {
+    let broker: BrokerFixture;
+    let c: ObjectivesClient;
+
+    async function start() {
+      await broker.target.start();
+      const human = await broker.human();
+      expect(human.hello.capabilities.includes("objectives.reviews")).toBe(serves);
+      c = new ObjectivesClient((method, params) => human.request(method, params));
+    }
+
+    async function seed(write: (db: Database) => void) {
+      await broker.closeWires();
+      await broker.target.stop();
+      const db = new Database(join(broker.target.dir, "relay.db"), { readwrite: true });
+      try {
+        db.transaction(write)(db);
+      } finally {
+        db.close();
+      }
+      await start();
+    }
+
+    function mark(db: Database, item: string) {
+      const sql = "UPDATE obj_items SET review_contributors = json_insert(review_contributors, '$[#]', '!unknown-controller') WHERE id = ?";
+      expect(db.query(sql).run(item).changes).toBe(1);
+    }
+
+    function peer(db: Database) {
+      db.run("INSERT INTO endpoints (id, handle, kind, created_at) VALUES ('ep_peer', 'peer', 'human', ?)", [Date.now()]);
+    }
+
+    async function request(item: string) {
+      const { version, material, latest_id } = await c.reviews(item);
+      return c.reviewRequest(item, "ep_peer", { if_version: version, if_material: material, if_review: latest_id });
+    }
+
+    beforeEach(async () => {
+      broker = new BrokerFixture(new BrokerTarget(engine));
+      await start();
+    });
+    afterEach(async () => {
+      await broker.closeWires();
+      await broker.target.dispose();
+      expect(violations.splice(0)).toEqual([]);
+    });
+
+    test("a marked item still reaches Done on a home that never required review", async () => {
+      const { id: space } = await c.spaceCreate({ slug: "work", key: "WK" });
+      const { id } = await c.create({ space, kind: "issue", title: "Ordinary" });
+      await seed((db) => mark(db, id));
+      expect(await c.get(id)).not.toHaveProperty("review_contributors");
+      expect((await c.update(id, { state: "done" })).state_category).toBe("completed");
+    });
+
+    if (!serves) return;
+
+    async function blockedByContributor(item: string) {
+      await expect(request(item)).rejects.toMatchObject({
+        frame: {
+          error: {
+            data: { code: "scope_refused", reason: "review_ineligible" },
+            message: "A contributor to this item could not be identified, so it cannot be approved. Open a new item for this work.",
+          },
+        },
+      });
+      expect(await c.reviews(item)).toMatchObject({ latest_id: null, reviews: [] });
+    }
+
+    test("an unknown contributor blocks an otherwise eligible peer without opening a round", async () => {
+      const { id: space } = await c.spaceCreate({ slug: "work", key: "WK", access: "org_write", settings: { review: required } });
+      const clean = await c.create({ space, kind: "issue", title: "Known" });
+      const marked = await c.create({ space, kind: "issue", title: "Unknown" });
+      await seed((db) => {
+        peer(db);
+        mark(db, marked.id);
+      });
+      expect((await request(clean.id)).review.state).toBe("requested");
+      await blockedByContributor(marked.id);
+    });
+
+    test("remote owners and agents on local items have no proven controller", async () => {
+      const { id: space } = await c.spaceCreate({ slug: "work", key: "WK", access: "org_write", settings: { review: required } });
+      await seed((db) => {
+        peer(db);
+        const sql = "INSERT INTO endpoints (id, handle, kind, created_at, remote) VALUES (?, ?, ?, ?, ?)";
+        db.run(sql, ["ep_far", "_r_ep_far", "human", Date.now(), "desk/"]);
+        db.run(sql, ["ep_worker", "_r_ep_worker", "agent", Date.now(), "desk/worker"]);
+      });
+      const owned = await c.create({ space, kind: "issue", title: "Remote owner", owner: "ep_far" });
+      expect(owned.owner).toBe("ep_far");
+      const assigned = await c.create({ space, kind: "issue", title: "Remote agent" });
+      expect((await c.update(assigned.id, { agent: "desk/worker" })).agent).toBe("ep_worker");
+      await c.update(owned.id, { owner: null });
+      await c.update(assigned.id, { agent: null });
+      await seed((db) => {
+        const ids = db.query<{ review_contributors: string }, [string]>("SELECT review_contributors FROM obj_items WHERE id = ?");
+        for (const { id, creator } of [owned, assigned]) {
+          expect(JSON.parse(ids.get(id)!.review_contributors).sort()).toEqual(["!unknown-controller", creator]);
+        }
+      });
+      await blockedByContributor(owned.id);
+      await blockedByContributor(assigned.id);
+    });
+
+    test("an unused approval survives loss of the worker endpoint on restart", async () => {
+      const worker = await broker.agent("worker");
+      const { id: space } = await c.spaceCreate({ slug: "work", key: "WK", access: "org_write", settings: { review: required } });
+      const { id } = await c.create({ space, kind: "issue", title: "Ready", agent: worker.id });
+      await seed(peer);
+      const { review } = await request(id);
+      await seed((db) => {
+        // The broker's terminal can act only as the local human.
+        const sql = "UPDATE obj_reviews SET state = 'approved', decision = 'approved', decided_at = ? WHERE id = ? AND state = 'requested'";
+        expect(db.query(sql).run(Date.now(), review.id).changes).toBe(1);
+        expect(db.query("DELETE FROM endpoints WHERE id = ? AND kind = 'agent'").run(worker.id).changes).toBe(1);
+      });
+      const approved = { id: review.id, state: "approved", dismissal: null, used_version: null };
+      expect((await c.reviews(id)).reviews).toMatchObject([approved]);
+      const done = await c.update(id, { state: "done" });
+      expect(done.state_category).toBe("completed");
+      expect((await c.reviews(id)).reviews).toMatchObject([{ ...approved, used_version: done.version }]);
+    });
+  });
 }
 
 export function registerSingleReview(label: string, open: () => Promise<Connection>) {
