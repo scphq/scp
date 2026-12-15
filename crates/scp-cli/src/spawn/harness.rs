@@ -451,6 +451,8 @@ pub async fn harness_stdin(wait_ms: Option<u64>) -> Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{PipeReader, PipeWriter};
+    use std::os::fd::AsRawFd;
 
     #[test]
     fn a_pipe_keeps_its_first_and_last_bytes() {
@@ -467,40 +469,31 @@ mod tests {
     }
 
     /// a pipe whose write end is full and whose read end nobody reads
-    fn full_pipe() -> [i32; 2] {
-        let mut fds = [0; 2];
-        // SAFETY: a fresh pipe, filled through a nonblocking write end that is made blocking again
+    fn full_pipe() -> (PipeReader, PipeWriter) {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let fd = writer.as_raw_fd();
+        // SAFETY: the writer owns fd throughout and the buffer is live for each write
         unsafe {
-            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
-            let flags = libc::fcntl(fds[1], libc::F_GETFL);
-            libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            assert!(flags >= 0);
+            assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
             let chunk = [0u8; 4096];
-            while libc::write(fds[1], chunk.as_ptr().cast(), chunk.len()) > 0 {}
-            libc::fcntl(fds[1], libc::F_SETFL, flags);
+            while libc::write(fd, chunk.as_ptr().cast(), chunk.len()) > 0 {}
+            assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags), 0);
         }
-        fds
-    }
-
-    /// closes `0` when dropped
-    struct Closing(i32);
-
-    impl Drop for Closing {
-        fn drop(&mut self) {
-            // SAFETY: closes the descriptor this was given, which nothing else closes
-            unsafe { libc::close(self.0) };
-        }
+        (reader, writer)
     }
 
     #[test]
     fn a_reader_that_never_reads_holds_the_handback_for_the_drain_only() {
         let _signals = crate::spawn::signals::tests::SERIAL.lock();
-        let fds = full_pipe();
-        let _write_end = Closing(fds[1]);
+        let (reader, writer) = full_pipe();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let _read_end = Closing(fds[0]);
+        // Close the reader before the runtime waits for blocked writes.
+        let _read_end = reader;
         let local = tokio::task::LocalSet::new();
         let argv: Vec<String> = [
             "sh",
@@ -517,7 +510,7 @@ mod tests {
                 capture: Some(true),
                 capture_err: Some(true),
                 stdin: Input::Ignore,
-                to: Some((fds[1], fds[1])),
+                to: Some((writer.as_raw_fd(), writer.as_raw_fd())),
                 ..RunOptions::default()
             };
             tokio::time::timeout(Duration::from_secs(20), run_harness(&argv, &env, options)).await
@@ -534,15 +527,17 @@ mod tests {
 
     #[test]
     fn a_note_waits_on_a_reader_that_stopped_for_the_drain_once_then_not_at_all() {
-        let fds = full_pipe();
+        let (reader, writer) = full_pipe();
         let gave_up = AtomicBool::new(false);
         let (wrote, written) = std::sync::mpsc::channel();
         bounded(&gave_up, move || wrote.send(()).unwrap());
         assert!(written.try_recv().is_ok());
         assert!(!gave_up.load(Ordering::Relaxed));
-        let write = move || write_fd(fds[1], b"note\n");
+        let write = |end: PipeWriter| {
+            bounded(&gave_up, move || write_fd(end.as_raw_fd(), b"note\n"));
+        };
         let started = Instant::now();
-        bounded(&gave_up, write);
+        write(writer.try_clone().unwrap());
         let took = started.elapsed();
         assert!(
             took >= DRAIN && took < DRAIN + Duration::from_secs(2),
@@ -550,10 +545,9 @@ mod tests {
         );
         assert!(gave_up.load(Ordering::Relaxed));
         let started = Instant::now();
-        bounded(&gave_up, write);
+        write(writer);
         assert!(started.elapsed() < Duration::from_millis(500));
-        // SAFETY: closes the read end, which fails the writes still blocked on the pipe
-        unsafe { libc::close(fds[0]) };
+        drop(reader);
     }
 
     #[test]
