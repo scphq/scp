@@ -104,6 +104,12 @@ pub fn connect_budget(ends: u64, time: u64) -> u64 {
     ends.saturating_sub(time).saturating_sub(1000).min(2500)
 }
 
+fn connect_window(ends: u64, mut clock: impl FnMut() -> u64) -> (u64, u64) {
+    let start = clock();
+    let budget = connect_budget(ends, start);
+    (budget, start + budget)
+}
+
 fn nonempty<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a String> {
     env.get(key).filter(|s| !s.is_empty())
 }
@@ -563,8 +569,7 @@ fn connect(
     deadline: &Deadline,
 ) -> io::Result<UnixStream> {
     let path = socket_path(dir, unsafe { libc::getuid() });
-    let budget = connect_budget(deadline.ends(), now());
-    let until = now() + budget;
+    let (budget, until) = connect_window(deadline.ends(), now);
     let mut started = false;
     let mut attempt = 0;
     loop {
@@ -1299,6 +1304,16 @@ mod tests {
             ),
             "sessionstart"
         );
+    }
+
+    #[test]
+    fn connect_budget_and_cutoff_share_one_clock_reading() {
+        let mut time = 2999;
+        let window = connect_window(5000, || {
+            time += 1;
+            time
+        });
+        assert_eq!(window, (1000, 4000));
     }
 
     #[test]

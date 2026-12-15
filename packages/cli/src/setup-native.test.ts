@@ -2,6 +2,9 @@ import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test"
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import pkg from "../package.json" with { type: "json" }
+import { TOOLS } from "@scp-dev/mcp"
+import { agyRules } from "./setup"
+import { OTHER_RULES, SPAWN_RULES, UNREADABLE } from "./testing/agy"
 import { swarmBinary } from "./test-setup"
 
 setDefaultTimeout(180_000)
@@ -65,6 +68,7 @@ function swarm(engine: Engine, dir: string, args: string[], vars: Vars = {}) {
       .replaceAll(dir, "<home>")
       .replaceAll(swarmBinary!, "<swarm>")
       .replace(/\.bak-\d{14}(-\d+)?/g, ".bak-<stamp>")
+      .replace(/\.tmp-\d+/g, ".tmp-<pid>")
   return { args: args.map(strip), code: result.exitCode, stdout: strip(result.stdout.toString()), stderr: strip(result.stderr.toString()) }
 }
 
@@ -83,7 +87,7 @@ function files(dir: string): Record<string, string> {
     for (const name of names) {
       if (name.name === ".git" || (rel === "" && [".bun", ".cache", "Library", "bin", ".scp"].includes(name.name))) continue
       const path = join(at, name.name)
-      const base = name.name.replace(/\.bak-\d{14}(-\d+)?$/, ".bak")
+      const base = name.name.replace(/\.bak-\d{14}(-\d+)?$/, ".bak").replace(/\.tmp-\d+$/, ".tmp-<pid>")
       const nth = counts.get(base) ?? 0
       counts.set(base, nth + 1)
       const key = `${rel}${base}${base === name.name ? "" : `-${nth}`}`
@@ -534,6 +538,9 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
     same((dir) => put(join(dir, ".config", "opencode", "opencode.json"), '{"mcp": 3}'), [["setup", "--harness", "opencode"]])
     same((dir) => put(join(dir, ".config", "muse", "settings.json"), '{"mcp_servers": {}}'), [["setup", "--harness", "muse", "--write"]])
     same((dir) => put(join(dir, ".config", "muse", "settings.json"), '{"mcpServers": 1}'), [["setup", "--harness", "muse"]])
+  })
+
+  test("agy setup matches across engines for fresh installs, upgrades and unreadable settings", () => {
     same((dir) => put(join(dir, ".gemini", "antigravity-cli", "settings.json"), '{"permissions": []}'), [["setup", "--harness", "agy"]])
     same((dir) => put(join(dir, ".gemini", "antigravity-cli", "settings.json"), '{"permissions": {"allow": 1}}'), [["setup", "--harness", "agy"]])
     same(
@@ -543,6 +550,158 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
         ["setup", "--harness", "agy", "--undo", "--write"],
       ],
     )
+    const spawn = "mcp(scp/relay_spawn)"
+    const agyHome = (allow: unknown[], rules?: unknown) => (dir: string) => {
+      const file = join(dir, ".gemini", "antigravity-cli", "settings.json")
+      put(file, JSON.stringify({ permissions: { allow } }))
+      if (rules !== undefined)
+        put(join(dir, ".config", "scp", "setup.json"), JSON.stringify({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules }] }), 0o600)
+    }
+    const agySteps = [
+      ["setup", "--harness", "agy"],
+      ["setup", "--harness", "agy", "--write"],
+      ["setup", "--harness", "agy", "--undo", "--write"],
+    ]
+    const [fresh] = same(nothing, [["setup", "--harness", "agy", "--write"]])
+    expect(fresh!.files[SETTINGS.rules]).toBe(`600 ${JSON.stringify({ permissions: { allow: agyRules() } })}\n`)
+    const previous = TOOLS.map(({ name }) => `mcp(scp/${name})`)
+    const [plan, write] = same(agyHome(previous, previous), agySteps)
+    const kept = previous.filter((rule) => agyRules().includes(rule))
+    expect(write!.files[SETTINGS.rules]).toBe(`644 ${JSON.stringify({ permissions: { allow: kept } })}`)
+    for (const rule of previous.filter((rule) => !kept.includes(rule))) {
+      expect(plan!.stdout).toContain(`! permissions: will remove ${rule} from`)
+      expect(write!.stdout).toContain(`! agy permissions: removed ${rule} from`)
+    }
+    const owned = ["mcp(scp/relay_send)", spawn, "mcp(scp/relay_peek)"]
+    for (const allow of [
+      ["mcp(scp/relay_send)", spawn, "mcp(scp/relay_group)"],
+      ["mcp(scp/relay_send)", "mcp(scp/relay_group)"],
+      [spawn, "mcp(scp/relay_send)", spawn],
+      ["mcp(scp/relay_send)", "mcp(*)", "mcp(scp/*)", "mcp(scp/relay_*)"],
+    ])
+      same(agyHome(allow, owned), agySteps)
+    same(agyHome(["mcp(scp/relay_send)", spawn, "mcp(scp/relay_group)"]), agySteps)
+    const noAgy = { installed: HARNESSES.filter((harness) => harness !== "agy") }
+    same(agyHome(["mcp(scp/relay_send)", spawn], owned), agySteps, noAgy)
+    same(agyHome(["mcp(scp/relay_send)", spawn]), agySteps, noAgy)
+    for (const bytes of [Buffer.from("{x"), ...Object.values(UNREADABLE)])
+      for (const rules of [undefined, owned]) {
+        const broken = (dir: string) => {
+          agyHome([], rules)(dir)
+          put(join(dir, ".gemini", "antigravity-cli", "settings.json"), bytes)
+        }
+        for (const [options, code] of [[noAgy, 0] as const, [{}, 1] as const]) {
+          const [run] = same(broken, [["setup", "--harness", "agy", "--write"]], options)
+          expect(run!.code).toBe(code)
+          expect(run!.stdout).toContain("! permissions: could not read agy settings")
+          expect(run!.stdout).toContain("may still allow relay tools")
+          expect(run!.files[".gemini/antigravity-cli/settings.json"]).toEndWith(` ${bytes.toString("latin1")}`)
+        }
+      }
+    for (const rules of [spawn, { a: 1 }, [spawn, 1], null]) {
+      const [write] = same(agyHome([spawn], rules), [
+        ["setup", "--harness", "agy", "--write"],
+        ["setup", "--undo", "--write"],
+      ])
+      expect(write!.stderr).toContain("that are not a list of strings); fix or remove it")
+    }
+    const [unfiled] = same(
+      (dir) => put(join(dir, ".config", "scp", "setup.json"), '{"version": 1, "added": [{"harness": "agy", "kind": "rules", "rules": 42}]}'),
+      [["setup", "--harness", "agy", "--write"]],
+    )
+    expect(unfiled!.stderr).toContain("(its added key holds rules for item 0 that are not a list of strings)")
+  })
+
+  test("agy restores exact bytes and keeps the first copy and unrelated rules", () => {
+    const write = ["setup", "--harness", "agy", "--no-hooks", "--write"]
+    const undo = [...write, "--undo"]
+    for (const original of [
+      undefined,
+      '{"trustedWorkspaces":[]}',
+      '{"permissions":null}',
+      '{\r\n\t"permissions":{"allow": null}\r\n}',
+      '{"permissions":{"all\\u006fw": [ "x,]}", {"a":[1,2]}, "\\ud83d\\ude00", "\\\\ud800" ]},"a":-0}',
+    ]) {
+      const [, after] = same(
+        (dir) => {
+          if (original !== undefined) put(join(dir, SETTINGS.rules), original)
+        },
+        [write, undo],
+      )
+      expect(after!.files[SETTINGS.rules]).toBe(original === undefined ? undefined : `644 ${original}`)
+    }
+    const spawn = "mcp(scp/relay_spawn)"
+    const keep = [spawn, ...OTHER_RULES, ...SPAWN_RULES.filter((rule) => rule !== spawn)]
+    const [upgrade, after] = same(
+      (dir) => {
+        const file = join(dir, SETTINGS.rules)
+        const rules = [spawn, "command(swarm)", "mcp(other/*)", "mcp(*)"]
+        put(file, JSON.stringify({ permissions: { allow: [...keep, spawn] } }))
+        put(join(dir, ".config", "scp", "setup.json"), JSON.stringify({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules }] }), 0o600)
+      },
+      [write, undo],
+    )
+    expect(upgrade!.stdout).toContain("mcp(*/relay_spawn)")
+    expect(upgrade!.files[".config/scp/setup.json"]).not.toContain("command(swarm)")
+    expect(after!.files[SETTINGS.rules]).toBe(`644 ${JSON.stringify({ permissions: { allow: keep } })}`)
+    for (const empty of [true, false]) {
+      const [retry] = same(
+        (dir) => {
+          const file = join(dir, SETTINGS.rules)
+          const state = empty ? { created: "file" } : { retained: [spawn] }
+          const item = { harness: "agy", kind: "rules", file, rules: [spawn], ...state }
+          put(file, `${JSON.stringify({ permissions: { allow: empty ? [] : [spawn] } })}\n`)
+          put(join(dir, ".config", "scp", "setup.json"), JSON.stringify({ version: 1, added: [item] }), 0o600)
+        },
+        [undo],
+      )
+      if (empty) expect(retry!.files[SETTINGS.rules]).toBeUndefined()
+      else expect(retry!.files[SETTINGS.rules]).toContain(spawn)
+      expect(retry!.files[".config/scp/setup.json"]).toBeUndefined()
+    }
+  })
+
+  test("agy records additions before the settings write and retries failed edits", () => {
+    const write = ["setup", "--harness", "agy", "--no-hooks", "--write"]
+    const spawn = "mcp(scp/relay_spawn)"
+    const agyHome = (allow: string[], rules: string[]) => (dir: string) => {
+      const file = join(dir, ".gemini", "antigravity-cli", "settings.json")
+      put(file, JSON.stringify({ permissions: { allow } }))
+      put(join(dir, ".config", "scp", "setup.json"), JSON.stringify({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules }] }), 0o600)
+    }
+    const failed = same(agyHome([...agyRules(), spawn], [...agyRules(), spawn]), [
+      { args: write, vars: { FAKE_BLOCK: ".gemini/antigravity-cli/.settings.json.tmp-<pid>" } },
+      write,
+    ])
+    expect(failed.map((step) => step.code)).toEqual([1, 0])
+    expect(failed[0]!.files[".gemini/antigravity-cli/settings.json"]).toContain(spawn)
+    expect(failed[1]!.files[".gemini/antigravity-cli/settings.json"]).not.toContain(spawn)
+    const undo = [...write, "--undo"]
+    for (const retry of [false, true]) {
+      const runs = same(nothing, [{ args: write, vars: { FAKE_BLOCK: ".gemini/antigravity-cli/.settings.json.tmp-<pid>" } }, ...(retry ? [write] : []), undo])
+      expect(runs[0]!.code).toBe(1)
+      expect(runs[0]!.files[SETTINGS.rules]).toBeUndefined()
+      expect(runs[0]!.files[".config/scp/setup.json"]).toContain(agyRules()[0]!)
+      if (retry) expect(runs[1]!.files[SETTINGS.rules]).toContain(agyRules()[0]!)
+      expect(runs.at(-1)!.code).toBe(0)
+      expect(runs.at(-1)!.files[SETTINGS.rules]).toBeUndefined()
+      expect(runs.at(-1)!.files[".config/scp/setup.json"]).toBeUndefined()
+    }
+    const blocked = same(agyHome([...agyRules().slice(0, -1), spawn], [...agyRules().slice(0, -1), spawn]), [
+      { args: write, vars: { FAKE_BLOCK: ".config/scp/.setup.json.tmp-<pid>" } },
+      write,
+      undo,
+    ])
+    expect(blocked.map((step) => step.code)).toEqual([1, 0, 0])
+    expect(blocked[0]!.files[SETTINGS.rules]).toContain(spawn)
+    expect(blocked[0]!.files[SETTINGS.rules]).not.toContain(agyRules().at(-1)!)
+    expect(blocked[2]!.files[SETTINGS.rules]).toBe('644 {"permissions":{"allow":[]}}')
+    const theirs = same(agyHome(["command(swarm)"], []), [
+      { args: write, vars: { FAKE_ALLOW: "mcp(scp/relay_send)" } },
+      ["setup", "--harness", "agy", "--no-hooks", "--undo", "--write"],
+    ])
+    expect(theirs[1]!.stdout).toContain("permissions: keeps 1 relay tool rule in")
+    expect(theirs[1]!.files[".gemini/antigravity-cli/settings.json"]).toContain('"mcp(scp/relay_send)"')
   })
 
   test("TOML: dates, inline tables, comments and what neither parser takes", () => {
@@ -973,6 +1132,36 @@ console.log(server.port)
   }
 
   const steady = (text: string) => text.replaceAll(/http:\/\/127\.0\.0\.1:\d+/g, "<hub>").replace(/ as machine \S+ /, " as machine <host> ")
+
+  test("headless up still prints launch commands with pending agy removals", async () => {
+    await withHub((url) => {
+      for (const installed of [true, false]) {
+        const runs = ["up,setup,cloud", ""].map((forced) => {
+          const dir = home(installed ? ["agy"] : [])
+          const vars = { SCP_RELAY: url, SCP_NATIVE: "1", SCP_SWARM_BIN: swarmBinary!, SCP_NATIVE_TS: forced }
+          const file = join(dir, ".gemini", "antigravity-cli", "settings.json")
+          const rules = ["mcp(scp/relay_spawn)"]
+          const original = JSON.stringify({ permissions: { allow: rules } })
+          put(file, original)
+          put(join(dir, ".config", "scp", "setup.json"), JSON.stringify({ version: 1, added: [{ harness: "agy", kind: "rules", file, rules }] }), 0o600)
+          const up = swarm("ts", dir, ["up", "--token", "scp_good", "--machine", "laptop"], vars)
+          swarm("ts", dir, ["daemon", "stop"], vars)
+          expect(up.code).toBe(0)
+          expect(up.stdout).toContain("next: start each agent session wake-enabled:")
+          expect(up.stdout).not.toContain("relay_spawn")
+          expect(up.stderr).toContain("still allow mcp(scp/relay_spawn). Run swarm setup --write")
+          expect(readFileSync(file, "utf8")).toBe(original)
+          if (installed) {
+            expect(up.stdout).toContain("agy mcp: done")
+            expect(up.stdout).toContain("agy hooks: done")
+            expect(up.stdout).toContain("swarm agy --name")
+          }
+          return { stdout: steady(up.stdout), stderr: steady(up.stderr) }
+        })
+        expect(runs[1]).toEqual(runs[0]!)
+      }
+    })
+  })
 
   test("a headless up logs in, links, sets up and says what to run next", async () => {
     const runs = await withHub((url) =>

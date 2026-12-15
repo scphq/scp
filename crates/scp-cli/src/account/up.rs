@@ -69,6 +69,14 @@ fn next_steps(installed: &[&str]) -> Vec<String> {
     lines
 }
 
+fn setup_options() -> SetupOptions {
+    SetupOptions {
+        write: true,
+        from_up: true,
+        ..SetupOptions::default()
+    }
+}
+
 /// `swarm up [--token T] [--label L] [--machine NAME] [--no-browser]`
 pub fn up(call: &Call) -> Done {
     let flags = &call.parsed;
@@ -93,13 +101,9 @@ pub fn up(call: &Call) -> Done {
         out(&format!("already logged in to {url}"));
     }
     enable(flags.text("machine"), false, env)?;
-    let options = SetupOptions {
-        write: true,
-        ..SetupOptions::default()
-    };
     let mut setup_env = env.clone();
     crate::route::caller_argv(&mut setup_env);
-    let code = relay_setup(&options, setup_env, &safe_cwd())?;
+    let code = relay_setup(&setup_options(), setup_env, &safe_cwd())?;
     if code != 0 {
         return Ok(code);
     }
@@ -143,6 +147,103 @@ pub fn up(call: &Call) -> Done {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn up_defers_agy_permissions_until_setup_write() {
+        use crate::fleet::mounts::mcp_file;
+        use crate::setup::command::relay_setup_with_output;
+        use crate::setup::files::make_temp_dir;
+        use crate::setup::harness::{
+            added_item, agy_settings_file, manifest_file, owning, write_manifest,
+        };
+        use crate::setup::hooks_install::{hook_content, hooks_target};
+        use scp_mcp::ps::{Env, dirname, join};
+        use std::cell::RefCell;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = make_temp_dir(&join(&[&std::env::temp_dir().to_string_lossy(), "up-"])).unwrap();
+        let env = Env::from([
+            ("HOME".to_owned(), home.clone()),
+            ("PATH".to_owned(), home.clone()),
+            ("SCP_NATIVE".to_owned(), "0".to_owned()),
+            ("SCP_ENGINE".to_owned(), "ts".to_owned()),
+        ]);
+        let swarm = join(&[&home, "swarm"]);
+        fs::write(&swarm, "#!/bin/sh\necho 'swarm mcp swarm hook'\n").unwrap();
+        fs::set_permissions(&swarm, fs::Permissions::from_mode(0o755)).unwrap();
+        let file = agy_settings_file(&env);
+        fs::create_dir_all(dirname(&file)).unwrap();
+        let original = r#"{"permissions":{"allow":["command(git)","mcp(scp/relay_spawn)"]}}"#;
+        fs::write(&file, original).unwrap();
+        let item = added_item("agy", "rules", &file);
+        let change = owning(&item, &["mcp(scp/relay_spawn)".to_owned()]);
+        write_manifest(&env, 1_800_000_000, &change).unwrap();
+        let manifest = fs::read(manifest_file(&env)).unwrap();
+        let agy = join(&[&home, "agy"]);
+        fs::write(
+            &agy,
+            "#!/bin/sh\necho \"scp: $HOME/swarm mcp --harness agy\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&agy, fs::Permissions::from_mode(0o755)).unwrap();
+        let mcp = mcp_file("agy", &env);
+        fs::create_dir_all(dirname(&mcp)).unwrap();
+        let entry = serde_json::json!({"command": swarm, "args": ["mcp", "--harness", "agy"]});
+        let config = serde_json::json!({"mcpServers": {"scp": entry}});
+        fs::write(&mcp, config.to_string()).unwrap();
+        let hooks = hooks_target("agy", "user", &env, &home);
+        let content = hook_content("agy", None, false, &Default::default()).unwrap();
+        fs::write(&hooks, content).unwrap();
+        let run = || {
+            let stdout = RefCell::new(Vec::new());
+            let stderr = RefCell::new(Vec::new());
+            let code = relay_setup_with_output(
+                &setup_options(),
+                env.clone(),
+                &home,
+                1_800_000_000,
+                &|line| stdout.borrow_mut().push(line.to_owned()),
+                &|line| stderr.borrow_mut().push(line.to_owned()),
+            );
+            assert_eq!(code, Ok(0));
+            (stdout.into_inner().join("\n"), stderr.into_inner())
+        };
+        for installed in [true, false] {
+            if !installed {
+                fs::remove_file(&agy).unwrap();
+            }
+            for _ in 0..2 {
+                let (stdout, stderr) = run();
+                assert_eq!(
+                    stderr,
+                    [
+                        "swarm up: agy settings ~/.gemini/antigravity-cli/settings.json still allow mcp(scp/relay_spawn). Run swarm setup --write to remove the listed rules."
+                    ]
+                );
+                assert!(!stdout.contains("relay_spawn"));
+                assert!(!stdout.contains("marked !"));
+                assert!(stdout.contains("verify:"));
+                assert_eq!(stdout.contains("agy hooks: in place"), installed);
+                assert_eq!(fs::read_to_string(&file).unwrap(), original);
+                assert_eq!(fs::read(manifest_file(&env)).unwrap(), manifest);
+            }
+        }
+        let write = SetupOptions {
+            write: true,
+            ..SetupOptions::default()
+        };
+        assert_eq!(relay_setup(&write, env.clone(), &home), Ok(0));
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            r#"{"permissions":{"allow":["command(git)"]}}"#
+        );
+        assert!(run().1.is_empty());
+        fs::write(&file, original).unwrap();
+        assert!(run().1.is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn the_launches_are_those_of_what_is_installed() {

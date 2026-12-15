@@ -27,6 +27,8 @@ pub const OBJ_FIELDS: &[&str] = &[
     "created_at",
     "updated_at",
     "completed_at",
+    "review",
+    "reviewer",
     "owner",
     "agent",
     "creator",
@@ -360,11 +362,13 @@ fn walk_filter(
             "a filter list has at most 500 values",
         ));
     }
-    Ok(ObjFilter::Cond(ObjCond {
+    let condition = ObjFilter::Cond(ObjCond {
         field: field.to_string(),
         op,
         value: value.cloned(),
-    }))
+    });
+    super::review::check_review_filter(&condition, true)?;
+    Ok(condition)
 }
 
 fn split_terms(text: &str) -> Result<Vec<String>, RelayError> {
@@ -515,6 +519,7 @@ pub fn parse_obj_query(text: &str) -> Result<ObjQuery, RelayError> {
                 cond(field, op, typed.pop())
             }
         };
+        super::review::check_review_filter(&c, true)?;
         conds.push(if neg {
             ObjFilter::Not { not: Box::new(c) }
         } else {

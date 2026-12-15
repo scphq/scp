@@ -1412,14 +1412,13 @@ impl Objectives {
             return Err(err(ErrorCode::TooLarge, "a space has at most 64 states"));
         }
         self.scan(&[&next.name, next.description.as_deref().unwrap_or("")])?;
-        let list: Vec<&ObjState> = if existing.is_some() {
-            states
-                .iter()
-                .map(|s| if s.id == next.id { &next } else { s })
-                .collect()
+        let mut list = states.clone();
+        if let Some(slot) = list.iter_mut().find(|s| s.id == next.id) {
+            *slot = next.clone();
         } else {
-            states.iter().chain([&next]).collect()
-        };
+            list.push(next.clone());
+        }
+        review::check_defaults(&space.review, &space.set, &list)?;
         self.sql
             .all(
                 "UPDATE obj_spaces SET states = ? WHERE id = ?",
@@ -1481,12 +1480,12 @@ impl Objectives {
                 let rows = self
                     .sql
                     .all(
-                        "SELECT * FROM obj_items WHERE space = ? AND state = ? ORDER BY id LIMIT ?",
+                        "SELECT id FROM obj_items WHERE space = ? AND state = ? ORDER BY id LIMIT ?",
                         &sql_args![&space.row.id, &st.id, RELEASE_PAGE],
                     )
                     .await?;
                 for row in &rows {
-                    let row = ItemRow::from_row(row)?;
+                    let row = self.item_fresh(&row.str("id")?).await?;
                     let mut set = Params::new();
                     set.insert("state".into(), to.id.clone().into());
                     self.write(ctx, &space, ObjRole::Admin, &row, set, None)
@@ -1900,6 +1899,14 @@ impl Objectives {
         Ok(out)
     }
 
+    async fn reconcile_link(&self, ctx: &mut Ctx, space: &Space, item: &ItemRow) -> Res<()> {
+        if space.review.required() {
+            let write = self.review_write(ctx)?;
+            Box::pin(self.reconcile_item(&write, ctx, space, item)).await?;
+        }
+        Ok(())
+    }
+
     fn put_link_record<'b>(&'b self, ctx: &'b mut Ctx, p: &'b Params) -> BoxFuture<'b, Res<Value>> {
         Box::pin(self.put_link_record_now(ctx, p))
     }
@@ -1942,7 +1949,7 @@ impl Objectives {
         let now = self.host.now();
         let existing = sql::one(
             self.sql(),
-            "SELECT id, created_by, created_at, removed_at FROM obj_links WHERE item = ? AND url = ?",
+            "SELECT id, created_by, created_at, removed_at, kind, meta FROM obj_links WHERE item = ? AND url = ?",
             &sql_args![&item.id, &url],
         )
         .await?;
@@ -1959,6 +1966,14 @@ impl Objectives {
                 ));
             }
             let id = e.str("id")?;
+            let old_kind = e.str("kind")?;
+            let old_meta = json_stored(e.opt_str("meta")?.as_deref(), json!({}))?;
+            let before = e
+                .opt_int("removed_at")?
+                .is_none()
+                .then_some((old_kind.as_str(), &old_meta));
+            let material = review::link_changes_material(before, (kind, &meta));
+            review::protect_completed(&space.review, &item, material)?;
             self.sql
                 .all(
                     "UPDATE obj_links SET kind = ?, title = ?, meta = ?, updated_at = ?, removed_at = NULL WHERE id = ?",
@@ -1977,6 +1992,9 @@ impl Objectives {
                 &[],
             )
             .await?;
+            if material {
+                self.reconcile_link(ctx, &space, &item).await?;
+            }
             return self.link_view(&LinkRow {
                 id,
                 item: item.id.clone(),
@@ -1996,6 +2014,7 @@ impl Objectives {
                 format!("objLinksMax: {max} links, and this would be {}", n + 1),
             ));
         }
+        review::protect_completed(&space.review, &item, true)?;
         let id = new_id("lnk", now);
         self.sql
             .all(
@@ -2026,6 +2045,7 @@ impl Objectives {
             &[],
         )
         .await?;
+        self.reconcile_link(ctx, &space, &item).await?;
         self.link_view(&LinkRow {
             id,
             item: item.id.clone(),
@@ -2436,28 +2456,22 @@ impl Objectives {
                 }
                 if pick("filter") {
                     let f = p.get("filter").cloned().unwrap_or(Value::Null);
-                    let (filter, q) = match &f {
-                        Value::Null => (Value::Null, Value::Null),
+                    let (filter, q) = match f {
                         Value::String(s) => {
-                            let ObjQuery { filter, q } = parse_obj_query(s)?;
-                            let filter = match filter {
-                                Some(tree) => serde_json::to_value(check_filter(
-                                    &serde_json::to_value(tree).unwrap_or(Value::Null),
-                                    self.limits.obj_filter_nodes as usize,
-                                )?)
-                                .unwrap_or(Value::Null),
-                                None => Value::Null,
-                            };
-                            (filter, if q.is_empty() { Value::Null } else { q.into() })
+                            let ObjQuery { filter, q } = parse_obj_query(&s)?;
+                            (
+                                json!(filter),
+                                if q.is_empty() { Value::Null } else { q.into() },
+                            )
                         }
-                        other => (
-                            serde_json::to_value(check_filter(
-                                other,
-                                self.limits.obj_filter_nodes as usize,
-                            )?)
-                            .unwrap_or(Value::Null),
-                            Value::Null,
-                        ),
+                        other => (other, Value::Null),
+                    };
+                    let filter = if filter.is_null() {
+                        Value::Null
+                    } else {
+                        let tree = check_filter(&filter, self.limits.obj_filter_nodes as usize)?;
+                        review::check_review_filter(&tree, self.reviews_enabled())?;
+                        json!(tree)
                     };
                     data.insert("filter".into(), filter);
                     data.insert("q".into(), q);
@@ -3068,6 +3082,7 @@ impl Objectives {
                     return Ok(removed);
                 }
                 self.must_edit(ctx, role, &space, &item).await?;
+                review::protect_completed(&space.review, &item, true)?;
                 self.sql
                     .all(
                         "UPDATE obj_links SET removed_at = ? WHERE id = ?",
@@ -3086,6 +3101,7 @@ impl Objectives {
                     &[],
                 )
                 .await?;
+                self.reconcile_link(ctx, &space, &item).await?;
             }
             kind => {
                 let mut q = Params::new();

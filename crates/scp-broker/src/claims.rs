@@ -1,5 +1,6 @@
 use crate::core::{Core, integer, now_ms, text};
 use crate::identity::{SessionCall, SessionInput, SessionProof};
+use crate::objectives::Impact;
 use crate::proto::RpcError;
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
@@ -178,6 +179,7 @@ struct Claimed {
     align_from: Option<String>,
     resume: Option<String>,
     retired: Option<String>,
+    retired_addresses: Vec<String>,
     created: bool,
     /// the grant that placed the endpoint this claim created
     placed: Option<Row>,
@@ -634,6 +636,17 @@ impl Core {
             && fields.harness_session.is_some()
             && text(row, "harness_session") == fields.harness_session.as_deref())
     }
+    async fn named_or_granted(&self, row: &Row) -> Result<bool, RpcError> {
+        Ok(integer(row, "named").is_some()
+            || !self
+                .store
+                .all(
+                    "SELECT 1 AS y FROM grants WHERE used_by = ? AND name = ? LIMIT 1",
+                    &[opt(text(row, "id")), opt(text(row, "handle"))],
+                )
+                .await?
+                .is_empty())
+    }
     /// the row at the wanted handle that rule 6 takes back for a connecting claim's harness session, else its origin, once its hooks'
     /// endpoint lets go: a revivable row too, as a resumed session that forked under a new id takes back its stopped worker's name
     async fn resumed_for(
@@ -765,7 +778,7 @@ impl Core {
 
     /// renames a connectionless, unrevivable agent row idle past the handle bound out of the way, freeing its handle and
     /// releasing its items (SPEC 6.4 rule 3)
-    async fn retire_stale(&self, held: &Row) -> Result<bool, RpcError> {
+    async fn retire_stale(&self, held: &Row, retired: &mut Vec<String>) -> Result<bool, RpcError> {
         let bound_ms = i64::try_from(
             self.limits
                 .get("handleBoundS")
@@ -784,6 +797,7 @@ impl Core {
         }) else {
             return Ok(false);
         };
+        Box::pin(self.obj_before_binding(id)).await?;
         self.store
             .all(
                 "UPDATE endpoints SET handle = ?, session = NULL, session_key = NULL, process_key = NULL, peek = NULL WHERE id = ?",
@@ -802,7 +816,9 @@ impl Core {
         self.store
             .all("DELETE FROM aliases WHERE endpoint = ?", &[opt(Some(id))])
             .await?;
-        Box::pin(self.obj_release(id)).await?;
+        Box::pin(self.obj_retire_in_tx(id)).await?;
+        Box::pin(self.obj_changed(&[], Impact::All)).await?;
+        retired.push(id.to_owned());
         Ok(true)
     }
 
@@ -958,7 +974,7 @@ impl Core {
                     )
                     .await?;
             }
-            Box::pin(self.obj_map_grant(grant, id)).await?;
+            Box::pin(self.obj_map_in_tx(grant, id)).await?;
         }
         if let Some(parent) = &place.parent {
             let mut detail = json!({"by":match place.grant.as_ref().and_then(|r|text(r,"issuer")){Some(id)=>self.address_of(id).await?,None=>address(row)},"target":address(row),"parent":address(parent)});
@@ -969,6 +985,24 @@ impl Core {
         }
         Ok(place.grant)
     }
+
+    async fn insert_claim(&self, handle: &str, harness: &str) -> Result<Row, RpcError> {
+        self.store
+            .all(
+                "INSERT INTO endpoints (id,handle,kind,harness,labels,created_at,depth)
+                 VALUES (?,?,'agent',?,'{}',?,0) RETURNING *",
+                &[
+                    opt(Some(&token("ep"))),
+                    opt(Some(handle)),
+                    opt(Some(harness)),
+                    SqlValue::Int(now_ms()),
+                ],
+            )
+            .await?
+            .pop()
+            .ok_or_else(RpcError::internal)
+    }
+
     async fn claim_row(
         &mut self,
         harness: &str,
@@ -1118,6 +1152,7 @@ impl Core {
         }
         let fields = if row.is_some() { fields } else { original };
         let mut moved_hooks = None;
+        let mut retired_addresses = Vec::new();
         if let Some(found) = &ticketed
             && let (Some(session), Some(process)) = (fields.session.as_deref(), fields.process.as_deref())
             && let Some(hooks) = self.store.all("SELECT * FROM endpoints WHERE kind = 'agent' AND (harness = ? OR harness IN ('cli','hook','mcp','shell')) AND session = ? AND id != ? AND token_hash IS NULL AND named IS NULL AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_' LIMIT 1",&[opt(Some(harness)),opt(Some(session)),opt(text(found,"id"))]).await?.into_iter().next()
@@ -1180,7 +1215,7 @@ impl Core {
                             returned = true;
                             break;
                         }
-                        self.retire_stale(&held).await?
+                        self.retire_stale(&held, &mut retired_addresses).await?
                     }
                 };
                 if free {
@@ -1190,6 +1225,7 @@ impl Core {
                             &[opt(Some(&handle)), opt(text(&hooks, "id"))],
                         )
                         .await?;
+                    Box::pin(self.obj_changed(&[], Impact::All)).await?;
                     row = self.by_id(text(&hooks, "id").unwrap_or("")).await?;
                     break;
                 }
@@ -1245,9 +1281,7 @@ impl Core {
                     if self.alias_target(&handle).await?.is_some() {
                         continue;
                     }
-                    let id = token("ep");
-                    self.store.all("INSERT INTO endpoints (id,handle,kind,harness,labels,created_at) VALUES (?,?,'agent',?,'{}',?)",&[opt(Some(&id)),opt(Some(&handle)),opt(Some(harness)),SqlValue::Int(now_ms())]).await?;
-                    row = self.by_id(&id).await?;
+                    row = Some(self.insert_claim(&handle, harness).await?);
                     created = true;
                     break;
                 };
@@ -1337,7 +1371,7 @@ impl Core {
                         own = mine;
                         break;
                     }
-                    self.retire_stale(&held).await?
+                    self.retire_stale(&held, &mut retired_addresses).await?
                 } else if exact
                     && text(&held, "kind") == Some("agent")
                     && text(&held, "process").is_none()
@@ -1354,12 +1388,10 @@ impl Core {
                     joined = true;
                     break;
                 } else {
-                    self.retire_stale(&held).await?
+                    self.retire_stale(&held, &mut retired_addresses).await?
                 };
                 if retired {
-                    let id = token("ep");
-                    self.store.all("INSERT INTO endpoints (id,handle,kind,harness,labels,created_at) VALUES (?,?,'agent',?,'{}',?)",&[opt(Some(&id)),opt(Some(&handle)),opt(Some(harness)),SqlValue::Int(now_ms())]).await?;
-                    row = self.by_id(&id).await?;
+                    row = Some(self.insert_claim(&handle, harness).await?);
                     created = true;
                     break;
                 }
@@ -1396,6 +1428,55 @@ impl Core {
         let fields = effective.as_ref().filter(|_| admitted).unwrap_or(original);
         if admitted && surfaced.is_none() && session.is_some() {
             session = fields.session.clone();
+        }
+        let by_origin = resumed
+            && fields.harness_origin.is_some()
+            && text(&row, "harness_session") == fields.harness_origin.as_deref()
+            && fields.harness_session.is_some()
+            && fields.harness_session != fields.harness_origin;
+        if harness == "claude-code"
+            && (ticketed.is_some() || (by_origin && self.named_or_granted(&row).await?))
+        {
+            let hook_id = moved_hooks
+                .as_ref()
+                .and_then(|r| text(r, "id"))
+                .map(str::to_owned);
+            let hook_session = moved_hooks
+                .as_ref()
+                .and_then(|r| text(r, "harness_session"))
+                .map(str::to_owned);
+            let transcript = moved_hooks
+                .as_ref()
+                .and_then(|r| text(r, "harness_transcript"))
+                .map(str::to_owned);
+            let reported = fields
+                .harness_session
+                .clone()
+                .or_else(|| hook_session.clone());
+            if let Some(reported) = reported
+                && !reported.is_empty()
+                && text(&row, "harness_session") != Some(reported.as_str())
+            {
+                let moved_transcript = if hook_session.as_deref() == Some(reported.as_str()) {
+                    transcript.clone()
+                } else {
+                    None
+                };
+                self.store
+                    .all(
+                        "UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?",
+                        &[opt(Some(reported.as_str())), opt(moved_transcript.as_deref()), opt(Some(id))],
+                    )
+                    .await?;
+            }
+            if hook_id.is_some() && transcript.is_some() {
+                self.store
+                    .all(
+                        "UPDATE endpoints SET harness_transcript = NULL WHERE id = ?",
+                        &[opt(hook_id.as_deref())],
+                    )
+                    .await?;
+            }
         }
         let mut moved = Vec::new();
         if let Some(hooks) = moved_hooks {
@@ -1494,6 +1575,9 @@ impl Core {
             }
         };
         let labels = fields.labels.to_string();
+        let keep_labels = ticketed.is_some() || (transient && labels == "{}");
+        let subject_changed = text(&row, "harness") != Some(kept_harness)
+            || (!keep_labels && text(&row, "labels") != Some(labels.as_str()));
         let hook_id = proof
             .as_ref()
             .and_then(|attempt| attempt.hook_for_transfer(id, session.as_deref()?));
@@ -1504,8 +1588,11 @@ impl Core {
         } else {
             session.as_deref()
         };
+        let replace =
+            fresh.is_some() && self.obj.external.is_none() && self.obj.engine.reviews_enabled();
+        let restore = if replace { ",handle = ?" } else { "" };
         let query = format!(
-            "UPDATE endpoints SET harness = ?,model = {},cwd = {},parent = {},labels = {},session = ?,harness_origin = {},process = {},process_key = ?,token_hash = {},connections = connections + ?,last_seen = ?,hook_seen = CASE WHEN ? IS NOT NULL AND (hook_ended IS NULL OR hook_ended < ?) THEN ? ELSE hook_seen END,surface = CASE WHEN ? = 1 THEN ? ELSE surface END WHERE id = ?",
+            "UPDATE endpoints SET harness = ?,model = {},cwd = {},parent = {},labels = {},session = ?,harness_origin = {},process = {},process_key = ?,token_hash = {},connections = connections + ?,last_seen = ?,hook_seen = CASE WHEN ? IS NOT NULL AND (hook_ended IS NULL OR hook_ended < ?) THEN ? ELSE hook_seen END,surface = CASE WHEN ? = 1 THEN ? ELSE surface END{restore} WHERE id = ?",
             field("model"),
             field("cwd"),
             field("parent"),
@@ -1519,7 +1606,7 @@ impl Core {
             opt(fields.model.as_deref()),
             opt(fields.cwd.as_deref()),
             opt(fields.parent.as_deref()),
-            if ticketed.is_some() || (transient && labels == "{}") {
+            if keep_labels {
                 SqlValue::Null
             } else {
                 opt(Some(&labels))
@@ -1555,9 +1642,32 @@ impl Core {
                 Some(_) => opt(fields.harness_session.as_deref()),
                 None => SqlValue::Null,
             },
-            opt(Some(id)),
         ]);
+        if fresh.is_some() {
+            Box::pin(self.obj_before_binding(id)).await?;
+        }
+        // The same id must be ineligible between holders, even under the same controller.
+        if replace {
+            self.store
+                .all(
+                    "UPDATE endpoints SET handle = ? WHERE id = ?",
+                    &[
+                        opt(Some(&format!("{}{id}", crate::world::GONE))),
+                        opt(Some(id)),
+                    ],
+                )
+                .await?;
+            Box::pin(self.obj_changed(&[], Impact::All)).await?;
+            args.push(opt(text(&row, "handle")));
+        }
+        args.push(opt(Some(id)));
         self.store.all(&query, &args).await?;
+        if created || fresh.is_some() {
+            let incoming = [id.to_owned()];
+            Box::pin(self.obj_changed(&incoming, Impact::Ids(&incoming))).await?;
+        } else if subject_changed {
+            Box::pin(self.obj_changed(&[], Impact::All)).await?;
+        }
         if !transient && fields.cwd.is_some() {
             self.store
                 .all(
@@ -1635,7 +1745,10 @@ impl Core {
             } else {
                 Err(unreachable(&address(parent)))
             };
-            if linked.is_err() {
+            if let Err(error) = linked {
+                if crate::objectives::code_of(&error) == ErrorCode::Unavailable {
+                    return Err(error);
+                }
                 return Err(exact_refusal(held, &scope.handle, harness));
             }
         }
@@ -1670,7 +1783,7 @@ impl Core {
                         || self.default_of("rename") == Some("self")
                     {
                         self.store.all("UPDATE endpoints SET harness_session = ?,harness_transcript = ? WHERE id = ?",&[opt(Some(session)),if text(&held,"harness_session")==Some(session){opt(text(&held,"harness_transcript"))}else{SqlValue::Null},opt(Some(id))]).await?;
-                        self.retake(&result, &held, false).await?;
+                        retired_addresses.push(self.retake_in_tx(&result, &held, false).await?);
                         result = self.must_endpoint(id).await?;
                         rehomed = true;
                     }
@@ -1702,6 +1815,7 @@ impl Core {
             resume,
             membership: rehomed || retired.is_some(),
             retired,
+            retired_addresses,
             created,
             placed,
             kept: ticketed.is_some(),
@@ -1872,29 +1986,32 @@ impl Core {
             .await?;
             return Ok(None);
         }
-        self.store.all("SAVEPOINT handoff", &[]).await?;
         let retiring = self.state.retiring();
-        let result = async {
-            self.store
-                .all(
-                    "UPDATE endpoints SET harness_session = ?,
-                     harness_transcript = CASE WHEN harness_session = ? THEN harness_transcript END
-                     WHERE id = ?",
-                    &[opt(Some(session)), opt(Some(session)), opt(Some(id))],
-                )
-                .await?;
-            self.retake(&self.must_endpoint(id).await?, &held, false)
-                .await
-        }
-        .await;
+        let tx = self.obj_directory();
+        let result = tx
+            .run(async {
+                self.store
+                    .all(
+                        "UPDATE endpoints SET harness_session = ?,
+                         harness_transcript = CASE WHEN harness_session = ? THEN harness_transcript END
+                         WHERE id = ?",
+                        &[opt(Some(session)), opt(Some(session)), opt(Some(id))],
+                    )
+                    .await?;
+                self.retake_in_tx(&self.must_endpoint(id).await?, &held, false)
+                    .await
+            })
+            .await;
+        // a hand-off that rolled back retires no one
         if result.is_err() {
-            self.store.all("ROLLBACK TO handoff", &[]).await?;
             self.state.keep_retiring(retiring);
         }
-        self.store.all("RELEASE handoff", &[]).await?;
         let retired = match result {
             Ok(retired) => retired,
             Err(error) => {
+                if crate::objectives::code_of(&error) == ErrorCode::Unavailable {
+                    return Err(error);
+                }
                 let Some(data) = error.data else {
                     return Err(error);
                 };
@@ -2559,7 +2676,7 @@ pub async fn hello_claim(
     let mut retry = false;
     let (claimed, merged) = loop {
         let mut retry_direct = false;
-        let attempt = crate::procs::checked_transaction(core.store.clone(), retry, async {
+        let attempt = crate::procs::checked_transaction(core.obj_directory(), retry, async {
             let mut claimed = Box::pin(hello_transaction(core, params, transient)).await?;
             let direct = claimed.proof.as_ref().is_some_and(|p| p.direct && p.skew());
             let merged = match claimed.proof.take() {
@@ -2704,6 +2821,10 @@ pub async fn hello_claim(
     }
     if let Some(retired) = claimed.retired {
         core.state.close_endpoint(&retired, conn);
+        core.state.addresses.remove(&retired);
+    }
+    for retired in claimed.retired_addresses {
+        core.state.addresses.remove(&retired);
     }
     core.state.addresses.insert(id.clone(), address(&row));
     if let Some(c) = core.state.connections.get_mut(&conn) {
@@ -2751,6 +2872,7 @@ pub async fn hello_claim(
             && (accepted || c.caller_process.is_none() || c.caller_process == c.process);
         c.holder = holder;
     }
+    Box::pin(core.obj_flush()).await;
     if repaired {
         core.report_merge(&id).await?;
     }
@@ -2919,6 +3041,7 @@ async fn hello_transaction(
                 row: core.must_endpoint(id).await?,
                 resume: None,
                 retired: None,
+                retired_addresses: Vec::new(),
                 created: false,
                 placed: None,
                 kept: true,
@@ -2938,6 +3061,7 @@ async fn hello_transaction(
                 proof: None,
                 resume: None,
                 retired: None,
+                retired_addresses: Vec::new(),
                 created: false,
                 placed: None,
                 kept: false,
@@ -2959,13 +3083,14 @@ async fn hello_transaction(
         let join = join
             .as_object()
             .ok_or_else(|| RpcError::invalid_params("join is {handle?, under?}"))?;
-        let claimed = core.claim_agent(claim, true, None, None).await?;
+        let mut claimed = core.claim_agent(claim, true, None, None).await?;
         let row = &claimed.row;
         if let Some(handle) = join
             .get("handle")
             .filter(|v| !v.is_null() && v.as_str() != Some(""))
+            && let Some(retired) = core.rename_row(row, handle, false, false).await?
         {
-            core.rename_row(row, handle, false, false).await?;
+            claimed.retired_addresses.push(retired);
         }
         let id = text(row, "id").unwrap_or("").to_owned();
         core.store
@@ -3210,6 +3335,9 @@ impl Core {
             }
             Err(error) => error,
         };
+        if crate::objectives::code_of(&error) == ErrorCode::Unavailable {
+            return Err(error);
+        }
         let Some(pending) = LinkPending::of(under, &error) else {
             return Err(error);
         };
@@ -3275,6 +3403,215 @@ impl Core {
 
 /// tries the pending links of local claims under a parent on another machine again, now that its endpoints arrived
 pub async fn retry_link_under(core: &mut Core) -> Result<Retried, RpcError> {
-    let store = core.store.clone();
-    crate::store::transaction(store, core.retry_under()).await
+    let tx = core.obj_directory();
+    let retried = tx.run(core.retry_under()).await?;
+    Box::pin(core.obj_flush()).await;
+    Ok(retried)
+}
+
+#[cfg(test)]
+pub(crate) fn grant_fields() -> Fields {
+    Fields {
+        model: None,
+        cwd: Some("/work".into()),
+        parent: None,
+        labels: json!({}),
+        session: None,
+        process: None,
+        original_process: None,
+        process_key: None,
+        harness_session: None,
+        harness_origin: None,
+        harness_handoff: false,
+        under: None,
+        derived: false,
+        join_only: false,
+        instance: None,
+        connecting: true,
+    }
+}
+
+#[cfg(all(test, not(feature = "turso")))]
+mod review_claims {
+    use super::*;
+    use crate::identity::review_identity::{dismissed, execute, history, home, revision, rounds};
+
+    #[tokio::test]
+    async fn changed_process_rolls_back_the_binding_and_review_dismissals() {
+        use crate::procs::{checked_transaction, sample, with_observer};
+        use scp_mcp::ps::start_key::Observation;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut core = home().await;
+        rounds(&mut core, "ep_review").await;
+        execute(
+            &core,
+            "UPDATE endpoints SET parent_addr = 'desk/next' WHERE id = 'ep_other'",
+        )
+        .await;
+        execute(&core, "UPDATE obj_items SET last_agent = 'ep_other'").await;
+        let before = history(&core).await;
+        let initial = revision(&core).await;
+        let row = core.must_endpoint("ep_review").await.unwrap();
+        let first = AtomicBool::new(true);
+        let result = with_observer(
+            move |pid| {
+                first.swap(false, Ordering::SeqCst).then(|| Observation {
+                    pid,
+                    key: format!("pid:{pid}:u1"),
+                    seconds: 1,
+                })
+            },
+            checked_transaction(core.obj_directory(), false, async {
+                assert!(sample(12).is_some());
+                Box::pin(core.move_handle(&row, "next")).await?;
+                dismissed(&core, "ep_review").await;
+                Ok(())
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, None);
+        Box::pin(core.obj_flush()).await;
+        assert_eq!(history(&core).await, before);
+        assert_eq!(revision(&core).await, initial);
+        assert_eq!(
+            text(&core.must_endpoint("ep_review").await.unwrap(), "handle"),
+            Some("review")
+        );
+        assert_eq!(core.state.addresses["ep_review"], "local/review");
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+    }
+
+    #[tokio::test]
+    async fn a_reused_id_and_a_stale_handle_both_end_the_old_rounds() {
+        for reuse in [true, false] {
+            let mut core = home().await;
+            rounds(&mut core, "ep_review").await;
+            if !reuse {
+                execute(
+                    &core,
+                    "UPDATE endpoints SET harness = 'runner', last_seen = 1 WHERE id = 'ep_review'",
+                )
+                .await;
+            }
+            let initial = revision(&core).await;
+            let before = history(&core).await;
+            let conn = core.state.connect();
+            let input = json!({"claim":{"handle":"review","harness":"cli","exact":true}});
+            execute(
+                &core,
+                "CREATE TRIGGER reject_claim BEFORE INSERT ON audit
+                WHEN NEW.event = 'claim' BEGIN SELECT RAISE(ABORT, 'claim failed'); END",
+            )
+            .await;
+            assert!(
+                Box::pin(hello_claim(&mut core, conn, input.as_object().unwrap()))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(history(&core).await, before);
+            assert_eq!(revision(&core).await, initial);
+            assert_eq!(
+                text(&core.must_endpoint("ep_review").await.unwrap(), "handle"),
+                Some("review")
+            );
+            execute(&core, "DROP TRIGGER reject_claim").await;
+            let claimed = Box::pin(hello_claim(&mut core, conn, input.as_object().unwrap()))
+                .await
+                .unwrap();
+            assert_eq!(claimed["endpoint"]["id"] == "ep_review", reuse);
+            assert_eq!(core.state.addresses.contains_key("ep_review"), reuse);
+            assert_eq!(revision(&core).await, initial + 2);
+            dismissed(&core, "ep_review").await;
+            let resume = json!({"resume":claimed["token"]});
+            let joined = core.state.connect();
+            let after = revision(&core).await;
+            Box::pin(hello_claim(&mut core, joined, resume.as_object().unwrap()))
+                .await
+                .unwrap();
+            assert_eq!(revision(&core).await, after);
+            dismissed(&core, "ep_review").await;
+            let _ = std::fs::remove_dir_all(&core.paths.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_joined_session_can_change_policy_membership_without_changing_id() {
+        let mut core = home().await;
+        rounds(&mut core, "ep_review").await;
+        core.policy = Some(json!({"groups":[{"name":"ops","members":["label:team=ops"]}]}));
+        execute(
+            &core,
+            "INSERT INTO admins (subject, scope_kind, scope, scope_id, granted_at)
+            VALUES ('ep_review','group','ops','policy',1)",
+        )
+        .await;
+        execute(
+            &core,
+            "UPDATE endpoints SET session = 'env:current', hook_seen = 9000000000000
+            WHERE id = 'ep_other'",
+        )
+        .await;
+        execute(&core, "UPDATE obj_items SET last_agent = 'ep_other'").await;
+        let start = revision(&core).await;
+        for (team, change) in [("ops", 1), ("ops", 1), ("tools", 2)] {
+            let conn = core.state.connect();
+            let input = json!({"transient":true,"claim":{"handle":"other","harness":"cli",
+                "session":"env:current","exact":true,"labels":{"team":team}}});
+            let result = Box::pin(hello_claim(&mut core, conn, input.as_object().unwrap()))
+                .await
+                .unwrap();
+            assert_eq!(result["endpoint"]["id"], "ep_other");
+            assert_eq!(revision(&core).await, start + change);
+            assert_eq!(
+                core.world()
+                    .await
+                    .unwrap()
+                    .authority("ep_review", "ep_other"),
+                team == "ops"
+            );
+            dismissed(&core, "ep_review").await;
+        }
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+    }
+
+    #[tokio::test]
+    async fn pending_link_cannot_swallow_a_failed_dismissal() {
+        let mut core = home().await;
+        rounds(&mut core, "ep_review").await;
+        let pending = LinkPending {
+            under: "other".into(),
+            code: "not_found".into(),
+            message: "missing".into(),
+        };
+        core.store
+            .all(
+                "UPDATE endpoints SET link_under = ? WHERE id = 'ep_review'",
+                &[opt(Some(&pending.text()))],
+            )
+            .await
+            .unwrap();
+        let initial = revision(&core).await;
+        let before = history(&core).await;
+        execute(
+            &core,
+            "CREATE TRIGGER reject_review BEFORE UPDATE ON obj_reviews
+            BEGIN SELECT RAISE(ABORT, 'failed'); END",
+        )
+        .await;
+        assert!(Box::pin(retry_link_under(&mut core)).await.is_err());
+        assert_eq!(history(&core).await, before);
+        assert_eq!(revision(&core).await, initial);
+        assert_eq!(
+            text(&core.must_endpoint("ep_review").await.unwrap(), "parent_ep"),
+            None
+        );
+        execute(&core, "DROP TRIGGER reject_review").await;
+        let retry = Box::pin(retry_link_under(&mut core)).await.unwrap();
+        assert_eq!(retry.linked.len(), 1);
+        assert_eq!(revision(&core).await, initial + 1);
+        dismissed(&core, "ep_review").await;
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+    }
 }

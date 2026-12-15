@@ -185,15 +185,25 @@ mod tests {
 
     #[test]
     fn a_closed_reader_is_an_epipe() {
-        let mut fds = [0; 2];
-        // SAFETY: a fresh pipe, both ends closed below
-        unsafe {
-            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0);
-            libc::close(fds[0]);
+        use std::os::fd::AsRawFd;
+
+        // Even a close-on-exec reader can survive in another test's child until exec.
+        if std::env::var_os("SCP_CLI_EPIPE_TEST").is_none() {
+            let name = "term::tests::a_closed_reader_is_an_epipe";
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("SCP_CLI_EPIPE_TEST", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(name),
+                "{output:?}"
+            );
+            return;
         }
-        let error = write_all(fds[1], b"x").unwrap_err();
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let error = write_all(writer.as_raw_fd(), b"x").unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EPIPE));
-        // SAFETY: the write end opened above
-        unsafe { libc::close(fds[1]) };
     }
 }

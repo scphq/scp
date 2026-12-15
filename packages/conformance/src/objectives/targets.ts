@@ -1,8 +1,8 @@
-import { ObjectivesClient, type ObjTransport } from "@scp-dev/core";
+import { HttpObjectivesProvider, ObjectivesClient, type ObjTransport } from "@scp-dev/core";
 import { BrokerTarget } from "../broker/target";
 import { BrokerWire } from "../broker/wire";
 import { objProviderSecret, objProviderUrl, objTargets, objToken, objUrl } from "../environment";
-import { startReferenceProvider } from "./reference-provider";
+import { type ReferenceProvider, startReferenceProvider } from "./reference-provider";
 
 export const targets = [
   ...new Set(
@@ -13,7 +13,7 @@ export const targets = [
   ),
 ];
 
-const HUMAN = { principal: "ep_conformance_human", kind: "human", name: "human", steward: true, read_only: false };
+export const HUMAN = { principal: "ep_conformance_human", kind: "human", name: "human", steward: true, read_only: false } as const;
 
 type Answer = { result?: unknown; error?: { message: string; data?: { code?: string } } };
 
@@ -43,12 +43,20 @@ export async function httpTarget(base: string, token: string, provider = false) 
     if (body.jsonrpc !== "2.0" || body.id !== want || "result" in body === "error" in body) throw new Error("Invalid RPC response");
     return result(body);
   };
-  return { parts, raw, client: new ObjectivesClient(raw) };
+  return {
+    parts,
+    raw,
+    client: new ObjectivesClient(raw),
+    ...(provider ? { host: () => new HttpObjectivesProvider({ url, secret: () => token }) } : {}),
+  };
 }
 
-export type Connection = Awaited<ReturnType<typeof httpTarget>> & { close(): Promise<void> };
+export type Connection = Awaited<ReturnType<typeof httpTarget>> & {
+  db?: ReferenceProvider["db"];
+  close(): Promise<void>;
+};
 
-export async function connectTarget(target: string, checked = false): Promise<Connection> {
+export async function connectTarget(target: string, checked = false, now = Date.now): Promise<Connection> {
   const cleanups: (() => void | Promise<void>)[] = [];
   const close = async () => {
     for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
@@ -60,9 +68,9 @@ export async function connectTarget(target: string, checked = false): Promise<Co
       if (!url || !token) throw new Error(`Missing URL or credential for ${kind}`);
       return { ...(await httpTarget(url, token, kind === "provider-url")), close };
     }
-    const provider = kind === "provider" || kind === "broker-provider" ? startReferenceProvider({ secret: `ref-${crypto.randomUUID()}` }) : null;
+    const provider = kind === "provider" || kind === "broker-provider" ? startReferenceProvider({ secret: `ref-${crypto.randomUUID()}`, now }) : null;
     if (provider) cleanups.push(() => provider.stop());
-    if (kind === "provider" && provider) return { ...(await httpTarget(provider.url, provider.secret, true)), close };
+    if (kind === "provider" && provider) return { ...(await httpTarget(provider.url, provider.secret, true)), db: provider.db, close };
     if (kind !== "broker" && kind !== "broker-provider") throw new Error(`Unknown objectives target ${target}`);
     const broker = new BrokerTarget(engine);
     cleanups.push(() => broker.dispose());

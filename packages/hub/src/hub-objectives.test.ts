@@ -435,7 +435,7 @@ test("a dashboard that keeps failing loses the frame after 20 spaced attempts wi
 })
 
 async function askFixture(verdict?: "hold" | "redact") {
-  const { hub, bridge, member, call, ok, sql, frames } = setup()
+  const { hub, bridge, member, call, ok, sql, frames, logs } = setup()
   const laptop = await bridge("laptop", true, "tok_l", "ana")
   const owner = member("ana", "owner")
   await call(owner, "obj_space_create", { slug: "scp", key: "SCP" })
@@ -460,7 +460,7 @@ async function askFixture(verdict?: "hold" | "redact") {
   const ask = () => call(owner, "obj_ask", params)
   const forward = () => ok(laptop, "obj_forward", { from: "", method: "obj_ask", params })
   const requests = () => laptop.pushes("deliver").filter((d) => d.message.kind === "request")
-  return { hub, sql, laptop, ok, ask, forward, requests, frames }
+  return { hub, sql, laptop, ok, ask, forward, requests, frames, logs }
 }
 
 test("a retried ask through the hub returns its first result and sends once", async () => {
@@ -526,6 +526,49 @@ function failOnce(sql: Sql, statement: string, event?: string) {
     return all(query, ...params)
   }
 }
+
+for (const step of ["askSent", "objState"]) {
+  test(`a held ask survives failed ${step} bookkeeping`, async () => {
+    const { ask, hub, sql, logs } = await askFixture("hold")
+    if (step === "askSent") failOnce(sql, "UPDATE obj_comments SET error = ?", "held")
+    else failOnce(sql, "INSERT OR REPLACE INTO obj_host_state")
+    const sent = await ask()
+    expect(sent).toMatchObject({ held: true, message: null, pending: false })
+    expect(await ask()).toEqual(sent)
+    expect(hub.holds()).toHaveLength(1)
+    const id = hub.holds()[0]!.id
+    expect(logs).toContainEqual(
+      expect.objectContaining({
+        event: "relay_obj_bookkeeping_failed",
+        step: step === "askSent" ? "hold marker" : "hold record",
+        hold: id,
+        comment: sent.ask.id,
+      }),
+    )
+    const saved = sql.all<{ value: string }>("SELECT value FROM obj_host_state WHERE key = ?", `hold:${id}`)
+    if (step === "askSent") expect(JSON.parse(saved[0]!.value)).toMatchObject({ comment: sent.ask.id })
+    else {
+      expect(saved).toEqual([])
+      expect(sql.all("SELECT error FROM obj_comments WHERE id = ?", sent.ask.id)).toEqual([{ error: "held" }])
+    }
+  })
+}
+
+test("a held ask can be released and answered after the hold record write fails", async () => {
+  const { ask, hub, sql, laptop, ok, requests } = await askFixture("hold")
+  failOnce(sql, "INSERT OR REPLACE INTO obj_host_state")
+  const sent = await ask()
+  expect(sent.held).toBe(true)
+  const id = hub.holds()[0]!.id
+  expect(sql.all("SELECT value FROM obj_host_state WHERE key = ?", `hold:${id}`)).toEqual([])
+  expect(requests()).toHaveLength(0)
+  const released = await hub.holdRelease(id, { by: "ana" })
+  expect(requests().map((d) => d.message.id)).toEqual([released.id])
+  const { message } = requests()[0]
+  const reply = { to: message.from.address, kind: "reply", reply_to: message.id, body: "B" }
+  await ok(laptop, "forward", { from: "impl", params: reply })
+  expect(sql.all("SELECT body, reply_to FROM obj_comments WHERE kind = 'answer'")).toEqual([{ body: "B", reply_to: sent.ask.id }])
+})
 
 for (const held of [false, true]) {
   test(`a failed ask registration rolls back the ${held ? "release" : "send"} and allows a retry`, async () => {
@@ -1992,8 +2035,8 @@ async function reviewHub(access = "org_write") {
     const { version, material, latest_id } = await call("obj_reviews", { item })
     return (await call("obj_review_request", { item, reviewer, if_version: version, if_material: material, if_review: latest_id, ...extra })).review
   }
-  const link = async (machine: string, actor: string, token = machine) => {
-    const socket = f.connect(token, actor, { role: members.find((m) => m.id === actor)!.role })
+  const link = async (machine: string, actor: string, token = machine, scoped = false) => {
+    const socket = f.connect(token, actor, { role: members.find((m) => m.id === actor)!.role, scoped })
     await f.ok(socket, "hello", { protocol: PROTOCOL, machine, bridge: true, objectives: true })
     await f.ok(socket, "mirror", { full: true, endpoints: [{ address: "local/", kind: "human" }, rootView("impl")] })
     await f.ok(socket, "subscribe")
@@ -2006,6 +2049,131 @@ async function reviewHub(access = "org_write") {
   const approve = (r: any) => f.call(n, "obj_review_decide", decide(r))
   return { ...f, m, n, members, space, create, request, link, deny, decide, approve, asM: call }
 }
+
+async function bridgedRequest(f: Awaited<ReturnType<typeof reviewHub>>, item: string) {
+  const sender = await f.link("source", "m")
+  const forward = (method: string, params: object) => f.ok(sender, "obj_forward", { from: "", method, params })
+  const { version, material, latest_id } = await forward("obj_reviews", { item })
+  const params = {
+    item,
+    reviewer: "mb_n",
+    if_version: version,
+    if_material: material,
+    if_review: latest_id,
+    client_id: "request",
+    request_note: "private context",
+  }
+  return () => forward("obj_review_request", params)
+}
+
+test("an objectives-only bridge cannot bypass a required close", async () => {
+  const { create, request, link, ok, rpc, approve, asM, sql } = await reviewHub()
+  const sender = await link("source", "m")
+  const { id: item } = await create()
+  const round = await request(item, "mb_n")
+  const close = { method: "obj_update", params: { item, set: { state: "done" } } }
+  const snapshot = () => ({
+    items: sql.all("SELECT id, state, version FROM obj_items"),
+    spaces: sql.all("SELECT seq, next_number FROM obj_spaces"),
+    rounds: sql.all("SELECT * FROM obj_reviews"),
+    events: sql.all("SELECT * FROM obj_events"),
+    inbox: sql.all("SELECT * FROM obj_notifs"),
+  })
+  const before = snapshot()
+  const reason = { code: "scope_refused", reason: "review_required" }
+  expect((await rpc(sender, "obj_forward", { from: "", ...close })).error.data).toEqual(reason)
+  const createOp = { method: "obj_create", params: { space: "work", kind: "issue", title: "Other" } }
+  const batch = { from: "", method: "obj_batch", params: { ops: [createOp, close] } }
+  expect((await rpc(sender, "obj_forward", batch)).error.data).toEqual({ ...reason, op: 1 })
+  expect(snapshot()).toEqual(before)
+  await approve(round)
+  const result = await ok(sender, "obj_forward", { from: "", ...close })
+  expect(result.state).toBe("done")
+  expect((await asM("obj_reviews", { item })).reviews).toMatchObject([{ id: round.id, used_version: result.version }])
+  await asM("obj_update", { item, set: { state: "in_progress" } })
+  expect((await rpc(sender, "obj_forward", { from: "", ...close })).error.data).toEqual(reason)
+})
+
+test("a stale HTTP role and observer cannot spend a bridged approval", async () => {
+  const f = await reviewHub("private")
+  const { members, create, link, connect, ok, rpc, n, deps, decide, call, asM, hub, frames } = f
+  members[1]!.role = "admin"
+  const { id: item } = await create()
+  const voter = await link("voter", "n")
+  const observer = connect("read", "n", { role: "admin" })
+  await ok(observer, "hello", { protocol: PROTOCOL, observe: true })
+  const request = await bridgedRequest(f, item)
+  const { review } = await request()
+  const params = decide(review)
+  const pause = Promise.withResolvers<typeof members>()
+  deps.objDirectory = () => pause.promise
+  const vote = rpc(voter, "obj_forward", { from: "", method: "obj_review_decide", params })
+  members[1]!.role = "member"
+  pause.resolve(members)
+  expect((await vote).error.data.code).toBe("not_found")
+  deps.objDirectory = () => members
+  await expect(call({ ...n, role: "admin" }, "obj_reviews", { item })).rejects.toMatchObject({ code: "not_found" })
+  expect((await rpc(observer, "obj_reviews", { item })).error.data.code).toBe("not_found")
+  members[1]!.role = "admin"
+  expect((await ok(observer, "obj_reviews", { item })).reviews).toHaveLength(1)
+  expect((await rpc(observer, "obj_review_decide", params)).error.data.code).toBe("unauthorized")
+  await expect(call({ ...n, scoped: true }, "obj_review_decide", params)).rejects.toMatchObject({ code: "unauthorized" })
+  const scoped = await link("limited", "n", "device", true)
+  const attempt = { from: "", method: "obj_review_decide", params }
+  expect((await rpc(scoped, "obj_forward", attempt)).error.data.code).toBe("unauthorized")
+  expect((await rpc(voter, "obj_forward", { ...attempt, narrow: true })).error.data.code).toBe("unauthorized")
+  const wait = Promise.withResolvers<typeof members>()
+  deps.objDirectory = () => wait.promise
+  const signed = hub.objRpc({ ...n, credential: "session" }, { jsonrpc: "2.0", id: 1, method: "obj_review_decide", params })
+  hub.endCredential("session")
+  wait.resolve(members)
+  expect(await signed).toMatchObject({ error: { data: { code: "unauthorized" } } })
+  expect((await asM("obj_reviews", { item })).reviews).toMatchObject([{ decision: null, used_version: null, dismissal: "ineligible" }])
+  expect(frames.filter(({ frame }) => (frame.event as any)?.changes?.review?.to?.dismissal === "ineligible")).toHaveLength(1)
+})
+
+test("retry of a bridged review event rechecks readers", async () => {
+  const f = await reviewHub("private")
+  const { create, asM, deps, hub, m, n, frames, sql, members, clock } = f
+  members[1]!.role = "admin"
+  const { id: item, address } = await create()
+  const request = await bridgedRequest(f, item)
+  const emit = deps.objDashboard!
+  let held = true
+  let failures = 0
+  const delivered: { reader: string; event: unknown }[] = []
+  deps.objDashboard = (frame, sees, render) => {
+    if ((frame.event as any)?.changes?.review?.to?.state === "requested") {
+      if (held) {
+        failures++
+        throw new Error("offline")
+      }
+      for (const reader of [m, { ...n, role: "admin" }]) {
+        if (!sees(reader)) continue
+        delivered.push({ reader: reader.member, event: render!(reader) })
+      }
+    }
+    emit(frame, sees, render)
+  }
+  const first = await request()
+  expect(failures).toBeGreaterThan(0)
+  expect(sql.all("SELECT id FROM obj_reviews")).toEqual([{ id: first.review.id }])
+  members[1]!.role = "member"
+  expect(delivered).toEqual([])
+  held = false
+  await asM("obj_reviews", { item })
+  expect((await request()).review.id).toBe(first.review.id)
+  clock.now += RelayCore.OBJ_RETRY_MS
+  hub.objFlush()
+  expect(delivered.map((d) => d.reader)).toEqual([m.member])
+  expect(JSON.stringify({ frames, delivered })).not.toContain("private context")
+  const reopened = new RelayHub(deps)
+  reopened.init({ user: address.split("/")[0] })
+  const history = await reopened.objRpc(m, { jsonrpc: "2.0", id: 1, method: "obj_reviews", params: { item } })
+  expect(history).toMatchObject({ result: { reviews: [{ id: first.review.id, request_note: "private context" }] } })
+  expect(sql.all("SELECT id FROM obj_reviews")).toEqual([{ id: first.review.id }])
+  expect(delivered.map((d) => d.reader)).toEqual([m.member])
+})
 
 test("hub reviews require transactions and warn only a sole human", async () => {
   for (const ready of [true, false]) {

@@ -247,10 +247,10 @@ brokerSuite(
       expect(await refusal(broker.agent("later", "claude-code", {}, { process: "pid:999994:conformance", session: "later", ticket }))).toBe("unauthorized");
     });
 
-    for (const [name, via] of [
-      ["w1", "origin"],
-      ["claude-app", "origin"],
-      ["w1", "ticket"],
+    for (const [name, via, started] of [
+      ["w1", "origin", false],
+      ["claude-app", "origin", true],
+      ["w1", "ticket", false],
     ] as const)
       test(`a stopped worker resumed under a new session id takes its revivable name back by its ${via}, its hooks first (${name})`, async () => {
         const broker = await start({ files: files(`cat > /dev/null; printf %s "$SCP_WAKE_TICKET" >> "$HOME/tickets"`) });
@@ -282,14 +282,21 @@ brokerSuite(
         const fork = daemon(1, "bg-b");
         const fresh = await broker.hook({ handle: "claude-app", ...fork });
         expect(fresh.hello.endpoint?.id).not.toBe(w1.id);
+        if (started) await fresh.request("event", { kind: "session_start", summary: "resume", session_id: "bg-b", transcript_path: "/work/bg-b.jsonl" });
         const shim = await broker.agent(name, "claude-code", {}, { ...fork, grant: token, ...resumed });
         expect(shim.hello.endpoint).toMatchObject({ id: w1.id, address: `local/${name}`, parent: "local/lead" });
         expect(await shim.request("whoami")).toMatchObject({ presence: "online", wake: null });
         expect(await shim.request("inbox")).toMatchObject({ messages: [{ body: { text: "while stopped" } }] });
-        expect((await broker.hook({ handle: "claude-app", ...fork })).hello.endpoint).toMatchObject({ id: w1.id, address: `local/${name}` });
+        const joined = await broker.hook({ handle: "claude-app", ...fork });
+        expect(joined.hello.endpoint).toMatchObject({ id: w1.id, address: `local/${name}` });
         expect((await broker.observer({ self: [fork.process], lineage: [fork.process] })).hello.endpoint?.id).toBe(w1.id);
         const views = (await lead.request<{ endpoints: { id: string; presence: string }[] }>("list", { all: true })).endpoints;
         expect(views.find((view) => view.id === fresh.hello.endpoint?.id)?.presence ?? "offline").toBe("offline");
+        await shim.close();
+        await joined.request("event", { kind: "session_end" });
+        await waitFor(async () => (await joined.request<{ presence: string }>("whoami")).presence === "offline", "worker offline");
+        const again = await broker.agent("other", "claude-code", {}, daemon(2, "bg-b"));
+        expect(again.hello.endpoint).toMatchObject({ id: w1.id, address: `local/${name}`, parent: "local/lead" });
       });
 
     test("broker wake tickets bind the waker and each later delivery runs it again without debounce", async () => {

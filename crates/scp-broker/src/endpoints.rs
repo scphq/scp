@@ -3,9 +3,8 @@
 //! notes with the writes, so ids drained inside [`crate::store::transaction`] stay due until a snapshot outside one, and are read
 //! again only once the store's rollback count ([`Storage::rollbacks`]) moved; a snapshot that fails or is cancelled part way reloads
 //! the whole table next time. A raw `SAVEPOINT` must run inside that wrapper. Writes to the
-//! groups, memberships and admin grants note a NULL id, and those small tables are read again whole. While the store's write count
-//! ([`Storage::writes`]) has not moved since the last refresh, a snapshot runs no statement at all, unless the rows hold reads of an
-//! open transaction and the caller is outside it.
+//! groups, memberships and admin grants note a NULL id, and those small tables are read again whole. Snapshots can skip SQL while
+//! the write count, rollback count and directory generation hold. Tentative rows also require the open writer.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -13,12 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::{Mutex, MutexGuard};
 
+use crate::core::Core;
 use crate::store::{Row, SqlValue, Storage, StoreResult};
 use crate::world::{Derived, Tables, World};
 
 pub type Rows = Arc<HashMap<String, Arc<Row>>>;
 
-/// A derivation and what it was made from: the row epoch with the other-machine mapping's, and the tables.
+/// A derivation keyed by the snapshot epoch, machine mapping and scope tables.
 type Kept = ((u64, u64), Tables, Arc<Derived>);
 
 const TRACK: &[&str] = &[
@@ -121,6 +121,9 @@ struct Cache {
     rows: Rows,
     scope: Arc<ScopeRows>,
     epoch: u64,
+    generation: u64,
+    /// Only this writer can reuse tentative rows before settlement.
+    writer: Option<usize>,
     /// ids read inside an open transaction: a rollback undoes their writes and their notes alike, so after one they are read again
     unsure: HashSet<String>,
     /// the scope tables were read inside an open transaction
@@ -129,7 +132,7 @@ struct Cache {
     whole_unsure: bool,
     /// the store's rollback count once the last refresh was done
     rollbacks: Option<u64>,
-    /// the store's write count once the last refresh was done: while it holds, the rows are current
+    /// the store's write count once the last refresh was done
     current: Option<u64>,
     /// the process of every row [`hooked`] holds, by id
     hooked: HashMap<String, String>,
@@ -138,16 +141,23 @@ struct Cache {
 /// The endpoint rows, current as of the last snapshot, and the scope derived from them.
 pub struct Endpoints {
     tracked: bool,
+    generation: Arc<AtomicU64>,
     cache: Mutex<Cache>,
     derived: std::sync::Mutex<Option<Kept>>,
     reads: AtomicU64,
 }
 
-/// Every endpoint row, and an epoch that moves whenever a row appears, goes, or changes outside the volatile columns.
+/// The epoch advances on scope-relevant endpoint changes, directory invalidation or rollback.
 pub struct Snapshot {
     pub rows: Rows,
     pub scope: Arc<ScopeRows>,
     pub epoch: u64,
+}
+
+impl Core {
+    pub(crate) fn obj_cache_epoch(&self) -> Arc<AtomicU64> {
+        self.endpoints.generation.clone()
+    }
 }
 
 impl Endpoints {
@@ -168,6 +178,7 @@ impl Endpoints {
         }
         Self {
             tracked,
+            generation: Arc::default(),
             cache: Mutex::new(Cache::default()),
             derived: std::sync::Mutex::new(None),
             reads: AtomicU64::new(0),
@@ -202,7 +213,7 @@ impl Endpoints {
         writer: &dyn Storage,
         store: &dyn Storage,
     ) -> StoreResult<Option<Self>> {
-        if !self.tracked || crate::store::active(writer).is_some() {
+        if !self.tracked || crate::store::active_key(writer).is_some() {
             return Ok(None);
         }
         let cache = self.current(writer).await?;
@@ -213,11 +224,14 @@ impl Endpoints {
             .clone();
         Ok(Some(Self {
             tracked: true,
+            generation: Arc::default(),
             cache: Mutex::new(Cache {
                 loaded: true,
                 rows: cache.rows.clone(),
                 scope: cache.scope.clone(),
                 epoch: cache.epoch,
+                generation: 0,
+                writer: None,
                 unsure: HashSet::new(),
                 scope_unsure: false,
                 whole_unsure: false,
@@ -287,28 +301,30 @@ impl Endpoints {
         self.reads.load(Ordering::Relaxed)
     }
 
+    fn unchanged(&self, store: &dyn Storage, cache: &Cache) -> bool {
+        store.writes() == cache.current
+            && store.rollbacks() == cache.rollbacks
+            && self.generation.load(Ordering::Acquire) == cache.generation
+    }
+
     async fn current(&self, store: &dyn Storage) -> StoreResult<MutexGuard<'_, Cache>> {
         let mut cache = self.cache.lock().await;
-        let writes = store.writes();
-        let open = crate::store::active(store).is_some();
+        let writer = crate::store::active_key(store);
         if self.tracked
             && cache.loaded
-            && writes.is_some()
-            && writes == cache.current
-            && (open || (cache.unsure.is_empty() && !cache.scope_unsure && !cache.whole_unsure))
+            && cache.current.is_some()
+            && self.unchanged(store, &cache)
+            && (cache.writer.is_none() || (writer == cache.writer && cache.rollbacks.is_some()))
         {
             return Ok(cache);
         }
         let mut tries = 0;
         loop {
-            let read = self.refresh(store, &mut cache, open).await?;
+            self.refresh(store, &mut cache, writer.is_some()).await?;
+            cache.writer = writer
+                .filter(|_| cache.whole_unsure || cache.scope_unsure || !cache.unsure.is_empty());
             tries += 1;
-            let rolled = read.is_some() && store.rollbacks() != read;
-            if !rolled {
-                cache.rollbacks = read;
-            }
-            if (!rolled && store.writes() == cache.current) || tries >= 2 * REFRESH_TRIES {
-                cache.rollbacks = read;
+            if self.unchanged(store, &cache) || tries >= 2 * REFRESH_TRIES {
                 return Ok(cache);
             }
             if tries >= REFRESH_TRIES {
@@ -317,14 +333,9 @@ impl Endpoints {
         }
     }
 
-    /// reads what moved since the last refresh into `cache`, and the rollback count it went by; one that a rollback or another write
-    /// overtook is retried
-    async fn refresh(
-        &self,
-        store: &dyn Storage,
-        cache: &mut Cache,
-        open: bool,
-    ) -> StoreResult<Option<u64>> {
+    /// The note drain may wait for a different writer to roll back. Sample rollbacks after it.
+    async fn refresh(&self, store: &dyn Storage, cache: &mut Cache, open: bool) -> StoreResult<()> {
+        let generation = self.generation.load(Ordering::Acquire);
         let writes = store.writes();
         cache.current = None;
         let loaded = cache.loaded;
@@ -338,6 +349,11 @@ impl Endpoints {
         };
         let rollbacks = store.rollbacks();
         let rolled = rollbacks.is_none() || rollbacks != cache.rollbacks;
+        let mut moved = generation != cache.generation
+            || rollbacks != cache.rollbacks
+            || (rollbacks.is_none() && cache.writer.is_some());
+        cache.generation = generation;
+        cache.rollbacks = rollbacks;
         if !self.tracked || !loaded || (rolled && cache.whole_unsure) {
             let rows = store.all("SELECT * FROM endpoints", &[]).await?;
             self.reads.fetch_add(rows.len() as u64, Ordering::Relaxed);
@@ -358,7 +374,7 @@ impl Endpoints {
             cache.scope_unsure = false;
             cache.epoch += 1;
             cache.current = writes.map(|writes| writes + u64::from(self.tracked));
-            return Ok(rollbacks);
+            return Ok(());
         }
         let mut touched: HashSet<String> = notes.iter().filter_map(id_of).collect();
         let scoped = (rolled && cache.scope_unsure)
@@ -400,13 +416,9 @@ impl Endpoints {
                 }
             }
             let Cache {
-                rows,
-                epoch,
-                hooked: held,
-                ..
+                rows, hooked: held, ..
             } = &mut *cache;
             let rows = Arc::make_mut(rows);
-            let mut moved = false;
             for id in ids {
                 match fresh.remove(&id) {
                     Some(row) => {
@@ -423,13 +435,13 @@ impl Endpoints {
                     }
                 }
             }
-            if moved {
-                *epoch += 1;
-            }
+        }
+        if moved {
+            cache.epoch += 1;
         }
         cache.loaded = true;
         cache.current = writes.map(|writes| writes + u64::from(self.tracked));
-        Ok(rollbacks)
+        Ok(())
     }
 }
 
@@ -474,4 +486,226 @@ fn same_scope(a: &Row, b: &Row) -> bool {
         && a.iter()
             .zip(b.iter())
             .all(|((ka, va), (kb, vb))| ka == kb && (va == vb || VOLATILE.contains(&ka.as_str())))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::claims::{hash, token};
+    use crate::core::text;
+    use crate::paths::Paths;
+    use crate::proto::{Limits, RpcError};
+    use crate::store::{Engine, transaction};
+    use serde_json::{Value, json};
+
+    pub(crate) async fn fixture() -> Result<Core, RpcError> {
+        let dir = std::env::temp_dir().join(format!("scp-cache-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&dir).expect("temporary directory");
+        let paths = Paths::new(dir.clone());
+        let store = Engine::Sqlite.open(&paths.database)?;
+        let core = Core::new(store, Limits::default(), paths, dir.join("policy.json")).await?;
+        seed(&core).await?;
+        Ok(core)
+    }
+
+    pub(crate) async fn seed(core: &Core) -> Result<(), RpcError> {
+        core.store
+            .all(
+                "INSERT INTO endpoints (id, handle, kind, created_at, depth) VALUES
+                 ('parent', 'parent', 'agent', 1, 0), ('worker', 'worker', 'agent', 1, 0),
+                 ('admin', 'admin', 'agent', 1, 0)",
+                &[],
+            )
+            .await?;
+        core.store
+            .all(
+                "INSERT INTO groups (name, owner, created_at, id) VALUES ('ops', 'parent', 1, 'g')",
+                &[],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) fn terminal(core: &mut Core) -> crate::state::ConnectionId {
+        let conn = core.state.connect();
+        core.state
+            .bind(conn, None, crate::state::Mode::Human { tty: true });
+        conn
+    }
+
+    async fn check_placement(core: &Core, grant: &Value, placed: bool) -> Result<(), RpcError> {
+        let worker = core.must_endpoint("worker").await?;
+        assert_eq!(text(&worker, "parent_ep"), placed.then_some("parent"));
+        assert_eq!(core.grant_binds(grant, Some("worker")).await?, placed);
+        let world = core.world().await?;
+        assert_eq!(world.descendant_of("worker", "parent"), placed);
+        assert_eq!(world.is_member("ops", "worker"), placed);
+        let groups = world.groups_of("worker");
+        assert_eq!(groups.iter().any(|name| name == "ops"), placed);
+        assert_eq!(world.admin_rows("admin").count(), usize::from(placed));
+        assert_eq!(world.authority("admin", "worker"), placed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grant_scope_and_membership_follow_savepoint_rollback() -> Result<(), RpcError> {
+        let mut core = fixture().await?;
+        let conn = terminal(&mut core);
+        let store = core.store.clone();
+        let raw = token("krt");
+        let grant = store
+            .all(
+                "INSERT INTO grants (token_hash, issuer, under, groups, created_at, expires_at)
+                 VALUES (?, 'parent', 'parent', ?, 1, ?) RETURNING *",
+                &[
+                    SqlValue::Text(hash(&raw)),
+                    SqlValue::Text(json!([{"name":"ops", "id":"g"}]).to_string()),
+                    SqlValue::Int(i64::MAX),
+                ],
+            )
+            .await?
+            .pop()
+            .expect("grant");
+        let raw = Value::String(raw);
+        let generation = core.obj_cache_epoch();
+        check_placement(&core, &raw, false).await?;
+        let tx = core.obj_directory();
+        tx.run(async {
+            store
+                .all(
+                    "UPDATE endpoints SET title = 'outer' WHERE id = 'worker'",
+                    &[],
+                )
+                .await?;
+            let worker = core.must_endpoint("worker").await?;
+            let parent = core.must_endpoint("parent").await?;
+            let before = generation.load(Ordering::Acquire);
+            let result = tx
+                .run(async {
+                    core.spend(&grant, "worker", None).await?;
+                    core.place_scope(&worker, Some(&parent), Some(&grant), 1, &json!({}))
+                        .await?;
+                    let params = json!({"action":"grant", "group":"ops", "subject":"admin"});
+                    core.admin(conn, params.as_object().unwrap()).await?;
+                    assert_eq!(generation.load(Ordering::Acquire), before + 3);
+                    check_placement(&core, &raw, true).await?;
+                    Err::<(), _>(RpcError::internal())
+                })
+                .await;
+            assert_eq!(result.unwrap_err().message, "internal error");
+            assert_eq!(generation.load(Ordering::Acquire), before + 4);
+            check_placement(&core, &raw, false).await?;
+            let worker = core.must_endpoint("worker").await?;
+            assert_eq!(text(&worker, "title"), Some("outer"));
+            Ok::<(), RpcError>(())
+        })
+        .await?;
+        check_placement(&core, &raw, false).await?;
+        let worker = core.must_endpoint("worker").await?;
+        assert_eq!(text(&worker, "title"), Some("outer"));
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn generation_invalidates_warm_caches_but_not_a_frozen_reader() -> Result<(), RpcError> {
+        let core = fixture().await?;
+        let before = core.world().await?.derived();
+        let frozen = core.replica(0).await?.expect("pinned reader");
+        let writes = core.store.writes();
+        core.obj_cache_epoch().fetch_add(1, Ordering::SeqCst);
+        let after = core.world().await?.derived();
+        assert_ne!(core.store.writes(), writes);
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert!(Arc::ptr_eq(&after, &core.world().await?.derived()));
+        assert!(Arc::ptr_eq(&before, &frozen.world().await?.derived()));
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rollback_discards_a_derivation_even_with_equal_scope_inputs() -> Result<(), RpcError> {
+        let core = fixture().await?;
+        let store = &core.store;
+        core.world().await?;
+        transaction(store.clone(), async {
+            store.all("SAVEPOINT title", &[]).await?;
+            store
+                .all(
+                    "UPDATE endpoints SET title = 'draft' WHERE id = 'worker'",
+                    &[],
+                )
+                .await?;
+            let staged = core.world().await?;
+            let worker = staged.row("worker").expect("staged worker");
+            assert_eq!(text(worker, "title"), Some("draft"));
+            store.all("ROLLBACK TO title", &[]).await?;
+            store.all("RELEASE title", &[]).await?;
+            // Isolate rollback evidence from the usual write count change.
+            core.endpoints.cache.lock().await.current = store.writes();
+            let restored = core.world().await?;
+            let worker = restored.row("worker").expect("restored worker");
+            assert_eq!(text(worker, "title"), None);
+            assert!(!Arc::ptr_eq(&staged.derived(), &restored.derived()));
+            Ok::<(), RpcError>(())
+        })
+        .await?;
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_same_writer_can_reuse_tentative_rows() -> Result<(), RpcError> {
+        let core = fixture().await?;
+        let store = &core.store;
+        for title in ["first", "second"] {
+            transaction(store.clone(), async {
+                store
+                    .all(
+                        "UPDATE endpoints SET title = ? WHERE id = 'worker'",
+                        &[SqlValue::Text(title.into())],
+                    )
+                    .await?;
+                if title == "second" {
+                    // Leave the writer key as the only changed input.
+                    core.endpoints.cache.lock().await.current = store.writes();
+                }
+                let row = core.must_endpoint("worker").await?;
+                assert_eq!(text(&row, "title"), Some(title));
+                let writes = store.writes();
+                core.must_endpoint("worker").await?;
+                assert_eq!(store.writes(), writes);
+                Ok::<(), RpcError>(())
+            })
+            .await?;
+        }
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_grant_join_keeps_membership_and_generation() -> Result<(), RpcError> {
+        let core = fixture().await?;
+        let grant = Row::from([
+            ("issuer".into(), SqlValue::Text("parent".into())),
+            (
+                "groups".into(),
+                SqlValue::Text(json!([{"name":"ops", "id":"g"}]).to_string()),
+            ),
+        ]);
+        let tx = core.obj_directory();
+        let generation = core.obj_cache_epoch();
+        let at = generation.load(Ordering::Acquire);
+        tx.run(core.join_grant(&grant, "worker")).await?;
+        let before = core.world().await?;
+        assert!(before.is_member("ops", "worker"));
+        assert_eq!(generation.load(Ordering::Acquire), at + 1);
+        tx.run(core.join_grant(&grant, "worker")).await?;
+        let after = core.world().await?;
+        assert_eq!(after.groups_of("worker"), ["ops"]);
+        assert_eq!(generation.load(Ordering::Acquire), at + 1);
+        assert!(Arc::ptr_eq(&before.derived(), &after.derived()));
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
 }

@@ -3,6 +3,7 @@ use crate::claims::{
     valid_handle, valid_token,
 };
 use crate::core::{Core, integer, now_ms, text, timestamp};
+use crate::objectives::Impact;
 use crate::proto::RpcError;
 use crate::state::ConnectionId;
 use crate::store::{Row, SqlValue};
@@ -417,7 +418,7 @@ impl Core {
             return self.place(row, scope, fields).await.map(drop);
         }
         self.spend(&grant, id, fields.cwd.as_deref()).await?;
-        Box::pin(self.obj_map_grant(&grant, id)).await?;
+        Box::pin(self.obj_map_in_tx(&grant, id)).await?;
         let mut caps = json_column(row, "caps", json!({"caps": [], "allow": {}}));
         let base = |cap: &Value| {
             let mut sels: Vec<String> = cap["sels"]
@@ -459,6 +460,7 @@ impl Core {
                     &[opt(Some(&caps.to_string())), opt(Some(id))],
                 )
                 .await?;
+            Box::pin(self.obj_changed(&[], Impact::Ids(&[id.to_owned()]))).await?;
         }
         if let Some(title) = text(&grant, "title") {
             self.store
@@ -504,7 +506,24 @@ impl Core {
         endpoint: &str,
         cwd: Option<&str>,
     ) -> Result<(), RpcError> {
-        self.store.all("UPDATE grants SET used_by = ?,spent_cwd = ?,prompt = NULL WHERE token_hash = ? AND used_by IS NULL",&[opt(Some(endpoint)),opt(cwd),opt(text(grant,"token_hash"))]).await?;
+        let spent = self
+            .store
+            .all(
+                "UPDATE grants SET used_by = ?, spent_cwd = ?, prompt = NULL
+                 WHERE token_hash = ? AND used_by IS NULL RETURNING used_by",
+                &[
+                    opt(Some(endpoint)),
+                    opt(cwd),
+                    opt(text(grant, "token_hash")),
+                ],
+            )
+            .await?;
+        if spent.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "grant refused: grant used",
+            ));
+        }
         Ok(())
     }
 
@@ -540,6 +559,9 @@ impl Core {
             )
             .await?
             .len();
+        if admins > 0 {
+            Box::pin(self.obj_changed(&[], Impact::All)).await?;
+        }
         let current = self.must_endpoint(id).await?;
         let caps: Vec<Value> = json_column(&current, "caps", json!({}))["caps"]
             .as_array()
@@ -565,6 +587,11 @@ impl Core {
             self.store.all("UPDATE endpoints SET caps = ?,reset_at = ?,session_key = NULL,process_key = NULL,peek = NULL,wake = NULL,hold_ref = NULL WHERE id = ?",&[opt(stored.as_deref()),SqlValue::Int(now),opt(Some(id))]).await?;
         } else {
             self.store.all("UPDATE endpoints SET rules = NULL,caps = ?,status_state = NULL,status_note = NULL,title = NULL,reset_at = ?,spawned_at = ?,session_key = NULL,process_key = NULL,peek = NULL,harness_session = NULL,harness_transcript = NULL,wake = NULL,hold_ref = NULL WHERE id = ?",&[opt(stored.as_deref()),SqlValue::Int(now),SqlValue::Int(now),opt(Some(id))]).await?;
+        }
+        if text(&current, "caps") != stored.as_deref()
+            || (kind != "process" && text(&current, "rules").is_some())
+        {
+            Box::pin(self.obj_changed(&[], Impact::All)).await?;
         }
         self.store
             .all(
@@ -648,6 +675,7 @@ impl Core {
                     &[opt(Some(&steward)), opt(Some(id))],
                 )
                 .await?;
+            Box::pin(self.obj_changed(&[], Impact::All)).await?;
         }
         let mut detail = json!({
             "by": match issuer { Some(issuer) => self.address_of(issuer).await?, None => address(row) },
@@ -693,5 +721,182 @@ impl Core {
             .await?
             .iter()
             .any(|v| v == spender))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authority::Actor;
+    use crate::claims::grant_fields;
+    use crate::endpoints::tests::fixture;
+    use std::sync::atomic::Ordering;
+
+    fn scope(grant: Option<String>) -> Scope {
+        Scope {
+            handle: "worker".into(),
+            lineage: Vec::new(),
+            grant,
+            nearest: None,
+            rules: json!({}),
+            exact: false,
+            subagent: None,
+            ticket: None,
+        }
+    }
+
+    async fn issue(core: &mut Core) -> Result<Scope, RpcError> {
+        let human = core.obj_caller(Some(&Actor::Human { tty: true })).await?;
+        let conn = core.state.connect();
+        core.state.bind(
+            conn,
+            Some(human.principal.clone()),
+            crate::state::Mode::Human { tty: true },
+        );
+        let space = json!({
+            "slug":"work","key":"WK","access":"org_write","settings":{"fleet":true}
+        });
+        core.obj_call(
+            &human,
+            "obj_space_create",
+            space.as_object().unwrap().clone(),
+        )
+        .await?;
+        let params = json!({"space":"work","kind":"project","title":"Parent"});
+        let parent = core
+            .obj_call(&human, "obj_create", params.as_object().unwrap().clone())
+            .await?;
+        let params = json!({
+            "under":"parent", "groups":["ops"], "out":["ep:parent"],
+            "objective":{"kind":"issue","item":parent["id"]}
+        });
+        let granted = core.grant(conn, params.as_object().unwrap()).await?;
+        Ok(scope(Some(hash(granted["token"].as_str().unwrap()))))
+    }
+
+    #[tokio::test]
+    async fn placement_and_direct_redemption_each_map_once() -> Result<(), RpcError> {
+        for (by_session, fault) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut core = fixture().await?;
+            let scope = issue(&mut core).await?;
+            let fields = grant_fields();
+            let tx = core.obj_directory();
+            let generation = core.obj_cache_epoch();
+            let worker = core.must_endpoint("worker").await?;
+            let store = core.store.clone();
+            if fault {
+                store
+                    .all(
+                        "CREATE TRIGGER reject_mapping BEFORE UPDATE OF objective ON endpoints
+                         BEGIN SELECT RAISE(ABORT, 'mapping failed'); END",
+                        &[],
+                    )
+                    .await?;
+            }
+            let before = generation.load(Ordering::Acquire);
+            tx.run(core.redeem(&worker, &scope, &fields, by_session))
+                .await?;
+            let at = generation.load(Ordering::Acquire);
+            if fault {
+                store.all("DROP TRIGGER reject_mapping", &[]).await?;
+            } else {
+                assert_eq!(at, before + 2);
+            }
+            let grant = core.spent_grant(&scope).await?.expect("spent");
+            assert_eq!(text(&grant, "used_by"), Some("worker"));
+            let worker = core.must_endpoint("worker").await?;
+            assert_eq!(text(&worker, "parent_ep"), by_session.then_some("parent"));
+            assert_eq!(crate::world::caps_of(&worker).caps.len(), 1);
+            assert!(core.world().await?.is_member("ops", "worker"));
+            tx.run(core.redeem(&worker, &scope, &fields, by_session))
+                .await?;
+            assert_eq!(generation.load(Ordering::Acquire), at);
+            if fault {
+                assert_eq!(text(&worker, "objective"), None);
+                assert_eq!(store.all("SELECT id FROM obj_items", &[]).await?.len(), 1);
+            } else {
+                let mapped = json_column(&worker, "objective", Value::Null);
+                let items = store
+                    .all("SELECT id FROM obj_items WHERE agent = 'worker'", &[])
+                    .await?;
+                assert_eq!(items.len(), 1);
+                assert_eq!(text(&items[0], "id"), mapped["item"].as_str());
+            }
+            let placements = store
+                .all("SELECT id FROM audit WHERE event = 'scope_place'", &[])
+                .await?;
+            assert_eq!(placements.len(), usize::from(by_session));
+            assert!(tx.run(core.spend(&grant, "admin", None)).await.is_err());
+            let _ = std::fs::remove_dir_all(&core.paths.dir);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grant_labels_alone_invalidate_placement_once() -> Result<(), RpcError> {
+        let mut core = fixture().await?;
+        let human = core.human_id().await?;
+        let conn = core.state.connect();
+        core.state
+            .bind(conn, human, crate::state::Mode::Human { tty: true });
+        let params = json!({"under":"parent", "labels":{"team":"ops"}});
+        let grant = core.grant(conn, params.as_object().unwrap()).await?;
+        let scope = scope(Some(hash(grant["token"].as_str().unwrap())));
+        let parent = core.must_endpoint("parent").await?;
+        let worker = core.must_endpoint("worker").await?;
+        core.place_scope(&worker, Some(&parent), None, 1, &scope.rules)
+            .await?;
+        let epoch = core.obj_cache_epoch();
+        let before = epoch.load(Ordering::Acquire);
+        let worker = core.must_endpoint("worker").await?;
+        let tx = core.obj_directory();
+        tx.run(core.place(&worker, &scope, &grant_fields())).await?;
+        let worker = core.must_endpoint("worker").await?;
+        assert_eq!(json_column(&worker, "labels", Value::Null)["team"], "ops");
+        assert_eq!(epoch.load(Ordering::Acquire), before + 1);
+        core.place_scope(&worker, Some(&parent), None, 1, &scope.rules)
+            .await?;
+        assert_eq!(epoch.load(Ordering::Acquire), before + 1);
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reset_removes_membership_and_admin_before_reuse() -> Result<(), RpcError> {
+        let core = fixture().await?;
+        core.store
+            .all("UPDATE groups SET owner = 'worker' WHERE name = 'ops'", &[])
+            .await?;
+        core.store
+            .all(
+                "INSERT INTO group_members (name, endpoint, added_by, at)
+                 VALUES ('ops', 'worker', 'parent', 1)",
+                &[],
+            )
+            .await?;
+        core.store
+            .all(
+                "INSERT INTO admins (subject, scope_kind, scope, granted_at)
+                 VALUES ('worker', 'tree', 'admin', 1)",
+                &[],
+            )
+            .await?;
+        let worker = core.must_endpoint("worker").await?;
+        let world = core.world().await?;
+        assert!(world.is_member("ops", "worker"));
+        assert!(world.authority("worker", "admin"));
+        let tx = core.obj_directory();
+        let generation = core.obj_cache_epoch();
+        let before = generation.load(Ordering::Acquire);
+        tx.run(core.reset(&worker, &scope(None), "process", &[]))
+            .await?;
+        assert_eq!(generation.load(Ordering::Acquire), before + 3);
+        let world = core.world().await?;
+        assert!(!world.is_member("ops", "worker"));
+        assert!(!world.authority("worker", "admin"));
+        let owner = world.group_by_name("ops").unwrap().owner;
+        assert_eq!(Some(owner), core.human_id().await?);
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+        Ok(())
     }
 }

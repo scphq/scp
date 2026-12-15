@@ -249,7 +249,7 @@ pub(crate) fn sample(pid: u32) -> Option<Observation> {
 
 /// A changed kernel start rolls the whole tentative binding back. Retry once without new evidence.
 pub(crate) async fn checked_transaction<T>(
-    store: Arc<dyn crate::store::Storage>,
+    directory: crate::objectives::DirectoryWrite,
     retry: bool,
     work: impl std::future::Future<Output = Result<T, crate::proto::RpcError>>,
 ) -> Result<Option<T>, crate::proto::RpcError> {
@@ -261,7 +261,7 @@ pub(crate) async fn checked_transaction<T>(
     let result = SAMPLE
         .scope(
             sample,
-            crate::store::transaction(store, async {
+            directory.run(async {
                 let result = work.await;
                 changed = SAMPLE.with(|cell| {
                     cell.get()

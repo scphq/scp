@@ -1,20 +1,7 @@
 import { privateDir, relayDir } from "@scp-dev/broker"
 import { type ChildProcess, spawn, spawnSync } from "node:child_process"
 import { randomBytes, randomUUID } from "node:crypto"
-import {
-  closeSync,
-  existsSync,
-  constants as files,
-  fstatSync,
-  mkdtempSync,
-  openSync,
-  readFileSync,
-  readSync,
-  realpathSync,
-  rmSync,
-  type Stats,
-  writeSync,
-} from "node:fs"
+import { closeSync, existsSync, constants as files, fstatSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, type Stats, writeSync } from "node:fs"
 import { constants, homedir } from "node:os"
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path"
 import { parseArgs } from "node:util"
@@ -74,7 +61,7 @@ import { fleetHandback, type SpawnObjective, spawnObjective } from "./obj-fleet"
 import { CODEX_VALUED, detectHarness, type MuseLaunch, processKey, writeMuseLaunch } from "./identity"
 import { readConversation } from "./resume"
 import { goneCommand, mcpMount, mcpWords, pinMode } from "./native"
-import { agyRules, agySettingsFile, entryArgv, mcpFile, mountedEntry, whichOnPath } from "./setup"
+import { agyAllow, agySettingsFile, allowsAgyTools, entryArgv, MESSAGING_TOOLS, mcpFile, mountedEntry, spawnRules, unreadableAgy, whichOnPath } from "./setup"
 import { SELF, note } from "./term"
 
 export { SPAWN_HELP } from "./help-spawn"
@@ -193,22 +180,8 @@ export function programAt(command: string[]): number {
   return i
 }
 
-/** the relay tools a spawned worker messages with, as allow rules: never peek settings, groups or rules */
-export const MESSAGING = [
-  "relay_send",
-  "relay_ask",
-  "relay_ask_wait",
-  "relay_reply",
-  "relay_inbox",
-  "relay_list",
-  "relay_peers",
-  "relay_publish",
-  "relay_subscribe",
-  "relay_whoami",
-  "relay_set_status",
-  "relay_set_now",
-  "relay_set_title",
-].map((tool) => `mcp__${SERVER}__${tool}`)
+/** the relay tools a spawned worker messages with, as allow rules */
+export const MESSAGING = MESSAGING_TOOLS.map((tool) => `mcp__${SERVER}__${tool}`)
 
 /** a headless run of a harness that refuses the relay tools without an allow rule, and the flags with which the user decides that instead */
 const PRESETS: Record<string, { headless: string[]; own: string[]; allow: string[] }> = {
@@ -676,7 +649,7 @@ export function workerName(command: string[], random: () => string = nameSuffix)
   return `${harness || "worker"}-${random()}`
 }
 
-/** a note for a headless agy whose settings lack the permission rules `swarm setup` writes: it denies the relay tools without them */
+/** warn when headless agy may lack setup permissions or allow relay_spawn */
 export function agyNote(command: string[], env: Env, verb = "spawn"): string | null {
   const at = programAt(command)
   const args = command.slice(at + 1)
@@ -687,12 +660,19 @@ export function agyNote(command: string[], env: Env, verb = "spawn"): string | n
     hasFlag(args, ["--dangerously-skip-permissions"])
   )
     return null
-  let allow: unknown
+  const file = agySettingsFile(env)
+  let allow: string[]
   try {
-    allow = (JSON.parse(readFileSync(agySettingsFile(env), "utf8")) as { permissions?: { allow?: unknown } } | null)?.permissions?.allow
-  } catch {}
-  if (Array.isArray(allow) && agyRules().every((rule) => allow.includes(rule))) return null
-  return `${CLI_NAME} ${verb}: headless agy denies the relay tools without the permission rules ${CLI_NAME} setup writes to ${agySettingsFile(env)}; run ${CLI_NAME} setup`
+    allow = agyAllow(file)
+  } catch (error) {
+    return `${CLI_NAME} ${verb}: ${unreadableAgy(file, error)}`
+  }
+  const spawn = spawnRules(allow)
+  const notes = []
+  if (!allowsAgyTools(allow))
+    notes.push(`headless agy denies the relay tools without the permission rules ${CLI_NAME} setup writes to ${file}; run ${CLI_NAME} setup`)
+  if (spawn.length) notes.push(`${spawn.join(" ")} lets agy run any command without a prompt: remove it from ${file} unless you added it`)
+  return notes.length ? `${CLI_NAME} ${verb}: ${notes.join("; ")}` : null
 }
 
 const FORWARDED = ["SIGINT", "SIGQUIT", "SIGTERM", "SIGHUP"] as const

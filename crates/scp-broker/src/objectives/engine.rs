@@ -24,6 +24,18 @@ fn encode<T: serde::Serialize>(v: T) -> Res<Value> {
 }
 
 impl ForHost<'_> {
+    /// An untracked outer writer cannot roll back broker deliveries already staged by the engine.
+    fn check_internal_writer(&self) -> Res<()> {
+        let core = super::lent().ok_or_else(super::unavailable)?;
+        if !std::ptr::eq(self.0, &*core.obj.engine) {
+            return Err(super::unavailable());
+        }
+        if crate::store::has_active() {
+            core.directory_writer()?;
+        }
+        Ok(())
+    }
+
     /// a lookup run alone, as a call is
     async fn look<T: serde::de::DeserializeOwned>(
         &self,
@@ -98,8 +110,7 @@ impl ForHost<'_> {
         self.0.host_idem_store(caller, key, result).await
     }
 
-    /// maps a spent grant's objective inside the claim's transaction; what it changed is published at once and reaches watchers
-    /// only once the claim committed
+    /// Maps a spent grant in the claim's writer or as a standalone change.
     pub async fn map_objective(
         &self,
         granter: &ObjCaller,
@@ -108,11 +119,12 @@ impl ForHost<'_> {
         title: &str,
         granter_item: Option<&str>,
     ) -> Res<Value> {
+        self.check_internal_writer()?;
         let (mapped, out) = self
             .0
             .map_objective(granter, endpoint, spec, title, granter_item)
             .await?;
-        self.0.publish(out).await;
+        super::publish_internal(self.0, out).await?;
         Ok(mapped)
     }
 
@@ -126,8 +138,9 @@ impl ForHost<'_> {
 
     /// hands a retired agent's open items to its spawn parent inside the broker's open transaction
     pub async fn release(&self, agent: &str) -> Res<i64> {
+        self.check_internal_writer()?;
         let (moved, out) = self.0.release_in_tx(agent, Some("parent")).await?;
-        self.0.publish(out).await;
+        super::publish_internal(self.0, out).await?;
         Ok(moved)
     }
 
@@ -190,4 +203,192 @@ pub(crate) fn event_hides(event: Option<&ObjEvent>) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod internal_writes {
+    use super::*;
+    use crate::authority::Actor;
+    use crate::core::{Core, integer, text};
+    use crate::objectives::{Watch, host::review_host::home, locked, rpc};
+    use crate::proto::RpcError;
+    use crate::state::Mode;
+    use crate::store::{Row, SqlValue};
+
+    async fn seed() -> (Core, ObjCaller, Value) {
+        let core = home().await;
+        let caller = core
+            .obj_caller(Some(&Actor::Human { tty: true }))
+            .await
+            .unwrap();
+        core.store.all(
+            "UPDATE endpoints SET parent_ep = 'ep_root', depth = 1, tree = 'ep_root' WHERE id = 'ep_worker'",
+            &[],
+        ).await.unwrap();
+        core.lend(core.obj.engine.call(
+            &caller,
+            "obj_space_create",
+            json!({
+                "slug":"work", "key":"WK", "access":"org_write", "settings":{"fleet":true}
+            }),
+        ))
+        .await
+        .unwrap();
+        let item = core
+            .lend(core.obj.engine.call(
+                &caller,
+                "obj_create",
+                json!({
+                    "space":"work", "kind":"issue", "title":"Task"
+                }),
+            ))
+            .await
+            .unwrap();
+        *locked(&core.obj.outbox) = Default::default();
+        (core, caller, json!({"item":item["id"]}))
+    }
+
+    async fn holder(core: &Core, expected: Option<&str>) {
+        let items = core
+            .store
+            .all("SELECT agent FROM obj_items", &[])
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(text(&items[0], "agent"), expected);
+    }
+
+    #[tokio::test]
+    async fn grant_then_release_publish_in_order_only_after_commit() {
+        let (mut core, caller, spec) = seed().await;
+        let grant = Row::from([
+            ("issuer".into(), SqlValue::Text(caller.principal)),
+            ("objective".into(), SqlValue::Text(spec.to_string())),
+        ]);
+        let conn = core.state.connect();
+        core.state.bind(conn, None, Mode::Human { tty: true });
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        core.state.connections.get_mut(&conn).unwrap().events = Some(send);
+        core.obj.watch.insert(conn, Watch::All);
+        let tx = core.obj_directory();
+        for commit in [false, true] {
+            let result = tx
+                .run(async {
+                    core.obj_map_in_tx(&grant, "ep_worker").await?;
+                    holder(&core, Some("ep_worker")).await;
+                    assert_eq!(locked(&core.obj.outbox).marks(), [0; 3]);
+                    core.obj_retire_in_tx("ep_worker").await?;
+                    holder(&core, Some("ep_root")).await;
+                    assert_eq!(locked(&core.obj.outbox).marks(), [0; 3]);
+                    assert!(receive.try_recv().is_err());
+                    if !commit {
+                        return Err(RpcError::internal());
+                    }
+                    Ok(())
+                })
+                .await;
+            assert_eq!(result.is_ok(), commit);
+            assert!(locked(&core.obj.outbox).events.is_empty());
+            assert!(receive.try_recv().is_err());
+            core.obj_flush().await;
+            if !commit {
+                holder(&core, None).await;
+                let worker = core.must_endpoint("ep_worker").await.unwrap();
+                assert!(text(&worker, "objective").is_none());
+                assert!(receive.try_recv().is_err());
+                assert!(
+                    core.store
+                        .all("SELECT id FROM messages", &[])
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                continue;
+            }
+            holder(&core, Some("ep_root")).await;
+            let events = core
+                .store
+                .all(
+                    "SELECT seq FROM obj_events WHERE type = 'assigned' ORDER BY seq",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(events.len(), 2);
+            for row in events {
+                let frame = receive.try_recv().expect("committed assignment");
+                assert_eq!(frame["params"]["seq"].as_i64(), integer(&row, "seq"));
+            }
+            core.obj_flush().await;
+            assert!(receive.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_outboxes_publish_once_and_untracked_writers_fail() {
+        let (core, caller, spec) = seed().await;
+        let engine = &core.obj.engine;
+        let spec = spec.as_object().unwrap();
+        let map = async || {
+            core.lend(
+                engine
+                    .for_host()
+                    .map_objective(&caller, "ep_worker", spec, "Task", None),
+            )
+            .await
+            .map_err(rpc)
+        };
+        let untracked = crate::store::transaction(core.store.clone(), async {
+            map().await?;
+            Ok::<_, RpcError>(())
+        })
+        .await;
+        assert!(untracked.is_err());
+        holder(&core, None).await;
+        assert_eq!(locked(&core.obj.outbox).marks(), [0; 3]);
+        assert!(map().await.unwrap().is_object());
+        holder(&core, Some("ep_worker")).await;
+        assert_eq!(locked(&core.obj.outbox).events.len(), 1);
+        assert_eq!(
+            core.lend(engine.for_host().release("ep_worker"))
+                .await
+                .unwrap(),
+            1
+        );
+        holder(&core, Some("ep_root")).await;
+        core.lend(engine.flush()).await;
+        assert_eq!(locked(&core.obj.outbox).events.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn standalone_grant_waits_for_the_endpoint_update() {
+        let (core, caller, spec) = seed().await;
+        let grant = Row::from([
+            ("issuer".into(), SqlValue::Text(caller.principal)),
+            ("objective".into(), SqlValue::Text(spec.to_string())),
+        ]);
+        core.store
+            .all(
+                "CREATE TRIGGER reject_mapping BEFORE UPDATE OF objective ON endpoints
+                 BEGIN SELECT RAISE(ABORT, 'endpoint update failed'); END",
+                &[],
+            )
+            .await
+            .unwrap();
+        core.obj_map_grant(&grant, "ep_worker").await.unwrap();
+        core.lend(core.obj.engine.flush()).await;
+        holder(&core, None).await;
+        assert_eq!(locked(&core.obj.outbox).marks(), [0; 3]);
+        core.store
+            .all("DROP TRIGGER reject_mapping", &[])
+            .await
+            .unwrap();
+        core.obj_map_grant(&grant, "ep_worker").await.unwrap();
+        holder(&core, Some("ep_worker")).await;
+        let worker = core.must_endpoint("ep_worker").await.unwrap();
+        let objective: Value = serde_json::from_str(text(&worker, "objective").unwrap()).unwrap();
+        assert_eq!(objective["item"], spec["item"]);
+        core.lend(core.obj.engine.flush()).await;
+        assert_eq!(locked(&core.obj.outbox).events.len(), 1);
+    }
 }

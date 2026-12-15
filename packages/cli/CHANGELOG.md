@@ -1,5 +1,79 @@
 # @scp-dev/cli
 
+## 2.2.0
+
+### Minor Changes
+
+- 572a67f: A hub could start a side chat without usable history or show the wrong launch mode. With `chat_sources`, the agent's broker now reports which modes it can launch and checks the source again before starting. Session IDs and transcript paths stay on the machine.
+- e187f9c: Kimi Code is now a supported harness. Run `kimi` once before `swarm setup`, which configures Kimi Code only when its home directory (`$KIMI_CODE_HOME` or `~/.kimi-code`) exists. The Python kimi-cli is not supported.
+
+  In that directory, setup mounts the MCP shim in `mcp.json` and adds `[[hooks]]` tables to `config.toml`. Both `hooks install` and `mcp install` accept `--harness kimi`. New messages reach Kimi with each prompt. Only interactive Kimi sessions continue a held stop, once per turn. In print mode (`kimi -p`), Kimi drops a denied stop. Messages stay unread until the next prompt. Kimi stops never wait for running workers. The hook cannot tell the modes apart and a wait would hang `kimi -p`.
+
+  Upgrade the hooks and broker together. An older broker can repeat a message after a held stop or leave a worker result in the inbox without showing it on the next prompt.
+
+- 375ce6b: `swarm kimi` runs Kimi Code headless with wake on: a `-p` prompt is its first turn and each new message resumes the same session as a turn (wake `kimi-resume`). A `kimi -p` worker under `swarm spawn` stays resumable like the other headless harnesses unless it opens a worktree (`-w` or `--worktree`), in which case it runs once. Kimi's hooks report the session to resume through `SCP_KIMI_SESSION_FILE`.
+
+### Patch Changes
+
+- a76d398: `swarm setup` now pre-approves 14 relay tools for agy, including read receipts.
+
+  - Setup still allows `relay_send`, `relay_ask`, `relay_ask_wait`, `relay_reply`, `relay_inbox`, `relay_list`, `relay_peers`, `relay_publish`, `relay_subscribe`, `relay_whoami`, `relay_set_status`, `relay_set_now`, `relay_set_title` and `relay_status`.
+  - Setup no longer pre-approves `relay_join`, `relay_link_accept`, `relay_leave`, `relay_rules`, `relay_group`, `relay_topics`, `relay_objectives`, `relay_peek`, `relay_set_peek` and `relay_spawn`.
+
+  On upgrade, `swarm setup` marks pending removals with `!`. Pending removals never cause `swarm up` to fail. It keeps all agy rules and lists pending removals on stderr on every run. Only `swarm setup --write` removes and names the obsolete rules setup added. Setup keeps your rules.
+
+  Without a matching rule, interactive agy prompts before running a tool and headless `agy -p` refuses it. To allow a tool after upgrading, add `mcp(scp/<tool>)` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`. Setup notes extra relay tool rules in the plan. Setup, `swarm agy` and `swarm spawn -- agy -p` warn about a rule you add only if it allows `relay_spawn`, which lets agy run any command without a prompt.
+
+  If the settings file repeats the `permissions` or `allow` key, setup names the file and leaves it untouched. `swarm setup --undo` restores a blank settings file byte for byte.
+
+- 1379c2d: Peers see the latest session state after a reconnect, and the native broker keeps queued local delivery events across a relink. Both brokers honor longer and unlimited history windows for offline sessions. If extended history exceeds the hub's endpoint limit, the broker retries with one day of history and keeps that window across reconnects until the limit increases. Retired sessions stop advertising broker wakes to peers even if they aged out while disconnected. Their local wake settings stay unchanged.
+- c3f48b3: The CLI and MCP tools now reconnect once when a stopping broker refuses a request before running it. If the reply is lost, they retry reads, idempotent writes and writes with a deduplication key. This keeps inbox messages visible after a lost acknowledgement and prevents duplicate sends, asks and replies across a reconnect. For other writes they report that the outcome is unknown, so a dropped reply cannot cause a second change. A new spawn also retries installing its resume hold for up to ten seconds across a broker restart.
+
+  The broker client reports a local close immediately so the MCP server can reconnect before the next request. If reconnecting changes the endpoint, the MCP server retries only reads.
+
+  If shutdown interrupts an `ask`, the tools now say the message may have been sent. When `swarm ack` retries after losing a reply, it reports an unknown count (`null` in JSON) because the retry cannot recover the original count.
+
+- 2c10dea: Tests can now shorten the `chat_sync` launch grace period on both brokers. The default remains 60 seconds.
+- 29431f3: The native broker now tells watchers that a spawned worker's handback arrived: a `fleet` `message` event with its id, thread, kind, sender, recipient and hop, never its text, filtered for scoped viewers like a send between the same endpoints. For a worker that joined, watchers then get its `done` status event and a linked broker updates the worker's mirrored row. When local traffic reporting is on (the default) and both endpoints are mirrored, a linked broker also reports the handback to the hub as local traffic of kind `handback`, so watchers on other machines and the dashboard see it too; a handback from the system endpoint, for a worker that never joined, is never reported. The native broker now also runs the spawner's waker at once and releases the root session's waiters when a handback arrives. The TypeScript broker already did all of this. The issuer still reads the output from its inbox. Both brokers now refuse `spawn_exit` with `not_found` for a grant minted without `spawn`, spent or not, which never hands back; an unknown grant, another caller and a revoked grant that was spent are refused first, as before.
+- 8918015: After `claude --resume`, the next hook or MCP reconnect can reunite a Claude Code session split by a time zone change when both names have the same session id. A session that reuses another session’s process id can no longer take over that session’s name and inbox by rewriting its stored session id. Split sessions without session ids again show `online (turn, no MCP)`, and a replaced MCP endpoint no longer shows an inbox wake. Background sessions keep their new session id when they wake with a ticket or return to their named endpoint as a fork.
+- 94c3435: On macOS, the native hook no longer drops a reply that arrived just before the broker closed the connection.
+- 5e5c6a2: The native objectives engine can enforce independent review before Done, matching the TypeScript engine. Nothing changes for a store that never required review, and PostgreSQL review stays off until the relay supports it.
+- ac692d5: The Rust relay now finishes sending an Objectives ask or releasing a held ask if the caller stops waiting. Recipients get the live request, their replies link to the ask, and retries with the same client ID return the original result without sending again.
+- 3c09b3c: A delayed assignment or closure event from an external provider could make an agent's current objective disappear. Both brokers now check the assignment and open state with the provider. They clear the objective if the provider refuses the read or reports no assignee. During a temporary outage or rate limit, the objective stays visible and repeated events share one pending retry.
+- 6f3d9ab: A malformed objectives job no longer prevents the broker from replacing a queued call with the same client ID or checking whether an ask is waiting to register, and malformed objectives host records no longer make a session's endpoint merge fail on restart.
+- 5ec6160: Session repair now waits while a local Objectives ask targeting either endpoint is under review or on hold. After delivery, the original tool endpoint can still answer the ask even if the item has closed.
+- 8d91238: An Objectives chat turn or ask now saves its identifying details with the message, including when a judge releases it. A storage failure can no longer leave an untagged turn that the chat launcher skips. A hold missing its Objectives record can still be refused or expire.
+
+  The broker and hub retry failed live Objectives notifications without repeating completed ones. They log and drop an entry only after 20 failures at least one second apart. The hub retries each recipient independently, so a failed route cannot hold up other recipients. New requests do not delay a pending hub retry. The native broker skips pending retries during shutdown.
+
+  The hosted relay retries failed live deliveries, dashboard events and chat messages, and chat starts and stops, at most once per second, logging and dropping each notification after 20 failures. It retried only dashboard updates, and only twice.
+
+- 8adb098: The native broker now maps spawn grants for org objectives through the hub like the TypeScript broker. Workers see their objective once the hub confirms the assignment, even after a reconnect.
+- ef92dc6: The Rust relay maps org-item spawn grants for broker bridges, with grant receipts in the objectives engine.
+- a49368d: Keep a Claude Code session on the same endpoint across time zone changes and restore its inbox wake when the broker can verify an earlier split.
+- Updated dependencies [1379c2d]
+- Updated dependencies [c3f48b3]
+- Updated dependencies [572a67f]
+- Updated dependencies [2c10dea]
+- Updated dependencies [29431f3]
+- Updated dependencies [535bc05]
+- Updated dependencies [e187f9c]
+- Updated dependencies [375ce6b]
+- Updated dependencies [937a06e]
+- Updated dependencies [f3cdbc3]
+- Updated dependencies [86d94ad]
+- Updated dependencies [3c09b3c]
+- Updated dependencies [6f3d9ab]
+- Updated dependencies [5ec6160]
+- Updated dependencies [8d91238]
+- Updated dependencies [c901397]
+- Updated dependencies [19255ac]
+- Updated dependencies [a49368d]
+  - @scp-dev/broker@0.19.0
+  - @scp-dev/hub@0.20.0
+  - @scp-dev/core@0.26.0
+  - @scp-dev/mcp@0.7.3
+
 ## 2.1.0
 
 ### Minor Changes

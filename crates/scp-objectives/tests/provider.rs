@@ -110,6 +110,51 @@ async fn code(p: &HttpObjectivesProvider, method: &str, params: Value) -> String
 }
 
 #[test]
+fn review_parts_local_only() {
+    use scp_objectives::{LocalObjectivesProvider, OBJ_PARTS, ObjCaller, ObjEngine, obj_parts};
+
+    struct Stub(bool);
+
+    #[async_trait::async_trait]
+    impl ObjEngine for Stub {
+        fn reviews_enabled(&self) -> bool {
+            self.0
+        }
+
+        fn limits(&self) -> Map<String, Value> {
+            Map::new()
+        }
+
+        async fn call(
+            &self,
+            _: &ObjCaller,
+            _: &str,
+            _: Map<String, Value>,
+        ) -> Result<Value, scp_core::protocol::RelayError> {
+            unreachable!()
+        }
+    }
+
+    let defaults = [
+        "objectives.context",
+        "objectives.chat",
+        "objectives.ask",
+        "objectives.wake",
+        "objectives.cycles",
+        "objectives.views",
+    ];
+    let mut enabled = defaults.to_vec();
+    enabled.push("objectives.reviews");
+    let off = LocalObjectivesProvider::new(Stub(false));
+    let on = LocalObjectivesProvider::new(Stub(true));
+    assert_eq!(obj_parts(true), enabled);
+    assert_eq!(on.capabilities(), enabled);
+    assert_eq!(off.capabilities(), defaults);
+    assert_eq!(obj_parts(false), defaults);
+    assert_eq!(OBJ_PARTS, defaults);
+}
+
+#[test]
 fn a_provider_is_reached_over_https_or_http_on_this_machine_only() {
     let make = |url: &str| {
         HttpObjectivesProvider::new(HttpProviderOptions {
@@ -439,7 +484,17 @@ async fn principals_are_posted_and_a_refusal_is_unavailable() {
 
 #[tokio::test]
 async fn the_typed_client_keeps_an_errors_details_and_sends_its_bearer() {
-    let (url, seen) = serve(handler(|s| async move { reply(&s, json!({"error": {"message": "stale", "data": {"code": "conflict", "version": 7, "op": 1}}})) })).await;
+    use scp_objectives::client::ObjReviewRefusal;
+
+    let (url, seen) = serve(handler(|s| async move {
+        let data = if s.body["method"] == "obj_review_decide" {
+            json!({"code":"scope_refused","reason":"review_stale","op":1})
+        } else {
+            json!({"code":"conflict","version":7,"op":1})
+        };
+        reply(&s, json!({"error":{"message":"stale","data":data}}))
+    }))
+    .await;
     let client = ObjectivesClient::http(HttpClientOptions {
         base: format!("{url}/"),
         token: Some("t".into()),
@@ -451,10 +506,28 @@ async fn the_typed_client_keeps_an_errors_details_and_sends_its_bearer() {
         error.detail.unwrap(),
         json!({"version": 7, "op": 1}).as_object().unwrap().clone()
     );
+    let error = client
+        .review_decide(
+            "itm_1",
+            "rvw_1",
+            scp_objectives::ObjReviewDecision::Approved,
+            &Default::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        ObjReviewRefusal::from_error(&error),
+        Some(ObjReviewRefusal::Stale)
+    );
+    assert_eq!(error.detail.unwrap()["op"], 1);
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen[0].path, "/v1/obj/rpc");
     assert_eq!(seen[0].auth.as_deref(), Some("Bearer t"));
     assert_eq!(seen[0].body["params"], json!({"item": "x"}));
+    assert_eq!(
+        seen[1].body["params"],
+        json!({"item":"itm_1","review":"rvw_1","decision":"approved"})
+    );
 
     let (url, _) = serve(handler(|_| async { (401, String::new()) })).await;
     let client = ObjectivesClient::http(HttpClientOptions {

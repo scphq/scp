@@ -2714,7 +2714,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scp-broker"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "async-trait",
  "clap",
@@ -2742,7 +2742,7 @@ dependencies = [
 
 [[package]]
 name = "scp-cli"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "futures-util",
  "indexmap",
@@ -2765,7 +2765,7 @@ dependencies = [
 
 [[package]]
 name = "scp-dev-core"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -2791,7 +2791,7 @@ dependencies = [
 
 [[package]]
 name = "scp-mcp"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "async-trait",
  "hex",
@@ -2825,7 +2825,7 @@ dependencies = [
 
 [[package]]
 name = "scp-objectives"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2838,6 +2838,7 @@ dependencies = [
  "scp-dev-core",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tokio",
  "tracing",
@@ -2846,7 +2847,7 @@ dependencies = [
 
 [[package]]
 name = "scp-relay-server"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2877,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "scp-relay-store"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "async-trait",
  "rand 0.8.5",
@@ -2891,7 +2892,7 @@ dependencies = [
 
 [[package]]
 name = "scp-swarm"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "clap",
  "libc",

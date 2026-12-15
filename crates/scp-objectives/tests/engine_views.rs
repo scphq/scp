@@ -64,6 +64,25 @@ async fn lane() -> (World, Value) {
 }
 
 #[tokio::test]
+async fn empty_spaces_return_before_filter_validation() {
+    let w = World::new().await;
+    let empty = json!({"items":[],"cursor":null,"total":0,"principals":{}});
+    let bad = json!({"filter":42});
+    assert_eq!(w.ok(&human(), "obj_items", bad.clone()).await, empty);
+    assert_eq!(
+        w.code(&human(), "obj_items", json!({"limit":0})).await,
+        "invalid_params"
+    );
+    w.ok(
+        &human(),
+        "obj_space_create",
+        json!({"slug":"scp","key":"SCP"}),
+    )
+    .await;
+    assert_eq!(w.code(&human(), "obj_items", bad).await, "invalid_params");
+}
+
+#[tokio::test]
 async fn items_resolve_by_address_and_short_id() {
     let (w, _) = World::seeded().await;
     let p = w
@@ -1026,6 +1045,10 @@ async fn a_saved_view_lists_its_own_spaces_items_and_a_view_across_spaces_lists_
     for (mut params, want) in [
         (json!({"view": own["id"]}), vec!["a"]),
         (json!({"view": own["id"], "space": "ops"}), vec![]),
+        (
+            json!({"view": own["id"], "space": "ops", "filter": 42}),
+            vec![],
+        ),
         (
             json!({"view": own["id"], "spaces": ["scp", "ops"]}),
             vec!["a"],
