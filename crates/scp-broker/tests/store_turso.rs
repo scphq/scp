@@ -467,6 +467,52 @@ async fn pragma_table_info_sees_added_column() {
 }
 
 #[tokio::test]
+async fn reader_pragma_sees_writer_alter() {
+    const READERS: usize = 4;
+    let (dir, store) = scratch_table().await;
+    let sql = "PRAGMA table_info(t)";
+    for reader in 0..READERS {
+        let rows = store.read(sql, &[]).await.expect("before");
+        assert_eq!(rows.len(), 2, "reader {reader}: {rows:?}");
+    }
+    store
+        .all("ALTER TABLE t ADD COLUMN b TEXT", &[])
+        .await
+        .expect("add column");
+    for reader in 0..READERS {
+        let rows = store.read(sql, &[]).await.expect("after");
+        assert!(
+            rows.iter().any(|row| row.get("name") == Some(&text("b"))),
+            "reader {reader}: {rows:?}"
+        );
+    }
+    close_scratch(dir, store).await;
+}
+
+#[tokio::test]
+async fn writer_pragma_after_ddl_in_transaction() {
+    let (dir, store) = scratch_table().await;
+    let sql = "PRAGMA table_info(t)";
+    let before = store.all(sql, &[]).await.expect("before");
+    assert_eq!(before.len(), 2, "{before:?}");
+    store.all("BEGIN IMMEDIATE", &[]).await.expect("begin");
+    store
+        .all("  aLtEr TABLE t ADD COLUMN b TEXT", &[])
+        .await
+        .expect("add column");
+    let inside = store.all(sql, &[]).await.expect("inside transaction");
+    store.all("COMMIT", &[]).await.expect("commit");
+    let after = store.all(sql, &[]).await.expect("after commit");
+    close_scratch(dir, store).await;
+    for (phase, rows) in [("inside transaction", inside), ("after commit", after)] {
+        assert!(
+            rows.iter().any(|row| row.get("name") == Some(&text("b"))),
+            "{phase}: {rows:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn turso_duplicate_add_column_is_refused() {
     let (dir, store) = scratch_table().await;
     let sql = "ALTER TABLE t ADD COLUMN b TEXT";
