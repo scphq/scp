@@ -395,6 +395,73 @@ fn replacing_codex_with_identical_bytes_and_mtime_invalidates_cached_trust() {
 }
 
 #[test]
+fn shims_ignore_matching_cache_entries_and_never_save() {
+    for (entry, target) in [
+        ("bin/codex", "bin/volta-shim"),
+        ("bin/codex", "bin/mise"),
+        ("shims/codex", "shims/codex"),
+        ("shims/codex", "bin/codex"),
+        ("bin/codex", "shims/bin/codex"),
+    ] {
+        let mut f = fixture("trusted");
+        assert!(f.lines(false).is_empty());
+        let cache = f.path("state/scp/codex-trust.json");
+        let mut saved = read_cache(&cache, now_s()).unwrap();
+        let bin = f.path(entry);
+        let binary = f.path(target);
+        let dir = dirname(&binary);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dirname(&bin)).unwrap();
+        fs::rename(&f.bin, &binary).unwrap();
+        fs::rename(f.path("mode"), join(&[&dir, "mode"])).unwrap();
+        if bin != binary {
+            symlink(&binary, &bin).unwrap();
+        }
+        saved["key"] = Value::String(cache_key(
+            &f.file,
+            HOOKS.as_bytes(),
+            Some(&fs::read(&f.config).unwrap()),
+            &binary,
+            &binary_stamp(&binary).unwrap(),
+            "0.177.1",
+        ));
+        fs::write(&cache, saved.to_string()).unwrap();
+        f.env.insert("PATH".into(), dirname(&bin));
+        assert_eq!(f.lines(true), [UNCHECKED], "{entry} -> {target}");
+        fs::remove_file(&cache).unwrap();
+        f.env.insert("PATH".into(), dir.clone());
+        let live = super::lines(&f.env, &f.file, &bin, &[], false, false, now_s());
+        assert!(live.is_empty(), "{entry} -> {target}: {live:?}");
+        assert!(!exists(&cache), "{entry} -> {target}");
+        let starts = fs::read_to_string(join(&[&dir, "starts"])).unwrap();
+        assert_eq!(starts.lines().count(), 1);
+    }
+}
+
+#[test]
+fn unreadable_package_json_prevents_caching_but_allows_the_live_check() {
+    let mut f = fixture("trusted");
+    fs::create_dir(f.path("bin")).unwrap();
+    fs::rename(&f.bin, f.path("bin/codex")).unwrap();
+    fs::rename(f.path("mode"), f.path("bin/mode")).unwrap();
+    f.env.insert("PATH".into(), f.path("bin"));
+    let cache = f.path("state/scp/codex-trust.json");
+    assert!(f.lines(false).is_empty());
+    assert_eq!(f.lines(true), [TRUSTED]);
+    let manifest = f.path("package.json");
+    fs::write(&manifest, "{}").unwrap();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&manifest).is_ok() {
+        return;
+    }
+    assert_eq!(f.lines(true), [UNCHECKED]);
+    fs::remove_file(&cache).unwrap();
+    assert!(f.lines(false).is_empty());
+    assert!(!exists(&cache));
+    assert_eq!(f.read("bin/starts").lines().count(), 2);
+}
+
+#[test]
 fn changing_only_package_json_above_the_bin_directory_invalidates_cached_trust() {
     let mut f = fixture("trusted");
     fs::create_dir_all(f.path("pkg/bin")).unwrap();
@@ -516,7 +583,7 @@ fn status_shares_the_js_cache_format_and_invalidates_each_key_input() {
     assert_eq!(f.lines(true), [UNCHECKED]);
     fs::write(&f.bin, SERVER).unwrap();
     set_time(&f.bin, time);
-    let next = f.path("next");
+    let next = f.path("codex.js");
     fs::rename(&f.bin, &next).unwrap();
     symlink(&next, &f.bin).unwrap();
     assert_eq!(f.lines(true), [UNCHECKED]);

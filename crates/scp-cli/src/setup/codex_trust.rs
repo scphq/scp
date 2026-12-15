@@ -331,6 +331,16 @@ fn binary_stamp(path: &str) -> io::Result<BinaryStamp> {
     })
 }
 
+fn cache_stamp(bin: &str, path: &str) -> Option<BinaryStamp> {
+    let name = Path::new(path).file_name()?.to_str()?;
+    if !matches!(name, "codex" | "codex.js")
+        || bin.split('/').chain(path.split('/')).any(|s| s == "shims")
+    {
+        return None;
+    }
+    binary_stamp(path).ok()
+}
+
 fn cache_key(
     file: &str,
     contents: &[u8],
@@ -506,13 +516,14 @@ fn check(
     }
     let dir = dirname(&canonical);
     let binary = real(bin).map_err(|_| "codex not found")?;
-    let stamp = binary_stamp(&binary).map_err(|_| FAILED)?;
+    let stamp = cache_stamp(bin, &binary);
     let path = resolve(&safe_cwd(), &join(&[&relay_dir(env), "codex-trust.json"]));
     let saved = if cached {
+        let stamp = stamp.as_ref().ok_or(MISS)?;
         if !outside_codex_home(&dirname(&path), &dir) {
             return Err(MISS);
         }
-        Some(read_cache(&path, now).ok_or(MISS)?)
+        Some((read_cache(&path, now).ok_or(MISS)?, stamp))
     } else {
         None
     };
@@ -521,9 +532,11 @@ fn check(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(_) => return Err("could not parse config.toml"),
     };
-    let key = |v: &str| cache_key(&file, &contents, bytes.as_deref(), &binary, &stamp, v);
-    if let Some(saved) = saved {
-        let key = key(saved["version"].as_str().ok_or(MISS)?);
+    let key = |stamp: &BinaryStamp, version: &str| {
+        cache_key(&file, &contents, bytes.as_deref(), &binary, stamp, version)
+    };
+    if let Some((saved, stamp)) = saved {
+        let key = key(stamp, saved["version"].as_str().ok_or(MISS)?);
         let hooks = cached_hooks(&saved, &key, &file, &expected).ok_or(MISS)?;
         report.disabled = saved["disabled"].as_bool().ok_or(MISS)?;
         report.age = Some((now - saved["checkedAt"].as_i64().ok_or(MISS)?) / 60);
@@ -575,11 +588,13 @@ fn check(
     let (reply, version) = list(&mut command, &cwd, deadline)?;
     let hooks = inventory(&reply, &cwd, &scratch, &file, &expected)?;
     root.remove()?;
-    if let Some(version) = version.as_deref().filter(|v| release(v))
+    if let Some(stamp) = stamp
+        && let Some(version) = version.as_deref().filter(|v| release(v))
         && binary_stamp(&binary).is_ok_and(|after| after == stamp)
         && outside_codex_home(&dirname(&path), &dir)
     {
-        let _ = save_cache(&path, &key(version), version, now, report.disabled, &hooks);
+        let digest = key(&stamp, version);
+        let _ = save_cache(&path, &digest, version, now, report.disabled, &hooks);
     }
     Ok(hooks)
 }

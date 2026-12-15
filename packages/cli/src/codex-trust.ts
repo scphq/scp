@@ -2,7 +2,7 @@ import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, relative, resolve } from "node:path"
+import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { privateDir, readOwnedFile, relayDir } from "@scp-dev/broker"
 import { CLI_NAME } from "@scp-dev/core"
@@ -181,6 +181,16 @@ function binaryStamp(binary: string) {
   return { size, mtimeNs, ino, ctimeNs, packageHash }
 }
 
+function cacheStamp(bin: string, binary: string) {
+  if (!["codex", "codex.js"].includes(basename(binary))) return
+  if (bin.split(sep).includes("shims") || binary.split(sep).includes("shims")) return
+  try {
+    return binaryStamp(binary)
+  } catch {
+    return undefined
+  }
+}
+
 export function codexTrustKey(
   file: string,
   contents: Buffer,
@@ -286,9 +296,9 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached, no
     } catch {
       throw new ProbeError("codex not found")
     }
-    const stamp = binaryStamp(binary)
+    const stamp = cacheStamp(bin, binary)
     const path = resolve(relayDir(env), "codex-trust.json")
-    if (cached && !outsideCodexHome(dirname(path), codexHome)) throw new ProbeError("invalid cache")
+    if (cached && (!stamp || !outsideCodexHome(dirname(path), codexHome))) throw new ProbeError("invalid cache")
     const entry = cached ? readCache(path, seconds()) : undefined
     const configPath = join(codexHome, "config.toml")
     let bytes: Buffer | undefined
@@ -299,7 +309,7 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached, no
     } catch {
       throw new ProbeError("could not parse config.toml")
     }
-    const key = (version: string) => codexTrustKey(file, contents, bytes, binary, stamp, version)
+    const key = (version: string) => stamp && codexTrustKey(file, contents, bytes, binary, stamp, version)
     if (entry) {
       const { saved, version, disabled, age } = entry
       const hooks = cachedHooks(saved, file, expected)
@@ -330,10 +340,10 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached, no
     } finally {
       rmSync(root, { recursive: true, force: true, maxRetries: 2 })
     }
-    if (version && release.test(version) && outsideCodexHome(dirname(path), codexHome)) {
-      try {
-        if (isDeepStrictEqual(binaryStamp(binary), stamp)) saveCache(path, key(version), version, seconds(), disabled, hooks)
-      } catch {}
+    if (version && release.test(version)) {
+      const digest = key(version)
+      if (digest && outsideCodexHome(dirname(path), codexHome) && isDeepStrictEqual(cacheStamp(bin, binary), stamp))
+        saveCache(path, digest, version, seconds(), disabled, hooks)
     }
     return { hooks, disabled }
   } catch (error) {

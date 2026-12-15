@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { parse } from "smol-toml"
 import { codexHookTrust, codexTrustKey, codexTrustLines, installedCodexTrust, setupWithTrust } from "./codex-trust"
 
@@ -337,6 +337,65 @@ test("the Codex trust key matches Rust", () => {
   expect(key).toBe("1e671b0381a660d8b25f2f92a980bc55a2a9e7e9cb63beb824fc84d386e874e1")
 })
 
+function fixtureKey(f: ReturnType<typeof fixture>, binary: string) {
+  const { size, mtimeNs, ino, ctimeNs } = statSync(binary, { bigint: true })
+  const stamp = { size, mtimeNs, ino, ctimeNs, packageHash: null }
+  return codexTrustKey(f.file, readFileSync(f.file), readFileSync(f.config), binary, stamp, "0.177.1")
+}
+
+test("the saved key uses the full nanosecond timestamps from stat", async () => {
+  const f = fixture()
+  expect(await codexTrustLines(f)).toEqual([])
+  const saved = JSON.parse(readFileSync(join(f.state, "scp", "codex-trust.json"), "utf8"))
+  expect(saved.key).toBe(fixtureKey(f, f.bin))
+  expect(await installedCodexTrust(f.env, f.root, true)).toEqual([trusted])
+  expect(f.starts()).toHaveLength(1)
+})
+
+for (const [entry, target] of [
+  ["bin", "bin/volta-shim"],
+  ["bin", "bin/mise"],
+  ["shims", "shims/codex"],
+  ["shims", "bin/codex"],
+  ["bin", "shims/bin/codex"],
+] as const) {
+  test(`Codex at ${entry}/codex resolving to ${target} ignores matching cache entries and never saves`, async () => {
+    const f = fixture()
+    const cache = join(f.state, "scp", "codex-trust.json")
+    expect(await codexTrustLines(f)).toEqual([])
+    const saved = JSON.parse(readFileSync(cache, "utf8"))
+    const binary = join(f.root, target)
+    f.env.PATH = join(f.root, entry)
+    const bin = join(f.env.PATH, "codex")
+    mkdirSync(dirname(binary), { recursive: true })
+    mkdirSync(f.env.PATH, { recursive: true })
+    renameSync(f.bin, binary)
+    if (bin !== binary) symlinkSync(binary, bin)
+    writeFileSync(cache, JSON.stringify({ ...saved, key: fixtureKey(f, binary) }))
+    const printed = await installedCodexTrust(f.env, f.root, true)
+    rmSync(cache)
+    const live = await installedCodexTrust(f.env, f.root, false)
+    expect({ printed, live, saved: existsSync(cache) }).toEqual({ printed: [unchecked], live: [], saved: false })
+    expect(f.starts()).toHaveLength(2)
+  })
+}
+
+test.skipIf(process.getuid?.() === 0)("an unreadable package.json prevents caching but allows the live check", async () => {
+  const f = fixture()
+  f.env.PATH = join(f.root, "bin")
+  mkdirSync(f.env.PATH)
+  renameSync(f.bin, join(f.env.PATH, "codex"))
+  const cache = join(f.state, "scp", "codex-trust.json")
+  expect(await installedCodexTrust(f.env, f.root, false)).toEqual([])
+  expect(await installedCodexTrust(f.env, f.root, true)).toEqual([trusted])
+  writeFileSync(join(f.root, "package.json"), "{}", { mode: 0o000 })
+  expect(await installedCodexTrust(f.env, f.root, true)).toEqual([unchecked])
+  rmSync(cache)
+  expect(await installedCodexTrust(f.env, f.root, false)).toEqual([])
+  expect(existsSync(cache)).toBe(false)
+  expect(f.starts()).toHaveLength(2)
+})
+
 test("status matches the exact file bytes, binary path, size, mtime and version without starting Codex", async () => {
   const f = fixture("mixed")
   const time = new Date(1700000000000)
@@ -367,7 +426,7 @@ test("status matches the exact file bytes, binary path, size, mtime and version 
   writeFileSync(f.config, "")
   expect(await status()).toEqual([unchecked])
   rmSync(f.config)
-  const next = join(f.root, "next")
+  const next = join(f.root, "codex.js")
   copyFileSync(f.bin, next)
   utimesSync(next, time, time)
   expect(await codexTrustLines({ ...f, bin: next, cached: true })).toEqual([unchecked])
