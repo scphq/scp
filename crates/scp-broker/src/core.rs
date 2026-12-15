@@ -11,7 +11,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use crate::paths::Paths;
 use crate::procs::Procs;
 use crate::proto::{Limits, PREAMBLE, RpcError};
-use crate::state::{ConnectionId, Mode, State};
+use crate::state::{ConnectionId, MailWait, Mode, State};
 use crate::store::{Row, SqlValue, Storage};
 
 pub type SharedCore = Arc<Mutex<Core>>;
@@ -231,6 +231,7 @@ impl Core {
     ) -> Result<Value, RpcError> {
         let endpoint = connection.endpoint.clone().unwrap_or_default();
         match method {
+            "first_tool_call" => self.first_tool_call(&connection, params).await,
             "whoami" => {
                 let row = self.must_endpoint(&endpoint).await?;
                 let mut view = self.view(&row).await?;
@@ -682,7 +683,13 @@ impl Core {
                 .clone()
                 .ok_or_else(|| RpcError::new(ErrorCode::Unauthorized, "call hello first"))?;
             let closed = connection.closed.clone();
-            let waiter = guard.state.waiter(&endpoint);
+            let (waiter, _poll) = guard.state.mail_waiter(
+                &endpoint,
+                conn,
+                MailWait::Inject {
+                    prompt_only: crate::session::flag(&params, "prompt_only"),
+                },
+            );
             let notified = waiter.notified();
             let disconnected = closed.notified();
             tokio::pin!(notified, disconnected);

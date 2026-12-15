@@ -3,6 +3,7 @@ export type ReviewFixture =
   | { kind: "tree"; admin: string; worker: string }
   | { kind: "group"; admin: string; worker: string }
   | { kind: "adoption"; machine: string; replacement: string }
+  | { kind: "unproven" | "purged" | "uncached"; worker: string }
   | { kind: "unbound"; machine: string };
 
 export const reviewSeedUrl = "https://hub.internal/test/seed-review";
@@ -18,6 +19,10 @@ export function parseReviewSeed(value: unknown): ReviewFixture | null {
     case "tree":
     case "group":
       return size === 3 && valid(admin) && valid(worker) ? { kind, admin, worker } : null;
+    case "uncached":
+    case "unproven":
+    case "purged":
+      return size === 2 && valid(worker) ? { kind, worker } : null;
     case "unbound":
       return size === 2 && valid(machine) ? { kind, machine } : null;
     case "adoption":
@@ -59,6 +64,12 @@ export function applyReviewSeed(
         insert("INSERT INTO group_members (name, endpoint, added_by, at) VALUES ('workers', ?, ?, ?)", worker, admin, now);
         return insert("INSERT INTO admins (subject, scope_kind, scope, scope_id, granted_at) VALUES (?, 'group', 'workers', ?, ?)", admin, id, now);
       }
+      case "uncached":
+        return execute("UPDATE endpoints SET obj_controller = NULL WHERE id = ? AND kind = 'agent'", fixture.worker);
+      case "unproven":
+        return execute("UPDATE endpoints SET remote = NULL, obj_controller = NULL WHERE id = ? AND kind = 'agent'", fixture.worker);
+      case "purged":
+        return execute("DELETE FROM endpoints WHERE id = ? AND kind = 'agent'", fixture.worker);
       case "unbound":
         return execute("DELETE FROM machines WHERE name = ?", fixture.machine);
       case "adoption":

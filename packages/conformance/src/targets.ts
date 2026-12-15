@@ -306,6 +306,16 @@ export class ProcessTarget implements Target {
     }
     await this.tsAdmin({ action: "seed-review", account, fixture });
   }
+  async seedUnconfirmedHold(id: string) {
+    if (this.name !== "rust-sqlite" && this.name !== "rust-pg") throw new Error("requires a native relay store");
+    const db = new Bun.SQL(this.store);
+    try {
+      const rows = await db`UPDATE judge_holds SET state='releasing' WHERE id=${id} AND state='held' RETURNING id`;
+      if (rows.length !== 1) throw new Error("expected one held message");
+    } finally {
+      await db.close();
+    }
+  }
   async unauthenticatedSeedStatus(): Promise<number> {
     if (this.name !== "hosted" || !this.adminUrl) throw new Error("hosted admin unavailable");
     const response = await fetch(`${this.adminUrl}/_admin`, {

@@ -5,7 +5,8 @@ pub mod mounts;
 pub mod view;
 
 use crate::open::Opened;
-use crate::term::{note, out};
+use crate::setup::codex_trust::hook_status;
+use crate::term::{err, note, out};
 use crate::{Call, Done, Fail, Run, Verb, usage};
 use json::Json;
 use scp_core::protocol::CLI_NAME;
@@ -227,7 +228,7 @@ fn list<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
         let shown: Vec<&Json> = endpoints
             .iter()
             .copied()
-            .filter(|e| !folded.contains(&text(e.get("address"))))
+            .filter(|e| view::show_in_list(e, &folded))
             .collect();
         let home = home(call);
         print(if flags.on("tree") {
@@ -491,6 +492,15 @@ async fn receipts(call: &Call<'_>, opened: &Opened) -> Done {
     Ok(0)
 }
 
+fn warn_codex_hooks(call: &Call<'_>) -> view::HookAdvice {
+    let cwd = scp_mcp::identity::safe_cwd();
+    let (warnings, advice) = hook_status(call.env, &cwd);
+    for line in warnings {
+        err(&line);
+    }
+    advice
+}
+
 fn status<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
     Box::pin(async move {
         if !call.parsed.positionals.is_empty() {
@@ -509,6 +519,7 @@ fn status<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
                 .into_iter()
                 .map(|line| format!("! {line}")),
         );
+        let hook_advice = warn_codex_hooks(call);
         let mounted = mounts::mount_engines(call.env);
         if flags.on("json") {
             if let (Some(mut broker), Some(engine)) = (broker, engine) {
@@ -537,7 +548,7 @@ fn status<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
             }
             return Err(fail);
         }
-        let (lines, quotes) = view::summary(&snapshot, &opened.me, all);
+        let (lines, quotes) = view::summary(&snapshot, &opened.me, all, hook_advice);
         print(lines);
         let shown = flags.on("activity") && length(snapshot.get("activity"))? > 0;
         if shown {
@@ -644,6 +655,7 @@ fn watch<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
                 interrupted as extern "C" fn(libc::c_int) as libc::sighandler_t,
             );
         }
+        warn_codex_hooks(call);
         let json = call.parsed.on("json");
         let mut noted = false;
         let mut events = opened.client.notifications();

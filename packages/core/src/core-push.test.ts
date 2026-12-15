@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import { describe, expect, test } from "bun:test"
-import { RelayCore } from "./core"
+import { type MailWait, RelayCore } from "./core"
 import { parsePolicy } from "./policy"
 import { LIMITS, type ScopeActor } from "./protocol"
 import { steerNote, wrapMessage } from "./render"
@@ -10,13 +10,14 @@ const key = (pid: number) => `pid:${pid}:Fri-Oct-17-09:00:00-2026`
 const HUMAN: ScopeActor = { kind: "human", tty: true }
 
 /** `main` on pid 1; `spawn(name, pid)` mints a grant bound to pid+1000 and claims it from pid under that key, as `relay spawn` and its harness do */
-function setup() {
+function setup(wait?: MailWait) {
   const clock = { now: 1_800_000_000_000 }
   const dead = new Set<number>()
   const starts = new Map<number, string>()
   const db = new Database(":memory:")
   const sql: Sql = { all: <T>(query: string, ...params: SqlValue[]) => db.query(query).all(...params) as T[] }
   const core = new RelayCore(sql, {
+    mailWaits: () => (wait ? [wait] : undefined),
     now: () => clock.now,
     hash: (value: string) => new Bun.CryptoHasher("sha256").update(value).digest("hex"),
     transaction: <T>(fn: () => T): T => db.transaction(fn)(),
@@ -200,6 +201,55 @@ describe("relation on delivered envelopes", () => {
 })
 
 describe("stop_wait", () => {
+  for (const kind of ["inject", "stop"] as const) {
+    test(`a waiting ${kind} can take over a dead holder, but the send preview leaves it alone`, () => {
+      const hook = { transient: true, process: key(2) }
+      const { core, main, dead, db, spawn } = setup(kind === "stop" ? { kind, ...hook } : { kind, ...hook, promptOnly: false })
+      const worker = spawn("w1", 10).endpoint!
+      const send = () => core.send(worker.id, { to: "main", body: "result" }).deliveries[0]!
+      const holder = () => db.query("SELECT process FROM endpoints WHERE id = ?").get(main.id)
+      expect(send().reach).toBe("prompt")
+      dead.add(1)
+      const next = send()
+      expect(next).not.toHaveProperty("reach")
+      expect(holder()).toEqual({ process: key(1) })
+      const page = kind === "stop" ? core.stopWait(main.id, hook) : core.inject(main.id, { ...hook, wake: true })
+      expect(page.offered).toContain(next.seq)
+      expect(holder()).toEqual({ process: key(2) })
+    })
+  }
+
+  test("a held stop counts a starting worker while its process lives and the preview never revokes its grant", () => {
+    const { core, db, spawn, dead } = setup({ kind: "stop", transient: false })
+    const peer = core.claim({ handle: "peer", harness: "codex" }).endpoint
+    spawn("w1", 10, { join: false })
+    const send = () => core.send(peer.id, { to: "main", body: "other" }).deliveries[0]!
+    expect(send()).not.toHaveProperty("reach")
+    dead.add(1010)
+    expect(send().reach).toBe("prompt")
+    expect(db.query("SELECT revoked_at FROM grants WHERE name = 'w1'").get()).toEqual({ revoked_at: null })
+  })
+
+  test("a held stop counts only mail that fits after worker results and never treats paced results as other mail", () => {
+    const { core, main, spawn } = setup({ kind: "stop", transient: false })
+    const worker = spawn("w1", 10).endpoint!
+    const peer = core.claim({ handle: "peer", harness: "codex" }).endpoint
+    const send = (from: string, body: string) => core.send(from, { to: "main", body }).deliveries[0]!
+    const half = "x".repeat(LIMITS.pushBytes / 2)
+    const first = send(worker.id, half)
+    expect(first).not.toHaveProperty("reach")
+    expect(send(worker.id, half).reach).toBe("prompt")
+    expect(send(peer.id, half).reach).toBe("prompt")
+    const small = send(peer.id, "fits")
+    expect(small).not.toHaveProperty("reach")
+    const page = core.stopWait(main.id)
+    expect(page.offered).toEqual([first.seq, small.seq])
+    core.pushed(main.id, page.offered)
+    expect(send(worker.id, "paced").reach).toBe("prompt")
+    for (let i = 1; i < LIMITS.pushes; i++) core.pushed(main.id, [])
+    expect(send(peer.id, "no pushes left").reach).toBe("prompt")
+  })
+
   test("a wake offers a live worker's message that a plain inject leaves for the stop push", () => {
     const { core, main, spawn } = setup()
     const worker = spawn("w1", 10).endpoint!
@@ -435,6 +485,23 @@ describe("stop_wait", () => {
 })
 
 describe("push budget and pacing", () => {
+  test("an empty immediate push, a non-hook push and an uncounted push leave a stopped turn inactive", () => {
+    const { core, main, spawn } = setup()
+    const worker = spawn("w1", 10).endpoint!
+    const hook = { transient: true, process: key(1) }
+    const send = () => core.send(worker.id, { to: "main", body: "later" }).deliveries[0]!
+    core.event(main.id, { kind: "stop" }, hook)
+    core.send(worker.id, { to: "main", body: "x".repeat(LIMITS.pushBytes) })
+    const push = core.inject(main.id, { ...hook, stop: true, pushNow: true })
+    expect(push.messages).toEqual([])
+    expect(push.offered).toHaveLength(1)
+    expect(send().reach).toBe("prompt")
+    for (let i = 0; i < LIMITS.pushes; i++) core.pushed(main.id, [])
+    expect(send().reach).toBe("prompt")
+    expect(core.pushed(main.id, [], hook)).toBe(false)
+    expect(send().reach).toBe("prompt")
+  })
+
   test("a printed push counts toward the prompt's budget, which a prompt resets; with none left nothing is shown", () => {
     const { core, clock, main, spawn } = setup()
     const w1 = spawn("w1", 10).endpoint!

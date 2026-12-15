@@ -8,6 +8,7 @@ use scp_core::protocol::LIMITS;
 use crate::core::{Core, now_ms, text};
 use crate::objectives::Impact;
 use crate::proto::RpcError;
+use crate::reports::RESET_REPORTS;
 use crate::store::SqlValue;
 use crate::views::presence;
 
@@ -169,7 +170,7 @@ impl Core {
             self.store
                 .all(
                     &format!(
-                        "UPDATE endpoints SET hook_seen = NULL, hook_ended = ?, session = NULL, wake = CASE WHEN wakers = 0 AND NOT {BROKER_WAKE_SQL} THEN NULL ELSE wake END WHERE id = ? AND connections = 0"
+                        "UPDATE endpoints SET {RESET_REPORTS}, hook_seen = NULL, hook_ended = ?, session = NULL, wake = CASE WHEN wakers = 0 AND NOT {BROKER_WAKE_SQL} THEN NULL ELSE wake END WHERE id = ? AND connections = 0"
                     ),
                     &[SqlValue::Int(now), s(id)],
                 )

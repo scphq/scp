@@ -175,6 +175,8 @@ struct Connection {
     parts: bool,
     /// the `via` and `obj` an ask or chat turn the hub sends on an objectives thread carries
     obj_tag: Option<(Value, Value)>,
+    judged: Option<Box<judge::JudgedSend>>,
+    release: Option<Box<judge::Release>>,
 }
 #[derive(Clone)]
 struct SyncState {
@@ -260,7 +262,6 @@ impl AccountHub {
             changes.endpoints.push(e);
         }
         self.store.hub_write(&self.account_id, changes).await?;
-        self.recover_holds().await?;
         self.obj_retry_releases(gone).await;
         self.initialized = true;
         Ok(())

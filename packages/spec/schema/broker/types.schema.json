@@ -424,6 +424,9 @@
             }
           ]
         },
+        "hook_note": {
+          "const": "no_hook_reported"
+        },
         "wake_note": {
           "enum": [
             "split",
@@ -1324,6 +1327,9 @@
                   "starting"
                 ]
               },
+              "reach": {
+                "type": "string"
+              },
               "wake": {
                 "anyOf": [
                   {
@@ -1461,6 +1467,9 @@
                   "ended",
                   "starting"
                 ]
+              },
+              "reach": {
+                "type": "string"
               },
               "wake": {
                 "anyOf": [
@@ -1615,6 +1624,10 @@
         },
         "thread": {
           "type": "string"
+        },
+        "age_s": {
+          "type": "integer",
+          "minimum": 0
         },
         "recipients": {
           "type": "array",

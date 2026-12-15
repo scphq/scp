@@ -1874,6 +1874,58 @@
       ]
     }
   ],
+  "codexTrust": [
+    {
+      "mode": "write",
+      "code": 0,
+      "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: merge the swarm hooks into ~/.codex/hooks.json\n      SessionStart: new -> 0:0\n      UserPromptSubmit: new -> 0:0\n      PostToolUse: new -> 0:0\n      Stop: new -> 0:0\n      SubagentStop: new -> 0:0\n      SessionEnd: new -> 0:0\n\ncodex hooks: done\n\nverify:\n  codex: configured (codex mcp list lists it; codex does not start servers to check them)\n  codex hooks: in place in ~/.codex/hooks.json\nCodex hooks are turned off in Codex's config (features.hooks = false), so SCP's hooks will not run.\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
+      "stderr": ""
+    },
+    {
+      "mode": "plan",
+      "code": 0,
+      "stdout": "swarm setup: dry run, nothing is written (add --write to apply)\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: up to date in ~/.codex/hooks.json\n\neverything is in place; nothing to do\n",
+      "stderr": ""
+    },
+    {
+      "mode": "up",
+      "code": 0,
+      "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: up to date in ~/.codex/hooks.json\n\neverything is in place; nothing to do\n\nverify:\n  codex: configured (codex mcp list lists it; codex does not start servers to check them)\n  codex hooks: in place in ~/.codex/hooks.json\n",
+      "stderr": ""
+    },
+    {
+      "mode": "unsupported",
+      "code": 0,
+      "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: up to date in ~/.codex/hooks.json\n\neverything is in place; nothing to do\n\nverify:\n  codex: configured (codex mcp list lists it; codex does not start servers to check them)\n  codex hooks: in place in ~/.codex/hooks.json\nCodex hooks are turned off in Codex's config (features.hooks = false), so SCP's hooks will not run.\n",
+      "stderr": ""
+    }
+  ],
+  "codexTrustEnabled": [
+    {
+      "mode": "write",
+      "code": 0,
+      "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: merge the swarm hooks into ~/.codex/hooks.json\n      SessionStart: new -> 0:0\n      UserPromptSubmit: new -> 0:0\n      PostToolUse: new -> 0:0\n      Stop: new -> 0:0\n      SubagentStop: new -> 0:0\n      SessionEnd: new -> 0:0\n      Codex will skip new or changed swarm hooks until reviewed.\n      Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).\n\ncodex hooks: done\nCodex will skip new or changed swarm hooks until reviewed.\n\nverify:\n  codex: configured (codex mcp list lists it; codex does not start servers to check them)\n  codex hooks: in place in ~/.codex/hooks.json\n! Codex has disabled the swarm hooks for PostToolUse in <root>/.codex/hooks.json.\n! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit in <root>/.codex/hooks.json: they are not trusted.\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
+      "stderr": ""
+    },
+    {
+      "mode": "plan",
+      "code": 0,
+      "stdout": "swarm setup: dry run, nothing is written (add --write to apply)\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: up to date in ~/.codex/hooks.json\nCodex hook trust (cached less than a minute ago).\n! Codex has disabled the swarm hooks for PostToolUse in <root>/.codex/hooks.json.\n! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit in <root>/.codex/hooks.json: they are not trusted.\nRun `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).\n\neverything is in place; nothing to do\n",
+      "stderr": ""
+    },
+    {
+      "mode": "up",
+      "code": 0,
+      "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: up to date in ~/.codex/hooks.json\n\neverything is in place; nothing to do\n\nverify:\n  codex: configured (codex mcp list lists it; codex does not start servers to check them)\n  codex hooks: in place in ~/.codex/hooks.json\n! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit in <root>/.codex/hooks.json: they are not trusted.\n",
+      "stderr": ""
+    },
+    {
+      "mode": "unsupported",
+      "code": 0,
+      "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: up to date in ~/.codex/hooks.json\n\neverything is in place; nothing to do\n\nverify:\n  codex: configured (codex mcp list lists it; codex does not start servers to check them)\n  codex hooks: in place in ~/.codex/hooks.json\nCannot tell whether Codex trusts the swarm hooks (hooks/list failed or is unsupported).\n",
+      "stderr": ""
+    }
+  ],
   "muse": [
     {
       "options": {},
@@ -3413,7 +3465,6 @@
             "wrote <root>/.codex/hooks.json",
             "# restart sessions started before this install: harnesses read hooks only at session start",
             "# Codex will skip new or changed swarm hooks until reviewed.",
-            "# Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).",
             "# new relay messages reach the model after each tool call and with each prompt; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
             "# the stop never waits on workers started with swarm spawn (--push-wait 0); --push-wait <s> lets it wait for their next message"
           ],
@@ -3473,7 +3524,6 @@
             "wrote <root>/proj/.codex/hooks.json",
             "# restart sessions started before this install: harnesses read hooks only at session start",
             "# Codex will skip new or changed swarm hooks until reviewed.",
-            "# Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).",
             "# new relay messages reach the model after each tool call and with each prompt; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
             "# while workers you started with swarm spawn still run, a stop waits up to 3600 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it"
           ],
@@ -3514,7 +3564,6 @@
             "wrote <root>/proj/.codex/hooks.json",
             "# restart sessions started before this install: harnesses read hooks only at session start",
             "# Codex will skip new or changed swarm hooks until reviewed.",
-            "# Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).",
             "# new relay messages reach the model after each tool call and with each prompt; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
             "# while workers you started with swarm spawn still run, a stop waits up to 600 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it"
           ],
@@ -3553,7 +3602,6 @@
             "wrote <root>/loose/.codex/hooks.json",
             "# restart sessions started before this install: harnesses read hooks only at session start",
             "# Codex will skip new or changed swarm hooks until reviewed.",
-            "# Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).",
             "# new relay messages reach the model after each tool call and with each prompt; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
             "# while workers you started with swarm spawn still run, a stop waits up to 600 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it"
           ],
@@ -3663,7 +3711,6 @@
             "wrote <root>/proj/.codex/hooks.json (backup <root>/proj/.codex/hooks.json.bak-20300102030405)",
             "# restart sessions started before this install: harnesses read hooks only at session start",
             "# Codex will skip new or changed swarm hooks until reviewed.",
-            "# Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).",
             "# new relay messages reach the model after each tool call and with each prompt; a stop names each request not yet answered once, and is held while a require_reply request waits (at most 3 times a session); add --block-stop-on-unread to also hold it while messages are unread",
             "# while workers you started with swarm spawn still run, a stop waits up to 15 s for their next message or handback and hands it to the model, which goes on (on by default, since spawning is explicit; --push-wait 0 turns it off, SCP_PUSH_WAIT=<s> lowers it per session, 0 opts out); spawn itself returns at once without a terminal, so the model never backgrounds it"
           ],
@@ -4683,7 +4730,7 @@
         "manifest": null
       },
       "code": 0,
-      "stdout": "swarm setup: dry run, nothing is written (add --write to apply)\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: merge the swarm hooks into ~/.codex/hooks.json\n      SessionStart: new -> 0:0\n      UserPromptSubmit: new -> 0:0\n      PostToolUse: new -> 0:0\n      Stop: new -> 0:0\n      SubagentStop: new -> 0:0\n      SessionEnd: new -> 0:0\n      Codex will skip new or changed swarm hooks until reviewed.\n      Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).\n\n1 change planned; rerun with --write to apply\n",
+      "stdout": "swarm setup: dry run, nothing is written (add --write to apply)\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: merge the swarm hooks into ~/.codex/hooks.json\n      SessionStart: new -> 0:0\n      UserPromptSubmit: new -> 0:0\n      PostToolUse: new -> 0:0\n      Stop: new -> 0:0\n      SubagentStop: new -> 0:0\n      SessionEnd: new -> 0:0\n      Codex will skip new or changed swarm hooks until reviewed.\n      Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).\nSCP's Codex hooks are not installed.\n\n1 change planned; rerun with --write to apply\n",
       "stderr": "",
       "hooks": null,
       "manifest": null
@@ -4695,7 +4742,7 @@
         "manifest": null
       },
       "code": 0,
-      "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: merge the swarm hooks into ~/.codex/hooks.json\n      SessionStart: new -> 0:0\n      UserPromptSubmit: new -> 0:0\n      PostToolUse: new -> 0:0\n      Stop: new -> 0:0\n      SubagentStop: new -> 0:0\n      SessionEnd: new -> 0:0\n      Codex will skip new or changed swarm hooks until reviewed.\n      Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).\n\ncodex hooks: done\nCodex will skip new or changed swarm hooks until reviewed.\nRun `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).\n\nverify:\n  codex: configured (codex mcp list lists it; codex does not start servers to check them)\n  codex hooks: in place in ~/.codex/hooks.json\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
+      "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: codex (~/codex)\n\ncodex:\n  mcp: up to date in ~/.codex/config.toml\n  hooks: merge the swarm hooks into ~/.codex/hooks.json\n      SessionStart: new -> 0:0\n      UserPromptSubmit: new -> 0:0\n      PostToolUse: new -> 0:0\n      Stop: new -> 0:0\n      SubagentStop: new -> 0:0\n      SessionEnd: new -> 0:0\n      Codex will skip new or changed swarm hooks until reviewed.\n      Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).\n\ncodex hooks: done\nCodex will skip new or changed swarm hooks until reviewed.\n\nverify:\n  codex: configured (codex mcp list lists it; codex does not start servers to check them)\n  codex hooks: in place in ~/.codex/hooks.json\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
       "stderr": "",
       "hooks": "{\n  \"hooks\": {\n    \"SessionStart\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"<root>/swarm hook codex\",\n            \"timeout\": 10,\n            \"async\": true\n          }\n        ]\n      }\n    ],\n    \"UserPromptSubmit\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"<root>/swarm hook codex\",\n            \"timeout\": 10\n          }\n        ]\n      }\n    ],\n    \"PostToolUse\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"<root>/swarm hook codex\",\n            \"timeout\": 10,\n            \"async\": true\n          }\n        ]\n      }\n    ],\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"<root>/swarm hook codex --push-wait 600\",\n            \"timeout\": 630,\n            \"statusMessage\": \"waiting for worker messages (swarm)\"\n          }\n        ]\n      }\n    ],\n    \"SubagentStop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"<root>/swarm hook codex\",\n            \"timeout\": 10,\n            \"async\": true\n          }\n        ]\n      }\n    ],\n    \"SessionEnd\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"<root>/swarm hook codex\",\n            \"timeout\": 2\n          }\n        ]\n      }\n    ]\n  }\n}\n",
       "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"codex\",\n      \"kind\": \"hooks\",\n      \"file\": \"<root>/.codex/hooks.json\"\n    }\n  ]\n}\n"
@@ -4781,6 +4828,228 @@
         "mcp": "<root>/custom/mcp.json",
         "hooks": "<root>/custom/config.toml"
       }
+    }
+  ],
+  "kimiUndo": [
+    {
+      "name": "fresh install",
+      "before": {},
+      "runs": [
+        {
+          "mode": "write",
+          "harness": "kimi",
+          "code": 0,
+          "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: kimi (~/kimi)\n\nkimi:\n  mcp: add scp in ~/.kimi-code/mcp.json\n      mcpServers.scp = {\"command\":\"<root>/swarm\",\"args\":[\"mcp\",\"--harness\",\"kimi\"],\"deferred\":false}\n  hooks: merge the swarm hooks into ~/.kimi-code/config.toml\n\nkimi mcp: done\nkimi hooks: done\n\nverify:\n  kimi: configured in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)\n  kimi hooks: in place in ~/.kimi-code/config.toml\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
+          "stderr": "",
+          "files": {
+            "config.toml": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            "mcp.json": "{\n  \"mcpServers\": {\n    \"scp\": {\n      \"command\": \"<root>/swarm\",\n      \"args\": [\n        \"mcp\",\n        \"--harness\",\n        \"kimi\"\n      ],\n      \"deferred\": false\n    }\n  }\n}\n"
+          },
+          "modes": {
+            "config.toml": 420,
+            "mcp.json": 384
+          },
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"kimi\",\n      \"kind\": \"mcp\",\n      \"file\": \"<root>/.kimi-code/mcp.json\",\n      \"created\": \"file\"\n    },\n    {\n      \"harness\": \"kimi\",\n      \"kind\": \"hooks\",\n      \"file\": \"<root>/.kimi-code/config.toml\",\n      \"created\": \"file\"\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "harness": "kimi",
+          "code": 0,
+          "stdout": "swarm setup --undo: applying\nfound: kimi (~/kimi)\n\nkimi:\n  mcp: remove the file setup created at ~/.kimi-code/mcp.json\n  hooks: remove the file setup created at ~/.kimi-code/config.toml\n\nkimi mcp: done (backup ~/.kimi-code/mcp.json.bak-20300102030405)\nkimi hooks: done (backup ~/.kimi-code/config.toml.bak-20300102030405)\n\nverify:\n  kimi: removed in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
+          "stderr": "",
+          "files": {
+            "config.toml.bak-20300102030405": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            "mcp.json.bak-20300102030405": "{\n  \"mcpServers\": {\n    \"scp\": {\n      \"command\": \"<root>/swarm\",\n      \"args\": [\n        \"mcp\",\n        \"--harness\",\n        \"kimi\"\n      ],\n      \"deferred\": false\n    }\n  }\n}\n"
+          },
+          "modes": {
+            "config.toml.bak-20300102030405": 420,
+            "mcp.json.bak-20300102030405": 384
+          },
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "existing mcp.json",
+      "before": {
+        "mcp.json": "{\"mcpServers\":{}}"
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "harness": "kimi",
+          "code": 0,
+          "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: kimi (~/kimi)\n\nkimi:\n  mcp: add scp in ~/.kimi-code/mcp.json\n      mcpServers.scp = {\"command\":\"<root>/swarm\",\"args\":[\"mcp\",\"--harness\",\"kimi\"],\"deferred\":false}\n  hooks: merge the swarm hooks into ~/.kimi-code/config.toml\n\nkimi mcp: done (backup ~/.kimi-code/mcp.json.bak-20300102030405)\nkimi hooks: done\n\nverify:\n  kimi: configured in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)\n  kimi hooks: in place in ~/.kimi-code/config.toml\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
+          "stderr": "",
+          "files": {
+            "config.toml": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            "mcp.json": "{\n  \"mcpServers\": {\n    \"scp\": {\n      \"command\": \"<root>/swarm\",\n      \"args\": [\n        \"mcp\",\n        \"--harness\",\n        \"kimi\"\n      ],\n      \"deferred\": false\n    }\n  }\n}\n",
+            "mcp.json.bak-20300102030405": "{\"mcpServers\":{}}"
+          },
+          "modes": {
+            "config.toml": 420,
+            "mcp.json": 420,
+            "mcp.json.bak-20300102030405": 420
+          },
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"kimi\",\n      \"kind\": \"mcp\",\n      \"file\": \"<root>/.kimi-code/mcp.json\"\n    },\n    {\n      \"harness\": \"kimi\",\n      \"kind\": \"hooks\",\n      \"file\": \"<root>/.kimi-code/config.toml\",\n      \"created\": \"file\"\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "harness": "kimi",
+          "code": 0,
+          "stdout": "swarm setup --undo: applying\nfound: kimi (~/kimi)\n\nkimi:\n  mcp: remove mcpServers.scp from ~/.kimi-code/mcp.json\n  hooks: remove the file setup created at ~/.kimi-code/config.toml\n\nkimi mcp: done (backup ~/.kimi-code/mcp.json.bak-20300102030405-2)\nkimi hooks: done (backup ~/.kimi-code/config.toml.bak-20300102030405)\n\nverify:\n  kimi: removed in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
+          "stderr": "",
+          "files": {
+            "config.toml.bak-20300102030405": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            "mcp.json": "{\n  \"mcpServers\": {}\n}\n",
+            "mcp.json.bak-20300102030405": "{\"mcpServers\":{}}",
+            "mcp.json.bak-20300102030405-2": "{\n  \"mcpServers\": {\n    \"scp\": {\n      \"command\": \"<root>/swarm\",\n      \"args\": [\n        \"mcp\",\n        \"--harness\",\n        \"kimi\"\n      ],\n      \"deferred\": false\n    }\n  }\n}\n"
+          },
+          "modes": {
+            "config.toml.bak-20300102030405": 420,
+            "mcp.json": 420,
+            "mcp.json.bak-20300102030405": 420,
+            "mcp.json.bak-20300102030405-2": 420
+          },
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "existing config.toml",
+      "before": {
+        "config.toml": ""
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "harness": "kimi",
+          "code": 0,
+          "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: kimi (~/kimi)\n\nkimi:\n  mcp: add scp in ~/.kimi-code/mcp.json\n      mcpServers.scp = {\"command\":\"<root>/swarm\",\"args\":[\"mcp\",\"--harness\",\"kimi\"],\"deferred\":false}\n  hooks: merge the swarm hooks into ~/.kimi-code/config.toml\n\nkimi mcp: done\nkimi hooks: done (backup ~/.kimi-code/config.toml.bak-20300102030405)\n\nverify:\n  kimi: configured in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)\n  kimi hooks: in place in ~/.kimi-code/config.toml\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
+          "stderr": "",
+          "files": {
+            "config.toml": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            "config.toml.bak-20300102030405": "",
+            "mcp.json": "{\n  \"mcpServers\": {\n    \"scp\": {\n      \"command\": \"<root>/swarm\",\n      \"args\": [\n        \"mcp\",\n        \"--harness\",\n        \"kimi\"\n      ],\n      \"deferred\": false\n    }\n  }\n}\n"
+          },
+          "modes": {
+            "config.toml": 420,
+            "config.toml.bak-20300102030405": 420,
+            "mcp.json": 384
+          },
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"kimi\",\n      \"kind\": \"mcp\",\n      \"file\": \"<root>/.kimi-code/mcp.json\",\n      \"created\": \"file\"\n    },\n    {\n      \"harness\": \"kimi\",\n      \"kind\": \"hooks\",\n      \"file\": \"<root>/.kimi-code/config.toml\"\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "harness": "kimi",
+          "code": 0,
+          "stdout": "swarm setup --undo: applying\nfound: kimi (~/kimi)\n\nkimi:\n  mcp: remove the file setup created at ~/.kimi-code/mcp.json\n  hooks: remove the swarm hooks from ~/.kimi-code/config.toml\n\nkimi mcp: done (backup ~/.kimi-code/mcp.json.bak-20300102030405)\nkimi hooks: done (backup ~/.kimi-code/config.toml.bak-20300102030405-2)\n\nverify:\n  kimi: removed in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
+          "stderr": "",
+          "files": {
+            "config.toml": "",
+            "config.toml.bak-20300102030405": "",
+            "config.toml.bak-20300102030405-2": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            "mcp.json.bak-20300102030405": "{\n  \"mcpServers\": {\n    \"scp\": {\n      \"command\": \"<root>/swarm\",\n      \"args\": [\n        \"mcp\",\n        \"--harness\",\n        \"kimi\"\n      ],\n      \"deferred\": false\n    }\n  }\n}\n"
+          },
+          "modes": {
+            "config.toml": 420,
+            "config.toml.bak-20300102030405": 420,
+            "config.toml.bak-20300102030405-2": 420,
+            "mcp.json.bak-20300102030405": 384
+          },
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "edited config.toml",
+      "before": {},
+      "edit": {
+        "file": "config.toml",
+        "from": "",
+        "to": "default_model = \"k\"\n"
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "harness": "kimi",
+          "code": 0,
+          "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: kimi (~/kimi)\n\nkimi:\n  mcp: add scp in ~/.kimi-code/mcp.json\n      mcpServers.scp = {\"command\":\"<root>/swarm\",\"args\":[\"mcp\",\"--harness\",\"kimi\"],\"deferred\":false}\n  hooks: merge the swarm hooks into ~/.kimi-code/config.toml\n\nkimi mcp: done\nkimi hooks: done\n\nverify:\n  kimi: configured in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)\n  kimi hooks: in place in ~/.kimi-code/config.toml\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
+          "stderr": "",
+          "files": {
+            "config.toml": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            "mcp.json": "{\n  \"mcpServers\": {\n    \"scp\": {\n      \"command\": \"<root>/swarm\",\n      \"args\": [\n        \"mcp\",\n        \"--harness\",\n        \"kimi\"\n      ],\n      \"deferred\": false\n    }\n  }\n}\n"
+          },
+          "modes": {
+            "config.toml": 420,
+            "mcp.json": 384
+          },
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"kimi\",\n      \"kind\": \"mcp\",\n      \"file\": \"<root>/.kimi-code/mcp.json\",\n      \"created\": \"file\"\n    },\n    {\n      \"harness\": \"kimi\",\n      \"kind\": \"hooks\",\n      \"file\": \"<root>/.kimi-code/config.toml\",\n      \"created\": \"file\"\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "harness": "kimi",
+          "code": 0,
+          "stdout": "swarm setup --undo: applying\nfound: kimi (~/kimi)\n\nkimi:\n  mcp: remove the file setup created at ~/.kimi-code/mcp.json\n  hooks: remove the swarm hooks from ~/.kimi-code/config.toml\n\nkimi mcp: done (backup ~/.kimi-code/mcp.json.bak-20300102030405)\nkimi hooks: done (backup ~/.kimi-code/config.toml.bak-20300102030405)\n\nverify:\n  kimi: removed in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
+          "stderr": "",
+          "files": {
+            "config.toml": "default_model = \"k\"\n",
+            "config.toml.bak-20300102030405": "default_model = \"k\"\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            "mcp.json.bak-20300102030405": "{\n  \"mcpServers\": {\n    \"scp\": {\n      \"command\": \"<root>/swarm\",\n      \"args\": [\n        \"mcp\",\n        \"--harness\",\n        \"kimi\"\n      ],\n      \"deferred\": false\n    }\n  }\n}\n"
+          },
+          "modes": {
+            "config.toml": 420,
+            "config.toml.bak-20300102030405": 420,
+            "mcp.json.bak-20300102030405": 384
+          },
+          "manifest": null
+        }
+      ]
+    },
+    {
+      "name": "edited mcp.json",
+      "before": {},
+      "edit": {
+        "file": "mcp.json",
+        "from": "{",
+        "to": "{\n  \"keep\": true,"
+      },
+      "runs": [
+        {
+          "mode": "write",
+          "harness": "kimi",
+          "code": 0,
+          "stdout": "swarm setup: applying\nmounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)\nhooks run: ~/swarm for claude and codex, whose desktop apps start them without your PATH; swarm from each harness's PATH for the others (~/swarm here)\nfound: kimi (~/kimi)\n\nkimi:\n  mcp: add scp in ~/.kimi-code/mcp.json\n      mcpServers.scp = {\"command\":\"<root>/swarm\",\"args\":[\"mcp\",\"--harness\",\"kimi\"],\"deferred\":false}\n  hooks: merge the swarm hooks into ~/.kimi-code/config.toml\n\nkimi mcp: done\nkimi hooks: done\n\nverify:\n  kimi: configured in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)\n  kimi hooks: in place in ~/.kimi-code/config.toml\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
+          "stderr": "",
+          "files": {
+            "config.toml": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            "mcp.json": "{\n  \"mcpServers\": {\n    \"scp\": {\n      \"command\": \"<root>/swarm\",\n      \"args\": [\n        \"mcp\",\n        \"--harness\",\n        \"kimi\"\n      ],\n      \"deferred\": false\n    }\n  }\n}\n"
+          },
+          "modes": {
+            "config.toml": 420,
+            "mcp.json": 384
+          },
+          "manifest": "{\n  \"version\": 1,\n  \"added\": [\n    {\n      \"harness\": \"kimi\",\n      \"kind\": \"mcp\",\n      \"file\": \"<root>/.kimi-code/mcp.json\",\n      \"created\": \"file\"\n    },\n    {\n      \"harness\": \"kimi\",\n      \"kind\": \"hooks\",\n      \"file\": \"<root>/.kimi-code/config.toml\",\n      \"created\": \"file\"\n    }\n  ]\n}\n"
+        },
+        {
+          "mode": "undo",
+          "harness": "kimi",
+          "code": 0,
+          "stdout": "swarm setup --undo: applying\nfound: kimi (~/kimi)\n\nkimi:\n  mcp: remove mcpServers.scp from ~/.kimi-code/mcp.json\n  hooks: remove the file setup created at ~/.kimi-code/config.toml\n\nkimi mcp: done (backup ~/.kimi-code/mcp.json.bak-20300102030405)\nkimi hooks: done (backup ~/.kimi-code/config.toml.bak-20300102030405)\n\nverify:\n  kimi: removed in ~/.kimi-code/mcp.json (Kimi has no MCP listing command)\n\nrestart sessions started before setup: harnesses read hooks only at session start\n",
+          "stderr": "",
+          "files": {
+            "config.toml.bak-20300102030405": "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"PostToolUse\"\ncommand = \"swarm hook kimi --no-inject\"\ntimeout = 10\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"swarm hook kimi\"\ntimeout = 10\n\n[[hooks]]\nevent = \"SessionEnd\"\ncommand = \"swarm hook kimi\"\ntimeout = 2\n",
+            "mcp.json": "{\n  \"keep\": true,\n  \"mcpServers\": {}\n}\n",
+            "mcp.json.bak-20300102030405": "{\n  \"keep\": true,\n  \"mcpServers\": {\n    \"scp\": {\n      \"command\": \"<root>/swarm\",\n      \"args\": [\n        \"mcp\",\n        \"--harness\",\n        \"kimi\"\n      ],\n      \"deferred\": false\n    }\n  }\n}\n"
+          },
+          "modes": {
+            "config.toml.bak-20300102030405": 420,
+            "mcp.json": 384,
+            "mcp.json.bak-20300102030405": 384
+          },
+          "manifest": null
+        }
+      ]
     }
   ],
   "mcp": [

@@ -31,6 +31,7 @@ pub struct State {
     pub barrier: Arc<tokio::sync::RwLock<()>>,
     pub journal: Option<Arc<dyn ObjSql>>,
     pub controllers: BTreeMap<String, Option<String>>,
+    pub retained: BTreeMap<String, String>,
     pub remote_parents: BTreeMap<String, String>,
     pub placements: BTreeMap<String, ReviewPlacement>,
     pub retired: BTreeSet<String>,
@@ -555,6 +556,11 @@ impl ReviewHost for Host {
             return Ok(Some(principal.to_owned()));
         }
         Ok(s.controllers.get(principal).cloned().flatten())
+    }
+
+    async fn contribution_controller(&self, principal: &str) -> Res<Option<String>> {
+        let live = self.controller(principal).await?;
+        Ok(live.or_else(|| self.s().retained.get(principal).cloned()))
     }
 
     async fn resolve_home(&self, _caller: &ObjCaller, input: &str) -> Res<Option<String>> {

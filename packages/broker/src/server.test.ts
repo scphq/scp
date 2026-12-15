@@ -89,6 +89,7 @@ describe("broker", () => {
       "judge",
       "holds",
       "topics",
+      "first_tool_call",
       "decisions",
       "objectives",
       "objectives.context",
@@ -2241,6 +2242,27 @@ test("a hint-less hook cannot use a cached macOS start to join a legacy row afte
   const hello = client.hello({ transient: true, claim: { ...claim, process: b, session: b, join_only: true } })
   expect(await code(hello)).toBe("not_found")
   expect(broker.core.processOf(old)).toBe(a)
+})
+
+test.each([false, true])("repair carries only the current tool socket epoch (stale %s)", async (stale) => {
+  const { broker } = await setup()
+  const tool = await RelayClient.connect(broker.socket)
+  cleanups.push(() => tool.close())
+  const claim = { harness: "claude-code", process: `pid:${process.pid}:fixture` }
+  const retired = (await tool.hello({ claim: { ...claim, handle: "tool" } })).endpoint!.id
+  const owner = { transient: true, process: claim.process }
+  if (stale) broker.core.event(retired, { kind: "session_end" }, owner)
+  const report = () => tool.request("first_tool_call", {})
+  expect(await code(report())).toBe(stale ? "unauthorized" : undefined)
+  const identity = { ...claim, handle: "hook", session: "env:subject" }
+  const survivor = broker.core.joinSession(identity, identity.handle).id
+  expect(survivor).not.toBe(retired)
+  if (!stale) broker.core.event(survivor, { kind: "session_end" }, owner)
+  const hook = await RelayClient.connect(broker.socket)
+  cleanups.push(() => hook.close())
+  expect((await hook.hello({ transient: true, claim: identity })).endpoint?.id).toBe(survivor)
+  expect(await tool.request("whoami", {})).toMatchObject({ id: survivor })
+  expect(await code(report())).toBe(stale ? "unauthorized" : undefined)
 })
 
 test("repair discards an observation that changed before binding", async () => {

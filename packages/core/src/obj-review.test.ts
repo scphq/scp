@@ -8,6 +8,8 @@ import { world } from "./objectives.test-helpers"
 import { RelayError } from "./protocol"
 
 type Params = Record<string, unknown>
+const unidentified = "A contributor to this item could not be identified, so it cannot be approved. Open a new item for this work."
+const unidentifiedRequester = "The requester could not be identified, so this request cannot be made."
 const required = { mode: "required", reviewer: "either" } as const
 const none = { mode: "none" } as const
 const url = "https://example.invalid/pr/8"
@@ -658,6 +660,163 @@ test("P16 missing controller and unknown placement fail closed, legacy seed pres
   f.deny(f.owner)
   f.deny(past)
   expect(f.get().review.latest.state).toBe("requested")
+})
+
+test("P16 an unbound requester cannot replace an independent review or add a contributor", () => {
+  const f = fixture(required, "org_write", { agent: "ep_worker" })
+  const requester = f.agent("ep_unbound", null)
+  f.parents.set(f.worker.principal, requester.principal)
+  const round = f.ask(f.peer)
+  const before = f.list()
+  const events = f.emittedSeqs.length
+  expect(() => f.ask(f.root, requester)).toThrow(
+    expect.objectContaining({
+      code: "scope_refused",
+      detail: { reason: "review_ineligible" },
+      message: unidentifiedRequester,
+    }),
+  )
+  expect(f.list()).toEqual(before)
+  expect(f.emittedSeqs).toHaveLength(events)
+  expect(f.db.query("SELECT review_contributors FROM obj_items").get()).toEqual({
+    review_contributors: JSON.stringify([f.admin.principal, f.owner.principal]),
+  })
+  expect(f.decide(round, f.peer).state).toBe("approved")
+  expect(f.decide(f.ask()).state).toBe("approved")
+  expect(f.close().state).toBe("done")
+})
+
+test("P16 a worker with a lost binding blocks its own request, a new assignment blocks the item", () => {
+  const f = fixture(required, "org_write", { agent: "ep_worker" })
+  f.bindings.set(f.worker.principal, null)
+  const refusal = { code: "scope_refused", detail: { reason: "review_ineligible" } }
+  expect(() => f.ask(f.peer, f.worker)).toThrow(expect.objectContaining({ ...refusal, message: unidentifiedRequester }))
+  f.set({ agent: null })
+  f.set({ agent: f.worker.principal })
+  expect(() => f.ask(f.peer)).toThrow(expect.objectContaining({ ...refusal, message: unidentified }))
+  expect(f.list().reviews).toEqual([])
+})
+
+test("P16 an unknown contribution survives release and rebinding with review off", () => {
+  const f = fixture(null)
+  const worker = f.agent("ep_unbound", null)
+  const assigned = f.set({ agent: worker.principal })
+  expect(assigned).not.toHaveProperty("review_contributors")
+  expect(assigned).not.toHaveProperty("review")
+  f.set({ agent: null })
+  f.bindings.set(worker.principal, f.owner.principal)
+  expect(f.close()).toMatchObject({ state: "done", state_category: "completed" })
+  expect(f.get().review).toMatchObject({ mode: "none", latest: null })
+  expect(f.db.query("SELECT review_contributors FROM obj_items").get()).toEqual({
+    review_contributors: JSON.stringify([f.admin.principal, "!unknown-controller"]),
+  })
+  f.set({ state: "todo" })
+  f.change(required)
+  f.deny(f.peer)
+  f.deny(f.root)
+})
+
+test("P16 an unidentifiable creator or new holder blocks even an independent human", () => {
+  const f = fixture()
+  const unbound = f.agent("ep_unbound", null)
+  const created = f.create({ owner: null, agent: null }, unbound)
+  const initial = f.create({ agent: unbound.principal })
+  f.set({ agent: unbound.principal })
+  for (const id of [created.id, initial.id, f.id]) {
+    const row = f.db.query("SELECT review_contributors FROM obj_items WHERE id = ?").get(id) as { review_contributors: string }
+    expect(JSON.parse(row.review_contributors)).toContain("!unknown-controller")
+    expect(() => f.ask(f.peer, f.admin, id)).toThrow(
+      expect.objectContaining({ code: "scope_refused", detail: { reason: "review_ineligible" }, message: unidentified }),
+    )
+  }
+})
+
+test("P16 hand-back by an unidentified requester keeps the release and asks for a reviewer", () => {
+  const f = fixture(required, "org_write", { agent: "ep_worker" })
+  f.change({ ...required, default_reviewer: f.root.principal })
+  f.bindings.set(f.worker.principal, null)
+  const batch = () => f.call("obj_batch", { ops: handback(f), client_id: "return" }, f.worker)
+  const result = batch()
+  const body = "Here is the work\n\nA reviewer must be named."
+  expect(result.results[0].body).toBe(body)
+  expect(f.call("obj_records", { type: "comment", item: f.id }).records[0].body).toBe(body)
+  expect(batch()).toEqual(result)
+  expect(f.get()).toMatchObject({ state: "in_review", agent: null })
+  expect(f.list().reviews).toEqual([])
+  expect(f.decide(f.ask()).state).toBe("approved")
+})
+
+test("P16 hand-back keeps the release and explains why no reviewer qualifies", () => {
+  const f = fixture()
+  f.change({ ...required, default_reviewer: f.root.principal })
+  f.set({ agent: f.agent("ep_unbound", null).principal })
+  f.set({ agent: f.worker.principal })
+  const batch = () => f.call("obj_batch", { ops: handback(f), client_id: "return" }, f.worker)
+  const result = batch()
+  expect(result.results[0].body).toBe(`Here is the work\n\n${unidentified}`)
+  expect(batch()).toEqual(result)
+  expect(f.get()).toMatchObject({ state: "in_review", agent: null })
+  expect(f.list().reviews).toEqual([])
+})
+
+test("P16 binding loss preserves an unused approval through reconciliation and Done", () => {
+  const f = fixture(required, "org_write", { agent: "ep_worker" })
+  const approved = f.decide(f.ask(f.peer), f.peer)
+  f.bindings.set(f.worker.principal, null)
+  f.obj.controllerChanged(f.worker.principal)
+  f.identityChanged()
+  expect(f.list().reviews).toEqual([approved])
+  expect(f.db.query("SELECT review_contributors FROM obj_items").get()).toEqual({
+    review_contributors: JSON.stringify([f.admin.principal, f.owner.principal]),
+  })
+  expect(f.close().state).toBe("done")
+})
+
+test("P16 a new proven binding excludes both controllers but leaves an independent human eligible", () => {
+  const f = fixture(required, "org_write", { agent: "ep_worker" })
+  for (const controller of [null, f.peer.principal]) {
+    f.bindings.set(f.worker.principal, controller)
+    f.obj.controllerChanged(f.worker.principal)
+  }
+  for (const reviewer of [f.owner, f.peer]) expect(() => f.ask(reviewer)).toThrow("Reviewer is ineligible")
+  const fourth = f.human("mb_fourth")
+  expect(f.decide(f.ask(fourth), fourth).state).toBe("approved")
+})
+
+for (const state of ["requested", "approved", "used"]) {
+  test(`P16 an older ${state} round survives restart with an unbound worker`, () => {
+    const f = fixture(required, "org_write", { agent: "ep_worker" })
+    const round = f.ask(f.peer)
+    if (state !== "requested") f.decide(round, f.peer)
+    if (state === "used") f.close()
+    const before = f.list()
+    f.bindings.set(f.worker.principal, null)
+    const prior = JSON.stringify([f.admin.principal, f.owner.principal])
+    f.db.query("UPDATE obj_items SET review_contributors = ?").run(prior)
+    const obj = f.reopen()
+    const call = (method: string, p: Params = {}, as = f.admin) => obj.call(as, method, { item: f.id, ...p })
+    expect(call("obj_reviews")).toEqual(before)
+    expect(f.db.query("SELECT review_contributors FROM obj_items").get()).toEqual({ review_contributors: prior })
+    if (state === "requested") call("obj_review_decide", { review: round.id, decision: "approved" }, f.peer)
+    if (state !== "used") expect(call("obj_update", { set: { state: "done" } })).toMatchObject({ state: "done" })
+    expect(f.db.query("SELECT summary FROM obj_events WHERE summary = 'Independent review dismissed'").all()).toHaveLength(0)
+  })
+}
+
+test("P16 missing former contributors neither dismiss a round nor block the next request", () => {
+  for (const slot of ["creator", "requested_by", "last_agent"]) {
+    const f = fixture()
+    const former = f.agent("ep_former", f.peer)
+    const round = f.ask(f.peer)
+    const table = slot === "requested_by" ? "obj_reviews" : "obj_items"
+    f.db.query(`UPDATE ${table} SET ${slot} = ?`).run(former.principal)
+    for (const controller of [f.peer.principal, null]) {
+      f.bindings.set(former.principal, controller)
+      f.identityChanged()
+      expect(f.list().reviews).toMatchObject([{ id: round.id, state: "requested" }])
+    }
+    expect(f.ask(f.peer).state).toBe("requested")
+  }
 })
 
 test("E2 replacement, send-back, pinned approval, use, paging and exact retries", () => {

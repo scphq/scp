@@ -27,7 +27,7 @@ usage:
                                                  unread counts; --activity adds the latest activity, --all counts offline agents
   swarm status <id>                        a message you sent, a line per recipient: read at HH:MM:SS, delivered at
                                                  HH:MM:SS (a background hook handed it over; it reaches the model with its next
-                                                 request), shown by a hook at HH:MM:SS (in its context, not yet marked read), or unread
+                                                 request), shown by a hook at HH:MM:SS, or not shown yet with the message's age
   swarm watch                              a live tail of the fleet: presence, messages, status, activity
   swarm set-status <state> [note]          your status line: working, waiting, blocked or done
   swarm set-title <text>                   what you work on, shown in list, peers and whoami ("" clears it)

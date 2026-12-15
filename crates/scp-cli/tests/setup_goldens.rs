@@ -353,6 +353,15 @@ fn fixture_bytes(value: &Value, home: &str) -> Option<Vec<u8>> {
     }
 }
 
+fn setup_env(home: &str) -> Env {
+    Env::from([
+        ("HOME".to_owned(), home.to_owned()),
+        ("PATH".to_owned(), home.to_owned()),
+        ("SCP_NATIVE".to_owned(), "0".to_owned()),
+        ("SCP_ENGINE".to_owned(), "ts".to_owned()),
+    ])
+}
+
 fn executable(home: &str, name: &str, script: &str) {
     let path = Path::new(home).join(name);
     std::fs::write(&path, script).unwrap();
@@ -410,6 +419,57 @@ fn setup_command(
     assert_eq!(case["stderr"], stderr.into_inner(), "{name} {mode}");
 }
 
+#[test]
+fn codex_trust_matches_on_write_plan_up_and_no_op_write() {
+    let g = goldens();
+    let now_s = g["now"].as_i64().unwrap() / 1000;
+    for (name, enabled) in [("codexTrust", false), ("codexTrustEnabled", true)] {
+        codex_trust_runs(name, enabled, now_s, g[name].as_array().unwrap());
+    }
+}
+
+fn codex_trust_runs(name: &str, enabled: bool, now_s: i64, cases: &[Value]) {
+    let root = scratch();
+    let home = root.to_str().unwrap();
+    let env = setup_env(home);
+    executable(home, "swarm", "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
+    executable(home, "codex", include_str!("fixtures/codex-trust.sh"));
+    std::fs::create_dir(root.join(".codex")).unwrap();
+    std::fs::write(
+        mcp_file("codex", &env),
+        format!(
+            "[features]\nhooks = {enabled}\n[mcp_servers.scp]\ncommand = \"{home}/swarm\"\n\
+             args = [\"mcp\", \"--harness\", \"codex\"]\n"
+        ),
+    )
+    .unwrap();
+    for case in cases {
+        let mode = if case["mode"] == "unsupported" {
+            "unsupported\n"
+        } else {
+            "setup\n"
+        };
+        std::fs::write(root.join("mode"), mode).unwrap();
+        let options = SetupOptions {
+            harness: Some("codex".into()),
+            write: case["mode"] != "plan",
+            from_up: case["mode"] == "up",
+            ..SetupOptions::default()
+        };
+        let calls = || std::fs::read_to_string(root.join("calls")).unwrap_or_default();
+        let before = calls();
+        setup_command(&env, home, now_s, name, case, options);
+        if case["mode"] == "plan" {
+            assert_eq!(calls(), before);
+        } else if !enabled || case["mode"] == "up" {
+            assert_eq!(calls(), format!("{before}mcp list\n"));
+        } else {
+            assert_eq!(calls(), format!("{before}mcp list\napp-server\n"));
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn agy_run(env: &Env, home: &str, now_s: i64, name: &Value, case: &Value) {
     let mode = match case["mode"].as_str().unwrap() {
         "write" => AgyRules::Write,
@@ -456,12 +516,7 @@ fn agy_setup_plans_settings_and_manifests_match() {
     for spec in g["agySetup"].as_array().unwrap() {
         let root = scratch();
         let home = root.to_str().unwrap();
-        let env = Env::from([
-            ("HOME".to_owned(), home.to_owned()),
-            ("PATH".to_owned(), home.to_owned()),
-            ("SCP_NATIVE".to_owned(), "0".to_owned()),
-            ("SCP_ENGINE".to_owned(), "ts".to_owned()),
-        ]);
+        let env = setup_env(home);
         let paths = [
             ("settings", agy_settings_file(&env)),
             ("manifest", manifest_file(&env)),
@@ -518,18 +573,10 @@ fn codex_setup_plans_hooks_and_manifests_match() {
     for case in g["codexSetup"].as_array().unwrap() {
         let root = scratch();
         let home = root.to_str().unwrap();
-        let env = Env::from([
-            ("HOME".to_owned(), home.to_owned()),
-            ("PATH".to_owned(), home.to_owned()),
-            ("SCP_NATIVE".to_owned(), "0".to_owned()),
-            ("SCP_ENGINE".to_owned(), "ts".to_owned()),
-        ]);
+        let env = setup_env(home);
         executable(home, "swarm", "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
-        executable(
-            home,
-            "codex",
-            "#!/bin/sh\necho \"scp $HOME/swarm mcp --harness codex\"\n",
-        );
+        executable(home, "codex", include_str!("fixtures/codex-trust.sh"));
+        std::fs::write(root.join("mode"), "trusted-setup\n").unwrap();
         let mcp = mcp_file("codex", &env);
         std::fs::create_dir_all(Path::new(&mcp).parent().unwrap()).unwrap();
         std::fs::write(
@@ -757,6 +804,66 @@ fn kimi_setup_matches_with_and_without_its_home() {
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(skip.as_deref(), case["skip"].as_str(), "{case}");
         assert_eq!(targets, case["targets"], "{case}");
+    }
+}
+
+#[test]
+fn kimi_setup_write_and_undo_match() {
+    let g = goldens();
+    let now_s = g["now"].as_i64().unwrap() / 1000;
+    for spec in g["kimiUndo"].as_array().unwrap() {
+        let name = spec["name"].as_str().unwrap();
+        let root = scratch();
+        let home = root.to_str().unwrap();
+        let env = setup_env(home);
+        let dir = root.join(".kimi-code");
+        let manifest = manifest_file(&env);
+        std::fs::create_dir(&dir).unwrap();
+        executable(home, "swarm", "#!/bin/sh\necho 'swarm mcp swarm hook'\n");
+        executable(home, "kimi", "#!/bin/sh\n");
+        for (file, text) in spec["before"].as_object().unwrap() {
+            let path = dir.join(file);
+            std::fs::write(&path, text.as_str().unwrap()).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        for case in spec["runs"].as_array().unwrap() {
+            let mode = &case["mode"];
+            let edit = &spec["edit"];
+            if mode == "undo" && !edit.is_null() {
+                let file = dir.join(edit["file"].as_str().unwrap());
+                let text = std::fs::read_to_string(&file).unwrap();
+                let from = edit["from"].as_str().unwrap();
+                let to = edit["to"].as_str().unwrap();
+                std::fs::write(file, text.replacen(from, to, 1)).unwrap();
+            }
+            let options = SetupOptions {
+                harness: case["harness"].as_str().map(str::to_owned),
+                write: mode != "plan",
+                undo: mode == "undo",
+                from_up: mode == "up",
+                ..SetupOptions::default()
+            };
+            setup_command(&env, home, now_s, name, case, options);
+            let mut snap = snapshot(&dir);
+            for text in snap.files.values_mut() {
+                *text = text.replace(home, "<root>");
+            }
+            assert_eq!(
+                serde_json::json!(snap.files),
+                case["files"],
+                "{name} {mode}"
+            );
+            assert_eq!(
+                serde_json::json!(snap.modes),
+                case["modes"],
+                "{name} {mode}"
+            );
+            let got = Path::new(&manifest)
+                .exists()
+                .then(|| std::fs::read(&manifest).unwrap());
+            assert_eq!(got, fixture_bytes(&case["manifest"], home), "{name} {mode}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

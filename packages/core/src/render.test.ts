@@ -199,6 +199,15 @@ describe("steer keys", () => {
 })
 
 describe("reachLines", () => {
+  test("prompt delivery is late, with a running fallback for clients that only read the original fields", () => {
+    const delivery = { address: "local/w", offline: false, state: "running", reach: "prompt" } as const
+    const lines = ["local/w: stored for its next prompt"]
+    expect(reachLines([delivery])).toEqual(lines)
+    expect(reachLines([{ ...delivery, idle: true, wake: "channels" }], true)).toEqual(lines)
+    const { address, offline, state } = delivery
+    expect(reachLines([{ address, offline, state }])).toEqual(["local/w: delivered; it sees this at its next tool call or when its turn ends"])
+  })
+
   test("a line per recipient by its state, one without a state as before, only the late ones on request, none from a broker that names no state", () => {
     const d = (address: string, state?: "running" | "ended" | "offline" | "starting") => ({ address, offline: false, ...(state ? { state } : {}) })
     const all = [d("local/run", "running"), d("local/end", "ended"), d("local/gone", "offline"), d("local/new", "starting"), d("local/")]
@@ -238,6 +247,12 @@ describe("presenceText and wakeText", () => {
 })
 
 describe("receiptLines", () => {
+  test("unshown deliveries report the message age, including the first second", () => {
+    const recipients = [{ address: "local/w", read_at: null, shown_at: null }]
+    expect(receiptLines({ recipients, age_s: 0 })).toEqual(["local/w: not shown yet (sent 0s ago)"])
+    expect(receiptLines({ recipients, age_s: 75 })).toEqual(["local/w: not shown yet (sent 75s ago)"])
+  })
+
   test("a line per recipient: read at its ack, else shown by a hook at its injection, else unread, in local HH:MM:SS", () => {
     const at = new Date(2026, 9, 18, 9, 5, 7).toISOString()
     const later = new Date(2026, 9, 18, 14, 30, 0).toISOString()

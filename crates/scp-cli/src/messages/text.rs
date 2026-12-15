@@ -136,6 +136,22 @@ mod tests {
     }
 
     #[test]
+    fn a_send_stored_for_the_next_prompt_keeps_the_status_hint() {
+        let sent = json!({
+            "id": "msg_0abcdef",
+            "deliveries": [{"address": "local/a", "state": "running", "reach": "prompt", "idle": true}]
+        });
+        assert_eq!(
+            sent_lines(&sent),
+            [
+                "sent msg_0abcdef to local/a",
+                "  local/a: stored for its next prompt",
+                "  swarm status abcdef shows when it is read"
+            ]
+        );
+    }
+
+    #[test]
     fn a_message_header_names_its_sender_and_ids() {
         let message = json!({
             "seq": 3,

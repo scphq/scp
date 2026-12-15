@@ -143,6 +143,10 @@ pub trait ReviewHost: Send + Sync {
     async fn pin(&self) -> super::Res<Box<dyn ReviewPin>>;
     fn identity_revision(&self) -> super::Res<u64>;
     async fn controller(&self, principal: &str) -> super::Res<Option<String>>;
+    /// Includes retained proof for contributor history only.
+    async fn contribution_controller(&self, principal: &str) -> super::Res<Option<String>> {
+        self.controller(principal).await
+    }
     async fn resolve_home(&self, caller: &ObjCaller, input: &str) -> super::Res<Option<String>>;
     async fn principal_facts(&self, id: &str) -> super::Res<Option<ReviewPrincipal>>;
     async fn placement(&self, endpoint: &str) -> super::Res<ReviewPlacement>;

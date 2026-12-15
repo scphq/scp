@@ -2,6 +2,7 @@
 //! files setup brings up to date.
 
 use super::codex_hooks::{self, Snapshot};
+use super::codex_trust::{Mode, hooks_disabled, installed_lines};
 use super::files::{read_bytes, read_text};
 use super::hook_cmd::{
     AGY_HOOK_SET, AGY_UNVERIFIED, BLOCK_STOP, HookLaunch, HookOptions, PUSH_WAIT,
@@ -483,6 +484,17 @@ pub fn install_hooks(
     now_s: i64,
     out: &mut dyn FnMut(String),
 ) -> Result<(), Fail> {
+    apply_hooks(options, env, cwd, now_s, out).map(|_| ())
+}
+
+/// Returns whether the plan showed the Codex review action.
+fn apply_hooks(
+    options: &InstallOptions,
+    env: &Env,
+    cwd: &str,
+    now_s: i64,
+    out: &mut dyn FnMut(String),
+) -> Result<bool, Fail> {
     if env.get("SCP_TRANSPORT").map(String::as_str) == Some("cloud") {
         return Err(usage(format!(
             "relay hooks report to the local broker, and SCP_TRANSPORT=cloud bypasses it; link the broker instead ({CLI_NAME} cloud enable) and install the hooks without it"
@@ -531,7 +543,12 @@ pub fn install_hooks(
             let entries = hook_entries(harness, &hook_options);
             let preview = || -> Result<_, HookError> {
                 let snapshot = Snapshot::read(write_target(&target)?)?;
-                let report = codex_hooks::merge(snapshot.original.as_deref(), &entries, &[])?;
+                let mut report = codex_hooks::merge(snapshot.original.as_deref(), &entries, &[])?;
+                if !report.review.is_empty()
+                    && hooks_disabled(&hooks_target(harness, "user", env, cwd))
+                {
+                    report.review.clear();
+                }
                 Ok((snapshot, report))
             };
             match preview() {
@@ -680,17 +697,17 @@ pub fn install_hooks(
                 "# restart sessions started before this install: harnesses read hooks only at session start".into(),
             );
         }
-        if let Some((_, report)) = &codex {
-            for line in &report.review {
-                out(format!("# {line}"));
-            }
+        if let Some((_, report)) = &codex
+            && let Some(warning) = report.review.first()
+        {
+            out(format!("# {warning}"));
         }
     }
     let wait = options.push_wait.map_or(PUSH_WAIT_DEFAULT_S, |w| w as u32);
     for line in injection_notes(harness, scope, &target, options.block_stop, wait) {
         out(format!("# {line}"));
     }
-    Ok(())
+    Ok(codex.is_some_and(|(_, report)| !report.review.is_empty()))
 }
 
 /// how new relay messages reach each harness, and what it lacks
@@ -792,9 +809,22 @@ pub fn hooks(call: &Call) -> Done {
         block_stop: parsed.on("block-stop-on-unread"),
         push_wait,
     };
-    install_hooks(&options, call.env, &safe_cwd(), now_s(), &mut |line| {
-        out(&line)
-    })?;
+    let cwd = safe_cwd();
+    let review_shown = apply_hooks(&options, call.env, &cwd, now_s(), &mut |line| out(&line))?;
+    if options.harness.as_deref() == Some("codex") && options.scope.as_deref() == Some("user") {
+        let mode = if options.write {
+            Mode::Write
+        } else {
+            Mode::Warning
+        };
+        for line in installed_lines(call.env, &cwd, mode, review_shown) {
+            if options.write {
+                out(&line);
+            } else {
+                out(&format!("# {line}"));
+            }
+        }
+    }
     Ok(0)
 }
 

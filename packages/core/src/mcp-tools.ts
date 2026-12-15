@@ -96,7 +96,7 @@ export const TOOLS = [
   {
     name: "relay_status",
     description:
-      "Whether the recipients of a message you sent read it: per recipient read at, delivered at (a background hook handed it over; it reaches the model with its next request), shown by a hook at, or unread. By the message's id, its short id or last (the newest you sent).",
+      "Check a message you sent by id, short id or last (the newest you sent). For each recipient, shows when it was read, delivered by a background hook for the model's next request, or shown by a hook. If it has not been shown yet, shows how long ago you sent it.",
     inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"], additionalProperties: false },
   },
   {
@@ -469,7 +469,12 @@ export function sentContent(result: SendResult): Record<string, unknown> {
   return {
     id: result.id,
     thread: result.thread,
-    recipients: result.deliveries.map((d) => ({ address: d.address, ...(d.state ? { state: d.state } : {}), ...(d.wake ? { wake: d.wake } : {}) })),
+    recipients: result.deliveries.map((d) => ({
+      address: d.address,
+      ...(d.state ? { state: d.state } : {}),
+      ...(d.reach ? { reach: d.reach } : {}),
+      ...(d.wake ? { wake: d.wake } : {}),
+    })),
   }
 }
 
@@ -594,6 +599,11 @@ export function delivered(messages: Envelope[]): string {
     message.shown_at ? `(a hook already showed you this at ${clock(message.shown_at)}; that copy may reach you after this call)\n` : ""
   return [PREAMBLE, ...messages.map((message) => `${shown(message)}${wrapMessage(message)}`)].join("\n\n")
 }
+
+export function hookNoteText(e: Pick<EndpointView, "hook_note">): string {
+  return e.hook_note === "no_hook_reported" ? `no ${CLI_NAME} hook reported` : ""
+}
+
 export function listLine(e: EndpointView, me?: EndpointView | null, home?: string): string {
   const cwd = e.cwd && home && (e.cwd === home || e.cwd.startsWith(`${home}/`)) ? `~${e.cwd.slice(home.length)}` : e.cwd
   const status = e.status ? statusLine(e.status) : ""
@@ -608,6 +618,7 @@ export function listLine(e: EndpointView, me?: EndpointView | null, home?: strin
     e.runner?.attach ? `attach: ${e.runner.attach}` : "",
     e.peekable ? "peekable" : "",
     e.historic ? "historic" : "",
+    hookNoteText(e),
   ]
     .filter(Boolean)
     .join("  ")

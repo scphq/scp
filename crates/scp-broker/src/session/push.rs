@@ -12,8 +12,9 @@ use crate::bridge::LocalDelivery;
 use crate::claims::{hash, valid_token};
 use crate::core::{Core, SharedCore, integer, now_ms, text};
 use crate::proto::RpcError;
+use crate::reports::RESET_REPORTS;
 use crate::scrub::{after_cut_key, redact_secrets, strip_control};
-use crate::state::{ConnectionId, Mode};
+use crate::state::{ConnectionId, MailWait, Mode};
 use crate::store::{Row, SqlValue};
 use crate::views::{address, not_found, presence};
 
@@ -260,7 +261,7 @@ async fn wait_unlocked(
         .clone()
         .ok_or_else(|| RpcError::new(ErrorCode::Unauthorized, "call hello first"))?;
     let closed = connection.closed.clone();
-    let waiter = guard.state.waiter(&endpoint);
+    let (waiter, _poll) = guard.state.mail_waiter(&endpoint, conn, MailWait::Stop);
     let notified = waiter.notified();
     let disconnected = closed.notified();
     tokio::pin!(notified, disconnected);
@@ -291,15 +292,32 @@ struct Exit<'a> {
     stderr: &'a str,
 }
 
+struct PushPage {
+    shown: Vec<Row>,
+    envelopes: Vec<Value>,
+    offered: Vec<i64>,
+    more: i64,
+    others: usize,
+}
+
+enum Workers {
+    Foreground,
+    Background,
+    Preview,
+}
+
 impl Core {
-    pub(crate) async fn live_workers(
-        &self,
-        me: &Row,
-        now: i64,
-        no_push: bool,
-    ) -> Result<LiveWorkers, RpcError> {
+    pub(super) async fn live_workers(&self, me: &Row, now: i64) -> Result<LiveWorkers, RpcError> {
+        self.workers(me, now, Workers::Foreground).await
+    }
+
+    async fn workers(&self, me: &Row, now: i64, mode: Workers) -> Result<LiveWorkers, RpcError> {
         let id = text(me, "id").unwrap_or("");
-        let pushes = if no_push { "NOT NULL" } else { "NULL" };
+        let pushes = if matches!(mode, Workers::Background) {
+            "NOT NULL"
+        } else {
+            "NULL"
+        };
         let grants = self.store.all(&format!("SELECT token_hash, used_by, bound_process, pushed_at, handback, name FROM grants WHERE issuer = ? AND spawn = 1 AND no_push IS {pushes} AND revoked_at IS NULL AND created_at >= ? AND (used_by IS NOT NULL OR expires_at > ?) ORDER BY created_at"), &[sv(id), SqlValue::Int(integer(me, "spawned_at").unwrap_or(0)), SqlValue::Int(now)]).await?;
         let mut out = LiveWorkers::default();
         let gap = self.cap("pushGapS", 30) * 1000;
@@ -314,6 +332,9 @@ impl Core {
                 if let Some(pid) = pid
                     && !self.procs.alive(&format!("pid:{pid}")).await
                 {
+                    if matches!(mode, Workers::Preview) {
+                        continue;
+                    }
                     self.store.all("UPDATE grants SET revoked_at = ? WHERE token_hash = ? AND revoked_at IS NULL AND used_by IS NULL", &[SqlValue::Int(now), sv(text(&grant, "token_hash").unwrap_or(""))]).await?;
                 } else if pid.is_none() || running(bound).await {
                     out.unjoined
@@ -463,8 +484,12 @@ impl Core {
         if !self.holds(&me, hook).await? {
             return Ok(false);
         }
-        let counted = !self.store.all("UPDATE endpoints SET pushes = COALESCE(pushes, 0) + 1 WHERE id = ? AND COALESCE(pushes, 0) < ? RETURNING id", &[sv(endpoint), SqlValue::Int(self.cap("pushes", 20))]).await?.is_empty();
         let now = now_ms();
+        let turn = hook
+            .transient
+            .then_some(now)
+            .map_or(SqlValue::Null, SqlValue::Int);
+        let counted = !self.store.all("UPDATE endpoints SET pushes = COALESCE(pushes, 0) + 1, hook_turn = COALESCE(?, hook_turn) WHERE id = ? AND COALESCE(pushes, 0) < ? RETURNING id", &[turn, sv(endpoint), SqlValue::Int(self.cap("pushes", 20))]).await?.is_empty();
         let seqs = match read {
             Some(read) => seq_list(Some(read), self.cap("inboxPage", 100)).unwrap_or_default(),
             None => Vec::new(),
@@ -491,8 +516,8 @@ impl Core {
                 json!({"messages":[],"offered":[],"hold":null,"more":0,"workers":[],"starting":0,"others":0,"pushes_left":0}),
             );
         }
-        let live = self.live_workers(&me, now, false).await?;
-        let quiet = self.live_workers(&me, now, true).await?;
+        let live = self.live_workers(&me, now).await?;
+        let quiet = self.workers(&me, now, Workers::Background).await?;
         let mut background: Vec<String> = quiet.workers.iter().map(address).collect();
         background.extend(
             quiet
@@ -501,39 +526,14 @@ impl Core {
                 .filter(|name| !name.is_empty())
                 .map(|name| format!("local/{name}")),
         );
-        let left = self.pushes_left(&me);
-        let (clause, args) = self.worker_messages(&me, now, true, &live.paced).await?;
-        let (rows, waiting) = if left > 0 {
-            let mut page = args.clone();
-            page.push(SqlValue::Int(self.cap("inboxPage", 100)));
-            let rows = self
-                .store
-                .all(
-                    &format!("SELECT m.*, d.seq AS seq {clause} ORDER BY d.seq LIMIT ?"),
-                    &page,
-                )
-                .await?;
-            let waiting = self
-                .count(&format!("SELECT COUNT(*) AS n {clause}"), &args)
-                .await?;
-            (rows, waiting)
-        } else {
-            (Vec::new(), 0)
-        };
+        let PushPage {
+            shown,
+            envelopes,
+            offered,
+            more,
+            others,
+        } = self.push_page(&me, now, &live.paced).await?;
         let unread = self.count("SELECT COUNT(*) AS n FROM deliveries d WHERE d.endpoint = ? AND d.acked_at IS NULL AND d.expires_at > ?", &[sv(endpoint), SqlValue::Int(now)]).await?;
-        let push_bytes = self.cap("pushBytes", 20480);
-        let (mut shown, mut envelopes, mut offered) =
-            self.budget(&rows, endpoint, push_bytes, None).await?;
-        let shown_workers = shown.len() as i64;
-        let used: i64 = envelopes.iter().map(|e| wrap_message(e).len() as i64).sum();
-        let (others, other_envelopes) = if rows.is_empty() {
-            (Vec::new(), Vec::new())
-        } else {
-            self.push_others(&me, now, push_bytes - used).await?
-        };
-        offered.extend(others.iter().filter_map(|row| integer(row, "seq")));
-        shown.extend(others.iter().cloned());
-        envelopes.extend(other_envelopes);
         let hold = if peek {
             None
         } else {
@@ -544,16 +544,16 @@ impl Core {
         }
         let from_workers = self.worker_unread(&me, now, false).await?;
         let mut out = json!({
-            "messages": envelopes, "offered": offered, "hold": hold, "more": waiting - shown_workers,
+            "messages": envelopes, "offered": offered, "hold": hold, "more": more,
             "workers": live.workers.iter().map(address).collect::<Vec<_>>(), "starting": live.starting,
-            "others": unread - from_workers - others.len() as i64, "pushes_left": left,
+            "others": unread - from_workers - others as i64, "pushes_left": self.pushes_left(&me),
         });
         let object = out.as_object_mut().ok_or_else(RpcError::internal)?;
         if !background.is_empty() {
             object.insert("background".into(), json!(background));
         }
-        if !others.is_empty() {
-            object.insert("others_shown".into(), json!(others.len()));
+        if others > 0 {
+            object.insert("others_shown".into(), json!(others));
         }
         if let Some(mark) = params.get("prompts").and_then(Value::as_f64)
             && mark != integer(&me, "prompts").unwrap_or(0) as f64
@@ -567,6 +567,88 @@ impl Core {
             object.insert("brief".into(), json!(true));
         }
         Ok(out)
+    }
+
+    async fn push_rows(&self, clause: &str, args: &[SqlValue]) -> Result<Vec<Row>, RpcError> {
+        let mut page = args.to_vec();
+        page.push(SqlValue::Int(self.cap("inboxPage", 100)));
+        self.store
+            .all(
+                &format!("SELECT m.*, d.seq AS seq {clause} ORDER BY d.seq LIMIT ?"),
+                &page,
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn stop_shows(&self, me: &Row, seq: i64, now: i64) -> Result<bool, RpcError> {
+        if self.pushes_left(me) == 0 {
+            return Ok(false);
+        }
+        let endpoint = text(me, "id").ok_or_else(RpcError::internal)?;
+        let live = self.workers(me, now, Workers::Preview).await?;
+        let (clause, args) = self.worker_messages(me, now, true, &live.paced).await?;
+        let rows = self.push_rows(&clause, &args).await?;
+        if rows.is_empty() && live.workers.is_empty() && live.starting == 0 {
+            return Ok(false);
+        }
+        let bytes = self.cap("pushBytes", 20480);
+        let (shown, envelopes, _) = self.budget(&rows, endpoint, bytes, None).await?;
+        if shown.iter().any(|r| integer(r, "seq") == Some(seq)) {
+            return Ok(true);
+        }
+
+        // Other mail is newest first and excludes even paced workers.
+        let (clause, mut args) = if live.paced.is_empty() {
+            (clause, args)
+        } else {
+            self.worker_messages(me, now, true, &[]).await?
+        };
+        args.insert(0, SqlValue::Int(seq));
+        let query = format!(
+            "SELECT msg.*, sent.seq AS seq FROM deliveries sent JOIN messages msg ON msg.id = sent.message_id
+             WHERE sent.seq = ? AND NOT EXISTS (SELECT 1 {clause} AND d.seq = sent.seq)"
+        );
+        let Some(other) = self.store.all(&query, &args).await?.into_iter().next() else {
+            return Ok(false);
+        };
+        let used: i64 = envelopes.iter().map(|e| wrap_message(e).len() as i64).sum();
+        let envelope = self.message_envelope(&other, endpoint).await?;
+        Ok(wrap_message(&envelope).len() as i64 <= bytes - used)
+    }
+
+    async fn push_page(&self, me: &Row, now: i64, paced: &[String]) -> Result<PushPage, RpcError> {
+        let endpoint = text(me, "id").ok_or_else(RpcError::internal)?;
+        let (clause, args) = self.worker_messages(me, now, true, paced).await?;
+        let (rows, waiting) = if self.pushes_left(me) > 0 {
+            let rows = self.push_rows(&clause, &args).await?;
+            let waiting = self
+                .count(&format!("SELECT COUNT(*) AS n {clause}"), &args)
+                .await?;
+            (rows, waiting)
+        } else {
+            (Vec::new(), 0)
+        };
+        let push_bytes = self.cap("pushBytes", 20480);
+        let (mut shown, mut envelopes, mut offered) =
+            self.budget(&rows, endpoint, push_bytes, None).await?;
+        let shown_workers = shown.len() as i64;
+        let used: i64 = envelopes.iter().map(|e| wrap_message(e).len() as i64).sum();
+        let (others, other_envelopes) = if rows.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            self.push_others(me, now, push_bytes - used).await?
+        };
+        offered.extend(others.iter().filter_map(|row| integer(row, "seq")));
+        shown.extend(others.iter().cloned());
+        envelopes.extend(other_envelopes);
+        Ok(PushPage {
+            shown,
+            envelopes,
+            offered,
+            more: waiting - shown_workers,
+            others: others.len(),
+        })
     }
 
     /// the method checks dispatch runs for stop_wait
@@ -1240,7 +1322,7 @@ impl Core {
             .collect::<Vec<_>>()
             .join("; ");
             let note = utf16_cut(&note, self.cap("noteChars", 280) as usize);
-            self.store.all("UPDATE endpoints SET status_state = 'done', status_note = ?, hook_seen = NULL, hook_ended = ?, session = CASE WHEN connections = 0 THEN NULL ELSE session END, wake = CASE WHEN wakers = 0 AND NOT COALESCE(wake IN ('codex-queue'), 0) THEN NULL ELSE wake END WHERE id = ?", &[sv(note), SqlValue::Int(now), sv(&spender_id)]).await?;
+            self.store.all(&format!("UPDATE endpoints SET {RESET_REPORTS}, status_state = 'done', status_note = ?, hook_seen = NULL, hook_ended = ?, session = CASE WHEN connections = 0 THEN NULL ELSE session END, wake = CASE WHEN wakers = 0 AND NOT COALESCE(wake IN ('codex-queue'), 0) THEN NULL ELSE wake END WHERE id = ?"), &[sv(note), SqlValue::Int(now), sv(&spender_id)]).await?;
             let created = integer(&grant, "created_at").unwrap_or(0);
             let mut exits: Vec<i64> = exit_times
                 .iter()

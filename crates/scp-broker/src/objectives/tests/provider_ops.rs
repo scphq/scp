@@ -2490,7 +2490,7 @@ async fn an_ordinary_send_keeps_its_statement_count_without_objectives_asks() {
             .any(|sql| sql.contains("endpoints_touched"));
         assert_eq!(
             statements.len(),
-            if tracked { 14 } else { 16 },
+            if tracked { 15 } else { 17 },
             "{statements:?}"
         );
         assert!(!statements.iter().any(|sql| sql.contains("obj_host_")));

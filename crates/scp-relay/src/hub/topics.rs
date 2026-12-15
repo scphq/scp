@@ -31,6 +31,7 @@ pub(super) struct Topic {
     pub subs: BTreeMap<String, TopicSub>,
     /// how many contact subscriptions the topic holds
     pub contacts: usize,
+    unmuted_contacts: usize,
 }
 
 impl Topic {
@@ -87,16 +88,13 @@ impl AccountHub {
             .into_iter()
             .map(|s| (s.endpoint.clone(), s))
             .collect();
-        let contacts = self
-            .store
-            .topic_xsubs(&self.account_id, &row.id)
-            .await?
-            .len();
+        let contacts = self.store.topic_xsubs(&self.account_id, &row.id).await?;
         Ok(Some(Topic {
             row,
             members,
             subs,
-            contacts,
+            contacts: contacts.len(),
+            unmuted_contacts: contacts.iter().filter(|x| !x.muted).count(),
         }))
     }
 
@@ -775,6 +773,7 @@ impl AccountHub {
             members: BTreeMap::new(),
             subs: BTreeMap::new(),
             contacts: 0,
+            unmuted_contacts: 0,
         };
         let mut changes = audit_change(
             "topic_create",
@@ -925,6 +924,7 @@ impl AccountHub {
         from: &str,
         p: &Value,
         floor: u64,
+        prior: Option<Idempotency>,
     ) -> Result<Value> {
         server_fields(p)?;
         for k in ["reply_to", "require_reply", "live"] {
@@ -991,10 +991,7 @@ impl AccountHub {
             .as_str()
             .unwrap_or("text/markdown")
             .to_owned();
-        let client_id = text(p.get("client_id"), "client_id", 128)?
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
+        let client_id = send::client_key(p)?;
         let requested = text(p.get("thread"), "thread", 64)?;
         let now = crate::now_ms();
         let payload = crate::hash(
@@ -1009,40 +1006,8 @@ impl AccountHub {
             ])
             .to_string(),
         );
-        if !client_id.is_empty()
-            && let Some(seen) = self
-                .store
-                .idempotency(&self.account_id, from, &client_id)
-                .await?
-            && seen.created_at >= now - 86_400_000
-        {
-            if seen.payload_hash != payload {
-                return Err(invalid(
-                    "client_id was already used for a different message",
-                ));
-            }
-            let mut result: Value = serde_json::from_str(&seen.result)
-                .map_err(|_| Error::new("unavailable", "invalid stored result"))?;
-            if let Some(object) = result.as_object_mut()
-                && let Some(at) = object.remove("pending_at").and_then(|v| v.as_i64())
-            {
-                let waiting = object
-                    .remove("pending_contacts")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                if at > now - 600_000 {
-                    return Err(Error::rate(
-                        &format!(
-                            "the publish under client_id {client_id} is still reaching subscribers of other accounts"
-                        ),
-                        1,
-                    ));
-                }
-                let refused = object.get("refused").and_then(Value::as_u64).unwrap_or(0);
-                object.insert("refused".into(), json!(refused + waiting));
-            }
-            result["duplicate"] = json!(true);
-            return Ok(result);
+        if let Some(seen) = self.prior_send(from, client_id.as_deref(), prior).await? {
+            return send::replay(seen, &payload, now);
         }
         let sf = fields(&sender);
         let causal = if sf["received_at"]
@@ -1137,7 +1102,7 @@ impl AccountHub {
             }
         }
         let id = validation::new_id("msg_");
-        let expires = now + ttl * 1000;
+        let expires = c.delivery_expiry(now + ttl * 1000);
         let read_seq = t.row.seq;
         let seq = read_seq + 1;
         recent.push(now);
@@ -1226,21 +1191,27 @@ impl AccountHub {
             Some(&id),
             json!({"topic":address,"kind":kind,"hop":hop,"thread":thread,"bytes":body.len(),"data_class":data_class,"reached":accepted.len()-queued,"queued":queued,"refused":refusals.len(),"codes":codes}),
         ));
-        let waiting = if t.row.access == "all" && !client_id.is_empty() {
+        let waiting = if t.row.access != "all" {
+            0
+        } else if client_id.is_none() {
+            t.unmuted_contacts
+        } else {
             self.store
                 .topic_xsubs(&self.account_id, &t.row.id)
                 .await?
                 .iter()
                 .filter(|x| !x.muted)
                 .count()
-        } else {
-            0
         };
-        let idem = (!client_id.is_empty()).then(|| {
+        c.stage_judgment(&mut changes, &mut result)?;
+        let idem = client_id.as_ref().map(|client_id| {
             let mut stored = result.clone();
             if waiting > 0 {
                 stored["pending_at"] = json!(now);
                 stored["pending_contacts"] = json!(waiting);
+                if let Some(release) = &mut changes.release {
+                    release.result = stored.clone();
+                }
             }
             Idempotency {
                 from_ep: from.into(),
@@ -1276,16 +1247,27 @@ impl AccountHub {
                 idem,
                 changes,
             )
-            .await
-            .map_err(conflict)?;
+            .await;
+        let deliveries = self.release_write(c, deliveries, conflict).await?;
         self.observe(from, now);
         for e in &accepted {
             self.observe(&e.id, now);
         }
-        self.surface().await?;
-        self.push(&deliveries).await?;
+        c.after_delivery(self.surface().await)?;
+        c.after_delivery(self.push(&deliveries).await)?;
         self.fleet(json!({"type":"message","id":id,"thread":thread,"kind":kind,"from":self.address(&sender),"to":accepted.iter().map(|e|self.address(e)).collect::<Vec<_>>(),"hop":hop}));
-        self.topic_fanout = self.topic_contacts(&sender, &t.row, &envelope, p).await?;
+        self.topic_fanout = match self
+            .topic_contacts(&sender, &t.row, &envelope, p, expires)
+            .await
+        {
+            Ok(None) if waiting > 0 => client_id.map(|key| xacct::Fanout::empty(from, key)),
+            Ok(fanout) => fanout,
+            Err(_) => {
+                tracing::warn!("contact subscriptions unavailable after publish");
+                result["refused"] = json!(refusals.len() + waiting);
+                client_id.map(|key| xacct::Fanout::empty(from, key))
+            }
+        };
         Ok(result)
     }
 

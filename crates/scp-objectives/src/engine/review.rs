@@ -1011,12 +1011,20 @@ mod tests {
             .insert("ep_worker".into(), None);
         let facts = w.obj.host().review_host().unwrap();
         assert_eq!(facts.controller("ep_worker").await.unwrap(), None);
-        let known = w
+        let ids = w
             .obj
             .add_contributors(&item, ContributionChange::Create)
             .await
             .unwrap();
-        assert_eq!(contributor_text(&known), r#"["ep_prior","ep_human"]"#);
+        assert_eq!(
+            contributor_text(&ids),
+            r#"["ep_prior","ep_human","!unknown-controller"]"#
+        );
+        item.last_agent = Some("ep_worker".into());
+        for change in [ContributionChange::Rebind, ContributionChange::Request] {
+            let ids = w.obj.add_contributors(&item, change).await.unwrap();
+            assert_eq!(contributor_text(&ids), r#"["ep_prior","ep_human"]"#);
+        }
         w.state.lock().unwrap().lookup_fails = true;
         let failure = w
             .obj

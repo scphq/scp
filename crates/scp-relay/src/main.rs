@@ -644,11 +644,8 @@ async fn review_hold(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let a = known(store, account).await?;
     let missing = || std::io::Error::other(format!("no held message {id}"));
-    let mut hold = store
-        .hold(&a.id, id)
-        .await?
-        .filter(|h| h.state == "held" && h.expires_at > now_ms())
-        .ok_or_else(missing)?;
+    let mut hold = store.hold(&a.id, id).await?.ok_or_else(missing)?;
+    Review::check_hold(&hold).map_err(std::io::Error::other)?;
     let wanted = if review.action == "release" {
         "released"
     } else {

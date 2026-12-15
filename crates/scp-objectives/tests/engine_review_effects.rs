@@ -512,6 +512,9 @@ fn handback(id: &str, links: usize) -> Value {
 async fn handback_notice(cause: &str) {
     let (w, _) = setup(false, false).await;
     default_reviewer(&w, if cause == "self" { WORKER } else { ROOT }).await;
+    if cause == "contributor" {
+        w.state.lock().unwrap().controllers.remove(WORKER);
+    }
     let id = create(&w, json!({"agent":WORKER})).await;
     match cause {
         "gone" => {
@@ -531,10 +534,13 @@ async fn handback_notice(cause: &str) {
         "parent" => w.set_parent(WORKER, ROOT),
         _ => {}
     }
-    let caller = if cause == "system" {
-        Ctx::system().caller
-    } else {
-        human()
+    let caller = match cause {
+        "system" => Ctx::system().caller,
+        "requester" => {
+            w.state.lock().unwrap().controllers.remove(WORKER);
+            w.agent(WORKER)
+        }
+        _ => human(),
     };
     let mut batch = handback(&id, 1);
     batch["client_id"] = json!("batch");
@@ -549,7 +555,12 @@ async fn handback_notice(cause: &str) {
     } else {
         "Ready".to_owned()
     };
-    let expected = format!("{prefix}\n\nA reviewer must be named.");
+    let notice = if cause == "contributor" {
+        "A contributor to this item could not be identified, so it cannot be approved. Open a new item for this work."
+    } else {
+        "A reviewer must be named."
+    };
+    let expected = format!("{prefix}\n\n{notice}");
     assert_eq!(out["results"][0]["body"], expected);
     assert_eq!(out["results"][3], json!({"moved":1}));
     let stored = w
@@ -717,7 +728,15 @@ async fn e4_handback() {
     assert_eq!(effects(&w).await, before);
 
     handback_mismatch().await;
-    for cause in ["gone", "self", "unbound", "parent", "system"] {
+    for cause in [
+        "gone",
+        "self",
+        "unbound",
+        "parent",
+        "system",
+        "contributor",
+        "requester",
+    ] {
         handback_notice(cause).await;
     }
 }
