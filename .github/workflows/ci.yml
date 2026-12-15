@@ -276,13 +276,15 @@ jobs:
           required = os.environ["SCP_OBJ_NATIVE_REVIEW"] == "required"
           engines = ["rust"] if required else ["rust", "rust-turso"]
           for engine in engines:
-              for suite in ("objectives", "objectives-host-write", "portable", "native-send", "review"):
+              for suite in ("objectives", "objectives-host-write", "objectives-review", "portable", "native-send", "review"):
                   names = [c.get("name") for c in cases
                            if os.path.basename(c.get("file")) == f"{suite}.test.ts"
                            and c.find("skipped") is None and int(c.get("assertions")) > 0
                            and re.search(rf"(?<![\w-]){engine}(?![\w-])", c.get("classname") + " " + c.get("name"))]
                   if not names:
                       sys.exit(f"No {suite} cases ran for {engine}")
+                  if suite == "objectives-review" and len(names) != 1:
+                      sys.exit(f"Expected 1 linked review case for {engine}, got {len(names)}")
                   if suite == "review":
                       expected = {f"S{i:02}" for i in range(1, 14)}
                       ran = {name.split()[0] for name in names} & expected

@@ -1686,7 +1686,7 @@ pub(super) async fn advance_grant_revision(core: &Core, item: &str) -> Result<()
 }
 
 #[cfg(test)]
-pub(super) async fn review_provider(calls: Shared<Vec<String>>) -> Arc<External> {
+pub(super) async fn review_provider(calls: Shared<Vec<String>>, reviews: bool) -> Arc<External> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -1718,9 +1718,13 @@ pub(super) async fn review_provider(calls: Shared<Vec<String>>) -> Arc<External>
             let mut body = vec![0; length];
             reader.read_exact(&mut body).await.unwrap();
             let result = match path.as_str() {
-                "/capabilities" => json!({"capabilities":[
-                    "objectives.wake","objectives.reviews","objectives.reviews.org"
-                ]}),
+                "/capabilities" => {
+                    let mut parts = vec!["objectives.wake", "objectives.reviews.org"];
+                    if reviews {
+                        parts.push("objectives.reviews");
+                    }
+                    json!({"capabilities":parts})
+                }
                 "/principals" => {
                     locked(&calls).push(path);
                     json!({})
@@ -1732,7 +1736,7 @@ pub(super) async fn review_provider(calls: Shared<Vec<String>>) -> Arc<External>
                     let result = if method == "obj_spaces" {
                         json!({"spaces":[{"address":"local/alpha"}]})
                     } else {
-                        json!({"served":"local"})
+                        json!({"served":"local","params":request["params"]})
                     };
                     json!({"jsonrpc":"2.0","id":request["id"],"result":result})
                 }

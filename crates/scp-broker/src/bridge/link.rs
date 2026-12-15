@@ -457,6 +457,13 @@ impl Syncs {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ObjectiveRoute {
+    pub generation: u64,
+    pub objectives: bool,
+    pub reviews: bool,
+}
+
 struct Link {
     writer: Option<mpsc::UnboundedSender<Message>>,
     hang_up: Option<Arc<Notify>>,
@@ -475,6 +482,7 @@ struct Link {
     last_error: Option<String>,
     since: String,
     attempt: u32,
+    revoked: bool,
     revoked_reason: Option<String>,
     handshake_error: Option<(String, bool)>,
     token: Option<String>,
@@ -497,8 +505,10 @@ struct Link {
     pub(crate) flushing: bool,
     /// the hub serves global topics
     topics: bool,
-    /// the hub serves objectives
+    /// the last hello's base flag, retained across drops only to select the refusal text
     objectives: bool,
+    objective_wake: bool,
+    objective_reviews: bool,
     chat_sync: bool,
     chat_sources: Option<HashMap<String, sources::Reported>>,
     grant_binding: Option<String>,
@@ -507,6 +517,15 @@ struct Link {
 }
 
 impl Link {
+    fn clear_hello(&mut self) {
+        self.hello_complete = false;
+        self.ready = false;
+        self.objective_wake = false;
+        self.objective_reviews = false;
+        self.chat_sync = false;
+        self.chat_sources = None;
+    }
+
     fn current(&self, generation: u64) -> bool {
         self.generation == generation && self.writer.is_some()
     }
@@ -584,6 +603,7 @@ impl Bridge {
                 last_error,
                 since: timestamp(now_ms()).unwrap_or_default(),
                 attempt: 0,
+                revoked: false,
                 revoked_reason: None,
                 handshake_error: None,
                 token: config.token.clone(),
@@ -603,6 +623,8 @@ impl Bridge {
                 flushing: false,
                 topics: false,
                 objectives: false,
+                objective_wake: false,
+                objective_reviews: false,
                 chat_sync: false,
                 chat_sources: None,
                 grant_binding: None,
@@ -874,12 +896,9 @@ impl Bridge {
         let writer = {
             let mut link = self.link();
             link.shut_down = true;
-            link.chat_sync = false;
-            link.chat_sources = None;
+            link.clear_hello();
             link.local_queue.clear();
             link.connected = false;
-            link.hello_complete = false;
-            link.ready = false;
             link.writer.take()
         };
         self.up.send_replace(false);
@@ -1097,7 +1116,35 @@ impl Bridge {
 
     /// whether the hub serves objectives
     pub fn objectives(&self) -> bool {
-        self.link().objectives
+        self.objective_route().is_some_and(|route| route.objectives)
+    }
+
+    pub(crate) fn objectives_unavailable(&self) -> RpcError {
+        if self.link().objectives {
+            return self.unavailable();
+        }
+        RpcError::new(
+            ErrorCode::Unavailable,
+            "the hub does not serve objectives; local spaces are local/<space>",
+        )
+    }
+
+    pub(crate) fn objective_route(&self) -> Option<ObjectiveRoute> {
+        let link = self.link();
+        if !link.connected
+            || !link.ready
+            || link.shut_down
+            || link.writer.as_ref()?.is_closed()
+            || link.revoked
+            || link.told.is_some()
+        {
+            return None;
+        }
+        Some(ObjectiveRoute {
+            generation: link.hello_generation()?,
+            objectives: link.objectives,
+            reviews: link.objectives && link.objective_wake && link.objective_reviews,
+        })
     }
 
     /// an `obj_*` call on the org's spaces; never call it holding the core
@@ -1105,7 +1152,7 @@ impl Bridge {
         self.obj_forward_on(request, None).await
     }
 
-    async fn obj_forward_on(
+    pub(crate) async fn obj_forward_on(
         &self,
         request: Value,
         generation: Option<u64>,
@@ -1414,9 +1461,8 @@ impl Bridge {
             link.writer = Some(writer);
             link.hang_up = Some(hang_up.clone());
             link.generation += 1;
-            link.hello_complete = false;
-            link.chat_sync = false;
-            link.chat_sources = None;
+            link.clear_hello();
+            link.revoked = false;
             link.revoked_reason = None;
             link.handshake_error = None;
             link.generation
@@ -1472,10 +1518,7 @@ impl Bridge {
                 link.writer = None;
                 link.hang_up = None;
             }
-            link.hello_complete = false;
-            link.ready = false;
-            link.chat_sync = false;
-            link.chat_sources = None;
+            link.clear_hello();
             link.flushing = false;
             let was_up = std::mem::replace(&mut link.connected, false);
             (
@@ -1616,7 +1659,9 @@ impl Bridge {
                     let _ = inbound.send(Inbound::ObjChatEnd(self.link().generation, params));
                 }
                 "revoked" => {
-                    self.link().revoked_reason = params
+                    let mut link = self.link();
+                    link.revoked = true;
+                    link.revoked_reason = params
                         .get("reason")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
@@ -1728,11 +1773,15 @@ impl Bridge {
                 };
                 link.topics = has("topics");
                 link.objectives = has("objectives");
+                link.objective_wake = has("objectives.wake");
+                link.grant_binding = sources::grant_binding(&hello);
+                link.objective_reviews = has("objectives.reviews")
+                    && (hello["grant_maps"]["version"].as_f64() != Some(1.0)
+                        || link.grant_binding.is_some());
                 link.chat_sync = link.objectives && hello["chat_sync"] == true;
                 link.chat_sources =
                     (link.objectives && has("objectives.chat") && hello["chat_sources"] == true)
                         .then(HashMap::new);
-                link.grant_binding = sources::grant_binding(&hello);
                 link.chat_retry = Arc::default();
                 link.grants = self.grant_hello(&hello, link.objectives);
                 link.hello_complete = true;
@@ -3230,6 +3279,52 @@ mod tests {
     }
 
     mod chat;
+
+    #[tokio::test]
+    async fn a_review_call_waiting_for_the_outbox_cannot_cross_connections() {
+        let mut core = core().await;
+        let bridge = Bridge::attach(
+            BridgeConfig::new("http://localhost:7", "laptop", None),
+            &mut core,
+        );
+        let mut sent = linked(&bridge, &[]);
+        {
+            let mut link = bridge.link();
+            link.objectives = true;
+            link.objective_wake = true;
+            link.objective_reviews = true;
+            link.flushing = true;
+        }
+        let conn = core.state.connect();
+        let human = core.human_id().await.unwrap().unwrap();
+        core.state
+            .bind(conn, Some(human), crate::state::Mode::Human { tty: true });
+        let shared = Arc::new(tokio::sync::Mutex::new(core));
+        let call = crate::objectives::execute(
+            shared.clone(),
+            shared.clone().lock_owned().await,
+            conn,
+            "obj_review_request".into(),
+            Map::from_iter([("home".to_owned(), json!("org"))]),
+        );
+        tokio::pin!(call);
+        tokio::select! {
+            result = &mut call => panic!("did not wait for the outbox: {result:?}"),
+            _ = shared.lock() => {}
+        }
+        {
+            let mut link = bridge.link();
+            link.generation += 1;
+            link.flushing = false;
+        }
+        let error = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal_code(&error), Some(ErrorCode::Unavailable));
+        assert_eq!(error.message, "the objectives link changed");
+        assert!(sent.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn a_hub_chat_digest_needs_local_consent_and_stays_on_launcher_stdin() {
