@@ -413,6 +413,8 @@ impl Core {
             .await?;
         Ok(())
     }
+    /// an outermost call, which settles the retirements it queued by its own outcome: never run it inside another directory
+    /// transaction, whose takeovers go through `take_over_in_tx` and settle with it
     pub async fn take_over(&self, row: &Row, held: &Row, by: &str) -> Result<String, RpcError> {
         let tx = self.obj_directory();
         let taken = tx.run(self.take_over_in_tx(row, held, by)).await;

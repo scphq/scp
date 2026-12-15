@@ -298,3 +298,53 @@ async fn a_hand_off_that_rolls_back_keeps_the_member() {
     assert_eq!(ended(&mut r.notes), [json!("takeover")]);
     r.test.close().await;
 }
+
+#[tokio::test]
+async fn a_hand_off_refused_after_its_retirement_in_a_hello_that_commits_keeps_the_member() {
+    let mut r = rig().await;
+    hook(&mut r, &origin()).await.unwrap();
+    let key = "pid:1:Thu-Oct-15-10:00:00-2026";
+    let fork = json!({"handle": "app", "harness": "claude-code", "process": key, "session": key, "lineage": [key],
+        "harness_session": "fork-a", "harness_origin": "perm-session", "harness_handoff": true});
+    let first = hook(&mut r, &fork).await.unwrap();
+    assert_ne!(first, r.lead_id);
+    // adopted under the fork's endpoint, the member is refused to it only after the takeover queued its retirement
+    let adopt = params(json!({"endpoint": "local/lead", "parent": "local/app"}));
+    r.test
+        .core
+        .dispatch(r.human, "adopt", &adopt)
+        .await
+        .expect("adopt");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let _ = drain(&mut r.notes);
+    assert!(hook(&mut r, &fork).await.is_ok(), "the hello commits");
+    assert!(ended(&mut r.notes).is_empty());
+    r.test.close().await;
+}
+
+#[tokio::test]
+async fn a_process_takeover_that_loses_its_race_keeps_the_member() {
+    let mut r = rig().await;
+    let next = scp_broker::session::HookOf {
+        transient: true,
+        process: Some(format!("pid:{}:next", std::process::id())),
+        harness_session: Some("perm-session".into()),
+        connection: None,
+    };
+    let before = r.test.core.must_endpoint(&r.lead_id).await.unwrap();
+    let raced = format!(
+        "UPDATE endpoints SET report_epoch = report_epoch + 1 WHERE id = '{}'",
+        r.lead_id
+    );
+    r.test.store.all(&raced, &[]).await.unwrap();
+    let _ = drain(&mut r.notes);
+    assert!(
+        !r.test.core.holds(&before, &next).await.unwrap(),
+        "another hook took it first"
+    );
+    assert!(ended(&mut r.notes).is_empty());
+    let now = r.test.core.must_endpoint(&r.lead_id).await.unwrap();
+    assert!(r.test.core.holds(&now, &next).await.unwrap());
+    assert_eq!(ended(&mut r.notes), [json!("process")]);
+    r.test.close().await;
+}
