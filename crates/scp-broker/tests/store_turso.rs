@@ -467,6 +467,120 @@ async fn pragma_table_info_sees_added_column() {
 }
 
 #[tokio::test]
+async fn turso_duplicate_add_column_is_refused() {
+    let (dir, store) = scratch_table().await;
+    let sql = "ALTER TABLE t ADD COLUMN b TEXT";
+    store.all(sql, &[]).await.expect("first ADD COLUMN");
+    let second = store.all(sql, &[]).await;
+    let ddl = store
+        .read("SELECT sql FROM sqlite_master WHERE name='t'", &[])
+        .await
+        .expect("DDL of t");
+    eprintln!("second ADD COLUMN: {second:?}, t: {ddl:?}");
+    let rows = store
+        .read("SELECT name FROM pragma_table_info('t')", &[])
+        .await
+        .expect("columns of t");
+    close_scratch(dir, store).await;
+    assert!(second.is_err(), "second ADD COLUMN: {second:?}, {rows:?}");
+    let name = text("b");
+    assert_eq!(
+        rows.iter().filter(|r| r.get("name") == Some(&name)).count(),
+        1,
+        "{rows:?}"
+    );
+}
+
+async fn two_objectives_passes(older: bool) {
+    use std::sync::Arc;
+
+    use scp_broker::{core::Core, paths::Paths, proto::Limits};
+    use scp_objectives::engine::schema::{OBJ_COLUMNS, OBJ_SCHEMA};
+
+    let dir = temp_dir().await;
+    let paths = Paths::new(dir.clone());
+    let store = Arc::new(TursoStore::open(&paths.database).expect("turso"));
+    let mut expected = Vec::new();
+    if older {
+        for (table, values, defaults) in [
+            (
+                "obj_idem",
+                "'agent', 'key', 'hash', '{}', 1",
+                "NULL AS spaces",
+            ),
+            (
+                "obj_links",
+                "'l', 's', 'i', 'https://example.org', 'url', 'title', '{}', 'agent', 2, 3",
+                "NULL AS removed_at",
+            ),
+            (
+                "obj_comments",
+                "'c', 's', 'i', 'agent', 'body', NULL, 4, NULL, NULL",
+                "'comment' AS kind, NULL AS error",
+            ),
+        ] {
+            let prefix = format!("CREATE TABLE IF NOT EXISTS {table} (");
+            let mut ddl = OBJ_SCHEMA
+                .iter()
+                .find(|s| s.starts_with(&prefix))
+                .expect(table)
+                .to_string();
+            for &(name, column, kind) in OBJ_COLUMNS {
+                if name == table {
+                    ddl = ddl.replace(&format!(", {column} {kind}"), "");
+                }
+            }
+            store.all(&ddl, &[]).await.expect(&ddl);
+            let insert = format!("INSERT INTO {table} VALUES ({values})");
+            store.all(&insert, &[]).await.expect(&insert);
+            let query = format!("SELECT *, {defaults} FROM {table}");
+            let rows = store.read(&query, &[]).await.expect(&query);
+            assert_eq!(rows.len(), 1, "{table}: {rows:?}");
+            expected.push((table, rows));
+        }
+    }
+
+    let policy = dir.join("policy.json");
+    let startup = Core::new(store.clone(), Limits::default(), paths, policy).await;
+    let ddl = store
+        .read("SELECT sql FROM sqlite_master WHERE name='obj_idem'", &[])
+        .await;
+    eprintln!("obj_idem: {ddl:?}");
+    drop(startup.expect("both objectives migrations"));
+    let cached = store.all("PRAGMA table_info(obj_idem)", &[]).await;
+    eprintln!("writer after startup: {cached:?}");
+    for &(table, column, _) in OBJ_COLUMNS {
+        let query = format!("SELECT name FROM pragma_table_info('{table}')");
+        let rows = store.read(&query, &[]).await.expect(&query);
+        let name = text(column);
+        assert_eq!(
+            rows.iter().filter(|r| r.get("name") == Some(&name)).count(),
+            1,
+            "{table}.{column}: {rows:?}"
+        );
+    }
+    for (table, rows) in expected {
+        let query = format!("SELECT * FROM {table}");
+        assert_eq!(
+            store.read(&query, &[]).await.expect(&query),
+            rows,
+            "{table}"
+        );
+    }
+    close_scratch(dir, Arc::try_unwrap(store).ok().expect("sole store")).await;
+}
+
+#[tokio::test]
+async fn fresh_store_two_objectives_passes() {
+    two_objectives_passes(false).await;
+}
+
+#[tokio::test]
+async fn older_store_two_objectives_passes() {
+    two_objectives_passes(true).await;
+}
+
+#[tokio::test]
 async fn select_star_sees_added_column() {
     let (dir, store) = scratch_table().await;
     let sql = "SELECT * FROM t";
