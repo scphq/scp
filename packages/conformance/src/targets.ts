@@ -254,6 +254,28 @@ export class ProcessTarget implements Target {
     await this.tsAdmin({ action: "membership", account, member, role });
   }
   async seedReview(account: string, fixture: ReviewFixture) {
+    if (fixture.kind === "adoption" && this.env.SCP_TEST_HOOKS === "1" && (this.name === "rust-sqlite" || this.name === "rust-pg")) {
+      // Only the disposable target store. The native relay reads the machine name from both the key and its JSON payload.
+      const db = new Bun.SQL(this.store);
+      try {
+        if (this.name === "rust-sqlite") await db`PRAGMA busy_timeout = 5000`;
+        await db.begin(async (sql) => {
+          const [original] = await sql<{ account_id: string }[]>`
+            DELETE FROM machines WHERE account_id = (SELECT id FROM accounts WHERE handle = ${account})
+            AND name = ${fixture.machine} AND kind = 'client' RETURNING account_id`;
+          if (!original) throw new Error("Missing direct machine");
+          const [replacement] = await sql<{ payload: string }[]>`
+            SELECT payload FROM machines WHERE account_id = ${original.account_id} AND name = ${fixture.replacement} AND kind = 'client'`;
+          if (!replacement) throw new Error("Missing replacement machine");
+          const payload = JSON.stringify({ ...JSON.parse(replacement.payload), name: fixture.machine });
+          await sql`UPDATE machines SET name = ${fixture.machine}, payload = ${payload}
+            WHERE account_id = ${original.account_id} AND name = ${fixture.replacement}`;
+        });
+      } finally {
+        await db.close();
+      }
+      return;
+    }
     await this.tsAdmin({ action: "seed-review", account, fixture });
   }
   async unauthenticatedSeedStatus(): Promise<number> {

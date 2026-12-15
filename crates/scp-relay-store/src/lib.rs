@@ -197,6 +197,15 @@ pub struct Endpoint {
     pub created_at: i64,
     pub fields: String,
 }
+/// The authenticated member of a direct claim, retained across leave.
+pub fn claim_controller(fields: &serde_json::Value) -> Option<&str> {
+    if fields["auth"] != "account" {
+        return None;
+    }
+    fields["obj_controller"]
+        .as_str()
+        .filter(|id| !id.is_empty() && *id != "0")
+}
 /// A stored message. `envelope` is complete JSON text including body/attachments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
@@ -338,6 +347,10 @@ pub struct HubWrite {
     pub tombstones: Vec<Tombstone>,
     /// Delivery states to update, preserving their identity.
     pub deliveries: Vec<Delivery>,
+    /// Direct claims a bridge adopts (endpoint, expected token hash, now). Compare the
+    /// old claim with the new binding before replacing the endpoint. A token still
+    /// held also renews the remaining deliveries.
+    pub adopt_claims: Vec<(String, Option<String>, i64)>,
     /// Renew unacknowledged, unexpired deliveries of these endpoints with fresh
     /// sequences, preserving message order. Each tuple supplies endpoint and now.
     pub renew_deliveries: Vec<(String, i64)>,

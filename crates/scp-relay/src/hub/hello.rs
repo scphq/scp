@@ -223,10 +223,9 @@ impl AccountHub {
                     && e.token_hash.is_some()
                     && !self.connections.values().any(|c| c.endpoint == e.id)
                 {
-                    e.token_hash = None;
                     changes
-                        .renew_deliveries
-                        .push((e.id.clone(), crate::now_ms()));
+                        .adopt_claims
+                        .push((e.id.clone(), e.token_hash.take(), crate::now_ms()));
                     changes.endpoints.push(e.clone());
                 }
             }
@@ -417,6 +416,7 @@ impl AccountHub {
                     .is_some_and(|e| e.token_hash.is_some() && fields(e)["presence"] != "offline");
             let secret = crate::random("kre_");
             if !joined && !human {
+                f["obj_controller"] = json!(g.actor_id);
                 token = Some(secret.clone());
             }
             claimed = (

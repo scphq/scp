@@ -511,7 +511,57 @@ impl Transaction {
             .map(|d| seqs.get(&d.endpoint).copied().ok_or(StoreError::NotFound))
             .collect()
     }
-    async fn hub_write(&mut self, a: &str, changes: HubWrite) -> Result<()> {
+    async fn adopt_claim(
+        &mut self,
+        a: &str,
+        endpoint: &str,
+        token: &Option<String>,
+        now: i64,
+    ) -> Result<()> {
+        let rows = self
+            .rows(
+                "SELECT e.token_hash,e.fields,m.actor_id FROM endpoints e
+                 LEFT JOIN machines m ON m.account_id=e.account_id AND m.name=e.machine AND m.kind='bridge'
+                 WHERE e.account_id=$1 AND e.id=$2",
+                args![a, endpoint],
+            )
+            .await?;
+        let row = rows.first().ok_or(StoreError::Conflict)?;
+        if row.optional_text("token_hash")? != *token {
+            return Err(StoreError::Conflict);
+        }
+        let fields: serde_json::Value = parse(&row.text("fields")?)?;
+        if let Some(controller) = claim_controller(&fields)
+            && row.optional_text("actor_id")?.as_deref() == Some(controller)
+        {
+            return Ok(());
+        }
+        let tag = match self {
+            Self::Sqlite(_) => "json_extract(m.envelope,'$.obj')",
+            Self::Postgres(_) => r"replace(m.envelope, E'\\u0000', E'\\u0001')::json->>'obj'",
+        };
+        let deliveries = self
+            .execute(
+                &format!(
+                    "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2 AND EXISTS (
+                       SELECT 1 FROM messages m WHERE m.account_id=deliveries.account_id
+                       AND m.id=deliveries.message_id AND {tag} IS NOT NULL)"
+                ),
+                args![a, endpoint],
+            )
+            .await?;
+        if deliveries > 0 {
+            let detail = serde_json::json!({"deliveries":deliveries,"reason":"adoption"});
+            self.execute(
+                "INSERT INTO audit(account_id,at,kind,endpoint,reference,detail)
+                 VALUES($1,$2,'objectives_mail_dropped',$3,NULL,$4)",
+                args![a, now, endpoint, &json(&detail)?],
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    async fn hub_write(&mut self, a: &str, mut changes: HubWrite) -> Result<()> {
         for (name, token) in &changes.require_machines {
             let bound = match token {
                 Some(token) => {
@@ -654,15 +704,6 @@ impl Transaction {
                 .await?;
             }
         }
-        for endpoint in changes.clear_inboxes {
-            let ids = self.texts("SELECT DISTINCT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2", args![a, &endpoint], "id").await?;
-            self.execute(
-                "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2",
-                args![a, &endpoint],
-            )
-            .await?;
-            self.drop_orphans(a, &ids).await?;
-        }
         for endpoint in changes.drop_xinbox {
             self.execute(
                 "DELETE FROM xinbox WHERE account_id=$1 AND endpoint=$2",
@@ -728,6 +769,21 @@ impl Transaction {
         }
         for v in changes.tombstones {
             self.execute("INSERT INTO machine_tombstones(account_id,name,at,payload,actor_id,user_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id,name) DO UPDATE SET at=excluded.at,payload=excluded.payload,actor_id=excluded.actor_id,user_id=excluded.user_id",args![a,&v.name,v.at,&json(&v)?,&v.actor_id,&v.user_id]).await?;
+        }
+        for (endpoint, token, now) in changes.adopt_claims {
+            self.adopt_claim(a, &endpoint, &token, now).await?;
+            if token.is_some() {
+                changes.renew_deliveries.push((endpoint, now));
+            }
+        }
+        for endpoint in changes.clear_inboxes {
+            let ids = self.texts("SELECT DISTINCT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2", args![a, &endpoint], "id").await?;
+            self.execute(
+                "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2",
+                args![a, &endpoint],
+            )
+            .await?;
+            self.drop_orphans(a, &ids).await?;
         }
         // Free names before upserts so a transaction can swap them.
         for e in &changes.endpoints {

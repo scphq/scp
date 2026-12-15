@@ -116,6 +116,17 @@ async fn bridge_with_topics(
     machine: &str,
     topics: bool,
 ) -> (Arc<Mutex<AccountHub>>, String, mpsc::Receiver<String>) {
+    let mut params = json!({"protocol":"scp/1","bridge":true,"machine":machine});
+    if topics {
+        params["topics"] = json!(true);
+    }
+    session(hub, g, params).await
+}
+async fn session(
+    hub: &Hub,
+    g: &Grant,
+    hello: Value,
+) -> (Arc<Mutex<AccountHub>>, String, mpsc::Receiver<String>) {
     let account = hub.account(g).await;
     let id = crate::random("socket_");
     let (texts, rx) = mpsc::channel(1024);
@@ -128,12 +139,8 @@ async fn bridge_with_topics(
             ..Connection::default()
         },
     );
-    let mut params = json!({"protocol":"scp/1","bridge":true,"machine":machine});
-    if topics {
-        params["topics"] = json!(true);
-    }
     let result = hub
-        .call(&account, &id, request(1, "hello", params), false)
+        .call(&account, &id, request(1, "hello", hello), false)
         .await;
     assert!(result.get("error").is_none(), "{result}");
     (account, id, rx)
@@ -553,6 +560,201 @@ async fn subscribe_pages_and_acknowledgements_share_a_durable_cursor() {
         )
         .await;
     assert_eq!(replay["result"]["replayed"], 0);
+}
+
+#[tokio::test]
+async fn objectives_adoption_on_hello() {
+    check_adoption("hello").await;
+}
+
+#[tokio::test]
+async fn objectives_adoption_on_disconnect() {
+    check_adoption("disconnect").await;
+}
+
+#[tokio::test]
+async fn objectives_adoption_on_first_mirror_after_leave() {
+    check_adoption("leave").await;
+}
+
+async fn check_adoption(path: &str) {
+    for controller in ["changed", "same", "legacy", "unknown"] {
+        let (hub, g) = fixture().await;
+        let (account, direct, _rx) = session(
+            &hub,
+            &g,
+            json!({"protocol":"scp/1","machine":"desk","claim":{"handle":"lead"}}),
+        )
+        .await;
+        let store = &hub.store;
+        let a = &g.user_id;
+        let mut endpoint = store.endpoints(a, Some("desk")).await.unwrap().remove(0);
+        if controller == "legacy" {
+            let mut f = fields(&endpoint);
+            f.as_object_mut().unwrap().remove("obj_controller");
+            endpoint.fields = f.to_string();
+            store.put_endpoint(a, endpoint.clone()).await.unwrap();
+        }
+        let now = crate::now_ms();
+        for (id, kind) in [
+            ("assigned", "status"),
+            ("asked", "request"),
+            ("plain", "message"),
+        ] {
+            let mut envelope = json!({"id":id,"kind":kind,"to":"desk/lead"});
+            if id != "plain" {
+                envelope["obj"] = json!({"item":"item","space":"work","type":id});
+            }
+            store
+                .store_message(
+                    a,
+                    scp_relay_store::Message {
+                        id: id.into(),
+                        thread: "obj:item".into(),
+                        reply_to: None,
+                        kind: kind.into(),
+                        from_ep: "sender".into(),
+                        to_addr: "desk/lead".into(),
+                        created_at: now,
+                        expires_at: now + 60000,
+                        envelope: envelope.to_string(),
+                    },
+                    vec![scp_relay_store::NewDelivery {
+                        endpoint: endpoint.id.clone(),
+                        expires_at: now + 60000,
+                        state: "{}".into(),
+                    }],
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        if path == "leave" {
+            hub.execute(&account, &direct, "leave", &json!({}))
+                .await
+                .unwrap();
+        }
+        if path != "disconnect" {
+            account.lock().await.closed(&direct, false).await;
+        }
+
+        // Change the credential independently of the direct claim and its queue.
+        let name = if controller == "changed" {
+            "other"
+        } else {
+            "member"
+        };
+        let (org, member) = crate::admin::member(store.as_ref(), &g.account, name, None, None)
+            .await
+            .unwrap();
+        let (_, credential) = crate::admin::credential(&org, &member, true, "bridge".into(), None);
+        store
+            .create_credential(credential.clone())
+            .await
+            .unwrap();
+        let mut binder = Grant {
+            actor_id: member.id,
+            token_id: credential.id,
+            role: member.role,
+            ..g.clone()
+        };
+        if controller == "unknown" {
+            binder.actor_id.clear();
+        }
+        let mut machine = store.machines(a).await.unwrap().remove(0);
+        machine.token_id.clone_from(&binder.token_id);
+        machine.actor_id.clone_from(&binder.actor_id);
+        machine.binding = None;
+        store.put_machine(a, machine).await.unwrap();
+        let (_, bridge, mut rx) = session(
+            &hub,
+            &binder,
+            json!({"protocol":"scp/1","machine":"desk","bridge":true,"objectives":true}),
+        )
+        .await;
+        let subscribe = json!({"after":0});
+        let early = path == "disconnect" || (path == "leave" && controller == "legacy");
+        if early {
+            let first = hub
+                .execute(&account, &bridge, "subscribe", &subscribe)
+                .await
+                .unwrap();
+            if path == "disconnect" {
+                assert_eq!(first["replayed"], 0);
+                account.lock().await.closed(&direct, false).await;
+            } else {
+                assert_eq!(first["replayed"], 1);
+            }
+        }
+        let before_mirror = store.deliveries(a, &endpoint.id, 0).await.unwrap();
+        let mut agent = view("lead");
+        if path == "leave" {
+            agent = view("renamed");
+            agent["was"] = json!("lead");
+        }
+        hub.execute(
+            &account,
+            &bridge,
+            "mirror",
+            &json!({"endpoints":[agent],"full":true}),
+        )
+        .await
+        .unwrap();
+        if !early {
+            hub.execute(&account, &bridge, "subscribe", &subscribe)
+                .await
+                .unwrap();
+        }
+        let mut ids = Vec::new();
+        let mut seqs = Vec::new();
+        while let Ok(batch) = rx.try_recv() {
+            for frame in batch.lines() {
+                let v: Value = serde_json::from_str(frame).unwrap();
+                if v["method"] == "deliver" {
+                    ids.push(v["params"]["message"]["id"].clone());
+                    seqs.push(v["params"]["seq"].as_i64().unwrap());
+                }
+            }
+        }
+        let keep = controller == "same";
+        let expected = if keep {
+            json!(["assigned", "asked", "plain"])
+        } else {
+            json!(["plain"])
+        };
+        assert_eq!(json!(ids), expected, "{path} {controller}");
+        assert_eq!(
+            before_mirror.len(),
+            if keep || path == "leave" { 3 } else { 1 }
+        );
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+        let ack = hub
+            .execute(&account, &bridge, "ack", &json!({"seqs":seqs}))
+            .await
+            .unwrap();
+        assert_eq!(ack["acked"], seqs.len());
+        let again = hub
+            .execute(&account, &bridge, "subscribe", &subscribe)
+            .await
+            .unwrap();
+        assert_eq!(again["replayed"], 0);
+        let drops: Vec<_> = store
+            .events(a, scp_relay_store::EventLog::Audit, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "objectives_mail_dropped")
+            .collect();
+        assert_eq!(drops.len(), usize::from(!keep));
+        if let Some(drop) = drops.first() {
+            assert_eq!(drop.endpoint.as_ref(), Some(&endpoint.id));
+            assert_eq!(drop.reference, None);
+            assert_eq!(
+                serde_json::from_str::<Value>(&drop.detail).unwrap(),
+                json!({"deliveries":2,"reason":"adoption"})
+            );
+        }
+    }
 }
 
 #[tokio::test]

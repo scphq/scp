@@ -504,6 +504,7 @@ impl AccountHub {
         };
         let mut updated = Vec::new();
         let mut adopted = Vec::new();
+        let mut authority = &c;
         let bound = c.role == "bridge"
             || rows
                 .iter()
@@ -524,15 +525,17 @@ impl AccountHub {
                 e.fields = f.to_string();
                 if direct
                     && e.token_hash.is_some()
-                    && self
+                    && e.machine == c.machine
+                    && let Some(bridge) = self
                         .connections
                         .values()
-                        .any(|other| other.role == "bridge" && other.machine == e.machine)
+                        .find(|other| other.role == "bridge" && other.machine == e.machine)
                 {
-                    e.token_hash = None;
+                    // The live bridge owns this write even if the client's binding ended.
+                    authority = bridge;
                     changes
-                        .renew_deliveries
-                        .push((e.id.clone(), crate::now_ms()));
+                        .adopt_claims
+                        .push((e.id.clone(), e.token_hash.take(), crate::now_ms()));
                     adopted.push(e.id.clone());
                 }
                 if changed || direct {
@@ -551,13 +554,13 @@ impl AccountHub {
             m.last_seen = Some(crate::now_ms());
             changes.machines.push(m);
         }
-        if bound && let Some(g) = &c.grant {
+        if bound && let Some(g) = &authority.grant {
             changes
                 .require_machines
                 .push((c.machine.clone(), Some(g.token_id.clone())));
             changes
                 .require_bindings
-                .push((c.machine.clone(), c.binding.clone()));
+                .push((c.machine.clone(), authority.binding.clone()));
         }
         if self.write_rows(changes).await.is_ok() {
             if bound {
@@ -766,17 +769,27 @@ impl AccountHub {
             };
             let (value, from_ep) = &messages[&d.message_id];
             if !value["obj"].is_null() && !e.machine.is_empty() {
+                if machines.is_none() {
+                    machines = Some(self.store.machines(&self.account_id).await?);
+                }
+                let known = machines.as_deref().unwrap_or_default();
                 if !serves.contains_key(&e.machine) {
-                    if machines.is_none() {
-                        machines = Some(self.store.machines(&self.account_id).await?);
-                    }
-                    let known = machines.as_deref().unwrap_or_default();
                     serves.insert(
                         e.machine.clone(),
                         self.obj_machine(&e.machine, known).await?,
                     );
                 }
                 if serves.get(&e.machine) == Some(&false) {
+                    continue;
+                }
+                // A bridge can subscribe after leave but before its first mirror.
+                let f = fields(e);
+                if f["auth"] != "account+bridge"
+                    && !known.iter().any(|m| {
+                        m.name == e.machine
+                            && scp_relay_store::claim_controller(&f) == Some(m.actor_id.as_str())
+                    })
+                {
                     continue;
                 }
             }
