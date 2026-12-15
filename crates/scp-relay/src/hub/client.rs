@@ -224,9 +224,12 @@ impl AccountHub {
                             .await?
                         {
                             let reply = self.delivery_value(&d, true).await?;
-                            self.received(&c.endpoint, std::slice::from_ref(&reply))
-                                .await?;
-                            return Ok(json!({"id":request,"reply":reply}));
+                            let mut access = obj::MailAccess::default();
+                            if access.can_receive(self, &c.endpoint, &reply).await? {
+                                self.received(&c.endpoint, std::slice::from_ref(&reply))
+                                    .await?;
+                                return Ok(json!({"id":request,"reply":reply}));
+                            }
                         }
                         Ok(if stored.expires_at <= crate::now_ms() {
                             json!({"id":request,"expired":true})

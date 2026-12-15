@@ -175,6 +175,7 @@ struct Connection {
     parts: bool,
     /// the `via` and `obj` an ask or chat turn the hub sends on an objectives thread carries
     obj_tag: Option<(Value, Value)>,
+    obj_holder: Option<obj_host::MailHolder>,
     judged: Option<Box<judge::JudgedSend>>,
     release: Option<Box<judge::Release>>,
 }
@@ -228,7 +229,7 @@ pub struct AccountHub {
     hub_credentials: std::collections::HashSet<String>,
     obj_stores: Arc<obj::ObjStores>,
     /// the account's objectives engine, once opened
-    obj: Option<Arc<obj::ObjHome>>,
+    obj: tokio::sync::OnceCell<Arc<obj::ObjHome>>,
     /// recent events and chat turns published to a dashboard
     obj_published: obj_host::Published,
     /// Committed asks and turns waiting for their own judge round.
@@ -707,6 +708,15 @@ impl Drop for RpcConnection {
 impl Hub {
     /// Construct a registry over a single-process store.
     pub fn new(store: Arc<dyn RelayStore>, limits: crate::http::Limits) -> Self {
+        if !store.supports_objective_mail() {
+            tracing::error!(
+                "RelayStore::supports_objective_mail returned false. Queued objectives mail is retained but withheld from recipients."
+            );
+        }
+        Self::registry(store, limits)
+    }
+
+    fn registry(store: Arc<dyn RelayStore>, limits: crate::http::Limits) -> Self {
         let (shutdown, _) = watch::channel(false);
         Self {
             accounts: Mutex::new(HashMap::new()),
@@ -787,7 +797,7 @@ impl Hub {
             judge: self.judge.clone(),
             topics: self.topics,
             objectives: self.objectives.clone(),
-            ..Self::new(self.store.clone(), self.limits.clone())
+            ..Self::registry(self.store.clone(), self.limits.clone())
                 .with_wake(wake.unwrap_or_else(|| self.wake_options.clone()))
         }
     }
@@ -870,7 +880,7 @@ impl Hub {
                         judge_setup: self.judge.clone(),
                         hub_credentials: std::collections::HashSet::new(),
                         obj_stores: self.objectives.clone(),
-                        obj: None,
+                        obj: tokio::sync::OnceCell::new(),
                         obj_published: obj_host::Published::default(),
                         obj_kept: HashMap::new(),
                         obj_sending: std::collections::HashSet::new(),
