@@ -554,13 +554,6 @@ impl Connection {
         changes
             .require_bindings
             .push((self.machine.clone(), bound.and_then(|m| m.binding.clone())));
-        // A replacement in place keeps the machine's creation time.
-        if bound.is_some_and(|m| m.actor_id != g.actor_id || m.user_id != g.user_id) {
-            changes.states.push((
-                format!("obj_binding:{}", self.machine),
-                Some(now.to_string()),
-            ));
-        }
         self.binding = Some(
             bound
                 .filter(|m| m.actor_id == g.actor_id && m.user_id == g.user_id)

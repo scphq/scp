@@ -1693,6 +1693,23 @@ async fn refresh_suite(s: &dyn RelayStore, base: &Endpoint, machine: &Machine) {
     };
     s.put_machine(a, m.clone()).await.unwrap();
     s.put_endpoint(a, e.clone()).await.unwrap();
+    m.token_id = "replacement".into();
+    let rebind = HubWrite {
+        machines: vec![m.clone()],
+        holder_at: Some(10),
+        ..HubWrite::default()
+    };
+    let mut invalid = rebind.clone();
+    invalid.holder_at = Some(11);
+    invalid.states.push(("invalid".into(), Some("{".into())));
+    assert!(matches!(
+        s.hub_write(a, invalid).await,
+        Err(StoreError::Conflict)
+    ));
+    s.hub_write(a, rebind).await.unwrap();
+    m.actor_id = "next".into();
+    m.last_seen = Some(9);
+    s.put_machine(a, m.clone()).await.unwrap();
     let mut msg = message("refresh-mail");
     msg.envelope = r#"{"obj":{"item":"private"}}"#.into();
     let delivery = NewDelivery {
@@ -1706,6 +1723,23 @@ async fn refresh_suite(s: &dyn RelayStore, base: &Endpoint, machine: &Machine) {
     e.last_seen = Some(20);
     STATEMENTS
         .scope(Default::default(), async {
+            s.hub_write(
+                a,
+                HubWrite {
+                    holder_at: Some(19),
+                    states: vec![("refresh".into(), Some("true".into()))],
+                    ..HubWrite::default()
+                },
+            )
+            .await
+            .unwrap();
+            let mut sql = STATEMENTS.with(|q| q.take());
+            sql.retain(|q| !q.starts_with("SELECT pg_advisory_xact_lock"));
+            assert_eq!(sql.len(), 3, "{sql:?}");
+            assert!(sql[0].starts_with("BEGIN"));
+            assert!(sql[1].starts_with("INSERT INTO hub_state"));
+            assert_eq!(sql[2], "COMMIT");
+
             s.put_endpoint(a, e.clone()).await.unwrap();
             let sql = STATEMENTS.with(|q| q.take());
             assert_eq!(sql.len(), 1, "{sql:?}");
@@ -1736,6 +1770,13 @@ async fn refresh_suite(s: &dyn RelayStore, base: &Endpoint, machine: &Machine) {
             assert!(sql.iter().all(|q| !q.contains("RETURNING")));
         })
         .await;
+    let keys = [
+        format!("obj_binding:{}", m.name),
+        format!("obj_holder:{}", e.id),
+    ];
+    let evidence = s.states(a, &keys).await.unwrap();
+    assert_eq!(evidence.get(&keys[0]).map(String::as_str), Some("10"));
+    assert!(!evidence.contains_key(&keys[1]));
     assert_eq!(
         s.endpoints(a, Some(&m.name)).await.unwrap(),
         vec![e.clone()]
@@ -1797,6 +1838,8 @@ async fn refresh_suite(s: &dyn RelayStore, base: &Endpoint, machine: &Machine) {
         serde_json::from_str::<serde_json::Value>(&drop.detail).unwrap(),
         serde_json::json!({"deliveries":1,"reason":"reclaim"})
     );
+    s.remove_machine(a, &m.name, None).await.unwrap();
+    assert_eq!(s.state(a, &keys[0]).await.unwrap().as_deref(), Some("21"));
 }
 
 async fn hub_suite(s: Arc<dyn RelayStore>) {

@@ -661,6 +661,16 @@ impl Transaction {
         }
         Ok(())
     }
+    async fn record_binding_change(&mut self, a: &str, name: &str, at: i64) -> Result<()> {
+        self.execute(
+            "INSERT INTO hub_state(account_id,key,payload) VALUES($1,$2,$3)
+             ON CONFLICT(account_id,key) DO UPDATE SET payload=excluded.payload
+             WHERE CAST(hub_state.payload AS BIGINT)<CAST(excluded.payload AS BIGINT)",
+            args![a, &format!("obj_binding:{name}"), &at.to_string()],
+        )
+        .await?;
+        Ok(())
+    }
     /// All holder writes run under the account lock, before any general inbox cleanup.
     async fn change_holders(&mut self, a: &str, changes: &HubWrite) -> Result<HolderChanges> {
         if changes.purge {
@@ -670,20 +680,24 @@ impl Transaction {
                 .await?;
         }
         let mut result = HolderChanges::default();
-        let mut drops = Vec::new();
         let mut bindings = BTreeMap::new();
         for name in &changes.remove_machines {
-            let count = self
-                .execute(
-                    "DELETE FROM machines WHERE account_id=$1 AND name=$2",
+            let rows = self
+                .rows(
+                    "DELETE FROM machines WHERE account_id=$1 AND name=$2
+                     RETURNING COALESCE(last_seen,created_at) AS seen",
                     args![a, name],
                 )
                 .await?;
-            if count > 0 {
+            if let Some(row) = rows.first() {
                 result.removed = true;
-                if let Some(tomb) = changes.tombstones.iter().find(|t| t.name == *name) {
+                let at = if let Some(tomb) = changes.tombstones.iter().find(|t| t.name == *name) {
                     bindings.entry(name).or_insert(tomb.at);
-                }
+                    tomb.at
+                } else {
+                    changes.holder_at.unwrap_or(row.int("seen")?)
+                };
+                self.record_binding_change(a, name, at).await?;
             }
         }
         for m in &changes.machines {
@@ -707,6 +721,7 @@ impl Transaction {
                 .await?;
             if refreshed == 0 {
                 let at = changes.holder_at.or(m.last_seen).unwrap_or(m.created_at);
+                self.record_binding_change(a, &m.name, at).await?;
                 bindings.entry(&m.name).or_insert(at);
                 self.execute("INSERT INTO machines(account_id,name,token_id,actor_id,user_id,kind,created_at,last_seen,payload) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(account_id,name) DO UPDATE SET token_id=excluded.token_id,actor_id=excluded.actor_id,user_id=excluded.user_id,kind=excluded.kind,created_at=excluded.created_at,last_seen=excluded.last_seen,payload=excluded.payload",args![a,&m.name,&m.token_id,&m.actor_id,&m.user_id,&m.kind,m.created_at,m.last_seen,&payload]).await?;
             }
@@ -719,6 +734,7 @@ impl Transaction {
         for v in &changes.tombstones {
             self.execute("INSERT INTO machine_tombstones(account_id,name,at,payload,actor_id,user_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id,name) DO UPDATE SET at=excluded.at,payload=excluded.payload,actor_id=excluded.actor_id,user_id=excluded.user_id",args![a,&v.name,v.at,&json(v)?,&v.actor_id,&v.user_id]).await?;
         }
+        let mut binding_drops = Vec::new();
         for (name, at) in bindings {
             let ids = self
                 .texts(
@@ -728,7 +744,7 @@ impl Transaction {
                     "id",
                 )
                 .await?;
-            drops.extend(ids.into_iter().map(|id| (id, at, "reclaim")));
+            binding_drops.extend(ids.into_iter().map(|id| (id, at, "reclaim")));
         }
         for id in &changes.remove_endpoints {
             result.removed |= self
@@ -748,7 +764,7 @@ impl Transaction {
         if replacements.is_empty()
             && changes.claim_members.is_empty()
             && changes.adopt_claims.is_empty()
-            && drops.is_empty()
+            && binding_drops.is_empty()
         {
             return Ok(result);
         }
@@ -790,6 +806,7 @@ impl Transaction {
                 queued.extend(self.texts(&sql, args, "endpoint").await?);
             }
         }
+        let mut drops = Vec::new();
         for e in &replacements {
             let at = changes.holder_at.or(e.last_seen).unwrap_or(e.created_at);
             let Some(row) = previous.get(&e.id) else {
@@ -881,8 +898,20 @@ impl Transaction {
             )
             .await?;
         }
+        // Claims, adoptions and endpoint replacements can change a holder on a stable binding.
+        for (endpoint, at, _) in &drops {
+            let key = format!("obj_holder:{endpoint}");
+            self.execute(
+                "INSERT INTO hub_state(account_id,key,payload)
+                 SELECT $1,$2,$3 FROM endpoints WHERE account_id=$1 AND id=$4 AND created_at<$5
+                 ON CONFLICT(account_id,key) DO UPDATE SET payload=excluded.payload
+                 WHERE CAST(hub_state.payload AS BIGINT)<$5",
+                args![a, &key, &at.to_string(), endpoint, *at],
+            )
+            .await?;
+        }
         let mut seen = std::collections::HashSet::new();
-        for (id, at, reason) in &drops {
+        for (id, at, reason) in binding_drops.iter().chain(&drops) {
             if seen.insert(id) {
                 self.drop_objective_mail(a, id, *at, reason).await?;
             }
@@ -896,21 +925,6 @@ impl Transaction {
         now: i64,
         reason: &str,
     ) -> Result<()> {
-        // A held or staged send may be the only mail for an existing endpoint.
-        self.execute(
-            "INSERT INTO hub_state(account_id,key,payload)
-             SELECT $1,$2,$3 FROM endpoints WHERE account_id=$1 AND id=$4 AND created_at<$5
-             ON CONFLICT(account_id,key) DO UPDATE SET payload=excluded.payload
-             WHERE CAST(hub_state.payload AS BIGINT)<$5",
-            args![
-                a,
-                &format!("obj_holder:{endpoint}"),
-                &now.to_string(),
-                endpoint,
-                now
-            ],
-        )
-        .await?;
         let tag = match self {
             Self::Sqlite(_) => "json_extract(m.envelope,'$.obj')",
             Self::Postgres(_) => r"replace(m.envelope, E'\\u0000', E'\\u0001')::json->>'obj'",
