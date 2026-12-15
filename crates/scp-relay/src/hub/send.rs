@@ -578,7 +578,13 @@ impl AccountHub {
         while messages.is_empty() {
             let page = self
                 .store
-                .open_deliveries(&self.account_id, &c.endpoint, cursor, crate::now_ms(), limit)
+                .open_deliveries(
+                    &self.account_id,
+                    &c.endpoint,
+                    cursor,
+                    crate::now_ms(),
+                    limit,
+                )
                 .await?;
             for d in &page {
                 cursor = d.seq;

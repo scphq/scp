@@ -783,7 +783,10 @@ impl AccountHub {
                 if machines.is_none() && access.machines().is_none() {
                     machines = Some(self.store.machines(&self.account_id).await?);
                 }
-                let known = access.machines().or(machines.as_deref()).unwrap_or_default();
+                let known = access
+                    .machines()
+                    .or(machines.as_deref())
+                    .unwrap_or_default();
                 if !serves.contains_key(&e.machine) {
                     serves.insert(
                         e.machine.clone(),

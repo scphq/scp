@@ -651,7 +651,10 @@ async fn objectives_replay_holds_hidden_mail_until_access_returns() {
         json!({"space":"work","principal":principal,"remove":true}),
     )
     .await;
-    assert_eq!(call(&direct, "inbox", json!({})).await["messages"], json!([]));
+    assert_eq!(
+        call(&direct, "inbox", json!({})).await["messages"],
+        json!([])
+    );
     let peek = call(&direct, "message", json!({"id":id})).await;
     assert_eq!(peek, json!({"message":null}));
     let plain = call(

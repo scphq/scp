@@ -335,7 +335,10 @@ impl MailAccess {
         view: &ReadView,
         recipient: &str,
     ) -> Option<ObjCaller> {
-        let endpoint = view.rows.iter().find(|e| e.id == recipient && !retired(e))?;
+        let endpoint = view
+            .rows
+            .iter()
+            .find(|e| e.id == recipient && !retired(e))?;
         let machine = view
             .directory
             .machines
