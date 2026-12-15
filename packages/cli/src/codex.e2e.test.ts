@@ -5,8 +5,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { startBroker } from "@scp-dev/broker"
 import { codexHookTrust } from "./codex-trust"
+import { routedHooks } from "./hook-test"
 import { hookEntries } from "./hooks"
-import { codexBinary, codexVersion, requireCodex } from "./test-setup"
+import { codexBinary, codexVersion, nativeCli, requireCodex, swarmBinary } from "./test-setup"
 
 const cli = join(import.meta.dir, "cli.ts")
 const bin = codexBinary || join(import.meta.dir, "..", "node_modules", ".bin", "codex")
@@ -117,22 +118,26 @@ const requireOffline = requireCodex && process.platform === "linux"
 test.skipIf(skip || (!binaryError && !offline && !requireOffline))(
   "codex reports trusted, modified and untrusted hooks without network access",
   () => {
-    if (!offline) throw new Error("The release check requires unshare -rn true to succeed")
+    if (!offline) throw new Error("The Codex test requires unshare -rn true to succeed")
     const root = realpathSync(mkdtempSync(join(tmpdir(), "scp-offline-")))
     cleanups.push(() => rmSync(root, { recursive: true, force: true }))
     const file = join(root, "hooks.json")
     writeFileSync(file, JSON.stringify({ hooks: hookEntries("codex") }))
-    const script = `import { codexHookTrust } from ${JSON.stringify(join(import.meta.dir, "codex-trust.ts"))}
-console.log(JSON.stringify(await codexHookTrust({ env: process.env, bin: ${JSON.stringify(bin)}, file: ${JSON.stringify(file)} })))`
-    const probe = () => {
-      const result = spawnSync(offline[0]!, [...offline.slice(1), process.execPath, "--no-env-file", "-e", script], {
+    symlinkSync(bin, join(root, "codex"))
+    const isolated = (...args: string[]) => {
+      const result = spawnSync(offline[0]!, [...offline.slice(1), ...args], {
         cwd: root,
-        env: { PATH: process.env.PATH, HOME: root, CODEX_HOME: root },
+        env: { PATH: `${root}:${process.env.PATH}`, HOME: root, CODEX_HOME: root },
         encoding: "utf8",
         timeout: 7000,
       })
       expect(result.status, result.error?.message ?? result.stderr).toBe(0)
-      const trust = JSON.parse(result.stdout) as Awaited<ReturnType<typeof codexHookTrust>>
+      return result.stdout
+    }
+    const script = `import { codexHookTrust } from ${JSON.stringify(join(import.meta.dir, "codex-trust.ts"))}
+console.log(JSON.stringify(await codexHookTrust({ env: process.env, bin: ${JSON.stringify(bin)}, file: ${JSON.stringify(file)} })))`
+    const probe = () => {
+      const trust = JSON.parse(isolated(process.execPath, "--no-env-file", "-e", script)) as Awaited<ReturnType<typeof codexHookTrust>>
       if ("reason" in trust) throw new Error(trust.reason)
       return trust.hooks
     }
@@ -145,8 +150,14 @@ console.log(JSON.stringify(await codexHookTrust({ env: process.env, bin: ${JSON.
         `[hooks.state.${JSON.stringify(second!.key)}]\ntrusted_hash = "old"\n`,
     )
     expect(probe().map((hook) => hook.status)).toEqual(["trusted", "modified", "untrusted", "untrusted", "untrusted", "untrusted"])
+    if (nativeCli) {
+      const output = isolated(swarmBinary!, "hooks", "install", "--harness", "codex", "--scope", "user", "--print")
+      expect(output).toContain(
+        `# ! Codex is skipping the swarm hooks for UserPromptSubmit, PostToolUse, Stop, SubagentStop, SessionEnd in ${file}: they are not trusted.`,
+      )
+    }
   },
-  15000,
+  30_000,
 )
 
 function fixture(interactive: boolean) {
@@ -374,10 +385,10 @@ for (const state of ["untrusted", "trusted", "modified", "legacy cleanup"] as co
         XDG_STATE_HOME: join(root, ".local", "state"),
         XDG_CACHE_HOME: join(root, ".cache"),
         XDG_DATA_HOME: join(root, ".data"),
-        SCP_NATIVE: "0",
+        ...(nativeCli ? { SCP_NATIVE: "1", SCP_SWARM_BIN: swarmBinary, SCP_ROUTE_LOG: process.env.SCP_ROUTE_LOG } : { SCP_NATIVE: "0" }),
         SCP_DIR: dir,
       }
-      const broker = await startBroker({ dir, env, policyPath: join(root, "policy.json") })
+      const broker = await startBroker({ dir, env, policyPath: join(root, "policy.json"), ...routedHooks(dir) })
       cleanups.push(() => broker.stop())
       const { core } = broker
       const accept = core.prompted.bind(core)
@@ -500,6 +511,8 @@ wire_api = "responses"
       const status = await swarm("status", "--all", "--json")
       expect(JSON.parse(status.stdout)).toHaveProperty("endpoints")
       expect(status.stderr.includes(warning)).toBe(!active)
+      const cached = JSON.parse(readFileSync(join(dir, "codex-trust.json"), "utf8")) as { hooks: { status: string }[] }
+      expect(cached.hooks.map((hook) => hook.status)).toEqual(Array(6).fill(active ? "trusted" : state))
       if (state === "untrusted") {
         const noop = await setup()
         expect(noop.stdout).toContain("up to date")
