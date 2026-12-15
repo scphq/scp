@@ -874,7 +874,7 @@ test("hub alarms count spaced failures without sockets and drop only the event t
 })
 
 async function chatSetup(held: boolean) {
-  const { hub, bridge, member, call, db, clock, sql, frames, deps } = setup()
+  const { hub, bridge, member, call, db, clock, sql, frames, deps, connect, ok } = setup()
   const judge = new FakeJudgeClient([JSON.stringify({ verdict: "hold", categories: ["private"], reason: "test", redactions: [] })])
   if (held)
     hub.configureJudge(
@@ -904,7 +904,7 @@ async function chatSetup(held: boolean) {
       .filter((d) => d.message.thread === `chat:${chat.id}`)
       .map((d) => d.message.id)
   const record = (id: string) => sql.all<{ value: string }>("SELECT value FROM obj_host_state WHERE key = ?", `hold:${id}`)[0]?.value
-  return { hub, call, owner, db, clock, chat, item, sql, frames, deps, send, turns, deliveries, record }
+  return { hub, call, owner, db, clock, chat, item, sql, frames, deps, send, turns, deliveries, record, connect, ok }
 }
 
 for (const state of ["unsent", "pending"]) {
@@ -1082,15 +1082,59 @@ test("a held send to an unknown member follows the original machine binding acro
   expect(core.checkObjectiveHolder(endpoint.address, legacy)).toBe(false)
 })
 
+async function legacyChatHold() {
+  const fixture = await heldChat()
+  const { sql, id, chat } = fixture
+  sql.all("UPDATE judge_holds SET origin = json_remove(origin, '$.objHolder', '$.obj.to') WHERE id = ?", id)
+  sql.all("UPDATE obj_chats SET endpoint_id = NULL WHERE id = ?", chat.id)
+  return fixture
+}
+
 test("a held chat turn without a holder record reaches the unchanged endpoint", async () => {
-  const { hub, call, owner, db, sql, chat, deliveries } = await chatSetup(true)
-  await call(owner, "obj_chat_send", { chat: chat.id, text: "private turn" })
-  const id = hub.holds()[0]!.id
-  db.query("UPDATE judge_holds SET origin = json_remove(origin, '$.objHolder') WHERE id = ?").run(id)
-  const released = await hub.holdRelease(id, { by: owner.member })
+  const { release, sql, deliveries } = await legacyChatHold()
+  const released = await release()
   expect(deliveries()).toEqual([released.id])
   expect(objectiveMailDrops(sql)).toEqual([])
 })
+
+test("a legacy chat hold drops once when another member claims the retired endpoint's address", async () => {
+  const { hub, connect, ok, clock, item, chat, sql, id, release, notices, turns } = await legacyChatHold()
+  const admin = connect("admin", "n", { role: "admin" })
+  await ok(admin, "hello", { protocol: PROTOCOL, observe: true })
+  await ok(admin, "machines_rm", { name: "laptop" })
+  const claim = (handle: string) => ok(connect("next", "n"), "hello", { protocol: PROTOCOL, machine: "laptop", claim: { handle, exact: true } })
+  // Only the replacement endpoint is newer than the hold.
+  await claim("other")
+  clock.now++
+  const { endpoint } = await claim("impl")
+  expect(endpoint.id).not.toBe(item.agent)
+  expect(sql.all("SELECT value FROM hub_state WHERE key = ?", `obj_holder:${endpoint.id}`)).toEqual([])
+  await expect(release()).rejects.toMatchObject({ code: "not_found", message: "message not delivered because the objectives recipient changed" })
+  expect(hub.holdShow(id).state).toBe("refused")
+  await expect(release()).rejects.toMatchObject({ code: "not_found" })
+  expect(sql.all("SELECT id FROM messages WHERE thread = ?", `chat:${chat.id}`)).toEqual([])
+  expect(turns()).toMatchObject([{ from_kind: "unsent", text: "" }])
+  expect(notices()).toEqual([{ body: expect.stringContaining("was not delivered because the objectives recipient changed") }])
+  expect(objectiveMailDrops(sql)).toEqual([{ endpoint: endpoint.id, deliveries: 1, reason: "carry" }])
+})
+
+for (const change of ["new binding", "revoked binding", "invalid endpoint time", "invalid holder time", "invalid hold time"]) {
+  test(`a legacy chat hold drops on a later or invalid timestamp (${change})`, async () => {
+    const { hub, clock, item, sql, id, release } = await legacyChatHold()
+    clock.now++
+    if (change === "new binding") sql.all("UPDATE machines SET created_at = ? WHERE name = 'laptop'", clock.now)
+    if (change === "revoked binding") {
+      hub.revoke({ tokenId: "tok_l" })
+      sql.all("DELETE FROM hub_state WHERE key = ?", `obj_holder:${item.agent}`)
+    }
+    if (change === "invalid endpoint time") sql.all("UPDATE endpoints SET created_at = 'unknown' WHERE id = ?", item.agent)
+    if (change === "invalid holder time") sql.all("INSERT OR REPLACE INTO hub_state (key, value) VALUES (?, 1.5)", `obj_holder:${item.agent}`)
+    if (change === "invalid hold time") sql.all("UPDATE judge_holds SET created_at = 'unknown' WHERE id = ?", id)
+    const prior = objectiveMailDrops(sql)
+    await expect(release()).rejects.toMatchObject({ code: "not_found", message: "message not delivered because the objectives recipient changed" })
+    expect(objectiveMailDrops(sql)).toEqual([...prior, { endpoint: item.agent, deliveries: 1, reason: "carry" }])
+  })
+}
 
 for (const change of ["different member", "unknown member on a new binding"]) {
   test(`a held chat turn is taken back once (${change})`, async () => {
@@ -1112,12 +1156,11 @@ for (const change of ["different member", "unknown member on a new binding"]) {
   })
 }
 
-async function changedChatHolder() {
+async function heldChat() {
   const fixture = await chatSetup(true)
-  const { hub, send, db, owner, sql } = fixture
+  const { hub, send, owner, sql } = fixture
   await send()
   const id = hub.holds()[0]!.id
-  db.run("UPDATE machines SET actor_id = 'n' WHERE name = 'laptop'")
   const release = (review = hub) => review.holdRelease(id, { by: owner.member })
   const notices = () =>
     sql.all(
@@ -1127,6 +1170,12 @@ async function changedChatHolder() {
       id,
     )
   return { ...fixture, id, release, notices }
+}
+
+async function changedChatHolder() {
+  const fixture = await heldChat()
+  fixture.db.run("UPDATE machines SET actor_id = 'n' WHERE name = 'laptop'")
+  return fixture
 }
 
 test("a failed carry drop rolls back its audit and leaves no releasing hold", async () => {

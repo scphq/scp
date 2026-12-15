@@ -479,12 +479,26 @@ export class FederatedCore extends RelayCore {
         const current = this.objectiveHolder(endpoint)
         const sameBinding = !!prior.bindingKey && prior.bindingKey === current.bindingKey && (prior.binding === null || prior.binding === current.binding)
         if (prior.member && current.member ? prior.member === current.member : sameBinding) return true
-      } else if (heldAt !== undefined && !one(this.sql, "SELECT 1 FROM hub_state WHERE key = ? AND value > ?", `obj_holder:${endpoint}`, heldAt)) {
-        return true
-      }
+      } else if (heldAt !== undefined && this.legacyObjectiveHolder(endpoint, heldAt)) return true
     }
     this.audit("objectives_mail_dropped", endpoint, null, { deliveries: 1, reason: "carry" })
     return false
+  }
+
+  private legacyObjectiveHolder(endpoint: string, heldAt: number): boolean {
+    const row = this.byId(endpoint) as FederatedRow | undefined
+    if (!row || !Number.isSafeInteger(heldAt) || !Number.isSafeInteger(row.created_at) || row.created_at > heldAt) return false
+    const machine = row.remote ? machinePart(row.remote) : null
+    const changes = this.sql.all<{ at: number }>(
+      `SELECT value AS at FROM hub_state WHERE key = ?
+       UNION ALL SELECT created_at FROM machines WHERE name = ?
+       UNION ALL SELECT at FROM machine_tombstones WHERE name = ? AND NOT EXISTS (SELECT 1 FROM machines WHERE name = ?)`,
+      `obj_holder:${endpoint}`,
+      machine,
+      machine,
+      machine,
+    )
+    return changes.every(({ at }) => Number.isSafeInteger(at) && at <= heldAt)
   }
 
   protected override objController(id: string): string | null {
