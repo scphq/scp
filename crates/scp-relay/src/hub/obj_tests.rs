@@ -2201,7 +2201,7 @@ async fn check_upkeep_on_error(
         .lock()
         .await
         .obj
-        .as_ref()
+        .get()
         .unwrap()
         .host
         .skew
@@ -4758,7 +4758,7 @@ struct AskStop {
 
 impl AccountHub {
     pub(super) async fn pause_ask(&self, point: AskPoint) {
-        let Some(home) = &self.obj else { return };
+        let Some(home) = self.obj.get() else { return };
         let stop = home.pause.ask.lock().unwrap().take_if(|s| s.point == point);
         if let Some(stop) = stop {
             stop.arrive.send(()).unwrap();
