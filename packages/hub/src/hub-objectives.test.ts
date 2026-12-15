@@ -2887,16 +2887,20 @@ test("objectives adoption after grant revocation starts with no queued objective
   expect(objectiveMailDrops(sql)).toHaveLength(1)
 })
 
-test("a direct re-claim on an unchanged binding audits the dropped objectives mail once", async () => {
-  const { hub, direct, sql, endpoint, connect, ok } = await queuedObjectiveMail()
-  direct.close()
-  hub.closed(direct)
-  const next = connect("grant", "m", { role: "owner" })
-  const claimed = await ok(next, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
-  expect(claimed.endpoint.id).toBe(endpoint)
-  expect((await ok(next, "inbox")).messages).toEqual([])
-  expect(objectiveMailDrops(sql)).toEqual([{ endpoint, deliveries: 2, reason: "reclaim" }])
-})
+for (const member of ["same", "unknown"]) {
+  test(`a direct re-claim keeps objectives mail for the ${member} member on an unchanged binding`, async () => {
+    const { hub, direct, sql, endpoint, connect, ok, messages } = await queuedObjectiveMail()
+    direct.close()
+    hub.closed(direct)
+    if (member === "unknown") sql.all("UPDATE endpoints SET obj_controller = NULL WHERE id = ?", endpoint)
+    const next = connect("grant", "m", { role: "owner" })
+    const claimed = await ok(next, "hello", { protocol: PROTOCOL, machine: "desk", claim: { handle: "lead" } })
+    expect(claimed.endpoint.id).toBe(endpoint)
+    expect((await ok(next, "inbox")).messages).toEqual(messages)
+    expect(objectiveMailDrops(sql)).toEqual([])
+    expect(sql.all("SELECT obj_controller FROM endpoints WHERE id = ?", endpoint)).toEqual([{ obj_controller: "mb_m" }])
+  })
+}
 
 test("ending membership audits objectives mail before revoking the member's bindings", async () => {
   const { hub, sql, endpoint } = await queuedObjectiveMail()
@@ -3013,13 +3017,13 @@ test("objectives adoption after upgrade does not restore or audit previously del
   expect(objectiveMailDrops(sql)).toEqual([])
 })
 
-for (const missing of ["before", "after", "before and after"]) {
-  test(`objectives adoption drops and audits mail when the controller is unknown ${missing} adoption`, async () => {
+for (const member of ["known", "unknown"]) {
+  test(`objectives adoption without a machine binding drops mail for a ${member} claim member`, async () => {
     const { hub, direct, sql, endpoint } = await queuedObjectiveMail()
     direct.close()
     hub.closed(direct)
-    if (missing !== "after") sql.all("UPDATE endpoints SET obj_controller = NULL WHERE id = ?", endpoint)
-    if (missing !== "before") sql.all("DELETE FROM machines WHERE name = 'desk'")
+    if (member === "unknown") sql.all("UPDATE endpoints SET obj_controller = NULL WHERE id = ?", endpoint)
+    sql.all("DELETE FROM machines WHERE name = 'desk'")
     // biome-ignore lint/complexity/useLiteralKeys: exercise adoption without a machine binding
     expect(hub["relay"].adoptClaimed("desk")).toEqual([])
     expect(sql.all("SELECT seq FROM deliveries WHERE endpoint = ?", endpoint)).toEqual([])
@@ -3041,7 +3045,8 @@ test("objectives adoption counts drops separately for each endpoint in one hello
     hub.closed(socket)
   }
   sql.all("UPDATE endpoints SET obj_controller = 'mb_n' WHERE id = ?", endpoint)
-  const [other] = sql.all<{ id: string }>("UPDATE endpoints SET obj_controller = NULL WHERE remote = 'desk/other' RETURNING id")
+  const [other] = sql.all<{ id: string }>("UPDATE endpoints SET obj_controller = 'mb_n' WHERE remote = 'desk/other' RETURNING id")
+  sql.all("UPDATE endpoints SET obj_controller = NULL WHERE remote = 'desk/kept'")
   const bridge = connect("grant", "m", { role: "owner" })
   await ok(bridge, "hello", adoptionHello)
   await ok(bridge, "subscribe")

@@ -419,10 +419,9 @@ impl AccountHub {
     }
     /// Retires the rows of a machine that is released or expires: each leaves the machine under the
     /// handle `_gone_<id>`, offline and without its resume token, keeping its id, the messages it sent
-    /// and the ordinary deliveries it read. With `queue`, its unread deliveries go, and each of their messages
+    /// and the deliveries it read. With `queue`, its unread deliveries go, and each of their messages
     /// that no other delivery, reply or request keeps. Answers the retired agents, whose lanes are released once the write commits.
     fn retire(rows: Vec<Endpoint>, queue: bool, changes: &mut HubWrite) -> Vec<String> {
-        changes.holder_at = Some(crate::now_ms());
         let agents = rows
             .iter()
             .filter(|e| e.kind == "agent")

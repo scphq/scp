@@ -733,20 +733,12 @@ async fn check_adoption(path: &str) {
         machine.binding = None;
         store.put_machine(a, machine).await.unwrap();
         let now = crate::now_ms();
-        for (id, kind) in [
-            ("assigned", "status"),
-            ("asked", "request"),
-            ("plain", "message"),
-        ] {
-            let thread = if id == "plain" {
-                "plain".to_owned()
-            } else {
-                format!("obj:{}", item["id"].as_str().unwrap())
-            };
-            let mut envelope = json!({"id":id,"kind":kind,"to":"desk/lead","thread":thread});
-            if id != "plain" {
-                envelope["obj"] = json!({"item":item["id"],"space":"work","type":id});
-            }
+        for (id, kind) in [("assigned", "status"), ("asked", "request")] {
+            let thread = format!("obj:{}", item["id"].as_str().unwrap());
+            let envelope = json!({
+                "id":id,"kind":kind,"to":"desk/lead","thread":thread,
+                "obj":{"item":item["id"],"space":"work","type":id}
+            });
             store
                 .store_message(
                     a,
@@ -814,7 +806,7 @@ async fn check_adoption(path: &str) {
                 .execute(&account, &bridge, "subscribe", &subscribe)
                 .await
                 .unwrap();
-            assert_eq!(first["replayed"], if keep { 3 } else { 1 });
+            assert_eq!(first["replayed"], if keep { 2 } else { 0 });
         }
         let before_mirror = store.deliveries(a, &endpoint.id, 0).await.unwrap();
         let mut agent = view("lead");
@@ -847,21 +839,23 @@ async fn check_adoption(path: &str) {
             }
         }
         let expected = if keep {
-            json!(["assigned", "asked", "plain"])
+            json!(["assigned", "asked"])
         } else {
-            json!(["plain"])
+            json!([])
         };
         assert_eq!(json!(ids), expected, "{path} {controller}");
         assert_eq!(
             before_mirror.len(),
-            if keep || path == "leave" { 3 } else { 1 }
+            if keep || path == "leave" { 2 } else { 0 }
         );
         assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
-        let ack = hub
-            .execute(&account, &bridge, "ack", &json!({"seqs":seqs}))
-            .await
-            .unwrap();
-        assert_eq!(ack["acked"], seqs.len());
+        if !seqs.is_empty() {
+            let ack = hub
+                .execute(&account, &bridge, "ack", &json!({"seqs":seqs}))
+                .await
+                .unwrap();
+            assert_eq!(ack["acked"], seqs.len());
+        }
         let again = hub
             .execute(&account, &bridge, "subscribe", &subscribe)
             .await
@@ -884,6 +878,61 @@ async fn check_adoption(path: &str) {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn a_human_mirror_cannot_take_an_agents_id_or_objectives_mail() {
+    let (hub, g) = fixture().await;
+    let hello = json!({"protocol":"scp/1","machine":"desk","bridge":true,"objectives":true});
+    let (account, bridge, _rx) = session(&hub, &g, hello).await;
+    hub.execute(
+        &account,
+        &bridge,
+        "mirror",
+        &json!({"endpoints":[view("lead")]}),
+    )
+    .await
+    .unwrap();
+    let owner = mail_space(&hub, &g, "private").await;
+    let principal = format!("{}/desk/lead", g.account);
+    hub.execute(
+        &account,
+        &owner,
+        "obj_space_member",
+        &json!({"space":"work","principal":principal,"role":"member"}),
+    )
+    .await
+    .unwrap();
+    hub.execute(
+        &account,
+        &owner,
+        "obj_create",
+        &json!({"space":"work","kind":"issue","title":"Work","agent":principal}),
+    )
+    .await
+    .unwrap();
+    let store = &hub.store;
+    let a = &g.user_id;
+    let agent = store.endpoints(a, Some("desk")).await.unwrap().remove(0);
+    let queued = store.deliveries(a, &agent.id, 0).await.unwrap();
+    assert_eq!(queued.len(), 1);
+    hub.execute(
+        &account,
+        &bridge,
+        "mirror",
+        &json!({"endpoints":[{"address":"local/","kind":"human","was":"lead"}]}),
+    )
+    .await
+    .unwrap();
+    let rows = store.endpoints(a, Some("desk")).await.unwrap();
+    assert!(rows.iter().any(|e| e.kind == "human" && e.id != agent.id));
+    assert!(rows.iter().any(|e| e.handle == "lead" && e.id == agent.id));
+    assert_eq!(store.deliveries(a, &agent.id, 0).await.unwrap(), queued);
+    let events = store
+        .events(a, scp_relay_store::EventLog::Audit, 0)
+        .await
+        .unwrap();
+    assert!(events.iter().all(|e| e.kind != "objectives_mail_dropped"));
 }
 
 #[tokio::test]

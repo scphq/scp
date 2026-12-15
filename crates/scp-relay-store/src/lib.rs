@@ -206,13 +206,16 @@ pub fn mirror_holder(fields: &serde_json::Value) -> Option<&str> {
         .split_once('.')
         .map(|(h, _)| h)
 }
-/// Only two known members can establish a change of controller.
+/// A bridge has no binding when its actor is absent. An empty actor is a bound, unknown member.
 pub fn claim_changed(claim: Option<&str>, bridge: Option<&str>) -> bool {
+    !same_controller(claim, bridge, bridge.is_some())
+}
+fn same_controller(claim: Option<&str>, member: Option<&str>, same_binding: bool) -> bool {
     let known = |id: &&str| !id.is_empty() && *id != "0";
     claim
         .filter(known)
-        .zip(bridge.filter(known))
-        .is_some_and(|(before, after)| before != after)
+        .zip(member.filter(known))
+        .map_or(same_binding, |(before, after)| before == after)
 }
 /// A stored message. `envelope` is complete JSON text including body/attachments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,7 +321,7 @@ pub struct TopicMailDrop {
 }
 
 /// One atomic account-state update. A change of holder discards objectives deliveries
-/// and audits the count. Endpoint removals also discard all other deliveries.
+/// and audits the count. Endpoint removals discard all deliveries without this audit.
 #[derive(Debug, Clone, Default)]
 pub struct HubWrite {
     /// Machines that must still be bound, each to this credential when one is given;
@@ -349,7 +352,7 @@ pub struct HubWrite {
     pub claim_members: Vec<(String, String, i64)>,
     /// Endpoint ids to delete together with all their deliveries.
     pub remove_endpoints: Vec<String>,
-    /// Delete every delivery for these endpoints without deleting their rows.
+    /// Delete every delivery for these endpoints. A change of mirror holder records a mirror_reset.
     pub clear_inboxes: Vec<String>,
     /// Delete the unacknowledged deliveries of these endpoints, then each of their
     /// messages that is no request, has no delivery left and no reply. Acknowledged
@@ -362,7 +365,7 @@ pub struct HubWrite {
     pub machines: Vec<Machine>,
     /// Bindings to delete together with their tombstones and wake state.
     pub remove_machines: Vec<String>,
-    /// Explicit objectives cleanup (machine, now). Binding changes always clean up.
+    /// Explicit objectives cleanup (machine, now). Revocation and new bindings always clean up.
     pub drop_machine_objective_mail: Vec<(String, i64)>,
     /// Time of a holder change without a claim, adoption or tombstone timestamp.
     /// Defaults to the affected row's last_seen or created_at.
@@ -656,7 +659,7 @@ pub trait RelayStore: Send + Sync + 'static {
         machine: &str,
         handles: &[String],
     ) -> Result<Vec<Endpoint>>;
-    /// Delete an endpoint and its objectives deliveries, returning false when absent.
+    /// Delete an endpoint row only, returning false when absent. Reuse of the id clears objectives mail.
     async fn remove_endpoint(&self, account_id: &str, id: &str) -> Result<bool>;
     /// Apply every supplied change in one transaction, scoped to this account.
     /// Missing removals are no-ops. Invalid JSON or a conflict rolls back all

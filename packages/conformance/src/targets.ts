@@ -282,7 +282,11 @@ export class ProcessTarget implements Target {
       }
       throw new Error("Missing direct claim");
     }
-    if (fixture.kind === "adoption" && this.env.SCP_TEST_HOOKS === "1" && (this.name === "rust-sqlite" || this.name === "rust-pg")) {
+    if (
+      (fixture.kind === "adoption" || fixture.kind === "unbound") &&
+      this.env.SCP_TEST_HOOKS === "1" &&
+      (this.name === "rust-sqlite" || this.name === "rust-pg")
+    ) {
       // Only the disposable target store. The native relay reads the machine name from both the key and its JSON payload.
       const db = new Bun.SQL(this.store);
       try {
@@ -292,6 +296,7 @@ export class ProcessTarget implements Target {
             DELETE FROM machines WHERE account_id = (SELECT id FROM accounts WHERE handle = ${account})
             AND name = ${fixture.machine} AND kind = 'client' RETURNING account_id`;
           if (!original) throw new Error("Missing direct machine");
+          if (fixture.kind === "unbound") return;
           const [replacement] = await sql<{ payload: string }[]>`
             SELECT payload FROM machines WHERE account_id = ${original.account_id} AND name = ${fixture.replacement} AND kind = 'client'`;
           if (!replacement) throw new Error("Missing replacement machine");

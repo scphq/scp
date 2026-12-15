@@ -27,6 +27,11 @@ enum Transaction {
     Sqlite(Tx<sqlx::Sqlite>),
     Postgres(Tx<sqlx::Postgres>),
 }
+#[derive(Default)]
+struct HolderChanges {
+    removed: bool,
+    mirror_resets: BTreeMap<String, (i64, String)>,
+}
 /// A transaction on a pooled connection. Dropped before its `COMMIT` returned, as when the call running it is cancelled, it
 /// closes the connection instead of returning it to the pool, so the database rolls the transaction back and releases its
 /// locks, and no later caller is handed a connection with the transaction still open.
@@ -533,15 +538,14 @@ impl Transaction {
             .collect()
     }
     /// All holder writes run under the account lock, before any general inbox cleanup.
-    /// Returns whether a requested removal found a row.
-    async fn change_holders(&mut self, a: &str, changes: &HubWrite) -> Result<bool> {
+    async fn change_holders(&mut self, a: &str, changes: &HubWrite) -> Result<HolderChanges> {
         if changes.purge {
             self.execute("DELETE FROM endpoints WHERE account_id=$1", args![a])
                 .await?;
             self.execute("DELETE FROM machines WHERE account_id=$1", args![a])
                 .await?;
         }
-        let mut removed = false;
+        let mut result = HolderChanges::default();
         let mut drops = Vec::new();
         let mut bindings: BTreeMap<_, _> = changes
             .drop_machine_objective_mail
@@ -549,23 +553,17 @@ impl Transaction {
             .map(|(name, at)| (name, *at))
             .collect();
         for name in &changes.remove_machines {
-            let rows = self
-                .rows(
-                    "DELETE FROM machines WHERE account_id=$1 AND name=$2
-                     RETURNING COALESCE(last_seen,created_at) AS seen",
+            let count = self
+                .execute(
+                    "DELETE FROM machines WHERE account_id=$1 AND name=$2",
                     args![a, name],
                 )
                 .await?;
-            if let Some(row) = rows.first() {
-                removed = true;
-                let at = changes
-                    .tombstones
-                    .iter()
-                    .find(|t| t.name == *name)
-                    .map(|t| t.at)
-                    .or(changes.holder_at)
-                    .unwrap_or(row.int("seen")?);
-                bindings.entry(name).or_insert(at);
+            if count > 0 {
+                result.removed = true;
+                if let Some(tomb) = changes.tombstones.iter().find(|t| t.name == *name) {
+                    bindings.entry(name).or_insert(tomb.at);
+                }
             }
         }
         for m in &changes.machines {
@@ -602,21 +600,17 @@ impl Transaction {
             drops.extend(ids.into_iter().map(|id| (id, at, "reclaim")));
         }
         for id in &changes.remove_endpoints {
-            let rows = self
-                .rows(
-                    "DELETE FROM endpoints WHERE account_id=$1 AND id=$2
-                     RETURNING COALESCE(last_seen,created_at) AS seen",
+            result.removed |= self
+                .execute(
+                    "DELETE FROM endpoints WHERE account_id=$1 AND id=$2",
                     args![a, id],
                 )
-                .await?;
-            if let Some(row) = rows.first() {
-                removed = true;
-                let at = changes.holder_at.unwrap_or(row.int("seen")?);
-                drops.push((id.clone(), at, "reclaim"));
-            }
+                .await?
+                > 0;
         }
         let claims: std::collections::HashSet<_> =
             changes.claim_members.iter().map(|(id, _, _)| id).collect();
+        let clearing: std::collections::HashSet<_> = changes.clear_inboxes.iter().collect();
         let mut implicit = Vec::new();
         let adopting: std::collections::HashSet<_> =
             changes.adopt_claims.iter().map(|(id, _, _)| id).collect();
@@ -637,29 +631,45 @@ impl Transaction {
                 drops.push((e.id.clone(), at, "reclaim"));
                 continue;
             };
-            let old: serde_json::Value = parse(&row.text("fields")?)?;
-            let token = row.optional_text("token_hash")?;
-            let replaced = mirror_holder(&old).is_some_and(|h| mirror_holder(&next) != Some(h));
-            if replaced || row.text("machine")? != e.machine || row.text("kind")? != e.kind {
-                drops.push((e.id.clone(), at, "reclaim"));
-                continue;
-            }
-            if (token == e.token_hash && old["auth"] == next["auth"])
-                || (e.token_hash.is_some() && claims.contains(&e.id))
-                || (e.token_hash.is_none() && adopting.contains(&e.id))
+            if e.machine.is_empty()
+                && e.token_hash.is_none()
+                && e.handle == format!("_gone_{}", e.id)
             {
                 continue;
             }
-            // A leave keeps the recorded member until a new claim or bridge takes over.
+            let old: serde_json::Value = parse(&row.text("fields")?)?;
+            let token = row.optional_text("token_hash")?;
+            let replaced = mirror_holder(&old)
+                .zip(mirror_holder(&next))
+                .is_some_and(|(before, after)| before != after);
+            if row.text("machine")? != e.machine
+                || row.text("kind")? != e.kind
+                || (replaced && !clearing.contains(&e.id))
+            {
+                drops.push((e.id.clone(), at, "reclaim"));
+                continue;
+            }
+            if replaced {
+                let target = format!("{}/{}", e.machine, e.handle);
+                result.mirror_resets.insert(e.id.clone(), (at, target));
+            }
+            if (token == e.token_hash && (old["auth"] == next["auth"] || e.kind == "human"))
+                || (e.token_hash.is_some() && claims.contains(&e.id))
+                || (e.token_hash.is_none() && adopting.contains(&e.id))
+                || (e.token_hash.is_none() && old["auth"] == "account" && next["auth"] == "account")
+            {
+                continue;
+            }
             if e.token_hash.is_none()
                 && old["auth"] == "account"
-                && (next["auth"] == "account" || next["auth"] == "account+bridge")
+                && next["auth"] == "account+bridge"
             {
                 implicit.push((e.id.clone(), token, at));
             } else {
                 drops.push((e.id.clone(), at, "reclaim"));
             }
         }
+        // New or changed bindings already scheduled a machine-wide drop above.
         for (endpoint, token, now) in changes.adopt_claims.iter().chain(&implicit) {
             let rows = self
                 .rows(
@@ -686,12 +696,18 @@ impl Transaction {
         for (endpoint, member, now) in &changes.claim_members {
             let rows = self
                 .rows(
-                    "SELECT claim_member FROM endpoints WHERE account_id=$1 AND id=$2",
+                    "SELECT e.claim_member,m.name FROM endpoints e
+                     LEFT JOIN machines m ON m.account_id=e.account_id AND m.name=e.machine
+                     WHERE e.account_id=$1 AND e.id=$2",
                     args![a, endpoint],
                 )
                 .await?;
             let row = rows.first().ok_or(StoreError::NotFound)?;
-            if claim_changed(row.optional_text("claim_member")?.as_deref(), Some(member)) {
+            if !same_controller(
+                row.optional_text("claim_member")?.as_deref(),
+                Some(member),
+                row.optional_text("name")?.is_some(),
+            ) {
                 drops.push((endpoint.clone(), *now, "reclaim"));
             }
             self.execute(
@@ -706,7 +722,7 @@ impl Transaction {
                 self.drop_objective_mail(a, id, *at, reason).await?;
             }
         }
-        Ok(removed)
+        Ok(result)
     }
     async fn drop_objective_mail(
         &mut self,
@@ -869,7 +885,7 @@ impl Transaction {
                 .await?;
             }
         }
-        self.change_holders(a, &changes).await?;
+        let mut holders = self.change_holders(a, &changes).await?;
         for (key, value) in changes.states {
             if let Some(value) = value {
                 valid(&value)?;
@@ -935,13 +951,25 @@ impl Transaction {
             }
         }
         for endpoint in changes.clear_inboxes {
-            let ids = self.texts("SELECT DISTINCT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2", args![a, &endpoint], "id").await?;
-            self.execute(
-                "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2",
-                args![a, &endpoint],
-            )
-            .await?;
+            let ids = self.texts("SELECT x.id FROM xinbox x JOIN deliveries d ON d.seq=x.seq WHERE x.account_id=$1 AND d.endpoint=$2", args![a, &endpoint], "id").await?;
+            let deliveries = self
+                .execute(
+                    "DELETE FROM deliveries WHERE account_id=$1 AND endpoint=$2",
+                    args![a, &endpoint],
+                )
+                .await?;
             self.drop_orphans(a, &ids).await?;
+            if let Some((at, target)) = holders.mirror_resets.remove(&endpoint) {
+                let detail = serde_json::json!({
+                    "target": target, "xinbox": ids.len(), "deliveries": deliveries
+                });
+                self.execute(
+                    "INSERT INTO audit(account_id,at,kind,endpoint,reference,detail)
+                     VALUES($1,$2,'mirror_reset',$3,NULL,$4)",
+                    args![a, at, &endpoint, &json(&detail)?],
+                )
+                .await?;
+            }
         }
         for d in changes.deliveries {
             valid(&d.state)?;
@@ -1888,7 +1916,7 @@ impl<T: Backend> RelayStore for T {
             tombstones: tomb.into_iter().collect(),
             ..HubWrite::default()
         };
-        if !t.change_holders(a, &changes).await? {
+        if !t.change_holders(a, &changes).await?.removed {
             return Err(StoreError::NotFound);
         }
         t.commit().await
@@ -1972,7 +2000,7 @@ impl<T: Backend> RelayStore for T {
             remove_endpoints: vec![id.into()],
             ..HubWrite::default()
         };
-        let removed = t.change_holders(a, &changes).await?;
+        let removed = t.change_holders(a, &changes).await?.removed;
         t.commit().await?;
         Ok(removed)
     }

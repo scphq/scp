@@ -600,19 +600,20 @@ export class FederatedCore extends RelayCore {
     this.changed(ids, before)
   }
 
-  private dropObjectiveMail(ids: string[], cause: "reclaim" | "member_ended" | { adopting: string }): void {
+  private dropObjectiveMail(ids: string[], reason: "reclaim" | "member_ended" | "adoption", machine?: string): void {
     if (!ids.length) return
-    const reason = typeof cause === "string" ? cause : "adoption"
-    // Only adoption by the same known controller preserves a released claim's mail.
-    const keep = typeof cause === "string" ? null : this.binder(cause.adopting)
+    // Binding changes already cleared the queue. An unchanged binding covers a missing claim member.
+    const member = machine ? this.binder(machine) : null
+    if (machine && !member && this.objBinder(machine)) return
     const dropped = this.sql.all<{ endpoint: string }>(
       `DELETE FROM deliveries WHERE endpoint IN (SELECT value FROM json_each(?))
       AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL)
       AND NOT EXISTS (
-        SELECT 1 FROM endpoints WHERE id = deliveries.endpoint AND auth = 'account' AND obj_controller = ?
+        SELECT 1 FROM endpoints WHERE id = deliveries.endpoint AND ? IS NOT NULL AND (obj_controller IS NULL OR obj_controller = ?)
       ) RETURNING endpoint`,
       JSON.stringify(ids),
-      keep,
+      member,
+      member,
     )
     const counts = new Map<string, number>()
     for (const { endpoint } of dropped) counts.set(endpoint, (counts.get(endpoint) ?? 0) + 1)
@@ -1620,7 +1621,8 @@ export class FederatedCore extends RelayCore {
             return row && auth && row.auth !== auth && row.token_hash === null && row.kind === "agent" ? [row.id] : []
           })
           previous = this.changing(ids)
-          this.dropObjectiveMail(ids, auth === "account+bridge" ? { adopting: machine } : "reclaim")
+          if (auth === "account+bridge") this.dropObjectiveMail(ids, "adoption", machine)
+          else this.dropObjectiveMail(ids, "reclaim")
           if (affected.size) previous.push(...this.objDescendants([...affected]))
         }
         for (const { row } of moves) this.sql.all(`UPDATE endpoints SET remote = NULL WHERE id = ?`, row.id)
@@ -1890,7 +1892,7 @@ export class FederatedCore extends RelayCore {
         const owner = this.binder(machine)
         if (!created && !joined) {
           this.invalidateRoots([row.id])
-          this.dropObjectiveMail([row.id], "reclaim")
+          this.dropObjectiveMail([row.id], "reclaim", machine)
         }
         this.sql.all(
           "UPDATE endpoints SET obj_controller = ?, depth = CASE WHEN ? THEN 0 ELSE depth END WHERE id = ?",
@@ -2110,7 +2112,7 @@ export class FederatedCore extends RelayCore {
             .map((r) => r.id)
         : []
       const prior = this.changing(ids)
-      this.dropObjectiveMail(ids, { adopting: machine })
+      this.dropObjectiveMail(ids, "adoption", machine)
       const rows = this.sql.all<{ id: string }>(
         `UPDATE endpoints SET token_hash = NULL, depth = CASE WHEN parent_ep IS NULL THEN COALESCE(depth, 0) ELSE depth END
          WHERE remote >= ? AND remote < ? AND token_hash IS NOT NULL AND connections = 0 ${endpoint ? "AND id = ?" : ""} RETURNING id`,

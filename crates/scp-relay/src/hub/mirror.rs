@@ -760,7 +760,9 @@ fn moves(
         if was.is_empty() || !handle(was) || (row(name).is_some() && !away.contains(name)) {
             continue;
         }
-        let Some(old) = row(was).filter(|old| old.token_hash.is_none()) else {
+        let Some(old) = row(was)
+            .filter(|old| old.token_hash.is_none() && old.kind == string(raw, "kind"))
+        else {
             continue;
         };
         if taken.insert(old.id.clone()) {
