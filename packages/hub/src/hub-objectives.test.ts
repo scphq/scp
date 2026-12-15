@@ -909,7 +909,11 @@ async function chatSetup(held: boolean) {
 for (const state of ["unsent", "pending"]) {
   const failure = state === "pending" ? "the link write and take-back fail" : "the link write fails"
   for (const decision of ["released", "refused", "expired"] as const) {
-    test(`after ${failure}, the chat turn stays ${state} when the hold is ${decision}`, async () => {
+    const title =
+      decision === "released"
+        ? `after ${failure}, the hub delivers on release but the chat turn stays ${state}`
+        : `after ${failure}, the chat turn stays ${state} when the hold is ${decision}`
+    test(title, async () => {
       const { hub, owner, clock, db, sql, send, turns, deliveries, record } = await chatSetup(true)
       failOnce(sql, "INSERT OR REPLACE INTO obj_host_state")
       if (state === "pending") {
@@ -956,7 +960,10 @@ test("a failed chatSent marks a delivered turn unsent and a retry with the same 
 
 for (const decision of ["released", "refused", "expired"] as const) {
   const release = decision === "released"
-  test(`a ${decision} hold clears its link before ${release ? "chatSent" : "chatUnsend"} fails and leaves the turn pending`, async () => {
+  const title = release
+    ? "the hub delivers on release but chatSent fails and the turn stays pending with its link cleared"
+    : `a ${decision} hold clears its link before chatUnsend fails and leaves the turn pending`
+  test(title, async () => {
     const { hub, owner, clock, db, chat, send, turns, deliveries, record } = await chatSetup(true)
     const { id, seq } = await send()
     expect(JSON.parse(record(id)!)).toEqual({ chat: chat.id, seq })

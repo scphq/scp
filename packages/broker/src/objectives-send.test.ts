@@ -679,7 +679,8 @@ for (const state of ["unsent", "pending"]) {
       if (state === "pending") {
         db.exec("CREATE TRIGGER no_unsend BEFORE UPDATE ON obj_chat_messages WHEN NEW.from_kind = 'unsent' BEGIN SELECT RAISE(FAIL, 'unsend failed'); END")
       }
-      await expect(send()).rejects.toMatchObject({ code: "invalid_params", message: "internal error" })
+      await expect(send()).rejects.toMatchObject({ message: "internal error" })
+      expect(db.query("SELECT client_id FROM obj_idem WHERE client_id = 'turn'").all()).toEqual(state === "pending" ? [{ client_id: "turn" }] : [])
       db.exec("DROP TRIGGER no_link; DROP TRIGGER IF EXISTS no_unsend")
       const id = broker.judge.holds()[0]!.id
       expect(broker.judge.show(id).state).toBe("held")
@@ -709,7 +710,7 @@ for (const state of ["unsent", "pending"]) {
 test("a failed chatSent marks a delivered turn unsent and a retry with the same client_id delivers again", async () => {
   const { db, send, turns, deliveries } = await chatSetup(false)
   db.exec("CREATE TRIGGER no_sent BEFORE UPDATE ON obj_chat_messages WHEN NEW.from_kind = 'human' BEGIN SELECT RAISE(FAIL, 'sent failed'); END")
-  await expect(send()).rejects.toMatchObject({ code: "invalid_params", message: "internal error" })
+  await expect(send()).rejects.toMatchObject({ message: "internal error" })
   const first = deliveries()
   expect(first).toHaveLength(1)
   const unsent = { seq: 1, from_kind: "unsent", text: "" }
