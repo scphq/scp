@@ -6,7 +6,7 @@ use sqlx::{
     postgres::PgPoolOptions,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
-use std::{str::FromStr, time::Duration};
+use std::{collections::BTreeSet, str::FromStr, time::Duration};
 
 /// SQLite backend with WAL, foreign keys, and a five second busy timeout.
 /// In-memory stores use one connection. File stores permit concurrent readers.
@@ -357,15 +357,7 @@ impl Database {
             Self::Sqlite(p) => Ok(Transaction::Sqlite(
                 Tx::<sqlx::Sqlite>::begin(p, "BEGIN IMMEDIATE").await?,
             )),
-            Self::Postgres(p) => {
-                let mut t = Transaction::Postgres(Tx::<sqlx::Postgres>::begin(p, "BEGIN").await?);
-                t.rows(
-                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                    args![key],
-                )
-                .await?;
-                Ok(t)
-            }
+            Self::Postgres(p) => Transaction::begin_postgres(p, key, "BEGIN").await,
         }
     }
     async fn migrate(&self) -> Result<()> {
@@ -476,8 +468,23 @@ impl Database {
                 .await?;
             }
         }
-        tx.reconcile_claims().await?;
-        tx.commit().await
+        let stale = tx.stale_claims(None).await?;
+        let Self::Postgres(pool) = self else {
+            tx.reconcile_claims(stale).await?;
+            return tx.commit().await;
+        };
+        tx.commit().await?;
+
+        let accounts: BTreeSet<_> = stale.into_iter().map(|(a, _)| a).collect();
+        // The recheck needs a fresh snapshot after waiting for the hub writer's lock.
+        let begin = "BEGIN ISOLATION LEVEL READ COMMITTED";
+        for a in accounts {
+            let mut tx = Transaction::begin_postgres(pool, &a, begin).await?;
+            let stale = tx.stale_claims(Some(&a)).await?;
+            tx.reconcile_claims(stale).await?;
+            tx.commit().await?;
+        }
+        Ok(())
     }
     async fn lookup(&self, column: &str, value: &str, now: i64) -> Result<CredentialLookup> {
         let row: Option<Credential> = self
@@ -576,6 +583,15 @@ fn delivery_sequences(result: &mut serde_json::Value, deliveries: &[Delivery]) {
 }
 
 impl Transaction {
+    async fn begin_postgres(pool: &sqlx::PgPool, key: &str, begin: &'static str) -> Result<Self> {
+        let mut tx = Self::Postgres(Tx::<sqlx::Postgres>::begin(pool, begin).await?);
+        tx.rows(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            args![key],
+        )
+        .await?;
+        Ok(tx)
+    }
     async fn purge_device_codes(&mut self, now: i64) -> Result<u64> {
         self.execute(
             "DELETE FROM device_codes WHERE expires_at<=$1 OR state='redeemed'",
@@ -722,22 +738,28 @@ impl Transaction {
         Ok(())
     }
     // Older writers replace the binding and claim token but leave claim_member intact.
-    async fn reconcile_claims(&mut self) -> Result<()> {
+    async fn stale_claims(&mut self, account: Option<&str>) -> Result<Vec<(String, Machine)>> {
         let rows = self
             .rows(
                 "SELECT m.account_id,m.payload,s.payload AS recorded FROM machines m
                  LEFT JOIN hub_state s ON s.account_id=m.account_id AND s.key='obj_bound:' || m.name
-                 WHERE EXISTS (SELECT 1 FROM endpoints e WHERE e.account_id=m.account_id
+                 WHERE ($1 IS NULL OR m.account_id=$1)
+                 AND EXISTS (SELECT 1 FROM endpoints e WHERE e.account_id=m.account_id
                    AND e.machine=m.name AND e.claim_member IS NOT NULL)",
-                vec![],
+                args![&account.map(str::to_owned)],
             )
             .await?;
+        let mut stale = Vec::new();
         for row in rows {
             let m: Machine = row.payload()?;
-            if row.optional_text("recorded")? == Some(claim_binding(&m)?) {
-                continue;
+            if row.optional_text("recorded")? != Some(claim_binding(&m)?) {
+                stale.push((row.text("account_id")?, m));
             }
-            let a = row.text("account_id")?;
+        }
+        Ok(stale)
+    }
+    async fn reconcile_claims(&mut self, stale: Vec<(String, Machine)>) -> Result<()> {
+        for (a, m) in stale {
             // A replacement can preserve created_at. Use the latest possible change time.
             let at = m.last_seen.unwrap_or(m.created_at).max(m.created_at);
             self.record_binding_change(&a, &m.name, at).await?;

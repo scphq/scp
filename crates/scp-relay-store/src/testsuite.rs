@@ -3891,8 +3891,10 @@ mod tests {
         pool.close().await;
         let _ = tokio::fs::remove_file(file).await;
     }
-    #[tokio::test]
-    async fn postgres_xinbox_endpoint_ids() {
+    async fn with_postgres<F>(test: impl FnOnce(String) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         let Ok(url) = std::env::var("SCP_RELAY_TEST_PG") else {
             eprintln!("skip PostgreSQL: SCP_RELAY_TEST_PG is unset");
             return;
@@ -3918,7 +3920,17 @@ mod tests {
                 format!("?{query}")
             }
         );
-        let task = tokio::spawn(async move {
+        let task = tokio::spawn(test(test_url)).await;
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+        task.unwrap();
+    }
+    #[tokio::test]
+    async fn postgres_xinbox_endpoint_ids() {
+        with_postgres(|test_url| async move {
             let pool = PgPoolOptions::new()
                 .max_connections(1)
                 .connect(&test_url)
@@ -3963,12 +3975,6 @@ mod tests {
             pool.close().await;
         })
         .await;
-        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
-        task.unwrap();
     }
     async fn sql_suite(s: Arc<dyn RelayStore>) {
         assert!(s.lists_waiting_hold_keys());
@@ -3984,8 +3990,8 @@ mod tests {
         ))
         .await;
     }
-    async fn claimed_store(url: &str) -> (SqliteStore, Machine, Endpoint) {
-        let s = SqliteStore::connect(url).await.unwrap();
+    async fn claimed_store(url: &str) -> (Arc<dyn RelayStore>, Machine, Endpoint) {
+        let s = connect(url).await.unwrap();
         let a = "hub";
         s.create_account(Account {
             id: a.into(),
@@ -4026,6 +4032,100 @@ mod tests {
         .await
         .unwrap();
         (s, m, e)
+    }
+    #[tokio::test]
+    async fn postgres_startup_rechecks_claim_after_account_lock() {
+        with_postgres(|url| async move {
+            let (s, mut m, e) = claimed_store(&url).await;
+            let a = "hub";
+            let key = "obj_bound:desk";
+            let previous = s.state(a, key).await.unwrap().unwrap();
+            m.actor_id = "m2".into();
+            m.token_id = "second".into();
+            s.put_machine(a, m.clone()).await.unwrap();
+            let current = s.state(a, key).await.unwrap().unwrap();
+            assert_ne!(previous, current);
+            s.put_state(a, key, Some(&previous)).await.unwrap();
+            assert_eq!(s.claim_member(a, &e.id).await.unwrap(), Some("m1".into()));
+            let mut mail = message("assignment");
+            mail.envelope = r#"{"obj":{"item":"work"}}"#.into();
+            s.store_message(a, mail, vec![], None).await.unwrap();
+            drop(s);
+
+            let pool = sqlx::PgPool::connect(&url).await.unwrap();
+            let mut writer = pool.begin().await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(a)
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE hub_state SET payload=$1 WHERE account_id=$2 AND key=$3")
+                .bind(&current)
+                .bind(a)
+                .bind(key)
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE endpoints SET claim_member=$1 WHERE account_id=$2 AND id=$3")
+                .bind(&m.actor_id)
+                .bind(a)
+                .bind(&e.id)
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+
+            // Queue the delivery after startup has seen the stale binding and blocked.
+            let finish = async {
+                let lock = loop {
+                    if let Some(lock) = sqlx::query_scalar::<_, String>(
+                        "SELECT locktype FROM pg_locks WHERE NOT granted
+                         AND pg_backend_pid()=ANY(pg_blocking_pids(pid))",
+                    )
+                    .fetch_optional(&mut *writer)
+                    .await
+                    .unwrap()
+                    {
+                        break lock;
+                    }
+                    tokio::task::yield_now().await;
+                };
+                sqlx::query(
+                    "INSERT INTO deliveries(account_id,message_id,endpoint,expires_at,state)
+                     VALUES($1,'assignment',$2,1000,'{}')",
+                )
+                .bind(a)
+                .bind(&e.id)
+                .execute(&mut *writer)
+                .await
+                .unwrap();
+                writer.commit().await.unwrap();
+                lock
+            };
+            let (opened, lock) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(PostgresStore::connect(&url), finish)
+            })
+            .await
+            .expect("startup must wait for the writer and finish after commit");
+            let s = opened.unwrap();
+            assert_eq!(s.claim_member(a, &e.id).await.unwrap(), Some(m.actor_id));
+            let kept = s.deliveries(a, &e.id, 0).await.unwrap();
+            assert_eq!(kept.len(), 1);
+            assert_eq!(kept[0].message_id, "assignment");
+            assert!(s.events(a, EventLog::Audit, 0).await.unwrap().is_empty());
+            assert_eq!(lock, "advisory");
+            pool.close().await;
+
+            // Without a concurrent renewal the same claim must be cleared.
+            s.put_state(a, key, None).await.unwrap();
+            drop(s);
+            let s = PostgresStore::connect(&url).await.unwrap();
+            assert_eq!(s.claim_member(a, &e.id).await.unwrap(), None);
+            assert!(s.deliveries(a, &e.id, 0).await.unwrap().is_empty());
+            let audit = s.events(a, EventLog::Audit, 0).await.unwrap();
+            assert_eq!(audit.len(), 1);
+            assert_eq!(audit[0].kind, "objectives_mail_dropped");
+        })
+        .await;
     }
     #[tokio::test]
     async fn first_upgrade_keeps_objectives_mail_on_unchanged_binding() {
@@ -4207,32 +4307,7 @@ mod tests {
     }
     #[tokio::test]
     async fn postgres() {
-        let Ok(url) = std::env::var("SCP_RELAY_TEST_PG") else {
-            eprintln!("skip PostgreSQL: SCP_RELAY_TEST_PG is unset");
-            return;
-        };
-        let admin = PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(std::time::Duration::from_secs(3))
-            .connect(&url)
-            .await
-            .expect("SCP_RELAY_TEST_PG is set but PostgreSQL is unreachable");
-        let name = format!("scp_relay_test_{:016x}", rand::random::<u64>());
-        sqlx::query(&format!("CREATE DATABASE {name}"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        let (base, query) = url.split_once('?').unwrap_or((&url, ""));
-        let (prefix, _) = base.rsplit_once('/').unwrap();
-        let test_url = format!(
-            "{prefix}/{name}{}",
-            if query.is_empty() {
-                String::new()
-            } else {
-                format!("?{query}")
-            }
-        );
-        let task = tokio::spawn(async move {
+        with_postgres(|test_url| async move {
             let pool = PgPoolOptions::new()
                 .max_connections(1)
                 .connect(&test_url)
@@ -4247,11 +4322,5 @@ mod tests {
             assert_eq!(reconnected.account("alpha").await.unwrap().unwrap().id, "a");
         })
         .await;
-        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
-            .execute(&admin)
-            .await
-            .unwrap();
-        admin.close().await;
-        task.unwrap();
     }
 }
