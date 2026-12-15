@@ -1239,11 +1239,15 @@ async fn reclaim_suite(s: &dyn RelayStore, base: &Endpoint) {
             expires_at: mail.expires_at,
             state: "{}".into(),
         };
-        s.store_message(a, mail, vec![delivery], None).await.unwrap();
+        s.store_message(a, mail, vec![delivery], None)
+            .await
+            .unwrap();
     }
     s.hub_write(a, claim("first", 200)).await.unwrap();
     let mut stale = claim("second", 250);
-    stale.claim_members.push(("missing".into(), "second".into()));
+    stale
+        .claim_members
+        .push(("missing".into(), "second".into()));
     assert!(matches!(
         s.hub_write(a, stale).await,
         Err(StoreError::NotFound)
