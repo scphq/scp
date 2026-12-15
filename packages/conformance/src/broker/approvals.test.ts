@@ -34,7 +34,7 @@ const request = (broker: BrokerFixture, session = "perm-session") => ({
 const native = (broker: BrokerFixture) => nativeBrokerTarget(broker.target.name);
 
 /** an operator connection with a start grant for `name`, and the agent that redeemed it, its tool surface on this test's harness session */
-async function started(broker: BrokerFixture, name = "lead") {
+async function started(broker: BrokerFixture, name = "lead", process = harnessKey()) {
   const operator = await broker.wire();
   const hello = await operator.hello({ operator: true });
   expect(hello.endpoint).toBeNull();
@@ -45,7 +45,7 @@ async function started(broker: BrokerFixture, name = "lead") {
     name,
     "claude-code",
     { instance: `mcp-${name}` },
-    { grant: grant.token, process: harnessKey(), session: "env:perm", harness_session: "perm-session" },
+    { grant: grant.token, process, session: "env:perm", harness_session: "perm-session" },
   );
   const note = await notified(operator, "started");
   expect(note).toEqual({ endpoint: { id: agent.id, address: `local/${name}` }, placed: true, approvals: true });
@@ -265,6 +265,24 @@ brokerSuite("broker approvals", (start) => {
     expect(operator.frames.slice(seen).filter((f) => f.method === "prompt")).toHaveLength(1);
   });
 
+  test("a hook of another harness instance taking over a member whose holder is gone ends it as a process", async () => {
+    const broker = await start();
+    if (!native(broker)) return;
+    const { operator, agent } = await started(broker, "lead", "pid:999994:conformance");
+    const seen = operator.frames.length;
+    const payload = {
+      hook_event_name: "PostToolUse",
+      session_id: "perm-session",
+      cwd: broker.target.home,
+      tool_name: "Bash",
+      tool_input: INPUT,
+      tool_response: {},
+    };
+    await hookRpc(broker, ["claude", "PostToolUse"], payload, env(broker));
+    expect(await notified(operator, "member_end", seen)).toMatchObject({ endpoint: { id: agent.id }, reason: "process" });
+    expect((await hookRpc(broker, ARGS, request(broker), env(broker))).stdout).toBe("");
+  });
+
   test("another process taking over a member's endpoint is no member", async () => {
     const broker = await start();
     if (!native(broker)) return;
@@ -278,6 +296,7 @@ brokerSuite("broker approvals", (start) => {
       { process: "pid:999992:other", session: "env:next", harness_session: "next-session" },
     );
     expect(next.id).toBe(agent.id);
+    expect(await notified(operator, "member_end", seen)).toEqual({ endpoint: { id: agent.id, address: "local/lead" }, reason: "incarnation" });
     const hook = await held(broker, "next-session", 999992, "other");
     expect(await hook.call).toBe("");
     expect(operator.frames.slice(seen).some((f) => f.method === "prompt")).toBe(false);

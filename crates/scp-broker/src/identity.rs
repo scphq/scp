@@ -414,7 +414,9 @@ impl Core {
     }
     pub async fn take_over(&self, row: &Row, held: &Row, by: &str) -> Result<String, RpcError> {
         let tx = self.obj_directory();
-        tx.run(self.take_over_in_tx(row, held, by)).await
+        let taken = tx.run(self.take_over_in_tx(row, held, by)).await;
+        self.state.settle(taken.is_ok());
+        taken
     }
 
     async fn take_over_in_tx(&self, row: &Row, held: &Row, by: &str) -> Result<String, RpcError> {
