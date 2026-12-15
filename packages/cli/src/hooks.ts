@@ -1345,6 +1345,21 @@ export const ours = (handler: unknown, prefixes: readonly string[]) => {
   return OURS.test(command) || prefixes.some((prefix) => command.startsWith(`${prefix} hook `))
 }
 
+export function readSettingsText(file: string): string {
+  const bytes = readFileSync(file)
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)
+  } catch {
+    throw new Error("it is not valid UTF-8, which reading it as text would change")
+  }
+}
+
+export function checkSurrogates(text: string) {
+  // Skip escaped backslashes and complete pairs, including in keys shadowed by later keys.
+  for (const [unit] of text.matchAll(/\\\\|\\ud[89ab][\da-f]{2}\\ud[c-f][\da-f]{2}|\\ud[89a-f][\da-f]{2}/gi))
+    if (unit.length === 6) throw new Error("it has a lone surrogate escape, which rewriting it here would change")
+}
+
 /** whether a Claude Code or Codex settings file already runs our hooks; false when it is missing or unreadable */
 export function hasOurHooks(file: string, prefixes: readonly string[] = []): boolean {
   try {

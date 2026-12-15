@@ -250,6 +250,10 @@ const OLD_HOOKS = JSON.stringify(
   null,
   4,
 );
+const codex = hookEntries("codex");
+const legacy = hookEntries("codex", { launcher: ["/old/swarm"] });
+const foreign = { type: "command", command: "notify" };
+const codexWrite = { harness: "codex", write: true };
 const SCENARIOS: Scenario[] = [
   { name: "claude prints by default", runs: [{ harness: "claude" }, { harness: "claude", scope: "project" }, { harness: "claude", scope: "user" }] },
   {
@@ -303,6 +307,43 @@ const SCENARIOS: Scenario[] = [
     runs: [{ harness: "codex", write: true, cwd: "proj/sub/dir" }],
   },
   { name: "codex outside git writes in the cwd", dirs: ["loose"], runs: [{ harness: "codex", write: true, cwd: "loose" }] },
+  {
+    name: "codex removes an earlier launcher without moving group 1",
+    files: {
+      "proj/.codex/hooks.json": json({
+        hooks: Object.fromEntries(Object.entries(codex).map(([event, groups]) => [event, [{ ...legacy[event]![0], matcher: "*" }, ...groups]])),
+      }),
+    },
+    runs: [codexWrite, codexWrite],
+  },
+  {
+    name: "codex keeps foreign groups after ours when changing push wait",
+    files: { "proj/.codex/hooks.json": json({ keep: true, hooks: { ...codex, Stop: [...codex.Stop!, { hooks: [foreign] }, { hooks: [] }] } }) },
+    runs: [codexWrite, { ...codexWrite, pushWait: 15 }],
+  },
+  {
+    name: "codex flags mixed groups that need manual review",
+    files: {
+      "proj/.codex/hooks.json": json({
+        hooks: {
+          ...codex,
+          Stop: [...codex.Stop!, { hooks: [...legacy.Stop![0]!.hooks, foreign] }],
+          PostToolUse: [{ matcher: "Bash", hooks: [foreign, ...codex.PostToolUse![0]!.hooks] }],
+        },
+      }),
+    },
+    runs: [codexWrite],
+  },
+  {
+    name: "codex refuses ambiguous ownership",
+    files: { "proj/.codex/hooks.json": json({ hooks: { Stop: [{ hooks: [{ ...foreign, command: "swarm hook codex && notify" }] }] } }) },
+    runs: [{ harness: "codex" }, codexWrite],
+  },
+  {
+    name: "codex refuses duplicate keys after unescaping",
+    files: { "proj/.codex/hooks.json": '{"hooks":{"Stop":[],"\\u0053top":[]}}' },
+    runs: [{ harness: "codex" }, codexWrite],
+  },
   {
     name: "opencode plugins",
     runs: [
@@ -599,7 +640,7 @@ function agySetup(name: string, { installed, settings, record, modes = ["write",
         });
         return { mode, code, stdout, stderr, ...files() };
       }
-      const plan: Parameters<typeof planAgyRules>[0] = { steps: [], lines: [], problems: 0, warnings: 0, hooks: new Map() };
+      const plan: Parameters<typeof planAgyRules>[0] = { steps: [], lines: [], problems: 0, warnings: new Set(), hooks: new Map() };
       planAgyRules(plan, { env, now, added: readManifest(env) }, mode);
       const lines = plan.lines.flatMap(({ text, step }) => (step ? step.plan : [text!])).map(strip);
       for (const step of plan.steps) {
@@ -702,6 +743,51 @@ function agyCases() {
   ];
 }
 
+function codexSetup() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "codex-goldens-")));
+  const env = { HOME: root, PATH: root, SCP_ENGINE: "ts", SCP_NATIVE: "0" };
+  const file = hooksTarget("codex", "user", env, root);
+  const manifest = manifestFile(env);
+  const strip = (text: string) => text.replaceAll(root, "<root>");
+  const read = (path: string) => (existsSync(path) ? strip(readFileSync(path, "utf8")) : null);
+  try {
+    writeFileSync(join(root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o755 });
+    writeFileSync(join(root, "codex"), '#!/bin/sh\necho "scp $HOME/swarm mcp --harness codex"\n', { mode: 0o755 });
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(mcpFile("codex", env), `[mcp_servers.scp]\ncommand = "${root}/swarm"\nargs = ["mcp", "--harness", "codex"]\n`);
+    return ["plan", "write", "rerun", "manual", "undo"].map((mode) => {
+      if (mode === "manual" || mode === "undo") {
+        const config = JSON.parse(readFileSync(file, "utf8"));
+        if (mode === "manual") {
+          config.hooks.SessionStart[0].matcher = "startup";
+          config.hooks.SessionStart[0].hooks.push(foreign);
+        } else config.hooks.Stop.push({ hooks: [foreign] });
+        writeFileSync(file, json(config));
+      }
+      const before = { hooks: read(file), manifest: read(manifest) };
+      let stdout = "";
+      let stderr = "";
+      const code = relaySetup(
+        { harness: "codex", write: mode !== "plan", undo: mode === "undo" },
+        {
+          env,
+          now: new Date(NOW),
+          cwd: root,
+          out: (line) => {
+            stdout += `${strip(line)}\n`;
+          },
+          err: (line) => {
+            stderr += `${strip(line)}\n`;
+          },
+        },
+      );
+      return { mode, before, code, stdout, stderr, hooks: read(file), manifest: read(manifest) };
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 function goldens(): string {
   return json({
     now: NOW,
@@ -718,6 +804,7 @@ function goldens(): string {
     merges,
     contents,
     scenarios: SCENARIOS.map(scenario),
+    codexSetup: codexSetup(),
     kimiSetup,
     mcp,
     mounts,

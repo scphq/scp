@@ -120,7 +120,7 @@ type Step = string[] | { args: string[]; vars?: Vars; engine?: Engine }
 const plain = (text: string) =>
   text
     .replace(/added, is unreadable \((?!it has|it is not|its added).*\); fix/g, "added, is unreadable (<parse error>); fix")
-    .replace(/is unreadable \((?!its hooks|it has|it is not)[\s\S]*?\)(; fix it or rerun after|$)/gm, "is unreadable (<parse error>)$1")
+    .replace(/is unreadable \((?!its hooks|it has|it is not|duplicate key )[\s\S]*?\)(; fix it or rerun after|$)/gm, "is unreadable (<parse error>)$1")
     .replace(/(\.mcp\.json|settings\.json|config\.toml): [^\n]*JSON[^\n]*/g, "$1: <parse error>")
 
 /** the same steps on both engines from the same start: output, exit codes and files after each step are equal */
@@ -515,6 +515,22 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
     expect(runs[1]).toEqual(runs[0]!)
   })
 
+  test("Codex keeps unknown events through setup and undo", () => {
+    const original = `${JSON.stringify({ hooks: { ["__proto__"]: { a: 1 } } }, null, 2)}\n`
+    const steps = same(
+      (dir) => put(join(dir, SETTINGS.codex), original),
+      [
+        ["setup", "--harness", "codex", "--write"],
+        ["setup", "--harness", "codex", "--undo", "--write"],
+      ],
+    )
+    for (const step of steps) {
+      expect(step.code).toBe(0)
+      expect(step.files[SETTINGS.codex]).toContain('"__proto__": {')
+    }
+    expect(steps[1]!.files[SETTINGS.codex]).toEndWith(original)
+  })
+
   test("what JSON.parse refuses is left alone with the same line", () => {
     for (const text of ["{x", "null", "[]", "1", '{"a": 1} // trailing', '{\n  // comment\n  "a": 1,\n}\n', '"text"']) {
       const targets = [...Object.values(SETTINGS), ".claude.json", ".config/opencode/opencode.jsonc"]
@@ -884,6 +900,29 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
     same(shadowed, [["setup"]])
   })
 
+  test("both engines refuse lossy Codex hook edits in setup and install", () => {
+    const install = ["hooks", "install", "--harness", "codex", "--scope", "user"]
+    const setup = ["setup", "--harness", "codex"]
+    for (const [text, reason] of [
+      ['{"keep":"\\uD800"}', "lone surrogate"],
+      ['{"keep":"\xff"}', "not valid UTF-8"],
+    ] as const) {
+      const steps = same(
+        (dir) => put(join(dir, SETTINGS.codex), Buffer.from(text, "latin1")),
+        [install, [...install, "--write"], setup, [...setup, "--write"]],
+        { installed: ["codex"] },
+      )
+      expect(steps.map((step) => step.code)).toEqual([0, 125, 0, 1])
+      expect(steps[0]!.stdout).not.toContain("# --write:")
+      expect(steps[1]!.stderr).toContain(reason)
+      for (const step of steps.slice(2)) expect(step.stdout).toContain(reason)
+      for (const step of steps) {
+        expect(step.files[SETTINGS.codex]).toBe(`644 ${text}`)
+        expect(Object.keys(step.files).some((file) => file.startsWith(`${SETTINGS.codex}.bak`))).toBe(false)
+      }
+    }
+  })
+
   test("what would not survive a rewrite is refused by the native engine, and the file stays as it was", () => {
     const refused = (file: string, text: string | Buffer, harness: string, word: string) => {
       const dir = home()
@@ -901,7 +940,6 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
     const lone = '{"keep": "\\ud800"}'
     for (const [harness, file] of [
       ["claude", SETTINGS.claude],
-      ["codex", SETTINGS.codex],
       ["agy", SETTINGS.agy],
       ["agy", SETTINGS.rules],
       ["muse", SETTINGS.muse],
@@ -952,7 +990,6 @@ describe.skipIf(noBinary)("setup on files it has to be careful with", () => {
       expect(readFileSync(join(registered, ".fake-calls"), "utf8")).not.toContain('"plugins","remove"')
     }
     refused(SETTINGS.claude, '{"hooks": {"__proto__": [{"hooks": [{"command": "mine"}]}]}}', "claude", "__proto__")
-    refused(SETTINGS.codex, '{"hooks": {"__proto__": {"a": 1}}}', "codex", "__proto__")
     refused(".claude.json", '{"mcpServers": {"scp": {"command": "x", "env": {"A": "\\ud800"}}}}', "claude", "lone surrogate")
     refused(".gemini/config/mcp_config.json", '{"mcpServers": {"scp": {"command": "x", "env": {"A": "\\ud800"}}}}', "agy", "lone surrogate")
     const elsewhere = same(
