@@ -199,14 +199,34 @@ test("reports only skipped events once and separates disabled hooks from managed
     'Run `codex` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the swarm hooks in /hooks).',
   ])
   const g = fixture("disabled")
-  writeFileSync(g.config, `[features]\nhooks = false\n[hooks.state."${g.file}:user_prompt_submit:0:0"]\nenabled = false\n`)
-  expect(await codexHookTrust(g)).toMatchObject({ disabled: true, hooks: [{ status: "managed" }, { status: "disabled" }] })
-  expect(await codexTrustLines(g)).toEqual([
-    "! Codex hooks are disabled by features.hooks = false in config.toml.",
-    `! Codex has disabled the swarm hooks for UserPromptSubmit in ${g.file}.`,
-  ])
+  writeFileSync(g.config, `[features]\nhooks = true\n[hooks.state."${g.file}:user_prompt_submit:0:0"]\nenabled = false\n`)
+  expect(await codexHookTrust(g)).toMatchObject({ disabled: false, hooks: [{ status: "managed" }, { status: "disabled" }] })
+  expect(await codexTrustLines(g)).toEqual([`! Codex has disabled the swarm hooks for UserPromptSubmit in ${g.file}.`])
   expect(g.starts()[0].config).toContain("enabled = false")
   expect(g.starts()[0].config).not.toContain("features")
+})
+
+test("trusted and managed hooks show only the cached plan summary", async () => {
+  const f = fixture()
+  expect(await codexTrustLines(f)).toEqual([])
+  const cache = join(f.state, "scp", "codex-trust.json")
+  const saved = JSON.parse(readFileSync(cache, "utf8"))
+  for (const status of ["trusted", "managed"]) {
+    for (const hook of saved.hooks) hook.status = status
+    writeFileSync(cache, JSON.stringify(saved))
+    expect(await codexTrustLines({ ...f, mode: "warning" })).toEqual([])
+    expect(await codexTrustLines({ ...f, mode: "plan" })).toEqual([trusted])
+  }
+  expect(f.starts()).toHaveLength(1)
+})
+
+test("turning off hooks in Codex suppresses untrusted hook warnings and review actions", async () => {
+  const f = fixture("mixed")
+  writeFileSync(f.config, "[features]\nhooks = false\n")
+  expect(await codexTrustLines(f)).toEqual(["Codex hooks are turned off in Codex's config (features.hooks = false), so SCP's hooks will not run."])
+  expect(await codexTrustLines({ ...f, mode: "warning" })).toEqual([])
+  expect(await codexTrustLines({ ...f, mode: "plan" })).toEqual([])
+  expect(f.starts()).toHaveLength(1)
 })
 
 test("no binary, invalid config, ambiguous paths and absent hooks never start a server", async () => {

@@ -619,6 +619,16 @@ fn lines(
     let cached = mode != Mode::Write;
     let result = check(env, file, bin, prefixes, cached, now, &mut report);
     let mut lines = Vec::new();
+    if report.disabled {
+        if mode == Mode::Write {
+            lines.push(
+                "Codex hooks are turned off in Codex's config (features.hooks = false), \
+                 so SCP's hooks will not run."
+                    .into(),
+            );
+        }
+        return lines;
+    }
     if mode == Mode::Plan {
         let Ok(hooks) = &result else {
             return vec![format!(
@@ -641,9 +651,6 @@ fn lines(
             String::new()
         };
         lines.push(format!("Codex hook trust (cached {age} ago).{summary}"));
-    }
-    if mode != Mode::Warning && report.disabled {
-        lines.push("! Codex hooks are disabled by features.hooks = false in config.toml.".into());
     }
     let hooks = match result {
         Ok(hooks) => hooks,

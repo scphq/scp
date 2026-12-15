@@ -215,7 +215,7 @@ fn modified_and_untrusted_follow_file_order_and_disabled_is_separate_from_manage
     fs::write(
         &f.config,
         format!(
-            "[features]\nhooks = false\n[hooks.state.\"{}:user_prompt_submit:0:0\"]\nenabled = false\n",
+            "[features]\nhooks = true\n[hooks.state.\"{}:user_prompt_submit:0:0\"]\nenabled = false\n",
             f.file
         ),
     )
@@ -225,16 +225,44 @@ fn modified_and_untrusted_follow_file_order_and_disabled_is_separate_from_manage
     assert_eq!(hooks[1].status, "disabled");
     assert_eq!(
         f.lines(false),
-        [
-            "! Codex hooks are disabled by features.hooks = false in config.toml.".to_owned(),
-            format!(
-                "! Codex has disabled the swarm hooks for UserPromptSubmit in {}.",
-                f.file
-            )
-        ]
+        [format!(
+            "! Codex has disabled the swarm hooks for UserPromptSubmit in {}.",
+            f.file
+        )]
     );
     assert!(f.read("config").contains("enabled = false"));
     assert!(!f.read("config").contains("features"));
+}
+
+#[test]
+fn trusted_and_managed_hooks_show_only_the_cached_plan_summary() {
+    let f = fixture("trusted");
+    assert!(f.lines(false).is_empty());
+    let cache = f.path("state/scp/codex-trust.json");
+    let mut saved = read_cache(&cache, now_s()).unwrap();
+    for status in ["trusted", "managed"] {
+        for hook in saved["hooks"].as_array_mut().unwrap() {
+            hook["status"] = json!(status);
+        }
+        fs::write(&cache, saved.to_string()).unwrap();
+        assert!(f.warnings().is_empty());
+        assert_eq!(f.lines(true), [TRUSTED]);
+    }
+    assert_eq!(f.starts(), 1);
+}
+
+#[test]
+fn turning_off_hooks_in_codex_suppresses_untrusted_hook_warnings_and_review_actions() {
+    let f = fixture("mixed");
+    fs::write(&f.config, "[features]\nhooks = false\n").unwrap();
+    assert_eq!(
+        f.lines(false),
+        ["Codex hooks are turned off in Codex's config (features.hooks = false), \
+          so SCP's hooks will not run."]
+    );
+    assert!(f.warnings().is_empty());
+    assert!(f.lines(true).is_empty());
+    assert_eq!(f.starts(), 1);
 }
 
 #[test]

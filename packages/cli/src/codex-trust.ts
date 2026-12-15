@@ -354,6 +354,10 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached, no
 
 export async function codexTrustLines(options: LineOptions, reviewShown = false): Promise<string[]> {
   const result = await codexHookTrust({ ...options, cached: options.mode !== "write" })
+  if (result.disabled) {
+    if (options.mode !== "write") return []
+    return ["Codex hooks are turned off in Codex's config (features.hooks = false), so SCP's hooks will not run."]
+  }
   const lines: string[] = []
   const warning = options.mode === "warning"
   if (warning && "reason" in result) return []
@@ -367,7 +371,6 @@ export async function codexTrustLines(options: LineOptions, reviewShown = false)
     const trusted = result.hooks.every(({ status }) => status === "trusted" || status === "managed")
     lines.push(`Codex hook trust (cached ${age} ago).${trusted ? ` All ${CLI_NAME} hooks are trusted or managed.` : ""}`)
   }
-  if (!warning && result.disabled) lines.push("! Codex hooks are disabled by features.hooks = false in config.toml.")
   if ("reason" in result) {
     lines.push(`Cannot tell whether Codex trusts the ${CLI_NAME} hooks (${result.reason}).`)
     return lines
