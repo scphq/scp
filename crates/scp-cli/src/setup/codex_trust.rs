@@ -644,6 +644,23 @@ fn lines(
     let mut report = Report::default();
     let cached = mode != Mode::Write;
     let result = check(env, file, bin, prefixes, cached, now, &mut report);
+    trust_lines(file, mode, review_shown, report, result)
+}
+
+fn trusted(hooks: &[Hook]) -> bool {
+    !hooks.is_empty()
+        && hooks
+            .iter()
+            .all(|hook| matches!(hook.status, "trusted" | "managed"))
+}
+
+fn trust_lines(
+    file: &str,
+    mode: Mode,
+    review_shown: bool,
+    report: Report,
+    result: Probe<Vec<Hook>>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     if report.disabled {
         if mode == Mode::Write {
@@ -664,10 +681,7 @@ fn lines(
             Some(minutes) if minutes > 0 => format!("{minutes} min"),
             _ => "less than a minute".to_owned(),
         };
-        let trusted = hooks
-            .iter()
-            .all(|hook| matches!(hook.status, "trusted" | "managed"));
-        let summary = if trusted {
+        let summary = if trusted(hooks) {
             format!(" All {CLI_NAME} hooks are trusted or managed.")
         } else {
             String::new()
@@ -732,28 +746,72 @@ pub(super) fn setup(
     }
 }
 
+fn installed_binary(env: &Env) -> Option<(String, Vec<String>)> {
+    let which = |name: &str| which_on_path(name, env);
+    let bin = which("codex")?;
+    let launch = HookLaunch {
+        launcher: which(CLI_NAME).map(|path| launcher(&path, env, &which).argv),
+        native: None,
+    };
+    Some((bin, launcher_prefixes(&launch)))
+}
+
 pub(crate) fn installed_lines(env: &Env, cwd: &str, mode: Mode, review_shown: bool) -> Vec<String> {
     let file = hooks_target("codex", "user", env, cwd);
-    let which = |name: &str| which_on_path(name, env);
-    let Some(bin) = which("codex") else {
+    let Some((bin, prefixes)) = installed_binary(env) else {
         if mode == Mode::Write && hooks_disabled(&file) {
             return vec![TURNED_OFF.into()];
         }
         return Vec::new();
     };
-    let launch = HookLaunch {
-        launcher: which(CLI_NAME).map(|path| launcher(&path, env, &which).argv),
-        native: None,
-    };
     lines(
         env,
         &file,
         &bin,
-        &launcher_prefixes(&launch),
+        &prefixes,
         mode,
         review_shown,
         super::command::now_s(),
     )
+}
+
+pub enum HookAdvice {
+    TurnedOff,
+    Setup,
+    Review,
+}
+
+impl HookAdvice {
+    pub(crate) fn line(self) -> String {
+        match self {
+            Self::TurnedOff => TURNED_OFF.into(),
+            Self::Setup => format!(
+                "Run `{CLI_NAME} setup` to check that {CLI_NAME}'s hooks are installed for codex."
+            ),
+            Self::Review => super::codex_hooks::review_action(),
+        }
+    }
+}
+
+pub(crate) fn hook_status(env: &Env, cwd: &str) -> (Vec<String>, HookAdvice) {
+    let file = hooks_target("codex", "user", env, cwd);
+    let mut report = Report::default();
+    let result = if let Some((bin, prefixes)) = installed_binary(env) {
+        let now = super::command::now_s();
+        check(env, &file, &bin, &prefixes, true, now, &mut report)
+    } else {
+        report.disabled = hooks_disabled(&file);
+        Ok(Vec::new())
+    };
+    let advice = if report.disabled {
+        HookAdvice::TurnedOff
+    } else if result.as_ref().is_ok_and(|hooks| trusted(hooks)) {
+        HookAdvice::Setup
+    } else {
+        HookAdvice::Review
+    };
+    let warnings = trust_lines(&file, Mode::Warning, false, report, result);
+    (warnings, advice)
 }
 
 #[cfg(test)]

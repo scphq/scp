@@ -1,6 +1,7 @@
 //! What list, peers, status and watch print, as lines: the tables, the tree, the summary and the event lines.
 
 use super::json::Json;
+pub use crate::setup::codex_trust::HookAdvice;
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::render::{clock, js_space, presence_text};
 use scp_mcp::tools::js_num;
@@ -614,7 +615,12 @@ pub fn you_line(me: &Value) -> Option<String> {
 }
 
 /// the summary of `swarm status` and whether it showed an agent's own words
-pub fn summary(snapshot: &Json, me: &Value, all: bool) -> (Vec<String>, bool) {
+pub fn summary(
+    snapshot: &Json,
+    me: &Value,
+    all: bool,
+    hook_advice: HookAdvice,
+) -> (Vec<String>, bool) {
     let mut lines: Vec<String> = you_line(me).into_iter().collect();
     let me = Json::from(me);
     let endpoints = snapshot.get("endpoints").map_or(&[][..], Json::items);
@@ -692,9 +698,7 @@ pub fn summary(snapshot: &Json, me: &Value, all: bool) -> (Vec<String>, bool) {
         for address in missing {
             lines.push(format!("  {address}"));
         }
-        lines.push(format!(
-            r#"Run `codex` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the {CLI_NAME} hooks in /hooks)."#
-        ));
+        lines.push(hook_advice.line());
     }
     let mut stuck: Vec<&Json> = counted
         .iter()

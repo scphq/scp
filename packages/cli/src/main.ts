@@ -725,8 +725,10 @@ function quoted(text: string): string {
 }
 
 async function warnCodexHooks(cwd: string) {
-  const { installedCodexTrust } = await import("./codex-trust")
-  for (const line of await installedCodexTrust(process.env, cwd, "warning")) process.stderr.write(`${line}\n`)
+  const { codexHookStatus } = await import("./codex-trust")
+  const { warnings, advice } = await codexHookStatus(process.env, cwd)
+  for (const line of warnings) process.stderr.write(`${line}\n`)
+  return advice
 }
 
 function statusText(status: { state: string; note: string }): string {
@@ -1379,7 +1381,7 @@ export async function runVerb(
       const engine = broker && snapshot.broker ? brokerEngine(snapshot.broker.pid) : undefined
       const { goneClientLine, goneHookClients } = await import("./install")
       for (const client of goneHookClients(process.env, cwd)) note(`! ${goneClientLine(client)}`)
-      await warnCodexHooks(cwd)
+      const hookAdvice = await warnCodexHooks(cwd)
       const mcp = { mode: nativeMode(process.env), mounts: (await import("./setup")).mountEngines(process.env) }
       if (asJson) {
         json({ ...(snapshot.broker && engine ? { ...snapshot, broker: { ...snapshot.broker, engine } } : snapshot), mcp })
@@ -1392,7 +1394,7 @@ export async function runVerb(
         note(
           `! the broker is the native one, but mounts with SCP_NATIVE=mcp run on the TypeScript broker: SCP_NATIVE=mcp ${CLI_NAME} daemon restart replaces it`,
         )
-      const quotedAgents = printSummary(snapshot, me, values.all === true)
+      const quotedAgents = printSummary(snapshot, me, values.all === true, hookAdvice)
       const activity = values.activity === true && snapshot.activity.length > 0
       if (activity) {
         out()
@@ -1886,7 +1888,7 @@ const STATES = ["working", "waiting", "blocked", "done"] as const
  * you, the agents by presence and, per harness, by status; who waits or is blocked; unread counts. Offline agents count by status only with
  * `all`. Whether it showed an agent's own words
  */
-export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: boolean): boolean {
+export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: boolean, hookAdvice: string): boolean {
   if (me)
     out(
       `you: ${me.address} (${me.kind}${me.harness ? `, ${me.harness}` : ""}) ${presenceText(me)}${me.title ? ` ${quoted(me.title)}` : ""}${me.kind === "human" ? "" : `, status ${me.status ? statusText(me.status) : "-"}`}`,
@@ -1917,7 +1919,7 @@ export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: b
     out()
     out(`no ${CLI_NAME} hook reported:`)
     for (const e of missing) out(`  ${e.address}`)
-    out(`Run \`codex\` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the ${CLI_NAME} hooks in /hooks).`)
+    out(hookAdvice)
   }
   const stuck = counted.filter((e) => e.status?.state === "waiting" || e.status?.state === "blocked").sort((a, b) => a.address.localeCompare(b.address))
   if (stuck.length) {

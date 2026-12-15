@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { CODEX_ACTION } from "../packages/cli/src/codex-hooks";
 import { OPTIONS, RelayUsage, type Values } from "../packages/cli/src/common";
 import { hookClient } from "../packages/cli/src/hooks";
 import {
@@ -277,7 +278,7 @@ function fleetGoldens(): string {
       { snapshot: { endpoints: HOOKS, activity: [] }, me: null, all: false },
       { snapshot: { endpoints: FLEET, activity: [] }, me: { ...ME, title: 'say "hi"', harness: null }, all: false },
     ].map(({ snapshot, me, all }) => {
-      const { lines, result } = printed(() => printSummary(snapshot as unknown as Snapshot, me as never, all));
+      const { lines, result } = printed(() => printSummary(snapshot as unknown as Snapshot, me as never, all, CODEX_ACTION));
       return { snapshot, me, all, lines, quotes: result };
     });
     const events = [

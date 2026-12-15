@@ -20,7 +20,8 @@ import {
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { parse } from "smol-toml"
-import { codexHookTrust, codexTrustKey, codexTrustLines, installedCodexTrust, setupWithTrust } from "./codex-trust"
+import { CODEX_ACTION } from "./codex-hooks"
+import { codexHookStatus, codexHookTrust, codexTrustKey, codexTrustLines, installedCodexTrust, setupWithTrust } from "./codex-trust"
 
 const unchecked =
   "Codex hook trust not checked. `swarm hooks install --harness codex --scope user --write` installs or updates SCP's Codex hooks, then checks trust."
@@ -417,6 +418,7 @@ for (const [entry, target] of [
     if (bin !== binary) symlinkSync(binary, bin)
     writeFileSync(cache, JSON.stringify({ ...saved, key: fixtureKey(f, binary) }))
     const printed = await installedCodexTrust(f.env, f.root, "plan")
+    expect(await codexHookStatus(f.env, f.root)).toEqual({ warnings: [], advice: CODEX_ACTION })
     rmSync(cache)
     const live = await installedCodexTrust(f.env, f.root, "write")
     expect({ printed, live, saved: existsSync(cache) }).toEqual({ printed: [unchecked], live: [], saved: false })
@@ -440,12 +442,69 @@ test.skipIf(process.getuid?.() === 0)("an unreadable package.json prevents cachi
   expect(f.starts()).toHaveLength(2)
 })
 
+function statusOutput(f: ReturnType<typeof fixture>, advice: string, warning = "") {
+  const script = `
+    import { runVerb } from ${JSON.stringify(join(import.meta.dir, "main.ts"))}
+    const endpoints = ["local/z", "local/a"].map(address => ({
+      address, kind: "agent", harness: "codex", presence: "online", hook_note: "no_hook_reported"
+    }))
+    const client = { request: async () => ({ endpoints, activity: [] }) }
+    await runVerb({ client, me: null, where: "local" }, "status", {}, [], process.cwd())
+  `
+  const { status, stdout, stderr } = spawnSync(process.execPath, ["--no-env-file", "-e", script], {
+    env: f.env,
+    cwd: f.root,
+    encoding: "utf8",
+    timeout: 5000,
+  })
+  expect(status, stderr).toBe(0)
+  expect(stderr).toBe(warning)
+  expect(stdout).toBe(`local
+
+agents: 2 online, 0 idle, 0 offline
+  codex: 2 no status
+
+no swarm hook reported:
+  local/a
+  local/z
+${advice}
+`)
+}
+
+test("status explains when Codex hooks are off even without Codex on PATH", () => {
+  const f = fixture()
+  writeFileSync(f.config, "features.hooks = false\n")
+  statusOutput(f, turnedOff)
+  rmSync(f.bin)
+  statusOutput(f, turnedOff)
+  expect(f.calls()).toEqual([])
+})
+
+test("status suggests setup only for a current trusted or managed cache", async () => {
+  const f = fixture("managed")
+  await codexHookTrust(f)
+  statusOutput(f, "Run `swarm setup` to check that swarm's hooks are installed for codex.")
+  appendFileSync(f.config, "\n")
+  statusOutput(f, CODEX_ACTION)
+  writeFileSync(f.file, "{}")
+  statusOutput(f, CODEX_ACTION)
+  expect(f.starts()).toHaveLength(1)
+})
+
+test("status prints one review action with no cache or a cached warning", async () => {
+  const f = fixture("mixed")
+  statusOutput(f, CODEX_ACTION)
+  await codexHookTrust(f)
+  statusOutput(f, CODEX_ACTION, `! Codex is skipping the swarm hooks for Stop, UserPromptSubmit in ${f.file}: they are not trusted.\n`)
+  expect(f.starts()).toHaveLength(1)
+})
+
 test("status matches the exact file bytes, binary path, size, mtime and version without starting Codex", async () => {
   const f = fixture("mixed")
   const time = new Date(1700000000000)
   for (const path of [f.file, f.config, f.bin]) utimesSync(path, time, time)
   await codexTrustLines(f)
-  const status = () => installedCodexTrust(f.env, f.root, "warning")
+  const status = async () => (await codexHookStatus(f.env, f.root)).warnings
   const hit = [`! Codex is skipping the swarm hooks for Stop, UserPromptSubmit in ${f.file}: they are not trusted.`]
   expect(await status()).toEqual(hit)
   const cache = join(f.state, "scp", "codex-trust.json")

@@ -5,7 +5,7 @@ pub mod mounts;
 pub mod view;
 
 use crate::open::Opened;
-use crate::setup::codex_trust::{Mode, installed_lines};
+use crate::setup::codex_trust::hook_status;
 use crate::term::{err, note, out};
 use crate::{Call, Done, Fail, Run, Verb, usage};
 use json::Json;
@@ -492,11 +492,13 @@ async fn receipts(call: &Call<'_>, opened: &Opened) -> Done {
     Ok(0)
 }
 
-fn warn_codex_hooks(call: &Call<'_>) {
+fn warn_codex_hooks(call: &Call<'_>) -> view::HookAdvice {
     let cwd = scp_mcp::identity::safe_cwd();
-    for line in installed_lines(call.env, &cwd, Mode::Warning, false) {
+    let (warnings, advice) = hook_status(call.env, &cwd);
+    for line in warnings {
         err(&line);
     }
+    advice
 }
 
 fn status<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
@@ -517,7 +519,7 @@ fn status<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
                 .into_iter()
                 .map(|line| format!("! {line}")),
         );
-        warn_codex_hooks(call);
+        let hook_advice = warn_codex_hooks(call);
         let mounted = mounts::mount_engines(call.env);
         if flags.on("json") {
             if let (Some(mut broker), Some(engine)) = (broker, engine) {
@@ -546,7 +548,7 @@ fn status<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
             }
             return Err(fail);
         }
-        let (lines, quotes) = view::summary(&snapshot, &opened.me, all);
+        let (lines, quotes) = view::summary(&snapshot, &opened.me, all, hook_advice);
         print(lines);
         let shown = flags.on("activity") && length(snapshot.get("activity"))? > 0;
         if shown {
