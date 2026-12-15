@@ -692,10 +692,7 @@ async fn check_adoption(path: &str) {
             .await
             .unwrap();
         let (_, credential) = crate::admin::credential(&org, &member, true, "bridge".into(), None);
-        store
-            .create_credential(credential.clone())
-            .await
-            .unwrap();
+        store.create_credential(credential.clone()).await.unwrap();
         let mut binder = Grant {
             actor_id: member.id,
             token_id: credential.id,

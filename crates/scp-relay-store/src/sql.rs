@@ -779,7 +779,8 @@ impl Transaction {
             self.execute("INSERT INTO machine_tombstones(account_id,name,at,payload,actor_id,user_id) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(account_id,name) DO UPDATE SET at=excluded.at,payload=excluded.payload,actor_id=excluded.actor_id,user_id=excluded.user_id",args![a,&v.name,v.at,&json(&v)?,&v.actor_id,&v.user_id]).await?;
         }
         for (endpoint, token, now) in changes.adopt_claims {
-            self.adopt_claim(a, &endpoint, token.as_deref(), now).await?;
+            self.adopt_claim(a, &endpoint, token.as_deref(), now)
+                .await?;
             if token.is_some() {
                 changes.renew_deliveries.push((endpoint, now));
             }
