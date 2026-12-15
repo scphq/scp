@@ -578,7 +578,8 @@ async function exercise(candidate: Binary, build: Binary, fixture: Fixture, stor
           }
           if (expected === "store-failure") {
             assert.equal(frame.error.data?.retry_after, 1);
-            assert.equal(frame.error.message, "the objectives store failed");
+            assert.equal(frame.error.message, `${test.op === undefined ? "" : `op ${test.op}: `}the objectives store failed`);
+            if (test.op !== undefined) assert.equal(frame.error.data?.op, test.op);
           }
           if (expected === "fence") assert.equal(frame.error.message, "this home requires review support");
           if (expected === "trigger") {
