@@ -4,6 +4,7 @@ import { RelayError } from "./protocol"
 import { sha256Hex } from "./sha256"
 
 export const NO_REVIEW: ObjReviewPolicy = { mode: "none" }
+export const UNKNOWN_CONTROLLER = "!unknown-controller"
 
 export type MaterialLink = { url: string; kind: string; meta: { sha?: unknown } }
 type Holders = { owner: string | null; agent: string | null; last_agent: string | null; creator: string }
@@ -41,26 +42,30 @@ export function addContributors(
   host: ObjHost,
   prior: string[],
   item: Holders,
-  change: "create" | { before: Holders } | { requester: string } | "rebind",
+  change: "create" | { before: Holders } | { requesterController: string } | "rebind",
 ): string[] {
   const ids = new Set(prior)
-  const add = (p: string | null) => {
-    const id = p && host.controller?.(p)
+  const lookup = host.contributionController ?? host.controller
+  if (!lookup) return [...ids]
+  const add = (p: string | null, incoming = false) => {
+    if (p === null) return
+    const id = lookup.call(host, p)
     if (id) ids.add(id)
+    else if (incoming) ids.add(UNKNOWN_CONTROLLER)
   }
   if (typeof change === "object" && "before" in change) {
     for (const k of ["owner", "agent"] as const) {
       if (change.before[k] === item[k]) continue
       add(change.before[k])
-      add(item[k])
+      add(item[k], true)
     }
   } else {
-    add(item.owner)
-    add(item.agent)
-    if (change !== "rebind") add(item.creator)
+    add(item.owner, change === "create")
+    add(item.agent, change === "create")
+    if (change !== "rebind") add(item.creator, change === "create")
     if (typeof change === "object") {
       add(item.last_agent)
-      add(change.requester)
+      ids.add(change.requesterController)
     }
   }
   return [...ids]
@@ -95,7 +100,7 @@ export function reviewCandidate(host: ObjHost, policy: ObjReviewPolicy, id: stri
 }
 
 export function controllerExcluded(controller: string, contributors: string[]): boolean {
-  return contributors.includes(controller)
+  return contributors.includes(UNKNOWN_CONTROLLER) || contributors.includes(controller)
 }
 
 export function independentReviewer(host: ObjHost, candidate: Candidate, item: Pick<Holders, "agent" | "last_agent">, contributors: string[]): boolean {
@@ -240,8 +245,8 @@ export function handbackReviewer(policy: ObjReviewPolicy | undefined, archived: 
   return settled(from) || settled("in_review") ? null : policy.default_reviewer
 }
 
-export function handbackNotice(body: string, limit: number): string {
-  const suffix = "\n\nA reviewer must be named."
+export function handbackNotice(body: string, limit: number, notice: string): string {
+  const suffix = `\n\n${notice}`
   const encoder = new TextEncoder()
   const { read } = encoder.encodeInto(body, new Uint8Array(limit - encoder.encode(suffix).length))
   return body.slice(0, read) + suffix

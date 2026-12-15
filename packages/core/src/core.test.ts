@@ -2269,6 +2269,7 @@ describe("spawn bindings", () => {
     expect(core.receipts(main.id, steer.id)).toEqual({
       id: steer.id,
       thread: steer.thread,
+      age_s: 0,
       recipients: [
         { address: "local/peer", read_at: null, shown_at: null },
         { address: "local/wm1", read_at: null, shown_at: null },
@@ -2281,6 +2282,7 @@ describe("spawn bindings", () => {
     const shownAt = clock.now
     clock.now += 3000
     core.ack(peer.id, [core.inbox(peer.id)[0]!.seq])
+    expect(core.receipts(main.id, shortId(steer.id)).age_s).toBe(5)
     expect(core.receipts(main.id, shortId(steer.id)).recipients).toEqual([
       { address: "local/peer", read_at: iso(clock.now), shown_at: null },
       { address: "local/wm1", read_at: null, shown_at: iso(shownAt) },

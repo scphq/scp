@@ -1,0 +1,8 @@
+{
+  "name": "@scp-dev/codex-e2e",
+  "private": true,
+  "description": "Codex 0.177.1 for CLI end-to-end tests. The 0.159.0 subdirectory has its own install.",
+  "devDependencies": {
+    "@openai/codex": "0.177.1"
+  }
+}

@@ -26,7 +26,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import agyTools from "../../spec/schema/cli/agy-tools.json" with { type: "json" }
 import { RelayUsage } from "./common"
-import { codexCommands, codexHooksUnchanged, mergeCodexHooks } from "./codex-hooks"
+import { codexCommands, codexHookConfig, codexHooksUnchanged, mergeCodexHooks } from "./codex-hooks"
 import {
   AGY_HOOK_SET,
   agyHookSet,
@@ -125,6 +125,7 @@ export interface SetupOptions {
 }
 
 export interface SetupDeps {
+  checkCodex?: (bin: string, target: HookTarget, reviewShown: boolean) => void
   env: Env
   cwd: string
   out: (line: string) => void
@@ -632,7 +633,10 @@ export function writeManifest(env: Env, now: Date, change: (added: Added[]) => A
   else if (existsSync(file)) unlinkSync(file)
 }
 
-const remember = (item: Added) => (added: Added[]) => {
+type InstallItem = Added & { clearCreated?: boolean }
+
+const remember = (pending: InstallItem) => (added: Added[]) => {
+  const { clearCreated, ...item } = pending
   const existing = added.find((other) => sameItem(other, item))
   if (!existing) return [...added, item]
   if (item.rules) {
@@ -643,7 +647,8 @@ const remember = (item: Added) => (added: Added[]) => {
     else delete existing.blank
     if (item.retained) existing.retained = item.retained
     else delete existing.retained
-  }
+  } else if (item.created === "file") existing.created = "file"
+  else if (clearCreated) delete existing.created
   return added
 }
 
@@ -674,6 +679,7 @@ interface Plan {
   lines: { harness: SetupHarness; text?: string; step?: Step }[]
   problems: number
   warnings: Set<SetupHarness>
+  codexReview?: boolean
   fromUp?: boolean
   agyRemovals?: string[]
   hooks: Map<SetupHarness, HookTarget>
@@ -713,22 +719,47 @@ function addStep(plan: Plan, step: Step) {
   plan.lines.push({ harness: step.harness, step })
 }
 
-/** the new text of a JSON file after `edit`, or undefined when it would not change */
-function editedJson(file: string, edit: (config: Json) => Json | undefined): string | undefined {
+/** recheck tracked Kimi files even when the plan found our entry */
+function installItem(ctx: Ctx, item: Added, present: boolean): Added | undefined {
+  return !present || (item.harness === "kimi" && ctx.added.some((other) => sameItem(other, item))) ? item : undefined
+}
+
+function fileInstall(item: InstallItem | undefined, launch: HookLaunch | undefined, apply: Step["apply"]): Pick<Step, "apply" | "manifest"> {
+  if (item?.harness !== "kimi") return { apply, manifest: item && remember(item) }
+  return {
+    apply: () => {
+      const missing = !existsSync(item.file)
+      const ours = !missing && (launch ? hasHooks("kimi", item.file, launch) : mountedEntry("kimi", item.file) !== undefined)
+      const saved = apply()
+      if (missing && !saved) item.created = "file"
+      else if (!ours) item.clearCreated = true
+      return saved
+    },
+    manifest: remember(item),
+  }
+}
+
+/** the new text after `edit`, null to remove the file, undefined for no change */
+function editedJson(file: string, edit: (config: Json) => Json | undefined, removeIf?: (next: Json) => boolean): string | null | undefined {
   const target = resolved(file)
   const original = existsSync(target) ? readFileSync(target, "utf8") : undefined
-  const next = edit(readJson(target) ?? {})
+  const config = readJson(target) ?? {}
+  const next = edit(config)
+  if (original !== undefined && removeIf?.(next ?? config)) return null
   if (!next) return undefined
   const content = jsonText(original, next)
   return content === original ? undefined : content
 }
 
 /** a planned JSON edit; applying it reads the file again, so a write made since the plan is kept */
-function jsonEdit(file: string, edit: (config: Json) => Json | undefined, now: Date): { apply: () => string | undefined } | undefined {
-  if (editedJson(file, edit) === undefined) return undefined
+function jsonEdit(file: string, edit: (config: Json) => Json | undefined, now: Date, removeIf?: (next: Json) => boolean) {
+  const planned = editedJson(file, edit, removeIf)
+  if (planned === undefined) return undefined
   return {
+    remove: planned === null,
     apply: () => {
-      const content = editedJson(file, edit)
+      const content = editedJson(file, edit, removeIf)
+      if (content === null) return removeWithBackup(resolved(file), now)
       return content === undefined ? undefined : writeFile(file, content, now)
     },
   }
@@ -797,7 +828,7 @@ function planMount(plan: Plan, harness: SetupHarness, mount: Mount, ctx: Ctx) {
   const revars = mount.native || nativeVars(had)
   const vars = revars ? mountVars(pinned, mount) : pinned
   const withVars: Json = revars || pinned !== had ? { [envKey(harness)]: vars } : {}
-  const manifest = entry ? undefined : remember({ harness, kind: "mcp", file })
+  const item = installItem(ctx, { harness, kind: "mcp", file }, entry !== undefined)
   const verb = entry
     ? `update ${SERVER} (now: ${current?.map(shellWord).join(" ") || "unparsed"}${entryEnabled(harness, entry) ? "" : ", disabled; setup enables it"})`
     : `add ${SERVER}`
@@ -816,7 +847,7 @@ function planMount(plan: Plan, harness: SetupHarness, mount: Mount, ctx: Ctx) {
       file,
       plan: [`${verb} in ${file}`, ...commands.map(shown)],
       apply: () => runEditing(file, now, run, commands, rollback),
-      manifest,
+      manifest: item && remember(item),
       landed,
     })
   switch (harness) {
@@ -902,7 +933,7 @@ function planMount(plan: Plan, harness: SetupHarness, mount: Mount, ctx: Ctx) {
             .map(([name, inner]) => `${key}.${SERVER}.${name} = ${JSON.stringify((redacted({ [name]: inner }) as Json)[name])}`)
             .join(", ")} (its other keys kept${dropped.length ? `, and ${dropped.join(", ")} dropped` : ""})`
         : `${key}.${SERVER} = ${JSON.stringify(redacted(value))}`
-      addStep(plan, { harness, label: "mcp", file, plan: [`${verb} in ${file}`, detail], apply: edit.apply, manifest })
+      addStep(plan, { harness, label: "mcp", file, plan: [`${verb} in ${file}`, detail], ...fileInstall(item, undefined, edit.apply) })
     }
   }
 }
@@ -1223,7 +1254,7 @@ function planCodexHooks(plan: Plan, file: string, ctx: Ctx, action: { blockStop:
   const launch = ctxLaunch(ctx)
   const undo = "forget" in action
   try {
-    const { target, original, content, lines, manual, review } = readCodexHooks(file, launch, undo ? undefined : action.blockStop)
+    const { target, original, content, lines, manual, review: notice } = readCodexHooks(file, launch, undo ? undefined : action.blockStop)
     const details: string[] = []
     for (const line of lines) {
       if (line.manual) warn(plan, harness, `hooks: ${file}: ${line.text}`)
@@ -1244,12 +1275,14 @@ function planCodexHooks(plan: Plan, file: string, ctx: Ctx, action: { blockStop:
       head = `merge the ${CLI_NAME} hooks into ${file}${action.held}`
       if (!hasHooks(harness, file, launch)) manifest = remember({ harness, kind: "hooks", file })
     }
+    const review = notice.length && codexHookConfig(file).disabled ? [] : notice
+    plan.codexReview = review.length > 0
     addStep(plan, {
       harness,
       label: "hooks",
       file,
       plan: [head, ...details, ...review],
-      afterWrite: review,
+      afterWrite: review.slice(0, 1),
       apply: () => {
         if (resolved(file) !== target || !codexHooksUnchanged(target, original)) throw new Error(`${file} changed after planning. Rerun ${CLI_NAME} setup`)
         return edit ? writeFile(file, content!, ctx.now, { mode: 0o644 }) : undefined
@@ -1302,7 +1335,7 @@ function planHooks(plan: Plan, harness: SetupHarness, ctx: Ctx) {
     problem(plan, harness, `hooks: skipped, ${file} is unreadable (${message(error)})`)
     return
   }
-  const manifest = hasHooks(kind, file, ctxLaunch(ctx)) ? undefined : remember({ harness, kind: "hooks", file })
+  const item = installItem(ctx, { harness, kind: "hooks", file }, hasHooks(kind, file, ctxLaunch(ctx)))
   if (kind === "muse") {
     const dir = pluginDir(file)
     const record = museInstalled(env)
@@ -1340,7 +1373,7 @@ function planHooks(plan: Plan, harness: SetupHarness, ctx: Ctx) {
         }
         return saved
       },
-      manifest,
+      manifest: item && remember(item),
       landed: () => (existsSync(resolved(file)) ? "the plugin it wrote" : undefined),
     })
     return
@@ -1356,11 +1389,10 @@ function planHooks(plan: Plan, harness: SetupHarness, ctx: Ctx) {
     label: "hooks",
     file,
     plan: [`${what}${why}${held}`],
-    apply: () => {
+    ...fileInstall(item, launch, () => {
       const next = desiredHooks(kind, file, blockStop, launch)
       return next === undefined ? undefined : writeFile(file, next, now, { mode: 0o644 })
-    },
-    manifest,
+    }),
   })
 }
 
@@ -1457,27 +1489,32 @@ function planUnhook(plan: Plan, harness: SetupHarness, kind: Hooked, file: strin
     return
   }
   if (kind === "kimi") {
+    const created = items.some((item) => item.created === "file")
     const cut = () => kimiHooksToml(readFileSync(target, "utf8"), [], launcherPrefixes(ctxLaunch(ctx)))
-    let found: number
+    let planned: ReturnType<typeof cut>
     try {
-      found = cut().removed
+      planned = cut()
     } catch (error) {
       problem(plan, harness, `hooks: skipped, ${file} is unreadable (${message(error)})`)
       return
     }
-    addStep(
-      plan,
-      found
-        ? {
-            harness,
-            label: "hooks",
-            file,
-            plan: [`remove the ${CLI_NAME} hooks from ${file}`],
-            apply: () => writeFile(file, cut().text, now),
-            manifest: forgotten,
-          }
-        : { ...gone, plan: [`forget ${file}, which has no ${CLI_NAME} hooks left`] },
-    )
+    const remove = created && !planned.text.trim()
+    if (!planned.removed && !remove) {
+      addStep(plan, { ...gone, plan: [`forget ${file}, which has no ${CLI_NAME} hooks left`] })
+      return
+    }
+    addStep(plan, {
+      harness,
+      label: "hooks",
+      file,
+      plan: [remove ? `remove the file setup created at ${file}` : `remove the ${CLI_NAME} hooks from ${file}`],
+      apply: () => {
+        const { text, removed } = cut()
+        if (created && !text.trim()) return removeWithBackup(target, now)
+        return removed ? writeFile(file, text, now) : undefined
+      },
+      manifest: forgotten,
+    })
     return
   }
   let edit: ReturnType<typeof jsonEdit>
@@ -1524,10 +1561,10 @@ function planUnmount(plan: Plan, harness: SetupHarness, ctx: Ctx) {
     if (entry) note(plan, harness, `mcp: keeps the ${SERVER} in ${file}, which setup did not add`)
     return
   }
-  if (!entry) {
+  const created = harness === "kimi" && item.created === "file"
+  const gone = () =>
     addStep(plan, { harness, label: "mcp", file, plan: [`forget ${SERVER} in ${file}, which is gone`], apply: () => undefined, manifest: forget(item) })
-    return
-  }
+  if (!entry && !created) return gone()
   if (!FILE_MOUNTED.has(harness) && !cli) {
     problem(plan, harness, `mcp: ${file} still mounts ${SERVER}, and ${harness} is not installed to remove it; remove it by hand`)
     return
@@ -1550,15 +1587,21 @@ function planUnmount(plan: Plan, harness: SetupHarness, ctx: Ctx) {
     return
   }
   const key = harness === "opencode" ? "mcp" : "mcpServers"
+  const empty = (config: Json) => Object.keys(config).length === 1 && isObject(config.mcpServers) && !Object.keys(config.mcpServers).length
   const edit = jsonEdit(
     file,
     (config) => {
-      const { [SERVER]: _ours, ...rest } = config[key] as Json
+      const servers = config[key]
+      if (!isObject(servers) || !isObject(servers[SERVER])) return undefined
+      const { [SERVER]: _ours, ...rest } = servers
       return { ...config, [key]: rest }
     },
     now,
+    created ? empty : undefined,
   )
-  if (edit) addStep(plan, { harness, label: "mcp", file, plan: [`remove ${key}.${SERVER} from ${file}`], apply: edit.apply, manifest: forget(item) })
+  if (!edit) return gone()
+  const line = edit.remove ? `remove the file setup created at ${file}` : `remove ${key}.${SERVER} from ${file}`
+  addStep(plan, { harness, label: "mcp", file, plan: [line], apply: edit.apply, manifest: forget(item) })
 }
 
 const LISTING: Partial<Record<SetupHarness, string[]>> = {
@@ -1811,6 +1854,8 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       out(`  ${step.label}: ${head}`)
       for (const line of rest) deps.out(`      ${line}`)
     }
+    const target = plan.hooks.get(harness)
+    if (!options.write && harness === "codex" && target && which("codex")) deps.checkCodex?.(found.get(harness)!, target, !!plan.codexReview)
     if (options.undo && !mine.length) out("  nothing setup added")
   }
   unresolved += plan.problems
@@ -1911,6 +1956,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
         } else inPlace = desiredHooks(target.kind, target.file, target.blockStop, target.launch) === undefined
       } catch {}
       check(inPlace, `${harness} hooks: ${inPlace ? "in place" : needsReview ? "needs review" : "missing"} in ${target.file}`)
+      if (harness === "codex" && (which("codex") || codexHookConfig(target.file).disabled)) deps.checkCodex?.(cli, target, !!plan.codexReview)
       if (harness === "claude" && inPlace) cacheClaudeVersion(cli, env, runNeutral)
       if (target.kind === "muse" && inPlace) {
         const plugin = verifyMusePlugin(cli, pluginDir(target.file), runNeutral, readFileSync(resolved(target.file), "utf8"))
@@ -1982,7 +2028,7 @@ export function parseSetupArgs(args: string[]): SetupOptions | "help" {
 }
 
 /** parses setup flags before the shared command parser */
-export function relaySetupCommand(args: string[], cwd: string, out: (line: string) => void, version = "0.0.0"): number {
+export async function relaySetupCommand(args: string[], cwd: string, out: (line: string) => void, version = "0.0.0"): Promise<number> {
   if (args[0] === "claude-desktop") {
     const desktop = parseClaudeDesktopArgs(args.slice(1))
     if (desktop === "help") {
@@ -1996,5 +2042,5 @@ export function relaySetupCommand(args: string[], cwd: string, out: (line: strin
     out(SETUP_HELP)
     return 0
   }
-  return relaySetup(options, { env: process.env, cwd, out, version })
+  return (await import("./codex-trust")).setupWithTrust(options, { env: process.env, cwd, out, version })
 }

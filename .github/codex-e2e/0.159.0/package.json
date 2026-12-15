@@ -1,0 +1,8 @@
+{
+  "name": "@scp-dev/codex-e2e-0.159.0",
+  "private": true,
+  "description": "Codex 0.159.0 for CLI end-to-end tests.",
+  "devDependencies": {
+    "@openai/codex": "0.159.0"
+  }
+}

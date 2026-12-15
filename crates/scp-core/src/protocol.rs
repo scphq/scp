@@ -124,7 +124,7 @@ pub struct ScopeCap {
 }
 
 pub const CAPABILITIES: [&str; 4] = ["inbox.wait", "ask", "scopes", "groups"];
-pub const BROKER_CAPABILITIES: [&str; 9] = [
+pub const BROKER_CAPABILITIES: [&str; 10] = [
     "inbox.wait",
     "ask",
     "scopes",
@@ -133,6 +133,7 @@ pub const BROKER_CAPABILITIES: [&str; 9] = [
     "judge",
     "holds",
     "topics",
+    "first_tool_call",
     "decisions",
 ];
 
@@ -1133,6 +1134,8 @@ pub struct Delivery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<Reach>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<DeliveryWake>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub idle: bool,
@@ -1157,6 +1160,8 @@ pub struct AdoptResult {
 pub struct MessageReceipts {
     pub id: String,
     pub thread: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_s: Option<u64>,
     pub recipients: Vec<RecipientReceipt>,
 }
 

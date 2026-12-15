@@ -1317,6 +1317,11 @@ async fn identity_pages(home: &Home) {
     let worker = w.agent("ep_leaf");
     let parent = w.agent("ep_branch");
     w.set_parent(&worker.principal, &parent.principal);
+    w.state
+        .lock()
+        .unwrap()
+        .controllers
+        .insert(worker.principal.clone(), Some("ep_human".into()));
     w.ok(
         &h,
         UPDATE,

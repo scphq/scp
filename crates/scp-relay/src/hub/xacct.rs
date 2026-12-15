@@ -385,6 +385,9 @@ impl AccountHub {
             map.remove("wait_s");
         }
         server_fields(&send)?;
+        if let Some(held) = self.held_retry(&sender.id, &send).await? {
+            return Ok(Dispatch::Done(held));
+        }
         self.xsend(
             &sender,
             &send,
@@ -1409,8 +1412,18 @@ pub(super) struct Fanout {
     client_id: Option<String>,
     outs: Vec<TopicOut>,
     refused: usize,
-    /// the params of a judged publish, whose result is kept for a repeat once it is settled
-    pub(super) judged: Option<Value>,
+}
+
+impl Fanout {
+    pub(super) fn empty(from: &str, key: String) -> Self {
+        Self {
+            result: Value::Null,
+            from: from.into(),
+            client_id: Some(key),
+            outs: Vec::new(),
+            refused: 0,
+        }
+    }
 }
 
 impl AccountHub {
@@ -1583,6 +1596,7 @@ impl AccountHub {
         topic: &TopicRecord,
         message: &Value,
         p: &Value,
+        expiry: i64,
     ) -> Result<Option<Fanout>> {
         if topic.access != "all" {
             return Ok(None);
@@ -1608,7 +1622,6 @@ impl AccountHub {
         let id = string(message, "id").to_owned();
         let hop = message["hop"].as_u64().unwrap_or(0);
         let now = crate::now_ms();
-        let expiry = now + p["ttl_s"].as_i64().unwrap_or(604_800) * 1000;
         let key = self.xkey().await?;
         let mut outs = Vec::new();
         let mut refused = 0;
@@ -1753,12 +1766,9 @@ impl AccountHub {
         Ok(Some(Fanout {
             result: Value::Null,
             from: sender.id.clone(),
-            client_id: text(p.get("client_id"), "client_id", 128)?
-                .as_str()
-                .map(str::to_owned),
+            client_id: send::client_key(p)?,
             outs,
             refused,
-            judged: None,
         }))
     }
 
@@ -2032,7 +2042,6 @@ impl Hub {
             client_id,
             outs,
             refused,
-            judged,
         } = f;
         let own = account.lock().await.account_id.clone();
         let mut add = |key: &str, n: u64| {
@@ -2081,22 +2090,27 @@ impl Hub {
         let mut changes = HubWrite::default();
         for (topic, peer_account, peers) in drops {
             let name = topic.rsplit_once("/#").map_or("", |(_, n)| n).to_owned();
-            if let Some(row) = hub.store.topic(&hub.account_id, &name).await? {
-                for peer in peers {
-                    changes
-                        .topic_xsubs
-                        .push((row.id.clone(), peer_account.clone(), peer, None));
+            let row = match hub.store.topic(&own, &name).await {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(_) => {
+                    tracing::warn!("contact subscription cleanup unavailable after publish");
+                    continue;
                 }
+            };
+            for peer in peers {
+                changes
+                    .topic_xsubs
+                    .push((row.id.clone(), peer_account.clone(), peer, None));
             }
         }
         if let Some(client_id) = client_id {
             changes
                 .idempotency_results
-                .push((from.clone(), client_id, result.to_string()));
+                .push((from, client_id, result.to_string()));
         }
-        hub.store.hub_write(&hub.account_id, changes).await?;
-        if let Some(p) = judged {
-            hub.judge_keep(&from, &p, &result).await?;
+        if hub.store.hub_write(&own, changes).await.is_err() {
+            tracing::warn!("could not save contact delivery results after publish");
         }
         Ok(result)
     }

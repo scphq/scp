@@ -4,7 +4,7 @@ import { objNativeReview } from "../../../cli/src/test-setup";
 import { brokerTargetEnabled } from "../broker/target";
 import { violations } from "../broker/wire";
 import { brokerBinary } from "../environment";
-import { opt, refused, registerSingleReview, required } from "./review-single";
+import { opt, refused, registerBrokerReviewHistory, registerSingleReview, required } from "./review-single";
 import { connectTarget, targets } from "./targets";
 
 setDefaultTimeout(30_000);
@@ -61,7 +61,9 @@ for (const { target, kind, engine, native } of selections) {
     test(`[${target}] advertises independent review`, () => {
       expect(capabilities).toContain("objectives.reviews");
     });
-  if (!capabilities.includes("objectives.reviews")) {
+  const serves = capabilities.includes("objectives.reviews");
+  if (kind === "broker") registerBrokerReviewHistory(target, engine, serves);
+  if (!serves) {
     test(`[${target}] without objectives.reviews rejects its methods and options`, async () => {
       const { raw, client, close, parts } = await connectTarget(target, native);
       try {

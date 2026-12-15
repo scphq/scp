@@ -321,6 +321,9 @@ pub fn delivery_text(d: &Value) -> String {
 }
 
 fn reach_text(d: &Value, state: &str) -> String {
+    if state == "running" && get(d, "reach").and_then(Value::as_str) == Some("prompt") {
+        return "stored for its next prompt".into();
+    }
     if state != "running" || !truthy(get(d, "idle")) {
         return match state {
             "running" => "delivered; it sees this at its next tool call or when its turn ends",
@@ -348,7 +351,10 @@ pub fn reach_lines(deliveries: &[Value], late: bool) -> Vec<String> {
         .iter()
         .filter(|d| {
             let state = get(d, "state");
-            !late || (truthy(state) && state.and_then(Value::as_str) != Some("running"))
+            !late
+                || (truthy(state)
+                    && (state.and_then(Value::as_str) != Some("running")
+                        || get(d, "reach").and_then(Value::as_str) == Some("prompt")))
         })
         .map(|d| match present(get(d, "state")) {
             Some(state) => format!(
@@ -503,6 +509,8 @@ pub fn receipt_lines(receipts: &Value) -> Vec<String> {
                 )
             } else if let Some(at) = present(get(r, "shown_at")) {
                 format!("shown by a hook at {}", clock(at))
+            } else if let Some(age) = get(receipts, "age_s").and_then(Value::as_u64) {
+                format!("not shown yet (sent {age}s ago)")
             } else {
                 "unread".into()
             };
@@ -710,6 +718,40 @@ mod tests {
         );
         assert!(reach_lines(&deliveries, true).is_empty());
         assert!(reach_lines(&[json!({ "address": "x", "queued": true })], false).is_empty());
+    }
+
+    #[test]
+    fn prompt_delivery_is_late_until_shown() {
+        let deliveries = [json!({"address": "local/w", "state": "running", "reach": "prompt"})];
+        for late in [false, true] {
+            assert_eq!(
+                reach_lines(&deliveries, late),
+                ["local/w: stored for its next prompt"]
+            );
+        }
+        let mut receipts = json!({
+            "age_s": 75,
+            "recipients": [{"address": "local/w", "read_at": null, "shown_at": null}]
+        });
+        assert_eq!(
+            receipt_lines(&receipts),
+            ["local/w: not shown yet (sent 75s ago)"]
+        );
+        receipts["recipients"][0]["shown_at"] = json!("2026-01-02T09:05:07");
+        assert_eq!(
+            receipt_lines(&receipts),
+            ["local/w: shown by a hook at 09:05:07"]
+        );
+    }
+
+    #[test]
+    fn an_unknown_reach_keeps_the_running_fallback() {
+        let deliveries = [json!({"address": "local/w", "state": "running", "reach": "future"})];
+        assert_eq!(
+            reach_lines(&deliveries, false),
+            ["local/w: delivered; it sees this at its next tool call or when its turn ends"]
+        );
+        assert!(reach_lines(&deliveries, true).is_empty());
     }
 
     #[test]

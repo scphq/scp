@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 
 /// what relay_spawn asks for: `swarm spawn --bg` of `command`, acting as `as_`
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -189,6 +189,11 @@ impl From<CallError> for ToolError {
 type Tool = Result<ToolResult, ToolError>;
 type Opening = watch::Receiver<Option<Result<Rc<Client>, CallError>>>;
 
+enum Source {
+    Tool,
+    Background,
+}
+
 fn input<T>(message: impl Into<String>) -> Result<T, ToolError> {
     Err(ToolError::Input(message.into()))
 }
@@ -340,6 +345,7 @@ struct Shim {
     me: RefCell<Option<Value>>,
     /// what the broker said it serves in its last hello
     served: RefCell<Vec<String>>,
+    report: RefCell<Option<Rc<OnceCell<()>>>>,
     announced: Cell<bool>,
     initialized: Cell<bool>,
     channel_client: Cell<bool>,
@@ -593,6 +599,12 @@ impl Shim {
             next.close();
             return Err(CallError::Io("the relay MCP shim is stopping".into()));
         }
+        *self.report.borrow_mut() = self
+            .served
+            .borrow()
+            .iter()
+            .any(|c| c == "first_tool_call")
+            .then(|| Rc::new(OnceCell::new()));
         *self.client.borrow_mut() = Some(next.clone());
         self.advertise();
         Ok(next)
@@ -702,8 +714,23 @@ impl Shim {
         }
     }
 
+    async fn report_tool_call(&self, client: &Rc<Client>) {
+        if !self.current(client) {
+            return;
+        }
+        let Some(report) = self.report.borrow().clone() else {
+            return;
+        };
+        report
+            .get_or_init(|| async {
+                let reply = client.request("first_tool_call", json!({}));
+                let _ = tokio::time::timeout(Duration::from_secs(1), reply).await;
+            })
+            .await;
+    }
+
     async fn call(self: &Rc<Self>, method: &str, params: Value) -> Result<Value, CallError> {
-        self.call_serving(method, params, None).await
+        self.dispatch(method, params, Source::Tool, None).await
     }
 
     /// [`Self::call`], each attempt refused `unavailable` before it is sent when its connection's broker does not list `needs`:
@@ -714,6 +741,16 @@ impl Shim {
         params: Value,
         needs: Option<(&str, &str)>,
     ) -> Result<Value, CallError> {
+        self.dispatch(method, params, Source::Tool, needs).await
+    }
+
+    async fn dispatch(
+        self: &Rc<Self>,
+        method: &str,
+        params: Value,
+        source: Source,
+        needs: Option<(&str, &str)>,
+    ) -> Result<Value, CallError> {
         let serves = || match needs {
             Some((capability, refusal))
                 if !self.served.borrow().iter().any(|c| c == capability) =>
@@ -722,7 +759,7 @@ impl Shim {
             }
             _ => Ok(()),
         };
-        let first = self.ensure().await?;
+        let mut current = self.ensure().await?;
         let endpoint = || {
             self.me
                 .borrow()
@@ -730,33 +767,39 @@ impl Shim {
                 .and_then(|me| me.get("id").cloned())
         };
         let id = endpoint();
-        serves()?;
-        let error = match self.request(&first, method, params.clone()).await {
-            Ok(result) => return Ok(result),
-            Err(error) => error,
-        };
-        self.disconnect(first, &error);
-        error.check_replay(method, &params, self.stopped.get())?;
-        if self.stopped.get() {
-            return Err(error);
+        let mut retried = false;
+        loop {
+            if matches!(source, Source::Tool) {
+                self.report_tool_call(&current).await;
+            }
+            // A close during the report leaves even a non-replayable write unsent.
+            if !current.closed() || retried || self.stopped.get() {
+                serves()?;
+                let error = match self.request(&current, method, params.clone()).await {
+                    Ok(result) => return Ok(result),
+                    Err(error) => error,
+                };
+                self.disconnect(current, &error);
+                let last = retried || self.stopped.get();
+                error.check_replay(method, &params, last)?;
+                if last {
+                    return Err(error);
+                }
+            }
+            current = self.ensure().await?;
+            if endpoint() != id && !is_broker_read(method, &params) {
+                return Err(CallError::Io(format!(
+                    "the relay endpoint changed while reconnecting for {method}"
+                )));
+            }
+            retried = true;
         }
-        let next = self.ensure().await?;
-        if endpoint() != id && !is_broker_read(method, &params) {
-            return Err(CallError::Io(format!(
-                "the relay endpoint changed while reconnecting for {method}"
-            )));
-        }
-        serves()?;
-        let result = self.request(&next, method, params.clone()).await;
-        if let Err(error) = &result {
-            self.disconnect(next, error);
-            error.check_replay(method, &params, true)?;
-        }
-        result
     }
 
     async fn heartbeat(self: Rc<Self>) {
-        let _ = self.call("whoami", json!({})).await;
+        let _ = self
+            .dispatch("whoami", json!({}), Source::Background, None)
+            .await;
     }
 
     fn me_view(&self) -> Option<Value> {
@@ -838,6 +881,7 @@ impl Shim {
                     return Ok(text(&lines.join("\n"), false));
                 }
                 let all = bool_arg(args, "all")? == Some(true);
+                let historic = bool_arg(args, "historic")? == Some(true);
                 self.call("whoami", json!({})).await?;
                 let listed = self
                     .call("list", json!({ "all": all, "historic": true }))
@@ -847,7 +891,6 @@ impl Shim {
                     .filter(|e| get(e, "kind").and_then(Value::as_str) == Some("agent"))
                     .cloned()
                     .collect();
-                let historic = bool_arg(args, "historic")? == Some(true);
                 let (agents, hidden) = shown_rows(&agents, all, historic, false);
                 if agents.is_empty() {
                     let mut lines = vec!["no agents on the relay".to_string()];
@@ -1162,7 +1205,7 @@ impl Shim {
                 next.close();
                 let hello = joined?;
                 *self.me.borrow_mut() = get(&hello, "endpoint").filter(|e| !e.is_null()).cloned();
-                self.ensure().await?;
+                self.report_tool_call(&self.ensure().await?).await;
                 let me = self.me_view();
                 let me = me.as_ref();
                 let parent = me
@@ -1247,7 +1290,7 @@ impl Shim {
             }
             "relay_objectives" => {
                 let (method, params) = crate::objectives::obj_tool_call(args, &mut client_id)?;
-                self.ensure().await?;
+                self.report_tool_call(&self.ensure().await?).await;
                 if !self.served.borrow().iter().any(|c| c == "objectives") {
                     return Err(CallError::relay(
                         "unavailable",
@@ -1358,11 +1401,11 @@ impl Shim {
             }
             "relay_peers" => {
                 let all = bool_arg(args, "all")? == Some(true);
+                let historic = bool_arg(args, "historic")? == Some(true);
                 let listed = self
                     .call("peers", json!({ "all": all, "historic": true }))
                     .await?;
                 let rows = list_of(get(&listed, "peers"));
-                let historic = bool_arg(args, "historic")? == Some(true);
                 let (peers, hidden) = shown_rows(rows, all, historic, true);
                 let mut lines: Vec<String> = if peers.is_empty() {
                     vec!["nobody you may message".into()]
@@ -1488,23 +1531,23 @@ impl Shim {
                 ))
             }
             _ => {
+                let to = required(args, "to")?;
                 let from = match str_arg(args, "from", false)? {
                     Some(from) => Some(Value::String(from)),
                     None => get(&self.call("whoami", json!({})).await?, "address").cloned(),
                 };
                 let mut params = Map::new();
                 put(&mut params, "from", from.clone());
-                params.insert("to".into(), Value::String(required(args, "to")?));
+                params.insert("to".into(), Value::String(to.clone()));
                 let result = self.call("why", Value::Object(params)).await?;
                 let mut lines = vec![format!(
-                    "{} {} message {}",
+                    "{} {} message {to}",
                     js(from.as_ref()),
                     if truthy(get(&result, "allowed")) {
                         "may"
                     } else {
                         "may not"
                     },
-                    js(args.get("to"))
                 )];
                 lines.extend(
                     strings(get(&result, "reasons"))
@@ -1578,9 +1621,11 @@ impl Shim {
 
     async fn push_round(self: &Rc<Self>, failures: &mut u32) -> Result<(), CallError> {
         let result = self
-            .call(
+            .dispatch(
                 "inbox",
                 json!({ "wait_s": LIMITS.inject_hold_s, "offer": true }),
+                Source::Background,
+                None,
             )
             .await?;
         *failures = 0;
@@ -1618,7 +1663,8 @@ impl Shim {
             let mut params = Map::new();
             params.insert("seqs".into(), Value::Array(pushed));
             put(&mut params, "hold", get(&result, "hold").cloned());
-            self.call("injected", Value::Object(params)).await?;
+            self.dispatch("injected", Value::Object(params), Source::Background, None)
+                .await?;
         }
         Ok(())
     }
@@ -1899,6 +1945,7 @@ fn new_shim(options: Options, output: Rc<dyn Fn(&str)>) -> Rc<Shim> {
         token: RefCell::new(None),
         me: RefCell::new(None),
         served: RefCell::new(Vec::new()),
+        report: RefCell::new(None),
         announced: Cell::new(false),
         initialized: Cell::new(false),
         channel_client: Cell::new(false),
@@ -2519,6 +2566,93 @@ mod tests {
             .await;
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_valid_tools_report_and_each_hello_negotiates_again() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let calls = Rc::new(RefCell::new(Vec::new()));
+                let seen = calls.clone();
+                let connect = broker(Rc::new(move |at, method, _| {
+                    seen.borrow_mut().push(method.to_owned());
+                    match method {
+                        "hello" if at != 1 => Ok(json!({"capabilities":["first_tool_call"]})),
+                        "inbox" => Ok(json!({"messages":[{
+                            "id":"msg_1", "seq":1, "from":{"address":"local/a"},
+                            "body":{"text":"hello"}
+                        }]})),
+                        _ => Ok(json!({})),
+                    }
+                }));
+                let shim = new_shim(options(connect, Map::new()), Rc::new(|_| {}));
+                let first = shim.ensure().await.unwrap();
+                shim.line(INITIALIZE.as_bytes());
+                shim.line(br#"{"id":1,"method":"tools/list"}"#);
+                shim.line(br#"{"id":2,"method":"tools/call","params":{"name":"unknown"}}"#);
+                for params in [
+                    json!({"name":"relay_list","arguments":[]}),
+                    json!({"name":"relay_send"}),
+                    json!({"name":"relay_list","arguments":{"historic":"yes"}}),
+                    json!({"name":"relay_peers","arguments":{"historic":"yes"}}),
+                    json!({"name":"relay_rules","arguments":{"action":"why"}}),
+                    json!({"name":"relay_objectives","arguments":{"limit":"bad"}}),
+                ] {
+                    assert!(shim.call_tool(params.as_object().unwrap()).await.is_error);
+                }
+                shim.clone().heartbeat().await;
+                let mut failures = 0;
+                shim.push_round(&mut failures).await.unwrap();
+                assert_eq!(
+                    calls.take(),
+                    ["hello", "status", "whoami", "inbox", "injected"]
+                );
+
+                let objectives = json!({"name":"relay_objectives"});
+                let reply = shim.call_tool(objectives.as_object().unwrap()).await;
+                assert!(reply.text.contains("serves no objectives"));
+                assert_eq!(calls.take(), ["first_tool_call"]);
+                first.close();
+                shim.call("whoami", json!({})).await.unwrap();
+                assert_eq!(calls.take(), ["hello", "whoami"]);
+                shim.ensure().await.unwrap().close();
+                shim.call("whoami", json!({})).await.unwrap();
+                assert_eq!(calls.take(), ["hello", "first_tool_call", "whoami"]);
+            })
+            .await;
+    }
+
+    #[test]
+    fn a_close_during_reporting_reconnects_before_a_non_replayable_write() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let seen = calls.clone();
+        let connect = broker(Rc::new(move |at, method, _| {
+            if method == "hello" {
+                return Ok(json!({"endpoint":{"id":"a"}, "capabilities":["first_tool_call"]}));
+            }
+            if method != "status" {
+                seen.borrow_mut().push((at, method.to_owned()));
+            }
+            match (at, method) {
+                (0, "first_tool_call") => Err(("EOF", "lost report")),
+                (_, "link_accept") => Ok(json!({"endpoint":{"address":"local/a"},"parent":"p"})),
+                _ => Ok(json!({})),
+            }
+        }));
+        let out = serve_each(connect, Map::new(), &[INITIALIZE, ACCEPT]);
+        assert_eq!(
+            out[1]["result"]["content"][0]["text"],
+            "local/a now sits under p as its worker"
+        );
+        assert_eq!(
+            calls.take(),
+            [
+                (0, "first_tool_call".to_owned()),
+                (1, "first_tool_call".to_owned()),
+                (1, "link_accept".to_owned()),
+            ]
+        );
+    }
+
     struct Wire {
         requests: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
         feed: Feed,
@@ -2558,18 +2692,100 @@ mod tests {
         }
     }
 
+    fn connections<const N: usize>(clients: [Client; N]) -> Connect {
+        let clients = RefCell::new(VecDeque::from(clients));
+        Rc::new(move || {
+            let client = clients.borrow_mut().pop_front().unwrap();
+            Box::pin(async move { Ok(client) })
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_lists_wait_for_one_report_and_ignore_its_refusal() {
+        let local = tokio::task::LocalSet::new();
+        let test = local.run_until(async {
+            let (client, mut wire) = Wire::pair();
+            let opts = options(connections([client]), Map::new());
+            let shim = new_shim(opts, Rc::new(|_| {}));
+            let list = json!({"name":"relay_list"});
+            let params = list.as_object().unwrap();
+            let (a, b, ()) = tokio::join!(shim.call_tool(params), shim.call_tool(params), async {
+                wire.answer("hello", json!({"capabilities":["first_tool_call"]}))
+                    .await;
+                wire.answer("status", json!({})).await;
+                let report = wire.next("first_tool_call").await;
+                assert_eq!(report["params"], json!({}));
+                tokio::task::yield_now().await;
+                assert!(wire.requests.is_empty());
+                wire.refuse(&report, "diagnostic failed");
+                let first = wire.next("whoami").await;
+                let second = wire.next("whoami").await;
+                wire.reply(&first, json!({}));
+                wire.reply(&second, json!({}));
+                for _ in 0..2 {
+                    wire.answer("list", json!({"endpoints":[]})).await;
+                }
+            });
+            for result in [a, b] {
+                assert_eq!(result.text, "no agents on the relay");
+            }
+            assert!(wire.requests.is_empty());
+        });
+        tokio::time::timeout(Duration::from_secs(5), test)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn join_bounds_a_stalled_report_only_on_the_joined_binding() {
+        let local = tokio::task::LocalSet::new();
+        let test = local.run_until(async {
+            let (first, mut old) = Wire::pair();
+            let (transient, mut join) = Wire::pair();
+            let (second, mut new) = Wire::pair();
+            let opts = options(connections([first, transient, second]), Map::new());
+            let shim = new_shim(opts, Rc::new(|_| {}));
+            let hello = json!({
+                "endpoint":{"address":"local/a"}, "capabilities":["first_tool_call"]
+            });
+            let (opened, ()) = tokio::join!(shim.ensure(), async {
+                old.answer("hello", hello.clone()).await;
+                old.answer("status", json!({})).await;
+            });
+            opened.unwrap();
+            let args = json!({"name":"relay_join"});
+            let (result, start) = tokio::join!(shim.call_tool(args.as_object().unwrap()), async {
+                let request = join.next("hello").await;
+                assert_eq!(request["params"]["join"], json!({}));
+                assert!(old.requests.is_empty());
+                old.feed.fail("binding replaced");
+                join.reply(&request, hello.clone());
+                let start = tokio::time::Instant::now();
+                new.answer("hello", hello).await;
+                new.next("first_tool_call").await;
+                start
+            });
+            assert!(start.elapsed() >= Duration::from_millis(900));
+            assert!(result.text.starts_with("joined the relay as local/a"));
+            assert!(join.requests.is_empty());
+            let (reply, ()) = tokio::join!(
+                shim.call("whoami", json!({})),
+                new.answer("whoami", json!({}))
+            );
+            reply.unwrap();
+        });
+        tokio::time::timeout(Duration::from_millis(1800), test)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn wake_retries_and_refreshes_self() {
         let local = tokio::task::LocalSet::new();
         let test = local.run_until(async {
             let (first, mut old) = Wire::pair();
             let (second, mut new) = Wire::pair();
-            let clients = RefCell::new(VecDeque::from([first, second]));
-            let connect: Connect = Rc::new(move || {
-                let client = clients.borrow_mut().pop_front().unwrap();
-                Box::pin(async move { Ok(client) })
-            });
-            let mut opts = options(connect, Map::new());
+            let mut opts = options(connections([first, second]), Map::new());
             opts.channels = true;
             let shim = new_shim(opts, Rc::new(|_| {}));
             let a = json!({"id":"a","kind":"agent","address":"local/tool","presence":"online"});

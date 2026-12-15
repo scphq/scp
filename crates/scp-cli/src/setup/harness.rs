@@ -579,7 +579,11 @@ pub fn write_manifest(env: &Env, now_s: i64, change: &Change) -> Result<(), Stri
 }
 
 /// records `item`, its rules replacing those of an item already there
-pub fn remember(item: Json) -> Change {
+pub fn remember(mut item: Json) -> Change {
+    let clear_created = item.get("clearCreated").is_some();
+    if clear_created && let Json::Obj(fields) = &mut item {
+        fields.retain(|(name, _)| name != "clearCreated");
+    }
     Rc::new(move |mut added| {
         let Some(existing) = added.iter_mut().find(|other| same_item(other, &item)) else {
             added.push(item.clone());
@@ -594,6 +598,10 @@ pub fn remember(item: Json) -> Change {
                     fields.retain(|(name, _)| name != key);
                 }
             }
+        } else if item.get("created").and_then(Json::as_str) == Some("file") {
+            existing.set("created", Json::str("file"));
+        } else if clear_created && let Json::Obj(fields) = existing {
+            fields.retain(|(name, _)| name != "created");
         }
         added
     })

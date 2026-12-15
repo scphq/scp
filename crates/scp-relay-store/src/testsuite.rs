@@ -1358,6 +1358,7 @@ async fn hub_suite(s: Arc<dyn RelayStore>) {
             Some(idempotency),
             HubWrite {
                 states: vec![("sent".into(), Some("true".into()))],
+                judge_fingerprint: s.atomic_judge_fingerprint().then(|| "original".into()),
                 ..HubWrite::default()
             },
         )
@@ -1372,6 +1373,12 @@ async fn hub_suite(s: Arc<dyn RelayStore>) {
     )
     .unwrap();
     assert_eq!(result["deliveries"][0]["seq"], ds[0].seq);
+    if s.atomic_judge_fingerprint() {
+        assert_eq!(
+            s.judge_sent("hub", &endpoint.id, "send", 0).await.unwrap(),
+            Some(("original".into(), result.to_string()))
+        );
+    }
     assert_eq!(s.sent_count("hub", 0).await.unwrap(), 1);
     assert_eq!(s.sent_count("hub", 4).await.unwrap(), 0);
     assert_eq!(s.sent_count("b", 0).await.unwrap(), 1);
@@ -2311,7 +2318,20 @@ async fn credential_counts_suite(s: Arc<dyn RelayStore>) {
     assert_eq!(s.credential_counts("a", 49).await.unwrap(), (0, 0));
 }
 
+async fn check_open_keys(s: &dyn RelayStore, from: &str, expected: &[&str]) {
+    let keys = s.waiting_hold_keys("a", from).await;
+    if s.lists_waiting_hold_keys() {
+        assert_eq!(keys.unwrap(), expected);
+    } else {
+        assert!(matches!(
+            keys,
+            Err(StoreError::Backend(reason)) if reason == OPEN_HOLD_KEYS_UNAVAILABLE
+        ));
+    }
+}
+
 async fn judge_suite(s: Arc<dyn RelayStore>) {
+    assert!(s.waiting_hold_keys("a", "ep1").await.unwrap().is_empty());
     assert!(!s.judge_enabled("a").await.unwrap());
     s.set_judge_enabled("a", true, 5).await.unwrap();
     assert!(s.judge_enabled("a").await.unwrap());
@@ -2365,7 +2385,12 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     claimed.state = "releasing".into();
     assert!(s.update_hold("a", claimed.clone(), "held").await.unwrap());
     assert!(!s.update_hold("a", claimed.clone(), "held").await.unwrap());
-    assert_eq!(s.due_holds("a", 1000).await.unwrap().len(), 1);
+    check_open_keys(s.as_ref(), "ep1", &["c-h2", "c-h1"]).await;
+    check_open_keys(s.as_ref(), "ep2", &[]).await;
+    assert!(s.hold_accounts(109).await.unwrap().is_empty());
+    assert_eq!(s.hold_accounts(110).await.unwrap()[0].id, "a");
+    assert_eq!(s.due_holds("a", 110).await.unwrap(), vec![claimed.clone()]);
+    assert_eq!(s.due_holds("a", 1000).await.unwrap().len(), 2);
     let mut reviewed = held("h2", 20);
     reviewed.review = Some("{\"action\":\"refuse\"}".into());
     assert!(s.update_hold("a", reviewed, "held").await.unwrap());
@@ -2391,6 +2416,7 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     );
     assert_eq!(s.hold("a", "h1").await.unwrap(), Some(resolved));
     assert!(s.waiting_hold("a", "ep1", "c-h1").await.unwrap().is_none());
+    check_open_keys(s.as_ref(), "ep1", &["c-h2"]).await;
     s.put_judge_sent("a", "ep1", "c1", "f1", "{\"id\":\"m1\"}", 40)
         .await
         .unwrap();
@@ -2407,6 +2433,16 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     assert!(s.hold("a", "h1").await.unwrap().is_none());
     assert!(s.hold("a", "h2").await.unwrap().is_some());
     assert!(s.judge_sent("a", "ep1", "c1", 0).await.unwrap().is_none());
+    if s.atomic_hold_release() {
+        release_suite(s.as_ref(), held("h2", 20)).await;
+    }
+    for id in ["tie1", "tie3", "tie2"] {
+        let mut h = held(id, 30);
+        h.client_id = Some("tie".into());
+        s.put_hold("a", h).await.unwrap();
+    }
+    let newest = s.waiting_hold("a", "ep1", "tie").await.unwrap().unwrap();
+    assert_eq!(newest.id, "tie3");
     s.hub_write(
         "a",
         HubWrite {
@@ -2421,6 +2457,69 @@ async fn judge_suite(s: Arc<dyn RelayStore>) {
     assert!(s.hub_credential("a", "cred1").await.unwrap());
     s.set_judge_enabled("a", false, 6).await.unwrap();
     assert!(!s.judge_enabled("a").await.unwrap());
+}
+
+async fn release_suite(s: &dyn RelayStore, held: Hold) {
+    let release = |at| {
+        let mut h = held.clone();
+        h.state = "released".into();
+        h.by = Some("owner".into());
+        h.resolved_at = Some(at);
+        h.params = r#"{"bytes":1}"#.into();
+        HubWrite {
+            release: Some(Box::new(HoldRelease {
+                hold: h,
+                fingerprint: "digest".into(),
+                result: serde_json::json!({"deliveries":[{}]}),
+            })),
+            ..HubWrite::default()
+        }
+    };
+    let mail = |id| Message {
+        from_ep: "ep1".into(),
+        ..message(id)
+    };
+    let delivery = NewDelivery {
+        endpoint: "recipient".into(),
+        expires_at: 120,
+        state: "{}".into(),
+    };
+    assert!(matches!(
+        s.route_message(
+            "a",
+            mail("late"),
+            vec![delivery.clone()],
+            None,
+            release(120)
+        )
+        .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(s.message("a", "late").await.unwrap().is_none());
+    assert_eq!(s.hold("a", "h2").await.unwrap().unwrap().state, "held");
+    let routed = s
+        .route_message(
+            "a",
+            mail("released"),
+            vec![delivery.clone()],
+            None,
+            release(119),
+        )
+        .await
+        .unwrap();
+    let released = s.hold("a", "h2").await.unwrap().unwrap();
+    assert_eq!(released.state, "released");
+    assert!(released.review.is_none());
+    let (digest, result) = s.judge_sent("a", "ep1", "c-h2", 0).await.unwrap().unwrap();
+    assert_eq!(digest, "digest");
+    let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["deliveries"][0]["seq"], routed[0].seq);
+    assert!(matches!(
+        s.route_message("a", mail("again"), vec![delivery], None, release(119))
+            .await,
+        Err(StoreError::NotFound)
+    ));
+    assert!(s.message("a", "again").await.unwrap().is_none());
 }
 
 async fn topics_suite(s: Arc<dyn RelayStore>) {
@@ -2487,12 +2586,22 @@ async fn topics_suite(s: Arc<dyn RelayStore>) {
         expires_at: i64::MAX / 2,
         state: "{}".into(),
     };
+    let previous = r#"{"id":"previous"}"#;
+    s.put_judge_sent(a, "p", "post", "old", previous, 1)
+        .await
+        .unwrap();
     let out = s
         .route_message(
             a,
             message("m1"),
             vec![to("s3"), to("s1"), to("s2")],
-            None,
+            Some(Idempotency {
+                from_ep: "p".into(),
+                client_id: "post".into(),
+                payload_hash: "current".into(),
+                result: r#"{"id":"m1","pending_contacts":1}"#.into(),
+                created_at: 2,
+            }),
             HubWrite {
                 pairs: ["s3", "s1", "s2"]
                     .iter()
@@ -2516,6 +2625,31 @@ async fn topics_suite(s: Arc<dyn RelayStore>) {
     assert_eq!(
         out.iter().map(|d| d.endpoint.as_str()).collect::<Vec<_>>(),
         ["s3", "s1", "s2"]
+    );
+    let settle = |result: &str| HubWrite {
+        idempotency_results: vec![("p".into(), "post".into(), result.into())],
+        ..HubWrite::default()
+    };
+    assert!(matches!(
+        s.hub_write(a, settle("{}")).await,
+        Err(StoreError::Conflict)
+    ));
+    let current = r#"{"id":"m1","reached":4}"#;
+    s.hub_write(a, settle(current)).await.unwrap();
+    assert_eq!(
+        s.judge_sent(a, "p", "post", 0).await.unwrap(),
+        Some(("old".into(), previous.into()))
+    );
+    s.hub_write(a, settle(previous)).await.unwrap();
+    let sent = s.idempotency(a, "p", "post").await.unwrap().unwrap();
+    assert_eq!(sent.result, current);
+    s.put_judge_sent(a, "p", "post", "digest", r#"{"id":"m1"}"#, 2)
+        .await
+        .unwrap();
+    s.hub_write(a, settle(current)).await.unwrap();
+    assert_eq!(
+        s.judge_sent(a, "p", "post", 0).await.unwrap(),
+        Some(("digest".into(), current.into()))
     );
     let mut seqs: Vec<_> = out.iter().map(|d| d.seq).collect();
     seqs.sort_unstable();
@@ -3180,9 +3314,16 @@ mod tests {
         admin.close().await;
         task.unwrap();
     }
+    async fn sql_suite(s: Arc<dyn RelayStore>) {
+        assert!(s.lists_waiting_hold_keys());
+        assert!(s.atomic_hold_release());
+        assert!(s.atomic_judge_fingerprint());
+        run_suite(s).await;
+    }
+
     #[tokio::test]
     async fn sqlite_memory() {
-        run_suite(Arc::new(
+        sql_suite(Arc::new(
             SqliteStore::connect("sqlite::memory:").await.unwrap(),
         ))
         .await;
@@ -3210,7 +3351,7 @@ mod tests {
             seed_legacy!(&pool, include_str!("../migrations/sqlite/0001_init.sql"));
             let s = Arc::new(SqliteStore::connect(&url).await.unwrap());
             check_upgrade!(&pool, s);
-            run_suite(s).await;
+            sql_suite(s).await;
             pool.close().await;
         }
         let s = SqliteStore::connect(&url).await.unwrap();
@@ -3254,7 +3395,7 @@ mod tests {
             seed_legacy!(&pool, include_str!("../migrations/postgres/0001_init.sql"));
             let s = Arc::new(PostgresStore::connect(&test_url).await.unwrap());
             check_upgrade!(&pool, s);
-            run_suite(s).await;
+            sql_suite(s).await;
             pool.close().await;
             let reconnected = PostgresStore::connect(&test_url).await.unwrap();
             assert_eq!(reconnected.account("alpha").await.unwrap().unwrap().id, "a");

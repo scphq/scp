@@ -23,6 +23,7 @@ pub mod policy;
 pub mod procs;
 pub mod proto;
 pub mod render;
+mod reports;
 pub mod rules;
 pub mod runners;
 pub mod scrub;

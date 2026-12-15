@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { setupWithTrust } from "../packages/cli/src/codex-trust";
 import {
   agyHookSet,
   type HookLaunch,
@@ -41,6 +42,7 @@ import {
   planAgyRules,
   readManifest,
   relaySetup,
+  type SetupOptions,
   setupSkip,
   writeManifest,
 } from "../packages/cli/src/setup";
@@ -581,6 +583,55 @@ const vars = VARS.flatMap((saved) =>
 );
 const pins = VARS.flatMap((saved) => MOUNT_ENVS.map((env) => ({ vars: JSON.stringify(saved), env, out: JSON.stringify(pinMode(saved, env)) })));
 
+function setupCommand(env: { HOME: string; PATH: string }, options: SetupOptions) {
+  const strip = (line: string) => line.replaceAll(env.HOME, "<root>");
+  let stdout = "";
+  let stderr = "";
+  const code = relaySetup(options, {
+    env,
+    now: new Date(NOW),
+    cwd: env.HOME,
+    out: (line) => {
+      stdout += `${strip(line)}\n`;
+    },
+    err: (line) => {
+      stderr += `${strip(line)}\n`;
+    },
+  });
+  return { code, stdout, stderr };
+}
+
+function kimiUndo(name: string, before: Record<string, string>, edit?: { file: string; from: string; to: string }) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "kimi-goldens-")));
+  const env = { HOME: root, PATH: root, SCP_ENGINE: "ts", SCP_NATIVE: "0" };
+  const dir = join(root, ".kimi-code");
+  const manifest = manifestFile(env);
+  const strip = (text: string) => text.replaceAll(root, "<root>");
+  try {
+    mkdirSync(dir);
+    writeFileSync(join(root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o755 });
+    writeFileSync(join(root, "kimi"), "#!/bin/sh\n", { mode: 0o755 });
+    for (const [file, text] of Object.entries(before)) {
+      writeFileSync(join(dir, file), text);
+      chmodSync(join(dir, file), 0o644);
+    }
+    const runs = ["write", "undo"].map((mode) => {
+      if (mode === "undo" && edit) {
+        const file = join(dir, edit.file);
+        writeFileSync(file, readFileSync(file, "utf8").replace(edit.from, edit.to));
+      }
+      const harness = "kimi";
+      const output = setupCommand(env, { harness, write: true, undo: mode === "undo" });
+      const { files, modes } = snapshot(dir);
+      for (const [file, text] of Object.entries(files)) files[file] = strip(text);
+      return { mode, harness, ...output, files, modes, manifest: existsSync(manifest) ? strip(readFileSync(manifest, "utf8")) : null };
+    });
+    return { name, before, edit, runs };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
 type AgyCase = {
   installed?: boolean;
   settings?: string | Buffer;
@@ -625,20 +676,8 @@ function agySetup(name: string, { installed, settings, record, modes = ["write",
     }
     const runs = modes.map((mode) => {
       if (mode === "plan" || mode === "up" || (mode === "write" && command)) {
-        let stdout = "";
-        let stderr = "";
-        const code = relaySetup(mode === "up" ? UP_SETUP : { write: mode === "write" }, {
-          env,
-          now,
-          cwd: root,
-          out: (line) => {
-            stdout += `${strip(line)}\n`;
-          },
-          err: (line) => {
-            stderr += `${strip(line)}\n`;
-          },
-        });
-        return { mode, code, stdout, stderr, ...files() };
+        const output = setupCommand(env, mode === "up" ? UP_SETUP : { write: mode === "write" });
+        return { mode, ...output, ...files() };
       }
       const plan: Parameters<typeof planAgyRules>[0] = { steps: [], lines: [], problems: 0, warnings: new Set(), hooks: new Map() };
       planAgyRules(plan, { env, now, added: readManifest(env) }, mode);
@@ -743,7 +782,7 @@ function agyCases() {
   ];
 }
 
-function codexSetup() {
+async function codexSetup() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "codex-goldens-")));
   const env = { HOME: root, PATH: root, SCP_ENGINE: "ts", SCP_NATIVE: "0" };
   const file = hooksTarget("codex", "user", env, root);
@@ -752,10 +791,12 @@ function codexSetup() {
   const read = (path: string) => (existsSync(path) ? strip(readFileSync(path, "utf8")) : null);
   try {
     writeFileSync(join(root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o755 });
-    writeFileSync(join(root, "codex"), '#!/bin/sh\necho "scp $HOME/swarm mcp --harness codex"\n', { mode: 0o755 });
+    writeFileSync(join(root, "codex"), readFileSync(join(dirname(FILE), "codex-trust.sh")), { mode: 0o755 });
+    writeFileSync(join(root, "mode"), "trusted-setup\n");
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(mcpFile("codex", env), `[mcp_servers.scp]\ncommand = "${root}/swarm"\nargs = ["mcp", "--harness", "codex"]\n`);
-    return ["plan", "write", "rerun", "manual", "undo"].map((mode) => {
+    const runs = [];
+    for (const mode of ["plan", "write", "rerun", "manual", "undo"]) {
       if (mode === "manual" || mode === "undo") {
         const config = JSON.parse(readFileSync(file, "utf8"));
         if (mode === "manual") {
@@ -767,7 +808,7 @@ function codexSetup() {
       const before = { hooks: read(file), manifest: read(manifest) };
       let stdout = "";
       let stderr = "";
-      const code = relaySetup(
+      const code = await setupWithTrust(
         { harness: "codex", write: mode !== "plan", undo: mode === "undo" },
         {
           env,
@@ -781,14 +822,51 @@ function codexSetup() {
           },
         },
       );
-      return { mode, before, code, stdout, stderr, hooks: read(file), manifest: read(manifest) };
-    });
+      runs.push({ mode, before, code, stdout, stderr, hooks: read(file), manifest: read(manifest) });
+    }
+    return runs;
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 }
 
-function goldens(): string {
+async function codexTrust(hooks: boolean) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "codex-goldens-")));
+  const env = { HOME: root, PATH: root, SCP_ENGINE: "ts", SCP_NATIVE: "0" };
+  try {
+    writeFileSync(join(root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o755 });
+    writeFileSync(join(root, "codex"), readFileSync(join(dirname(FILE), "codex-trust.sh")), { mode: 0o755 });
+    const config = mcpFile("codex", env);
+    mkdirSync(dirname(config), { recursive: true });
+    writeFileSync(config, `[features]\nhooks = ${hooks}\n[mcp_servers.scp]\ncommand = "${root}/swarm"\nargs = ["mcp", "--harness", "codex"]\n`);
+    const runs = [];
+    for (const mode of ["write", "plan", "up", "unsupported"]) {
+      writeFileSync(join(root, "mode"), mode === "unsupported" ? "unsupported\n" : "setup\n");
+      let stdout = "";
+      let stderr = "";
+      const code = await setupWithTrust(
+        { harness: "codex", write: mode !== "plan", fromUp: mode === "up" },
+        {
+          env,
+          now: new Date(NOW),
+          cwd: root,
+          out: (line) => {
+            stdout += `${line.replaceAll(root, "<root>")}\n`;
+          },
+          err: (line) => {
+            stderr += `${line.replaceAll(root, "<root>")}\n`;
+          },
+        },
+      );
+      runs.push({ mode, code, stdout, stderr });
+    }
+    return runs;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function goldens(): Promise<string> {
   return json({
     now: NOW,
     quote,
@@ -797,6 +875,8 @@ function goldens(): string {
     entries,
     agy,
     agySetup: agyCases(),
+    codexTrust: await codexTrust(false),
+    codexTrustEnabled: await codexTrust(true),
     muse,
     opencode,
     handlers: HANDLERS,
@@ -804,8 +884,15 @@ function goldens(): string {
     merges,
     contents,
     scenarios: SCENARIOS.map(scenario),
-    codexSetup: codexSetup(),
+    codexSetup: await codexSetup(),
     kimiSetup,
+    kimiUndo: [
+      kimiUndo("fresh install", {}),
+      kimiUndo("existing mcp.json", { "mcp.json": '{"mcpServers":{}}' }),
+      kimiUndo("existing config.toml", { "config.toml": "" }),
+      kimiUndo("edited config.toml", {}, { file: "config.toml", from: "", to: 'default_model = "k"\n' }),
+      kimiUndo("edited mcp.json", {}, { file: "mcp.json", from: "{", to: '{\n  "keep": true,' }),
+    ],
     mcp,
     mounts,
     vars,
@@ -813,7 +900,7 @@ function goldens(): string {
   });
 }
 
-const text = goldens();
+const text = await goldens();
 if (process.argv.includes("--check")) {
   let current = "";
   try {

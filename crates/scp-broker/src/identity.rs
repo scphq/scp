@@ -3,6 +3,7 @@ use crate::claims::{busy_since, harness_fits, revivable, same_provider, valid_ha
 use crate::core::{Core, integer, now_ms, text};
 use crate::objectives::Impact;
 use crate::proto::RpcError;
+use crate::reports::RESET_REPORTS;
 use crate::rules::{cap_id, caps_json};
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
@@ -478,7 +479,7 @@ impl Core {
                 &[opt(Some(retired))],
             )
             .await?;
-        self.store.all("UPDATE endpoints SET handle = ?,session = NULL,session_key = NULL,process_key = NULL,token_hash = NULL,peek = NULL WHERE id = ?",&[opt(Some(&format!("{}{retired}", crate::world::GONE))),opt(Some(retired))]).await?;
+        self.store.all(&format!("UPDATE endpoints SET {RESET_REPORTS}, handle = ?,session = NULL,session_key = NULL,process_key = NULL,token_hash = NULL,peek = NULL WHERE id = ?"),&[opt(Some(&format!("{}{retired}", crate::world::GONE))),opt(Some(retired))]).await?;
         Box::pin(self.obj_retire_in_tx(retired)).await?;
         Box::pin(self.obj_changed(&[id.into()], Impact::All)).await?;
         self.wake_done(retired, "retired").await?;
@@ -618,8 +619,8 @@ impl Core {
             }
             self.store
                 .all(
-                    "UPDATE endpoints SET session = NULL,session_key = NULL,process_key = NULL,token_hash = NULL,
-                     hook_seen = NULL,hook_ended = ?,wake = NULL,hold_ref = NULL WHERE id = ?",
+                    &format!("UPDATE endpoints SET {RESET_REPORTS}, session = NULL,session_key = NULL,process_key = NULL,token_hash = NULL,
+                     hook_seen = NULL,hook_ended = ?,wake = NULL,hold_ref = NULL WHERE id = ?"),
                     &[SqlValue::Int(now_ms()), opt(Some(id))],
                 )
                 .await?;
@@ -638,6 +639,7 @@ impl Core {
             if connection.endpoint.as_deref() == Some(id) {
                 connection.session_hook = false;
                 connection.process_owner = false;
+                connection.report_epoch = None;
             }
         }
         let left = self.must_endpoint(id).await?;
@@ -1490,6 +1492,7 @@ pub(crate) fn session_pair(
 pub(crate) struct SessionMerge {
     pair: SessionPair,
     tool_process: Option<String>,
+    tool_epoch: Option<i64>,
     offline: Vec<(ConnectionId, String)>,
     pub row: Row,
 }
@@ -1941,6 +1944,7 @@ impl Core {
         Ok(Some(SessionMerge {
             pair,
             tool_process,
+            tool_epoch: integer(&a, "report_epoch"),
             offline,
             row,
         }))
@@ -1954,8 +1958,13 @@ impl Core {
         {
             self.state.align_process(&pair.tool, from, process);
         }
-        self.state
-            .rebind(&pair.tool, &pair.hook, address(&merged.row));
+        self.state.rebind(
+            &pair.tool,
+            &pair.hook,
+            address(&merged.row),
+            merged.tool_epoch,
+            integer(&merged.row, "report_epoch"),
+        );
         for (conn, from) in &merged.offline {
             let event = json!({"type":"presence","endpoint":from,"presence":"offline"});
             self.state
@@ -2401,11 +2410,12 @@ impl Core {
                 &[opt(Some(&graph.root)), opt(Some(old))],
             )
             .await?;
-        self.store.all("UPDATE endpoints SET handle = ?,token_hash = NULL,session = NULL,session_key = NULL,process = NULL,process_key = NULL,
+        self.store.all(&format!("UPDATE endpoints SET {RESET_REPORTS}, handle = ?,token_hash = NULL,session = NULL,session_key = NULL,process = NULL,process_key = NULL,
             surface = NULL,hook_seen = NULL,wake = NULL,waker_left = NULL,peek = NULL,connections = 0,wakers = 0,
-            parent_ep = NULL,parent_addr = NULL,linked = NULL,link_under = NULL,tree = NULL,depth = 0 WHERE id = ?",
+            parent_ep = NULL,parent_addr = NULL,linked = NULL,link_under = NULL,tree = NULL,depth = 0 WHERE id = ?"),
             &[opt(Some(&format!("{}{old}",crate::world::GONE))), opt(Some(old))]
         ).await?;
+        self.merge_reports(b, a, &pair.key).await?;
         self.store
             .all(
                 "UPDATE endpoints SET token_hash = ?,surface = ?,session = ?,session_key = ?,process_key = ?,

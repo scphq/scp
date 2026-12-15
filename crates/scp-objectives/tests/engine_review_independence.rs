@@ -14,6 +14,9 @@ const PEER: &str = "ep_bob";
 const ROOT: &str = "ep_root";
 const WORKER: &str = "ep_worker";
 const CONTROLLER: &str = "mb_worker";
+const UNIDENTIFIED: &str = "A contributor to this item could not be identified, so it cannot be approved. Open a new item for this work.";
+const UNIDENTIFIED_REQUESTER: &str =
+    "The requester could not be identified, so this request cannot be made.";
 
 fn peer() -> ObjCaller {
     ObjCaller {
@@ -224,13 +227,17 @@ impl Fixture {
     }
 
     async fn deny(&self, reviewer: &str) {
+        self.deny_as(&self.admin, reviewer).await;
+    }
+
+    async fn deny_as(&self, caller: &ObjCaller, reviewer: &str) -> RelayError {
         self.refuse(
-            &self.admin,
+            caller,
             "obj_review_request",
             self.params(reviewer).await,
             "review_ineligible",
         )
-        .await;
+        .await
     }
 
     async fn blocked(&self, caller: &ObjCaller) {
@@ -868,9 +875,7 @@ async fn loss(cause: &str, approve: bool) {
     assert_eq!(rows[0].str("dismissal").unwrap(), "ineligible");
     assert!(rows[0].get("used_version").is_null());
 
-    let sql = f.w.state.lock().unwrap().journal.clone().unwrap();
-    f.w.obj = Objectives::new(sql, Arc::new(Host(f.w.state.clone())), None);
-    f.w.obj.migrate().await.unwrap();
+    reopen(&mut f).await;
     assert!(f.w.obj.reviews_enabled());
     let history = f.history().await;
     let dismissed = &history["reviews"][0];
@@ -1124,7 +1129,9 @@ async fn p16_unknown() {
     f.set(json!({"owner":"mb_owner", "agent":WORKER})).await;
     f.set(json!({"agent":"ep_unbound"})).await;
     f.slots(Some("ep_unbound"), Some(WORKER)).await;
-    f.contributors(&["ep_human", "mb_owner", CONTROLLER]).await;
+    f.contributors(&["ep_human", "mb_owner", CONTROLLER, "!unknown-controller"])
+        .await;
+    f.deny(PEER).await;
     f.w.obj
         .sql()
         .all(
@@ -1169,4 +1176,173 @@ async fn p16_unknown() {
         f.deny(id).await;
     }
     assert_eq!(f.history().await["reviews"], json!([r]));
+}
+
+#[tokio::test]
+async fn p16_unknown_requester() {
+    let f = Fixture::either().await;
+    let requester = f.w.agent("ep_unbound");
+    f.w.set_parent(WORKER, &requester.principal);
+    f.w.state
+        .lock()
+        .unwrap()
+        .principals
+        .get_mut(WORKER)
+        .unwrap()
+        .address = Some("local/remote/worker".into());
+    f.set(json!({"agent":WORKER})).await;
+    let round = f.ask(PEER).await;
+    let error = f.deny_as(&requester, ROOT).await;
+    assert_eq!(error.message, UNIDENTIFIED_REQUESTER);
+    f.contributors(&["ep_human", CONTROLLER]).await;
+    f.approve(&peer(), &round).await;
+    let retry = f.ask(ROOT).await;
+    f.approve(&f.w.agent(ROOT), &retry).await;
+    assert_eq!(f.set(json!({"state":"done"})).await["state"], "done");
+}
+
+#[tokio::test]
+async fn p16_unknown_reassignment() {
+    let f = Fixture::either().await;
+    f.set(json!({"agent":WORKER})).await;
+    bind(&f.w, WORKER, None).await;
+    let error = f.deny_as(&f.w.agent(WORKER), PEER).await;
+    assert_eq!(error.message, UNIDENTIFIED_REQUESTER);
+    f.contributors(&["ep_human", CONTROLLER]).await;
+    f.set(json!({"agent":null})).await;
+    f.set(json!({"agent":WORKER})).await;
+    f.contributors(&["ep_human", CONTROLLER, "!unknown-controller"])
+        .await;
+    assert_eq!(f.deny_as(&human(), PEER).await.message, UNIDENTIFIED);
+}
+
+#[tokio::test]
+async fn p16_unknown_review_off() {
+    let f = Fixture::new(json!({"mode":"none"}), "org_write").await;
+    bind(&f.w, "ep_unbound", None).await;
+    let assigned = f.set(json!({"agent":"ep_unbound"})).await;
+    assert!(assigned.get("review").is_none());
+    assert!(assigned.get("review_contributors").is_none());
+    f.set(json!({"agent":null})).await;
+    bind(&f.w, "ep_unbound", Some(CONTROLLER)).await;
+    let done = f.set(json!({"state":"done"})).await;
+    assert_eq!(done["state_category"], "completed");
+    f.contributors(&["ep_human", "!unknown-controller"]).await;
+    f.set(json!({"state":"todo"})).await;
+    f.policy(required("either")).await;
+    f.deny(PEER).await;
+    f.deny(ROOT).await;
+}
+
+#[tokio::test]
+async fn p16_legacy_contributors() {
+    for seed in [
+        "UPDATE obj_items SET creator = 'ep_former' WHERE id = ?",
+        "UPDATE obj_items SET last_agent = 'ep_former' WHERE id = ?",
+        "UPDATE obj_reviews SET requested_by = 'ep_former' WHERE item = ?",
+    ] {
+        let f = Fixture::either().await;
+        bind(&f.w, "ep_former", Some(PEER)).await;
+        f.ask(PEER).await;
+        f.w.obj.sql().all(seed, &[(&f.item).into()]).await.unwrap();
+        f.w.state.lock().unwrap().revision += 1;
+        assert_eq!(f.history().await["reviews"][0]["state"], "requested");
+        f.contributors(&["ep_human"]).await;
+        bind(&f.w, "ep_former", None).await;
+        assert_eq!(f.history().await["reviews"][0]["state"], "requested");
+        f.contributors(&["ep_human"]).await;
+        f.ask(PEER).await;
+    }
+}
+
+#[tokio::test]
+async fn p16_legacy_rounds() {
+    for state in ["requested", "approved", "used"] {
+        let mut f = Fixture::either().await;
+        f.set(json!({"agent":WORKER})).await;
+        let round = f.ask(PEER).await;
+        if state != "requested" {
+            f.approve(&peer(), &round).await;
+        }
+        if state == "used" {
+            f.set(json!({"state":"done"})).await;
+        }
+        let before = f.history().await;
+        f.w.state.lock().unwrap().controllers.remove(WORKER);
+        f.w.obj
+            .sql()
+            .all(
+                "UPDATE obj_items SET review_contributors = ? WHERE id = ?",
+                &[
+                    json!(["ep_human", CONTROLLER]).to_string().into(),
+                    (&f.item).into(),
+                ],
+            )
+            .await
+            .unwrap();
+        reopen(&mut f).await;
+        assert_eq!(f.history().await, before);
+        f.contributors(&["ep_human", CONTROLLER]).await;
+        if state == "requested" {
+            f.approve(&peer(), &round).await;
+        }
+        if state != "used" {
+            assert_eq!(f.set(json!({"state":"done"})).await["state"], "done");
+        }
+        assert_eq!(f.item_row().await.str("state").unwrap(), "done");
+    }
+}
+
+async fn reopen(f: &mut Fixture) {
+    let sql = f.w.state.lock().unwrap().journal.clone().unwrap();
+    f.w.obj = Objectives::new(sql, Arc::new(Host(f.w.state.clone())), None);
+    f.w.obj.migrate().await.unwrap();
+}
+
+#[tokio::test]
+async fn p16_unknown_creator_and_holder() {
+    for creator in [true, false] {
+        let mut f = Fixture::either().await;
+        let worker = f.w.agent("ep_unbound");
+        if creator {
+            f.item = issue(&f.w, &worker).await;
+            f.contributors(&["!unknown-controller"]).await;
+        } else {
+            f.set(json!({"agent":worker.principal})).await;
+            f.contributors(&["ep_human", "!unknown-controller"]).await;
+        }
+        let error = f.deny_as(&human(), PEER).await;
+        assert_eq!(error.message, UNIDENTIFIED);
+    }
+}
+
+#[tokio::test]
+async fn p16_binding_loss() {
+    let f = Fixture::either().await;
+    f.set(json!({"agent":WORKER})).await;
+    let round = f.ask(PEER).await;
+    let approved = f.approve(&peer(), &round).await;
+    bind(&f.w, WORKER, None).await;
+    f.w.state.lock().unwrap().revision += 1;
+    assert_eq!(f.history().await["reviews"], json!([approved]));
+    f.contributors(&["ep_human", CONTROLLER]).await;
+    f.set(json!({"agent":null})).await;
+    f.contributors(&["ep_human", CONTROLLER]).await;
+    assert_eq!(f.set(json!({"state":"done"})).await["state"], "done");
+}
+
+#[tokio::test]
+async fn p16_transfer() {
+    let f = Fixture::either().await;
+    let fourth = f.w.member("mb_fourth");
+    f.set(json!({"agent":WORKER})).await;
+    bind(&f.w, WORKER, None).await;
+    bind(&f.w, WORKER, Some(PEER)).await;
+    f.contributors(&["ep_human", CONTROLLER, PEER]).await;
+    for id in [CONTROLLER, PEER] {
+        let error = f.deny_as(&human(), id).await;
+        assert_eq!(error.message, "Reviewer is ineligible");
+    }
+    let round = f.ask(&fourth.principal).await;
+    f.approve(&fourth, &round).await;
 }

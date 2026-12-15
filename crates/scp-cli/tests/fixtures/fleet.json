@@ -650,6 +650,83 @@
         "historic": 0
       },
       "unspawned": []
+    },
+    {
+      "fleet": [
+        {
+          "id": "ep_local/z",
+          "address": "local/z",
+          "kind": "agent",
+          "harness": "codex",
+          "cwd": null,
+          "labels": {},
+          "title": null,
+          "presence": "online",
+          "status": null,
+          "parent": null,
+          "wake": null,
+          "hook_note": "no_hook_reported"
+        },
+        {
+          "id": "ep_local/a",
+          "address": "local/a",
+          "kind": "agent",
+          "harness": "codex",
+          "cwd": null,
+          "labels": {},
+          "title": null,
+          "presence": "idle",
+          "status": {
+            "state": "waiting",
+            "note": "review"
+          },
+          "parent": null,
+          "wake": null,
+          "hook_note": "no_hook_reported"
+        },
+        {
+          "id": "ep_local/b",
+          "address": "local/b",
+          "kind": "agent",
+          "harness": "codex",
+          "cwd": null,
+          "labels": {},
+          "title": null,
+          "presence": "online",
+          "status": null,
+          "parent": null,
+          "wake": null
+        }
+      ],
+      "me": null,
+      "endpoints": [
+        "ADDRESS      TITLE  PRESENCE                                   WAKE  STATUS             LABELS  CWD",
+        "laptop",
+        "  codex",
+        "    local/z         online (no swarm hook reported)            turn  -",
+        "    local/a         idle (next turn) (no swarm hook reported)  turn  waiting: \"review\"",
+        "    local/b         online                                     turn  -"
+      ],
+      "tree": [
+        "ADDRESS  SCOPE  TITLE  PRESENCE                                   WAKE  STATUS             LABELS  CWD",
+        "local/z  open          online (no swarm hook reported)            turn  -",
+        "local/a  open          idle (next turn) (no swarm hook reported)  turn  waiting: \"review\"",
+        "local/b  open          online                                     turn  -"
+      ],
+      "unlisted": {
+        "shown": [
+          "local/z",
+          "local/a",
+          "local/b"
+        ],
+        "hidden": 0,
+        "historic": 0
+      },
+      "unspawned": [
+        "local/a",
+        "local/b",
+        "local/z"
+      ]
     }
   ],
   "summaries": [
@@ -1111,6 +1188,73 @@
         "agents: 0 online, 0 idle, 0 offline"
       ],
       "quotes": false
+    },
+    {
+      "snapshot": {
+        "endpoints": [
+          {
+            "id": "ep_local/z",
+            "address": "local/z",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null,
+            "hook_note": "no_hook_reported"
+          },
+          {
+            "id": "ep_local/a",
+            "address": "local/a",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "idle",
+            "status": {
+              "state": "waiting",
+              "note": "review"
+            },
+            "parent": null,
+            "wake": null,
+            "hook_note": "no_hook_reported"
+          },
+          {
+            "id": "ep_local/b",
+            "address": "local/b",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          }
+        ],
+        "activity": []
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "",
+        "agents: 2 online, 1 idle, 0 offline",
+        "  codex: 1 waiting, 2 no status",
+        "",
+        "no swarm hook reported:",
+        "  local/a",
+        "  local/z",
+        "Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).",
+        "",
+        "waiting or blocked:",
+        "  local/a waiting: \"review\""
+      ],
+      "quotes": true
     },
     {
       "snapshot": {

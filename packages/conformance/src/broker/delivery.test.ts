@@ -1,22 +1,236 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { waitFor } from "../targets";
+import { command, waitFor } from "../targets";
 import { brokerSuite } from "./suite";
 import { cli } from "./target";
-import { refusal } from "./wire";
+import { type BrokerWire, refusal, type View } from "./wire";
 
 type Message = { id: string; seq: number; thread: string; hop: number; body: { text: string }; from: { address: string; claims: Record<string, unknown> } };
 type Page = { messages: Message[]; next: number };
+type Push = { messages: Message[]; offered: number[]; hold: string };
 type Sent = { id: string; thread: string; hop: number; deliveries: { address: string; seq: number }[] };
 
+async function poll<T>(peer: BrokerWire, recipient: BrokerWire, address: string, method: string, params = {}) {
+  const seen = async () => (await peer.request<{ endpoints: View[] }>("list")).endpoints.find((e) => e.address === address)!.last_seen;
+  const before = await seen();
+  await waitFor(() => new Date().toISOString() !== before, "the next clock tick");
+  const result = recipient.request<T>(method, { ...params, wait_s: 5 });
+  await waitFor(async () => (await seen()) !== before, `${method} reached the broker`);
+  return { result };
+}
+
 brokerSuite("broker delivery", (start) => {
+  test("a send reports the recipient's own waker, active hooks, next prompt or idle subagent's root", async () => {
+    const broker = await start();
+    const sender = await broker.agent("sender");
+    const session = { process: `pid:${process.pid}:conformance`, session: "main" };
+    const root = await broker.agent("root", "claude-code", {}, session);
+    await root.request("wake", { via: "channels" });
+    const hook = await broker.hook({ handle: "hooked", session: "other" });
+    await hook.request("event", { kind: "tool", tool: "Read" });
+    await broker.agent("quiet");
+    const sent = await sender.request<Sent>("send", { to: ["root", "hooked", "quiet"], body: "check" });
+    const delivery = (name: string) => sent.deliveries.find((d) => d.address === `local/${name}`);
+    expect(delivery("root")).toMatchObject({ state: "running", wake: "channels" });
+    expect(delivery("root")).not.toHaveProperty("reach");
+    expect(delivery("hooked")).toMatchObject({ state: "running" });
+    expect(delivery("hooked")).not.toHaveProperty("reach");
+    expect(delivery("quiet")).toMatchObject({ state: "running", reach: "prompt" });
+    expect(await sender.request("receipts", { id: sent.id })).toMatchObject({ age_s: expect.any(Number) });
+
+    await hook.request("event", { kind: "stop" });
+    expect(await sender.request("send", { to: "hooked", body: "after stop" })).toMatchObject({ deliveries: [{ state: "running", reach: "prompt" }] });
+    await hook.request("prompted");
+    const next = await sender.request<Sent>("send", { to: "hooked", body: "after prompt" });
+    expect(next.deliveries[0]).not.toHaveProperty("reach");
+
+    const child = await broker.hook({ handle: "root", ...session, subagent: { id: "aceb553c19f223c70", type: "Explore" } });
+    const working = await root.request<Sent>("send", { to: child.hello.endpoint!.address, body: "check" });
+    expect(working.deliveries[0]).toMatchObject({ state: "running" });
+    expect(working.deliveries[0]).not.toHaveProperty("reach");
+    await child.request("status", { state: "done" });
+    const resumed = await root.request<Sent>("send", { to: child.hello.endpoint!.address, body: "resume" });
+    expect(resumed.deliveries[0]).toMatchObject({ state: "running", wake: "channels", idle: true });
+    expect(resumed.deliveries[0]).not.toHaveProperty("reach");
+
+    await root.request("wake", { via: "none" });
+    const rootHook = await broker.hook({ handle: "root", ...session });
+    await rootHook.request("wake", { via: "channels" });
+    await rootHook.close();
+    expect(await root.request("whoami")).toMatchObject({ wake: "channels" });
+    const ended = await root.request<Sent>("send", { to: child.hello.endpoint!.address, body: "later" });
+    expect(ended.deliveries[0]).toMatchObject({ state: "ended" });
+    expect(ended.deliveries[0]).not.toHaveProperty("wake");
+  });
+
+  async function stopSetup() {
+    const broker = await start();
+    const claim = { process: `pid:${process.pid}:conformance`, session: "main" };
+    const root = await broker.agent("root", "claude-code", {}, claim);
+    const hook = await broker.hook({ handle: "root", ...claim });
+    const spawn = async (name: string) => {
+      const { token } = await root.request<{ token: string }>("grant", { name, spawn: true });
+      return broker.agent(name, "codex", {}, { grant: token, session: name });
+    };
+    const worker = await spawn("worker");
+    const peer = await broker.agent("peer");
+    return { root, hook, worker, spawn, peer };
+  }
+
+  test("a held stop can show other mail with the next worker result", async () => {
+    const { root, hook, worker, spawn, peer } = await stopSetup();
+    const second = await spawn("second");
+    await hook.request("event", { kind: "stop" });
+    const { result } = await poll<Page>(peer, hook, root.address, "stop_wait");
+    const other = await peer.request<Sent>("send", { to: "root", body: "other" });
+    const large = await peer.request<Sent>("send", { to: "root", body: "x".repeat(20480) });
+    const sent = await worker.request<Sent>("send", { to: "root", body: "result" });
+    const gathered = await peer.request<Sent>("send", { to: "root", body: "during gathering" });
+    await second.request("send", { to: "root", body: "second" });
+    expect((await result).messages.map((m) => m.body.text)).toEqual(["result", "second", "other", "during gathering"]);
+    expect(other.deliveries[0]).not.toHaveProperty("reach");
+    expect(large.deliveries[0]).toMatchObject({ reach: "prompt" });
+    expect(sent.deliveries[0]).not.toHaveProperty("reach");
+    expect(gathered.deliveries[0]).not.toHaveProperty("reach");
+    expect(await worker.request("send", { to: "root", body: "later" })).toMatchObject({ deliveries: [{ reach: "prompt" }] });
+  });
+
+  for (const method of ["stop_wait", "push_now"]) {
+    test(`a ${method} push continues the hook turn until the next stop`, async () => {
+      const { root, hook, worker, peer } = await stopSetup();
+      await hook.request("event", { kind: "stop" });
+      const waiting = method === "stop_wait" ? await poll<Push>(peer, hook, root.address, "stop_wait") : undefined;
+      const sent = await worker.request<Sent>("send", { to: "root", body: "result" });
+      const push = waiting ? await waiting.result : await hook.request<Push>("inject", { stop: true, push_now: true });
+      expect(push.messages[0]?.id).toBe(sent.id);
+      if (waiting) {
+        expect(await hook.request("injected", { seqs: push.offered, read: push.offered, hold: push.hold, push: true })).toMatchObject({ pushed: true });
+      }
+      const next = await peer.request<Sent>("send", { to: "root", body: "continued" });
+      expect(next.deliveries[0]).not.toHaveProperty("reach");
+      await hook.request("event", { kind: "stop" });
+      expect(await peer.request("send", { to: "root", body: "later" })).toMatchObject({ deliveries: [{ reach: "prompt" }] });
+    });
+  }
+
+  test("a waiting inject shows mail before the next prompt", async () => {
+    const broker = await start();
+    const peer = await broker.agent("peer");
+    const hook = await broker.hook({ handle: "lane", session: "one" });
+    const { result } = await poll<Page>(peer, hook, "local/lane", "inject");
+    const sent = await peer.request<Sent>("send", { to: "lane", body: "now" });
+    expect((await result).messages[0]?.id).toBe(sent.id);
+    expect(sent.deliveries[0]).not.toHaveProperty("reach");
+  });
+
+  for (const summary of ["compact", "resume"]) {
+    test(`a ${summary} session start preserves a running turn until a fresh start`, async () => {
+      const broker = await start();
+      const hook = await broker.hook({ handle: "lane", session: "one" });
+      const peer = await broker.agent("peer");
+      await hook.request("prompted");
+      await hook.request("event", { kind: "session_start", summary });
+      const sent = await peer.request<Sent>("send", { to: "lane", body: "now" });
+      expect(sent.deliveries[0]).not.toHaveProperty("reach");
+      await hook.request("event", { kind: "session_start", summary: "clear" });
+      expect(await peer.request("send", { to: "lane", body: "later" })).toMatchObject({ deliveries: [{ reach: "prompt" }] });
+    });
+  }
+
+  for (const reason of ["hold_unread", "require_reply"]) {
+    test(`a stop blocked by ${reason} continues the turn until the next stop`, async () => {
+      const broker = await start();
+      const peer = await broker.agent("peer");
+      const hook = await broker.hook({ handle: "lane", session: "one" });
+      await hook.request("prompted");
+      const request = reason === "require_reply" ? { kind: "request", require_reply: true } : {};
+      await peer.request("send", { to: "lane", body: "read me", ...request });
+      await hook.request("event", { kind: "stop" });
+      expect(await hook.request("inject", { stop: true, hold_unread: reason === "hold_unread" })).toMatchObject({ block: true });
+      const sent = await peer.request<Sent>("send", { to: "lane", body: "more" });
+      expect(sent.deliveries[0]).not.toHaveProperty("reach");
+      await hook.request("event", { kind: "stop" });
+      expect(await peer.request("send", { to: "lane", body: "later" })).toMatchObject({ deliveries: [{ reach: "prompt" }] });
+    });
+  }
+
+  test("non-hook prompts and tool events neither start nor erase a hook turn", async () => {
+    const broker = await start();
+    const peer = await broker.agent("peer");
+    const lane = await broker.agent("lane", "claude-code", {}, { session: "one" });
+    const hook = await broker.hook({ handle: "lane", session: "one" });
+    for (const method of ["prompted", "event"]) {
+      const post = () => lane.request(method, method === "event" ? { kind: "tool", tool: "Read" } : {});
+      await post();
+      expect(await peer.request("send", { to: "lane", body: "later" })).toMatchObject({ deliveries: [{ reach: "prompt" }] });
+      await hook.request("prompted");
+      await post();
+      const sent = await peer.request<Sent>("send", { to: "lane", body: "now" });
+      expect(sent.deliveries[0]).not.toHaveProperty("reach");
+      await hook.request("event", { kind: "stop" });
+    }
+  });
+
+  test("a claim without a session from the same process preserves its turn", async () => {
+    const broker = await start();
+    const peer = await broker.agent("peer");
+    const claim = { handle: "lane", process: "pid:999991:conformance" };
+    await broker.agent("lane", "claude-code", {}, { ...claim, session: "one" });
+    const hook = await broker.hook({ ...claim, session: "one" });
+    await hook.request("prompted");
+    await hook.close();
+    const lane = await broker.agent("lane", "claude-code", {}, claim);
+    expect(lane.id).toBe(hook.hello.endpoint!.id);
+    const sent = await peer.request<Sent>("send", { to: "lane", body: "now" });
+    expect(sent.deliveries[0]).not.toHaveProperty("reach");
+    const replacement = await broker.agent("lane", "claude-code", {}, { process: "pid:999992:conformance" });
+    expect(replacement.id).toBe(lane.id);
+    expect(await peer.request("send", { to: "lane", body: "later" })).toMatchObject({ deliveries: [{ reach: "prompt" }] });
+  });
+
+  test("a pending spawn takes precedence over an existing done or offline row", async () => {
+    const broker = await start();
+    const root = await broker.agent("root");
+    const done = await broker.agent("done");
+    await done.request("status", { state: "done" });
+    const offline = await broker.agent("away");
+    await offline.close();
+    for (const name of ["done", "away"]) {
+      await root.request("grant", { name, spawn: true });
+      const sent = await root.request<Sent>("send", { to: name, body: "start" });
+      expect(sent.deliveries[0]).toMatchObject({ state: "starting" });
+      expect(sent.deliveries[0]).not.toHaveProperty("reach");
+    }
+  });
+
+  test("a mirrored row carries no local timing estimate", async () => {
+    const broker = await start();
+    const lane = await broker.agent("lane");
+    await broker.closeWires();
+    await broker.target.stop();
+    const db = new Database(join(broker.target.dir, "relay.db"), { readwrite: true });
+    try {
+      db.query("UPDATE endpoints SET remote = 'desk/lane', mirrored_presence = 'online' WHERE id = ?").run(lane.id);
+    } finally {
+      db.close();
+    }
+    await broker.target.start();
+    const peer = await broker.human();
+    const sent = await peer.request<Sent>("send", { to: "lane", body: "mail" });
+    expect(sent.deliveries[0]?.address).toEndWith("/desk/lane");
+    expect(sent.deliveries[0]).not.toHaveProperty("state");
+    expect(sent.deliveries[0]).not.toHaveProperty("reach");
+  });
+
   test("waiting inbox wakes, preserves sender claims and repeats until an owner acknowledges", async () => {
     const broker = await start();
     const a = await broker.agent("a", "claude-code", {}, { model: "opus" });
     const b = await broker.agent("b", "codex");
-    const waiting = b.request<Page>("inbox", { wait_s: 3 });
+    const { result: waiting } = await poll<Page>(a, b, b.address, "inbox");
     const sent = await a.request<Sent>("send", { to: "b", body: "ping" });
     const page = await waiting;
+    expect(sent.deliveries[0]).not.toHaveProperty("reach");
     expect(page.messages).toHaveLength(1);
     expect(page.messages[0]).toMatchObject({
       id: sent.id,
@@ -31,6 +245,20 @@ brokerSuite("broker delivery", (start) => {
     expect(await b.request("ack", { seqs: [page.next] })).toEqual({ acked: 1 });
     expect(await b.request("ack", { seqs: [page.next] })).toEqual({ acked: 0 });
     expect((await b.request<Page>("inbox")).messages).toEqual([]);
+    expect(await a.request("send", { to: "b", body: "later" })).toMatchObject({ deliveries: [{ reach: "prompt" }] });
+  });
+
+  test("an inbox poll only counts for mail past its cursor", async () => {
+    const broker = await start();
+    const peer = await broker.agent("peer");
+    const lane = await broker.agent("lane");
+    const first = await peer.request<Sent>("send", { to: "lane", body: "first" });
+    const after = first.deliveries[0]!.seq + 1;
+    const { result } = await poll<Page>(peer, lane, lane.address, "inbox", { after });
+    expect(await peer.request("send", { to: "lane", body: "skip" })).toMatchObject({ deliveries: [{ seq: after, reach: "prompt" }] });
+    const sent = await peer.request<Sent>("send", { to: "lane", body: "now" });
+    expect((await result).messages[0]?.id).toBe(sent.id);
+    expect(sent.deliveries[0]).not.toHaveProperty("reach");
   });
 
   test("fan-out deduplicates targets and refuses an unresolved target atomically", async () => {
@@ -94,6 +322,7 @@ brokerSuite("broker delivery", (start) => {
     const asking = a.request<{ reply: Message }>("ask", { to: "b", body: "2+2?", wait_s: 3 });
     const q = (await b.request<Page>("inbox", { wait_s: 3 })).messages[0]!;
     const answer = await b.request<Sent>("send", { to: "a", body: "4", kind: "reply", reply_to: q.id });
+    expect(answer.deliveries[0]).not.toHaveProperty("reach");
     expect((await asking).reply).toMatchObject({ id: answer.id, body: { text: "4" }, hop: 1, thread: q.thread });
     expect((await a.request<Page>("inbox")).messages).toEqual([]);
     expect((await b.request<Page>("inbox")).messages).toEqual([]);
@@ -104,8 +333,11 @@ brokerSuite("broker delivery", (start) => {
     await a.request("send", { to: "c", body: "fyi", thread: pending.thread });
     await c.request("send", { to: "a", body: "wrong", kind: "reply", reply_to: pending.id });
     expect(await a.request("ask_wait", { id: pending.id, wait_s: 0 })).toMatchObject({ pending: true });
-    const waiting = a.request<{ reply: Message }>("ask_wait", { id: pending.id, wait_s: 3 });
-    await b.request("send", { to: "a", body: "done", kind: "reply", reply_to: pending.id });
+    const { result: waiting } = await poll<{ reply: Message }>(b, a, a.address, "ask_wait", { id: pending.id });
+    const wrong = await c.request<Sent>("send", { to: "a", body: "other", kind: "reply", reply_to: pending.id });
+    expect(wrong.deliveries[0]).toMatchObject({ reach: "prompt" });
+    const reply = await b.request<Sent>("send", { to: "a", body: "done", kind: "reply", reply_to: pending.id });
+    expect(reply.deliveries[0]).not.toHaveProperty("reach");
     expect((await waiting).reply.body.text).toBe("done");
     await b.request("send", { to: "a", body: "more", kind: "reply", reply_to: pending.id });
     await a.request("send", { to: "b", body: "reply to reply", kind: "reply", reply_to: answer.id });
@@ -153,6 +385,16 @@ brokerSuite("broker delivery", (start) => {
         ],
       });
     }
+  });
+
+  test("swarm status reports the age of an unshown delivery", async () => {
+    const broker = await start();
+    await broker.agent("lane");
+    const { env } = broker.target;
+    const swarm = env.SCP_SWARM_BIN ? [env.SCP_SWARM_BIN] : [process.execPath, "--no-env-file", cli];
+    const run = (...args: string[]) => command([...swarm, ...args, "--as", "peer"], env);
+    const { id } = JSON.parse(await run("send", "lane", "check", "--json"));
+    expect(await run("status", id)).toMatch(new RegExp(`^${id}:\\n  local/lane: not shown yet \\(sent \\d+s ago\\)\\n$`));
   });
 
   test("expiry hides a delivery and message lookup and ends an ask without a clock", async () => {
@@ -301,3 +543,32 @@ brokerSuite("broker delivery", (start) => {
     expect(text).toContain("reply required: the sender waits for your relay_reply");
   }, 10_000);
 });
+
+brokerSuite(
+  "broker delivery with a reference waker",
+  (start) => {
+    for (const state of ["working", "done"]) {
+      test(`a hibernated ${state} recipient can wake unless the provider declined this sender`, async () => {
+        const command = ["sh", "-c", `cat >/dev/null; printf '{"declined":"budget"}'; exit 77`];
+        const broker = await start({ files: { "config/scp/wakers.json": JSON.stringify({ vm: { command, timeout_s: 2 } }) } });
+        const lane = await broker.agent("lane");
+        const peer = await broker.agent("peer");
+        const other = await broker.agent("other");
+        await lane.request("status", { state });
+        await lane.request("hibernate", { wake: "vm" });
+        const send = async (from: BrokerWire) => (await from.request<Sent>("send", { to: "lane", body: "check" })).deliveries[0];
+        const first = await send(peer);
+        expect(first).toMatchObject({ state: "running", hibernated: true, wake: "hook:vm" });
+        expect(first).not.toHaveProperty("reach");
+        await waitFor(async () => (await lane.request("whoami")).wake_declined, "provider declined");
+        const declined = state === "done" ? { state: "ended" } : { state: "running", reach: "prompt" };
+        expect(await send(peer)).toMatchObject({ ...declined, wake: "declined" });
+        const retry = await send(other);
+        expect(retry).toMatchObject({ state: "running", wake: "declined" });
+        if (state === "done") expect(retry).toHaveProperty("idle", true);
+        expect(retry).not.toHaveProperty("reach");
+      });
+    }
+  },
+  { referenceWakers: true },
+);

@@ -23,6 +23,7 @@ import {
   type MessageReceipts,
   PREAMBLE,
   peerPresenceText,
+  hookNoteText,
   presenceText,
   reachLines,
   receiptLines,
@@ -146,7 +147,7 @@ usage:
                                                  unread counts; --activity adds the latest activity, --all counts offline agents
   ${CLI_NAME} status <id>                        a message you sent, a line per recipient: read at HH:MM:SS, delivered at
                                                  HH:MM:SS (a background hook handed it over; it reaches the model with its next
-                                                 request), shown by a hook at HH:MM:SS (in its context, not yet marked read), or unread
+                                                 request), shown by a hook at HH:MM:SS, or not shown yet with the message's age
   ${CLI_NAME} watch                              a live tail of the fleet: presence, messages, status, activity
   ${CLI_NAME} set-status <state> [note]          your status line: working, waiting, blocked or done
   ${CLI_NAME} set-title <text>                   what you work on, shown in list, peers and whoami ("" clears it)
@@ -723,6 +724,13 @@ function quoted(text: string): string {
   return `"${text.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`
 }
 
+async function warnCodexHooks(cwd: string) {
+  const { codexHookStatus } = await import("./codex-trust")
+  const { warnings, advice } = await codexHookStatus(process.env, cwd)
+  for (const line of warnings) process.stderr.write(`${line}\n`)
+  return advice
+}
+
 function statusText(status: { state: string; note: string }): string {
   return `${status.state}${status.note ? `: ${quoted(status.note)}` : ""}`
 }
@@ -739,6 +747,11 @@ function addressCell(e: EndpointView, me: EndpointView | null | undefined): stri
   return me && e.id === me.id ? `${e.address} (you)` : e.address
 }
 
+function listedPresence(e: EndpointView): string {
+  const note = hookNoteText(e)
+  return note ? `${presenceText(e)} (${note})` : presenceText(e)
+}
+
 /** the human inbox first, then the agents under a header per machine (this one first; an agent without a machine label is on this one) and per harness */
 export function printEndpoints(endpoints: EndpointView[], me?: EndpointView | null, host = shortHostname()): void {
   const runner = endpoints.some((e) => e.runner)
@@ -746,7 +759,7 @@ export function printEndpoints(endpoints: EndpointView[], me?: EndpointView | nu
   const row = (e: EndpointView, indent: string) => [
     `${indent}${addressCell(e, me)}`,
     e.title ?? "",
-    presenceText(e),
+    listedPresence(e),
     wakeText(e),
     e.status ? statusText(e.status) : e.kind === "human" ? "" : "-",
     Object.entries(e.labels)
@@ -887,7 +900,7 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
     if (positionals[0] !== "install" || positionals.length > 1)
       throw new RelayUsage(`${CLI_NAME} hooks takes install --harness claude|codex|opencode|agy|muse|kimi`)
     if (values.write && values.print) throw new RelayUsage("--print and --write: pick one")
-    return (await import("./install")).installHooks({
+    return (await import("./install")).installHooksWithTrust({
       harness: values.harness as string | undefined,
       scope: values.scope as string | undefined,
       write: values.write === true,
@@ -1079,7 +1092,7 @@ export async function runVerb(
       if (asJson) json({ endpoints, ...(hidden + historic ? { hidden: hidden + historic } : {}) })
       else {
         const folded = values.all || values.roots ? new Set<string>() : unspawned(listed, me)
-        const shown = endpoints.filter((e) => !folded.has(e.address))
+        const shown = endpoints.filter((e) => e.hook_note === "no_hook_reported" || !folded.has(e.address))
         if (values.tree) printTree(shown, me)
         else printEndpoints(shown, me)
         hiddenNotes(hidden, historic)
@@ -1369,6 +1382,7 @@ export async function runVerb(
       const engine = broker && snapshot.broker ? brokerEngine(snapshot.broker.pid) : undefined
       const { goneClientLine, goneHookClients } = await import("./install")
       for (const client of goneHookClients(process.env, cwd)) note(`! ${goneClientLine(client)}`)
+      const hookAdvice = await warnCodexHooks(cwd)
       const mcp = { mode: nativeMode(process.env), mounts: (await import("./setup")).mountEngines(process.env) }
       if (asJson) {
         json({ ...(snapshot.broker && engine ? { ...snapshot, broker: { ...snapshot.broker, engine } } : snapshot), mcp })
@@ -1381,7 +1395,7 @@ export async function runVerb(
         note(
           `! the broker is the native one, but mounts with SCP_NATIVE=mcp run on the TypeScript broker: SCP_NATIVE=mcp ${CLI_NAME} daemon restart replaces it`,
         )
-      const quotedAgents = printSummary(snapshot, me, values.all === true)
+      const quotedAgents = printSummary(snapshot, me, values.all === true, hookAdvice)
       const activity = values.activity === true && snapshot.activity.length > 0
       if (activity) {
         out()
@@ -1391,6 +1405,7 @@ export async function runVerb(
       return 0
     }
     case "watch": {
+      await warnCodexHooks(cwd)
       let noted = false
       const quotes = () => {
         if (!noted) note(QUOTED_NOTE)
@@ -1853,7 +1868,7 @@ export function printTree(endpoints: EndpointView[], me?: EndpointView | null): 
       `${"  ".repeat(depth)}${addressCell(e, me)}`,
       e.kind === "human" ? "" : (e.scope ?? "open"),
       e.title ?? "",
-      presenceText(e),
+      listedPresence(e),
       wakeText(e),
       e.status ? statusText(e.status) : e.kind === "human" ? "" : "-",
       labels,
@@ -1874,7 +1889,7 @@ const STATES = ["working", "waiting", "blocked", "done"] as const
  * you, the agents by presence and, per harness, by status; who waits or is blocked; unread counts. Offline agents count by status only with
  * `all`. Whether it showed an agent's own words
  */
-export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: boolean): boolean {
+export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: boolean, hookAdvice: string): boolean {
   if (me)
     out(
       `you: ${me.address} (${me.kind}${me.harness ? `, ${me.harness}` : ""}) ${presenceText(me)}${me.title ? ` ${quoted(me.title)}` : ""}${me.kind === "human" ? "" : `, status ${me.status ? statusText(me.status) : "-"}`}`,
@@ -1899,6 +1914,13 @@ export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: b
         .map(([n, label]) => `${n} ${label}`)
         .join(", ")}`,
     )
+  }
+  const missing = counted.filter((e) => e.hook_note === "no_hook_reported").sort((a, b) => a.address.localeCompare(b.address))
+  if (missing.length) {
+    out()
+    out(`no ${CLI_NAME} hook reported:`)
+    for (const e of missing) out(`  ${e.address}`)
+    out(hookAdvice)
   }
   const stuck = counted.filter((e) => e.status?.state === "waiting" || e.status?.state === "blocked").sort((a, b) => a.address.localeCompare(b.address))
   if (stuck.length) {
