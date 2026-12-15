@@ -121,6 +121,7 @@ pub struct Origin<'a> {
     pub objectives: bool,
     /// the item topic and event supplied by the host
     pub obj_tag: Option<(Option<&'a str>, &'a Value)>,
+    pub provider_ask: Option<&'a crate::objectives::ProviderAsk<'a>>,
     /// the decision `decided` checked at the send's entry; storage never takes one from the params
     pub decision: Option<&'a Value>,
     /// the choice `decided` checked at the send's entry; storage never takes one from the params
@@ -237,11 +238,11 @@ impl Core {
 
     /// a watcher event, with its time, to every connection that called watch
     pub async fn notify_watchers(&self, event: Value) {
-        let _ = self.notify_fleet(event, false).await;
+        let _ = self.notify_fleet(&event, false).await;
     }
 
     /// a retryable event passes every viewer lookup before any watcher receives it
-    pub(crate) async fn notify_fleet(&self, event: Value, retry: bool) -> Result<(), RpcError> {
+    pub(crate) async fn notify_fleet(&self, event: &Value, retry: bool) -> Result<(), RpcError> {
         let at = timestamp(now_ms());
         let mut views = HashMap::new();
         let mut frames = Vec::new();
@@ -254,7 +255,7 @@ impl Core {
                 let Some(Some(seen)) = views.get(&viewer) else {
                     continue;
                 };
-                let Some(mut shown) = filter_event(&event, seen) else {
+                let Some(mut shown) = filter_event(event, seen) else {
                     continue;
                 };
                 if let Some(via) = event["via"].as_str() {
@@ -403,13 +404,24 @@ impl Core {
 
     /// a status message from the relay itself, into the human inbox unless `to` names another endpoint
     pub async fn notice(&self, body: &str, to: Option<&Row>) -> Result<(), RpcError> {
+        if let Some(endpoint) = self.insert_notice(body, to).await? {
+            self.state.wake(&endpoint);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn insert_notice(
+        &self,
+        body: &str,
+        to: Option<&Row>,
+    ) -> Result<Option<String>, RpcError> {
         let system = self.by_handle("_relay").await?;
         let target = match to {
             Some(row) => Some(row.clone()),
             None => self.by_handle("_human").await?,
         };
         let (Some(system), Some(target)) = (system, target) else {
-            return Ok(());
+            return Ok(None);
         };
         let now = now_ms();
         let id = new_id("msg", now);
@@ -419,8 +431,7 @@ impl Core {
         ]).await?;
         let to = text(&target, "id").unwrap_or("").to_owned();
         self.insert_delivery(&id, &to, expires).await?;
-        self.state.wake(&to);
-        Ok(())
+        Ok(Some(to))
     }
 
     /// the newest spawn grant `sender` issued for `handle` that no harness joined yet, while it may still be: unspent, unrevoked, unexpired
@@ -1292,7 +1303,8 @@ impl Core {
         .to_string();
         let (via, obj) = origin.obj_tag.unzip();
         let obj = obj.filter(|o| !o.is_null()).map(Value::to_string);
-        let result = crate::store::transaction(self.store.clone(), async {
+        let mut notice = None;
+        let (result, registration) = crate::store::transaction(self.store.clone(), async {
             if let Some(parent) = parent
                 .as_ref()
                 .filter(|p| kind == "reply" && stored_decision(text(p, "decision")).is_some())
@@ -1392,18 +1404,47 @@ impl Core {
             if let Some(auth) = origin.link {
                 self.audit("adopt_request", Some(from), Some(&id), json!({"by": address(&sender), "auth": auth, "target": addressed[0], "parent": address(&sender)})).await?;
             }
+            let registration = match origin.provider_ask {
+                Some(ask) => Some((ask, ask.queue(self, &id).await?)),
+                None => None,
+            };
             for recipient in &recipients {
-                self.detect_ping_pong(&sender, recipient, now).await?;
+                if registration.is_some() {
+                    if let Some(human) = self.ping_pong_notice(&sender, recipient, now).await? {
+                        notice = Some(human);
+                    }
+                } else {
+                    self.detect_ping_pong(&sender, recipient, now).await?;
+                }
             }
-            Ok::<_, RpcError>(sent)
+            Ok::<_, RpcError>((sent, registration))
         })
-        .await?;
-        for recipient in &recipients {
-            if let Some(id) = text(recipient, "id") {
-                self.delivered(id).await;
-            }
+        .await
+        .map_err(|error| origin.provider_ask.map_or(error, |ask| ask.rolled_back()))?;
+        if let Some((ask, job)) = registration {
+            ask.committed(id.clone(), job);
         }
-        self.notify_watchers(json!({"type": "message", "id": result["id"], "thread": result["thread"], "kind": kind, "from": address(&sender), "to": addressed, "hop": hop})).await;
+        if let Some(human) = notice {
+            self.state.wake(&human);
+        }
+        let event = json!({
+            "type": "message", "id": result["id"], "thread": result["thread"], "kind": kind,
+            "from": address(&sender), "to": addressed, "hop": hop
+        });
+        if origin.objectives && self.obj.external.is_some() {
+            let endpoints = recipients
+                .iter()
+                .filter_map(|row| text(row, "id").map(str::to_owned))
+                .collect();
+            Box::pin(self.obj_provider_delivery(id, endpoints, event)).await;
+        } else {
+            for recipient in &recipients {
+                if let Some(id) = text(recipient, "id") {
+                    self.delivered(id).await;
+                }
+            }
+            self.notify_watchers(event).await;
+        }
         self.report_local(from, kind, &result);
         Ok(result)
     }

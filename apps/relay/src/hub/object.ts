@@ -524,10 +524,11 @@ export class OrgHub extends DurableObject<Env> {
   private async holdRoute(request: Request, url: URL): Promise<Response> {
     const ready = await this.ready();
     if (request.method === "GET" && url.pathname === "/holds") {
-      if (!ready || !this.judgeOn) return Response.json({ holds: [] });
+      if (!ready) return Response.json({ holds: [] });
       try {
         return Response.json({ holds: this.hub.holds(url.searchParams.get("state") ?? undefined) });
       } catch (e) {
+        if (e instanceof RelayError && e.code === "not_found") return Response.json({ holds: [] });
         return relayError(e);
       }
     }

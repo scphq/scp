@@ -95,6 +95,118 @@ fn provider(url: &str, timeout: Option<Duration>) -> HttpObjectivesProvider {
     .unwrap()
 }
 
+const HOME: &str = "h_0123456789abcdef0123456789abcdef";
+const SEND: &str = "s_0123456789abcdef0123456789abcdef";
+
+async fn advertised(ops: Value) -> HttpObjectivesProvider {
+    let (url, _) = serve(handler(move |seen| {
+        let ops = ops.clone();
+        async move {
+            if seen.path == "/store/capabilities" {
+                let mut caps = json!({"capabilities": ["objectives.ask", "provider_ops"]});
+                caps["provider_ops"] = ops;
+                return (200, caps.to_string());
+            }
+            if seen.body["params"]["missing"] == true {
+                return reply(
+                    &seen,
+                    json!({"error": {"data": {"code": "method_not_found"}}}),
+                );
+            }
+            reply(&seen, json!({"result": seen.body["params"]["answer"]}))
+        }
+    }))
+    .await;
+    provider(&format!("{url}/store/"), None)
+}
+
+#[tokio::test]
+async fn provider_operations_are_private_and_bound_to_the_configured_store() {
+    let (url, _) = serve(handler(|_| async { (500, String::new()) })).await;
+    let absent = provider(&url, None);
+    absent.start().await.unwrap();
+    assert_eq!(absent.provider_ops(), None);
+    let unknown = advertised(json!({"version": 2})).await;
+    unknown.start().await.unwrap();
+    assert_eq!(unknown.provider_ops(), None);
+    for bad in [
+        Value::Null,
+        json!({"version": "1", "home": HOME}),
+        json!({"version": 1}),
+        json!({"version": 1, "home": HOME.to_uppercase()}),
+        json!({"version": 1, "home": SEND}),
+    ] {
+        let err = advertised(bad).await.start().await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+    }
+    let p = advertised(json!({"version": 1, "home": HOME})).await;
+    p.start().await.unwrap();
+    assert!(p.destination().ends_with("/store"));
+    assert_eq!(p.capabilities(), vec!["objectives.ask"]);
+    assert_eq!(p.provider_ops().unwrap().home, HOME);
+    for method in ["provider_send", "provider_idem_store", "provider_grant_map"] {
+        let missing = json!({"home": HOME, "missing": true});
+        assert_eq!(code(&p, method, missing).await, "unavailable");
+    }
+    let wrong = json!({"home": "other", "answer": {"mapping": null}});
+    assert_eq!(code(&p, "provider_grant_map", wrong).await, "unavailable");
+}
+
+#[tokio::test]
+async fn provider_operation_answers_must_match_the_call() {
+    let p = advertised(json!({"version": 1, "home": HOME})).await;
+    for (result, status, expected) in [
+        (Value::Null, "forgotten", "ok"),
+        (json!({}), "stored", "ok"),
+        (Value::Null, "stale", "ok"),
+        (json!({}), "forgotten", "unavailable"),
+        (Value::Null, "stored", "unavailable"),
+    ] {
+        let params = json!({"home": HOME, "result": result, "answer": {"status": status}});
+        assert_eq!(code(&p, "provider_idem_store", params).await, expected);
+    }
+    let mapping = json!({"item": "a", "short_id": "A-1", "address": "local/a/A-1"});
+    for (answer, expected) in [
+        (json!({"mapping": mapping}), "ok"),
+        (json!({"mapping": null}), "ok"),
+        (json!({}), "unavailable"),
+        (json!({"mapping": {"item": "a"}}), "unavailable"),
+    ] {
+        let params = json!({"home": HOME, "answer": answer});
+        assert_eq!(code(&p, "provider_grant_map", params).await, expected);
+    }
+    let plan = json!({
+        "state": "planned", "expires_at": "2026-03-12T12:34:56.789Z", "op_id": SEND,
+        "result": {"seq": 1, "send": {"to": "w", "address": null, "text": "x", "thread": "t"}}
+    });
+    let turn = |answer: &Value| json!({"home": HOME, "method": "obj_chat_send", "answer": answer});
+    assert_eq!(code(&p, "provider_send", turn(&plan)).await, "ok");
+    for (key, value) in [
+        ("op_id", json!(HOME)),
+        ("expires_at", json!("2026-11-01")),
+        ("state", json!("stored")),
+        ("result", json!({"seq": 1})),
+    ] {
+        let mut bad = plan.clone();
+        bad[key] = value;
+        assert_eq!(code(&p, "provider_send", turn(&bad)).await, "unavailable");
+    }
+    let mut stored = plan;
+    stored["state"] = json!("stored");
+    stored["result"] = json!({"seq": 1, "id": "m", "duplicate": true});
+    assert_eq!(code(&p, "provider_send", turn(&stored)).await, "ok");
+    stored["state"] = json!("legacy");
+    stored["op_id"] = Value::Null;
+    assert_eq!(code(&p, "provider_send", turn(&stored)).await, "ok");
+    stored["result"] = json!({
+        "ask": {"id": "a"}, "answer": null, "pending": true, "message": "m", "duplicate": true
+    });
+    let mut ask = json!({"home": HOME, "method": "obj_ask", "answer": stored});
+    assert_eq!(code(&p, "provider_send", ask.clone()).await, "ok");
+    ask["answer"]["result"]["held"] = json!(true);
+    assert_eq!(code(&p, "provider_send", ask).await, "unavailable");
+}
+
 async fn code(p: &HttpObjectivesProvider, method: &str, params: Value) -> String {
     match p
         .call(

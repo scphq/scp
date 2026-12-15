@@ -1,5 +1,7 @@
 use super::*;
 use crate::core::integer;
+use crate::identity::repair_tests::Split;
+use crate::state::Mode;
 use crate::store::SqlValue;
 
 const AT: u64 = 1_800_000_000_000;
@@ -172,6 +174,10 @@ impl Rig {
 
     async fn confirm(&mut self) {
         self.queue().await;
+        self.confirm_queued().await;
+    }
+
+    async fn confirm_queued(&mut self) {
         let drain = self.drain();
         let map = self.map().await;
         assert_eq!(map["params"]["title"], "private");
@@ -188,6 +194,156 @@ impl Rig {
         drain.await.unwrap();
         assert_eq!(self.view().await, Some(answer()["mapping"].clone()));
     }
+}
+
+async fn bridge_grant_token(core: &Core, lead: u64) -> Value {
+    let params = json!({
+        "title": "private", "objective": {"item": "acme/work/W-1", "kind": "issue"}
+    });
+    let grant = core.grant(lead, params.as_object().unwrap()).await.unwrap();
+    grant["token"].clone()
+}
+
+async fn issue_bridge_grant(core: &Core, lead: u64) -> Row {
+    let token = bridge_grant_token(core, lead).await;
+    let hash = crate::claims::hash(token.as_str().unwrap());
+    let row = core
+        .store
+        .all(
+            "SELECT * FROM grants WHERE token_hash = ?",
+            &[SqlValue::Text(hash)],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(text(&row, "obj_bridge").is_some());
+    assert_eq!(text(&row, "obj_provider"), None);
+    row
+}
+
+async fn spend_bridge_grant(core: &Core, grant: &Row) {
+    core.spend(grant, "w1", None).await.unwrap();
+    core.obj_map_grant(grant, "w1").await.unwrap();
+}
+
+#[tokio::test]
+async fn bridge_grant_blocks_issuer_repair_from_issue_until_the_hub_answers() {
+    let mut rig = Rig::new(false, &["*"]).await;
+    let split = {
+        let mut core = rig.core.lock().await;
+        let split = Split::new(&mut core, "lead", "hook").await;
+        let grant = issue_bridge_grant(&core, split.conn).await;
+        split.refused(&mut core).await;
+        spend_bridge_grant(&core, &grant).await;
+        split.refused(&mut core).await;
+        split
+    };
+    let drain = rig.drain();
+    let map = rig.map().await;
+    rig.reply(&map, json!({"result": answer()}));
+    let read = rig.read().await;
+    assert_eq!(rig.jobs().await[0]["spend"], SqlValue::Null);
+    split.repaired(&mut *rig.core.lock().await).await;
+    rig.reply(&read, json!({"result": item()}));
+    drain.await.unwrap();
+}
+
+#[tokio::test]
+async fn confirmed_org_spend_blocks_hook_repair_even_without_its_refresh_job() {
+    let rig = Rig::new(false, &["*"]).await;
+    let split = {
+        let mut core = rig.core.lock().await;
+        let lead = core.state.connect();
+        core.state.bind(lead, Some("lead".into()), Mode::Agent);
+        let grant = issue_bridge_grant(&core, lead).await;
+        spend_bridge_grant(&core, &grant).await;
+        Split::new(&mut core, "tool", "w1").await
+    };
+    check_org_spend_repair(rig, split).await;
+}
+
+#[tokio::test]
+async fn confirmed_org_spend_blocks_tool_repair_even_without_its_refresh_job() {
+    let rig = Rig::new(false, &["*"]).await;
+    let split = {
+        let mut core = rig.core.lock().await;
+        let lead = core.state.connect();
+        core.state.bind(lead, Some("lead".into()), Mode::Agent);
+        let grant = bridge_grant_token(&core, lead).await;
+        let prior = core.state.connect();
+        core.state.bind(prior, Some("w1".into()), Mode::Agent);
+        core.disconnect(prior).await;
+        let conn = core.state.connect();
+        let hello = json!({
+            "protocol": "scp/1",
+            "claim": {"handle": "w1", "harness": "claude-code", "grant": grant}
+        });
+        let claimed = core
+            .dispatch(conn, "hello", hello.as_object().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(claimed["endpoint"]["id"], "w1");
+        let token = crate::claims::hash(claimed["token"].as_str().unwrap());
+        core.disconnect(conn).await;
+        insert_agent(&core, "hook", now_ms(), false, Some("lead")).await;
+        let split = Split::new(&mut core, "w1", "hook").await;
+        let row = core.must_endpoint("w1").await.unwrap();
+        assert_eq!(text(&row, "token_hash"), Some(token.as_str()));
+        split
+    };
+    check_org_spend_repair(rig, split).await;
+}
+
+async fn check_org_spend_repair(mut rig: Rig, split: Split) {
+    split.refused(&mut *rig.core.lock().await).await;
+    rig.confirm_queued().await;
+    let mut core = rig.core.lock().await;
+    let row = core.must_endpoint("w1").await.unwrap();
+    let op = text(&row, "obj_spend").unwrap();
+    let removed = core
+        .store
+        .all(
+            "DELETE FROM obj_bridge_grants WHERE op_id = ? RETURNING worker",
+            &[SqlValue::Text(op.into())],
+        )
+        .await
+        .unwrap();
+    assert_eq!(text(&removed[0], "worker"), Some("w1"));
+    split.refused(&mut core).await;
+    core.obj_drop_grant("w1", op).await.unwrap();
+    split.repaired(&mut core).await;
+}
+
+#[tokio::test]
+async fn earlier_bridge_job_blocks_worker_repair_after_the_latest_spend_drops() {
+    let mut rig = Rig::new(false, &["*"]).await;
+    let split = {
+        let mut core = rig.core.lock().await;
+        let lead = core.state.connect();
+        core.state.bind(lead, Some("lead".into()), Mode::Agent);
+        for _ in 0..2 {
+            let grant = issue_bridge_grant(&core, lead).await;
+            spend_bridge_grant(&core, &grant).await;
+        }
+        let row = core.must_endpoint("w1").await.unwrap();
+        core.obj_drop_grant("w1", text(&row, "obj_spend").unwrap())
+            .await
+            .unwrap();
+        let split = Split::new(&mut core, "tool", "w1").await;
+        let row = core.must_endpoint("w1").await.unwrap();
+        assert_eq!(text(&row, "obj_spend"), None);
+        split.refused(&mut core).await;
+        split
+    };
+    assert_eq!(rig.jobs().await.len(), 1);
+    let drain = rig.drain();
+    let map = rig.map().await;
+    rig.reply(&map, json!({"result": answer()}));
+    drain.await.unwrap();
+    assert!(rig.jobs().await.is_empty());
+    split.repaired(&mut *rig.core.lock().await).await;
 }
 
 #[tokio::test]
@@ -579,10 +735,7 @@ async fn terminal_spend_refusals_and_invalid_assignments_end_the_job() {
     }
 }
 
-#[tokio::test]
-async fn an_offline_rename_keeps_the_first_handle_until_full_mirror_ack_even_across_restart() {
-    let mut rig = Rig::new(false, &["*"]).await;
-    rig.confirm().await;
+async fn rename_offline(rig: &Rig) {
     {
         let mut link = rig.bridge.link();
         link.connected = false;
@@ -602,6 +755,12 @@ async fn an_offline_rename_keeps_the_first_handle_until_full_mirror_ack_even_acr
                 .await
                 .unwrap();
         }
+    }
+}
+
+async fn acknowledge_renames(rig: &mut Rig) -> Value {
+    {
+        let mut core = rig.core.lock().await;
         core.obj.chat_command = Some(vec!["cat".into()]);
         core.store
             .all(
@@ -658,11 +817,42 @@ async fn an_offline_rename_keeps_the_first_handle_until_full_mirror_ack_even_acr
             .unwrap()
             .is_none()
     );
+    source.clone()
+}
+
+#[tokio::test]
+async fn only_an_offline_tool_rename_blocks_repair_until_full_mirror_ack() {
+    for (tool, hook) in [("w1", "hook"), ("tool", "w1")] {
+        let mut rig = Rig::new(false, &["*"]).await;
+        rig.bridge.link().known.insert("w1".into());
+        let split = Split::new(&mut *rig.core.lock().await, tool, hook).await;
+        rename_offline(&rig).await;
+        let key = format!(
+            "renames:grant_maps:{}",
+            json!(["https://hub.example", "desk"])
+        );
+        let saved = rig.core.lock().await.obj_state(&key, None).await.unwrap();
+        let saved: Value = serde_json::from_str(&saved.unwrap()).unwrap();
+        assert_eq!(saved["handles"]["w1"], "w1");
+        if tool == "w1" {
+            split.refused(&mut *rig.core.lock().await).await;
+            acknowledge_renames(&mut rig).await;
+        }
+        split.repaired(&mut *rig.core.lock().await).await;
+    }
+}
+
+#[tokio::test]
+async fn an_offline_rename_keeps_the_first_handle_until_full_mirror_ack_even_across_restart() {
+    let mut rig = Rig::new(false, &["*"]).await;
+    rig.confirm().await;
+    rename_offline(&rig).await;
+    let source = acknowledge_renames(&mut rig).await;
     assert!(rig.view().await.is_none());
     let drain = rig.drain();
     let placement = rig.frame("mirror").await;
     assert_eq!(placement["params"]["endpoints"][2]["address"], "local/w3");
-    assert_eq!(&placement["params"]["endpoints"][2]["chat_source"], source);
+    assert_eq!(placement["params"]["endpoints"][2]["chat_source"], source);
     rig.reply(&placement, json!({"result": {}}));
     let read = rig.frame("obj_forward").await;
     assert_eq!(read["params"]["from"], "w3");

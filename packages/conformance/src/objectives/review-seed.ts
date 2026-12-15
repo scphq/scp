@@ -2,13 +2,14 @@ export type ReviewFixture =
   | { kind: "legacy"; item: string; prior: string }
   | { kind: "tree"; admin: string; worker: string }
   | { kind: "group"; admin: string; worker: string }
+  | { kind: "adoption"; machine: string; replacement: string }
   | { kind: "unbound"; machine: string };
 
 export const reviewSeedUrl = "https://hub.internal/test/seed-review";
 
 export function parseReviewSeed(value: unknown): ReviewFixture | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const { kind, item, prior, admin, worker, machine } = value as Record<string, unknown>;
+  const { kind, item, prior, admin, worker, machine, replacement } = value as Record<string, unknown>;
   const size = Object.keys(value).length;
   const valid = (field: unknown): field is string => typeof field === "string" && field.trim().length > 0;
   switch (kind) {
@@ -19,6 +20,8 @@ export function parseReviewSeed(value: unknown): ReviewFixture | null {
       return size === 3 && valid(admin) && valid(worker) ? { kind, admin, worker } : null;
     case "unbound":
       return size === 2 && valid(machine) ? { kind, machine } : null;
+    case "adoption":
+      return size === 3 && valid(machine) && valid(replacement) ? { kind, machine, replacement } : null;
     default:
       return null;
   }
@@ -58,6 +61,9 @@ export function applyReviewSeed(
       }
       case "unbound":
         return execute("DELETE FROM machines WHERE name = ?", fixture.machine);
+      case "adoption":
+        // Model a new binder with the original direct claim and its queue still in place.
+        return execute("UPDATE OR REPLACE machines SET name = ? WHERE name = ? AND kind = 'client'", fixture.machine, fixture.replacement);
     }
   });
 }

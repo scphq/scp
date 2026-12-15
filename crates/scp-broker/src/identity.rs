@@ -2854,3 +2854,116 @@ pub(crate) mod review_identity {
         let _ = std::fs::remove_dir_all(&core.paths.dir);
     }
 }
+
+#[cfg(test)]
+pub(crate) mod repair_tests {
+    use super::*;
+
+    pub(crate) struct Split {
+        pub(crate) conn: ConnectionId,
+        tool: String,
+        hook: String,
+        process: String,
+    }
+
+    impl Split {
+        /// Reuse a writer's endpoint without changing its id, incarnation or objective state.
+        pub(crate) async fn new(core: &mut Core, tool: &str, hook: &str) -> Self {
+            let process = format!("pid:{}:fixture", std::process::id());
+            let now = SqlValue::Int(now_ms());
+            for id in [tool, hook] {
+                core.store
+                    .all(
+                        "INSERT OR IGNORE INTO endpoints (id, handle, kind, created_at)
+                         VALUES (?, ?, 'agent', ?)",
+                        &[opt(Some(id)), opt(Some(id)), now.clone()],
+                    )
+                    .await
+                    .unwrap();
+            }
+            core.store
+                .all(
+                    "UPDATE endpoints SET harness = 'claude-code', process = ?, connections = 1
+                     WHERE id = ?",
+                    &[opt(Some(&process)), opt(Some(tool))],
+                )
+                .await
+                .unwrap();
+            core.store
+                .all(
+                    "UPDATE endpoints SET harness = 'claude-code', process = ?, connections = 0,
+                     session = 'env:team', session_key = 'env:team', token_hash = NULL,
+                     hook_seen = ?, named = ? WHERE id = ?",
+                    &[opt(Some(&process)), now.clone(), now, opt(Some(hook))],
+                )
+                .await
+                .unwrap();
+            let conn = core.state.connect();
+            core.state.bind(conn, Some(tool.into()), Mode::Agent);
+            let wake = json!({"via": "claude-inbox"});
+            core.dispatch(conn, "wake", wake.as_object().unwrap())
+                .await
+                .unwrap();
+            Self {
+                conn,
+                tool: tool.into(),
+                hook: hook.into(),
+                process,
+            }
+        }
+
+        async fn attempt(&self, core: &mut Core) {
+            let conn = core.state.connect();
+            let hello = json!({
+                "protocol": "scp/1", "transient": true,
+                "claim": {"harness": "claude-code", "process": self.process, "session": "env:team"}
+            });
+            let result = core
+                .dispatch(conn, "hello", hello.as_object().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(result["endpoint"]["id"], self.hook);
+        }
+
+        pub(crate) async fn refused(&self, core: &mut Core) {
+            self.attempt(core).await;
+            let row = core.must_endpoint(&self.tool).await.unwrap();
+            assert!(!crate::world::is_gone(&row));
+            for sql in [
+                "SELECT handle FROM aliases",
+                "SELECT id FROM audit WHERE event = 'merge'",
+            ] {
+                assert!(core.store.all(sql, &[]).await.unwrap().is_empty(), "{sql}");
+            }
+            let human = core.state.connect();
+            let hello = json!({"protocol": "scp/1", "human": true, "tty": true});
+            core.dispatch(human, "hello", hello.as_object().unwrap())
+                .await
+                .unwrap();
+            let list = core.dispatch(human, "list", &Map::new()).await.unwrap();
+            let hook = list["endpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == self.hook)
+                .expect("hook in list");
+            assert_eq!(hook["wake_note"], "split");
+            assert_eq!(hook["wake_on"], address(&row));
+        }
+
+        pub(crate) async fn repaired(&self, core: &mut Core) {
+            let row = core.must_endpoint(&self.tool).await.unwrap();
+            let handle = text(&row, "handle").unwrap();
+            self.attempt(core).await;
+            let retired = core.must_endpoint(&self.tool).await.unwrap();
+            assert!(crate::world::is_gone(&retired));
+            let alias = core.alias_target(handle).await.unwrap();
+            assert_eq!(alias.as_ref(), Some(&self.hook));
+            let who = core
+                .dispatch(self.conn, "whoami", &Map::new())
+                .await
+                .unwrap();
+            assert_eq!(who["id"], self.hook);
+        }
+    }
+}

@@ -16,6 +16,9 @@ use crate::store::{Row, SqlValue, Storage};
 
 pub type SharedCore = Arc<Mutex<Core>>;
 
+/// A ticketed wake run needs time for its harness to queue the offer.
+const TICKET_HOLD_S: i64 = 180;
+
 pub struct Core {
     pub store: Arc<dyn Storage>,
     pub endpoints: crate::endpoints::Endpoints,
@@ -295,7 +298,11 @@ impl Core {
                 self.topic_change(conn, method, params).await
             }
             "ask_wait" => self.ask_wait(&endpoint, params).await,
-            "inbox" if crate::session::flag(params, "offer") => self.offer(&endpoint, params).await,
+            "inbox" if crate::session::flag(params, "offer") => {
+                let subagents = connection.waker.as_deref() == Some(endpoint.as_str());
+                let hold_s = connection.ticket.is_some().then_some(TICKET_HOLD_S);
+                self.offer(&endpoint, params, subagents, hold_s).await
+            }
             "inbox" => self.inbox(&endpoint, params).await,
             "ack" => {
                 self.ack(&endpoint, params.get("seqs").unwrap_or(&Value::Null))
@@ -341,11 +348,6 @@ impl Core {
             "hibernate" => self.hibernate_rpc(conn, params).await,
             "holds" | "hold_show" | "hold_release" | "hold_refuse" => {
                 let result = self.review_hold(conn, method, params).await?;
-                if method == "hold_release"
-                    && let Some(id) = params.get("id").and_then(Value::as_str)
-                {
-                    Box::pin(self.obj_hold_released(id, &result)).await?;
-                }
                 if method == "hold_refuse"
                     && let Some(id) = params.get("id").and_then(Value::as_str)
                 {

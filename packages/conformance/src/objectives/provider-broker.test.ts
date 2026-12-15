@@ -676,6 +676,11 @@ async function providerAsk(held = false, providerOps = false) {
   const ask = (client_id?: string) =>
     s.call<{ ask: { id: string }; message: string | null; held?: boolean }>(s.human, "obj_ask", { item: item.id, text: "A or B?", client_id });
   const release = () => s.call<{ id: string }>(s.human, "hold_release", { id: s.broker.judge.holds()[0]!.id });
+  const sideOnly = () => db.exec("UPDATE judge_holds SET origin = json_remove(origin, '$.obj', '$.objectives')");
+  const sendHeld = () => {
+    const row = db.query("SELECT from_ep, params FROM judge_holds").get() as { from_ep: string; params: string };
+    return s.broker.core.send(row.from_ep, JSON.parse(row.params), { objectives: true });
+  };
   const jobs = () => db.query("SELECT kind FROM obj_host_jobs WHERE kind IN ('obj_ask_sent', 'obj_answered') ORDER BY id").all();
   const linked = async (comment: string) => {
     await waitFor(() => !jobs().length, "the registration and answer to drain");
@@ -684,7 +689,7 @@ async function providerAsk(held = false, providerOps = false) {
     expect(store.query("SELECT id FROM obj_events WHERE type='answered'").all()).toHaveLength(1);
     expect(store.query("SELECT message FROM obj_asks").all()).toEqual([]);
   };
-  return { ...s, core: s.broker.core, lead, db, ask, release, jobs, linked };
+  return { ...s, core: s.broker.core, lead, db, ask, release, sideOnly, sendHeld, jobs, linked };
 }
 
 for (const path of ["direct", "released", "legacy hold"]) {
@@ -736,9 +741,33 @@ test("a provider ask registers before a reply sent as soon as the request commit
   await linked(result.ask.id);
 });
 
-for (const lost of ["call", "acknowledgement"]) {
-  test(`a provider ask survives shutdown with a lost registration ${lost} and a queued reply`, async () => {
-    const s = await providerAsk();
+for (const [path, lost] of [
+  ["direct", "call"],
+  ["direct", "acknowledgement"],
+  ["side record", "call"],
+  ["side record without target", "call"],
+  ["duplicate release", "call"],
+  ["topic", "call"],
+] as const) {
+  test(`a provider ask survives shutdown with a lost registration ${lost} and a queued reply (${path})`, async () => {
+    const release = path !== "direct" && path !== "topic";
+    const s = await providerAsk(release);
+    if (path === "topic") {
+      await s.call(s.human, "topic_create", { topic: "local/#questions", open: "org" });
+      await s.call(s.lead, "subscribe", { topic: "local/#questions" });
+    }
+    const send = async () => {
+      if (!release) return s.ask();
+      s.provider.failHostCalls = true;
+      const held = await s.ask();
+      s.provider.failHostCalls = false;
+      expect(held.held).toBe(true);
+      expect(s.jobs()).toEqual([{ kind: "obj_ask_sent" }]);
+      if (path === "duplicate release") s.sendHeld();
+      else s.sideOnly();
+      if (path === "side record without target") s.db.exec("UPDATE obj_host_state SET value = json_remove(value, '$.to') WHERE key LIKE 'hold:%'");
+      return { ask: held.ask, message: (await s.release()).id };
+    };
     const calls: string[] = [];
     const paused = Promise.withResolvers<string>();
     const resume = Promise.withResolvers<void>();
@@ -751,16 +780,19 @@ for (const lost of ["call", "acknowledgement"]) {
         throw new RelayError("unavailable", "registration unavailable");
       }
     };
-    s.provider.barriers.after = async ({ method, params }) => {
+    s.provider.barriers.after = async ({ method, params }, result) => {
+      if (method === "obj_ask" && path === "topic") (result as { send: { address: string } }).send.address = "local/#questions";
       if (method === "obj_ask_sent" && calls.length === 1 && lost === "acknowledgement") {
         paused.resolve(String(params.message));
         await resume.promise;
         return "drop";
       }
     };
-    const asking = s.ask();
+    const asking = send();
     const message = await paused.promise;
-    await s.call(s.lead, "send", { to: "local/", kind: "reply", reply_to: message, body: "B" });
+    const reply = { to: "local/", kind: "reply", reply_to: message, body: "B" } as const;
+    if (release) s.core.send(s.lead.id, reply);
+    else await s.call(s.lead, "send", reply);
     const queued = s.jobs();
     const stopping = s.broker.stop();
     resume.resolve();
@@ -781,6 +813,22 @@ for (const lost of ["call", "acknowledgement"]) {
     await s.linked(asked.ask.id);
   });
 }
+
+test("releasing an ask tagged only in the side record preserves a registration in backoff", async () => {
+  const s = await providerAsk(true);
+  const { ask } = await s.ask();
+  s.sideOnly();
+  const { id } = s.sendHeld();
+  const queued = s.core.objJobAdd("obj_ask_sent", { comment: ask.id, message: id, to: s.lead.id });
+  s.core.objJobAdd("obj_ask_sent", { comment: ask.id, error: "held" });
+  const calls: unknown[] = [];
+  s.provider.barriers.before = ({ method, params }) => {
+    if (method === "obj_ask_sent") calls.push(params);
+  };
+  expect((await s.release()).id).toBe(id);
+  expect(calls).toEqual([]);
+  expect(s.db.query("SELECT id FROM obj_host_jobs WHERE kind = 'obj_ask_sent'").all()).toEqual([{ id: queued }]);
+});
 
 for (const held of [false, true]) {
   test(`a provider ask rolls back the ${held ? "release" : "send"} when its registration cannot be queued`, async () => {
@@ -836,8 +884,8 @@ test("a provider ask returns with its registration queued while a grant blocks t
   expect(calls).toEqual(["obj_grant_map", "obj_ask_sent"]);
 });
 
-test("a provider ask release prevents a late held failure from queuing a stale report", async () => {
-  const { ask, release, provider, jobs } = await providerAsk(true);
+test.each(["origin", "side record"])("a provider ask release prevents a late held failure from queuing a stale report (tag in %s)", async (tag) => {
+  const { ask, release, provider, jobs, sideOnly } = await providerAsk(true);
   const paused = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
   cleanups.push(resume.resolve);
@@ -849,6 +897,7 @@ test("a provider ask release prevents a late held failure from queuing a stale r
   };
   const asking = ask();
   await paused.promise;
+  if (tag === "side record") sideOnly();
   const sent = await release();
   resume.resolve();
   expect((await asking).held).toBe(true);
@@ -890,6 +939,28 @@ test("a provider ask release drops the pending held report for just that comment
   };
   await release();
   expect(pending).toEqual([{ comment: "other" }]);
+});
+
+test("releasing an ask tagged only in the hold side record drops its queued held report", async () => {
+  const s = await providerAsk(true);
+  s.provider.failHostCalls = true;
+  const result = await s.ask();
+  s.provider.failHostCalls = false;
+  expect(result.held).toBe(true);
+  const errors = () => s.db.query("SELECT json_extract(payload, '$.error') AS error FROM obj_host_jobs WHERE kind='obj_ask_sent'").all();
+  expect(errors()).toEqual([{ error: "held" }]);
+  s.sideOnly();
+  const reports: unknown[] = [];
+  s.provider.barriers.before = ({ method, params }) => {
+    if (method === "obj_ask_sent") reports.push(params);
+  };
+  const sent = await s.release();
+  const pending = errors();
+  s.db.exec("UPDATE obj_host_jobs SET next_at = 0 WHERE kind='obj_ask_sent'");
+  s.core.send(s.lead.id, { to: "local/", kind: "reply", reply_to: sent.id, body: "B" });
+  await s.linked(result.ask.id);
+  expect(reports).toEqual([{ comment: result.ask.id, message: sent.id, to: s.lead.id }]);
+  expect(pending).toEqual([]);
 });
 
 for (const providerOps of [false, true]) {

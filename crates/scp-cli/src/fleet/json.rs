@@ -32,11 +32,20 @@ fn index(key: &str) -> Option<u32> {
 impl Json {
     /// `JSON.parse`, None where it would throw
     pub fn parse(text: &[u8]) -> Option<Json> {
+        Self::parse_tracking(text, None)
+    }
+
+    /// Record the first repeated object key before the last value replaces it.
+    pub(crate) fn parse_tracking(
+        text: &[u8],
+        duplicate: Option<&mut Option<String>>,
+    ) -> Option<Json> {
         let text = std::str::from_utf8(text).ok()?;
         let mut parser = Parser {
             text: text.as_bytes(),
             source: text,
             at: 0,
+            duplicate,
         };
         parser.space();
         let value = parser.value(0)?;
@@ -239,13 +248,14 @@ impl From<&Value> for Json {
 /// nesting past this fails the parse, as a deep enough input overflows JavaScript's stack
 const DEPTH: usize = 4096;
 
-struct Parser<'a> {
+struct Parser<'a, 'd> {
     text: &'a [u8],
     source: &'a str,
     at: usize,
+    duplicate: Option<&'d mut Option<String>>,
 }
 
-impl Parser<'_> {
+impl Parser<'_, '_> {
     fn space(&mut self) {
         while matches!(self.text.get(self.at), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.at += 1;
@@ -308,6 +318,12 @@ impl Parser<'_> {
                         return None;
                     }
                     let key = self.string()?;
+                    if let Some(first) = self.duplicate.as_deref_mut()
+                        && first.is_none()
+                        && object.get(&key).is_some()
+                    {
+                        *first = Some(key.clone());
+                    }
                     self.space();
                     if !self.eat(b':') {
                         return None;

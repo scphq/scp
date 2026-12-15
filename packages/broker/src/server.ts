@@ -504,6 +504,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         return supplied ? (supplied.get(pid) ?? undefined) : (options.startOf ?? startedAt)(pid, expected)
       },
     })
+    if (testHook(options.env ?? process.env, "SCP_TEST_ASK_REGISTER_FAULT") === "crash") {
+      const add = core.objJobAdd.bind(core)
+      core.objJobAdd = (kind, payload, delay) => {
+        if (kind === "obj_ask_sent" && typeof (payload as { message?: unknown })?.message === "string") process.exit(86)
+        return add(kind, payload, delay)
+      }
+    }
     core.migrate()
     launches = new ChatLaunches(
       db,
@@ -537,6 +544,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     core.sweep()
     objFlush()
     core.hibernateHeld()
+    JudgeGate.recover(sql)
     judge = new JudgeGate({
       sql,
       core,
@@ -552,6 +560,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       },
       log,
       wake,
+      afterRelease: (notify, hold) => {
+        try {
+          notify()
+        } catch (error) {
+          try {
+            log(`relay_after_commit_error holdRelease ${hold} (${error instanceof Error ? error.name : "error"})`)
+          } catch {}
+        }
+      },
       holdAsk: (id, tag, insert) =>
         db.transaction(() => {
           insert()
@@ -2182,13 +2199,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const deliver: Deliver = async (from, send, at) => {
     const { tty, unverified, machine, obj } = at
     const origin = compact({ tty, unverified, machine })
-    if (isTopicAddress(send.to)) return publishNow(from, send, origin) as unknown as SendResult
+    if (isTopicAddress(send.to)) return publishNow(from, send, at) as unknown as SendResult
     let result: SendResult
     const remote = remoteSend(core, send.to)
     if (remote) {
       if (!bridge)
         throw new RelayError("not_found", `no endpoint ${[send.to].flat().join(", ")}: this broker is not linked to a hub (${CLI_NAME} cloud enable)`)
-      result = await bridge.forward(from, send, origin)
+      result = await bridge.forward(from, send, origin, at.release?.forwarding)
+      at.release?.resolve()
     } else {
       try {
         result = core.send(from, send, at)
@@ -2200,6 +2218,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (obj && send.kind === "request" && !result.held) {
       const { comment, to } = obj
       const existing = remote || result.duplicate
+      let queued = !existing
       // The bridge has already sent the request even if local registration fails.
       if (remote && comment) at.recordedAsk = result.id
       // A forward or an older broker can leave an existing request without its tag or ask.
@@ -2212,17 +2231,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
             result.id,
           )
           if (!comment) return
-          if (objProvider) core.objDropAskErrors(comment)
+          if (objProvider) queued = core.objQueueDeliveredAsk(comment, result.id, to)
           else core.objectives.askSent(comment, { message: result.id, to })
         })
       if (!remote && comment) at.recordedAsk = result.id
       if (objProvider && comment) {
-        // A held report still in flight must not put its retry back after release.
-        for (const attempt of objAttempts) {
-          if (attempt.method === "obj_ask_sent" && attempt.payload.comment === comment && attempt.payload.error) objAttempts.delete(attempt)
-        }
-        if (!existing) dispatchAsk(result.id)
-        else if (!core.objAskRegistering(result.id)) await registerAsk(result.id, () => objSink().askSent(comment, { message: result.id, to }))
+        cancelAskErrorRetries(comment)
+        if (queued) dispatchAsk(result.id)
       }
     }
     if (!result.duplicate && !remote)
@@ -2254,7 +2269,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   /** a publish to a local topic: the core fans it out, then each subscriber is woken and the watchers told */
   /** `audience`, the subscribers the judge saw: another one across a boundary it enforces is refused, as it was never judged for */
-  function publishNow(from: string, send: SendParams, origin: { tty?: boolean; unverified?: boolean }, audience?: Set<string>): Published {
+  function publishNow(from: string, send: SendParams, origin: JudgeOrigin, audience?: Set<string>): Published {
     const result = core.publish(from, send, origin, audience ? (to) => audience.has(to) || !judge.crosses(from, to) : undefined)
     if (!result.duplicate) {
       for (const delivery of result.deliveries) wake(delivery.endpoint)
@@ -2331,7 +2346,15 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         idemStore: (caller, clientId, result) => core.objectives.idemStore(caller, clientId, result),
       }
     return {
-      askSent: (comment, r) => providerJob("obj_ask_sent", { comment, ...r }),
+      askSent: (comment, r) => {
+        if ("message" in r) {
+          const queued = core.objQueueDeliveredAsk(comment, r.message, r.to)
+          cancelAskErrorRetries(comment)
+          if (queued) dispatchAsk(r.message)
+          return registrationWaiters.get(r.message)?.promise
+        }
+        return providerJob("obj_ask_sent", { comment, ...r })
+      },
       chatUnsend: (chat, seq) => providerJob("obj_chat_unsend", { chat, seq }),
       chatSent: (chat, seq) => providerJob("obj_chat_sent", { chat, seq }),
       idemStore: (caller, clientId, result) => {
@@ -2345,6 +2368,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         core.objJobDrop("obj_idem_store", caller, clientId)
         void providerJob("obj_idem_store", { caller, key: clientId, result, gen: idemGen(caller, clientId, true) })
       },
+    }
+  }
+
+  // A held report still in flight must not put its retry back after release.
+  function cancelAskErrorRetries(comment: string): void {
+    for (const attempt of objAttempts) {
+      if (attempt.method === "obj_ask_sent" && attempt.payload.comment === comment && attempt.payload.error) objAttempts.delete(attempt)
     }
   }
 
@@ -2400,6 +2430,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (method === "obj_chat_send") {
       try {
         if (!spec.address) throw new RelayError("not_found", "the chat's endpoint is gone")
+        if (core.route(spec.address) !== null || (spec.to && core.machineOf(spec.to) !== null))
+          throw new RelayError("not_found", "a broker-local chat cannot be delivered to another machine")
         const sent = await send({ to: spec.address, body: spec.text, thread: spec.thread })
         const seq = (out as { seq: number }).seq
         if (sent.held) core.objState(`hold:${sent.held.hold_id}`, JSON.stringify({ chat: String(params.chat), seq }))
@@ -2562,7 +2594,6 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     void providerJobs()
   }
 
-  /** Forwarded and duplicate sends have no new local transaction to queue the registration. */
   const asksRegistering = new Map<string, Promise<unknown>>()
 
   /** registers an ask's message; a reply that arrives meanwhile is reported once the registration is done */

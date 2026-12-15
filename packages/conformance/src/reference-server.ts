@@ -344,7 +344,6 @@ async function judgeRoute(request: Request, path: string, token: Token, state: A
   }
   try {
     if (path === "/v1/dashboard/holds") {
-      if (!judgeSetup || !judgeOn(token.account)) return json({ holds: [] });
       return json({ holds: state.hub.holds(new URL(request.url).searchParams.get("state") ?? undefined) });
     }
     const id = typeof body.id === "string" && body.id && body.id.length <= 128 ? body.id : null;
@@ -355,6 +354,7 @@ async function judgeRoute(request: Request, path: string, token: Token, state: A
     return json(state.hub.holdRefuse(id, reason, token.member));
   } catch (error) {
     if (!(error instanceof RelayError)) throw error;
+    if (path === "/v1/dashboard/holds" && error.code === "not_found") return json({ holds: [] });
     const status = error.code === "not_found" ? 404 : error.code === "invalid_params" ? 400 : error.code === "unavailable" ? 503 : 409;
     return json({ error: error.code, message: error.message, data: { code: error.code } }, status);
   }

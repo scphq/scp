@@ -1,6 +1,6 @@
 use super::*;
-use scp_relay_store::{Delivery, Tombstone};
-use std::collections::HashSet;
+use scp_relay_store::{Delivery, Tombstone, claim_changed};
+use std::collections::{HashSet, hash_map::Entry};
 
 /// the most rows one `endpoints` delta of agents that became reachable carries, well under what a bridge's mirror takes
 const SURFACE_FRAME_ROWS: usize = 512;
@@ -529,10 +529,9 @@ impl AccountHub {
                         .values()
                         .any(|other| other.role == "bridge" && other.machine == e.machine)
                 {
-                    e.token_hash = None;
                     changes
-                        .renew_deliveries
-                        .push((e.id.clone(), crate::now_ms()));
+                        .adopt_claims
+                        .push((e.id.clone(), e.token_hash.take(), crate::now_ms()));
                     adopted.push(e.id.clone());
                 }
                 if changed || direct {
@@ -759,6 +758,7 @@ impl AccountHub {
         let mut batches: HashMap<String, (super::SocketHandle, Vec<String>)> = HashMap::new();
         let mut machines = None;
         let mut serves: HashMap<String, bool> = HashMap::new();
+        let mut changed_claims = HashMap::new();
         let mut sent = 0;
         for d in deliveries {
             let Some(e) = by_id.get(d.endpoint.as_str()).copied() else {
@@ -766,11 +766,11 @@ impl AccountHub {
             };
             let (value, from_ep) = &messages[&d.message_id];
             if !value["obj"].is_null() && !e.machine.is_empty() {
+                if machines.is_none() {
+                    machines = Some(self.store.machines(&self.account_id).await?);
+                }
+                let known = machines.as_deref().unwrap_or_default();
                 if !serves.contains_key(&e.machine) {
-                    if machines.is_none() {
-                        machines = Some(self.store.machines(&self.account_id).await?);
-                    }
-                    let known = machines.as_deref().unwrap_or_default();
                     serves.insert(
                         e.machine.clone(),
                         self.obj_machine(&e.machine, known).await?,
@@ -778,6 +778,25 @@ impl AccountHub {
                 }
                 if serves.get(&e.machine) == Some(&false) {
                     continue;
+                }
+                // A bridge can subscribe after leave but before its first mirror.
+                if e.token_hash.is_none()
+                    && fields(e)["auth"] == "account"
+                    && let Some(bridge) = known
+                        .iter()
+                        .find(|m| m.name == e.machine && m.kind == "bridge")
+                {
+                    let changed = match changed_claims.entry(e.id.as_str()) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => {
+                            let member = self.store.claim_member(&self.account_id, &e.id).await?;
+                            let actor = Some(bridge.actor_id.as_str());
+                            *entry.insert(claim_changed(member.as_deref(), actor))
+                        }
+                    };
+                    if changed {
+                        continue;
+                    }
                 }
             }
             let rendered = self.render_delivery(value.clone(), from_ep, d, &everyone, false);

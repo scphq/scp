@@ -151,6 +151,9 @@ impl Core {
         let steer = spawn.then(steer_key);
         let now = now_ms();
         let expires = now + ttl * 1000;
+        let obj_provider = objective
+            .as_ref()
+            .and_then(|_| self.obj_provider_issue(&me));
         let obj_bridge = match (&objective, self.bridge()) {
             (Some(_), Some(bridge)) => bridge
                 .grant_target(self)
@@ -162,7 +165,8 @@ impl Core {
             .all(
                 "INSERT INTO grants (token_hash, issuer, under, name, labels, title, caps, groups,
                     created_at, expires_at, bound_process, peek, spawn, no_push, prompt, steer,
-                    objective, obj_bridge) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    objective, obj_bridge, obj_provider)
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 &[
                     opt(Some(&hash(&value))),
                     opt(text(&me, "id")),
@@ -190,6 +194,7 @@ impl Core {
                     opt(steer.as_deref()),
                     opt(objective.as_deref()),
                     opt(obj_bridge.as_deref()),
+                    opt(obj_provider.as_deref()),
                 ],
             )
             .await?;

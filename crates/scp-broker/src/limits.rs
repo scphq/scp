@@ -506,14 +506,26 @@ impl Core {
 
     /// pauses a pair that went back and forth more than pingPongAlternations times in the window
     pub async fn detect_ping_pong(&self, a: &Row, b: &Row, now: i64) -> Result<(), RpcError> {
+        if let Some(human) = self.ping_pong_notice(a, b, now).await? {
+            self.state.wake(&human);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn ping_pong_notice(
+        &self,
+        a: &Row,
+        b: &Row,
+        now: i64,
+    ) -> Result<Option<String>, RpcError> {
         let (Some(first), Some(second)) = (text(a, "id"), text(b, "id")) else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(alternations_max) = self.rate("pingPongAlternations") else {
-            return Ok(());
+            return Ok(None);
         };
         if first == second {
-            return Ok(());
+            return Ok(None);
         }
         let window = self.rate("pingPongWindowS").unwrap_or(600);
         let events = self
@@ -528,7 +540,7 @@ impl Core {
             .filter(|pair| text(&pair[0], "from_ep") != text(&pair[1], "from_ep"))
             .count() as i64;
         if alternations < alternations_max {
-            return Ok(());
+            return Ok(None);
         }
         let block = self.rate("pingPongBlockS").unwrap_or(600);
         let until = now + block * 1000;
@@ -551,7 +563,7 @@ impl Core {
             json!({"with": address(b), "alternations": alternations, "until": timestamp(until)}),
         )
         .await?;
-        self.notice(
+        self.insert_notice(
             &format!(
                 "relay paused messages between {} and {} for {} minutes: they went back and forth {alternations} times in {} minutes.",
                 address(a),
