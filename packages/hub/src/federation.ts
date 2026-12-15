@@ -893,25 +893,34 @@ export class FederatedCore extends RelayCore {
     return super.topicScopeRefusal(sender, row, unverified)
   }
 
-  /** a machine whose broker stopped serving topics: its endpoints' unread topic mail goes, and so do their subscriptions */
-  dropTopicMail(machine: string): void {
+  /** drops a machine's unread topic deliveries (xinbox too) and topic subscriptions, keeps objectives mail and returns both counts */
+  dropTopicMail(machine: string): { deliveries: number; subscriptions: number } {
     const [from, to] = prefixRange(`${machine}/`)
+    const endpoints = `SELECT id FROM endpoints WHERE remote >= ? AND remote < ?`
+    const deleted = () => one<{ n: number }>(this.sql, `SELECT changes() AS n`)!.n
+    // a virtual item topic in via marks objectives mail even without an obj tag
     this.sql.all(
-      `DELETE FROM deliveries WHERE acked_at IS NULL AND message_id IN (SELECT id FROM messages WHERE via IS NOT NULL)
-       AND endpoint IN (SELECT id FROM endpoints WHERE remote >= ? AND remote < ?)`,
+      `DELETE FROM deliveries WHERE acked_at IS NULL AND endpoint IN (${endpoints})
+       AND EXISTS (SELECT 1 FROM messages WHERE id = deliveries.message_id
+         AND obj IS NULL AND instr(via, '/#') > 1 AND instr(via, '/#obj.') = 0)`,
       from,
       to,
     )
+    let deliveries = deleted()
     if (this.xinbox) {
       this.xfloor()
       this.sql.all(
-        `DELETE FROM xinbox WHERE json_extract(message, '$.via') IS NOT NULL AND endpoint IN (SELECT id FROM endpoints WHERE remote >= ? AND remote < ?)
+        `DELETE FROM xinbox WHERE endpoint IN (${endpoints})
+         AND json_type(message, '$.obj') IS NULL AND json_type(message, '$.via') = 'text'
+         AND instr(json_extract(message, '$.via'), '/#') > 1 AND instr(json_extract(message, '$.via'), '/#obj.') = 0
          AND seq > COALESCE((SELECT acked_seq FROM xcursor WHERE xcursor.endpoint = xinbox.endpoint), 0)`,
         from,
         to,
       )
+      deliveries += deleted()
     }
-    this.pruneTopics()
+    this.sql.all(`DELETE FROM topic_subs WHERE endpoint IN (${endpoints})`, from, to)
+    return { deliveries, subscriptions: deleted() }
   }
 
   /** the topmost row above `row`, following parents on its machine and a link across machines */

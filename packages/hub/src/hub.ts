@@ -1500,10 +1500,28 @@ export class RelayHub {
         this.turnAway(socket, this.handshakeNotice())
         throw new RelayError("unavailable", "the hub is busy linking other bridges; wait for the rollout notice")
       }
-      core.identityTransaction(() => {
+      const chats = params.objectives === true && info.capabilities.includes("objectives.chat")
+      const chatSources = chats && params.chat_sources === true
+      const binding = core.identityTransaction(() => {
+        const droppingTopics = params.topics !== true && this.topicMachine(machine)
         this.bind(machine, conn.grant, "bridge", held)
         if (!held) this.recordBinding(machine, "bridge")
         core.adoptClaimed(machine)
+        core.record("bridge", null, machine, { machine })
+        this.deps.sql.all(`DELETE FROM hub_chat_sources WHERE machine = ?`, machine)
+        const current = one<{ grant_binding: string }>(
+          this.deps.sql,
+          `UPDATE machines SET topics = ?, objectives = ?, chat_sources = ? WHERE name = ? RETURNING grant_binding`,
+          params.topics === true ? 1 : 0,
+          params.objectives === true ? 1 : 0,
+          chatSources ? conn.id : null,
+          machine,
+        )!
+        if (droppingTopics) {
+          const { deliveries, subscriptions } = core.dropTopicMail(machine)
+          if (deliveries || subscriptions) core.record("topic_mail_dropped", null, machine, { machine, deliveries, subscriptions })
+        }
+        return current.grant_binding
       })
       conn.role = "bridge"
       conn.machine = machine
@@ -1513,23 +1531,11 @@ export class RelayHub {
         other.close(4000, "replaced by a newer bridge for this machine")
         this.release(other, true)
       }
-      core.record("bridge", null, machine, { machine })
-      const chats = params.objectives === true && info.capabilities.includes("objectives.chat")
       conn.chatSync = chats && params.chat_sync === true
-      conn.chatSources = chats && params.chat_sources === true
+      conn.chatSources = chatSources
       this.syncs.forget(machine)
-      this.deps.sql.all(`DELETE FROM hub_chat_sources WHERE machine = ?`, machine)
-      this.deps.sql.all(
-        `UPDATE machines SET topics = ?, objectives = ?, chat_sources = ? WHERE name = ?`,
-        params.topics === true ? 1 : 0,
-        params.objectives === true ? 1 : 0,
-        conn.chatSources ? conn.id : null,
-        machine,
-      )
-      if (params.topics !== true) core.dropTopicMail(machine)
       conn.parts = params.parts === true
-      if (params.objectives === true && this.deps.objectives !== false)
-        conn.grantBinding = one<{ grant_binding: string }>(this.deps.sql, `SELECT grant_binding FROM machines WHERE name = ?`, machine)!.grant_binding
+      if (params.objectives === true && this.deps.objectives !== false) conn.grantBinding = binding
       this.save(socket)
       if (conn.chatSources) this.chatLinks.set(conn.id, conn)
       const views = core.remoteViews({ except: machine, reachable: true })

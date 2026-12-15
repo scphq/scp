@@ -2532,6 +2532,152 @@ async fn topics_suite(s: Arc<dyn RelayStore>) {
     .await
     .unwrap();
     assert!(s.message(a, "x1").await.unwrap().is_some());
+
+    let key = "topic_machine:host";
+    let sub = |id: &str| TopicSub {
+        endpoint: id.into(),
+        cursor: 1,
+        muted: false,
+        at: 10,
+    };
+    s.hub_write(
+        a,
+        HubWrite {
+            endpoints: vec![Endpoint {
+                machine: "other".into(),
+                ..endpoint("s3")
+            }],
+            states: vec![(key.into(), Some("true".into()))],
+            topic_subs: ["s1", "s3"]
+                .into_iter()
+                .map(|id| ("t1".into(), id.into(), Some(sub(id))))
+                .collect(),
+            ..HubWrite::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mail = |id: &str, envelope: &str| Message {
+        envelope: envelope.into(),
+        ..message(id)
+    };
+    let publish = r#"{"via":"topics/#news","body":{"text":"a\u0000b"}}"#;
+    s.store_message(
+        a,
+        mail("published", publish),
+        vec![to("s1"), to("s2"), to("s3")],
+        None,
+    )
+    .await
+    .unwrap();
+    let mut read = s
+        .store_message(a, mail("read", publish), vec![to("s1")], None)
+        .await
+        .unwrap()
+        .remove(0);
+    read.acked_at = Some(12);
+    s.update_delivery(a, read).await.unwrap();
+    for (id, envelope) in [
+        ("ask", r#"{"via":"topics/#obj.work.1","obj":{}}"#),
+        ("tagged", r#"{"via":"topics/#news","obj":{}}"#),
+        ("virtual", r#"{"via":"topics/#obj.work.2"}"#),
+        ("nested", r#"{"body":{"data":{"via":"topics/#news"}}}"#),
+        ("direct", r#"{"via":"topics/desk/reader"}"#),
+    ] {
+        s.store_message(a, mail(id, envelope), vec![to("s1")], None)
+            .await
+            .unwrap();
+    }
+    let disable = HubWrite {
+        drop_topic_unread: Some(TopicMailDrop {
+            state_key: key.into(),
+            machine: "host".into(),
+            event: (
+                EventLog::Audit,
+                Event {
+                    id: 0,
+                    at: 13,
+                    kind: "topic_mail_dropped".into(),
+                    endpoint: None,
+                    reference: Some("host".into()),
+                    detail: "null".into(),
+                },
+            ),
+        }),
+        ..HubWrite::default()
+    };
+    s.hub_write(a, disable.clone()).await.unwrap();
+    let left = s.deliveries(a, "s1", 0).await.unwrap();
+    assert_eq!(
+        left.iter()
+            .map(|d| d.message_id.as_str())
+            .collect::<Vec<_>>(),
+        ["read", "ask", "tagged", "virtual", "nested", "direct"]
+    );
+    let published = s.message_deliveries(a, "published").await.unwrap();
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].endpoint, "s3");
+    assert_eq!(s.topic_subs(a, "t1").await.unwrap(), [sub("s3")]);
+    assert!(s.state(a, key).await.unwrap().is_none());
+    s.put_state(a, key, Some("true")).await.unwrap();
+    s.hub_write(a, disable.clone()).await.unwrap();
+    let audit = s.events(a, EventLog::Audit, 0).await.unwrap();
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].kind, "topic_mail_dropped");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&audit[0].detail).unwrap(),
+        serde_json::json!({"machine":"host","deliveries":2,"subscriptions":1})
+    );
+
+    let client = Machine {
+        name: "host".into(),
+        token_id: "token".into(),
+        actor_id: "member".into(),
+        user_id: a.into(),
+        binding: Some("binding".into()),
+        kind: "client".into(),
+        created_at: 0,
+        last_seen: None,
+    };
+    s.put_machine(a, client.clone()).await.unwrap();
+    let with_sub = || HubWrite {
+        topic_subs: vec![("t1".into(), "s1".into(), Some(sub("s1")))],
+        ..HubWrite::default()
+    };
+    s.route_message(a, mail("before", publish), vec![to("s1")], None, with_sub())
+        .await
+        .unwrap();
+    let bridge = HubWrite {
+        require_bindings: vec![(client.name.clone(), client.binding.clone())],
+        machines: vec![Machine {
+            kind: "bridge".into(),
+            ..client
+        }],
+        ..disable
+    };
+    assert!(s.state(a, key).await.unwrap().is_none());
+    s.hub_write(a, bridge.clone()).await.unwrap();
+    assert_eq!(s.deliveries(a, "s1", 0).await.unwrap(), left);
+    assert_eq!(s.topic_subs(a, "t1").await.unwrap(), [sub("s3")]);
+    let audit = s.events(a, EventLog::Audit, 0).await.unwrap();
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[1].kind, "topic_mail_dropped");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&audit[1].detail).unwrap(),
+        serde_json::json!({"machine":"host","deliveries":1,"subscriptions":1})
+    );
+
+    let after = s
+        .route_message(a, mail("after", publish), vec![to("s1")], None, with_sub())
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        s.hub_write(a, bridge.clone()).await.unwrap();
+    }
+    assert_eq!(s.message_deliveries(a, "after").await.unwrap(), after);
+    assert_eq!(s.topic_subs(a, "t1").await.unwrap().len(), 2);
+    assert_eq!(s.events(a, EventLog::Audit, 0).await.unwrap(), audit);
+    assert!(s.state(a, key).await.unwrap().is_none());
 }
 
 #[cfg(test)]

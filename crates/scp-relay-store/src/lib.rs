@@ -282,6 +282,16 @@ pub struct Hold {
     pub review: Option<String>,
 }
 
+/// Clear a bridge's topics flag. Drop unread topic mail and subscriptions if
+/// the flag was true or the binding checked in `require_bindings` was a client.
+/// Append the event with the machine and counts only if any rows were dropped.
+#[derive(Debug, Clone)]
+pub struct TopicMailDrop {
+    pub state_key: String,
+    pub machine: String,
+    pub event: (EventLog, Event),
+}
+
 /// One atomic account-state update. Endpoint removals also discard their deliveries.
 #[derive(Debug, Clone, Default)]
 pub struct HubWrite {
@@ -354,8 +364,8 @@ pub struct HubWrite {
     pub topic_retained: Vec<(String, i64, String)>,
     /// Retained references to drop at or below each topic's sequence floor.
     pub topic_retain_floor: Vec<(String, i64)>,
-    /// Delete the topic subscriptions of these endpoints and the unacknowledged deliveries of topic messages to them.
-    pub drop_topic_unread: Vec<String>,
+    /// A bridge hello without topics, applied under the account's write lock.
+    pub drop_topic_unread: Option<TopicMailDrop>,
     /// Move every unmuted contact subscription of these topics to this sequence.
     pub topic_xcursors: Vec<(String, i64)>,
     /// Replace the stored result of a send keyed by sender and client id, as a publish settles its contact deliveries.

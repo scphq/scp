@@ -167,6 +167,33 @@ function setup(
 }
 
 describe("machines", () => {
+  test("a bridge without topics drops a direct client's publish once because client machines already admit topics", async () => {
+    const { connect, ok, disconnect, db } = setup()
+    const owner = connect()
+    const { account } = await ok(owner, "hello", { protocol: PROTOCOL, machine: "desk", human: true, tty: true })
+    const topic = `${account}/#news`
+    await ok(owner, "topic_create", { topic, open: "org", subscribe: false })
+    const client = connect()
+    await ok(client, "hello", { protocol: PROTOCOL, machine: "lab", claim: { handle: "worker" } })
+    await ok(client, "subscribe", { topic })
+    const { id } = await ok(owner, "publish", { topic, body: "news" })
+    disconnect(client)
+    const binding = () => db.query("SELECT kind, topics FROM machines WHERE name = 'lab'").get()
+    const queued = () => db.query("SELECT message_id FROM deliveries WHERE message_id = ?").all(id)
+    expect(binding()).toEqual({ kind: "client", topics: null })
+    expect(queued()).toEqual([{ message_id: id }])
+    for (let i = 0; i <= 10; i++) {
+      const bridge = connect()
+      await ok(bridge, "hello", { protocol: PROTOCOL, machine: "lab", bridge: true })
+      expect(binding()).toEqual({ kind: "bridge", topics: 0 })
+      expect(queued()).toEqual([])
+      expect(db.query("SELECT * FROM topic_subs").all()).toEqual([])
+      const drops = (await ok(owner, "log")).rows.filter((row: any) => row.event === "topic_mail_dropped")
+      expect(drops.map((row: any) => row.detail)).toEqual([{ machine: "lab", deliveries: 1, subscriptions: 1 }])
+      disconnect(bridge)
+    }
+  })
+
   test("a machine binds to the first token; another token naming it is refused", async () => {
     const { connect, ok, fails } = setup()
     await ok(connect("tok_a"), "hello", { protocol: PROTOCOL, machine: "laptop", bridge: true })
