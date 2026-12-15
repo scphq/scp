@@ -3985,6 +3985,147 @@ mod tests {
         .await;
     }
     #[tokio::test]
+    async fn stale_claim_after_downgrade_drops_only_objectives_mail() {
+        let file = std::env::temp_dir().join(format!("store-test-{}.db", rand::random::<u64>()));
+        let url = format!("sqlite://{}", file.display());
+        let s = SqliteStore::connect(&url).await.unwrap();
+        let a = "hub";
+        s.create_account(Account {
+            id: a.into(),
+            handle: a.into(),
+            created_at: 0,
+        })
+        .await
+        .unwrap();
+        let mut m = Machine {
+            name: "desk".into(),
+            token_id: "first".into(),
+            actor_id: "m1".into(),
+            user_id: "user".into(),
+            binding: Some("initial".into()),
+            kind: "client".into(),
+            created_at: 10,
+            last_seen: Some(10),
+        };
+        let mut e = Endpoint {
+            id: "agent".into(),
+            machine: m.name.clone(),
+            handle: "agent".into(),
+            kind: "agent".into(),
+            token_hash: Some("first-claim".into()),
+            last_seen: Some(10),
+            created_at: 10,
+            fields: r#"{"auth":"account","presence":"offline"}"#.into(),
+        };
+        s.hub_write(
+            a,
+            HubWrite {
+                machines: vec![m.clone()],
+                endpoints: vec![e.clone()],
+                claim_members: vec![(e.id.clone(), m.actor_id.clone())],
+                ..HubWrite::default()
+            },
+        )
+        .await
+        .unwrap();
+        drop(s);
+        let s = SqliteStore::connect(&url).await.unwrap();
+        assert_eq!(s.claim_member(a, &e.id).await.unwrap(), Some("m1".into()));
+
+        // The older writer changes bindings without recording holder changes.
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        let rebind = async |m: &Machine| {
+            sqlx::query(
+                "UPDATE machines SET token_id=$1,actor_id=$2,created_at=$3,last_seen=$3,payload=$4
+                 WHERE account_id=$5 AND name=$6",
+            )
+            .bind(&m.token_id)
+            .bind(&m.actor_id)
+            .bind(m.created_at)
+            .bind(serde_json::to_string(m).unwrap())
+            .bind(a)
+            .bind(&m.name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        };
+        rebind(&Machine {
+            token_id: "second".into(),
+            actor_id: "m2".into(),
+            binding: Some("middle".into()),
+            created_at: 50,
+            last_seen: Some(50),
+            ..m.clone()
+        })
+        .await;
+        e.token_hash = Some("m2-claim".into());
+        e.last_seen = Some(50);
+        sqlx::query(
+            "UPDATE endpoints SET token_hash=$1,last_seen=$2,payload=$3
+             WHERE account_id=$4 AND id=$5",
+        )
+        .bind(e.token_hash.as_deref())
+        .bind(e.last_seen)
+        .bind(serde_json::to_string(&e).unwrap())
+        .bind(a)
+        .bind(&e.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for id in ["assignment", "ordinary"] {
+            let mut mail = message(id);
+            if id == "assignment" {
+                mail.envelope = r#"{"obj":{"item":"work"}}"#.into();
+            }
+            let to = NewDelivery {
+                endpoint: e.id.clone(),
+                expires_at: mail.expires_at,
+                state: "{}".into(),
+            };
+            s.store_message(a, mail, vec![to], None).await.unwrap();
+        }
+        m.token_id = "returning".into();
+        m.binding = Some("replacement".into());
+        m.created_at = 150;
+        m.last_seen = Some(150);
+        rebind(&m).await;
+        pool.close().await;
+        assert_eq!(s.claim_member(a, &e.id).await.unwrap(), Some("m1".into()));
+        assert_eq!(s.deliveries(a, &e.id, 0).await.unwrap().len(), 2);
+        drop(s);
+
+        let s = SqliteStore::connect(&url).await.unwrap();
+        m.kind = "bridge".into();
+        s.hub_write(
+            a,
+            HubWrite {
+                machines: vec![m],
+                adopt_claims: vec![(e.id.clone(), e.token_hash.take(), 200)],
+                endpoints: vec![e.clone()],
+                ..HubWrite::default()
+            },
+        )
+        .await
+        .unwrap();
+        let kept = s.deliveries(a, &e.id, 0).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].message_id, "ordinary");
+        assert_eq!(s.claim_member(a, &e.id).await.unwrap(), None);
+        assert_eq!(
+            s.state(a, "obj_binding:desk").await.unwrap().as_deref(),
+            Some("150")
+        );
+        let audit = s.events(a, EventLog::Audit, 0).await.unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].kind, "objectives_mail_dropped");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&audit[0].detail).unwrap(),
+            serde_json::json!({"deliveries":1,"reason":"reclaim"})
+        );
+        drop(s);
+        let _ = tokio::fs::remove_file(file).await;
+    }
+    #[tokio::test]
     async fn sqlite_file_reconnect() {
         let base = std::env::var("CARGO_TARGET_DIR")
             .map(std::path::PathBuf::from)

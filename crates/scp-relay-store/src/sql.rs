@@ -132,6 +132,10 @@ fn err(e: sqlx::Error) -> StoreError {
 fn json<T: Serialize>(v: &T) -> Result<String> {
     serde_json::to_string(v).map_err(|e| StoreError::Backend(e.to_string()))
 }
+fn claim_binding(m: &Machine) -> Result<String> {
+    let owner = (&m.token_id, &m.actor_id, &m.user_id);
+    json(&(owner, &m.binding, m.created_at))
+}
 fn valid(v: &str) -> Result<()> {
     serde_json::from_str::<serde_json::Value>(v)
         .map(|_| ())
@@ -472,6 +476,7 @@ impl Database {
                 .await?;
             }
         }
+        tx.reconcile_claims().await?;
         tx.commit().await
     }
     async fn lookup(&self, column: &str, value: &str, now: i64) -> Result<CredentialLookup> {
@@ -716,6 +721,40 @@ impl Transaction {
         .await?;
         Ok(())
     }
+    // Older writers replace the binding and claim token but leave claim_member intact.
+    async fn reconcile_claims(&mut self) -> Result<()> {
+        let rows = self
+            .rows(
+                "SELECT m.account_id,m.payload,s.payload AS recorded FROM machines m
+                 LEFT JOIN hub_state s ON s.account_id=m.account_id AND s.key='obj_bound:' || m.name
+                 WHERE EXISTS (SELECT 1 FROM endpoints e WHERE e.account_id=m.account_id
+                   AND e.machine=m.name AND e.claim_member IS NOT NULL)",
+                vec![],
+            )
+            .await?;
+        for row in rows {
+            let m: Machine = row.payload()?;
+            if row.optional_text("recorded")? == Some(claim_binding(&m)?) {
+                continue;
+            }
+            let a = row.text("account_id")?;
+            // A replacement can preserve created_at. Use the latest possible change time.
+            let at = m.last_seen.unwrap_or(m.created_at).max(m.created_at);
+            self.record_binding_change(&a, &m.name, at).await?;
+            let ids = self
+                .texts(
+                    "UPDATE endpoints SET claim_member=NULL WHERE account_id=$1 AND machine=$2
+                     AND claim_member IS NOT NULL RETURNING id",
+                    args![&a, &m.name],
+                    "id",
+                )
+                .await?;
+            for id in ids {
+                self.drop_objective_mail(&a, &id, at, "reclaim").await?;
+            }
+        }
+        Ok(())
+    }
     /// All holder writes run under the account lock, before any general inbox cleanup.
     async fn change_holders(&mut self, a: &str, changes: &HubWrite) -> Result<HolderChanges> {
         if changes.purge {
@@ -743,6 +782,11 @@ impl Transaction {
                     changes.holder_at.unwrap_or(row.int("seen")?)
                 };
                 self.record_binding_change(a, name, at).await?;
+                self.execute(
+                    "DELETE FROM hub_state WHERE account_id=$1 AND key=$2",
+                    args![a, &format!("obj_bound:{name}")],
+                )
+                .await?;
             }
         }
         for m in &changes.machines {
@@ -764,6 +808,14 @@ impl Transaction {
                     ],
                 )
                 .await?;
+            if refreshed == 0 || !changes.claim_members.is_empty() {
+                self.execute(
+                    "INSERT INTO hub_state(account_id,key,payload) VALUES($1,$2,$3)
+                     ON CONFLICT(account_id,key) DO UPDATE SET payload=excluded.payload",
+                    args![a, &format!("obj_bound:{}", m.name), &claim_binding(m)?],
+                )
+                .await?;
+            }
             if refreshed == 0 {
                 let at = changes.holder_at.or(m.last_seen).unwrap_or(m.created_at);
                 self.record_binding_change(a, &m.name, at).await?;
