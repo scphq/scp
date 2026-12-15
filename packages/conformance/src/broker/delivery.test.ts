@@ -11,6 +11,11 @@ type Page = { messages: Message[]; next: number };
 type Push = { messages: Message[]; offered: number[]; hold: string };
 type Sent = { id: string; thread: string; hop: number; deliveries: { address: string; seq: number }[] };
 
+async function deliveryNote(viewer: BrokerWire, address: string) {
+  const { endpoints } = await viewer.request<{ endpoints: View[] }>("list");
+  return endpoints.find((row) => row.address === address)!.delivery_note;
+}
+
 async function poll<T>(peer: BrokerWire, recipient: BrokerWire, address: string, method: string, params = {}) {
   const seen = async () => (await peer.request<{ endpoints: View[] }>("list")).endpoints.find((e) => e.address === address)!.last_seen;
   const before = await seen();
@@ -30,7 +35,10 @@ brokerSuite("broker delivery", (start) => {
     const list = async () => (await viewer.request<{ endpoints: { id: string; delivery_note?: string }[] }>("list")).endpoints;
     const rows = await list();
     expect(rows.find((row) => row.id === hook.hello.endpoint!.id)?.delivery_note).toBe("no_push");
-    expect(rows.find((row) => row.id === child.hello.endpoint!.id)?.delivery_note).toBe("no_push");
+    expect(rows.find((row) => row.id === child.hello.endpoint!.id)).not.toHaveProperty("delivery_note");
+    await child.request("event", { kind: "stop" });
+    expect(await deliveryNote(viewer, child.hello.endpoint!.address)).toBe("no_push");
+    await child.request("status", { state: "done" });
     for (const method of ["snapshot", "peers"]) expect(JSON.stringify(await viewer.request(method))).not.toContain("delivery_note");
     const root = await broker.agent("root", "claude-code", {}, session);
     expect(root.id).toBe(hook.hello.endpoint!.id);
@@ -51,6 +59,7 @@ brokerSuite("broker delivery", (start) => {
     await root.request("wake", { via: "channels" });
     const hook = await broker.hook({ handle: "hooked", session: "other" });
     await hook.request("event", { kind: "tool", tool: "Read" });
+    expect(await deliveryNote(sender, "local/hooked")).toBeUndefined();
     await broker.agent("quiet");
     const sent = await sender.request<Sent>("send", { to: ["root", "hooked", "quiet"], body: "check" });
     const delivery = (name: string) => sent.deliveries.find((d) => d.address === `local/${name}`);
@@ -62,8 +71,10 @@ brokerSuite("broker delivery", (start) => {
     expect(await sender.request("receipts", { id: sent.id })).toMatchObject({ age_s: expect.any(Number) });
 
     await hook.request("event", { kind: "stop" });
+    expect(await deliveryNote(sender, "local/hooked")).toBe("no_push");
     expect(await sender.request("send", { to: "hooked", body: "after stop" })).toMatchObject({ deliveries: [{ state: "running", reach: "prompt" }] });
     await hook.request("prompted");
+    expect(await deliveryNote(sender, "local/hooked")).toBeUndefined();
     const next = await sender.request<Sent>("send", { to: "hooked", body: "after prompt" });
     expect(next.deliveries[0]).not.toHaveProperty("reach");
 
@@ -104,7 +115,10 @@ brokerSuite("broker delivery", (start) => {
     const { root, hook, worker, spawn, peer } = await stopSetup();
     const second = await spawn("second");
     await hook.request("event", { kind: "stop" });
+    await root.close();
+    await waitFor(async () => (await deliveryNote(peer, root.address)) === "no_push", "hook alone");
     const { result } = await poll<Page>(peer, hook, root.address, "stop_wait");
+    expect(await deliveryNote(peer, root.address)).toBeUndefined();
     const other = await peer.request<Sent>("send", { to: "root", body: "other" });
     const large = await peer.request<Sent>("send", { to: "root", body: "x".repeat(20480) });
     const sent = await worker.request<Sent>("send", { to: "root", body: "result" });
@@ -115,6 +129,7 @@ brokerSuite("broker delivery", (start) => {
     expect(large.deliveries[0]).toMatchObject({ reach: "prompt" });
     expect(sent.deliveries[0]).not.toHaveProperty("reach");
     expect(gathered.deliveries[0]).not.toHaveProperty("reach");
+    expect(await deliveryNote(peer, root.address)).toBe("no_push");
     expect(await worker.request("send", { to: "root", body: "later" })).toMatchObject({ deliveries: [{ reach: "prompt" }] });
   });
 
@@ -141,9 +156,35 @@ brokerSuite("broker delivery", (start) => {
     const peer = await broker.agent("peer");
     const hook = await broker.hook({ handle: "lane", session: "one" });
     const { result } = await poll<Page>(peer, hook, "local/lane", "inject");
+    expect(await deliveryNote(peer, "local/lane")).toBeUndefined();
     const sent = await peer.request<Sent>("send", { to: "lane", body: "now" });
     expect((await result).messages[0]?.id).toBe(sent.id);
     expect(sent.deliveries[0]).not.toHaveProperty("reach");
+    expect(await deliveryNote(peer, "local/lane")).toBe("no_push");
+  });
+
+  test("a shell waiting for mail suppresses no_push only while it waits", async () => {
+    const broker = await start();
+    const peer = await broker.agent("peer");
+    const key = `pid:${process.pid}:conformance`;
+    const hook = await broker.hook({ handle: "lane", session: key, process: key });
+    const shell = await broker.observer({ self: [key], lineage: [key] });
+    expect(shell.hello.endpoint?.id).toBe(hook.hello.endpoint!.id);
+    const address = hook.hello.endpoint!.address;
+    expect(await deliveryNote(peer, address)).toBe("no_push");
+    const { result } = await poll<Page>(peer, shell, address, "inbox");
+    expect(await deliveryNote(peer, address)).toBeUndefined();
+    const mail = await peer.request<Sent>("send", { to: address, body: "now" });
+    expect(mail.deliveries[0]).not.toHaveProperty("reach");
+    expect((await result).messages[0]?.id).toBe(mail.id);
+    expect(await deliveryNote(peer, address)).toBe("no_push");
+    const ask = await shell.request<Sent>("ask", { to: "peer", body: "ready?", wait_s: 0 });
+    const { result: answer } = await poll<{ reply: Message }>(peer, shell, address, "ask_wait", { id: ask.id });
+    expect(await deliveryNote(peer, address)).toBeUndefined();
+    const reply = await peer.request<Sent>("send", { to: address, body: "yes", kind: "reply", reply_to: ask.id });
+    expect(reply.deliveries[0]).not.toHaveProperty("reach");
+    expect((await answer).reply.id).toBe(reply.id);
+    expect(await deliveryNote(peer, address)).toBe("no_push");
   });
 
   for (const summary of ["compact", "resume"]) {
@@ -569,6 +610,26 @@ brokerSuite("broker delivery", (start) => {
 brokerSuite(
   "broker delivery with a reference waker",
   (start) => {
+    test("a declined broker wake only removes push for that sender", async () => {
+      const command = ["sh", "-c", `cat >/dev/null; printf '{"declined":"budget"}'; exit 77`];
+      const broker = await start({ files: { "config/scp/wakers.json": JSON.stringify({ "codex-queue": { command, timeout_s: 2 } }) } });
+      const hook = await broker.hook({ handle: "lane", harness: "codex", session: "main", harness_session: "thread-1" });
+      await hook.request("event", { kind: "stop", session_id: "thread-1" });
+      await hook.request("wake", { via: "codex-queue" });
+      await hook.close();
+      const peer = await broker.agent("peer");
+      const human = await broker.human();
+      const send = async (from: BrokerWire) => (await from.request<Sent>("send", { to: "lane", body: "check" })).deliveries[0];
+      expect(await send(peer)).not.toHaveProperty("reach");
+      await waitFor(async () => (await deliveryNote(peer, "local/lane")) === "no_push", "declined peer");
+      expect(await send(peer)).toMatchObject({ reach: "prompt" });
+      expect(await deliveryNote(human, "local/lane")).toBeUndefined();
+      expect(await send(human)).not.toHaveProperty("reach");
+      await waitFor(async () => (await deliveryNote(human, "local/lane")) === "no_push", "declined human");
+      expect(await deliveryNote(await broker.human(false), "local/lane")).toBe("no_push");
+      expect(await deliveryNote(peer, "local/lane")).toBeUndefined();
+    });
+
     for (const state of ["working", "done"]) {
       test(`a hibernated ${state} recipient can wake unless the provider declined this sender`, async () => {
         const command = ["sh", "-c", `cat >/dev/null; printf '{"declined":"budget"}'; exit 77`];

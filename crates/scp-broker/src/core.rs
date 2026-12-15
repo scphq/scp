@@ -901,6 +901,18 @@ impl Core {
         }
         state.addresses = self.state.addresses.clone();
         state.frozen_sessions = Some(self.state.surface_sessions());
+        for c in self.state.connections.values() {
+            if !c.ended
+                && !c.counts_presence()
+                && let Some(id) = &c.endpoint
+                && self.state.waiters.contains_key(id)
+            {
+                state
+                    .frozen_waits
+                    .entry(id.clone())
+                    .or_insert_with(|| self.state.waiting_calls(id).collect());
+            }
+        }
         let federation = crate::bridge::Federation {
             machine: self.federation.machine.clone(),
             account: self.federation.account.clone(),

@@ -4,6 +4,8 @@ use std::sync::{Arc, Weak};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
+use crate::session::HookOf;
+
 pub type ConnectionId = u64;
 #[derive(Clone, Default)]
 pub(crate) struct SurfaceSessions {
@@ -127,6 +129,12 @@ pub(crate) enum MailWait {
     Inject { prompt_only: bool },
 }
 
+#[derive(Clone)]
+pub(crate) struct WaitingCall {
+    pub hook: HookOf,
+    pub stop: bool,
+}
+
 #[derive(Default)]
 pub struct Waiters {
     notify: Arc<Notify>,
@@ -141,6 +149,7 @@ pub struct State {
     /// Skip repeat literal checks only for spellings this broker already verified.
     pub(crate) checked_starts: HashMap<String, String>,
     pub(crate) frozen_sessions: Option<SurfaceSessions>,
+    pub(crate) frozen_waits: HashMap<String, Vec<WaitingCall>>,
     pub presence: HashMap<String, usize>,
     pub addresses: Addresses,
     pub waiters: HashMap<String, Waiters>,
@@ -220,6 +229,25 @@ impl State {
                     .get(&p.0)
                     .is_some_and(|c| !c.ended && c.endpoint.as_deref() == Some(endpoint))
             })
+    }
+
+    pub(crate) fn waiting_calls(&self, endpoint: &str) -> impl Iterator<Item = WaitingCall> {
+        let frozen = self.frozen_waits.get(endpoint).into_iter().flatten();
+        self.mail_waits(endpoint)
+            .filter_map(move |poll| {
+                let (conn, wait) = poll.as_ref();
+                let c = self.connections.get(conn)?;
+                Some(WaitingCall {
+                    hook: HookOf {
+                        transient: c.mode == Mode::Transient,
+                        process: c.process.clone(),
+                        harness_session: c.harness_session.clone(),
+                        connection: Some(*conn),
+                    },
+                    stop: matches!(wait, MailWait::Stop),
+                })
+            })
+            .chain(frozen.cloned())
     }
 
     pub fn wake(&self, endpoint: &str) {

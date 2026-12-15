@@ -8,7 +8,7 @@ import { RelayClient } from "../../broker/src/client"
 import { startBroker } from "../../broker/src/server"
 import { FederatedCore } from "../../hub/src/federation"
 import { type Deliver, JudgeGate } from "../../hub/src/judge-gate"
-import { type CoreOptions, type EndpointRow, RelayCore, type SessionPresence } from "./core"
+import { type CoreOptions, type EndpointRow, type MailWait, RelayCore, type SessionPresence } from "./core"
 import { parsePolicy } from "./policy"
 import { LIMITS, RelayError, type ScopeActor } from "./protocol"
 import type { Sql, SqlValue } from "./sql"
@@ -26,7 +26,7 @@ afterEach(async () => {
   for (const db of opened.splice(0)) db.close()
 })
 
-function setup(options: Pick<CoreOptions, "observeProcess" | "processPlatform" | "startOf" | "alive"> = {}) {
+function setup(options: Pick<CoreOptions, "observeProcess" | "processPlatform" | "startOf" | "alive" | "mailWaits"> = {}) {
   const db = new Database(":memory:")
   opened.push(db)
   const sql: Sql = { all: <T>(query: string, ...args: SqlValue[]) => db.query(query).all(...args) as T[] }
@@ -1743,6 +1743,29 @@ test("possible split discounts a retained token only for diagnosis and rejects u
   expect(note()?.delivery_note).toBe("possible_split")
 })
 
+test("delivery notes respect the turn boundary and only count waits from a holder", () => {
+  const waits: MailWait[] = []
+  const { core, clock, sql, row } = setup({ mailWaits: () => waits })
+  const owner = { transient: true, process: processKey }
+  const id = core.claim(hook, owner).endpoint.id
+  const note = () => core.list({}, new Map()).find((e) => e.id === id)!.delivery_note
+  core.prompted(id, owner)
+  clock.now += LIMITS.hookIdleS * 1000
+  core.claim(hook, owner)
+  expect(note()).toBeUndefined()
+  clock.now++
+  expect(note()).toBe("no_push")
+  waits.push({ kind: "inject", transient: true, process: "pid:43", promptOnly: false })
+  expect(note()).toBe("no_push")
+  waits.push({ kind: "stop", ...owner })
+  expect(note()).toBeUndefined()
+  sql.all("UPDATE endpoints SET pushes = ? WHERE id = ?", LIMITS.pushes, id)
+  expect(note()).toBe("no_push")
+  waits.push({ kind: "inject", ...owner, promptOnly: false })
+  expect(note()).toBeUndefined()
+  expect(row(id).process).toBe(processKey)
+})
+
 test("unattended needs an hour without an owning hook, verified life and unexpired unread mail", () => {
   const { core, live, host, clock, sql, contact } = zone()
   const id = contact().endpoint.id
@@ -1775,7 +1798,7 @@ test("unattended needs an hour without an owning hook, verified life and unexpir
   send()
   expect(note()).toBe("unattended")
   core.prompted(id, owner)
-  expect(note()).toBe("no_push")
+  expect(note()).toBeUndefined()
   clock.now += 3_600_001
   expect(note()).toBe("unattended")
   sql.all("UPDATE endpoints SET wake = 'codex-queue', harness_session = 'active' WHERE id = ?", id)

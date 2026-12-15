@@ -276,6 +276,7 @@ impl Core {
             Some(id) => self.by_id(id).await?,
             None => self.by_handle(HUMAN_HANDLE).await?,
         };
+        let reader = peeker.as_ref().and_then(|r| text(r, "id"));
         let mut splits = HashSet::new();
         let notes = if diagnostics {
             self.wake_notes(
@@ -283,10 +284,7 @@ impl Core {
                 viewer,
                 viewer.is_some_and(|id| peek_world.is_human(id)),
                 &sessions,
-                peeker
-                    .as_ref()
-                    .and_then(|r| text(r, "id"))
-                    .map(|id| (id, &mut splits)),
+                reader.map(|id| (id, &mut splits)),
             )
             .await?
         } else {
@@ -384,10 +382,12 @@ impl Core {
                 note.show(&mut view);
             }
             if diagnostics
+                && let Some(sender) = reader
                 && let Some(note) = self
                     .delivery_note(
                         &row,
                         now_ms(),
+                        sender,
                         viewer.is_none(),
                         splits.contains(text(&row, "id").unwrap_or_default()),
                     )
@@ -1001,6 +1001,7 @@ impl Core {
         &self,
         row: &Row,
         now: i64,
+        sender: &str,
         terminal: bool,
         split: bool,
     ) -> Result<Option<&'static str>, RpcError> {
@@ -1011,11 +1012,11 @@ impl Core {
             || ["hibernate", "wake_ticket", "wake_tickets", "hold_ref"]
                 .iter()
                 .any(|key| text(row, key).is_some())
-            || Self::has_push(row, text(row, "wake_declined").is_some())
+            || Self::has_push(row, Self::wake_declined(row, sender))
             || self
                 .root_wake(row, now)
                 .await?
-                .is_some_and(|(root, _)| integer(&root, "wakers").unwrap_or(0) > 0)
+                .is_some_and(|wake| wake.connected)
         {
             return Ok(None);
         }
@@ -1049,7 +1050,15 @@ impl Core {
         }
         if integer(row, "hook_seen").is_some_and(|seen| seen >= now - HOOK_IDLE_MS)
             && text(row, "status_state") != Some("done")
+            && !Self::mid_turn(row, now)
         {
+            for wait in self.state.waiting_calls(text(row, "id").unwrap_or_default()) {
+                if (!wait.stop || self.pushes_left(row) > 0)
+                    && self.would_hold(row, &wait.hook).await
+                {
+                    return Ok(None);
+                }
+            }
             return Ok(Some(if split { "possible_split" } else { "no_push" }));
         }
         Ok(None)
@@ -1331,19 +1340,21 @@ mod tests {
         };
         crate::procs::with_observer(observe, async {
             assert_eq!(
-                core.delivery_note(&worker, now, true, true).await?,
+                core.delivery_note(&worker, now, "human", true, true).await?,
                 Some("possible_split")
             );
             assert_eq!(
-                core.delivery_note(&worker, now + 1, true, true).await?,
+                core.delivery_note(&worker, now + 1, "human", true, true)
+                    .await?,
                 Some("unattended")
             );
             assert_eq!(
-                core.delivery_note(&worker, now + 1, false, false).await?,
+                core.delivery_note(&worker, now + 1, "parent", false, false)
+                    .await?,
                 Some("no_push")
             );
             assert_eq!(
-                core.delivery_note(&worker, now + 60_000, true, false)
+                core.delivery_note(&worker, now + 60_000, "human", true, false)
                     .await?,
                 Some("no_push")
             );
@@ -1365,14 +1376,18 @@ mod tests {
                 .all("UPDATE deliveries SET acked_at = 1", &[])
                 .await?;
             assert_eq!(
-                core.delivery_note(&worker, now + 1, true, false).await?,
+                core.delivery_note(&worker, now + 1, "human", true, false)
+                    .await?,
                 Some("no_push")
             );
             let mut grace = worker.clone();
             grace.insert("wake".into(), opt(Some("channels")));
             grace.insert("waker_left".into(), SqlValue::Int(now));
             grace.insert("hook_seen".into(), SqlValue::Int(now - HOOK_IDLE_MS - 1));
-            assert_eq!(core.delivery_note(&grace, now, true, false).await?, None);
+            assert_eq!(
+                core.delivery_note(&grace, now, "human", true, false).await?,
+                None
+            );
             Ok::<_, RpcError>(())
         })
         .await?;

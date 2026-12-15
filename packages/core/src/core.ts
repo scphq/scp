@@ -3624,7 +3624,7 @@ export class RelayCore {
         const note = notes?.get(row.id)
         if (view.wake === null || note?.wake === null) Object.assign(view, note)
         if (diagnostics && live && (!filters.presence || view.presence === filters.presence)) {
-          const delivery = this.deliveryNote(row, now, !viewer, splits.has(row.id), pending)
+          const delivery = this.deliveryNote(row, now, viewer?.id, splits.has(row.id), pending)
           if (delivery) view.delivery_note = delivery
         }
         return peeker && this.peekableBy(peeker, row, viewer?.kind === "human") ? { ...view, peekable: row.peek! } : view
@@ -3641,7 +3641,7 @@ export class RelayCore {
       if (!observed) continue
       const row = this.byId(view.id)
       if (!row || this.address(row) !== view.address) continue
-      const note = this.deliveryNote(row, now, true, false, undefined, observed)
+      const note = this.deliveryNote(row, now, undefined, false, undefined, observed)
       if (note === "unattended") view.delivery_note = note
     }
   }
@@ -3649,15 +3649,15 @@ export class RelayCore {
   private deliveryNote(
     row: EndpointRow,
     now: number,
-    terminal: boolean,
+    viewer: string | undefined,
     split: boolean,
     pending?: Map<string, number>,
     sample?: ProcessObservation,
   ): EndpointView["delivery_note"] {
-    if (!localAgent(row) || row.connections || row.hibernate || row.wake_ticket || row.wake_tickets || row.hold_ref || hasPush(row, row.wake_declined !== null)) return
-    if (this.rootWake(row, now)?.root.wakers) return
+    if (!localAgent(row) || row.connections || row.hibernate || row.wake_ticket || row.wake_tickets || row.hold_ref) return
+    if (hasPush(row, this.wakeDeclined(row, viewer)) || this.rootWake(row, now)?.root.wakers) return
     const cutoff = now - 3_600_000
-    if (terminal && row.process && Math.max(row.created_at, row.reset_at ?? 0, row.hook_owned ?? this.started) < cutoff) {
+    if (viewer === undefined && row.process && Math.max(row.created_at, row.reset_at ?? 0, row.hook_owned ?? this.started) < cutoff) {
       const pid = processPid(row.process)
       if (pid && one(this.sql, "SELECT 1 FROM deliveries WHERE endpoint = ? AND acked_at IS NULL AND expires_at > ? LIMIT 1", row.id, now)) {
         const observed = sample ?? this.observeProcess?.(pid, "match")
@@ -3665,7 +3665,12 @@ export class RelayCore {
         if (observed && canonical(row.process, row.process_key, observed)) return "unattended"
       }
     }
-    if (row.hook_seen !== null && row.status_state !== "done" && presenceOf(row, now) !== "offline") return split ? "possible_split" : "no_push"
+    if (row.hook_seen === null || row.status_state === "done" || presenceOf(row, now) === "offline" || activeHookTurn(row, now)) return
+    for (const wait of this.mailWaits?.(row.id) ?? []) {
+      if (wait.kind === "inbox" || wait.kind === "reply") return
+      if ((wait.kind !== "stop" || this.pushesLeft(row) > 0) && this.holds(row, wait, true)) return
+    }
+    return split ? "possible_split" : "no_push"
   }
 
   private wakeNotes(live: Map<string, SessionPresence>, viewer: EndpointRow | undefined, unverified: boolean, splits?: Set<string>) {
@@ -5240,11 +5245,11 @@ export class RelayCore {
         const hibernated = view.presence === "hibernated"
         const queued = view.presence === "offline" || hibernated
         const offline = view.presence === "offline" && now - Math.max(recipient.last_seen ?? 0, recipient.hook_seen ?? 0) >= ASK_ENDED_GRACE_MS
-        const declined = recipient.wake_declined !== null && recipient.declined_from === from
+        const declined = this.wakeDeclined(recipient, from)
         const state = this.reach(sender, recipient, offline, declined, now)
         const woken = state === "running" && recipient.status_state === "done"
         const needsHook = state === "running" && !woken && !hasPush(recipient, declined)
-        const midTurn = needsHook && recipient.hook_seen !== null && recipient.hook_turn !== null && recipient.hook_turn >= now - LIMITS.hookIdleS * 1000
+        const midTurn = needsHook && activeHookTurn(recipient, now)
         const waiting = needsHook && !midTurn && this.waitShows(recipient, seq, now)
         const wake = state === "ended" && !hibernated ? wakeOf(recipient) : view.wake
         deliveries.push({
@@ -5292,6 +5297,10 @@ export class RelayCore {
       return sent
     })
     return result
+  }
+
+  private wakeDeclined(row: EndpointRow, sender: string | undefined): boolean {
+    return row.wake_declined !== null && row.declined_from === (sender ?? this.humanId())
   }
 
   /** A delivery wakes every poll on the endpoint, but only some polls return that delivery. */
@@ -11913,6 +11922,10 @@ function wakes(row: EndpointRow): boolean {
 
 function hasPush(row: EndpointRow, declined: boolean): boolean {
   return (row.wakers > 0 && wakeOf(row) !== null) || (!declined && (row.hibernate !== null || (brokerWake(row) && !!row.harness_session)))
+}
+
+function activeHookTurn(row: EndpointRow, now: number): boolean {
+  return row.hook_seen !== null && row.hook_turn !== null && row.hook_turn >= now - LIMITS.hookIdleS * 1000
 }
 
 /** a wake with a live waker, or a hook waker that left within LIMITS.restartGraceS */
