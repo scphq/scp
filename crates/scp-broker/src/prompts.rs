@@ -279,8 +279,11 @@ impl State {
 
     /// a permission request of harness session `session` of harness instance `process` that its hook did not offer, `why`: the
     /// operator of the member the session is bound to hears it, as the request waits in the session's own dialog, when the prompt
-    /// would otherwise have opened
-    pub fn withhold(&self, process: &str, session: &str, why: &str) {
+    /// would otherwise have opened, before `ends`
+    pub fn withhold(&self, process: &str, session: &str, why: &str, ends: i64) {
+        if ends <= now_ms() {
+            return;
+        }
         let Some(endpoint) = self.bound(process, session) else {
             return;
         };
@@ -746,7 +749,15 @@ mod tests {
     fn a_withheld_request_of_a_members_session_is_told_to_its_operator_alone() {
         let mut f = fixture();
         let _ = methods(&mut f.notes);
-        f.state.withhold("p1", "s1", "its cwd is over 256 bytes");
+        let ends = now_ms() + 60_000;
+        f.state
+            .withhold("p1", "s1", "its cwd is over 256 bytes", now_ms() - 1);
+        assert!(
+            methods(&mut f.notes).is_empty(),
+            "past the prompt's deadline no prompt would open"
+        );
+        f.state
+            .withhold("p1", "s1", "its cwd is over 256 bytes", ends);
         let told = f.notes.try_recv().unwrap();
         assert_eq!(told["method"], "prompt_withheld");
         assert_eq!(
@@ -757,17 +768,20 @@ mod tests {
             .map(|_| f.state.open_prompt(ask("s1")).unwrap())
             .collect();
         let _ = methods(&mut f.notes);
-        f.state.withhold("p1", "s1", "its cwd is over 256 bytes");
+        f.state
+            .withhold("p1", "s1", "its cwd is over 256 bytes", ends);
         assert!(
             methods(&mut f.notes).is_empty(),
             "a fifth request breaks the per-endpoint bound too"
         );
         drop(open);
         f.state.approvals().prompts.clear();
-        f.state.withhold("p1", "s2", "its cwd is over 256 bytes");
+        f.state
+            .withhold("p1", "s2", "its cwd is over 256 bytes", ends);
         f.state.unmember(&["ep_lead"], "takeover");
         let _ = methods(&mut f.notes);
-        f.state.withhold("p1", "s1", "its cwd is over 256 bytes");
+        f.state
+            .withhold("p1", "s1", "its cwd is over 256 bytes", ends);
         assert!(
             methods(&mut f.notes).is_empty(),
             "no surface holds s2, and ep_lead is no member any more"

@@ -86,6 +86,11 @@ impl Live {
             client.close().await;
         }
     }
+
+    /// when a prompt of this hook would end: broker time caps the caller's origin, which a hook reports itself
+    fn prompt_ends(&self) -> i64 {
+        (self.origin as i64).min(now_ms()) + crate::prompts::wait_ms()
+    }
 }
 
 #[async_trait]
@@ -124,8 +129,7 @@ impl Host for Live {
         session: String,
         fields: Map<String, Value>,
     ) -> Option<bool> {
-        // broker time caps the caller's origin, which a hook reports itself
-        let ends = (self.origin as i64).min(now_ms()) + crate::prompts::wait_ms();
+        let ends = self.prompt_ends();
         let context = self.context.clone();
         let ask = crate::prompts::Ask {
             process,
@@ -155,8 +159,12 @@ impl Host for Live {
     }
 
     async fn withheld(&self, process: String, session: String, why: String) {
+        let ends = self.prompt_ends();
         let core = self.context.core();
-        core.lock().await.state.withhold(&process, &session, &why);
+        core.lock()
+            .await
+            .state
+            .withhold(&process, &session, &why, ends);
     }
 }
 
