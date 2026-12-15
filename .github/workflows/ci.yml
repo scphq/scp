@@ -260,9 +260,16 @@ jobs:
             packages/conformance/src/broker \
             packages/conformance/src/objectives/{portable,native-send,review}.test.ts
 
+      - name: Native provider conformance
+        run: |
+          bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/native-provider.xml" \
+            packages/conformance/src/objectives/provider-host.test.ts \
+            packages/conformance/src/objectives/provider-broker.test.ts \
+            -t '\[rust(-turso)?(, [a-z0-9-]+)?\]$'
+
       - name: Require executed cases for each native store
         run: |
-          python3 - "$RUNNER_TEMP/native.xml" <<'PY'
+          python3 - "$RUNNER_TEMP/native.xml" "$RUNNER_TEMP/native-provider.xml" <<'PY'
           import os, re, sys, xml.etree.ElementTree as ET
 
           cases = ET.parse(sys.argv[1]).findall(".//testcase")
@@ -283,6 +290,33 @@ jobs:
                           sys.exit(f"Missing review cases for {engine}: {sorted(expected - ran)}")
                       if not required and ran:
                           sys.exit(f"Unexpected review cases for {engine}: {sorted(ran)}")
+
+          # A PR that adds or removes native provider cases must update
+          # the pinned counts for the affected files and engines.
+          PROVIDER_CASES = {
+              "provider-host.test.ts": {"rust": 16, "rust-turso": 16},
+              "provider-broker.test.ts": {"rust": 0, "rust-turso": 0},
+          }
+          provider_cases = ET.parse(sys.argv[2]).findall(".//testcase")
+          for engine in engines:
+              for filename, counts in PROVIDER_CASES.items():
+                  expected = counts[engine]
+                  executed = 0
+                  skipped = []
+                  unasserted = []
+                  for case in provider_cases:
+                      name = case.get("name", "")
+                      if os.path.basename(case.get("file", "")) != filename or not re.search(rf" \[{re.escape(engine)}(, [a-z0-9-]+)?\]$", name):
+                          continue
+                      if case.find("skipped") is not None:
+                          skipped.append(name)
+                      elif int(case.get("assertions", "0")) <= 0:
+                          unasserted.append(name)
+                      else:
+                          executed += 1
+                  if skipped or unasserted or executed != expected:
+                      sys.exit(f"{filename} [{engine}]: expected {expected} executed cases, got {executed}, "
+                               f"skipped={skipped}, zero assertions={unasserted}")
           PY
 
   cli-native:
