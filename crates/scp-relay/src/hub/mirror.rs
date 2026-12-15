@@ -1,10 +1,7 @@
 use super::*;
+use scp_relay_store::mirror_holder;
 use std::collections::{BTreeMap, HashSet};
 use validation::{handle, labels, no_secret, pattern};
-
-fn holder(f: &Value) -> Option<&str> {
-    string(f, "incarnation").split_once('.').map(|(h, _)| h)
-}
 
 pub(super) fn grant_mirror<'a>(
     rows: &'a [Endpoint],
@@ -23,7 +20,7 @@ pub(super) fn grant_mirror<'a>(
     let f = fields(row);
     let matches = match expected {
         None => handle.is_empty() && row.kind == "human",
-        Some(h) => row.kind == "agent" && holder(&f) == Some(h),
+        Some(h) => row.kind == "agent" && mirror_holder(&f) == Some(h),
     };
     if row.token_hash.is_some() || f["auth"] != "account+bridge" || !matches {
         return Err(Error::new(
@@ -125,8 +122,11 @@ impl AccountHub {
             .map(|e| (e.handle.as_str(), e))
             .collect();
         let by_id = |id: &str| at.get(id).map(|&i| &original[i]);
-        let mut changes = HubWrite::default();
         let now = crate::now_ms();
+        let mut changes = HubWrite {
+            holder_at: Some(now),
+            ..HubWrite::default()
+        };
         let raw_views: BTreeMap<String, Value> = parsed
             .iter()
             .map(|(name, (raw, _))| (name.clone(), raw.clone()))
@@ -218,8 +218,8 @@ impl AccountHub {
                     f["caps"] = scope::sticky_caps(&before["caps"], &f["caps"]);
                 }
                 if fresh
-                    && holder(&f)
-                        .zip(holder(&before))
+                    && mirror_holder(&f)
+                        .zip(mirror_holder(&before))
                         .is_some_and(|(next, was)| next != was)
                 {
                     changes.clear_inboxes.push(old.id.clone());

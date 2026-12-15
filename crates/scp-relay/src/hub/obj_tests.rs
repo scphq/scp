@@ -799,7 +799,7 @@ async fn socket_pipeline(hub: &Arc<Hub>, g: &Grant, id: &str) {
     let get = |n| request(n, "obj_get", json!({"item":id}));
     // Keep every task pending while the socket consumes its first window.
     let held = local.lock().await;
-    let home = held.obj.clone().unwrap();
+    let home = held.obj.get().unwrap().clone();
     for n in 2..34 {
         socket_send(&mut client, get(n)).await;
     }
@@ -1817,7 +1817,7 @@ async fn two_agents(
         )
         .await;
     assert!(r.get("error").is_none(), "{r}");
-    let mut local = account.lock().await;
+    let local = account.lock().await;
     let home = local.obj_home().await.unwrap();
     let rows = local.all_endpoints().await.unwrap();
     home.host.refresh(rows.clone());
@@ -2076,19 +2076,29 @@ async fn concurrent_mail_checks_and_objectives_calls_share_one_home_after_restar
     {
         let first = restart();
         let local = first.account(&g).await;
-        let mut account = local.lock().await;
+        let account = local.lock().await;
         assert!(account.mail_context().await.unwrap().is_none());
         account.obj_home().await.unwrap();
     }
     {
         let next = restart();
         let local = next.account(&g).await;
-        let mut account = local.lock().await;
+        let account = local.lock().await;
         let (a, b) = tokio::join!(account.mail_context(), account.mail_context());
         let (a, _) = a.unwrap().unwrap();
         let (b, _) = b.unwrap().unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         assert!(Arc::ptr_eq(&a, &account.obj_home().await.unwrap()));
+    }
+    {
+        let next = restart();
+        let local = next.account(&g).await;
+        let (home, _) = local.lock().await.mail_context().await.unwrap().unwrap();
+        let weak = Arc::downgrade(&home);
+        drop(home);
+        next.accounts.lock().await.remove(&g.user_id);
+        drop(local);
+        assert!(weak.upgrade().is_none());
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2116,7 +2126,7 @@ async fn after_a_restart_maintenance_opens_the_objectives_of_every_account_that_
     let restarted = Hub::new(store, crate::http::Limits::default()).with_objectives(backend);
     restarted.maintain_once(None).await;
     let loaded = restarted.accounts.lock().await.get(&a.id).cloned().unwrap();
-    assert!(loaded.lock().await.obj.is_some());
+    assert!(loaded.lock().await.obj.initialized());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2624,7 +2634,7 @@ async fn a_staged_message_goes_only_to_agents_that_may_still_read_its_event() {
             .unwrap()
     };
     {
-        let mut local = laptop.lock().await;
+        let local = laptop.lock().await;
         let home = local.obj_home().await.unwrap();
         home.host.refresh(local.all_endpoints().await.unwrap());
         home.engine
@@ -3466,9 +3476,9 @@ fn sweep_removes_orphan_pins_and_idle_purge_reopens_the_home_for_recent_pins() {
             .await
             .unwrap();
         let mut account = local.lock().await;
-        assert!(account.obj.is_none());
+        assert!(!account.obj.initialized());
         account.sweep().await.unwrap();
-        let db = account.obj.as_ref().unwrap().engine.sql();
+        let db = account.obj.get().unwrap().engine.sql();
         assert!(db.all(pins, &[]).await.unwrap().is_empty());
         let chats = db.all("SELECT id FROM obj_chats", &[]).await.unwrap();
         assert_eq!(chats.len(), 1);
@@ -4761,7 +4771,7 @@ impl JudgedItem {
     async fn drop_at<T: std::fmt::Debug>(&self, point: AskPoint, caller: impl Future<Output = T>) {
         let (arrive, reached) = oneshot::channel();
         let (release, resume) = oneshot::channel();
-        let home = self.local.lock().await.obj.clone().unwrap();
+        let home = self.local.lock().await.obj.get().unwrap().clone();
         let stop = AskStop {
             point,
             arrive,
@@ -4843,7 +4853,7 @@ impl JudgedItem {
         let live = frames.iter().filter(|f| f["message"]["id"] == id).count();
         assert_eq!(live, 1, "{message}: {frames:?}");
 
-        let home = self.local.lock().await.obj.clone().unwrap();
+        let home = self.local.lock().await.obj.get().unwrap().clone();
         let sql = home.engine.sql();
         let open = "SELECT message, item, comment, target FROM obj_asks";
         let asks = sql.all(open, &[]).await.unwrap();
@@ -5421,7 +5431,7 @@ async fn live_repeats(url: &str) {
             )
             .await
             .unwrap();
-        let out = local.obj.as_ref().unwrap().host.take();
+        let out = local.obj.get().unwrap().host.take();
         events.push(out.events.into_iter().next().unwrap());
     }
     let [first, second] = events.as_slice() else {
@@ -5576,7 +5586,7 @@ impl JudgedItem {
         assert!(local.obj_kept.is_empty());
         assert!(local.obj_sending.is_empty());
         assert!(local.obj_unsettled.is_empty());
-        let sql = local.obj.as_ref().unwrap().engine.sql();
+        let sql = local.obj.get().unwrap().engine.sql();
         let pending = sql
             .all(
                 "SELECT seq FROM obj_chat_messages WHERE from_kind = 'pending'",

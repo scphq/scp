@@ -199,6 +199,13 @@ pub struct Endpoint {
     pub created_at: i64,
     pub fields: String,
 }
+/// The holder prefix of a mirror incarnation survives changes to the scope epoch.
+pub fn mirror_holder(fields: &serde_json::Value) -> Option<&str> {
+    fields["incarnation"]
+        .as_str()?
+        .split_once('.')
+        .map(|(h, _)| h)
+}
 /// Only two known members can establish a change of controller.
 pub fn claim_changed(claim: Option<&str>, bridge: Option<&str>) -> bool {
     let known = |id: &&str| !id.is_empty() && *id != "0";
@@ -310,7 +317,8 @@ pub struct TopicMailDrop {
     pub event: (EventLog, Event),
 }
 
-/// One atomic account-state update. Endpoint removals also discard their deliveries.
+/// One atomic account-state update. A change of holder discards objectives deliveries
+/// and audits the count. Endpoint removals also discard all other deliveries.
 #[derive(Debug, Clone, Default)]
 pub struct HubWrite {
     /// Machines that must still be bound, each to this credential when one is given;
@@ -354,8 +362,11 @@ pub struct HubWrite {
     pub machines: Vec<Machine>,
     /// Bindings to delete together with their tombstones and wake state.
     pub remove_machines: Vec<String>,
-    /// Drop objectives mail for every endpoint of a revoked machine (name, now).
+    /// Explicit objectives cleanup (machine, now). Binding changes always clean up.
     pub drop_machine_objective_mail: Vec<(String, i64)>,
+    /// Time of a holder change without a claim, adoption or tombstone timestamp.
+    /// Defaults to the affected row's last_seen or created_at.
+    pub holder_at: Option<i64>,
     /// Tombstones to upsert after binding changes.
     pub tombstones: Vec<Tombstone>,
     /// Delivery states to update, preserving their identity.
@@ -570,7 +581,7 @@ pub trait RelayStore: Send + Sync + 'static {
     /// Machines still bound to a revoked credential, with their account id, at most 500.
     async fn revoked_bindings(&self) -> Result<Vec<(String, Machine)>>;
     /// Remove a binding only while `token` still holds it, creating its tombstone and
-    /// dropping its wake registration in the same transaction; false when the machine is
+    /// dropping its wake registration and objectives deliveries atomically. False when it is
     /// gone or another credential holds it.
     async fn release_machine(
         &self,
@@ -645,7 +656,7 @@ pub trait RelayStore: Send + Sync + 'static {
         machine: &str,
         handles: &[String],
     ) -> Result<Vec<Endpoint>>;
-    /// Delete an endpoint, returning false when absent.
+    /// Delete an endpoint and its objectives deliveries, returning false when absent.
     async fn remove_endpoint(&self, account_id: &str, id: &str) -> Result<bool>;
     /// Apply every supplied change in one transaction, scoped to this account.
     /// Missing removals are no-ops. Invalid JSON or a conflict rolls back all

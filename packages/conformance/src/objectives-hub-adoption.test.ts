@@ -193,6 +193,56 @@ for (const name of targetNames) {
       }
     }, 20000);
 
+    for (const takeover of ["bridge", "direct claim"] as const) {
+      test(`a replacement ${takeover} receives only ordinary mail sent after revocation`, async () => {
+        const world = worldForTest();
+        try {
+          const owner = await world.device("m");
+          const member = await world.device("n");
+          const { socket: original } = await world.session(member, hello);
+          const mirror = { endpoints: [agent("lead")], full: true };
+          result(await original.call("mirror", mirror));
+          const { client, socket: sender } = await world.session(owner, { machine: "source", human: true, tty: true });
+          const address = `${world.account}/desk/lead`;
+          const space = await client.spaceCreate({ slug: "work", key: "WORK", access: "private" });
+          await client.spaceMember({ space: space.id, principal: address, role: "member" });
+          const assign = () => client.create({ space: space.id, kind: "issue", title: "Private assignment", agent: address });
+          // Directory hubs cannot resolve an unbound agent. Give the ask an existing assignment there.
+          const prior = name === "ts" || name === "hosted" ? await assign() : null;
+          await world.revoke(member);
+          await waitForRevocation(sender);
+          const drops = [{ endpoint: address, detail: { deliveries: prior ? 1 : 2, reason: "reclaim" } }];
+          if (prior) {
+            await expect(assign()).rejects.toMatchObject({ data: { code: "not_found" } });
+            await expect(client.ask(prior.id, "Private question")).rejects.toMatchObject({ data: { code: "invalid_params" } });
+          } else {
+            const item = await assign();
+            expect((await client.ask(item.id, "Private question")).message).toBeString();
+          }
+          const plain = result(await sender.call("send", { to: "desk/lead", body: "ordinary" })) as { id: string };
+          expect(result(await sender.call("snapshot"))).toMatchObject({ unread: { [address]: prior ? 1 : 3 } });
+          expect(await mailDrops(sender)).toEqual(prior ? drops : []);
+
+          if (takeover === "bridge") {
+            const { socket } = await world.session(owner, hello);
+            expect(await mailDrops(sender)).toEqual(drops);
+            result(await socket.call("mirror", mirror));
+            expect(result(await socket.call("subscribe", { after: 0 }))).toMatchObject({ replayed: 1 });
+            const replay = socket.frames.filter((frame) => frame.method === "deliver").map((frame) => frame.params as Delivery);
+            expect(replay.map((d) => [d.endpoint, d.message.id])).toEqual([["desk/lead", plain.id]]);
+          } else {
+            const { socket } = await world.session(owner, claim);
+            expect(result(await socket.call("whoami"))).toMatchObject({ address });
+            const { messages } = result(await socket.call("inbox")) as { messages: Mail[] };
+            expect(messages.map((m) => m.id)).toEqual([plain.id]);
+          }
+          expect(await mailDrops(sender)).toEqual(drops);
+        } finally {
+          await world.close();
+        }
+      }, 20000);
+    }
+
     test("ask_wait withholds an item thread reply until the agent regains access", async () => {
       const world = worldForTest();
       try {

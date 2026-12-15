@@ -228,7 +228,7 @@ pub struct AccountHub {
     hub_credentials: std::collections::HashSet<String>,
     obj_stores: Arc<obj::ObjStores>,
     /// the account's objectives engine, once opened
-    obj: Option<Arc<obj::ObjHome>>,
+    obj: tokio::sync::OnceCell<Arc<obj::ObjHome>>,
     /// recent events and chat turns published to a dashboard
     obj_published: obj_host::Published,
     /// Committed asks and turns waiting for their own judge round.
@@ -419,9 +419,10 @@ impl AccountHub {
     }
     /// Retires the rows of a machine that is released or expires: each leaves the machine under the
     /// handle `_gone_<id>`, offline and without its resume token, keeping its id, the messages it sent
-    /// and the deliveries it read. With `queue`, its unread deliveries go, and each of their messages
+    /// and the ordinary deliveries it read. With `queue`, its unread deliveries go, and each of their messages
     /// that no other delivery, reply or request keeps. Answers the retired agents, whose lanes are released once the write commits.
     fn retire(rows: Vec<Endpoint>, queue: bool, changes: &mut HubWrite) -> Vec<String> {
+        changes.holder_at = Some(crate::now_ms());
         let agents = rows
             .iter()
             .filter(|e| e.kind == "agent")
@@ -870,7 +871,7 @@ impl Hub {
                         judge_setup: self.judge.clone(),
                         hub_credentials: std::collections::HashSet::new(),
                         obj_stores: self.objectives.clone(),
-                        obj: None,
+                        obj: tokio::sync::OnceCell::new(),
                         obj_published: obj_host::Published::default(),
                         obj_kept: HashMap::new(),
                         obj_sending: std::collections::HashSet::new(),

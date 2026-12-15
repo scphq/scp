@@ -54,14 +54,10 @@ impl ObjBackend {
     }
 }
 
-type HomeCell = tokio::sync::OnceCell<Arc<ObjHome>>;
-
 /// The backend and, for PostgreSQL, the pool that creates each account's schema.
 pub(super) struct ObjStores {
     backend: ObjBackend,
     admin: tokio::sync::OnceCell<sqlx::PgPool>,
-    /// Homes opened by shared mail checks until the account takes ownership.
-    opening: std::sync::Mutex<HashMap<String, Arc<HomeCell>>>,
 }
 
 /// The name an account's store goes by: its id when that is a plain name, else a digest of it.
@@ -88,7 +84,6 @@ impl ObjStores {
         Self {
             backend,
             admin: tokio::sync::OnceCell::new(),
-            opening: std::sync::Mutex::default(),
         }
     }
 
@@ -1109,23 +1104,12 @@ impl AccountHub {
         self.obj_stores.served()
     }
 
-    fn home_cell(&self) -> Arc<HomeCell> {
-        obj_host::locked(&self.obj_stores.opening)
-            .entry(self.account_id.clone())
-            .or_default()
-            .clone()
-    }
-
     /// The account's engine, opened and migrated on first use.
-    pub(super) async fn obj_home(&mut self) -> Result<Arc<ObjHome>> {
-        if let Some(home) = &self.obj {
-            return Ok(home.clone());
-        }
-        let cell = self.home_cell();
-        let home = cell.get_or_try_init(|| self.open_obj_home()).await?.clone();
-        self.obj = Some(home.clone());
-        obj_host::locked(&self.obj_stores.opening).remove(&self.account_id);
-        Ok(home)
+    pub(super) async fn obj_home(&self) -> Result<Arc<ObjHome>> {
+        self.obj
+            .get_or_try_init(|| self.open_obj_home())
+            .await
+            .cloned()
     }
 
     async fn open_obj_home(&self) -> Result<Arc<ObjHome>> {
@@ -1202,7 +1186,7 @@ impl AccountHub {
         if !self.obj_served() {
             return Ok(false);
         }
-        if self.obj.is_none()
+        if !self.obj.initialized()
             && !self
                 .obj_stores
                 .exists(&self.account_id)
@@ -1327,23 +1311,16 @@ impl AccountHub {
 
     /// Replay and wake scans can precede the first objectives call after a restart.
     pub(super) async fn mail_context(&self) -> Result<Option<(Arc<ObjHome>, ReadView)>> {
-        let home = if let Some(home) = &self.obj {
-            home.clone()
-        } else {
-            let cell = self.home_cell();
-            if !cell.initialized()
-                && !self
-                    .obj_stores
-                    .exists(&self.account_id)
-                    .await
-                    .map_err(relay_error)?
-            {
-                return Ok(None);
-            }
-            Box::pin(cell.get_or_try_init(|| self.open_obj_home()))
-                .await?
-                .clone()
-        };
+        if !self.obj.initialized()
+            && !self
+                .obj_stores
+                .exists(&self.account_id)
+                .await
+                .map_err(relay_error)?
+        {
+            return Ok(None);
+        }
+        let home = Box::pin(self.obj_home()).await?;
         let view = self.obj_view(&home, self.all_endpoints().await?).await?;
         Ok(Some((home, view)))
     }
@@ -1671,7 +1648,7 @@ impl AccountHub {
     pub(super) async fn obj_release(&mut self, agents: &[String]) {
         if agents.is_empty()
             || !self.obj_served()
-            || (self.obj.is_none()
+            || (!self.obj.initialized()
                 && !self
                     .obj_stores
                     .exists(&self.account_id)
@@ -1699,10 +1676,11 @@ impl AccountHub {
 
     /// Retired rows keep their ids even if a new machine takes the old name.
     pub(super) async fn obj_retry_releases(&mut self, gone: std::collections::HashSet<String>) {
-        if gone.is_empty() || (self.obj.is_none() && !self.obj_holds().await.unwrap_or(false)) {
+        if gone.is_empty() || (!self.obj.initialized() && !self.obj_holds().await.unwrap_or(false))
+        {
             return;
         }
-        let Some(home) = self.obj.clone() else {
+        let Some(home) = self.obj.get().cloned() else {
             return;
         };
         let Ok(open) = home
@@ -1731,7 +1709,7 @@ impl AccountHub {
             return;
         };
         kept.cancelled = None;
-        let Some(home) = &self.obj else {
+        let Some(home) = self.obj.get() else {
             return;
         };
         if let Err(e) = kept.retract(home).await {
@@ -2140,7 +2118,7 @@ impl AccountHub {
         if !self.obj_served() {
             return None;
         }
-        if self.obj.is_none()
+        if !self.obj.initialized()
             && !self
                 .obj_stores
                 .exists(&self.account_id)
@@ -2190,7 +2168,7 @@ impl AccountHub {
 
     /// Side chats that ended or went idle, and asks that expired.
     pub(super) async fn obj_sweep(&mut self) {
-        if self.obj.is_none()
+        if !self.obj.initialized()
             && !self
                 .obj_stores
                 .exists(&self.account_id)
@@ -2232,7 +2210,7 @@ impl AccountHub {
     /// lifecycle work in the order they were staged, each unstaged once it was carried out. Work that fails stays staged for the
     /// next flush.
     pub(super) async fn obj_flush(&mut self) {
-        let Some(home) = self.obj.clone() else {
+        let Some(home) = self.obj.get().cloned() else {
             return;
         };
         #[cfg(test)]
@@ -3128,7 +3106,7 @@ impl Hub {
     ) -> Option<i64> {
         let hub = self.account_by_id(&account.id, &account.handle).await;
         let engine = {
-            let mut hub = hub.lock().await;
+            let hub = hub.lock().await;
             hub.obj_home().await.ok()?.engine.clone()
         };
         let out = engine

@@ -707,6 +707,31 @@ async fn check_adoption(path: &str) {
             )
             .await
             .unwrap();
+        // Queue after binding so only adoption can remove the messages.
+        let name = if matches!(controller, "changed" | "legacy") {
+            "other"
+        } else {
+            "member"
+        };
+        let (org, member) = crate::admin::member(store.as_ref(), &g.account, name, None, None)
+            .await
+            .unwrap();
+        let (_, credential) = crate::admin::credential(&org, &member, true, "bridge".into(), None);
+        store.create_credential(credential.clone()).await.unwrap();
+        let mut binder = Grant {
+            actor_id: member.id,
+            token_id: credential.id,
+            role: member.role,
+            ..g.clone()
+        };
+        if controller == "unknown" {
+            binder.actor_id.clear();
+        }
+        let mut machine = store.machines(a).await.unwrap().remove(0);
+        machine.token_id.clone_from(&binder.token_id);
+        machine.actor_id.clone_from(&binder.actor_id);
+        machine.binding = None;
+        store.put_machine(a, machine).await.unwrap();
         let now = crate::now_ms();
         for (id, kind) in [
             ("assigned", "status"),
@@ -761,31 +786,6 @@ async fn check_adoption(path: &str) {
             account.lock().await.closed(&direct, false).await;
         }
 
-        // Change the credential independently of the direct claim and its queue.
-        let name = if matches!(controller, "changed" | "legacy") {
-            "other"
-        } else {
-            "member"
-        };
-        let (org, member) = crate::admin::member(store.as_ref(), &g.account, name, None, None)
-            .await
-            .unwrap();
-        let (_, credential) = crate::admin::credential(&org, &member, true, "bridge".into(), None);
-        store.create_credential(credential.clone()).await.unwrap();
-        let mut binder = Grant {
-            actor_id: member.id,
-            token_id: credential.id,
-            role: member.role,
-            ..g.clone()
-        };
-        if controller == "unknown" {
-            binder.actor_id.clear();
-        }
-        let mut machine = store.machines(a).await.unwrap().remove(0);
-        machine.token_id.clone_from(&binder.token_id);
-        machine.actor_id.clone_from(&binder.actor_id);
-        machine.binding = None;
-        store.put_machine(a, machine).await.unwrap();
         let hello = json!({"protocol":"scp/1","machine":"desk","bridge":true,"objectives":true});
         let subscribe = json!({"after":0});
         if path == "disconnect" {

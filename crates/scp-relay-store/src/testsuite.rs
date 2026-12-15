@@ -1094,6 +1094,7 @@ async fn adoption_suite(s: &dyn RelayStore, base: &Endpoint) {
     let mut machine = s.machines(a).await.unwrap().remove(0);
     machine.actor_id = "next".into();
     machine.kind = "bridge".into();
+    s.put_machine(a, machine.clone()).await.unwrap();
     let mut adoption = HubWrite {
         machines: vec![machine],
         ..HubWrite::default()
@@ -1352,7 +1353,6 @@ async fn revocation_suite(s: &dyn RelayStore, base: &Endpoint) {
     let release = HubWrite {
         require_machines: vec![(machine.name.clone(), Some(machine.token_id.clone()))],
         remove_machines: vec![machine.name.clone()],
-        drop_machine_objective_mail: vec![(machine.name.clone(), tomb.at)],
         tombstones: vec![tomb.clone()],
         ..HubWrite::default()
     };
@@ -1387,6 +1387,217 @@ async fn revocation_suite(s: &dyn RelayStore, base: &Endpoint) {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&row.detail).unwrap(),
             serde_json::json!({"deliveries":2,"reason":"reclaim"})
+        );
+    }
+}
+
+async fn holder_suite(s: &dyn RelayStore, base: &Endpoint, machine: &Machine) {
+    let a = "hub";
+    for case in [
+        "actor",
+        "user",
+        "credential",
+        "bind",
+        "release",
+        "remove-machine",
+        "retire",
+        "move",
+        "kind",
+        "mirror",
+        "reset",
+        "auth",
+        "token",
+        "claim",
+        "adopt",
+        "remove-endpoint",
+        "insert",
+        "delete",
+    ] {
+        let id = format!("holder-{case}");
+        let mut m = Machine {
+            name: id.clone(),
+            kind: "bridge".into(),
+            ..machine.clone()
+        };
+        let direct = matches!(case, "token" | "claim" | "adopt");
+        let mut e = Endpoint {
+            id: id.clone(),
+            machine: m.name.clone(),
+            handle: id.clone(),
+            token_hash: direct.then(|| format!("token-{id}")),
+            fields: if direct {
+                r#"{"auth":"account"}"#
+            } else {
+                r#"{"auth":"account+bridge","incarnation":"first.1"}"#
+            }
+            .into(),
+            ..base.clone()
+        };
+        let member = if case == "adopt" {
+            "prior"
+        } else {
+            m.actor_id.as_str()
+        };
+        let mut setup = HubWrite {
+            machines: vec![m.clone()],
+            endpoints: vec![e.clone()],
+            ..HubWrite::default()
+        };
+        if direct {
+            setup.claim_members.push((id.clone(), member.into(), 10));
+        }
+        s.hub_write(a, setup).await.unwrap();
+        let tomb = Tombstone {
+            name: m.name.clone(),
+            actor_id: Some(m.actor_id.clone()),
+            user_id: Some(m.user_id.clone()),
+            at: 300,
+        };
+        if case == "bind" {
+            s.remove_machine(a, &m.name, Some(tomb.clone()))
+                .await
+                .unwrap();
+        }
+        if case == "insert" {
+            assert!(s.remove_endpoint(a, &id).await.unwrap());
+        }
+        let before = s.events(a, EventLog::Audit, 0).await.unwrap().len();
+        let mut mail = Vec::new();
+        for kind in ["read", "unread", "rejected", "plain"] {
+            let mut msg = message(&format!("{id}-{kind}"));
+            if kind != "plain" {
+                msg.envelope = r#"{"obj":{"item":"private"}}"#.into();
+            }
+            let to = NewDelivery {
+                endpoint: id.clone(),
+                expires_at: msg.expires_at,
+                state: "{}".into(),
+            };
+            let mut d = s
+                .store_message(a, msg, vec![to], None)
+                .await
+                .unwrap()
+                .remove(0);
+            if kind == "read" {
+                d.acked_at = Some(150);
+            }
+            if kind == "rejected" {
+                d.rejected_at = Some(160);
+            }
+            s.update_delivery(a, d.clone()).await.unwrap();
+            mail.push(d);
+        }
+
+        m.last_seen = Some(200);
+        if case != "bind" {
+            s.put_machine(a, m.clone()).await.unwrap();
+        }
+        if !direct {
+            e.fields = r#"{"auth":"account+bridge","incarnation":"first.2"}"#.into();
+        }
+        if case != "insert" {
+            s.put_endpoint(a, e.clone()).await.unwrap();
+        }
+        assert!(
+            !s.release_machine(a, &m.name, "wrong", tomb.clone())
+                .await
+                .unwrap()
+        );
+        assert_eq!(s.deliveries(a, &id, 0).await.unwrap(), mail, "{case}");
+        assert_eq!(s.events(a, EventLog::Audit, 0).await.unwrap().len(), before);
+
+        let mut change = HubWrite::default();
+        match case {
+            "actor" | "user" | "bind" => {
+                if case == "actor" {
+                    m.actor_id = "next".into();
+                } else if case == "user" {
+                    m.user_id = "next".into();
+                }
+                change.machines.push(m);
+                let mut invalid = change.clone();
+                invalid.states.push(("invalid".into(), Some("{".into())));
+                assert!(matches!(
+                    s.hub_write(a, invalid).await,
+                    Err(StoreError::Conflict)
+                ));
+                assert_eq!(s.deliveries(a, &id, 0).await.unwrap(), mail);
+                assert_eq!(s.events(a, EventLog::Audit, 0).await.unwrap().len(), before);
+            }
+            "credential" => {
+                m.token_id = "next".into();
+                s.put_machine(a, m).await.unwrap();
+            }
+            "release" => {
+                assert!(
+                    s.release_machine(a, &m.name, &m.token_id, tomb)
+                        .await
+                        .unwrap()
+                );
+            }
+            "remove-machine" => s.remove_machine(a, &m.name, None).await.unwrap(),
+            "retire" => {
+                change.remove_machines.push(m.name);
+                change.drop_unread.push(id.clone());
+                e.machine.clear();
+                e.handle = format!("_gone_{id}");
+                change.endpoints.push(e);
+            }
+            "move" => {
+                e.machine = "host".into();
+                s.put_endpoint(a, e).await.unwrap();
+            }
+            "kind" => {
+                e.kind = "human".into();
+                change.endpoints.push(e);
+            }
+            "mirror" | "reset" => {
+                e.fields = r#"{"auth":"account+bridge","incarnation":"next.1"}"#.into();
+                if case == "reset" {
+                    change.clear_inboxes.push(id.clone());
+                }
+                change.endpoints.push(e);
+            }
+            "auth" => {
+                e.fields = r#"{"auth":"account","incarnation":"first.2"}"#.into();
+                s.put_endpoint(a, e).await.unwrap();
+            }
+            "token" => {
+                e.token_hash = Some("replacement".into());
+                s.put_endpoint(a, e).await.unwrap();
+            }
+            "claim" => change.claim_members.push((id.clone(), "next".into(), 300)),
+            "adopt" => {
+                e.token_hash = None;
+                e.fields = r#"{"auth":"account+bridge"}"#.into();
+                s.put_endpoint(a, e).await.unwrap();
+            }
+            "remove-endpoint" => assert!(s.remove_endpoint(a, &id).await.unwrap()),
+            "insert" => s.put_endpoint(a, e).await.unwrap(),
+            "delete" => change.remove_endpoints.push(id.clone()),
+            _ => unreachable!(),
+        }
+        s.hub_write(a, change).await.unwrap();
+        let kept = s.deliveries(a, &id, 0).await.unwrap();
+        if matches!(case, "reset" | "delete" | "retire") {
+            assert!(kept.is_empty(), "{case}");
+        } else {
+            assert_eq!(kept, mail[3..], "{case}");
+        }
+        let events = s.events(a, EventLog::Audit, 0).await.unwrap();
+        let drops = &events[before..];
+        assert_eq!(drops.len(), 1, "{case}");
+        assert_eq!(drops[0].kind, "objectives_mail_dropped");
+        assert_eq!(drops[0].endpoint.as_ref(), Some(&id));
+        let reason = if case == "adopt" {
+            "adoption"
+        } else {
+            "reclaim"
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&drops[0].detail).unwrap(),
+            serde_json::json!({"deliveries":3,"reason":reason}),
+            "{case}"
         );
     }
 }
@@ -1839,7 +2050,7 @@ async fn hub_suite(s: Arc<dyn RelayStore>) {
     s.hub_write(
         "hub",
         HubWrite {
-            machines: vec![machine],
+            machines: vec![machine.clone()],
             ..HubWrite::default()
         },
     )
@@ -1869,6 +2080,7 @@ async fn hub_suite(s: Arc<dyn RelayStore>) {
     adoption_suite(s.as_ref(), &endpoint).await;
     reclaim_suite(s.as_ref(), &endpoint).await;
     revocation_suite(s.as_ref(), &endpoint).await;
+    holder_suite(s.as_ref(), &endpoint, &machine).await;
     s.hub_write(
         "hub",
         HubWrite {
@@ -2972,6 +3184,17 @@ async fn topics_suite(s: Arc<dyn RelayStore>) {
     .unwrap();
     assert!(s.message(a, "x1").await.unwrap().is_some());
 
+    let client = Machine {
+        name: "host".into(),
+        token_id: "token".into(),
+        actor_id: "member".into(),
+        user_id: a.into(),
+        binding: Some("binding".into()),
+        kind: "client".into(),
+        created_at: 0,
+        last_seen: None,
+    };
+    s.put_machine(a, client.clone()).await.unwrap();
     let key = "topic_machine:host";
     let sub = |id: &str| TopicSub {
         endpoint: id.into(),
@@ -3068,17 +3291,6 @@ async fn topics_suite(s: Arc<dyn RelayStore>) {
         serde_json::json!({"machine":"host","deliveries":2,"subscriptions":1})
     );
 
-    let client = Machine {
-        name: "host".into(),
-        token_id: "token".into(),
-        actor_id: "member".into(),
-        user_id: a.into(),
-        binding: Some("binding".into()),
-        kind: "client".into(),
-        created_at: 0,
-        last_seen: None,
-    };
-    s.put_machine(a, client.clone()).await.unwrap();
     let with_sub = || HubWrite {
         topic_subs: vec![("t1".into(), "s1".into(), Some(sub("s1")))],
         ..HubWrite::default()
