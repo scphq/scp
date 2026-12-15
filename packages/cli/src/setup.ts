@@ -1853,7 +1853,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       for (const line of rest) deps.out(`      ${line}`)
     }
     const target = plan.hooks.get(harness)
-    if (!options.write && harness === "codex" && target) deps.checkCodex?.(found.get(harness)!, target, !!plan.codexReview)
+    if (!options.write && harness === "codex" && target && which("codex")) deps.checkCodex?.(found.get(harness)!, target, !!plan.codexReview)
     if (options.undo && !mine.length) out("  nothing setup added")
   }
   unresolved += plan.problems
@@ -1954,7 +1954,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
         } else inPlace = desiredHooks(target.kind, target.file, target.blockStop, target.launch) === undefined
       } catch {}
       check(inPlace, `${harness} hooks: ${inPlace ? "in place" : needsReview ? "needs review" : "missing"} in ${target.file}`)
-      if (harness === "codex") deps.checkCodex?.(cli, target, !!plan.codexReview)
+      if (harness === "codex" && which("codex")) deps.checkCodex?.(cli, target, !!plan.codexReview)
       if (harness === "claude" && inPlace) cacheClaudeVersion(cli, env, runNeutral)
       if (target.kind === "muse" && inPlace) {
         const plugin = verifyMusePlugin(cli, pluginDir(target.file), runNeutral, readFileSync(resolved(target.file), "utf8"))

@@ -806,7 +806,8 @@ pub fn hooks(call: &Call) -> Done {
     let cwd = safe_cwd();
     let review_shown = apply_hooks(&options, call.env, &cwd, now_s(), &mut |line| out(&line))?;
     if options.harness.as_deref() == Some("codex") && options.scope.as_deref() == Some("user") {
-        for line in super::codex_trust::installed_lines(call.env, &cwd, false, review_shown) {
+        let cached = !options.write;
+        for line in super::codex_trust::installed_lines(call.env, &cwd, cached, review_shown) {
             if options.write {
                 out(&line);
             } else {

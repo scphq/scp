@@ -448,7 +448,14 @@ fn codex_trust_matches_on_write_plan_and_no_op_write() {
             write: case["mode"] != "plan",
             ..SetupOptions::default()
         };
+        let calls = || std::fs::read_to_string(root.join("calls")).unwrap_or_default();
+        let before = calls();
         setup_command(&env, home, now_s, "codex trust", case, options);
+        if case["mode"] == "plan" {
+            assert_eq!(calls(), before);
+        } else {
+            assert_eq!(calls(), format!("{before}mcp list\napp-server\n"));
+        }
     }
     std::fs::remove_dir_all(root).unwrap();
 }

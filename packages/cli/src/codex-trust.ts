@@ -1,15 +1,16 @@
 import { spawn } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { privateDir, relayDir } from "@scp-dev/broker"
+import { privateDir, readOwnedFile, relayDir } from "@scp-dev/broker"
 import { CLI_NAME } from "@scp-dev/core"
 import { parse, stringify } from "smol-toml"
 import { CODEX_ACTION } from "./codex-hooks"
 import { ours } from "./hooks"
 import { hooksTarget } from "./install"
 import { launcher } from "./launcher"
-import { detectHarnesses, launcherPrefixes, relaySetup, type SetupDeps, type SetupOptions, whichOnPath } from "./setup"
+import { launcherPrefixes, relaySetup, type SetupDeps, type SetupOptions, whichOnPath } from "./setup"
 
 type Json = Record<string, unknown>
 type Options = {
@@ -17,12 +18,13 @@ type Options = {
   file: string
   bin: string | undefined
   prefixes?: string[]
+  now?: Date | undefined
   cached?: boolean
 }
 type Installed = { event: string; suffix: string; command: string }
 const statuses = ["trusted", "modified", "untrusted", "managed"] as const
 type Hook = { event: string; key: string; status: (typeof statuses)[number] | "disabled"; currentHash?: string }
-type Trust = { hooks: Hook[]; disabled: boolean } | { reason: string; disabled: boolean }
+type Trust = { hooks: Hook[]; disabled: boolean; age?: number } | { reason: string; disabled: boolean }
 
 const object = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value)
 const malformed = "malformed hooks/list reply"
@@ -74,7 +76,9 @@ function scratchConfig(config: Json, file: string, scratch: string): string {
   return stringify({ hooks: { state: entries } })
 }
 
-async function list(bin: string, cwd: string, env: NodeJS.ProcessEnv, deadline: number): Promise<Json> {
+type InventoryReply = { reply: Json; version: string | undefined }
+
+async function list(bin: string, cwd: string, env: NodeJS.ProcessEnv, deadline: number): Promise<InventoryReply> {
   const child = spawn(bin, ["app-server"], { env, cwd, detached: true, stdio: ["pipe", "pipe", "ignore"] })
   let closed = false
   const exited = new Promise<void>((done) =>
@@ -85,7 +89,7 @@ async function list(bin: string, cwd: string, env: NodeJS.ProcessEnv, deadline: 
   )
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    return await new Promise<Json>((done, reject) => {
+    return await new Promise<InventoryReply>((done, reject) => {
       const fail = (reason: string) => reject(new ProbeError(reason))
       timer = setTimeout(() => fail("timed out after 5 s"), Math.max(0, deadline - Date.now()))
       child.once("error", () => fail("could not start codex"))
@@ -93,6 +97,7 @@ async function list(bin: string, cwd: string, env: NodeJS.ProcessEnv, deadline: 
       child.stdin.on("error", () => fail("Codex closed its input"))
       child.stdout.on("error", () => fail("could not read the Codex reply"))
       let id = 1
+      let version: string | undefined
       let buffer = ""
       let bytes = 0
       const send = (payload: Json) => child.stdin.write(`${JSON.stringify(payload)}\n`)
@@ -114,7 +119,8 @@ async function list(bin: string, cwd: string, env: NodeJS.ProcessEnv, deadline: 
           if (reply.id !== id) return fail(malformed)
           if (reply.error) return fail(id === 1 ? "Codex initialization failed" : "hooks/list failed or is unsupported")
           if (!object(reply.result)) return fail(malformed)
-          if (id === 2) return done(reply.result)
+          if (id === 2) return done({ reply: reply.result, version })
+          if (typeof reply.result.userAgent === "string") version = /^[^/ ]+\/([^ ]+)/.exec(reply.result.userAgent)?.[1]
           id = 2
           send({ method: "initialized" })
           send({ id, method: "hooks/list", params: { cwds: [cwd] } })
@@ -160,31 +166,50 @@ function inventory(reply: Json, cwd: string, scratch: string, file: string, expe
   })
 }
 
-function stamp(path: string) {
-  const stat = statSync(path, { throwIfNoEntry: false })
-  return stat && [stat.size, stat.mtimeMs]
+const sha256 = (data: Buffer | string) => createHash("sha256").update(data).digest("hex")
+const release = /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?$/
+
+function binaryStamp(binary: string) {
+  const stat = statSync(binary, { bigint: true })
+  return [String(stat.size), String(stat.mtimeNs)]
 }
 
-function cachedHooks(path: string, key: string, file: string, expected: Installed[]): Hook[] | undefined {
-  try {
-    const saved = JSON.parse(readFileSync(path, "utf8"))
-    if (saved.key !== key || !Array.isArray(saved.hooks) || saved.hooks.length !== expected.length) return
-    if (
-      expected.every(({ event, suffix }, i) => {
-        const hook = saved.hooks[i]
-        return hook.event === event && hook.key === file + suffix && [...statuses, "disabled"].includes(hook.status)
-      })
-    )
-      return saved.hooks
-  } catch {}
+function readCache(path: string, now: number) {
+  const saved: unknown = JSON.parse(readOwnedFile(path))
+  if (
+    !object(saved) ||
+    typeof saved.key !== "string" ||
+    !Array.isArray(saved.hooks) ||
+    typeof saved.version !== "string" ||
+    !release.test(saved.version) ||
+    typeof saved.disabled !== "boolean" ||
+    typeof saved.checkedAt !== "number" ||
+    !Number.isSafeInteger(saved.checkedAt) ||
+    saved.checkedAt < 0 ||
+    saved.checkedAt > now
+  )
+    throw new ProbeError("invalid cache")
+  return { saved, version: saved.version, disabled: saved.disabled, age: Math.floor((now - saved.checkedAt) / 60) }
 }
 
-function saveCache(cache: string, key: string, hooks: Hook[]) {
+function cachedHooks(saved: Json, file: string, expected: Installed[]): Hook[] | undefined {
+  const hooks = saved.hooks
+  if (!Array.isArray(hooks) || hooks.length !== expected.length) return
+  if (
+    expected.every(({ event, suffix }, i) => {
+      const hook = hooks[i]
+      return hook?.event === event && hook.key === file + suffix && [...statuses, "disabled"].includes(hook.status)
+    })
+  )
+    return hooks
+}
+
+function saveCache(cache: string, key: string, version: string, checkedAt: number, disabled: boolean, hooks: Hook[]) {
   const temp = `${cache}.${process.pid}.tmp`
   try {
     privateDir(dirname(cache))
     const summary = hooks.map(({ event, key, status }) => ({ event, key, status }))
-    writeFileSync(temp, JSON.stringify({ key, hooks: summary }), { mode: 0o600, flag: "wx" })
+    writeFileSync(temp, JSON.stringify({ key, version, checkedAt, disabled, hooks: summary }), { mode: 0o600, flag: "wx" })
     try {
       renameSync(temp, cache)
     } finally {
@@ -193,37 +218,44 @@ function saveCache(cache: string, key: string, hooks: Hook[]) {
   } catch {}
 }
 
-export async function codexHookTrust({ env, file, bin, prefixes = [], cached }: Options): Promise<Trust> {
+export async function codexHookTrust({ env, file, bin, prefixes = [], cached, now }: Options): Promise<Trust> {
   const deadline = Date.now() + 5000
+  const seconds = () => Math.floor((now?.getTime() ?? Date.now()) / 1000)
   let disabled = false
   try {
-    const hooksStamp = stamp(file)
-    if (!hooksStamp) return { hooks: [], disabled }
+    if (!statSync(file, { throwIfNoEntry: false })) return { hooks: [], disabled }
     const contents = readFileSync(file)
     const expected = installed(contents.toString("utf8"), prefixes)
     if (!expected.length) return { hooks: [], disabled }
-    if (!bin || !stamp(bin)) throw new ProbeError("codex not found")
+    if (!bin || !statSync(bin, { throwIfNoEntry: false })) throw new ProbeError("codex not found")
     file = resolve(file)
     if (realpathSync(file) !== file) throw new ProbeError("ambiguous hooks.json path")
+    const binary = realpathSync(bin)
+    const path = resolve(relayDir(env), "codex-trust.json")
+    const cache = !path.startsWith(`${dirname(file)}/`)
+    if (cached && !cache) throw new ProbeError("invalid cache")
+    const entry = cached ? readCache(path, seconds()) : undefined
     const configPath = join(dirname(file), "config.toml")
-    const configStamp = stamp(configPath)
+    let bytes: Buffer | undefined
     let config: Json
     try {
-      config = configStamp ? parse(readFileSync(configPath, "utf8")) : {}
+      if (statSync(configPath, { throwIfNoEntry: false })) bytes = readFileSync(configPath)
+      config = !cached && bytes ? parse(bytes.toString("utf8")) : {}
     } catch {
       throw new ProbeError("could not parse config.toml")
     }
-    disabled = object(config.features) && config.features.hooks === false
-    const binary = realpathSync(bin)
-    const key = JSON.stringify([file, hooksStamp, configStamp, binary, stamp(binary)])
-    const path = resolve(relayDir(env), "codex-trust.json")
-    const cache = cached && !path.startsWith(`${dirname(file)}/`) ? path : undefined
-    if (cache) {
-      const hooks = cachedHooks(cache, key, file, expected)
-      if (hooks) return { hooks, disabled }
+    const stamp = binaryStamp(binary)
+    const key = (version: string) => sha256(JSON.stringify([file, sha256(contents), bytes && sha256(bytes), binary, ...stamp, version]))
+    if (entry) {
+      const { saved, version, disabled, age } = entry
+      const hooks = cachedHooks(saved, file, expected)
+      if (!hooks || saved.key !== key(version)) throw new ProbeError("invalid cache")
+      return { hooks, disabled, age }
     }
+    disabled = object(config.features) && config.features.hooks === false
     const root = mkdtempSync(join(tmpdir(), "scp-codex-trust-"))
     let hooks: Hook[]
+    let version: string | undefined
     try {
       const home = realpathSync(root)
       const cwd = join(home, "work")
@@ -238,12 +270,17 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached }: 
       const scratch = join(dirs.CODEX_HOME, "hooks.json")
       writeFileSync(scratch, contents)
       writeFileSync(join(dirs.CODEX_HOME, "config.toml"), scratchConfig(config, file, scratch))
-      const reply = await list(binary, cwd, { PATH: env.PATH ?? "", HOME: home, ...dirs }, deadline)
-      hooks = inventory(reply, cwd, scratch, file, expected)
+      const result = await list(binary, cwd, { PATH: env.PATH ?? "", HOME: home, ...dirs }, deadline)
+      version = result.version
+      hooks = inventory(result.reply, cwd, scratch, file, expected)
     } finally {
       rmSync(root, { recursive: true, force: true, maxRetries: 2 })
     }
-    if (cache) saveCache(cache, key, hooks)
+    if (cache && version && release.test(version)) {
+      try {
+        if (binaryStamp(binary).every((part, i) => part === stamp[i])) saveCache(path, key(version), version, seconds(), disabled, hooks)
+      } catch {}
+    }
     return { hooks, disabled }
   } catch (error) {
     return { reason: error instanceof ProbeError ? error.message : "could not check hooks.json", disabled }
@@ -253,9 +290,19 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached }: 
 export async function codexTrustLines(options: Options, reviewShown = false): Promise<string[]> {
   const result = await codexHookTrust(options)
   const lines: string[] = []
+  if (options.cached) {
+    if ("reason" in result)
+      return [
+        `Codex hook trust not checked. \`${CLI_NAME} hooks install --harness codex --scope user --write\` installs or updates SCP's Codex hooks, then checks trust.`,
+      ]
+    if (!result.hooks.length) return ["SCP's Codex hooks are not installed."]
+    const age = result.age ? `${result.age} min` : "less than a minute"
+    const trusted = result.hooks.every(({ status }) => status === "trusted" || status === "managed")
+    lines.push(`Codex hook trust (cached ${age} ago).${trusted ? ` All ${CLI_NAME} hooks are trusted or managed.` : ""}`)
+  }
   if (result.disabled) lines.push("! Codex hooks are disabled by features.hooks = false in config.toml.")
   if ("reason" in result) {
-    if (!options.cached) lines.push(`Cannot tell whether Codex trusts the ${CLI_NAME} hooks (${result.reason}).`)
+    lines.push(`Cannot tell whether Codex trusts the ${CLI_NAME} hooks (${result.reason}).`)
     return lines
   }
   const events = (...states: Hook["status"][]) => [...new Set(result.hooks.filter((hook) => states.includes(hook.status)).map((hook) => hook.event))].join(", ")
@@ -278,7 +325,7 @@ export async function setupWithTrust(options: SetupOptions, deps: SetupDeps): Pr
     out: (line) => (check ? following.push(line) : deps.out(line)),
     checkCodex(bin, target, review) {
       reviewShown = review
-      check = { env: deps.env, file: target.file, bin, prefixes: launcherPrefixes(target.launch) }
+      check = { env: deps.env, file: target.file, bin, prefixes: launcherPrefixes(target.launch), cached: !options.write || !!options.fromUp, now: deps.now }
     },
   })
   if (check) for (const line of await codexTrustLines(check, reviewShown)) deps.out(line)
@@ -286,13 +333,12 @@ export async function setupWithTrust(options: SetupOptions, deps: SetupDeps): Pr
   return code
 }
 
-export async function installedCodexTrust(env: NodeJS.ProcessEnv, cwd: string, cached: boolean, reviewShown = false): Promise<string[]> {
+export async function installedCodexTrust(env: NodeJS.ProcessEnv, cwd: string, cached: boolean, reviewShown = false, now?: Date): Promise<string[]> {
   const file = hooksTarget("codex", "user", env, cwd)
-  if (!existsSync(file)) return []
   const which = (name: string) => whichOnPath(name, env)
-  const bin = detectHarnesses(env, which).get("codex")
+  const bin = which("codex")
   if (!bin) return []
   const swarm = which(CLI_NAME)
   const prefixes = swarm ? launcherPrefixes({ launcher: launcher(swarm, env, which).argv }) : []
-  return codexTrustLines({ env, file, bin, cached, prefixes }, reviewShown)
+  return codexTrustLines({ env, file, bin, cached, prefixes, now }, reviewShown)
 }

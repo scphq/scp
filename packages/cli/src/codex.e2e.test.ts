@@ -121,13 +121,15 @@ test.skipIf(skip || (!binaryError && !offline && !requireOffline))(
     if (!offline) throw new Error("The Codex test requires unshare -rn true to succeed")
     const root = realpathSync(mkdtempSync(join(tmpdir(), "scp-offline-")))
     cleanups.push(() => rmSync(root, { recursive: true, force: true }))
-    const file = join(root, "hooks.json")
+    const home = join(root, ".codex")
+    mkdirSync(home)
+    const file = join(home, "hooks.json")
     writeFileSync(file, JSON.stringify({ hooks: hookEntries("codex") }))
     symlinkSync(bin, join(root, "codex"))
     const isolated = (...args: string[]) => {
       const result = spawnSync(offline[0]!, [...offline.slice(1), ...args], {
         cwd: root,
-        env: { PATH: `${root}:${process.env.PATH}`, HOME: root, CODEX_HOME: root },
+        env: { PATH: `${root}:${process.env.PATH}`, HOME: root, CODEX_HOME: home, SCP_DIR: join(root, "state"), SCP_NATIVE: "0" },
         encoding: "utf8",
         timeout: 7000,
       })
@@ -145,17 +147,26 @@ console.log(JSON.stringify(await codexHookTrust({ env: process.env, bin: ${JSON.
     expect(hooks.map((hook) => hook.status)).toEqual(Array(6).fill("untrusted"))
     const [first, second] = hooks
     writeFileSync(
-      join(root, "config.toml"),
+      join(home, "config.toml"),
       `[hooks.state.${JSON.stringify(first!.key)}]\ntrusted_hash = ${JSON.stringify(first!.currentHash)}\n` +
         `[hooks.state.${JSON.stringify(second!.key)}]\ntrusted_hash = "old"\n`,
     )
-    expect(probe().map((hook) => hook.status)).toEqual(["trusted", "modified", "untrusted", "untrusted", "untrusted", "untrusted"])
-    if (nativeCli) {
-      const output = isolated(swarmBinary!, "hooks", "install", "--harness", "codex", "--scope", "user", "--print")
-      expect(output).toContain(
-        `# ! Codex is skipping the swarm hooks for UserPromptSubmit, PostToolUse, Stop, SubagentStop, SessionEnd in ${file}: they are not trusted.`,
-      )
+    const install = (flag: string, native = nativeCli) => {
+      const command = native ? [swarmBinary!] : [process.execPath, "--no-env-file", cli]
+      return isolated(...command, "hooks", "install", "--harness", "codex", "--scope", "user", flag)
     }
+    const skipped = `! Codex is skipping the swarm hooks for UserPromptSubmit, PostToolUse, Stop, SubagentStop, SessionEnd in ${file}: they are not trusted.`
+    expect(install("--print")).toContain("# Codex hook trust not checked")
+    expect(install("--write")).toContain(skipped)
+    const cache = JSON.parse(readFileSync(join(root, "state", "codex-trust.json"), "utf8"))
+    if (codexVersion) expect(cache.version).toBe(codexVersion)
+    for (const native of nativeCli ? [true, false] : [false]) {
+      const printed = install("--print", native)
+      expect(printed).toContain("# Codex hook trust (cached less than a minute ago)")
+      expect(printed).toContain(`# ${skipped}`)
+    }
+    expect(probe().map((hook) => hook.status)).toEqual(["trusted", "modified", "untrusted", "untrusted", "untrusted", "untrusted"])
+    if (nativeCli) expect(install("--print")).toContain(`# ${skipped}`)
   },
   30_000,
 )

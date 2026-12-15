@@ -217,6 +217,9 @@ fn codex_trust_is_on_user_install_stdout_and_status_stderr() {
         result
     };
     let user = ["hooks", "install", "--harness", "codex", "--scope", "user"];
+    let absent = run(&user);
+    assert!(text(&absent.stdout).contains("# SCP's Codex hooks are not installed."));
+    assert!(!root.join("calls").exists());
     let install = run(&[&user[..], &["--write"]].concat());
     assert!(install.stderr.is_empty());
     let stdout = text(&install.stdout);
@@ -231,6 +234,7 @@ fn codex_trust_is_on_user_install_stdout_and_status_stderr() {
     );
     let printed = run(&[&user[..], &["--print"]].concat());
     let notes = text(&printed.stdout);
+    assert!(notes.contains("\n# Codex hook trust (cached less than a minute ago)."));
     assert!(notes.contains("\n# ! Codex has disabled"));
     assert!(notes.contains("\n# ! Codex is skipping"));
     assert!(notes.contains("\n# Run `codex` interactively"));
@@ -241,7 +245,8 @@ fn codex_trust_is_on_user_install_stdout_and_status_stderr() {
     assert_eq!(notes.matches("Run `codex` interactively").count(), 1);
     let project = run(&["hooks", "install", "--harness", "codex", "--print"]);
     assert!(!text(&project.stdout).contains("! Codex"));
-    assert!(!root.join("r/codex-trust.json").exists());
+    let cache = root.join("r/codex-trust.json");
+    let saved = fs::read(&cache).unwrap();
 
     fs::create_dir_all(root.join("r")).unwrap();
     fs::set_permissions(root.join("r"), fs::Permissions::from_mode(0o700)).unwrap();
@@ -269,19 +274,40 @@ fn codex_trust_is_on_user_install_stdout_and_status_stderr() {
     });
     let receipt = run(&["status", "msg_1", "--json"]);
     assert!(receipt.stderr.is_empty());
-    assert!(!root.join("r/codex-trust.json").exists());
-    for _ in 0..2 {
+    assert_eq!(fs::read(&cache).unwrap(), saved);
+    for corrupt in [false, true] {
+        if corrupt {
+            fs::write(&cache, "{").unwrap();
+        }
         let status = run(&["status", "--all", "--json"]);
         let snapshot: Value = serde_json::from_slice(&status.stdout).unwrap();
         assert_eq!(
             snapshot,
             json!({"endpoints":[],"mcp":{"mode":"all","mounts":[]}})
         );
-        assert_eq!(text(&status.stderr), format!("{warning}Run {action}\n"));
+        if corrupt {
+            assert!(text(&status.stderr).starts_with("Codex hook trust not checked."));
+            assert_eq!(fs::read_to_string(&cache).unwrap(), "{");
+        } else {
+            assert_eq!(
+                text(&status.stderr),
+                format!(
+                    "Codex hook trust (cached less than a minute ago).\n{warning}Run {action}\n"
+                )
+            );
+        }
     }
     server.join().unwrap();
-    let starts = fs::read_to_string(root.join("starts")).unwrap();
-    assert_eq!(starts.lines().count(), 4);
+    assert_eq!(
+        fs::read_to_string(root.join("calls")).unwrap(),
+        "app-server\n"
+    );
+    let again = run(&[&user[..], &["--write"]].concat());
+    assert!(text(&again.stdout).contains("already has the swarm hooks"));
+    assert_eq!(
+        fs::read_to_string(root.join("calls")).unwrap(),
+        "app-server\napp-server\n"
+    );
 }
 
 #[test]

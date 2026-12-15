@@ -162,7 +162,7 @@ fn set_join_mode(env: &Env, mode: &str) -> Result<(), Fail> {
     write_private_json(&path, &config)
 }
 
-fn now_s() -> i64 {
+pub(super) fn now_s() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -551,7 +551,7 @@ pub fn relay_setup_with_output(
             && *harness == "codex"
             && let Some(target) = plan.hooks.get(harness)
         {
-            super::codex_trust::setup(&env, &found[harness], target, plan.codex_review, print);
+            super::codex_trust::setup(&env, target, true, plan.codex_review, now, print);
         }
         if options.undo && mine.is_empty() {
             out("  nothing setup added");
@@ -720,7 +720,14 @@ pub fn relay_setup_with_output(
                 &format!("{harness} hooks: {status} in {}", target.file),
             );
             if *harness == "codex" {
-                super::codex_trust::setup(&env, cli, target, plan.codex_review, print);
+                super::codex_trust::setup(
+                    &env,
+                    target,
+                    options.from_up,
+                    plan.codex_review,
+                    now,
+                    print,
+                );
             }
             if *harness == "claude" && in_place {
                 cache_claude_version(cli, &env, &run_neutral);

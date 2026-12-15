@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 root=${0%/*}
+printf '%s\n' "$*" >> "$root/calls"
 if [ "$1" = mcp ]; then
     echo "scp: $root/swarm mcp --harness codex"
     exit
@@ -24,7 +25,7 @@ case "$mode" in
     init) echo '{"id":1,"error":{"code":-1}}'; exit ;;
 esac
 echo '{"method":"notification"}'
-echo '{"id":1,"result":{}}'
+echo '{"id":1,"result":{"userAgent":"swarm/0.177.1 (test)"}}'
 request
 request
 case "$mode" in
