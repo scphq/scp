@@ -43,17 +43,25 @@ function present(row: Listed["endpoints"][number] | undefined): boolean {
   return !!row && row.presence !== "offline"
 }
 
-/** a free loopback port below the ephemeral ranges, so no outgoing connection takes it before the broker binds it */
+const picked = new Set<number>()
+
+/** Stay below the ephemeral ranges so outgoing connections do not take a port before its broker binds it. */
 async function freePort(): Promise<number> {
-  for (;;) {
-    const port = 20_000 + Math.floor(Math.random() * 12_000)
-    const free = await new Promise<boolean>((resolve) => {
+  const start = Math.floor(Math.random() * 12_000)
+  for (let i = 0; i < 12_000; i++) {
+    const port = 20_000 + ((start + i) % 12_000)
+    if (picked.has(port)) continue
+    const free = await new Promise<boolean>((resolve, reject) => {
       const server = createServer()
-      server.once("error", () => resolve(false))
+      server.once("error", (error: NodeJS.ErrnoException) => (error.code === "EADDRINUSE" ? resolve(false) : reject(error)))
       server.listen(port, "127.0.0.1", () => server.close(() => resolve(true)))
     })
-    if (free) return port
+    if (free) {
+      picked.add(port)
+      return port
+    }
   }
+  throw new Error("no free mesh port in 20000-31999")
 }
 
 function tcpSocketCount(pid: number): number {
@@ -192,6 +200,23 @@ class Machine {
     await this.ok(["daemon", "restart"])
   }
 
+  /** A failed listener still permits outbound links, and a dial can overwrite the bind error in live status. */
+  async tryStartMesh(): Promise<boolean> {
+    await this.start()
+    const deadline = Date.now() + 10_000
+    for (;;) {
+      const listen = (await this.live())?.mesh?.listen
+      if (listen === this.addr) return true
+      const log = readFileSync(join(this.dir, "broker.log"), "utf8")
+      const busy =
+        log.includes(`mesh: Failed to start server. Is port ${this.port} in use?`) ||
+        log.includes(`mesh: listen EADDRINUSE: address already in use ${this.addr}`)
+      if (busy) return false
+      if (Date.now() >= deadline) throw new Error(`${this.name} expected mesh listener ${this.addr}, got ${listen}\n${log}`)
+      await Bun.sleep(50)
+    }
+  }
+
   get pid(): number {
     const lock = join(this.dir, "broker.lock")
     return existsSync(lock) ? Number(readFileSync(lock, "utf8").split(":")[0]) : 0
@@ -207,8 +232,8 @@ class Machine {
 
 describe("mesh across real brokers", () => {
   const root = mkdtempSync(join(tmpdir(), "mesh-e2e-"))
-  const a = new Machine(root, "laptop")
-  const b = new Machine(root, "vm")
+  let a: Machine
+  let b: Machine
   const c = new Machine(root, "other")
   const harness = join(root, "harness.ts")
   const runners = join(root, "runners.json")
@@ -216,14 +241,13 @@ describe("mesh across real brokers", () => {
 
   beforeAll(async () => {
     writeFileSync(harness, `console.log("result from " + process.env.SCP_NAME + " under " + process.env.SCP_UNDER)\n`)
-    writeFileSync(runners, JSON.stringify({ vm: { command: [process.execPath, "--no-env-file", RUNNER, "--dir", b.dir, "--machine", "vm"], timeout_s: 60 } }))
   })
 
   afterAll(async () => {
     try {
       for (const machine of [a, b, c]) {
         try {
-          await machine.stop()
+          await machine?.stop()
         } catch (error) {
           console.error(error)
         }
@@ -233,7 +257,7 @@ describe("mesh across real brokers", () => {
     }
   })
 
-  test("setup: init, copy the account key, add peers; a broker started before its peer links once the peer is up", async () => {
+  async function startPair() {
     b.port = await freePort()
     const out = await a.init(["--account", "team"])
     expect(out).toContain("machine: laptop")
@@ -244,12 +268,27 @@ describe("mesh across real brokers", () => {
     const accountB = JSON.parse(readFileSync(join(b.dir, "mesh", "account.key"), "utf8")) as { public: string }
     expect(accountB.public).toBe(accountA.public)
 
-    await a.start()
+    if (!(await a.tryStartMesh())) return false
     const waiting = await until(async () => (await a.live())?.mesh?.peers.find((peer) => peer.addr === b.addr && peer.last_error), "a dial failure")
     expect(waiting.connected).toBe(false)
-    await b.start()
+    if (!(await b.tryStartMesh())) return false
     await until(() => a.linkedTo("vm"), "laptop linked to vm")
     await until(() => b.linkedTo("laptop"), "vm linked to laptop")
+    return true
+  }
+
+  test("setup: init, copy the account key, add peers; a broker started before its peer links once the peer is up", async () => {
+    const attempts: string[] = []
+    while (attempts.length < 5) {
+      const dir = join(root, String(attempts.length))
+      a = new Machine(dir, "laptop")
+      b = new Machine(dir, "vm")
+      if (await startPair()) return
+      attempts.push(`laptop ${a.port}, vm ${b.port}`)
+      await a.stop()
+      await b.stop()
+    }
+    throw new Error(`mesh address in use after ${attempts.length} attempts: ${attempts.join("; ")}`)
   })
 
   test("send, receive and reply threads cross machines, with presence mirrored both ways", async () => {
@@ -330,6 +369,7 @@ describe("mesh across real brokers", () => {
   })
 
   test("spawn --via starts the worker on the other machine through a runner and the handback crosses back", async () => {
+    writeFileSync(runners, JSON.stringify({ vm: { command: [process.execPath, "--no-env-file", RUNNER, "--dir", b.dir, "--machine", "vm"], timeout_s: 60 } }))
     const spawned = await a.swarm(["spawn", "--as", "lead", "--via", "vm", "--name", "w2", "--", process.execPath, "--no-env-file", harness], {
       env: { SCP_RUNNERS_FILE: runners },
     })
