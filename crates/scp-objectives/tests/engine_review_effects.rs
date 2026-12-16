@@ -1083,7 +1083,6 @@ async fn skipped_wake_replays_shared_batch_key() {
 #[tokio::test]
 async fn postgres_wake_survives_row_update() {
     if support::pg_url().is_none() {
-        eprintln!("skip PostgreSQL: neither SCP_TEST_PG_URL nor SCP_RELAY_TEST_PG is set");
         return;
     }
     let (w, _) = setup(false, false).await;

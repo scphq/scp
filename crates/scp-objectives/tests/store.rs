@@ -1432,7 +1432,7 @@ async fn sqlite_cancelled_recovery_leaves_nothing_open() {
 /// Options for a fresh schema in `SCP_TEST_PG_URL` or `SCP_RELAY_TEST_PG`, if configured.
 async fn pg_options(name: &str) -> Option<PgConnectOptions> {
     let Some(url) = support::pg_url() else {
-        eprintln!("skip PostgreSQL: neither SCP_TEST_PG_URL nor SCP_RELAY_TEST_PG is set");
+        eprintln!("skip PostgreSQL: SCP_TEST_PG_URL is unset");
         return None;
     };
     let admin = PgPoolOptions::new()

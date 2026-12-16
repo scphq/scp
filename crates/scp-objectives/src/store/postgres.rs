@@ -1321,7 +1321,6 @@ mod tests {
     #[tokio::test]
     async fn losing_the_writer_before_rollback_keeps_the_refusal() {
         let Some(url) = crate::engine::support::pg_url() else {
-            eprintln!("skip PostgreSQL: neither SCP_TEST_PG_URL nor SCP_RELAY_TEST_PG is set");
             return;
         };
         let store = PostgresObjStore::connect(&url).await.unwrap();

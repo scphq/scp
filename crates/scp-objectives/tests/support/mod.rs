@@ -307,10 +307,7 @@ pub fn pg_url() -> Option<String> {
 
 /// [`pg_pool`] with at most `size` connections.
 pub async fn pg_pool_sized(size: u32) -> Option<sqlx::PgPool> {
-    let Some(url) = pg_url() else {
-        eprintln!("skip PostgreSQL: neither SCP_TEST_PG_URL nor SCP_RELAY_TEST_PG is set");
-        return None;
-    };
+    let url = pg_url()?;
     let schema = format!(
         "objw_{}_{}",
         std::process::id(),

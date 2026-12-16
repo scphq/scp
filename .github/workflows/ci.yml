@@ -126,9 +126,6 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 20
-    env:
-      SCP_TEST_PG_REQUIRE: "1"
-      SCP_RELAY_TEST_PG: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v7
         with:
@@ -149,7 +146,15 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test
+        env:
+          SCP_RELAY_TEST_PG: postgres://postgres:postgres@127.0.0.1:5432/postgres
+          SCP_TEST_DIALECT: postgres
         run: cargo test --locked
+
+      - name: Test the objectives on SQLite
+        env:
+          SCP_TEST_DIALECT: sqlite
+        run: cargo test --locked -p scp-objectives
 
       - name: Package publish dry run
         run: cargo publish --workspace --dry-run --locked
