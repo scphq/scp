@@ -1230,6 +1230,18 @@ impl Core {
         Ok(())
     }
 
+    pub(super) async fn obj_drop_ask_errors(&self, comment: &str) -> Result<(), RpcError> {
+        self.store
+            .all(
+                "DELETE FROM obj_host_jobs WHERE kind = 'obj_ask_sent'
+                 AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.comment') = ?
+                 AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.error') IS NOT NULL",
+                &[s(comment)],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Answers must wait for the first registration attempt as well as retries.
     pub(crate) async fn obj_ask_registering(&self, message: &str) -> Result<bool, RpcError> {
         self.obj_host_table().await?;

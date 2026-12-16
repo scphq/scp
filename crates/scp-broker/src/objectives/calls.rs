@@ -963,6 +963,17 @@ enum AskState {
 }
 
 impl<'a> ProviderAsk<'a> {
+    pub(crate) fn target(tag: &Value) -> Option<&str> {
+        tag["to"].as_str().filter(|to| !to.is_empty())
+    }
+
+    fn missing_target() -> RpcError {
+        RpcError::new(
+            ErrorCode::Unavailable,
+            "the provider omitted the ask target",
+        )
+    }
+
     fn new(external: &'a Arc<External>, tag: &'a Value, attempt: Option<Attempt>) -> Self {
         Self {
             external,
@@ -990,17 +1001,24 @@ impl<'a> ProviderAsk<'a> {
             tag["comment"].as_str().unwrap_or_default(),
             AskSent::Sent {
                 message: message.to_owned(),
-                to: tag["to"].as_str().map(str::to_owned),
+                to: Self::target(tag).map(str::to_owned),
             },
         )
     }
 
     pub(crate) async fn queue(&self, core: &Core, message: &str) -> Result<i64, RpcError> {
+        if self.release.is_none() {
+            Self::target(self.tag).ok_or_else(Self::missing_target)?;
+        }
         let payload = Self::payload(self.tag, message);
         let job = core.obj_job_add("obj_ask_sent", &payload, 0).await?;
         if let Some((row, by)) = self.release {
             let hold = text(row, "id").ok_or_else(RpcError::internal)?;
+            let comment = self.tag["comment"]
+                .as_str()
+                .ok_or_else(RpcError::internal)?;
             core.obj_atomic(async {
+                core.obj_drop_ask_errors(comment).await?;
                 core.resolve_hold(row, "released", Some(by)).await?;
                 core.obj_state(&format!("hold:{hold}"), Some("")).await?;
                 Ok(())
@@ -1236,7 +1254,7 @@ impl External {
         if method != "obj_ask" || result.get("duplicate").is_some_and(truthy) {
             return None;
         }
-        let to = result["send"]["to"].as_str()?;
+        let to = ProviderAsk::target(&result["send"])?;
         Some(self.attempts.begin("obj_ask_sent", json!({"to": to})))
     }
 }
@@ -1354,6 +1372,9 @@ async fn send(
             Sink::Local => None,
         };
         let sent = match &address {
+            _ if provider.is_some() && ProviderAsk::target(&spec).is_none() => {
+                Err(ProviderAsk::missing_target())
+            }
             None => Err(RpcError::new(
                 ErrorCode::NotFound,
                 "the item's agent is gone",
@@ -2044,18 +2065,18 @@ impl Core {
             self.obj_flush().await;
             return Ok(());
         }
-        let comment = ask["comment"].as_str().unwrap_or_default();
-        let outcome = AskSent::Sent {
-            message: id.to_owned(),
-            to: ask["to"].as_str().map(str::to_owned),
-        };
         match self.obj.external.clone() {
             Some(external) => {
                 external
-                    .job_held(self, "obj_ask_sent", ask_sent_payload(comment, outcome))
+                    .job_held(self, "obj_ask_sent", ProviderAsk::payload(ask, id))
                     .await?;
             }
             None => {
+                let comment = ask["comment"].as_str().unwrap_or_default();
+                let outcome = AskSent::Sent {
+                    message: id.to_owned(),
+                    to: ask["to"].as_str().map(str::to_owned),
+                };
                 self.lend(self.obj.engine.for_host().ask_sent(comment, outcome))
                     .await
                     .map_err(rpc)?;

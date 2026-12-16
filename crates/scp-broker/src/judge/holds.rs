@@ -297,7 +297,10 @@ impl Core {
         let external = self.obj.external.clone();
         let kept = if origin["objectives"] != true {
             None
-        } else if external.is_some() && origin["obj"]["comment"].is_string() {
+        } else if external.is_some()
+            && origin["obj"]["comment"].is_string()
+            && ProviderAsk::target(&origin["obj"]).is_some()
+        {
             Some(origin["obj"].clone())
         } else {
             Some(self.obj_held(id).await?)
