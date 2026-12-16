@@ -283,7 +283,13 @@ export function startBridge(options: BridgeOptions): Bridge {
   const injectBackoffMs = options.injectBackoffMs ?? 1000
   const replyTimeoutMs = options.replyTimeoutMs ?? 15_000
   const Socket = options.webSocket ?? (WebSocket as unknown as WebSocketWithHeaders)
-  const log = hooks.log ?? ((line: string) => console.error(line))
+  const writeLog = hooks.log ?? console.error
+  const log = (message: string) => {
+    const at = new Date().toISOString()
+    const lines = message.split(/\r?\n/)
+    if (lines.at(-1) === "") lines.pop()
+    for (const line of lines) writeLog(`${at} ${line}`)
+  }
 
   let token = options.token
   let ws: WebSocket | null = null

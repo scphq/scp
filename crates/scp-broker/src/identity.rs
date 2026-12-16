@@ -32,7 +32,9 @@ impl Core {
         if let Err(error) =
             write_session_marker(&self.paths.dir.to_string_lossy(), session, &marker)
         {
-            eprintln!("relay broker: the session marker was not written: {error}");
+            crate::core::log(&format!(
+                "relay broker: the session marker was not written: {error}"
+            ));
         }
     }
 

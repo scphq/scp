@@ -133,6 +133,8 @@ pub struct Waiters {
 
 #[derive(Default)]
 pub struct State {
+    pub(crate) hooks: Arc<crate::hooks::HookStats>,
+    pub(crate) holder: Arc<crate::core::Holder>,
     pub connections: HashMap<ConnectionId, Connection>,
     /// Skip repeat literal checks only for spellings this broker already verified.
     pub(crate) checked_starts: HashMap<String, String>,

@@ -1658,6 +1658,23 @@ describe("bridge", () => {
     expect(a.bridge!.status().connected).toBe(false)
   })
 
+  test("the bridge timestamps each error line and skips the final line terminator", async () => {
+    const fake = hubServer()
+    const logs: string[] = []
+    const broker = await machine(fake, "a", {
+      logs,
+      credentials: async () => {
+        throw new Error("first\r\n\nlast\n")
+      },
+    })
+    fake.drop(broker.bridge!.status().account!, "a")
+    await waitFor(() => logs.some((line) => line.endsWith(" last")), "multiline error")
+    const start = logs.findIndex((line) => line.endsWith(" first"))
+    const at = logs[start]!.split(" ")[0]
+    expect(logs.slice(start, start + 3)).toEqual([`${at} relay bridge: the credential could not be read again: first`, `${at} `, `${at} last`])
+    expect(logs[start + 3]).not.toBe(`${at} `)
+  })
+
   test("a bridge replaced with 4000 stays down until bridge_relink, which reads the credential again and links it", async () => {
     const fake = hubServer()
     let reads = 0

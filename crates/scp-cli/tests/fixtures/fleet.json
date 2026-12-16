@@ -1260,6 +1260,80 @@
       "snapshot": {
         "endpoints": [
           {
+            "id": "ep_local/z",
+            "address": "local/z",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null,
+            "hook_note": "no_hook_reported"
+          },
+          {
+            "id": "ep_local/a",
+            "address": "local/a",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "idle",
+            "status": {
+              "state": "waiting",
+              "note": "review"
+            },
+            "parent": null,
+            "wake": null,
+            "hook_note": "no_hook_reported"
+          },
+          {
+            "id": "ep_local/b",
+            "address": "local/b",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          }
+        ],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "late": 3,
+            "abandoned": 1
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "hooks: 3 answered late, 1 abandoned since start",
+        "",
+        "agents: 2 online, 1 idle, 0 offline",
+        "  codex: 1 waiting, 2 no status",
+        "",
+        "no swarm hook reported:",
+        "  local/a",
+        "  local/z",
+        "Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).",
+        "",
+        "waiting or blocked:",
+        "  local/a waiting: \"review\""
+      ],
+      "quotes": true
+    },
+    {
+      "snapshot": {
+        "endpoints": [
+          {
             "id": "ep_me",
             "address": "local/",
             "kind": "human",
@@ -1472,6 +1546,83 @@
         "  local/w_1 waiting: \"review\""
       ],
       "quotes": true
+    },
+    {
+      "snapshot": {
+        "endpoints": [],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "late": 3,
+            "abandoned": 1
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "hooks: 3 answered late, 1 abandoned since start",
+        "",
+        "agents: 0 online, 0 idle, 0 offline"
+      ],
+      "quotes": false
+    },
+    {
+      "snapshot": {
+        "endpoints": [],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "late": 0,
+            "abandoned": 0
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "",
+        "agents: 0 online, 0 idle, 0 offline"
+      ],
+      "quotes": false
+    },
+    {
+      "snapshot": {
+        "endpoints": [],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "abandoned": " 2 "
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "hooks: 0 answered late, 2 abandoned since start",
+        "",
+        "agents: 0 online, 0 idle, 0 offline"
+      ],
+      "quotes": false
+    },
+    {
+      "snapshot": {
+        "endpoints": [],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "late": "0",
+            "abandoned": -1
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "",
+        "agents: 0 online, 0 idle, 0 offline"
+      ],
+      "quotes": false
     }
   ],
   "events": [

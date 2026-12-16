@@ -248,6 +248,8 @@ fn result_printed_then_committed() {
         let mut reader = handshake(listener);
         let request = line(&mut reader);
         assert_eq!(request["method"], "hook");
+        let origin = request["params"]["origin"].as_u64().unwrap();
+        assert_eq!(request["params"]["ends"], origin + 3500);
         assert_eq!(request["params"]["payload"], json!({"hello":true}));
         assert_eq!(request["params"]["args"], json!(["claude"]));
         assert!(request["params"]["env"].get("PRIVATE_SECRET").is_none());

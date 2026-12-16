@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-use crate::core::{Core, SharedCore, integer, now_ms, text};
+use crate::core::{Core, NamedLock, SharedCore, integer, now_ms, text};
 use crate::proto::RpcError;
 use crate::scrub::find_secret;
 use crate::store::{Row, SqlValue};
@@ -602,7 +602,7 @@ impl Job {
                     return;
                 }
                 let found = join_all(pending).await;
-                let core = core.lock().await;
+                let core = core.named("runner:status").await;
                 for (target, found) in found {
                     let Ok(Some(current)) = core.via_record_of(&target.endpoint).await else {
                         continue;

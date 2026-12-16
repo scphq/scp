@@ -27,7 +27,7 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use super::route::{Injected, refusal_code};
 use super::{BridgeConfig, LocalDelivery};
-use crate::core::{Core, SharedCore, now_ms, text, timestamp};
+use crate::core::{Core, NamedLock, SharedCore, log, now_ms, text, timestamp};
 use crate::proto::RpcError;
 use crate::store::Row;
 
@@ -92,10 +92,6 @@ struct Updating {
     notice: RolloutNotice,
     since: String,
     until: tokio::time::Instant,
-}
-
-fn log(line: &str) {
-    eprintln!("{line}");
 }
 
 fn id_hash(id: &str) -> String {
@@ -1758,7 +1754,7 @@ impl Bridge {
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
         let extended = {
-            let mut guard = core.lock().await;
+            let mut guard = core.named("bridge:hello").await;
             {
                 let mut link = self.link();
                 if !link.current(generation) {
@@ -1866,7 +1862,7 @@ impl Bridge {
         day_only: bool,
     ) -> Result<(), Failure> {
         let (replies, saved) = {
-            let mut guard = core.lock().await;
+            let mut guard = core.named("bridge:snapshot").await;
             {
                 let mut link = self.link();
                 if !link.current(generation) {
@@ -1899,7 +1895,7 @@ impl Bridge {
             self.answer(reply, "mirror", None, Duration::ZERO).await?;
         }
         if let Some(saved) = saved {
-            let guard = core.lock().await;
+            let guard = core.named("bridge:ack_renames").await;
             if !self.link().current(generation) {
                 return Ok(());
             }
@@ -1915,7 +1911,7 @@ impl Bridge {
     async fn flush(self: Arc<Self>, core: SharedCore, generation: u64) {
         loop {
             let item = {
-                let mut guard = core.lock().await;
+                let mut guard = core.named("bridge:outbox_next").await;
                 if self.link().generation != generation {
                     return;
                 }
@@ -1931,7 +1927,12 @@ impl Bridge {
             }
             match self.request("forward", item.request.clone()).await {
                 Ok(result) => {
-                    if !core.lock().await.outbox_sent(&item, &result).await {
+                    if !core
+                        .named("bridge:outbox_sent")
+                        .await
+                        .outbox_sent(&item, &result)
+                        .await
+                    {
                         log(
                             "relay bridge: a sent message from the outbox was not recorded, kept to send again",
                         );
@@ -1945,14 +1946,17 @@ impl Bridge {
                     ) =>
                 {
                     if !failure.hub {
-                        let mut guard = core.lock().await;
+                        let mut guard = core.named("bridge:outbox_unsure").await;
                         guard.outbox_unsure(item.seq).await;
                         if self.link().generation == generation {
                             self.link().flushing = false;
                         }
                         return;
                     }
-                    core.lock().await.outbox_unpin(item.seq).await;
+                    core.named("bridge:outbox_unpin")
+                        .await
+                        .outbox_unpin(item.seq)
+                        .await;
                     let wait = retry_after(&failure.error)
                         .map_or(self.config.backoff_min * 2, Duration::from_secs_f64);
                     tokio::time::sleep(wait).await;
@@ -1963,7 +1967,10 @@ impl Bridge {
                         failure.code().map_or("unavailable", ErrorCode::as_str),
                         failure.error.message
                     );
-                    core.lock().await.outbox_refused(&item, &why).await;
+                    core.named("bridge:outbox_refused")
+                        .await
+                        .outbox_refused(&item, &why)
+                        .await;
                 }
             }
         }
@@ -2308,7 +2315,7 @@ impl Bridge {
             }
             match command {
                 Command::Changed(id) => {
-                    let guard = core.lock().await;
+                    let guard = core.named("bridge:changed").await;
                     if !self.link().current(generation) {
                         continue;
                     }
@@ -2325,7 +2332,7 @@ impl Bridge {
                     }
                 }
                 Command::Resync => {
-                    let mut guard = core.lock().await;
+                    let mut guard = core.named("bridge:resync").await;
                     if !self.link().current(generation) {
                         continue;
                     }
@@ -2344,7 +2351,7 @@ impl Bridge {
                     }
                 }
                 Command::Renamed(id, was) => {
-                    let guard = core.lock().await;
+                    let guard = core.named("bridge:renamed").await;
                     if !self.link().current(generation) {
                         continue;
                     }
@@ -2388,7 +2395,7 @@ impl Bridge {
                     );
                 }
                 Command::Activity(id, row) => {
-                    let guard = core.lock().await;
+                    let guard = core.named("bridge:activity").await;
                     let Ok(Some(endpoint)) = guard.by_id(&id).await else {
                         continue;
                     };
@@ -2413,7 +2420,7 @@ impl Bridge {
                     if self.link().local_queue.len() >= LOCAL_BUFFER {
                         continue;
                     }
-                    let guard = core.lock().await;
+                    let guard = core.named("bridge:local").await;
                     let handle_of = |row: Option<Row>| {
                         row.filter(|r| guard.mirrored(&self.config.mirror, r))
                             .map(|r| {
@@ -2462,7 +2469,7 @@ impl Bridge {
         let Some(generation) = self.ready_generation() else {
             return;
         };
-        let guard = core.lock().await;
+        let guard = core.named("bridge:reconcile").await;
         if !self.link().current(generation) {
             return;
         }
@@ -2581,7 +2588,7 @@ impl Bridge {
     ) {
         let mut syncs = Syncs::default();
         while let Some(inbound) = receiver.recv().await {
-            let mut guard = core.lock().await;
+            let mut guard = core.named("bridge:inbound").await;
             match inbound {
                 Inbound::Endpoints(params) => {
                     let Some(machine) = params
@@ -2693,7 +2700,11 @@ impl Bridge {
     ) -> Result<(), RpcError> {
         let mut attempts = 0;
         let refused = loop {
-            let result = core.lock().await.inject_remote(target, message).await;
+            let result = core
+                .named("bridge:deliver")
+                .await
+                .inject_remote(target, message)
+                .await;
             match result {
                 Ok(Injected::Admitted(endpoint)) => {
                     crate::wake::wake_delivered(core, &endpoint).await;
@@ -2714,7 +2725,7 @@ impl Bridge {
                         let shown = target
                             .as_str()
                             .map_or_else(|| target.to_string(), str::to_owned);
-                        core.lock()
+                        core.named("bridge:dead_letter")
                             .await
                             .audit("dead_letter", None, message["id"].as_str(), json!({"seq": seq, "target": shown, "attempts": attempts, "error": why}))
                             .await?;

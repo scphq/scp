@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use super::{Bridge, CHAT_BATCH, CHAT_PERIOD, ChatState, SOURCE_CHANGED, SourcePin};
-use crate::core::{Core, SharedCore, now_ms};
+use crate::core::{Core, NamedLock, SharedCore, now_ms};
 use crate::objectives::chat_sync::{self, HubChat};
 use crate::objectives::{ChatId, ChatOrigin, PendingChat, Report, locked};
 use crate::proto::RpcError;
@@ -72,7 +72,7 @@ impl Bridge {
                 _ => Err(chat_sync::unavailable()),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut guard = core.lock().await;
+        let mut guard = core.named("bridge:sync_chats").await;
         for ((key, endpoint), state) in batch.iter().zip(&states) {
             if !self.sync_link(generation)
                 || !key.owns(&guard)
@@ -118,7 +118,7 @@ impl Bridge {
         key: &HubChat,
     ) -> Result<ChatState, RpcError> {
         let endpoint = {
-            let guard = core.lock().await;
+            let guard = core.named("bridge:check_chat").await;
             if !key.owns(&guard) {
                 return Err(chat_sync::unavailable());
             }
@@ -138,7 +138,7 @@ impl Bridge {
 
     pub(super) async fn reconcile_chats(&self, core: &SharedCore, generation: u64) -> bool {
         let chats: Vec<_> = {
-            let guard = core.lock().await;
+            let guard = core.named("bridge:reconcile_chats").await;
             guard
                 .obj
                 .reservations
@@ -164,7 +164,7 @@ impl Bridge {
         mut ok: bool,
     ) {
         let signal = self.link().chat_retry.clone();
-        let grace = core.lock().await.obj.chat_grace;
+        let grace = core.named("bridge:chat_grace").await.obj.chat_grace;
         let period = (grace / 2).clamp(Duration::from_millis(1), CHAT_PERIOD);
         let mut tick = tokio::time::interval_at(started + period, period);
         let mut backoff = Duration::from_secs(1);
@@ -291,7 +291,7 @@ impl Bridge {
                     (owner, shared.and_then(|s| s.upgrade()))
                 {
                     let current = {
-                        let guard = shared.lock().await;
+                        let guard = shared.named("bridge:chat").await;
                         bridge.sync_generation().filter(|_| owner.owns(&guard))
                     };
                     if let Some(current) = current {

@@ -53,7 +53,7 @@ async function agent(broker: Broker, handle: string) {
 }
 
 const updating = (id: string, timing: Partial<RolloutStatus> = {}): RolloutStatus => ({ id, state: "updating", wait_s: 300, poll_s: 1, jitter_s: 1, ...timing })
-const bridgeLines = (lines: string[]) => lines.filter((line) => line.startsWith("relay bridge:"))
+const bridgeLines = (lines: string[]) => lines.filter((line) => /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z relay bridge:/.test(line))
 
 describe("a hub rollout", () => {
   test("the bridge shows updating, logs it once, makes no link attempt until the rollout is done, then links again within the spread", async () => {

@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::core::{Core, SharedCore, now_ms};
+use crate::core::{Core, NamedLock, SharedCore, now_ms};
 use crate::proto::RpcError;
 use crate::state::{ConnectionId, Mode};
 
@@ -223,6 +223,21 @@ pub fn advertise(result: &mut Value) {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct HookStats {
+    late: AtomicU64,
+    abandoned: AtomicU64,
+}
+
+impl HookStats {
+    pub(crate) fn snapshot(&self) -> Value {
+        json!({
+            "late": self.late.load(Ordering::Relaxed),
+            "abandoned": self.abandoned.load(Ordering::Relaxed),
+        })
+    }
+}
+
 type Notification = Box<dyn Fn(Value) + Send + Sync>;
 
 /// One connection's hook calls and the offers awaiting `hook_commit`.
@@ -264,32 +279,35 @@ impl HookCalls {
         plain: bool,
         method: &str,
         params: &Map<String, Value>,
+        has_id: bool,
     ) -> Result<Value, RpcError> {
-        let observer = self
-            .core
-            .lock()
-            .await
-            .state
-            .connections
-            .get(&self.conn)
-            .is_some_and(|c| c.mode == Mode::Observer);
-        if !plain || !observer {
-            return Err(RpcError::new(
-                ErrorCode::Unauthorized,
-                "hook requires a plain observer",
-            ));
-        }
+        let stats = {
+            let core = self.core.named("hook:admit").await;
+            let observer = core
+                .state
+                .connections
+                .get(&self.conn)
+                .is_some_and(|c| c.mode == Mode::Observer);
+            if !plain || !observer {
+                return Err(RpcError::new(
+                    ErrorCode::Unauthorized,
+                    "hook requires a plain observer",
+                ));
+            }
+            has_id.then(|| core.state.hooks.clone())
+        };
         if method == "hook" {
-            self.run(handler, validate_hook(params)?).await
+            self.run(handler, validate_hook(params)?, stats).await
         } else {
             self.commit(params).await
         }
     }
 
-    pub async fn run(
+    async fn run(
         self: &Arc<Self>,
         handler: Arc<dyn HookHandler>,
         params: HookParams,
+        stats: Option<Arc<HookStats>>,
     ) -> Result<Value, RpcError> {
         let (answer, answered) = oneshot::channel();
         let call = Arc::new(Call {
@@ -316,6 +334,7 @@ impl HookCalls {
         lock(&self.running).insert(id, call.clone());
         let timer = tokio::spawn(watch_deadline(call.clone()));
         let context = HookContext { call: call.clone() };
+        let observed = call.clone();
         tokio::spawn(async move {
             let finish = Finish {
                 call: call.clone(),
@@ -337,10 +356,18 @@ impl HookCalls {
             drop(finish);
         });
         let mut closed = self.closed.subscribe();
-        tokio::select! {
+        let result = tokio::select! {
             answer = answered => answer.unwrap_or_else(|_| Err(RpcError::internal())),
             _ = closed.wait_for(|closed| *closed) => Err(RpcError::new(ErrorCode::Unauthorized, "connection is closed")),
+        };
+        if let Some(stats) = stats {
+            if self.is_closed() {
+                stats.abandoned.fetch_add(1, Ordering::Relaxed);
+            } else if now_ms() as f64 >= lock(&observed.state).ends {
+                stats.late.fetch_add(1, Ordering::Relaxed);
+            }
         }
+        result
     }
 
     pub async fn commit(&self, params: &Map<String, Value>) -> Result<Value, RpcError> {
@@ -461,7 +488,7 @@ impl HookContext {
     /// An in-process connection to the broker core, closed on `close` or drop.
     pub async fn connect(&self) -> HookClient {
         let core = self.call.calls.core.clone();
-        let conn = core.lock().await.state.connect();
+        let conn = core.named("hook:connect").await.state.connect();
         HookClient {
             core,
             conn,
@@ -568,7 +595,11 @@ impl HookClient {
 
     pub async fn close(&self) {
         if self.open.swap(false, Ordering::SeqCst) {
-            self.core.lock().await.disconnect(self.conn).await;
+            self.core
+                .named("hook:disconnect")
+                .await
+                .disconnect(self.conn)
+                .await;
         }
     }
 }
@@ -580,7 +611,8 @@ impl Drop for HookClient {
         {
             let core = self.core.clone();
             let conn = self.conn;
-            runtime.spawn(async move { core.lock().await.disconnect(conn).await });
+            runtime
+                .spawn(async move { core.named("hook:disconnect").await.disconnect(conn).await });
         }
     }
 }
@@ -740,6 +772,73 @@ mod tests {
             frame["error"]["data"]["code"].as_str().unwrap_or(""),
             frame["error"]["message"].as_str().unwrap_or(""),
         )
+    }
+
+    #[tokio::test]
+    async fn snapshot_counts_late_hook_replies_against_the_revised_deadline() {
+        let broker = Broker::new().await;
+        let hook = handler(|input, context| async move {
+            if input.payload.contains_key("extend") {
+                context.notify(now_ms() + 30_000);
+            }
+            Ok(HookOutput::default())
+        });
+        let (mut client, task) = broker.open(Some(hook));
+        client.observe(json!({})).await;
+        let mut expired = params(now_ms() - 1);
+        let reply = client.call(2, "hook", expired.clone()).await;
+        assert_eq!(reply["result"]["exit"], 0);
+        expired["payload"]["extend"] = json!(true);
+        let notice = client.call(3, "hook", expired).await;
+        assert_eq!(notice["method"], "hook_deadline");
+        assert_eq!(client.next().await["result"]["exit"], 0);
+        let snapshot = client.call(4, "snapshot", json!({})).await;
+        assert_eq!(
+            snapshot["result"]["broker"]["hooks"],
+            json!({"late": 1, "abandoned": 0})
+        );
+        drop(client);
+        task.await.unwrap();
+        broker.cleanup().await;
+    }
+
+    #[tokio::test]
+    async fn snapshot_counts_a_hook_whose_client_left_before_the_reply() {
+        let broker = Broker::new().await;
+        let (started, mut running) = mpsc::unbounded_channel();
+        let finish = Arc::new(Notify::new());
+        let release = finish.clone();
+        let hook = handler(move |_, _| {
+            let finish = finish.clone();
+            started.send(()).unwrap();
+            async move {
+                finish.notified().await;
+                Ok(HookOutput::default())
+            }
+        });
+        let (mut client, task) = broker.open(Some(hook));
+        client.observe(json!({})).await;
+        let input = params(now_ms() + 30_000);
+        client
+            .send(json!({"id":2,"method":"hook","params":input}))
+            .await;
+        running.recv().await.unwrap();
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        release.notify_one();
+        let (mut observer, task) = broker.open(None);
+        observer.observe(json!({})).await;
+        let snapshot = observer.call(2, "snapshot", json!({})).await;
+        assert_eq!(
+            snapshot["result"]["broker"]["hooks"],
+            json!({"late": 0, "abandoned": 1})
+        );
+        drop(observer);
+        task.await.unwrap();
+        broker.cleanup().await;
     }
 
     #[test]

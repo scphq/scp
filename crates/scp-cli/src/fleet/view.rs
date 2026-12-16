@@ -622,6 +622,15 @@ pub fn summary(
     hook_advice: HookAdvice,
 ) -> (Vec<String>, bool) {
     let mut lines: Vec<String> = you_line(me).into_iter().collect();
+    if let Some(hooks) = snapshot.get("broker").and_then(|b| b.get("hooks")) {
+        let late = hooks.get("late").map_or(0.0, number);
+        let abandoned = hooks.get("abandoned").map_or(0.0, number);
+        if late > 0.0 || abandoned > 0.0 {
+            lines.push(format!(
+                "hooks: {late} answered late, {abandoned} abandoned since start"
+            ));
+        }
+    }
     let me = Json::from(me);
     let endpoints = snapshot.get("endpoints").map_or(&[][..], Json::items);
     let agents: Vec<&Json> = endpoints
@@ -965,6 +974,14 @@ mod tests {
             ]
         );
         assert_eq!(locale_cmp("\u{1}a", "a"), Ordering::Equal);
+    }
+
+    #[test]
+    fn summary_reports_missed_hook_replies() {
+        let snapshot =
+            Json::from(&serde_json::json!({"broker": {"hooks": {"late": 3, "abandoned": 1}}}));
+        let (lines, _) = summary(&snapshot, &Value::Null, false, HookAdvice::Review);
+        assert_eq!(lines[0], "hooks: 3 answered late, 1 abandoned since start");
     }
 
     #[test]
