@@ -1,9 +1,10 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { connect, createServer } from "node:net"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { RelayClient, socketPath } from "@scp-dev/broker"
+import { capture } from "./term"
 import { alive } from "./testing/fixtures"
 
 setDefaultTimeout(90_000)
@@ -53,6 +54,45 @@ async function freePort(): Promise<number> {
     })
     if (free) return port
   }
+}
+
+function tcpSocketCount(pid: number): number {
+  if (process.platform !== "linux") {
+    const files = capture(["lsof", "-nP", "-p", String(pid), "-FpP"], undefined, 5000)
+    if (!files?.startsWith(`p${pid}\n`)) throw new Error(`cannot inspect files of pid ${pid}`)
+    return files.match(/^PTCP$/gm)?.length ?? 0
+  }
+
+  // The TCP tables cover the whole network namespace. Only count inodes held by this broker.
+  const dir = `/proc/${pid}`
+  const inodes = new Set<string>()
+  for (const fd of readdirSync(join(dir, "fd"))) {
+    const file = statSync(join(dir, "fd", fd), { throwIfNoEntry: false })
+    if (file?.isSocket()) inodes.add(String(file.ino))
+  }
+  let count = 0
+  for (const table of ["tcp", "tcp6"]) {
+    const path = join(dir, "net", table)
+    if (table === "tcp6" && !existsSync(path)) continue
+    for (const row of readFileSync(path, "utf8").trim().split("\n").slice(1)) {
+      if (inodes.has(row.trim().split(/\s+/)[9]!)) count++
+    }
+  }
+  return count
+}
+
+function listenerDetails(pid: number): string {
+  let details = `broker pid ${pid}`
+  try {
+    const linux = process.platform === "linux"
+    const command = linux ? ["ss", "-ltnp"] : ["lsof", "-nP", "-iTCP", "-sTCP:LISTEN"]
+    const listeners = capture(command, undefined, 5000) ?? `${command.join(" ")} failed\n`
+    details += `\n${listeners}`
+    const pids = new Set([String(pid)])
+    for (const match of listeners.matchAll(linux ? /pid=(\d+)/g : /^\S+\s+(\d+)\s/gm)) pids.add(match[1]!)
+    details += capture(["ps", "-ww", "-p", [...pids].join(","), "-o", "pid=,command="], undefined, 5000) ?? ""
+  } catch {}
+  return details
 }
 
 /** one machine: its own HOME and relay dir, driven only through the swarm CLI and its broker socket */
@@ -152,10 +192,14 @@ class Machine {
     await this.ok(["daemon", "restart"])
   }
 
+  get pid(): number {
+    const lock = join(this.dir, "broker.lock")
+    return existsSync(lock) ? Number(readFileSync(lock, "utf8").split(":")[0]) : 0
+  }
+
   async stop() {
     for (const client of this.clients.splice(0)) client.close()
-    const lock = join(this.dir, "broker.lock")
-    const pid = existsSync(lock) ? Number(readFileSync(lock, "utf8").split(":")[0]) : 0
+    const pid = this.pid
     await this.ok(["daemon", "stop"])
     if (pid > 0) await until(async () => !alive(pid), `${this.name}'s broker to exit`)
   }
@@ -340,18 +384,17 @@ describe("mesh across real brokers", () => {
   test("a disabled mesh opens no port and dials nothing, while the broker keeps working locally", async () => {
     await b.ok(["mesh", "off"])
     await b.start()
-    await until(async () => !(await a.linkedTo("vm")), "laptop sees vm gone")
-    const live = await b.live()
-    expect(live?.mesh).toBeUndefined()
-    const listening = await new Promise<boolean>((resolve) => {
-      const socket = connect(b.port, "127.0.0.1")
-      socket.once("connect", () => {
-        socket.destroy()
-        resolve(true)
-      })
-      socket.once("error", () => resolve(false))
-    })
-    expect(listening).toBe(false)
+    const pid = b.pid
+    try {
+      await until(async () => !(await a.linkedTo("vm")), "laptop sees vm gone")
+      const live = await b.live()
+      expect(live).not.toBeNull()
+      expect(live?.mesh).toBeUndefined()
+      expect(tcpSocketCount(a.pid)).toBeGreaterThan(0)
+      expect(tcpSocketCount(pid)).toBe(0)
+    } catch (error) {
+      throw new Error(`${error}\nmesh off at ${b.addr}, ${listenerDetails(pid)}`, { cause: error })
+    }
     await b.ok(["whoami", "--as", "quiet"])
     await b.ok(["send", "--as", "solo", "quiet", "local only"])
     const inbox = await b.json<Inbox>(["inbox", "--as", "quiet"])
