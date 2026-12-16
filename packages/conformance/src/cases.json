@@ -1,0 +1,114 @@
+[
+  {
+    "kind": "allow",
+    "engines": ["ts", "rust-sqlite", "rust-pg"],
+    "file": "packages/conformance/src/objectives-bridge-grants.test.ts",
+    "describe": "rust@hub spawn grants",
+    "name": "requires SCP_BROKER_BIN",
+    "reason": "objectives-bridge-grants.test.ts:295-297 skips the Rust broker here. The next CI step supplies its binary and runs the native spawn grants separately."
+  },
+  {
+    "kind": "exclude",
+    "engines": ["ts", "rust-sqlite", "rust-pg"],
+    "file": "packages/conformance/src/wire-hub.test.ts",
+    "describe": "hub wire scenarios",
+    "name": "slow: HTTP inbox wait_s 60 is capped at 25 seconds (SCP_CONFORMANCE_SLOW=1)",
+    "reason": "wire-hub.test.ts:922 gates the long wait on slowConformance, which is opt-in."
+  },
+  {
+    "kind": "exclude",
+    "engines": ["rust-sqlite", "rust-pg"],
+    "file": "packages/conformance/src/wire-hub.test.ts",
+    "describe": "hub wire scenarios",
+    "name": "remote MCP exchanges mail with a local CLI agent on a bridged machine",
+    "reason": "wire-hub.test.ts:107 registers the remote MCP exchange only for ts."
+  },
+  {
+    "kind": "exclude",
+    "engines": ["rust-sqlite", "rust-pg"],
+    "file": "packages/conformance/src/bridge.test.ts",
+    "describe": "hub bridge lifecycle",
+    "name": "chat sources reject a transcript replaced between mirror and launch without a child",
+    "reason": "bridge.test.ts:292 skips transcript replacement outside the ts and hosted chat source implementations."
+  },
+  {
+    "kind": "exclude",
+    "engines": ["rust-sqlite", "rust-pg"],
+    "file": "packages/conformance/src/objectives-hub.test.ts",
+    "describe": "hub objectives",
+    "name": "chat sources are private, independent of sync and required on the reporting link",
+    "reason": "objectives-hub.test.ts:133 skips source reporting outside ts and hosted. Rust runs the no-report case."
+  },
+  {
+    "kind": "only",
+    "engines": ["rust-sqlite", "rust-pg"],
+    "file": "packages/conformance/src/objectives-hub.test.ts",
+    "describe": "hub objectives",
+    "name": "chat sources are not echoed by a hub without source reports",
+    "reason": "objectives-hub.test.ts:125 registers the no-report case only for rust- targets."
+  },
+  {
+    "kind": "exclude",
+    "engines": ["rust-sqlite", "rust-pg"],
+    "file": "packages/conformance/src/objectives-hub-adoption.test.ts",
+    "describe": "objectives adoption",
+    "name": "ending membership drops private objectives mail even if the member rejoins",
+    "reason": "objectives-hub-adoption.test.ts:307-308 restricts membership changes to the ts and hosted fixtures that expose them."
+  },
+  {
+    "kind": "exclude",
+    "engines": ["rust-sqlite", "rust-pg"],
+    "file": "packages/conformance/src/stats.test.ts",
+    "describe": "operator stats conformance",
+    "name": "the operator reads counts per org and week, and never a body, address or member",
+    "reason": "stats.test.ts:28 skips the operator stats scenario outside ts and hosted."
+  },
+  {
+    "kind": "exclude",
+    "engines": ["rust-sqlite", "rust-pg"],
+    "file": "packages/conformance/src/judge.test.ts",
+    "describe": "relay judge conformance",
+    "name": "the dashboard still lists and releases a hold with judging off",
+    "reason": "judge.test.ts:75 registers this dashboard case only for ts and hosted. Rust covers release with judging off in recovery."
+  },
+  {
+    "kind": "exclude",
+    "engines": ["rust-pg"],
+    "file": "packages/conformance/src/judge.test.ts",
+    "describe": "relay judge review access",
+    "name": "members, and on the native relay a credential a machine links with, neither review holds nor turn the judge on",
+    "reason": "judge.test.ts:335 selects ts and rust-sqlite for review access."
+  },
+  {
+    "kind": "only",
+    "engines": ["rust-sqlite", "rust-pg"],
+    "file": "packages/conformance/src/judge.test.ts",
+    "describe": "relay judge recovery",
+    "name": "with judging off a keyed retry stays held until the dashboard releases it",
+    "reason": "judge.test.ts:280 selects both Rust stores for recovery with a keyed retry."
+  },
+  {
+    "kind": "only",
+    "engines": ["rust-sqlite", "rust-pg"],
+    "file": "packages/conformance/src/judge.test.ts",
+    "describe": "relay judge recovery",
+    "name": "a legacy release stays unconfirmed across restart and rejects both reviews",
+    "reason": "judge.test.ts:280 selects both Rust stores for recovery across a restart."
+  },
+  {
+    "kind": "only",
+    "engines": ["rust-sqlite"],
+    "file": "packages/conformance/src/judge.test.ts",
+    "describe": "relay judge admin commands",
+    "name": "a hold command that releases a publish reaches the topic's contact subscribers",
+    "reason": "judge.test.ts:374 restricts the admin command suite to rust-sqlite."
+  },
+  {
+    "kind": "only",
+    "engines": ["rust-sqlite"],
+    "file": "packages/conformance/src/judge.test.ts",
+    "describe": "relay judge admin commands",
+    "name": "the judge and hold commands act on a running relay",
+    "reason": "judge.test.ts:374 restricts the admin command suite to rust-sqlite."
+  }
+]
