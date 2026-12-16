@@ -286,11 +286,31 @@ pub async fn pg_pool() -> Option<sqlx::PgPool> {
     pg_pool_sized(4).await
 }
 
+pub fn pg_url() -> Option<String> {
+    let names = ["SCP_TEST_PG_URL", "SCP_RELAY_TEST_PG"];
+    let url = || names.iter().find_map(|name| std::env::var(name).ok());
+    match std::env::var("SCP_TEST_DIALECT").as_deref() {
+        Ok("postgres") => Some(url().expect(
+            "SCP_TEST_DIALECT=postgres but neither SCP_TEST_PG_URL nor SCP_RELAY_TEST_PG is set",
+        )),
+        Ok("sqlite") => {
+            assert!(
+                names.iter().all(|name| std::env::var_os(name).is_none()),
+                "SCP_TEST_DIALECT=sqlite but SCP_TEST_PG_URL/SCP_RELAY_TEST_PG is set"
+            );
+            None
+        }
+        Err(std::env::VarError::NotPresent) => url(),
+        _ => panic!("SCP_TEST_DIALECT must be postgres or sqlite"),
+    }
+}
+
 /// [`pg_pool`] with at most `size` connections.
 pub async fn pg_pool_sized(size: u32) -> Option<sqlx::PgPool> {
-    let url = std::env::var("SCP_TEST_PG_URL")
-        .or_else(|_| std::env::var("SCP_RELAY_TEST_PG"))
-        .ok()?;
+    let Some(url) = pg_url() else {
+        eprintln!("skip PostgreSQL: neither SCP_TEST_PG_URL nor SCP_RELAY_TEST_PG is set");
+        return None;
+    };
     let schema = format!(
         "objw_{}_{}",
         std::process::id(),
@@ -300,7 +320,7 @@ pub async fn pg_pool_sized(size: u32) -> Option<sqlx::PgPool> {
         .max_connections(1)
         .connect(&url)
         .await
-        .expect("SCP_TEST_PG_URL is set but PostgreSQL is unreachable");
+        .expect("SCP_TEST_PG_URL or SCP_RELAY_TEST_PG is set but PostgreSQL is unreachable");
     admin
         .execute(format!("DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}").as_str())
         .await

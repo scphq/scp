@@ -1,4 +1,6 @@
 #![cfg(feature = "engine")]
+mod support;
+
 use scp_core::protocol::{ErrorCode, RelayError};
 use scp_objectives::{
     engine::{
@@ -197,7 +199,7 @@ fn ddl_passes_through_and_the_schema_maps_types_and_quotes_by() {
     );
 }
 
-/// A store on a fresh schema of the test database, or None when `SCP_TEST_PG_URL` is unset.
+/// A store on a fresh schema in `SCP_TEST_PG_URL` or `SCP_RELAY_TEST_PG`, if configured.
 async fn pg(name: &str) -> Option<PostgresObjStore> {
     let options = pg_options(name).await?;
     let pool = PgPoolOptions::new()
@@ -1427,17 +1429,17 @@ async fn sqlite_cancelled_recovery_leaves_nothing_open() {
     sqlite_sweep("recover", &[Next::CutTx(1), Next::CutTx(2), Next::CutTx(3)]).await;
 }
 
-/// Options for a fresh schema of the test database, or None when `SCP_TEST_PG_URL` is unset.
+/// Options for a fresh schema in `SCP_TEST_PG_URL` or `SCP_RELAY_TEST_PG`, if configured.
 async fn pg_options(name: &str) -> Option<PgConnectOptions> {
-    let Ok(url) = std::env::var("SCP_TEST_PG_URL") else {
-        eprintln!("skip PostgreSQL: SCP_TEST_PG_URL is unset");
+    let Some(url) = support::pg_url() else {
+        eprintln!("skip PostgreSQL: neither SCP_TEST_PG_URL nor SCP_RELAY_TEST_PG is set");
         return None;
     };
     let admin = PgPoolOptions::new()
         .max_connections(1)
         .connect(&url)
         .await
-        .expect("SCP_TEST_PG_URL is set but PostgreSQL is unreachable");
+        .expect("SCP_TEST_PG_URL or SCP_RELAY_TEST_PG is set but PostgreSQL is unreachable");
     let schema = format!("objt_{name}");
     admin
         .execute(format!("DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}").as_str())

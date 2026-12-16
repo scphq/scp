@@ -40,8 +40,7 @@ fn digest_vectors() {
 }
 
 async fn enabled(sql: Arc<dyn ObjSql>, concurrent: bool) -> World {
-    let pg = std::env::var("SCP_TEST_PG_URL").or_else(|_| std::env::var("SCP_RELAY_TEST_PG"));
-    let expected = if pg.is_ok() {
+    let expected = if support::pg_url().is_some() {
         Dialect::Postgres
     } else {
         Dialect::Sqlite

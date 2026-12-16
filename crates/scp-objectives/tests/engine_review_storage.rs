@@ -26,10 +26,7 @@ const MARKER: &str = "SELECT generation FROM obj_review_policy WHERE space = ''"
 const PROBE: &str = "SELECT 1 FROM obj_review_policy WHERE space = ''";
 
 fn dialect() -> Dialect {
-    if std::env::var("SCP_TEST_PG_URL")
-        .or_else(|_| std::env::var("SCP_RELAY_TEST_PG"))
-        .is_ok()
-    {
+    if support::pg_url().is_some() {
         Dialect::Postgres
     } else {
         Dialect::Sqlite
