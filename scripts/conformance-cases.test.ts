@@ -22,6 +22,12 @@ test("empty and all-skipped runs fail, zero assertions still count", () => {
   expect(checkCases(report(entry("", "shutdown")), options)).toBe(1);
 });
 
+test("listed engines need cases with or without parity", () => {
+  const xml = report(ts);
+  expect(() => checkCases(xml, { engines: both.engines })).toThrow("no cases for engine rust");
+  expect(() => checkCases(xml, both)).toThrow("no cases for engine rust");
+});
+
 test("requires skips need a live allow-list entry even outside parity", () => {
   const path = "packages/conformance/src/objectives/portable.test.ts";
   const name = "requires a binary";
@@ -79,12 +85,24 @@ test("a hosted review skip matches its rule and requires a reason", () => {
   expect(() => checkCases(xml, { ...hosted, rules: [{ ...skip, reason: " " }] })).toThrow("missing reason");
 });
 
+test("missing and non-string rule reasons are reported as missing", () => {
+  const xml = report(ts, reviewCase(true));
+  for (const reason of [undefined, 42]) {
+    const rules = JSON.parse(JSON.stringify([{ ...skip, reason }]));
+    expect(() => checkCases(xml, { ...hosted, rules })).toThrow("missing reason");
+  }
+});
+
 test("a skip rule goes stale when the case runs or its file disappears from a selected suite", () => {
   const options = { ...hosted, rules: [skip], ruleFiles: review };
   const stale = `stale entry: ${review} [hosted] multi-principal review > send`;
   expect(() => checkCases(report(reviewCase(false)), options)).toThrow(stale);
   expect(() => checkCases(report(ts), options)).toThrow(stale);
-  expect(checkCases(report(ts), { ...options, ruleFiles: "packages/conformance/src/*.test.ts" })).toBe(1);
+
+  const relay = { ...options, ruleFiles: "packages/conformance/src/*.test.ts" };
+  const hostedWire = entry("hosted wire", "send", false, "packages/conformance/src/wire.test.ts");
+  expect(checkCases(report(ts, hostedWire), relay)).toBe(2);
+  expect(() => checkCases(report(ts), relay)).toThrow("no cases for engine hosted");
 });
 
 test("named skips report the exact unlisted case on checked engines", () => {

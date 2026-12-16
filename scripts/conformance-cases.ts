@@ -59,13 +59,15 @@ export function checkCases(xml: string, { engines, reference, parity, rules = []
   // Scope shared rules by the test selection so a missing file still produces stale entries.
   const selection = ruleFiles && new Bun.Glob(ruleFiles);
   for (const engine of [...engines, "untagged"]) {
-    const skipped = new Map(tests.filter((t) => t.engine === engine && t.skipped).map((t) => [key(t), t]));
+    const matches = tests.filter((t) => t.engine === engine);
+    if (engine !== "untagged" && !matches.length) errors.push(`no cases for engine ${engine}`);
+    const skipped = new Map(matches.filter((t) => t.skipped).map((t) => [key(t), t]));
     const expected = new Map<string, Identity>(listed);
     const executed = new Map(scoped.filter((t) => t.engine === engine && !t.skipped).map((t) => [key(t), t]));
     for (const rule of rules) {
       if (!rule.engines.includes(engine) || (selection && !selection.match(rule.file))) continue;
       const id = key(rule);
-      if (!rule.reason.trim()) errors.push(`missing reason: ${label(rule, engine)}`);
+      if (typeof rule.reason !== "string" || !rule.reason.trim()) errors.push(`missing reason: ${label(rule, engine)}`);
       if (rule.kind === "skip") {
         if (!skipped.delete(id)) errors.push(`stale entry: ${label(rule, engine)}`);
       } else if (rule.kind === "allow") {
