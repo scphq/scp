@@ -3,19 +3,21 @@ import { Database } from "bun:sqlite";
 import { type Broker, startBroker } from "@scp-dev/broker";
 import { HttpObjectivesProvider, LIMITS } from "@scp-dev/core";
 import { join } from "node:path";
-import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import { ensureBuilt } from "../../../cli/src/testing/fixtures";
 import { BrokerFixture } from "../broker/suite";
 import { BrokerTarget } from "../broker/target";
-import { type BrokerWire, refusal, violations } from "../broker/wire";
+import { type BrokerWire, refusal, resetViolations, violations } from "../broker/wire";
 import { brokerBinary, objBrokers } from "../environment";
 import { waitFor } from "../targets";
 import { startReferenceProvider } from "./reference-provider";
 
 setDefaultTimeout(60_000);
 const cleanups: (() => Promise<void> | void)[] = [];
+beforeEach(resetViolations);
 afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
+  expect(violations.splice(0)).toEqual([]);
 });
 
 type Message = { id: string; kind: string; obj?: { type: string }; body: { text: string } };
@@ -588,7 +590,12 @@ for (const engine of providerOpsEngines) {
       };
       const a = await chat(mode !== "forget");
       const b = await chat(true);
-      const send = (chat: string) => s.human.request<{ id?: string; seq: number }>("obj_chat_send", { chat, text: "hello", client_id: "same" });
+      const send = async (chat: string) => {
+        const before = violations.length;
+        const result = await s.human.request<{ id?: string; seq: number }>("obj_chat_send", { chat, text: "hello", client_id: "same" });
+        if (mode === "lost plan" && chat === b) expect(violations.splice(before)).toEqual([expect.stringMatching(/^obj_chat_send result .*: missing id\n/)]);
+        return result;
+      };
       const release = Promise.withResolvers<void>();
       cleanups.push(() => release.resolve());
       const ops: string[] = [];
