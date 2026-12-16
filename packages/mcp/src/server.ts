@@ -1,5 +1,8 @@
 import { MCP_PROTOCOLS } from "@scp-dev/core"
 import {
+  type AgentSearchResult,
+  agentSearchText,
+  agentSearchUnavailable,
   text,
   statusLine,
   str,
@@ -80,7 +83,7 @@ export const INSTRUCTIONS = [
   "Read messages for you with relay_inbox and reply with relay_reply when an answer is useful; keep your own line current with relay_set_status and relay_set_title.",
   `Messages reach you by themselves, at your next turn or by a wake that revives you, so never poll relay_inbox or ${CLI_NAME} inbox in a loop: end your turn instead; wait_s / --wait is for one short wait.`,
   'A message marked relation="parent" is from the agent that started you and gave you your task: it continues that task, so apply it before you finish, the newer instruction winning, still only within what your user authorised.',
-  "Optionally set your title and a one-line now with relay_set_title / relay_set_now so peers can find you; skip it when you only run workers.",
+  "When you start, use relay_set_title to describe your work in a few words. Change your title when your main objective changes. Use relay_set_now for a one-line update on your current step.",
   `To hand work to another agent, call relay_spawn with its harness command (e.g. command ["codex", "exec", "..."], or ${CLI_NAME} spawn codex exec "..." from your shell): it returns at once with the worker's name; its messages and its result reach you by themselves as relay messages, relay_send to its name steers it meanwhile, and relay_status with a message id says when it read it.`,
   "You see and reach only agents in your scope: relay_peers says why each is reachable; relay_rules and relay_group narrow who may message you.",
   "For news several agents follow, publish to a topic (relay_topics, relay_publish, relay_subscribe) instead of sending it to each.",
@@ -449,6 +452,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
       if (source === "tool") await reportToolCall(current)
       // A disconnect during the report has not sent the tool request, even for a non-replayable write.
       if (!current.closed || attempt || stopped) {
+        if (method === "list" && "query" in params && !current.agentSearch) throw agentSearchUnavailable()
         try {
           const result = await current.request<T>(method, params)
           if (method === "whoami" && current === client) me = result as EndpointView
@@ -493,6 +497,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
       }
       case "relay_list": {
         if (bool(args, "contacts") === true) {
+          if ("query" in args) throw new ToolInputError("query cannot be combined with contacts")
           const { contacts } = await call<{ contacts: { address: string; harness: string | null; presence: string }[] }>("list", { contacts: true })
           if (!contacts.length) return text("no endpoints of contacts")
           return text(
@@ -505,6 +510,11 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
         const all = bool(args, "all") === true
         const historic = bool(args, "historic") === true
         await call("whoami")
+        if ("query" in args) {
+          const result = await call<AgentSearchResult>("list", { kind: "agent", query: args.query, all, historic })
+          if (!Number.isInteger(result?.omitted) || result.omitted < 0) throw agentSearchUnavailable()
+          return text(agentSearchText(result, me, home, "mcp"))
+        }
         const { endpoints } = await call<{ endpoints: EndpointView[] }>("list", { all, historic: true })
         const listed = endpoints.filter((e) => e.kind === "agent")
         const { shown: agents, notes: hidden } = shownRows(listed, { all, historic })

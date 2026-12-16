@@ -1420,15 +1420,15 @@ export class FederatedCore extends RelayCore {
    * a live mirrored row shows the presence its machine mirrored, not one its last_seen decays to here; a hibernated one stays hibernated with
    * its hook wake after its bridge closed, and `waking` while a wake its machine waker accepted has not timed out
    */
-  protected override view(row: EndpointRow, shown?: Shown): EndpointView {
-    const view = super.view(row, shown)
+  protected override view(row: EndpointRow, shown?: Shown, now?: number): EndpointView {
+    const view = super.view(row, shown, now)
     const { remote, mirrored_presence: mirrored, waking_until: waking } = row as FederatedRow
     if (remote && mirrored === "hibernated")
       return {
         ...view,
         presence: "hibernated",
         ...(view.kind === "agent" && row.wake && HOOK_WAKE.test(row.wake) ? { wake: row.wake as Wake } : {}),
-        ...(waking !== null && waking !== undefined && waking > this.now() ? { waking: true as const } : {}),
+        ...(waking !== null && waking !== undefined && waking > (now ?? this.now()) ? { waking: true as const } : {}),
       }
     return remote && row.connections > 0 && (mirrored === "online" || mirrored === "idle") ? { ...view, presence: mirrored } : view
   }

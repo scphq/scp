@@ -11,7 +11,8 @@ use crate::core::{Core, SharedCore, integer, now_ms, text, timestamp};
 use crate::limits::SendGuard;
 use crate::proto::RpcError;
 use crate::scrub::find_secret;
-use crate::session::clean_text;
+use crate::search;
+use crate::session::{clean_text, js_whitespace};
 use crate::state::{ConnectionId, MailWait, Mode};
 use crate::store::{Row, SqlValue};
 use crate::views::{address, presence};
@@ -123,6 +124,28 @@ pub struct Origin<'a> {
     /// the item topic and event supplied by the host
     pub obj_tag: Option<(Option<&'a str>, &'a Value)>,
     pub provider_ask: Option<&'a crate::objectives::ProviderAsk<'a>>,
+}
+
+pub(crate) struct SendAttempt<'a> {
+    pub(crate) origin: Origin<'a>,
+    pub(crate) missed_target: Option<String>,
+}
+
+impl<'a> SendAttempt<'a> {
+    pub(crate) fn new(origin: Origin<'a>) -> Self {
+        Self {
+            origin,
+            missed_target: None,
+        }
+    }
+
+    pub(crate) fn record_miss(&mut self, address: &str, error: &RpcError) {
+        if let Some(data) = &error.data
+            && data.code == ErrorCode::NotFound
+        {
+            self.missed_target = Some(address.trim_matches(js_whitespace).into());
+        }
+    }
 }
 
 /// a send's or publish's own fields, checked
@@ -587,7 +610,32 @@ impl Core {
             },
             _ => Origin::default(),
         };
-        let sent = self.judged_send(&endpoint, &send, origin).await?;
+        let mut attempt = SendAttempt::new(origin);
+        let sent = match self.judge_attempt(&endpoint, &send, &mut attempt).await {
+            Ok(sent) => sent,
+            Err(error) => {
+                let offer = self.offers.get(&conn).copied().unwrap_or_default();
+                let Some(target) = attempt.missed_target.as_deref().filter(|target| {
+                    offer.agent_search
+                        && error
+                            .data
+                            .as_ref()
+                            .is_some_and(|data| data.code == ErrorCode::NotFound)
+                        && search::agent_target_segment(target, &self.federation.aliases).is_some()
+                }) else {
+                    return Err(error);
+                };
+                let candidates = Box::pin(self.send_candidates(
+                    &endpoint,
+                    target,
+                    origin.unverified,
+                    offer.legacy,
+                ))
+                .await
+                .unwrap_or_default();
+                return Err(search::agent_not_found(target, &candidates));
+            }
+        };
         if method == "send" || sent.get("held").is_some() {
             return Ok(sent);
         }
@@ -771,6 +819,25 @@ impl Core {
             .map_err(|_| RpcError::internal())
     }
 
+    pub(crate) async fn send_target(
+        &self,
+        sender: &Row,
+        address: &str,
+        reply_to: Option<&Row>,
+        unverified: bool,
+        attempt: &mut SendAttempt<'_>,
+    ) -> Result<Row, RpcError> {
+        let value = address.trim();
+        let row = self
+            .mail_target(value)
+            .await
+            .inspect_err(|e| attempt.record_miss(address, e))?;
+        self.check_scope(sender, &row, value, reply_to, unverified)
+            .await
+            .inspect_err(|e| attempt.record_miss(address, e))?;
+        Ok(row)
+    }
+
     /// a send as `from` to local endpoints, other machines or, with a topic as `to`, a local topic's subscribers
     pub async fn send_message(
         &mut self,
@@ -778,6 +845,17 @@ impl Core {
         params: &Map<String, Value>,
         origin: Origin<'_>,
     ) -> Result<Value, RpcError> {
+        self.send_attempt(from, params, &mut SendAttempt::new(origin))
+            .await
+    }
+
+    pub(crate) async fn send_attempt(
+        &mut self,
+        from: &str,
+        params: &Map<String, Value>,
+        attempt: &mut SendAttempt<'_>,
+    ) -> Result<Value, RpcError> {
+        let origin = attempt.origin;
         if params.contains_key("link") {
             return Err(RpcError::invalid_params(
                 "link is set by the relay, not the sender",
@@ -791,7 +869,7 @@ impl Core {
             return self.publish(from, params, origin).await;
         }
         if self.remote_send(params.get("to")).await? {
-            return self.forward(from, params, origin).await;
+            return self.forward_attempt(from, params, attempt).await;
         }
         let SendFields {
             sender,
@@ -831,10 +909,10 @@ impl Core {
         let mut fan_out = Vec::new();
         let mut pending: Vec<(String, String)> = Vec::new();
         for target in &targets {
-            let value = target
+            let input = target
                 .as_str()
-                .ok_or_else(|| RpcError::invalid_params("to is an address or list"))?
-                .trim();
+                .ok_or_else(|| RpcError::invalid_params("to is an address or list"))?;
+            let value = input.trim();
             if value == "tree:children" || value.starts_with("group:") {
                 resolved.extend(self.expand(&sender, value, reply_scope).await?);
                 if let Some(name) = value.strip_prefix("group:") {
@@ -849,10 +927,10 @@ impl Core {
                 }
                 continue;
             }
-            let row = self.mail_target(value).await?;
-            self.check_scope(&sender, &row, value, reply_scope, unverified)
-                .await?;
-            resolved.push(row);
+            resolved.push(
+                self.send_target(&sender, input, reply_scope, unverified, attempt)
+                    .await?,
+            );
         }
         let mut seen = HashSet::new();
         let recipients = resolved

@@ -273,6 +273,22 @@
       ],
       "additionalProperties": false
     },
+    "AgentCandidate": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "title": {
+          "$ref": "#/$defs/EndpointView/properties/title"
+        }
+      },
+      "required": [
+        "address",
+        "title"
+      ],
+      "additionalProperties": false
+    },
     "EndpointView": {
       "type": "object",
       "properties": {

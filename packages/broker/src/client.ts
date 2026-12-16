@@ -1,4 +1,5 @@
 import {
+  AGENT_SEARCH,
   type Claim,
   type EndpointView,
   type Envelope,
@@ -121,6 +122,7 @@ export class RelayClient {
   private readonly writer = new LineWriter()
   private socket!: Conn<undefined>
   private closedError: Error | undefined
+  private searchSupported = false
   private listeners: ((method: string, params: unknown) => void)[] = []
 
   static connect(path: string): Promise<RelayClient> {
@@ -169,10 +171,15 @@ export class RelayClient {
     })
   }
 
+  get agentSearch(): boolean {
+    return this.searchSupported
+  }
+
   async hello(hello: Hello): Promise<HelloResult> {
-    const params = { protocol: PROTOCOL, capabilities: [LOCAL_ADDRESSES], ...hello }
+    const params = { protocol: PROTOCOL, capabilities: [LOCAL_ADDRESSES, AGENT_SEARCH], ...hello }
+    let result: HelloResult
     try {
-      return await this.request<HelloResult>("hello", params)
+      result = await this.request<HelloResult>("hello", params)
     } catch (error) {
       if (!(error instanceof RelayError) || error.code !== "invalid_params") throw error
       if (params.process_key === undefined && params.claim?.process_key === undefined) throw error
@@ -181,8 +188,10 @@ export class RelayClient {
         params.claim = { ...params.claim }
         delete params.claim.process_key
       }
-      return this.request<HelloResult>("hello", params)
+      result = await this.request<HelloResult>("hello", params)
     }
+    this.searchSupported = Array.isArray(result.capabilities) && result.capabilities.includes(AGENT_SEARCH)
+    return result
   }
 
   rules(endpoint?: string): Promise<ScopeView> {

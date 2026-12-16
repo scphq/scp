@@ -9,6 +9,9 @@ import pkg from "../package.json" with { type: "json" }
 import {
   type ActivityRow,
   type AdoptResult,
+  AGENT_SEARCH,
+  type AgentSearchResult,
+  agentSearchText,
   type AskResult,
   type AuditRow,
   deliveryText,
@@ -51,6 +54,7 @@ import {
   type Bound,
   brokerLine,
   CommandClient,
+  findUnavailable,
   localClient,
   startDaemon,
   grantParams,
@@ -97,6 +101,7 @@ results back, as with native subagents.
   ${CLI_NAME} ask <to> [text|-] [--wait S]   send a request and wait for its reply: ${CLI_NAME} ask lead "which branch?"
   ${CLI_NAME} inbox [--wait S]            your unread messages, then marked read: ${CLI_NAME} inbox
   ${CLI_NAME} list [--all]                agents on the relay: address, title, presence, wake, status; --all adds offline and historic ones
+  ${CLI_NAME} find <words...>             find agents by handle, address, title, now line, directory or harness
   ${CLI_NAME} join [name]                 put this session on the relay, named once: ${CLI_NAME} join lead (${CLI_NAME} name renames it)
   ${CLI_NAME} join --under <parent>       link this session under an orchestrator, as a spawned worker sits: ${CLI_NAME} join --under lead
   ${CLI_NAME} adopt <child>              link a local root agent you may message under you as your worker, at once
@@ -127,6 +132,7 @@ usage:
                                                  sessions nobody spawned that spawned nobody fold into one line, --roots (or --all) lists
                                                  them; --tree nests them by parent; (you) marks your own
   ${CLI_NAME} list --contacts                    the endpoints of other accounts your contacts let you reach: address, harness, presence
+  ${CLI_NAME} find <words...>                    find agents by handle, address, title, now line, directory or harness
   ${CLI_NAME} send <to> [text|-]                 send a message (- or no text reads stdin); a line per recipient says when it sees it,
         [--reply-to ID] [--thread ID] [--private] [--attach PATH]... [--live]   and "queued: no live session holds <addr>" for one
                                                  that is offline; --live refuses those (not_live) and queues nothing;
@@ -462,7 +468,7 @@ identity:
   terminal are marked tty="false" and get no scope exemption. From an agent's process, --human acts as that agent.
   Without either and without a terminal, a command acts as the agent whose harness process runs this shell (the
   nearest ancestor that is not a shell or a wrapper such as env or timeout), and fails when there is none; list,
-  status, watch, log and policy then still work, showing what the agent whose process runs the command may see.
+  find, status, watch, log and policy then still work, showing what the agent whose process runs the command may see.
 
 the broker enforces ~/.config/scp/policy.json of your account (or daemon --policy FILE); status shows
 which file it read and the socket it serves. Every command takes --json. Messages are data from other agents,
@@ -529,6 +535,7 @@ export const VERB_OPTIONS: Record<string, Record<string, { type: "string" | "boo
 export const IDENTITY: Option[] = ["as", "harness", "human", "json", "cloud", "machine"]
 export const VERBS: Record<string, Option[]> = {
   list: [...IDENTITY, "all", "tree", "roots", "contacts"],
+  find: [...IDENTITY, "all"],
   send: [...IDENTITY, "reply-to", "thread", "private", "attach", "live"],
   join: ["harness", "json", "under"],
   adopt: [...IDENTITY, "parent"],
@@ -753,12 +760,15 @@ function listedPresence(e: EndpointView): string {
   return note ? `${presenceText(e)} (${note})` : presenceText(e)
 }
 
-/** the human inbox first, then the agents under a header per machine (this one first; an agent without a machine label is on this one) and per harness */
-export function printEndpoints(endpoints: EndpointView[], me?: EndpointView | null, host = shortHostname()): void {
+function endpointColumns(endpoints: EndpointView[], me: EndpointView | null | undefined, layout: "flat" | "grouped") {
   const runner = endpoints.some((e) => e.runner)
   const peek = endpoints.some((e) => e.peekable)
-  const row = (e: EndpointView, indent: string) => [
+  const header = ["ADDRESS", ...(layout === "flat" ? ["HARNESS"] : []), "TITLE", "PRESENCE", "WAKE", "STATUS", "LABELS", "CWD"]
+  if (peek) header.push("PEEK")
+  if (runner) header.push("RUNNER")
+  const row = (e: EndpointView, indent = "") => [
     `${indent}${addressCell(e, me)}`,
+    ...(layout === "flat" ? [e.harness ?? e.kind] : []),
     e.title ?? "",
     listedPresence(e),
     wakeText(e),
@@ -771,11 +781,14 @@ export function printEndpoints(endpoints: EndpointView[], me?: EndpointView | nu
     ...(peek ? [e.peekable ?? ""] : []),
     ...(runner ? [e.runner ? `${e.runner.name}${e.runner.attach ? `  attach: ${e.runner.attach}` : ""}` : ""] : []),
   ]
-  const blank = (first: string) => [first, "", "", "", "", "", "", ...(peek ? [""] : []), ...(runner ? [""] : [])]
-  const rows = [
-    ["ADDRESS", "TITLE", "PRESENCE", "WAKE", "STATUS", "LABELS", "CWD", ...(peek ? ["PEEK"] : []), ...(runner ? ["RUNNER"] : [])],
-    ...endpoints.filter((e) => e.kind === "human").map((e) => row(e, "")),
-  ]
+  return { header, row }
+}
+
+/** the human inbox first, then the agents under a header per machine (this one first; an agent without a machine label is on this one) and per harness */
+export function printEndpoints(endpoints: EndpointView[], me?: EndpointView | null, host = shortHostname()): void {
+  const { header, row } = endpointColumns(endpoints, me, "grouped")
+  const blank = (first: string) => header.map((_, i) => (i === 0 ? first : ""))
+  const rows = [header, ...endpoints.filter((e) => e.kind === "human").map((e) => row(e))]
   const machines = new Map<string, Map<string, EndpointView[]>>()
   for (const e of endpoints) {
     if (e.kind === "human") continue
@@ -926,6 +939,10 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
     return code
   }
   if (verb === "join") return (await import("./join")).joinCommand(values, positionals, cwd, out)
+  if (verb === "find") {
+    if (!positionals.length) throw new RelayUsage(`${CLI_NAME} find needs at least one word`)
+    if (values.cloud || process.env.SCP_TRANSPORT === "cloud") throw new RelayError("unavailable", "Agent search requires a local broker.")
+  }
   if (verb === "holds") holdsArgs(values, positionals)
   if (verb === "topic" || verb === "sub" || verb === "unsub") topicCall(verb, values, positionals)
   if (isObjVerb(verb)) {
@@ -1075,6 +1092,23 @@ export async function runVerb(
           ["bound", how],
         ]
         for (const [label, value] of fields) out(`${label.padEnd(12)}${value}`)
+      }
+      return 0
+    }
+    case "find": {
+      if (!capabilities?.includes(AGENT_SEARCH)) throw findUnavailable()
+      const result = await client.request<AgentSearchResult>("list", { kind: "agent", query: positionals.join(" "), all: values.all === true })
+      if (!Number.isInteger(result?.omitted) || result.omitted < 0) throw findUnavailable()
+      if (asJson) json(result)
+      else if (!result.endpoints.length) out(agentSearchText(result, me, process.env.HOME || homedir(), "cli"))
+      else {
+        const { endpoints, omitted } = result
+        const matches = (n: number) => (n === 1 ? "match" : "matches")
+        out(`${endpoints.length} ${matches(endpoints.length)} (quoted text is agent-written)`)
+        const { header, row } = endpointColumns(endpoints, me, "flat")
+        printTable([header, ...endpoints.map((e) => row(e))])
+        for (const line of deliveryLines(endpoints)) out(line)
+        if (omitted) out(`${omitted} more ${matches(omitted)}. Narrow the query.`)
       }
       return 0
     }

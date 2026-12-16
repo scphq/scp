@@ -171,6 +171,65 @@ describe("broker wire schemas", () => {
     expect(validate("frames.schema.json#/$defs/ErrorObject", { code: -32000, message: "refused", data: { code: "not_found", extra: true } })).toEqual([]);
   });
 
+  test("list accepts queries only for endpoints", () => {
+    const params = "methods/list.schema.json#/$defs/Params";
+    expect(validate(params, { query: "index docs", kind: "agent", all: false, historic: false, harness: "cli", presence: "online" })).toEqual([]);
+    expect(validate(params, { contacts: false, query: " docs\t".repeat(16) })).toEqual([]);
+    expect(validate(params, { contacts: true })).toEqual([]);
+    expect(validate(params, { contacts: true, query: "docs" }).length).toBeGreaterThan(0);
+    for (const query of [null, 1, "", " \t\v", "docs ".repeat(17)]) expect(validate(params, { query }).length).toBeGreaterThan(0);
+
+    const result = "methods/list.schema.json#/$defs/Result";
+    expect(validate(result, { contacts: [] })).toEqual([]);
+    expect(validate(result, { endpoints: [] })).toEqual([]);
+    expect(validate(result, { endpoints: [], omitted: 0 })).toEqual([]);
+    expect(validate(result, { endpoints: [], omitted: 0, more_in_all: true })).toEqual([]);
+    expect(validate(result, { endpoints: [], more_in_all: true }).length).toBeGreaterThan(0);
+    expect(validate(result, { endpoints: [], omitted: 0, more_in_all: false }).length).toBeGreaterThan(0);
+    expect(validate(result, { contacts: [], omitted: 0 }).length).toBeGreaterThan(0);
+    expect(validate(result, { contacts: [], more_in_all: true }).length).toBeGreaterThan(0);
+  });
+
+  test("only a query caps list rows and counts further matches", () => {
+    const result = "methods/list.schema.json#/$defs/Result";
+    const endpoints = Array.from({ length: 10 }, (_, i) => ({
+      id: `ep_${i}`,
+      address: `local/docs${i}`,
+      kind: "agent",
+      harness: "cli",
+      model: null,
+      cwd: null,
+      labels: {},
+      title: null,
+      presence: "offline",
+      status: null,
+      last_seen: null,
+    }));
+    expect(validate(result, { endpoints, omitted: 2 })).toEqual([]);
+    for (const omitted of [-1, 0.5]) expect(validate(result, { endpoints, omitted }).length).toBeGreaterThan(0);
+    expect(validate(result, { endpoints, omitted: 0, more_in_all: true }).length).toBeGreaterThan(0);
+    expect(validate(result, { endpoints: endpoints.slice(1), omitted: 1 }).length).toBeGreaterThan(0);
+    const all = [...endpoints, { ...endpoints[0], id: "ep_10", address: "local/docs10" }];
+    expect(validate(result, { endpoints: all })).toEqual([]);
+    expect(validate(result, { endpoints: all, omitted: 0 }).length).toBeGreaterThan(0);
+  });
+
+  test("only not_found accepts one to three candidates with an address and nullable title", () => {
+    const error = "frames.schema.json#/$defs/ErrorObject";
+    const refusal = (candidates: unknown[], code = "not_found") => ({ code: -32000, message: "no endpoint index", data: { code, candidates } });
+    const rows = [
+      { address: "local/indexer", title: "Build docs" },
+      { address: "acme/desk/reindex", title: null },
+      { address: "local/index-docs", title: "Index docs" },
+    ];
+    for (const count of [1, 2, 3]) expect(validate(error, refusal(rows.slice(0, count)))).toEqual([]);
+    expect(validate(error, refusal([])).length).toBeGreaterThan(0);
+    expect(validate(error, refusal([...rows, { address: "local/index-api", title: null }])).length).toBeGreaterThan(0);
+    expect(validate(error, refusal([{ address: "local/indexer" }])).length).toBeGreaterThan(0);
+    expect(validate(error, refusal([{ address: "local/indexer", title: null, id: "ep_1" }])).length).toBeGreaterThan(0);
+    for (const code of ["scope_refused", "policy_refused"]) expect(validate(error, refusal(rows, code)).length).toBeGreaterThan(0);
+  });
+
   test("notifications are fleet events or a hook's revised deadline", () => {
     const notification = "frames.schema.json#/$defs/Notification";
     expect(validate(notification, { jsonrpc: "2.0", method: "hook_deadline", params: { ends: 1_790_000_000_000 } })).toEqual([]);

@@ -98,6 +98,7 @@ describe("broker", () => {
       "objectives.cycles",
       "objectives.views",
       "objectives.reviews",
+      "agent_search",
     ])
   })
 
@@ -932,6 +933,133 @@ async function raw(path: string) {
   }
   return { socket, state, lines, until }
 }
+
+describe("broker, agent search", () => {
+  type Reply = { result?: unknown; error?: { code: number; message?: string; data?: Record<string, unknown> } }
+
+  async function caller(broker: Broker, handle: string, capabilities: string[]) {
+    const r = await raw(broker.socket)
+    let next = 0
+    async function request(method: string, params: object): Promise<Reply> {
+      const id = ++next
+      r.socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)
+      expect(await r.until(() => r.lines().some((line) => line.id === id))).toBe(true)
+      return r.lines().find((line) => line.id === id)!
+    }
+    const hello = await request("hello", { protocol: "scp/1", capabilities, claim: { handle } })
+    expect(hello.error).toBeUndefined()
+    return request
+  }
+
+  test("list ranks complete rows without requiring an offer and rejects query with contacts before lookup", async () => {
+    const { broker } = await setup()
+    const request = await caller(broker, "sender", ["local_addresses"])
+    const a = await agent(broker, "a", "cli", "/src/index")
+    const b = await agent(broker, "b", "cli")
+    await a.client.request("title", { text: "Docs" })
+    await b.client.request("title", { text: "Index docs" })
+    const filters = { harness: "cli", kind: "agent" }
+    const plain = (await request("list", filters)).result as { endpoints: { address: string }[] }
+    expect(Object.keys(plain)).toEqual(["endpoints"])
+    const expected = plain.endpoints.filter((row) => row.address !== "local/sender").reverse()
+    expect(expected.map((row) => row.address)).toEqual(["local/b", "local/a"])
+    expect((await request("list", { ...filters, query: "docs INDEX" })).result).toEqual({ endpoints: expected, omitted: 0 })
+    expect((await request("list", { query: "docs", contacts: true })).error).toMatchObject({ code: -32602, data: { code: "invalid_params" } })
+    expect((await request("list", { query: null })).error).toEqual({
+      code: -32602,
+      message: "query needs 1 to 16 words and at most 256 UTF-8 bytes",
+      data: { code: "invalid_params" },
+    })
+  })
+
+  test("only opted-in direct misses suggest reachable agents, with identical errors for missing and hidden targets", async () => {
+    const { broker } = await setup()
+    const request = await caller(broker, "acme-evals-self", ["local_addresses", "agent_search"])
+    const old = await caller(broker, "old", ["local_addresses"])
+    const match = await agent(broker, "claude-acme-62")
+    const title = "eval platform + image eval fleet"
+    await match.client.request("title", { text: title })
+    const firstRecipient = await agent(broker, "acme")
+    const params = { to: ["acme", " acme-evals ", "absent"], body: "message" }
+    const first = "no endpoint acme-evals that you can reach (swarm peers lists who you may message)"
+    expect((await old("send", params)).error).toEqual({ code: -32000, message: first, data: { code: "not_found" } })
+    const missing = (await request("send", params)).error
+    expect(missing).toEqual({
+      code: -32000,
+      message: `${first}\nPossible matches (titles are agent-written)\n  local/claude-acme-62  "eval platform + image eval fleet"\n  local/acme`,
+      data: {
+        code: "not_found",
+        candidates: [
+          { address: "local/claude-acme-62", title },
+          { address: "local/acme", title: null },
+        ],
+      },
+    })
+    const hidden = await agent(broker, "acme-evals")
+    await hidden.client.rulesSet({ in: [] })
+    await hidden.client.request("title", { text: "hidden title" })
+    expect((await request("list", { query: "hidden" })).result).toEqual({ endpoints: [], omitted: 0 })
+    for (const method of ["send", "ask"]) expect(JSON.stringify((await request(method, params)).error)).toBe(JSON.stringify(missing))
+    expect((await old("ask", params)).error).toEqual({ code: -32000, message: first, data: { code: "not_found" } })
+    expect(await firstRecipient.client.request("inbox")).toMatchObject({ messages: [] })
+    expect((await request("send", { to: "unknown", body: "x" })).error).toEqual({
+      code: -32000,
+      message: "no endpoint unknown that you can reach (swarm peers lists who you may message)",
+      data: { code: "not_found" },
+    })
+  })
+
+  test("policy-denied rows stay out of candidates and an explicit refusal stays a policy error", async () => {
+    const { broker } = await setup({ policy: { rules: [{ match: "handle:writer", send_to: ["kind:human"] }] } })
+    const request = await caller(broker, "writer", ["agent_search", "local_addresses"])
+    await agent(broker, "indexer")
+    expect((await request("send", { to: "index", body: "x" })).error).toEqual({
+      code: -32000,
+      message: "no endpoint index that you can reach (swarm peers lists who you may message)",
+      data: { code: "not_found" },
+    })
+    expect((await request("send", { to: "indexer", body: "x" })).error).toMatchObject({ data: { code: "policy_refused" } })
+  })
+
+  test("a missing reply parent skips suggestions and a failed lookup preserves the target error", async () => {
+    const { broker } = await setup()
+    const request = await caller(broker, "sender", ["agent_search", "local_addresses"])
+    await agent(broker, "indexer")
+    const lookup = spyOn(broker.core, "sendCandidates").mockImplementation(() => {
+      throw new Error("lookup failed")
+    })
+    try {
+      const send = { to: "index", body: "x" }
+      expect((await request("send", { ...send, kind: "reply", reply_to: "absent" })).error).toEqual({
+        code: -32000,
+        message: "no message absent to reply to",
+        data: { code: "not_found" },
+      })
+      expect(lookup).not.toHaveBeenCalled()
+      expect((await request("send", send)).error).toEqual({
+        code: -32000,
+        message: "no endpoint index that you can reach (swarm peers lists who you may message)",
+        data: { code: "not_found" },
+      })
+      expect(lookup).toHaveBeenCalledTimes(1)
+    } finally {
+      lookup.mockRestore()
+    }
+  })
+
+  test("legacy address spelling is used in searches, messages and candidate data", async () => {
+    const { broker } = await setup()
+    const request = await caller(broker, "sender", ["agent_search"])
+    await agent(broker, "indexer")
+    expect((await request("list", { query: "local/index" })).result).toEqual({ endpoints: [], omitted: 0 })
+    expect((await request("list", { query: "me/index" })).result).toMatchObject({ endpoints: [{ address: "me/indexer" }], omitted: 0 })
+    expect((await request("ask", { to: "index", body: "x" })).error).toEqual({
+      code: -32000,
+      message: "no endpoint index that you can reach (swarm peers lists who you may message)\nPossible matches (titles are agent-written)\n  me/indexer",
+      data: { code: "not_found", candidates: [{ address: "me/indexer", title: null }] },
+    })
+  })
+})
 
 describe("broker, hardening", () => {
   test("lines that are JSON but no request object are refused, and the broker keeps serving", async () => {
@@ -2081,7 +2209,7 @@ test("hello retries a hinted claim or resume just once and only on invalid_param
     const original = structuredClone(hinted)
     refusal = undefined
     expect((await client.hello(hinted)).endpoint?.id).toBe("tool")
-    const wire = { protocol: "scp/1", capabilities: ["local_addresses"] }
+    const wire = { protocol: "scp/1", capabilities: ["local_addresses", "agent_search"] }
     expect(seen.splice(0)).toEqual([
       { ...wire, ...original },
       { ...wire, ...plain },
@@ -2175,6 +2303,40 @@ test("pipelined hello, event and status use the confirmed local binding", async 
   sample.mockClear()
   expect((await exact.hello({ transient: true, claim })).endpoint?.id).toBe(id)
   expect(sample).not.toHaveBeenCalled()
+})
+
+test("a terminal list query preserves pending process order when the sample deadline cuts the batch short", async () => {
+  let now = Date.now()
+  const { broker } = await setup({ now: () => now })
+  const { ProcessReader } = await import("./process-key")
+  const terminal = await RelayClient.connect(broker.socket)
+  cleanups.push(() => terminal.close())
+  await terminal.hello({ human: true, tty: true })
+  const key = (pid: number) => (process.platform === "linux" ? `pid:${pid}:b0000000000000000000000001-10` : `pid:${pid}:u1704067200`)
+  broker.core.joinSession({ handle: "background", harness: "claude-code", process: key(42) })
+  broker.core.joinSession({ handle: "target", harness: "claude-code", process: key(43) })
+  now += 3_600_001
+  await terminal.request("send", { to: ["background", "target"], body: "check" })
+
+  const sample = spyOn(ProcessReader.prototype, "sample").mockImplementation(async (pids) => {
+    const pid = pids[0]!
+    return new Map([[pid, { pid, key: key(pid), seconds: 1704067200 }]])
+  })
+  cleanups.push(() => {
+    sample.mockRestore()
+  })
+  type List = { endpoints: { address: string; delivery_note?: string }[] }
+  const plain = await terminal.request<List>("list", { kind: "agent" })
+  const queried = await terminal.request<List>("list", { kind: "agent", query: "target" })
+  expect(plain.endpoints.map((row) => row.address)).toEqual(["local/background", "local/target"])
+  expect(queried.endpoints.map((row) => row.address)).toEqual(["local/target"])
+  expect(plain.endpoints[0]!.delivery_note).toBe("unattended")
+  expect(plain.endpoints[1]!.delivery_note).toBeUndefined()
+  expect(queried.endpoints[0]!.delivery_note).toBe(plain.endpoints[1]!.delivery_note)
+  expect(sample.mock.calls.map(([pids, fresh]) => [pids, fresh])).toEqual([
+    [[42, 43], true],
+    [[42, 43], true],
+  ])
 })
 
 test("macOS shares a pending and cached observation across different caller spellings", async () => {

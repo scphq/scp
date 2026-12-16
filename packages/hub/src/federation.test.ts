@@ -95,6 +95,21 @@ test("mirror candidates read local agents in the history window, plus live agent
 })
 
 describe("wake", () => {
+  test("search checks a mirrored agent's wake deadline at the start of the pass", () => {
+    let reads = 0
+    const { core } = setup({ machine: "laptop", now: () => START + 2 * reads++ })
+    core.mirror("desk", [view("local/sleeper", { presence: "hibernated", wake: "hook:vm" })])
+    const id = core.remoteEndpoint("desk", "sleeper")
+    core.markWaking(id, START + 1)
+
+    reads = 0
+    expect(core.searchList("sleeper", {}, false).endpoints[0]).toMatchObject({ id, presence: "hibernated", waking: true })
+    expect(reads).toBe(1)
+
+    reads = 0
+    expect(core.list({ kind: "agent" })[0]!.waking).toBeUndefined()
+  })
+
   test("a full mirror withdraws omitted broker wakes only after the last part", () => {
     const { core: hub, clock, db } = setup({ user: "ada", auth: "account" })
     const last_seen = new Date(clock.now).toISOString()

@@ -1,4 +1,8 @@
 import {
+  AGENT_SEARCH,
+  type AgentCandidate,
+  agentNotFoundMessage,
+  SendTargetMiss,
   LOCAL_ADDRESSES,
   legacyAddresses,
   OBJ_MUTATING,
@@ -167,6 +171,7 @@ interface Connection {
   closeWaiters?: Set<() => void>
   /** the hello did not announce `local_addresses`: a client before SPEC 1.1, which reads local addresses as `me/` */
   legacy?: boolean
+  agentSearch?: boolean
   hookCalls?: HookCalls
   plainObserver?: boolean
 
@@ -1638,6 +1643,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (method === "hello") {
       if (s.data.endpoint || s.data.observer) throw new RelayError("invalid_params", "hello was already called on this connection")
       s.data.legacy = !(Array.isArray(params.capabilities) && params.capabilities.includes(LOCAL_ADDRESSES))
+      s.data.agentSearch = Array.isArray(params.capabilities) && params.capabilities.includes(AGENT_SEARCH)
       if (params.protocol !== PROTOCOL) throw new RelayError("invalid_params", `this broker speaks ${PROTOCOL}`)
       if (params.transient === true) {
         if (params.human === true || params.observe === true || params.resume !== undefined) {
@@ -1878,8 +1884,21 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         if (topic !== undefined) throw new RelayError("invalid_params", `${String(topic).trim()} is a topic: use publish`)
         const send: SendParams = { ...(params as unknown as SendParams), ...(attachments ? { attachments } : {}) }
         if (method === "ask") send.kind = "request"
-        const origin = s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }
-        const result = await judge.send(me, send, origin, deliver)
+        const origin: JudgeOrigin = s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }
+        let result: SendResult
+        try {
+          result = await judge.send(me, send, origin, deliver)
+        } catch (error) {
+          if (!s.data.agentSearch || !(error instanceof SendTargetMiss)) throw error
+          let candidates: AgentCandidate[]
+          try {
+            candidates = core.sendCandidates(me, error.target, origin.unverified === true, s.data.legacy === true)
+          } catch {
+            throw error
+          }
+          if (!candidates.length) throw error
+          throw new RelayError(error.code, agentNotFoundMessage(error.target, candidates), undefined, { code: error.code, candidates })
+        }
         if (method === "send" || result.held || result.queued) return result
         return awaitReply(s, result.id, waitSeconds(params.wait_s), result)
       }
@@ -3351,7 +3370,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const org = "objectives.reviews.org"
     const local = objServed ? ["objectives", ...(objProvider?.capabilities() ?? core.objParts())].filter((part) => part !== org) : []
     if (objServed && bridge?.objForward && servesReviews(bridge.objectiveRoute?.())) local.push(org)
-    return [...BROKER_CAPABILITIES, ...(options.hook ? ["hook"] : []), ...local]
+    return [...BROKER_CAPABILITIES, ...(options.hook ? ["hook"] : []), ...local, AGENT_SEARCH]
   }
 
   /** a watcher whose endpoint disappeared no longer receives frames */
@@ -3703,12 +3722,17 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
 
   async function list(s: Conn<Connection>, params: Record<string, unknown>, viewer: string | undefined) {
     const pending = new Map<string, number>()
-    const listed = core.list({ ...(params as Parameters<FederatedCore["list"]>[0]), viewer, peekable: viewer === undefined }, sessionPresence(), true, pending)
+    const filters = { ...(params as Parameters<FederatedCore["list"]>[0]), viewer, peekable: viewer === undefined }
+    const query = "query" in params
+    const legacy = query && s.data.legacy === true
+    const listed = query
+      ? core.searchList(params.query, filters, legacy, sessionPresence(), pending)
+      : { endpoints: core.list(filters, sessionPresence(), true, pending) }
     if (pending.size) {
       const rows = await reader.sample([...pending.values()], true, s.data.hookDeadline)
-      if (!s.data.closed && viewerOf(s) === undefined) core.confirmUnattended(listed, pending, rows)
+      if (!s.data.closed && viewerOf(s) === undefined) core.confirmUnattended(listed.endpoints, pending, rows, legacy)
     }
-    return { endpoints: await runners.enrich(listed) }
+    return { ...listed, endpoints: await runners.enrich(listed.endpoints) }
   }
 
   /**
@@ -3718,12 +3742,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   function observe(s: Conn<Connection>, method: string, params: Record<string, unknown>): unknown {
     const viewer = viewerOf(s)
     switch (method) {
-      case "list":
+      case "list": {
         if (params.contacts === true) {
+          if ("query" in params) throw new RelayError("invalid_params", "query cannot be combined with contacts")
           if (!bridge) throw new RelayError("unavailable", `this broker is not linked to a hub (${CLI_NAME} cloud enable), so it reaches no contacts`)
           return bridge.contacts().then((contacts) => ({ contacts }))
         }
         return list(s, params, viewer)
+      }
       case "topics": {
         if (params.topic !== undefined && globalTopic(params.topic)) return forwardTopic(s, method, params)
         const local = core.topics(viewer ?? null, { topic: params.topic })
