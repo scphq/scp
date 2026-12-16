@@ -15,26 +15,26 @@ export class DockerTarget implements Target {
   async start(limits: Record<string, number> = {}, wake: Partial<HubWakeOptions> = {}, extraServeArgs: string[] = []) {
     try {
       await this.docker(["volume", "create", this.volume]);
-      const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-      const port = reservation.port;
-      await reservation.stop(true);
-      const args = [
-        "run",
-        "-d",
-        "--name",
-        this.container,
-        "-p",
-        `127.0.0.1:${port}:8787`,
-        "-v",
-        `${this.volume}:/data`,
-        containerImage!,
-        "serve",
-        ...extraServeArgs,
-      ];
+      const args = ["-v", `${this.volume}:/data`, containerImage!, "serve", ...extraServeArgs];
       for (const [key, value] of Object.entries(limits)) args.push("--limit", `${key}=${value}`);
       for (const [key, value] of Object.entries(wake)) args.push("--wake", `${key}=${value}`);
-      await this.docker(args);
-      this.url = `http://127.0.0.1:${port}`;
+      // Pin the published port so a container restart preserves the relay address.
+      const ports: number[] = [];
+      for (;;) {
+        const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+        const port = reservation.port!;
+        await reservation.stop(true);
+        ports.push(port);
+        try {
+          await this.docker(["run", "-d", "--name", this.container, "-p", `127.0.0.1:${port}:8787`, ...args]);
+          this.url = `http://127.0.0.1:${port}`;
+          break;
+        } catch (error) {
+          if (!/address already in use|port is already allocated/i.test(String(error))) throw error;
+          if (ports.length === 5) throw new Error(`container address in use after ${ports.length} attempts on ports ${ports.join(", ")}`, { cause: error });
+          await this.docker(["rm", "-f", this.container]);
+        }
+      }
       await this.healthy();
       return { url: this.url };
     } catch (error) {
