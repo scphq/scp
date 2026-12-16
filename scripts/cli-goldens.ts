@@ -7,6 +7,7 @@ import { CODEX_ACTION } from "../packages/cli/src/codex-hooks";
 import { OPTIONS, RelayUsage, type Values } from "../packages/cli/src/common";
 import { hookClient } from "../packages/cli/src/hooks";
 import {
+  deliveryLines,
   fleetLine,
   groupText,
   hoistIdentity,
@@ -21,6 +22,8 @@ import {
   VERB_OPTIONS,
   VERBS,
 } from "../packages/cli/src/main";
+import { listLine } from "../packages/core/src/mcp-tools";
+import type { EndpointView } from "../packages/core/src/protocol";
 import { ObjectivesClient } from "../packages/core/src/obj-client";
 import { objContextText, objEventLine, objLines } from "../packages/core/src/obj-text";
 import { handbackLinks, handbackOps, spawnObjective } from "../packages/cli/src/obj-fleet";
@@ -176,7 +179,10 @@ function printed(run: () => unknown): { lines: string[]; result: unknown } {
   const log = console.log;
   const write = process.stdout.write;
   console.log = (line: string) => lines.push(`${line}\n`);
-  process.stdout.write = ((chunk: string) => lines.push(chunk)) as typeof process.stdout.write;
+  process.stdout.write = ((chunk: string) => {
+    lines.push(chunk);
+    return true;
+  }) as typeof process.stdout.write;
   try {
     const result = run();
     return { lines: lines.join("").split("\n").slice(0, -1), result };
@@ -286,6 +292,18 @@ function fleetGoldens(): string {
       const { lines, result } = printed(() => printSummary(snapshot as unknown as Snapshot, me as never, all, CODEX_ACTION));
       return { snapshot, me, all, lines, quotes: result };
     });
+    const unreported = agent("local/a", { hook_note: "no_hook_reported" }) as EndpointView;
+    const row: EndpointView = { ...unreported, delivery_note: "no_push" };
+    const snapshot: Snapshot = { endpoints: [unreported], activity: [], broker: { hooks: { late: 3, abandoned: 1 } } as Snapshot["broker"] };
+    const remedies = deliveryLines([row]);
+    const notes = {
+      row,
+      snapshot,
+      endpoints: [...printed(() => printEndpoints([row], null, "laptop")).lines, ...remedies],
+      tree: [...printed(() => printTree([row], null)).lines, ...remedies],
+      status: [...printed(() => printSummary(snapshot, null, false, CODEX_ACTION)).lines, ...deliveryLines([row], snapshot.endpoints)],
+      relay_list: listLine(row),
+    };
     const events = [
       { at, type: "presence", endpoint: "local/a", presence: "online", harness: "pi" },
       { at, type: "presence", endpoint: "local/a", presence: "offline" },
@@ -376,7 +394,7 @@ function fleetGoldens(): string {
       ["/opt/scp-hook", 1, "hook"],
       42,
     ].map((command) => ({ command, client: hookClient(command) ?? null }));
-    return `${JSON.stringify({ tables, views, summaries, events, sorted, hooks }, null, 2)}\n`;
+    return `${JSON.stringify({ tables, views, summaries, notes, events, sorted, hooks }, null, 2)}\n`;
   } finally {
     process.env.HOME = saved;
   }

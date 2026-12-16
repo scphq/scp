@@ -973,6 +973,57 @@ brokerSuite("broker session zone", (start) => {
     await heals(start, { ...pair, toolTimes: atStart, hookTimes: atStart }, null);
   }, 60_000);
 
+  test("the terminal sees unattended mail on the first list after restart", async () => {
+    const { a } = observation();
+    const broker = await start();
+    const owner = await broker.hook({ handle: "coordinator", ...claim(a, null) });
+    const id = owner.hello.endpoint!.id;
+    await (await broker.human()).request("send", { to: hook, body: "check" });
+    await broker.closeWires();
+    await broker.target.stop();
+    database(broker, (db) => {
+      const old = Date.now() - 3_601_000;
+      db.query("UPDATE endpoints SET created_at = ?, hook_owned = ?, hook_seen = ? WHERE id = ?").run(old, old, old, id);
+    });
+    await broker.target.start();
+    const terminal = await broker.human();
+    expect((await agents(terminal)).find((e) => e.id === id)?.delivery_note).toBe("unattended");
+    const scoped = await agents(await broker.human(false));
+    expect(scoped.find((e) => e.id === id)).not.toHaveProperty("delivery_note");
+    const resumed = await broker.hook({ handle: "coordinator", ...claim(a, null) });
+    expect(resumed.hello.endpoint!.id).toBe(id);
+    expect((await agents(terminal)).find((e) => e.id === id)?.delivery_note).toBe("no_push");
+  });
+
+  test("possible split requires a unique exact pair and permission to message both", async () => {
+    const { legacy, second } = observation();
+    const before = { created: second * 1000 - 1, hookSeen: Date.now(), lastSeen: Date.now() };
+    for (const [variant, possible] of [
+      [{ toolId: null }, true],
+      [{ hookId: null, hookSurface: harness }, true],
+      [{ toolId: null, hookId: null }, true],
+      [{ toolId: null, toolSurface: "other" }, false],
+      [{ toolId: null, third: legacy(0) }, false],
+      [{ toolId: null, silent: true }, false],
+      [{ toolId: null, a: legacy(7201) }, false],
+      [{ toolId: null, toolTimes: before }, false],
+      [{ hookId: null, hookTimes: before }, false],
+    ] as const) {
+      const { broker, human, wire, survivor } = await held(start, variant);
+      const row = (await agents(human)).find((e) => e.id === survivor);
+      expect(row?.delivery_note).toBe(possible ? "possible_split" : "no_push");
+      expect(row).not.toHaveProperty("wake_on");
+      if (possible) {
+        await wire.request("rules_set", { in: ["tree:children"] });
+        const hidden = await agents(await broker.human(false));
+        expect(hidden.find((e) => e.id === survivor)?.delivery_note).toBe("no_push");
+        expect(JSON.stringify(hidden)).not.toContain(tool);
+      }
+      await broker.target.stop();
+      database(broker, (db) => history(db));
+    }
+  }, 60_000);
+
   test("zone discovery without session ids shows the hook and only the active MCP wake after reconnect", async () => {
     const { broker, token, id, survivor, b } = await seed(start, { toolId: null, hookId: null });
     const first = await resume(broker, token, { instance });

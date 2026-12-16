@@ -241,6 +241,7 @@ fn list<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
                 &home,
             )
         });
+        print(view::delivery_lines(shown.iter().copied(), None));
         notes(view::hidden_note(hidden, historic));
         notes(view::fold_note(endpoints.len() - shown.len()));
         Ok(0)
@@ -550,6 +551,16 @@ fn status<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
         }
         let (lines, quotes) = view::summary(&snapshot, &opened.me, all, hook_advice);
         print(lines);
+        if !opened.broker.is_null()
+            && let Ok(listed) = ask(opened, "list", vec![("all", Value::Bool(all))]).await
+            && let Some(rows) = listed.get("endpoints")
+            && let Some(seen) = snapshot.get("endpoints")
+        {
+            print(view::delivery_lines(
+                rows.items().iter(),
+                Some(seen.items()),
+            ));
+        }
         let shown = flags.on("activity") && length(snapshot.get("activity"))? > 0;
         if shown {
             out("");

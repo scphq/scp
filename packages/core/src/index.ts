@@ -35,6 +35,7 @@ export * from "./rollout"
 export {
   clock,
   collapseTools,
+  deliveryNoteText,
   deliveryText,
   depthText,
   PREAMBLE,

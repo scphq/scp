@@ -8,9 +8,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::authority::Actor;
-use crate::state::{ConnectionId, SurfaceSessions};
+use crate::state::{ConnectionId, SurfaceSessions, WaitingCall};
 use crate::store::{Row, SqlValue};
 use crate::world::{HUMAN_HANDLE, World};
+
+const HOOK_IDLE_MS: i64 = 1_800_000;
 
 pub fn address(row: &Row) -> String {
     if let Some(remote) = text(row, "remote") {
@@ -41,7 +43,7 @@ pub fn session_presence(row: &Row, now: i64) -> &'static str {
     }
     match integer(row, "hook_seen").unwrap_or(0) {
         seen if seen >= now - 300_000 => "online",
-        seen if seen >= now - 1_800_000 => "idle",
+        seen if seen >= now - HOOK_IDLE_MS => "idle",
         _ if text(row, "wake").is_some_and(|v| v != "none")
             && (integer(row, "wakers").unwrap_or(0) > 0
                 || integer(row, "waker_left").unwrap_or(0) >= now - 60_000) =>
@@ -270,20 +272,23 @@ impl Core {
         }
         let peek_world = self.world().await?;
         let sessions = self.listing_sessions();
+        let peeker = match viewer {
+            Some(id) => self.by_id(id).await?,
+            None => self.by_handle(HUMAN_HANDLE).await?,
+        };
+        let reader = peeker.as_ref().and_then(|r| text(r, "id"));
+        let mut splits = HashSet::new();
         let notes = if diagnostics {
             self.wake_notes(
                 &peek_world,
                 viewer,
                 viewer.is_some_and(|id| peek_world.is_human(id)),
                 &sessions,
+                reader.map(|id| (id, &mut splits)),
             )
             .await?
         } else {
             HashMap::new()
-        };
-        let peeker = match viewer {
-            Some(id) => self.by_id(id).await?,
-            None => self.by_handle(HUMAN_HANDLE).await?,
         };
         let viewer_is_human = peeker
             .as_ref()
@@ -375,6 +380,20 @@ impl Core {
                 && (view["wake"].is_null() || matches!(note, WakeNote::Superseded))
             {
                 note.show(&mut view);
+            }
+            if diagnostics
+                && let Some(sender) = reader
+                && let Some(note) = self
+                    .delivery_note(
+                        &row,
+                        now_ms(),
+                        sender,
+                        viewer.is_none(),
+                        splits.contains(text(&row, "id").unwrap_or_default()),
+                    )
+                    .await?
+            {
+                view["delivery_note"] = json!(note);
             }
             endpoints.push(view);
         }
@@ -795,7 +814,13 @@ impl Core {
             || params.get("historic") == Some(&Value::Bool(true));
         let mut world = self.world().await?;
         let notes = self
-            .wake_notes(&world, Some(&viewer), unverified, &self.listing_sessions())
+            .wake_notes(
+                &world,
+                Some(&viewer),
+                unverified,
+                &self.listing_sessions(),
+                None,
+            )
             .await?;
         world.view_as(Some(&viewer), true);
         let mut peers = Vec::new();
@@ -972,12 +997,88 @@ impl Core {
             .unwrap_or_else(|| std::borrow::Cow::Owned(self.state.surface_sessions()))
     }
 
+    async fn delivery_note(
+        &self,
+        row: &Row,
+        now: i64,
+        sender: &str,
+        terminal: bool,
+        split: bool,
+    ) -> Result<Option<&'static str>, RpcError> {
+        if !Self::is_local_row(row)
+            || text(row, "kind") != Some("agent")
+            || crate::world::is_gone(row)
+            || integer(row, "connections") != Some(0)
+            || ["wake_ticket", "wake_tickets", "hold_ref"]
+                .iter()
+                .any(|key| text(row, key).is_some())
+            || Self::has_push(row, Self::wake_declined(row, sender))
+            || (text(row, "status_state") == Some("done")
+                && self
+                    .root_wake(row, now)
+                    .await?
+                    .is_some_and(|wake| wake.connected))
+        {
+            return Ok(None);
+        }
+        let since = integer(row, "hook_owned")
+            .unwrap_or(self.started)
+            .max(integer(row, "created_at").unwrap_or(now))
+            .max(integer(row, "reset_at").unwrap_or(0));
+        if terminal
+            && text(row, "hibernate").is_none()
+            && since < now - 3_600_000
+            && let Some(process) = text(row, "process")
+            && let Some(pid) = scp_mcp::ps::start_key::full_pid(process)
+            && !self
+                .store
+                .all(
+                    "SELECT 1 FROM deliveries WHERE endpoint = ? AND acked_at IS NULL AND expires_at > ? LIMIT 1",
+                    &[opt(text(row, "id")), SqlValue::Int(now)],
+                )
+                .await?
+                .is_empty()
+            && let Some(o) = crate::procs::observe(pid)
+            && scp_mcp::ps::start_key::canonical(
+                scp_mcp::ps::start_key::HOST,
+                process,
+                text(row, "process_key"),
+                Some(&o),
+                false,
+            )
+            .is_some()
+        {
+            return Ok(Some("unattended"));
+        }
+        if integer(row, "hook_seen").is_some_and(|seen| seen >= now - HOOK_IDLE_MS)
+            && text(row, "status_state") != Some("done")
+            && !Self::mid_turn(row, now)
+        {
+            for wait in self
+                .state
+                .waiting_calls(text(row, "id").unwrap_or_default())
+            {
+                let WaitingCall::Hook { hook, stop } = wait else {
+                    return Ok(None);
+                };
+                if self.would_hold(row, &hook).await
+                    && (!stop || self.stop_shows(row, None, now).await?)
+                {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(if split { "possible_split" } else { "no_push" }));
+        }
+        Ok(None)
+    }
+
     async fn wake_notes(
         &self,
         world: &World,
         viewer: Option<&str>,
         unverified: bool,
         sessions: &SurfaceSessions,
+        mut splits: Option<(&str, &mut HashSet<String>)>,
     ) -> Result<HashMap<String, WakeNote>, RpcError> {
         use crate::identity::{
             plausible_start, session_candidate, session_key, session_pair, tool_holder,
@@ -988,11 +1089,24 @@ impl Core {
         let mut processes = HashMap::<&str, Vec<&Row>>::new();
         let mut by_pid = HashMap::<u32, Vec<&Row>>::new();
         let mut bound = HashMap::<u32, Vec<(&str, &str)>>::new();
+        let mut remembered = HashMap::<u32, Vec<(&str, &str)>>::new();
         let mut observations = HashMap::new();
         let mut holders = HashMap::<&str, Vec<&str>>::new();
         let mut tools = HashSet::<&str>::new();
         let mut hooks = Vec::new();
         for row in world.listed() {
+            if splits.is_some()
+                && Core::is_local_row(row)
+                && text(row, "kind") == Some("agent")
+                && let Some(key) = text(row, "session_key")
+                && Some(key) != text(row, "session")
+                && let Some(pid) = start_key::full_pid(key)
+            {
+                remembered
+                    .entry(pid)
+                    .or_default()
+                    .push((key, text(row, "id").unwrap_or_default()));
+            }
             if let Some(key) = text(row, "session") {
                 if Core::is_local_row(row)
                     && text(row, "kind") == Some("agent")
@@ -1087,6 +1201,32 @@ impl Core {
                     }
                     continue;
                 };
+                if let Some((reader, split_ids)) = splits.as_mut()
+                    && possible.len() == 2
+                    && possible.iter().any(|r| text(r, "id") == Some(id))
+                    && mcp_wake(other)
+                    && let Some(pair) = crate::identity::possible_split(hook, other, sessions, o)
+                    && occupied.clone().all(|(_, holder)| pair.includes(holder))
+                    && remembered
+                        .get(&pid)
+                        .into_iter()
+                        .flatten()
+                        .all(|(key, holder)| {
+                            pair.includes(holder) || !plausible_start(key, Some(o))
+                        })
+                {
+                    if tree.is_none() {
+                        tree = Some(self.session_tree(world).await?);
+                    }
+                    if tree
+                        .as_ref()
+                        .is_some_and(|t| t.project(world, &pair).is_some())
+                        && world.may_message(reader, id, unverified, false)
+                        && world.may_message(reader, &pair.tool, unverified, false)
+                    {
+                        split_ids.insert(id.to_owned());
+                    }
+                }
                 // Without session ids, report each literal binding's own MCP surface.
                 if possible.len() == 2
                     && possible.iter().any(|r| text(r, "id") == Some(id))
@@ -1166,6 +1306,167 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_hook_waits_require_the_holder_and_stops_need_workers() -> Result<(), RpcError> {
+        use crate::endpoints::tests::fixture;
+        use crate::state::{MailWait, Mode};
+
+        let mut core = fixture().await?;
+        let now = now_ms();
+        let holder = format!("pid:{}:holder", std::process::id());
+        core.store
+            .all(
+                "UPDATE endpoints SET process = ?, hook_seen = ? WHERE id = 'worker'",
+                &[opt(Some(&holder)), SqlValue::Int(now)],
+            )
+            .await?;
+        let worker = core.must_endpoint("worker").await?;
+        let conn = core.state.connect();
+        core.state
+            .bind(conn, Some("worker".into()), Mode::Transient);
+        let caller = core.state.connections.get_mut(&conn).unwrap();
+        caller.process = Some("pid:1:other".into());
+        let params = json!({"to":"worker","body":"check"});
+        let params = params.as_object().unwrap();
+        let inbox = core.state.mail_waiter("worker", conn, MailWait::Inbox(0));
+        let sent = core
+            .send_message("parent", params, Default::default())
+            .await?;
+        assert_eq!(sent["deliveries"][0]["state"], "running");
+        assert!(sent["deliveries"][0].get("reach").is_none());
+        assert_eq!(
+            core.delivery_note(&worker, now, "parent", false, false)
+                .await?,
+            None
+        );
+        drop(inbox);
+        let reply = core
+            .state
+            .mail_waiter("worker", conn, MailWait::Reply("r".into()));
+        assert_eq!(
+            core.delivery_note(&worker, now, "parent", false, false)
+                .await?,
+            None
+        );
+        drop(reply);
+        core.state.connections.get_mut(&conn).unwrap().process = Some(holder);
+        let _stop = core.state.mail_waiter("worker", conn, MailWait::Stop);
+        assert!(core.pushes_left(&worker) > 0);
+        let sent = core
+            .send_message("parent", params, Default::default())
+            .await?;
+        assert_eq!(sent["deliveries"][0]["reach"], "prompt");
+        assert_eq!(
+            core.delivery_note(&worker, now, "parent", false, false)
+                .await?,
+            Some("no_push")
+        );
+        let dir = core.paths.dir.clone();
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn unattended_requires_life_and_unread_mail() -> Result<(), RpcError> {
+        use crate::endpoints::tests::{fixture, terminal};
+        use scp_mcp::ps::start_key::{Observation, linux_key};
+
+        let mut core = fixture().await?;
+        let conn = terminal(&mut core);
+        let now = now_ms();
+        let key = if cfg!(target_os = "linux") {
+            linux_key(42, 1, 2)
+        } else {
+            "pid:42:u1704067200".to_owned()
+        };
+        core.store
+            .all(
+                "UPDATE endpoints SET process = ?, hook_owned = ?, hook_seen = ?, last_seen = ? WHERE id = 'worker'",
+                &[
+                    opt(Some(&key)),
+                    SqlValue::Int(now - 3_600_000),
+                    SqlValue::Int(now),
+                    SqlValue::Int(now),
+                ],
+            )
+            .await?;
+        core.store
+            .all(
+                "INSERT INTO deliveries (message_id, endpoint, expires_at, injected_at) VALUES ('m', 'worker', ?, ?)",
+                &[SqlValue::Int(now + 60_000), SqlValue::Int(now)],
+            )
+            .await?;
+        let worker = core.must_endpoint("worker").await?;
+        let observe = move |pid| {
+            Some(Observation {
+                pid,
+                key: key.clone(),
+                seconds: 1_704_067_200,
+            })
+        };
+        crate::procs::with_observer(observe, async {
+            assert_eq!(
+                core.delivery_note(&worker, now, "human", true, true)
+                    .await?,
+                Some("possible_split")
+            );
+            assert_eq!(
+                core.delivery_note(&worker, now + 1, "human", true, true)
+                    .await?,
+                Some("unattended")
+            );
+            assert_eq!(
+                core.delivery_note(&worker, now + 1, "parent", false, false)
+                    .await?,
+                Some("no_push")
+            );
+            assert_eq!(
+                core.delivery_note(&worker, now + 60_000, "human", true, false)
+                    .await?,
+                Some("no_push")
+            );
+            core.store
+                .all(
+                    "UPDATE endpoints SET hook_owned = hook_owned - 1 WHERE id = 'worker'",
+                    &[],
+                )
+                .await?;
+            let listing = core.read_listing(conn, "list", &Map::new()).await?;
+            assert!(
+                listing["endpoints"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["id"] == "worker" && e["delivery_note"] == "unattended")
+            );
+            core.store
+                .all("UPDATE deliveries SET acked_at = 1", &[])
+                .await?;
+            assert_eq!(
+                core.delivery_note(&worker, now + 1, "human", true, false)
+                    .await?,
+                Some("no_push")
+            );
+            let mut grace = worker.clone();
+            grace.insert("wake".into(), opt(Some("channels")));
+            grace.insert("waker_left".into(), SqlValue::Int(now));
+            grace.insert("hook_seen".into(), SqlValue::Int(now - HOOK_IDLE_MS - 1));
+            assert_eq!(
+                core.delivery_note(&grace, now, "human", true, false)
+                    .await?,
+                None
+            );
+            Ok::<_, RpcError>(())
+        })
+        .await?;
+        let dir = core.paths.dir.clone();
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn wake_notes_respect_the_viewer() {

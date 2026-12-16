@@ -61,6 +61,7 @@ const VOLATILE: &[&str] = &[
     "report_session",
     "report_epoch",
     "hook_seen",
+    "hook_owned",
     "hook_ended",
     "process",
     "process_key",

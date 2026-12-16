@@ -621,6 +621,7 @@ export interface RunnerView {
 
 export interface EndpointView {
   hook_note?: "no_hook_reported"
+  delivery_note?: "no_push" | "possible_split" | "unattended"
   wake_note?: "split" | "no_tool_surface"
   wake_on?: string
   runner?: RunnerView

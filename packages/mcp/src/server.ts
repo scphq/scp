@@ -558,7 +558,9 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
       }
       case "relay_status": {
         const receipts = await call<MessageReceipts>("receipts", { id: str(args, "id", true) })
-        const lines = receiptLines(receipts)
+        const pending = receipts.recipients.some((r) => !r.read_at && !r.delivered_at && !r.shown_at)
+        const listed = pending ? await call<{ endpoints: EndpointView[] }>("list").catch(() => undefined) : undefined
+        const lines = receiptLines(receipts, listed?.endpoints)
         return {
           ...text([`${receipts.id}:`, ...(lines.length ? lines : ["no deliveries of it are kept any more"])].join("\n")),
           structuredContent: { ...receipts },
