@@ -1,5 +1,24 @@
 # @scp-dev/mcp
 
+## 0.7.4
+
+### Patch Changes
+
+- 1db5425: `swarm status`, `swarm list` and `relay_list` show which local agents have called a relay tool without reporting a swarm hook. The note clears as soon as a hook reports.
+- 72fa1a5: When you send a message to a running local agent, the result says `stored for its next prompt` only if no waker, wake, waiting call, held stop or running turn can show it sooner. The optional `reach: "prompt"` field appears alongside an unchanged `state`, so older clients keep their usual wording. Receipts now show how long an unseen message has been waiting, for example `not shown yet (sent 75s ago)`.
+- Updated dependencies [1db5425]
+- Updated dependencies [0e5c0b4]
+- Updated dependencies [2deab2b]
+- Updated dependencies [8db76a9]
+- Updated dependencies [f484b46]
+- Updated dependencies [c310822]
+- Updated dependencies [845bf58]
+- Updated dependencies [426810e]
+- Updated dependencies [72fa1a5]
+- Updated dependencies [6e632de]
+  - @scp-dev/core@0.26.1
+  - @scp-dev/broker@0.19.1
+
 ## 0.7.3
 
 ### Patch Changes
