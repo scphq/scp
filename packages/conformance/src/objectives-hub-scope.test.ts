@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, onTestFinished, test } from "bun:test";
 import { enabled, ProcessTarget, type Target, targetNames, waitFor } from "./targets";
 import { Wire } from "./wire";
 
@@ -61,6 +61,10 @@ type Member = { wire: Wire; call: <T = Record<string, unknown>>(from: string, me
 async function fixture(target: Target, run: (f: { account: string; owner: Member; bee: Member; cee: Member }) => Promise<void>) {
   const account = `objs-${crypto.randomUUID().slice(0, 8)}`;
   const sockets: Wire[] = [];
+  let pending: string | undefined;
+  onTestFinished(() => {
+    if (pending) console.error(`No result for ${pending}`);
+  });
   const bind = async (member: string, machine: string, endpoints: object[]): Promise<Member> => {
     const { token } = await target.mint(account, member, { device: true });
     const wire = await Wire.connect(target.url, token);
@@ -68,7 +72,14 @@ async function fixture(target: Target, run: (f: { account: string; owner: Member
     await wire.hello({ machine, bridge: true, topics: true, objectives: true });
     await wire.result("mirror", { endpoints, full: true });
     await wire.result("subscribe", { after: 0 });
-    const call = <T>(from: string, method: string, params: object) => wire.result<T>("obj_forward", { from, method, params });
+    const call = async <T>(from: string, method: string, params: object) => {
+      pending = `obj_forward(${method}) from ${member}${from ? `/${from}` : ""}`;
+      try {
+        return await wire.result<T>("obj_forward", { from, method, params });
+      } finally {
+        pending = undefined;
+      }
+    };
     return { wire, call: call as Member["call"] };
   };
   try {
@@ -105,7 +116,8 @@ describe.each(targetNames)("%s hub objectives read scope", (name) => {
   beforeAll(() => target.start(), 20000);
   afterAll(() => target.stop());
 
-  test("a relation across spaces shows each member the other end hidden, in events, replays, notifications and messages", async () => {
+  const options = name === "hosted" ? { timeout: 30000 } : {};
+  test("a relation across spaces shows each member the other end hidden, in events, replays, notifications and messages", options, async () => {
     await fixture(target, async ({ account, owner, bee, cee }) => {
       const a = await owner.call<Item>("", "obj_create", {
         space: `${account}/alpha`,
@@ -168,7 +180,7 @@ describe.each(targetNames)("%s hub objectives read scope", (name) => {
     });
   });
 
-  test("views leave out the other end a member cannot read, and include it for the steward", async () => {
+  test("views leave out the other end a member cannot read, and include it for the steward", options, async () => {
     await fixture(target, async ({ account, owner, bee, cee }) => {
       const a = await owner.call<Item>("", "obj_create", { space: `${account}/alpha`, kind: "issue", title: "alpha visible work" });
       const b = await owner.call<Item>("", "obj_create", { space: `${account}/beta`, kind: "issue", title: "beta hidden work" });

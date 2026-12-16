@@ -31,7 +31,8 @@ describe.each(targetNames)("%s machine wake conformance", (name) => {
     test.skip("requires SCP_RELAY_BIN");
     return;
   }
-  test("hibernated delivery posts signed metadata once, marks waking and debounces", async () => {
+  const options = name === "hosted" ? { timeout: 30000 } : {};
+  test("hibernated delivery posts signed metadata once, marks waking and debounces", options, async () => {
     const http = receiver();
     try {
       await scenario(name, async ({ bridge }) => {

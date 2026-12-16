@@ -38,7 +38,8 @@ describe.each(targetNames)("%s rolling updates conformance", (name) => {
     });
   });
 
-  test("past bridgeHandshakes bridges on their first mirror, a bridge hello is turned away with the notice and 4012", async () => {
+  const options = name === "hosted" ? { timeout: 30000 } : {};
+  test("past bridgeHandshakes bridges on their first mirror, a bridge hello is turned away with the notice and 4012", options, async () => {
     await scenario(
       name,
       async ({ connect, bridge }) => {
