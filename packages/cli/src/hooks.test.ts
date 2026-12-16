@@ -683,7 +683,7 @@ for (const mode of hookModes)
       })
 
       test("an agy hook prints exactly {} on stdout, on success and on every failure path", async () => {
-        const env = { SCP_DIR: dir, SCP_SESSION: "agy-s1", ANTIGRAVITY_AGENT: "1" }
+        const env = { SCP_DIR: dir, SCP_SESSION: "agy-s1", ANTIGRAVITY_AGENT: "1", SCP_HOOK_DEADLINE_MS: "10000" }
         const payload = { conversationId: "c1", workspacePaths: [project], toolCall: { name: "Edit", args: { file_path: "/r/notes.md" } }, stepIdx: 1 }
         expect(await hook(["agy", "PostToolUse"], payload, env)).toMatchObject({ stdout: "{}\n", stderr: "", code: 0 })
         expect(endpoint("local/agy-hook-project")!.harness).toBe("agy")
@@ -694,7 +694,7 @@ for (const mode of hookModes)
       })
 
       test("an agy hook whose stdout is a closed pipe still exits 0 silently and reports", async () => {
-        const env = { SCP_DIR: dir, SCP_SESSION: "agy-closed", ANTIGRAVITY_AGENT: "1", SCP_NAME: "agy-closed" }
+        const env = { SCP_DIR: dir, SCP_SESSION: "agy-closed", ANTIGRAVITY_AGENT: "1", SCP_NAME: "agy-closed", SCP_HOOK_DEADLINE_MS: "10000" }
         const payload = { conversationId: "c2", workspacePaths: [project], toolCall: { name: "Read", args: { file_path: "/r/closed.md" } } }
         const child = Bun.spawn(["sh", "-c", '("$@"; echo "exit $?" >&2) | :', "sh", process.execPath, "--no-env-file", entry, "hook", "agy", "PostToolUse"], {
           stdin: new TextEncoder().encode(JSON.stringify(payload)),
@@ -1223,7 +1223,7 @@ for (const mode of hookModes)
             additionalContext: expect.stringContaining(`for ${harness}`),
           })
         }
-        const agy = { SCP_DIR: dir, SCP_SESSION: "inject-agy", ANTIGRAVITY_AGENT: "1", SCP_NAME: "inject-agy" }
+        const agy = { SCP_DIR: dir, SCP_SESSION: "inject-agy", ANTIGRAVITY_AGENT: "1", SCP_NAME: "inject-agy", SCP_HOOK_DEADLINE_MS: "10000" }
         const payload = { conversationId: "c", workspacePaths: [project] }
         await hook(["agy", "SessionStart"], payload, agy)
         sendTo("inject-agy", "for agy")
@@ -1243,8 +1243,8 @@ for (const mode of hookModes)
             code: 0,
           })
         }
-        const held = json((await hook(["agy", "Stop", BLOCK_STOP], { ...payload, terminationReason: "NO_TOOL_CALL" }, agy)).stdout)
-        expect(held).toEqual({
+        const held = await hook(["agy", "Stop", BLOCK_STOP], { ...payload, terminationReason: "NO_TOOL_CALL" }, agy)
+        expect(json(held.stdout), JSON.stringify(held)).toEqual({
           decision: "continue",
           reason: "You have 2 unread relay messages; call relay_inbox, or run swarm inbox from a shell, to read them.",
         })

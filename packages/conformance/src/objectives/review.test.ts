@@ -2,7 +2,7 @@ import { expect, setDefaultTimeout, test } from "bun:test";
 import { accessSync, constants } from "node:fs";
 import { objNativeReview } from "../../../cli/src/test-setup";
 import { brokerTargetEnabled } from "../broker/target";
-import { violations } from "../broker/wire";
+import { resetViolations, violations } from "../broker/wire";
 import { brokerBinary } from "../environment";
 import { opt, refused, registerBrokerReviewHistory, registerSingleReview, required } from "./review-single";
 import { connectTarget, targets } from "./targets";
@@ -35,9 +35,11 @@ const selections = targets.map((target) => {
 const offers = new Map<string, string[]>();
 for (const { target, kind, engine, native } of selections) {
   if (kind === "broker-provider" && !brokerTargetEnabled(engine)) continue;
+  resetViolations();
   const probe = await connectTarget(target);
   const capabilities = probe.parts;
   await probe.close();
+  if (violations.length) throw new Error(`Invalid review probe for ${target}: ${violations.join("\n")}`);
   if (kind === "broker") {
     const enabled = !native || (engine === "rust" && objNativeReview !== "absent");
     if (
@@ -65,6 +67,7 @@ for (const { target, kind, engine, native } of selections) {
   if (kind === "broker") registerBrokerReviewHistory(target, engine, serves);
   if (!serves) {
     test(`[${target}] without objectives.reviews rejects its methods and options`, async () => {
+      resetViolations();
       const { raw, client, close, parts } = await connectTarget(target, native);
       try {
         await refused(raw("obj_spaces", opt), "invalid_params");
@@ -86,7 +89,7 @@ for (const { target, kind, engine, native } of selections) {
         }
       } finally {
         await close();
-        if (native) expect(violations.splice(0)).toEqual([]);
+        expect(violations.splice(0)).toEqual([]);
       }
     });
     continue;

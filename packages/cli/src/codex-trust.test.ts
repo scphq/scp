@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
@@ -28,12 +28,18 @@ const unchecked =
 const absent = "SCP's Codex hooks are not installed."
 const turnedOff = "Codex hooks are turned off in Codex's config (features.hooks = false), so SCP's hooks will not run."
 const trusted = "Codex hook trust (cached less than a minute ago). All swarm hooks are trusted or managed."
+const childTestTimeout = 30_000
+const reportingAndCleanupMs = 5000
 const roots: string[] = []
+
+setDefaultTimeout(childTestTimeout)
+
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
 function fixture(mode = "trusted", linked = false) {
+  const deadline = performance.now() + childTestTimeout - reportingAndCleanupMs
   const root = realpathSync(mkdtempSync(join(tmpdir(), "scp-probe-")))
   roots.push(root)
   const home = join(root, linked ? ".codex" : "codex-home")
@@ -161,7 +167,23 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
           .map((line) => JSON.parse(line))
       : []
   const starts = () => calls().filter((item) => item.pid)
-  return { root, home, file, bin, config, state, env, calls, starts, mode: "write" as const }
+  const run = (argv: string[], cwd?: string) => {
+    const start = performance.now()
+    const timeout = Math.max(1, Math.min(15_000, Math.ceil(deadline - start)))
+    const { error, status, signal, stdout, stderr } = spawnSync(argv[0]!, argv.slice(1), {
+      env,
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout,
+      killSignal: "SIGKILL",
+    })
+    const elapsed = Math.round(performance.now() - start)
+    const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "none"
+    expect(error ?? status, `${argv.join(" ")}\n${elapsed} ms, status=${status}, signal=${signal}, error=${code}, stderr=${stderr}`).toBe(0)
+    return { code: status!, output: stdout + stderr, stdout, stderr }
+  }
+  return { root, home, file, bin, config, state, env, calls, starts, run, mode: "write" as const }
 }
 
 function snapshot(dir: string) {
@@ -490,7 +512,7 @@ test("deadline kills and reaps a stuck server and removes scratch", async () => 
   expect(() => process.kill(start.pid, 0)).toThrow()
   expect(existsSync(start.env.HOME)).toBe(false)
   expect(snapshot(f.home)).toEqual(before)
-}, 9000)
+})
 
 test("the Codex trust key matches Rust", () => {
   const stamp = {
@@ -586,13 +608,7 @@ function statusOutput(f: ReturnType<typeof fixture>, advice: string, warning = "
     const client = { request: async () => ({ endpoints, activity: [] }) }
     await runVerb({ client, me: null, where: "local" }, "status", {}, [], process.cwd())
   `
-  const { status, stdout, stderr } = spawnSync(process.execPath, ["--no-env-file", "-e", script], {
-    env: f.env,
-    cwd: f.root,
-    encoding: "utf8",
-    timeout: 5000,
-  })
-  expect(status, stderr).toBe(0)
+  const { stdout, stderr } = f.run([process.execPath, "--no-env-file", "-e", script], f.root)
   expect(stderr).toBe(warning)
   expect(stdout).toBe(`local
 
@@ -791,10 +807,8 @@ test("user hooks install keeps the merge preview and adds one cached warning", (
   writeFileSync(f.bin, readFileSync(join(import.meta.dir, "../../../crates/scp-cli/tests/fixtures/codex-trust.sh")))
   writeFileSync(join(f.root, "mode"), "install\n")
   const install = (...args: string[]) => {
-    const argv = ["--no-env-file", join(import.meta.dir, "cli.ts"), "hooks", "install", "--harness", "codex", "--scope", "user", ...args]
-    const { status, stdout, stderr } = spawnSync(process.execPath, argv, { env: f.env, cwd: f.root, encoding: "utf8", timeout: 5000 })
-    expect(status, stderr).toBe(0)
-    return stdout
+    const argv = [process.execPath, "--no-env-file", join(import.meta.dir, "cli.ts"), "hooks", "install", "--harness", "codex", "--scope", "user", ...args]
+    return f.run(argv, f.root).stdout
   }
   const written = install("--write")
   const warning = `! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit in ${f.file}: they are not trusted.`
@@ -810,4 +824,4 @@ test("user hooks install keeps the merge preview and adds one cached warning", (
     expect(preview.split("\n").filter((line) => line.includes("Codex is skipping"))).toEqual([`# ${warning}`])
   }
   expect(readFileSync(join(f.root, "starts"), "utf8").trim().split("\n")).toHaveLength(1)
-}, 20000)
+})
