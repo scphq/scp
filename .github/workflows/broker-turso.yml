@@ -72,4 +72,8 @@ jobs:
           SCP_BROKER_BIN: ${{ github.workspace }}/crates/target/debug/scp-broker
           SCP_BROKER_TARGETS: rust-turso
           SCP_BROKER_WAKERS: "1"
-        run: bun test packages/conformance/src/broker
+          SCP_BROKER_REFERENCE_TARGETS: ts
+        run: |
+          bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/broker-turso.xml" packages/conformance/src/broker
+          bun scripts/conformance-cases.ts "$RUNNER_TEMP/broker-turso.xml" --engines rust-turso --reference ts \
+            --parity packages/conformance/src/broker/ --rules packages/conformance/src/broker/cases.json

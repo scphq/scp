@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { basename, dirname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import type { Subprocess } from "bun";
-import { brokerBinary, brokerNode, selectedBrokerTargets, swarmBinary } from "../environment";
+import { brokerBinary, brokerNode, brokerReferenceTargets, selectedBrokerTargets, swarmBinary } from "../environment";
 import { waitFor } from "../targets";
 import { BrokerWire } from "./wire";
 
@@ -24,12 +24,15 @@ export const cli = join(import.meta.dir, "../../../cli/dist/cli.js");
  * SCP_NATIVE unset, the default, which runs the native swarm named by SCP_SWARM_BIN. `ts` and `ts-node` set SCP_NATIVE=0.
  * `rust` and `rust-turso` get the built CLI as SCP_CLI_ARGV, as the CLI hands it to a native broker it starts, for their built-in
  * wakers and side chat launcher. `rust-turso` runs only when SCP_BROKER_TARGETS names it.
+ * SCP_BROKER_REFERENCE_TARGETS registers skipped suites for JUnit parity checks.
  */
-export const brokerTargetNames = ["ts", "ts-node", "rust", "rust-turso", "ts-native"].filter((name) =>
-  selectedBrokerTargets ? selectedBrokerTargets.includes(name) : name !== "rust-turso",
+export const brokerTargetNames = ["ts", "ts-node", "rust", "rust-turso", "ts-native"].filter(
+  (name) => brokerReferenceTargets?.includes(name) || (selectedBrokerTargets ? selectedBrokerTargets.includes(name) : name !== "rust-turso"),
 );
-export const brokerTargetEnabled = (name: string) =>
-  name === "ts" ? true : name === "ts-node" ? !!brokerNode : name === "ts-native" ? !!swarmBinary : !!brokerBinary;
+export const brokerTargetEnabled = (name: string) => {
+  if (brokerReferenceTargets?.includes(name)) return false;
+  return name === "ts" ? true : name === "ts-node" ? !!brokerNode : name === "ts-native" ? !!swarmBinary : !!brokerBinary;
+};
 /** the targets whose broker is the native engine */
 export const nativeBrokerTarget = (name: string) => name === "rust" || name === "rust-turso" || name === "ts-native";
 

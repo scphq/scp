@@ -1995,7 +1995,7 @@ impl Objectives {
 }
 
 #[cfg(test)]
-mod support {
+pub(crate) mod support {
     use crate as scp_objectives;
     include!("../../tests/support/mod.rs");
 }
