@@ -93,6 +93,7 @@ function shimFor(
       claim,
       input: input(),
       output: (line) => lines.push(line),
+      log: (line) => logged.push(line),
       env,
       ...(options.launched === undefined ? {} : { launchedWithChannels: options.launched }),
       ...(options.channels === undefined ? {} : { channels: options.channels }),
@@ -119,7 +120,6 @@ function shimFor(
   const call = async (name: string, args: object = {}) => (await request("tools/call", { name, arguments: args })).result!
   return {
     lines,
-    /** the native server's stderr lines; empty in process */
     logged,
     messages,
     request,
@@ -396,16 +396,14 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
         : undefined
     const threadClaims = Object.fromEntries(["aaa", "bbb", "ccc"].map((id) => [id, threadClaim({ threadId: id })!]))
     const boundTo: (string | undefined)[] = []
-    const log: string[] = []
     const s = shim(broker, {
       handle: "deferred-shim",
       claim: { harness: "codex" },
       ...(native ? {} : { connect }),
       threadClaims,
-      extra: { deferClaim: true, threadClaim, bound: (claim) => boundTo.push(claim.session), log: (line) => log.push(line), heartbeatMs: 20 },
+      extra: { deferClaim: true, threadClaim, bound: (claim) => boundTo.push(claim.session), heartbeatMs: 20 },
     })
     const bound = native ? () => s.logged.flatMap((l) => (l.startsWith("test: bound ") ? [l.slice(12)] : [])) : () => boundTo
-    const logged = () => (native ? s.logged : log)
     const connected = () => (native ? s.logged.filter((l) => l === "test: connect").length : connects)
     await Bun.sleep(150)
     expect(connected()).toBe(0)
@@ -418,7 +416,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     const view = (address: string) => broker.core.list({ all: true }).find((e) => e.address === address)!
     expect(broker.core.sessionOf(view("local/thread-aaa").id)).toBe("codex:aaa")
     expect(bound()).toEqual(["codex:aaa"])
-    expect(logged().filter((line) => line.includes("stays bound to codex:aaa"))).toHaveLength(1)
+    expect(s.logged.filter((line) => line.includes("stays bound to codex:aaa"))).toHaveLength(1)
     expect(broker.core.list({ all: true }).map((e) => e.address)).not.toContain("local/thread-bbb")
     expect(broker.core.list({ all: true }).map((e) => e.address)).not.toContain("local/deferred-shim")
     const t = shim(broker, { handle: "deferred-fallback", claim: { harness: "codex" }, threadClaims, extra: { deferClaim: true, threadClaim } })
@@ -777,26 +775,61 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     }
   })
 
-  test("a revived session's shim takes its endpoint back with the wake ticket once, and claims without a spent one", async () => {
-    const sleeper = broker.core.claim({ handle: "revive-me", harness: "claude-code", session: "revive-old", process: "pid:999990:revive" }).endpoint
-    const sender = broker.core.claim({ handle: "revive-peer", harness: "cli" }).endpoint
-    const record = JSON.stringify({ via: "claude-bg", harness: "claude-code", session: "s-1", cwd: "/work", argv: ["claude", "--bg"] })
+  function reviveTicket(handle: string, pid: number) {
+    const session = `${handle}-old`
+    const sleeper = broker.core.claim({ handle, harness: "claude-code", session, process: `pid:${pid}:${handle}` }).endpoint
+    const sender = broker.core.claim({ handle: `${handle}-peer`, harness: "cli" }).endpoint
+    const record = JSON.stringify({ via: "claude-bg", harness: "claude-code", session, cwd: "/work", argv: ["claude", "--bg"] })
     broker.core.brokerHibernate(sleeper.id, { wake: "claude-bg", ref: record })
     broker.core.disconnect(sleeper.id)
-    broker.core.send(sender.id, { to: "revive-me", body: "come back" })
-    const ticket = broker.core.wakeDue(sleeper.id)!.ticket!
+    broker.core.send(sender.id, { to: handle, body: "come back" })
+    return { sleeper, ticket: broker.core.wakeDue(sleeper.id)!.ticket! }
+  }
+
+  const ticketRefused = (s: ReturnType<typeof shim>) => s.logged.some((line) => line.includes("the wake ticket was refused"))
+
+  test("a revived session's shim takes its endpoint back with the wake ticket once, and claims without a spent one", async () => {
+    const { sleeper, ticket } = reviveTicket("revive-me", 999990)
     const revived = shim(broker, { handle: "revive-new", session: "revive-s2", claim: { ticket } })
-    const restarted = shim(broker, { handle: "revive-later", session: "revive-s3", claim: { ticket } })
     try {
-      expect(textOf(await revived.call("relay_whoami"))).toContain("local/revive-me")
+      expect(textOf(await revived.call("relay_whoami"))).toStartWith("address: local/revive-me\n")
       expect(broker.core.whoami(sleeper.id)).toMatchObject({ presence: "online", wake: null })
-      expect(textOf(await restarted.call("relay_whoami"))).toContain("local/revive-later")
+      const restarted = shim(broker, { handle: "revive-later", session: "revive-s3", claim: { ticket } })
+      try {
+        expect(textOf(await restarted.call("relay_whoami"))).toStartWith("address: local/revive-later\n")
+      } finally {
+        restarted.close()
+        await restarted.done
+      }
+      expect(ticketRefused(restarted)).toBe(true)
     } finally {
       revived.close()
-      restarted.close()
       await revived.done
-      await restarted.done
     }
+    expect(ticketRefused(revived)).toBe(false)
+  })
+
+  test("when two shims race with one wake ticket, only one takes the sleeper's endpoint back", async () => {
+    const { sleeper, ticket } = reviveTicket("revive-race", 999992)
+    const a = shim(broker, { handle: "race-a", session: "race-s1", claim: { ticket } })
+    const b = shim(broker, { handle: "race-b", session: "race-s2", claim: { ticket } })
+    let addresses: string[]
+    try {
+      const replies = await Promise.all([a.call("relay_whoami"), b.call("relay_whoami")])
+      addresses = replies.map((reply) => textOf(reply).split("\n")[0]!)
+      expect([
+        ["address: local/revive-race", "address: local/race-b"],
+        ["address: local/race-a", "address: local/revive-race"],
+      ]).toContainEqual(addresses)
+      expect(broker.core.whoami(sleeper.id)).toMatchObject({ presence: "online", wake: null })
+    } finally {
+      a.close()
+      b.close()
+      await Promise.all([a.done, b.done])
+    }
+    const [winner, loser] = addresses[0] === "address: local/revive-race" ? [a, b] : [b, a]
+    expect(ticketRefused(loser)).toBe(true)
+    expect(ticketRefused(winner)).toBe(false)
   })
 
   // answers as a stopping broker does, through the shim's connect

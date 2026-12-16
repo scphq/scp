@@ -1,6 +1,12 @@
-import { mkdtempSync, rmSync, symlinkSync } from "node:fs"
+import { mkdtempSync, rmSync, statSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { isAbsolute, join } from "node:path"
+
+const nativeMcp = process.env.SCP_MCP_BIN
+if (process.env.SCP_MCP_REQUIRE === "1") {
+  if (!nativeMcp || !isAbsolute(nativeMcp) || !Bun.which(nativeMcp) || !statSync(nativeMcp).isFile())
+    throw new Error("SCP_MCP_REQUIRE=1 requires SCP_MCP_BIN to name an executable file by absolute path")
+}
 
 // No test may reach the developer's real broker, policy or harness configs.
 const home = mkdtempSync(join(tmpdir(), "scp-cli-test-"))
@@ -17,7 +23,6 @@ export const objNativeReview = process.env.SCP_OBJ_NATIVE_REVIEW
 export const codexBinary = process.env.SCP_TEST_CODEX_BIN
 export const codexVersion = process.env.SCP_TEST_CODEX_VERSION
 export const requireCodex = process.env.SCP_REQUIRE_CODEX_E2E === "1"
-const nativeMcp = process.env.SCP_MCP_BIN
 /** with SCP_CLI_NATIVE=1, every CLI the tests start routes the verbs the native `swarm` registers to it, logging to SCP_ROUTE_LOG */
 export const nativeCli = process.env.SCP_CLI_NATIVE === "1" && swarmBinary !== undefined
 const routeLog = process.env.SCP_ROUTE_LOG

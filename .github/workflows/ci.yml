@@ -373,6 +373,33 @@ jobs:
           SCP_ROUTE_LOG: ${{ runner.temp }}/route.log
         run: bun test packages/cli/src --path-ignore-patterns '**/codex.e2e.test.ts'
 
+      - name: Build the native MCP server
+        working-directory: crates
+        run: cargo build --locked --bin scp-mcp
+
+      - name: MCP and CLI tests with the native MCP server
+        env:
+          SCP_MCP_BIN: ${{ github.workspace }}/crates/target/debug/scp-mcp
+          SCP_MCP_REQUIRE: "1"
+        run: |
+          bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/mcp.xml" \
+            packages/mcp/src \
+            packages/cli/src/{identity-native,claude-bg-grant,ps-table}.test.ts
+          python3 - "$RUNNER_TEMP/mcp.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          ran = {c.get("classname") for c in ET.parse(sys.argv[1]).iter("testcase")
+                 if c.find("skipped") is None and ("assertions" not in c.attrib or int(c.get("assertions")) > 0)}
+          for suite in (
+              "relay MCP shim, in process (native)",
+              "relay MCP peek tools (native)",
+              "relay MCP shim with a judging broker (native)",
+              "the native server introduces itself as runRelayMcp does",
+              "native shim identity",
+          ):
+              if suite not in ran:
+                  sys.exit(f"No cases ran in {suite}")
+          PY
+
       - name: Install Codex 0.159.0 and 0.177.1 for the end-to-end test
         run: |
           bun install --frozen-lockfile --cwd .github/codex-e2e/0.159.0
