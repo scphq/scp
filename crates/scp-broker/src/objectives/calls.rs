@@ -962,6 +962,11 @@ enum AskState {
     RolledBack,
 }
 
+pub(crate) enum ReleaseRegistration {
+    New(Registration, Value),
+    AlreadyQueued,
+}
+
 impl<'a> ProviderAsk<'a> {
     pub(crate) fn target(tag: &Value) -> Option<&str> {
         tag["to"].as_str().filter(|to| !to.is_empty())
@@ -1012,6 +1017,11 @@ impl<'a> ProviderAsk<'a> {
         }
         let payload = Self::payload(self.tag, message);
         let job = core.obj_job_add("obj_ask_sent", &payload, 0).await?;
+        self.resolve_release(core).await?;
+        Ok(job)
+    }
+
+    async fn resolve_release(&self, core: &Core) -> Result<(), RpcError> {
         if let Some((row, by)) = self.release {
             let hold = text(row, "id").ok_or_else(RpcError::internal)?;
             let comment = self.tag["comment"]
@@ -1025,11 +1035,12 @@ impl<'a> ProviderAsk<'a> {
             })
             .await?;
         }
-        Ok(job)
+        Ok(())
     }
 
     pub(crate) fn committed(&self, message: String, job: i64) {
-        *locked(&self.state) = AskState::Committed(message, self.external.reserve_ask(job));
+        let registration = self.external.reserve_ask(job, self.release.is_some());
+        *locked(&self.state) = AskState::Committed(message, registration);
     }
 
     pub(crate) fn rolled_back(&self) -> RpcError {
@@ -1040,8 +1051,64 @@ impl<'a> ProviderAsk<'a> {
         )
     }
 
-    pub(crate) fn registered(&self) -> bool {
-        matches!(*locked(&self.state), AskState::Committed(..))
+    fn into_state(self) -> AskState {
+        self.state.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) async fn finish_release(
+        self,
+        core: &Core,
+        sent: &Value,
+    ) -> Result<Option<ReleaseRegistration>, RpcError> {
+        // A forwarded or duplicate request skipped the local message transaction.
+        let sending = matches!(*locked(&self.state), AskState::Sending(_));
+        if sending && let Some(message) = sent["id"].as_str() {
+            let job = crate::store::transaction(core.store.clone(), async {
+                if core.obj_ask_registering(message).await? {
+                    self.resolve_release(core).await?;
+                    return Ok(None);
+                }
+                self.queue(core, message).await.map(Some)
+            })
+            .await
+            .map_err(|_| self.rolled_back())?;
+            let Some(job) = job else {
+                return Ok(Some(ReleaseRegistration::AlreadyQueued));
+            };
+            self.committed(message.to_owned(), job);
+        }
+        let tag = self.tag;
+        let AskState::Committed(message, registration) = self.into_state() else {
+            return Ok(None);
+        };
+        let payload = Self::payload(tag, &message);
+        Ok(Some(ReleaseRegistration::New(registration, payload)))
+    }
+
+    // The hub confirmed delivery but the local release transaction failed.
+    pub(crate) async fn recover_forward(
+        core: &Core,
+        external: &Arc<External>,
+        tag: &Value,
+        hold: &str,
+        message: &str,
+    ) -> Result<ReleaseRegistration, RpcError> {
+        let registration = if core.obj_ask_registering(message).await? {
+            ReleaseRegistration::AlreadyQueued
+        } else {
+            let payload = Self::payload(tag, message);
+            let job = core.obj_job_add("obj_ask_sent", &payload, 0).await?;
+            ReleaseRegistration::New(external.reserve_ask(job, true), payload)
+        };
+        if let Some(comment) = tag["comment"].as_str()
+            && let Err(error) = core.obj_drop_ask_errors(comment).await
+        {
+            tracing::warn!(%error, %hold, "could not drop stale ask errors");
+        }
+        if let Err(error) = core.obj_state(&format!("hold:{hold}"), Some("")).await {
+            tracing::warn!(%error, %hold, "could not clear the released ask");
+        }
+        Ok(registration)
     }
 }
 
@@ -1386,11 +1453,7 @@ async fn send(
             }
         };
         if let Some(provider) = provider {
-            let state = provider
-                .state
-                .into_inner()
-                .unwrap_or_else(|e| e.into_inner());
-            match state {
+            match provider.into_state() {
                 AskState::Sending(attempt) => ask = attempt,
                 AskState::RolledBack => {}
                 AskState::Committed(message, registration) => {
@@ -1400,7 +1463,7 @@ async fn send(
                             tracing::warn!(%error, "objectives: ask judge bookkeeping failed");
                         }
                     }
-                    let payload = ProviderAsk::payload(provider.tag, &message);
+                    let payload = ProviderAsk::payload(&spec, &message);
                     final_["message"] = json!(message);
                     register_delay().await;
                     if let Err(error) = sink
@@ -1409,13 +1472,7 @@ async fn send(
                     {
                         tracing::warn!(%error, "objectives: could not save the committed ask");
                     }
-                    if let Err(error) = provider
-                        .external
-                        .try_registration(shared, registration, payload)
-                        .await
-                    {
-                        tracing::warn!(%error, "objectives: could not settle the ask registration");
-                    }
+                    registration.dispatch(shared.clone(), payload).await;
                     return Ok(final_);
                 }
             }
@@ -2062,7 +2119,6 @@ impl Core {
                 }
             }
             self.obj_state(&format!("hold:{hold}"), Some("")).await?;
-            self.obj_flush().await;
             return Ok(());
         }
         match self.obj.external.clone() {
@@ -2083,7 +2139,6 @@ impl Core {
             }
         }
         self.obj_state(&format!("hold:{hold}"), Some("")).await?;
-        self.obj_flush().await;
         Ok(())
     }
 }

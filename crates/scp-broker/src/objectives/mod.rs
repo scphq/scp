@@ -33,7 +33,7 @@ use tokio::time::Instant;
 
 pub use calls::ProviderAsk;
 pub(crate) use calls::{
-    execute, obj_topic, org_obj_topic, org_subscription, provider_subscription,
+    ReleaseRegistration, execute, obj_topic, org_obj_topic, org_subscription, provider_subscription,
 };
 pub(crate) use external::Report;
 pub use external::provider_from_env;
