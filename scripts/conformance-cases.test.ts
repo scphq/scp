@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { checkCases } from "./conformance-cases";
 
 const parity = "packages/conformance/src/broker/";
@@ -119,4 +122,48 @@ test("a named skip leaves parity expectations intact", () => {
   const xml = report(ts, entry("wire [rust]", "send", true));
   const options = { ...both, namedSkips: true, rules: [{ ...rule, kind: "skip" as const }] };
   expect(() => checkCases(xml, options)).toThrow(`missing: ${file} [rust] wire > send`);
+});
+
+function runChecker(xml: string, ...args: string[]) {
+  const dir = mkdtempSync(join(tmpdir(), "scp-cases-"));
+  try {
+    writeFileSync(join(dir, "report.xml"), xml);
+    writeFileSync(join(dir, "rules.json"), "[]");
+    const cmd = [process.execPath, join(import.meta.dir, "conformance-cases.ts"), "report.xml", ...args];
+    const { exitCode, stdout, stderr } = Bun.spawnSync(cmd, { cwd: dir });
+    return { exitCode, stdout: stdout.toString(), stderr: stderr.toString() };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const flags = ["--engines", "ts,rust", "--reference", "ts", "--parity", parity, "--rules", "rules.json"];
+
+test("the CLI prints one hint after all case errors and names the rules file", () => {
+  const { exitCode, stderr } = runChecker(report(ts), ...flags);
+  expect(exitCode).toBe(1);
+  expect(stderr).toContain(`report.xml: no cases for engine rust\nmissing: ${file} [rust] wire > send\nHint:`);
+  expect(stderr.match(/Hint:/g)).toHaveLength(1);
+  expect(stderr).toContain("Record exceptions in rules.json");
+  expect(stderr).toContain("packages/conformance/README.md#checking-conformance-cases");
+});
+
+test("the CLI reports when the failing step has no rules file", () => {
+  const { exitCode, stderr } = runChecker(report());
+  expect(exitCode).toBe(1);
+  expect(stderr).toContain("This step has no rules file.");
+});
+
+test("the CLI prints only the count on success", () => {
+  const { exitCode, stdout, stderr } = runChecker(report(ts, rust), ...flags);
+  expect(exitCode).toBe(0);
+  expect(stdout).toBe("report.xml: 2 executed cases\n");
+  expect(stderr).toBe("");
+});
+
+test("the CLI omits the hint on usage errors", () => {
+  const { exitCode, stderr } = runChecker(report(ts), "--parity", parity);
+  expect(exitCode).toBe(1);
+  expect(stderr).toContain("Usage:");
+  expect(stderr).not.toContain("Hint:");
 });

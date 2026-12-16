@@ -119,6 +119,11 @@ if (import.meta.main) {
     console.log(`${file}: ${count} executed cases`);
   } catch (error) {
     console.error(`${file}: ${error instanceof Error ? error.message : error}`);
+    const rules = values.rules ? `Record exceptions in ${values.rules}.` : "This step has no rules file.";
+    console.error(`Hint: Run the case on every engine in this step. ${rules}
+Use "exclude" for engines that omit a reference case, or "only" for engines that run a case absent from the reference.
+Use "skip" for intentional skips with --named-skips, or "allow" for expected "requires ..." prerequisite skips.
+Give each entry a reason and remove stale entries. See packages/conformance/README.md#checking-conformance-cases.`);
     process.exit(1);
   }
 }
