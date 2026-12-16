@@ -90,13 +90,8 @@ test("rejects directories and missing executables", () => {
     mkdirSync(join(root, "claude"))
     mkdirSync(join(root, "claude.exe"))
 
-    expect(
-      whichOnPath("claude", { PATH: root }),
-    ).toBeUndefined()
-
-    expect(
-      whichOnPath("missing", { PATH: root }),
-    ).toBeUndefined()
+    expect(whichOnPath("claude", { PATH: root })).toBeUndefined()
+    expect(whichOnPath("missing", { PATH: root })).toBeUndefined()
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
