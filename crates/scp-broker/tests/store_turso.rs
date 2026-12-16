@@ -100,6 +100,7 @@ fn normalized(sql: &SqlValue) -> SqlValue {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+        .replace(", ", ",")
         .replace(" (", "(")
         .replace("( ", "(")
         .replace(" )", ")");
