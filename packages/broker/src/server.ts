@@ -3728,9 +3728,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const listed = query
       ? core.searchList(params.query, filters, legacy, sessionPresence(), pending)
       : { endpoints: core.list(filters, sessionPresence(), true, pending) }
-    const pids = query && pending.size ? listed.endpoints.flatMap(({ id }) => pending.get(id) ?? []) : [...pending.values()]
-    if (pids.length) {
-      const rows = await reader.sample(pids, true, s.data.hookDeadline)
+    if (pending.size) {
+      const rows = await reader.sample([...pending.values()], true, s.data.hookDeadline)
       if (!s.data.closed && viewerOf(s) === undefined) core.confirmUnattended(listed.endpoints, pending, rows, legacy)
     }
     return { ...listed, endpoints: await runners.enrich(listed.endpoints) }
