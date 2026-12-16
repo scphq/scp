@@ -6,7 +6,7 @@ import { RelayClient, socketPath } from "@scp-dev/broker";
 import { machineBrokers, swarmBinary } from "./environment";
 import { ensureBuilt, Machine } from "./machines";
 import { enabled, ProcessTarget, type Target, targetNames, waitFor } from "./targets";
-import { BrokerWire, WireError } from "./broker/wire";
+import { BrokerWire, type View, WireError } from "./broker/wire";
 import { Wire } from "./wire";
 
 type BrokerStatus = {
@@ -104,6 +104,57 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     expect(proxy(after, "y")).toMatchObject({ id: x.id, title: "X" });
     expect(proxy(after, "x")).toMatchObject({ id: y.id, title: "Y" });
   });
+
+  test("agent search and send candidates include only reachable mirrors on another machine", async () => {
+    const one = machine("studio");
+    const two = machine("lab");
+    await one.start();
+    await two.start();
+    const check = async (from: Machine, remote: Machine, query: string) => {
+      const address = `acme/${remote.name}/editor`;
+      const title = `Catalog ${query}`;
+      const hidden = await remote.claim("private");
+      await hidden.request("rules_set", { in: [] });
+      await hidden.request("title", { text: `Private ${query}` });
+      const editor = await remote.claim("editor");
+      await editor.request("title", { text: title });
+      const terminal = await RelayClient.connect(socketPath(from.env.SCP_DIR!));
+      try {
+        await terminal.hello({ human: true, tty: true });
+        await waitFor(async () => {
+          const { endpoints } = await terminal.request<{ endpoints: View[] }>("list", { kind: "agent" });
+          return (
+            endpoints.some((row) => row.address === address && row.title === title && row.presence === "online") &&
+            endpoints.some((row) => row.address === `acme/${remote.name}/private` && row.title === `Private ${query}`)
+          );
+        }, `both titles mirrored on ${from.name}`);
+      } finally {
+        terminal.close();
+      }
+
+      const caller = await BrokerWire.connect(socketPath(from.env.SCP_DIR!));
+      try {
+        await caller.hello({ claim: { handle: "caller", harness: "cli" }, capabilities: ["local_addresses", "agent_search"] });
+        const { endpoints, ...counts } = await caller.request<{ endpoints: View[]; omitted: number }>("list", { kind: "agent", query });
+        expect(endpoints.map((row) => [row.address, row.presence, row.title])).toEqual([[address, "online", title]]);
+        expect(counts).toEqual({ omitted: 0 });
+        const to = `${remote.name}/${query}`;
+        expect((await caller.call("send", { to, body: "hello" })).error).toEqual({
+          code: -32000,
+          message: [
+            `no endpoint ${to} that you can reach (swarm peers lists who you may message)`,
+            "Possible matches (titles are agent-written)",
+            `  ${address}  "${title}"`,
+          ].join("\n"),
+          data: { code: "not_found", candidates: [{ address, title }] },
+        });
+      } finally {
+        await caller.close();
+      }
+    };
+    await check(one, two, "orchid");
+    await check(two, one, "violet");
+  }, 60000);
 
   test("cloud status shows a linked broker's link in one shape", async () => {
     const m = machine("laptop");

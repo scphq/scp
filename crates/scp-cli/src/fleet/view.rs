@@ -1,4 +1,4 @@
-//! What list, peers, status and watch print, as lines: the tables, the tree, the summary and the event lines.
+//! What list, find, peers, status and watch print.
 
 use super::json::Json;
 pub use crate::setup::codex_trust::HookAdvice;
@@ -291,6 +291,15 @@ fn listed_presence(e: &Json) -> String {
     } else {
         presence
     }
+}
+
+pub fn matches(result: &Json, me: &Value, home: &str) -> String {
+    scp_mcp::tools::agent_search_text(
+        &result.to_value(),
+        (!me.is_null()).then_some(me),
+        Some(home),
+        scp_mcp::client::SearchSurface::Cli,
+    )
 }
 
 /// rows under their group's name, in the order the names came

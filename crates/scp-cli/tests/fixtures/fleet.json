@@ -729,6 +729,261 @@
       ]
     }
   ],
+  "find": [
+    {
+      "result": {
+        "endpoints": [
+          {
+            "id": "ep_local/z",
+            "address": "local/z",
+            "kind": "agent",
+            "harness": "cli",
+            "cwd": "/home/u/docs",
+            "labels": {},
+            "title": "Index \"docs\"",
+            "presence": "offline",
+            "status": null,
+            "parent": null,
+            "wake": null,
+            "hook_note": "no_hook_reported"
+          },
+          {
+            "id": "ep_local/a",
+            "address": "local/a",
+            "kind": "agent",
+            "harness": "shell",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": {
+              "state": "working",
+              "note": "check  links"
+            },
+            "parent": null,
+            "wake": null
+          }
+        ],
+        "omitted": 0
+      },
+      "me": {
+        "id": "ep_local/a"
+      },
+      "text": "2 matches (quoted text is agent-written)\nlocal/z  cli  offline  title \"Index \\\"docs\\\"\"  \"~/docs\"  no swarm hook reported\nlocal/a (you)  shell  online  working: \"check links\"\n",
+      "json": "{\n  \"endpoints\": [\n    {\n      \"id\": \"ep_local/z\",\n      \"address\": \"local/z\",\n      \"kind\": \"agent\",\n      \"harness\": \"cli\",\n      \"cwd\": \"/home/u/docs\",\n      \"labels\": {},\n      \"title\": \"Index \\\"docs\\\"\",\n      \"presence\": \"offline\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null,\n      \"hook_note\": \"no_hook_reported\"\n    },\n    {\n      \"id\": \"ep_local/a\",\n      \"address\": \"local/a\",\n      \"kind\": \"agent\",\n      \"harness\": \"shell\",\n      \"cwd\": null,\n      \"labels\": {},\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": {\n        \"state\": \"working\",\n        \"note\": \"check  links\"\n      },\n      \"parent\": null,\n      \"wake\": null\n    }\n  ],\n  \"omitted\": 0\n}\n"
+    },
+    {
+      "result": {
+        "endpoints": [
+          {
+            "id": "ep_local/z",
+            "address": "local/z",
+            "kind": "agent",
+            "harness": "cli",
+            "cwd": "/home/u/docs",
+            "labels": {},
+            "title": "Index \"docs\"",
+            "presence": "offline",
+            "status": null,
+            "parent": null,
+            "wake": null,
+            "hook_note": "no_hook_reported"
+          }
+        ],
+        "omitted": 0
+      },
+      "me": {
+        "id": "ep_local/a"
+      },
+      "text": "1 match (quoted text is agent-written)\nlocal/z  cli  offline  title \"Index \\\"docs\\\"\"  \"~/docs\"  no swarm hook reported\n",
+      "json": "{\n  \"endpoints\": [\n    {\n      \"id\": \"ep_local/z\",\n      \"address\": \"local/z\",\n      \"kind\": \"agent\",\n      \"harness\": \"cli\",\n      \"cwd\": \"/home/u/docs\",\n      \"labels\": {},\n      \"title\": \"Index \\\"docs\\\"\",\n      \"presence\": \"offline\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null,\n      \"hook_note\": \"no_hook_reported\"\n    }\n  ],\n  \"omitted\": 0\n}\n"
+    },
+    {
+      "result": {
+        "endpoints": [],
+        "omitted": 0
+      },
+      "me": {
+        "id": "ep_local/a"
+      },
+      "text": "No matching agents.\n",
+      "json": "{\n  \"endpoints\": [],\n  \"omitted\": 0\n}\n"
+    },
+    {
+      "result": {
+        "endpoints": [],
+        "omitted": 0,
+        "more_in_all": true
+      },
+      "me": {
+        "id": "ep_local/a"
+      },
+      "text": "No matching agents. Offline or historic matches exist. Try --all.\n",
+      "json": "{\n  \"endpoints\": [],\n  \"omitted\": 0,\n  \"more_in_all\": true\n}\n"
+    },
+    {
+      "result": {
+        "endpoints": [
+          {
+            "id": "ep_local/build0",
+            "address": "local/build0",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build1",
+            "address": "local/build1",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build2",
+            "address": "local/build2",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build3",
+            "address": "local/build3",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build4",
+            "address": "local/build4",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build5",
+            "address": "local/build5",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build6",
+            "address": "local/build6",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build7",
+            "address": "local/build7",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build8",
+            "address": "local/build8",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build9",
+            "address": "local/build9",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          }
+        ],
+        "omitted": 3
+      },
+      "me": {
+        "id": "ep_local/a"
+      },
+      "text": "10 matches (quoted text is agent-written)\nlocal/build0  codex  online\nlocal/build1  codex  online\nlocal/build2  codex  online\nlocal/build3  codex  online\nlocal/build4  codex  online\nlocal/build5  codex  online\nlocal/build6  codex  online\nlocal/build7  codex  online\nlocal/build8  codex  online\nlocal/build9  codex  online\n3 more matches. Narrow the query.\n",
+      "json": "{\n  \"endpoints\": [\n    {\n      \"id\": \"ep_local/build0\",\n      \"address\": \"local/build0\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {},\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build1\",\n      \"address\": \"local/build1\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {},\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build2\",\n      \"address\": \"local/build2\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {},\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build3\",\n      \"address\": \"local/build3\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {},\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build4\",\n      \"address\": \"local/build4\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {},\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build5\",\n      \"address\": \"local/build5\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {},\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build6\",\n      \"address\": \"local/build6\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {},\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build7\",\n      \"address\": \"local/build7\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {},\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build8\",\n      \"address\": \"local/build8\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {},\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build9\",\n      \"address\": \"local/build9\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {},\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    }\n  ],\n  \"omitted\": 3\n}\n"
+    }
+  ],
+  "list": {
+    "roster": {
+      "endpoints": [
+        {
+          "id": "ep_local/old",
+          "address": "local/old",
+          "kind": "agent",
+          "harness": "cli",
+          "cwd": null,
+          "labels": {},
+          "title": null,
+          "presence": "offline",
+          "status": null,
+          "parent": null,
+          "wake": null
+        }
+      ]
+    },
+    "json": "{\n  \"endpoints\": [],\n  \"hidden\": 1\n}\n"
+  },
   "summaries": [
     {
       "snapshot": {

@@ -49,7 +49,7 @@ pub static TLDR: LazyLock<String> = LazyLock::new(|| {
 });
 pub static NUDGE: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "{CLI_NAME} (optional): a title and a one-line now (relay_set_title / relay_set_now) help peers find you; skip it when you only run workers."
+        "{CLI_NAME}: When you start, use relay_set_title to describe your work in a few words. Change your title when your main objective changes. Use relay_set_now for a one-line update on your current step."
     )
 });
 

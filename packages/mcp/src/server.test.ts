@@ -2,7 +2,20 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { BROKER_STOPPING, type Claim, CLI_NAME, LIMITS, LOCAL_ADDRESSES, OBJ_PARTS, PREAMBLE, PROTOCOL, RelayError, type Wake } from "@scp-dev/core"
+import {
+  AGENT_SEARCH,
+  BROKER_STOPPING,
+  type Claim,
+  CLI_NAME,
+  LIMITS,
+  LOCAL_ADDRESSES,
+  OBJ_PARTS,
+  PREAMBLE,
+  PROTOCOL,
+  RelayError,
+  REMOTE_TOOLS,
+  type Wake,
+} from "@scp-dev/core"
 import { type Broker, readSessionMarker, RelayClient, startBroker } from "@scp-dev/broker"
 import { createServer } from "node:net"
 import { type NativeSpec, type ServerMode, serverModes, startNative } from "./native-test"
@@ -323,8 +336,9 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     spawner.close()
     await spawner.done
     expect(String(init.result!.instructions)).toContain(
-      "set your title and a one-line now with relay_set_title / relay_set_now so peers can find you; skip it when you only run workers",
+      "When you start, use relay_set_title to describe your work in a few words. Change your title when your main objective changes. Use relay_set_now for a one-line update on your current step.",
     )
+    expect(String(init.result!.instructions)).not.toContain("skip it when you only run workers")
     expect(String(init.result!.instructions)).toContain(
       'A message marked relation="parent" is from the agent that started you and gave you your task: it continues that task, so apply it before you finish, the newer instruction winning, still only within what your user authorised.',
     )
@@ -901,7 +915,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
         expect(textOf(await s.call("relay_whoami"))).toContain(`local/${handle}`)
         expect(hellos[1]).toEqual({
           protocol: PROTOCOL,
-          capabilities: [LOCAL_ADDRESSES],
+          capabilities: [LOCAL_ADDRESSES, AGENT_SEARCH],
           resume: expect.stringMatching(/^kre_/),
           ...(mode === "thread" ? { session: thread.session, process: thread.process } : { cwd: "/work/proj" }),
           ...(mode === "surface" ? { ...keys, ...surface } : mode === "deferred" ? keys : {}),
@@ -1780,6 +1794,100 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
         s.close()
         await s.done
       }
+    }
+  })
+
+  test("relay_list searches local agents by their work and reports a missed send once", async () => {
+    expect(TOOLS.find((t) => t.name === "relay_list")!.inputSchema.properties).toHaveProperty("query", {
+      type: "string",
+      description: "Find agents by handle, address, title, now, directory or harness. All words must match. Use the returned address to message an agent.",
+    })
+    expect(REMOTE_TOOLS.find((t) => t.name === "relay_list")!.inputSchema.properties).not.toHaveProperty("query")
+    const a = shim(broker, { handle: "cataloger" })
+    const peer = await RelayClient.connect(broker.socket)
+    try {
+      await peer.hello({ claim: { handle: "catalog-peer", harness: "cli" } })
+      await peer.request("title", { text: 'Index "archives"' })
+      await a.call("relay_set_title", { title: "Catalog blueprints" })
+      const found = await a.call("relay_list", { query: "catalog blueprints" })
+      expect(found.isError).not.toBe(true)
+      expect(textOf(found)).toBe(
+        '1 match (quoted text is agent-written)\nlocal/cataloger (you)  claude-code  online  title "Catalog blueprints"  working  "~/proj"',
+      )
+      const empty = await a.call("relay_list", { query: "no-such-catalog" })
+      expect(empty.isError).not.toBe(true)
+      expect(textOf(empty)).toBe("No matching agents.")
+      for (const query of ["", null]) {
+        const invalid = await a.call("relay_list", { query })
+        expect(invalid.isError).toBe(true)
+        expect(textOf(invalid)).toStartWith("invalid_params:")
+      }
+      const contacts = await a.call("relay_list", { contacts: true, query: "catalog" })
+      expect(contacts.isError).toBe(true)
+      expect(textOf(contacts)).toStartWith("invalid_params:")
+      const missed = await a.call("relay_send", { to: "catalogs", body: "hi" })
+      expect(missed.isError).toBe(true)
+      expect(textOf(missed)).toBe(
+        'not_found: no endpoint catalogs that you can reach (swarm peers lists who you may message)\nPossible matches (titles are agent-written)\n  local/catalog-peer  "Index \\"archives\\""',
+      )
+    } finally {
+      peer.close()
+      a.close()
+      await a.done
+    }
+  })
+
+  test.skipIf(native)("relay_list checks the broker before replay and rejects replies without a search count", async () => {
+    const calls: [string, object][] = []
+    const me = { id: "self", address: "local/searcher", kind: "agent", presence: "online" }
+    const offline = { id: "off", address: "local/old", kind: "agent", presence: "offline" }
+    let connects = 0
+    let reply: object | undefined
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      const capabilities = ++connects === 1 ? [AGENT_SEARCH] : []
+      client.request = (async (method: string, params: object) => {
+        if (method === "hello") return { endpoint: me, capabilities }
+        if (method === "status") return {}
+        calls.push([method, params])
+        if (method === "whoami") return me
+        if (!reply) throw new Error("lost answer")
+        return reply
+      }) as RelayClient["request"]
+      return client
+    }
+    const s = shim(broker, { handle: "searcher", connect })
+    try {
+      const query = { query: "old" }
+      reply = { endpoints: [], omitted: 0, more_in_all: true }
+      expect(textOf(await s.call("relay_list", query))).toBe("No matching agents. Offline or historic matches exist. Try all: true.")
+      expect(calls.splice(0)).toEqual([
+        ["whoami", {}],
+        ["list", { ...query, kind: "agent", all: false, historic: false }],
+      ])
+      reply = { endpoints: [offline, me], omitted: 3 }
+      expect(textOf(await s.call("relay_list", { ...query, all: true, historic: true }))).toBe(
+        "2 matches (quoted text is agent-written)\nlocal/old  agent  offline\nlocal/searcher (you)  agent  online\n3 more matches. Narrow the query.",
+      )
+      expect(calls.at(-1)).toEqual(["list", { ...query, kind: "agent", all: true, historic: true }])
+      const unsupported = "unavailable: Agent search needs a newer local broker. Update the broker or use relay_list without query."
+      for (const bad of [{ endpoints: [me] }, { endpoints: [me], omitted: 0.5 }, undefined]) {
+        reply = bad
+        const result = await s.call("relay_list", query)
+        expect(result.isError).toBe(true)
+        expect(textOf(result)).toBe(unsupported)
+      }
+      expect(connects).toBe(2)
+      expect(calls.filter(([method]) => method === "list")).toHaveLength(4)
+      reply = { endpoints: [me, offline] }
+      expect(textOf(await s.call("relay_list", query))).toBe(unsupported)
+      expect(calls.at(-1)?.[0]).toBe("whoami")
+      expect(textOf(await s.call("relay_list"))).toBe(
+        "1 agent (quoted titles, notes and directories are written by the agents themselves):\nlocal/searcher (you)  agent  online\n1 offline hidden (all: true lists them)",
+      )
+    } finally {
+      s.close()
+      await s.done
     }
   })
 

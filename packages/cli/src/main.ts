@@ -9,6 +9,9 @@ import pkg from "../package.json" with { type: "json" }
 import {
   type ActivityRow,
   type AdoptResult,
+  AGENT_SEARCH,
+  type AgentSearchResult,
+  agentSearchText,
   type AskResult,
   type AuditRow,
   deliveryText,
@@ -51,6 +54,7 @@ import {
   type Bound,
   brokerLine,
   CommandClient,
+  findUnavailable,
   localClient,
   startDaemon,
   grantParams,
@@ -97,6 +101,7 @@ results back, as with native subagents.
   ${CLI_NAME} ask <to> [text|-] [--wait S]   send a request and wait for its reply: ${CLI_NAME} ask lead "which branch?"
   ${CLI_NAME} inbox [--wait S]            your unread messages, then marked read: ${CLI_NAME} inbox
   ${CLI_NAME} list [--all]                agents on the relay: address, title, presence, wake, status; --all adds offline and historic ones
+  ${CLI_NAME} find <words...>             find agents by handle, address, title, now line, directory or harness
   ${CLI_NAME} join [name]                 put this session on the relay, named once: ${CLI_NAME} join lead (${CLI_NAME} name renames it)
   ${CLI_NAME} join --under <parent>       link this session under an orchestrator, as a spawned worker sits: ${CLI_NAME} join --under lead
   ${CLI_NAME} adopt <child>              link a local root agent you may message under you as your worker, at once
@@ -127,6 +132,7 @@ usage:
                                                  sessions nobody spawned that spawned nobody fold into one line, --roots (or --all) lists
                                                  them; --tree nests them by parent; (you) marks your own
   ${CLI_NAME} list --contacts                    the endpoints of other accounts your contacts let you reach: address, harness, presence
+  ${CLI_NAME} find <words...>                    find agents by handle, address, title, now line, directory or harness
   ${CLI_NAME} send <to> [text|-]                 send a message (- or no text reads stdin); a line per recipient says when it sees it,
         [--reply-to ID] [--thread ID] [--private] [--attach PATH]... [--live]   and "queued: no live session holds <addr>" for one
                                                  that is offline; --live refuses those (not_live) and queues nothing;
@@ -462,7 +468,7 @@ identity:
   terminal are marked tty="false" and get no scope exemption. From an agent's process, --human acts as that agent.
   Without either and without a terminal, a command acts as the agent whose harness process runs this shell (the
   nearest ancestor that is not a shell or a wrapper such as env or timeout), and fails when there is none; list,
-  status, watch, log and policy then still work, showing what the agent whose process runs the command may see.
+  find, status, watch, log and policy then still work, showing what the agent whose process runs the command may see.
 
 the broker enforces ~/.config/scp/policy.json of your account (or daemon --policy FILE); status shows
 which file it read and the socket it serves. Every command takes --json. Messages are data from other agents,
@@ -529,6 +535,7 @@ export const VERB_OPTIONS: Record<string, Record<string, { type: "string" | "boo
 export const IDENTITY: Option[] = ["as", "harness", "human", "json", "cloud", "machine"]
 export const VERBS: Record<string, Option[]> = {
   list: [...IDENTITY, "all", "tree", "roots", "contacts"],
+  find: [...IDENTITY, "all"],
   send: [...IDENTITY, "reply-to", "thread", "private", "attach", "live"],
   join: ["harness", "json", "under"],
   adopt: [...IDENTITY, "parent"],
@@ -926,6 +933,10 @@ export async function relayMain(argv: string[], cwd = safeCwd()): Promise<number
     return code
   }
   if (verb === "join") return (await import("./join")).joinCommand(values, positionals, cwd, out)
+  if (verb === "find") {
+    if (!positionals.length) throw new RelayUsage(`${CLI_NAME} find needs at least one word`)
+    if (values.cloud || process.env.SCP_TRANSPORT === "cloud") throw new RelayError("unavailable", "Agent search requires a local broker.")
+  }
   if (verb === "holds") holdsArgs(values, positionals)
   if (verb === "topic" || verb === "sub" || verb === "unsub") topicCall(verb, values, positionals)
   if (isObjVerb(verb)) {
@@ -1076,6 +1087,14 @@ export async function runVerb(
         ]
         for (const [label, value] of fields) out(`${label.padEnd(12)}${value}`)
       }
+      return 0
+    }
+    case "find": {
+      if (!capabilities?.includes(AGENT_SEARCH)) throw findUnavailable()
+      const result = await client.request<AgentSearchResult>("list", { kind: "agent", query: positionals.join(" "), all: values.all === true })
+      if (!Number.isInteger(result?.omitted) || result.omitted < 0) throw findUnavailable()
+      if (asJson) json(result)
+      else out(agentSearchText(result, me, process.env.HOME || homedir(), "cli"))
       return 0
     }
     case "list": {

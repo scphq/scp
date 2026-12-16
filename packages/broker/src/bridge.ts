@@ -18,6 +18,7 @@ import {
   ROLLOUT_CLOSE,
   ROLLOUT_DEFAULTS,
   RelayError,
+  SendTargetMiss,
   type RolloutNotice,
   type RolloutStatus,
   type Selector,
@@ -1410,7 +1411,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     const targets = Array.isArray(params.to) ? params.to : [params.to]
     if (targets.some((to) => core.foreignAccount(to) !== null)) crossAccount(params, targets)
     for (const to of targets) {
-      core.scopeCheck(from, to, typeof params.reply_to === "string" ? params.reply_to : undefined)
+      SendTargetMiss.check(to, () => core.scopeCheck(from, to, typeof params.reply_to === "string" ? params.reply_to : undefined))
       const refusal = core.checkPolicy(sender, String(to))
       if (refusal) throw new RelayError("policy_refused", `${refusal} (${String(to)})`)
     }

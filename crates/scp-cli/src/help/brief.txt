@@ -8,6 +8,7 @@ results back, as with native subagents.
   swarm ask <to> [text|-] [--wait S]   send a request and wait for its reply: swarm ask lead "which branch?"
   swarm inbox [--wait S]            your unread messages, then marked read: swarm inbox
   swarm list [--all]                agents on the relay: address, title, presence, wake, status; --all adds offline and historic ones
+  swarm find <words...>             find agents by handle, address, title, now line, directory or harness
   swarm join [name]                 put this session on the relay, named once: swarm join lead (swarm name renames it)
   swarm join --under <parent>       link this session under an orchestrator, as a spawned worker sits: swarm join --under lead
   swarm adopt <child>              link a local root agent you may message under you as your worker, at once

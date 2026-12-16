@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,6 +28,7 @@ pub struct Core {
     pub policy: Option<Value>,
     pub procs: Procs,
     pub state: State,
+    pub(crate) offers: HashMap<ConnectionId, crate::server::ClientOffer>,
     pub paths: Paths,
     pub policy_file: PathBuf,
     pub policy_error: Option<String>,
@@ -102,6 +104,7 @@ impl Core {
             policy: None,
             procs: Procs::new(),
             state,
+            offers: HashMap::new(),
             paths,
             policy_file,
             policy_error: None,
@@ -148,6 +151,7 @@ impl Core {
         if org_reviews {
             capabilities.push("objectives.reviews.org".into());
         }
+        capabilities.push(crate::search::AGENT_SEARCH.to_owned());
         let mut limits = serde_json::to_value(&self.limits).unwrap_or_else(|_| json!({}));
         if let Some(limits) = limits.as_object_mut() {
             limits.extend(self.obj.limits());
@@ -438,6 +442,8 @@ impl Core {
             return Err(RpcError::invalid_params("this broker speaks scp/1"));
         }
         let result = crate::claims::hello_claim(self, conn, params).await?;
+        self.offers
+            .insert(conn, crate::server::ClientOffer::from_hello(params));
         let brief = self.state.connections.get(&conn).is_some_and(|c| c.brief);
         if let Some(id) = result["endpoint"]["id"].as_str() {
             let id = id.to_owned();
@@ -484,6 +490,10 @@ impl Core {
     }
 
     pub fn endpoint_view(&self, row: &Row) -> Result<Value, RpcError> {
+        self.endpoint_view_at(row, None)
+    }
+
+    pub(crate) fn endpoint_view_at(&self, row: &Row, now: Option<i64>) -> Result<Value, RpcError> {
         let handle = text(row, "handle").ok_or_else(RpcError::internal)?;
         let labels = text(row, "labels")
             .map(serde_json::from_str::<Value>)
@@ -493,7 +503,7 @@ impl Core {
         let status = text(row, "status_state")
             .map(|state| json!({"state":state,"note":text(row,"status_note").unwrap_or("")}));
         let remote = text(row, "remote");
-        let presence = crate::views::presence(row, now_ms());
+        let presence = crate::views::presence(row, now.unwrap_or_else(now_ms));
         let presence = match remote {
             Some(_) => crate::bridge::rows::remote_presence(row, presence),
             None => presence.to_owned(),
@@ -540,7 +550,7 @@ impl Core {
             if self
                 .limits
                 .get("historicAfterS")
-                .is_some_and(|s| now_ms() - active >= s as i64 * 1000)
+                .is_some_and(|s| now.unwrap_or_else(now_ms) - active >= s as i64 * 1000)
             {
                 view["historic"] = json!(true);
             }
@@ -560,6 +570,7 @@ impl Core {
     }
 
     pub async fn disconnect(&mut self, conn: ConnectionId) {
+        self.offers.remove(&conn);
         let connection = self.state.disconnect(conn);
         if self.state.closing {
             return;
@@ -862,10 +873,7 @@ impl Core {
         params: &Map<String, Value>,
     ) -> Result<Value, RpcError> {
         match method {
-            "list" => {
-                let viewer = self.viewer_of(conn);
-                self.list_views(params, viewer.as_deref(), true).await
-            }
+            "list" => self.list_for_settled(conn, params).await,
             "peers" => self.peers(conn, params).await,
             _ => self.agents(conn).await,
         }
@@ -935,6 +943,12 @@ impl Core {
             policy: self.policy.clone(),
             procs: Procs::new(),
             state,
+            offers: self
+                .offers
+                .get(&conn)
+                .map(|&offer| (conn, offer))
+                .into_iter()
+                .collect(),
             paths: self.paths.clone(),
             policy_file: self.policy_file.clone(),
             policy_error: self.policy_error.clone(),

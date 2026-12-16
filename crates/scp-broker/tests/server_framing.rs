@@ -183,7 +183,8 @@ async fn observer_hello_limits_and_line_cap() {
         .as_array()
         .expect("capabilities");
     let reviews = !cfg!(feature = "turso");
-    assert_eq!(capabilities.len(), if reviews { 18 } else { 17 });
+    assert_eq!(capabilities.len(), if reviews { 19 } else { 18 });
+    assert_eq!(capabilities.last(), Some(&json!("agent_search")));
     assert!(capabilities.contains(&json!("first_tool_call")));
     assert!(capabilities.contains(&json!("hook")));
     assert!(capabilities.contains(&json!("objectives")));

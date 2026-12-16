@@ -186,3 +186,13 @@ impl Default for Limits {
         )
     }
 }
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    use super::RpcError;
+
+    #[test]
+    fn rpc_error_size() {
+        assert_eq!(size_of::<RpcError>(), 112);
+    }
+}
