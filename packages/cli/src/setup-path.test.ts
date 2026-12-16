@@ -2,7 +2,25 @@ import { expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
-import { whichOnPath } from "./setup"
+import { pathCandidates, whichOnPath } from "./setup"
+
+test("Windows looks up extensionless names only as .exe files", () => {
+  const candidates = pathCandidates("claude", "win32")
+  expect(candidates).not.toContain("claude")
+  expect(candidates).toEqual(["claude.exe"])
+})
+
+test("Windows preserves explicit extensions", () => {
+  expect(pathCandidates("claude.exe", "win32")).toEqual(["claude.exe"])
+  expect(pathCandidates("tool.cmd", "win32")).toEqual(["tool.cmd"])
+})
+
+test("Linux and macOS preserve names with or without extensions", () => {
+  for (const platform of ["linux", "darwin"] as const) {
+    expect(pathCandidates("claude", platform)).toEqual(["claude"])
+    expect(pathCandidates("claude.exe", platform)).toEqual(["claude.exe"])
+  }
+})
 
 test("finds an executable using the native PATH delimiter", () => {
   const root = mkdtempSync(join(tmpdir(), "scp-path-"))

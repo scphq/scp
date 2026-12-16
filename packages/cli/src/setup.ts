@@ -22,7 +22,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path"
+import { basename, delimiter, dirname, isAbsolute, join, resolve, win32 } from "node:path"
 import { parseArgs } from "node:util"
 import agyTools from "../../spec/schema/cli/agy-tools.json" with { type: "json" }
 import { RelayUsage } from "./common"
@@ -151,8 +151,12 @@ function executable(path: string): boolean {
   }
 }
 
+export function pathCandidates(name: string, platform: NodeJS.Platform): string[] {
+  return platform === "win32" && !win32.extname(name) ? [`${name}.exe`] : [name]
+}
+
 export function whichOnPath(name: string, env: Env): string | undefined {
-  const names = process.platform === "win32" && !extname(name) ? [name, `${name}.exe`] : [name]
+  const names = pathCandidates(name, process.platform)
   for (const dir of (env.PATH ?? "").split(delimiter)) {
     if (!dir) continue
     for (const candidate of names) {
