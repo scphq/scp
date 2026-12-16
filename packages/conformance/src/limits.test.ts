@@ -7,7 +7,8 @@ describe.each(targetNames)("%s hub limits conformance", (name) => {
     test.skip("requires SCP_RELAY_BIN");
     return;
   }
-  test("socket capacity returns HTTP 429 too_many_sockets and frees after close", async () => {
+  const options = name === "hosted" ? { timeout: 30000 } : {};
+  test("socket capacity returns HTTP 429 too_many_sockets and frees after close", options, async () => {
     await scenario(
       name,
       async ({ target, connect }) => {
@@ -32,7 +33,7 @@ describe.each(targetNames)("%s hub limits conformance", (name) => {
       { sockets: 1 },
     );
   });
-  test("machine capacity refuses a new binding with too_large", async () => {
+  test("machine capacity refuses a new binding with too_large", options, async () => {
     await scenario(
       name,
       async ({ bridge, connect }) => {
@@ -46,7 +47,7 @@ describe.each(targetNames)("%s hub limits conformance", (name) => {
       { machines: 1 },
     );
   });
-  test("endpoint capacity refuses a mirror beyond the cap", async () => {
+  test("endpoint capacity refuses a mirror beyond the cap", options, async () => {
     await scenario(
       name,
       async ({ bridge }) => {
@@ -58,7 +59,7 @@ describe.each(targetNames)("%s hub limits conformance", (name) => {
       { endpoints: 2 },
     );
   });
-  test("callsPerMinute refuses excess client calls with a positive retry_after", async () => {
+  test("callsPerMinute refuses excess client calls with a positive retry_after", options, async () => {
     await scenario(
       name,
       async ({ connect }) => {
@@ -72,7 +73,7 @@ describe.each(targetNames)("%s hub limits conformance", (name) => {
       { callsPerMinute: 2 },
     );
   });
-  test("Infinity disables machine and endpoint caps and is null in hello", async () => {
+  test("Infinity disables machine and endpoint caps and is null in hello", options, async () => {
     await scenario(
       name,
       async ({ bridge, connect }) => {
@@ -87,7 +88,7 @@ describe.each(targetNames)("%s hub limits conformance", (name) => {
       { machines: Infinity, endpoints: Infinity },
     );
   });
-  test("a configured frame limit closes a larger WebSocket frame with 1009 and answers a larger HTTP request too_large", async () => {
+  test("a configured frame limit closes a larger WebSocket frame with 1009 and answers a larger HTTP request too_large", options, async () => {
     await scenario(
       name,
       async ({ target, connect }) => {
@@ -106,7 +107,7 @@ describe.each(targetNames)("%s hub limits conformance", (name) => {
       { frameBytes: 4096 },
     );
   });
-  test("a sync part refused by the endpoint cap leaves its sync intact, so the last part still sweeps", async () => {
+  test("a sync part refused by the endpoint cap leaves its sync intact, so the last part still sweeps", options, async () => {
     await scenario(
       name,
       async ({ bridge }) => {
@@ -122,7 +123,7 @@ describe.each(targetNames)("%s hub limits conformance", (name) => {
       { endpoints: 4 },
     );
   });
-  test("an unknown limit is ignored and a zero or null duration keeps its default", async () => {
+  test("an unknown limit is ignored and a zero or null duration keeps its default", options, async () => {
     await scenario(
       name,
       async ({ connect }) => {

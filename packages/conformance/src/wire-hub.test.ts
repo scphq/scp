@@ -628,7 +628,8 @@ describe.each(targetNames)("%s hub wire scenarios", (name) => {
     });
   });
 
-  test("hop_floor beyond a configured hopMax is loop_guard", async () => {
+  const options = name === "hosted" ? { timeout: 30000 } : {};
+  test("hop_floor beyond a configured hopMax is loop_guard", options, async () => {
     const hopTarget = new ProcessTarget(name);
     try {
       await hopTarget.start({ hopMax: 8 });

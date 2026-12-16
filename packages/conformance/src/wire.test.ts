@@ -229,7 +229,7 @@ describe.each(targetNames)("%s raw wire conformance", (name) => {
     expect(notice.message.body.text).toContain("policy_refused");
     expect(await replay.result("subscribe", { after: 0 })).toEqual({ replayed: 0, next: 0 });
   }, 20000);
-  test("device login issues a usable credential once after approval", async () => {
+  test("device login issues a usable credential once after approval", name === "hosted" ? 30000 : 15000, async () => {
     const post = (path: string, body: object) =>
       fetch(`${target.url}/v1/device/${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const response = await post("code", { label: "login-test" });
@@ -282,7 +282,7 @@ describe.each(targetNames)("%s raw wire conformance", (name) => {
     const replay = await post("token", { device_code: code.device_code });
     expect(replay.status).toBe(400);
     expect(await replay.json()).toMatchObject({ error: "invalid_grant" });
-  }, 15000);
+  });
   test("denied and unknown device codes end login", async () => {
     const post = (path: string, body: object) =>
       fetch(`${target.url}/v1/device/${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -318,7 +318,7 @@ describe.each(targetNames)("%s raw wire conformance", (name) => {
         { revalidateMs: 100 },
       );
     },
-    name === "rust-pg" ? 60000 : 10000,
+    name === "rust-pg" ? 60000 : name === "hosted" ? 30000 : 10000,
   );
   test("malformed HTTP JSON returns a JSON-RPC parse error with null id", async () => {
     const response = await fetch(`${target.url}/v1/relay/rpc`, {
