@@ -760,12 +760,15 @@ function listedPresence(e: EndpointView): string {
   return note ? `${presenceText(e)} (${note})` : presenceText(e)
 }
 
-/** the human inbox first, then the agents under a header per machine (this one first; an agent without a machine label is on this one) and per harness */
-export function printEndpoints(endpoints: EndpointView[], me?: EndpointView | null, host = shortHostname()): void {
+function endpointColumns(endpoints: EndpointView[], me: EndpointView | null | undefined, layout: "flat" | "grouped") {
   const runner = endpoints.some((e) => e.runner)
   const peek = endpoints.some((e) => e.peekable)
-  const row = (e: EndpointView, indent: string) => [
+  const header = ["ADDRESS", ...(layout === "flat" ? ["HARNESS"] : []), "TITLE", "PRESENCE", "WAKE", "STATUS", "LABELS", "CWD"]
+  if (peek) header.push("PEEK")
+  if (runner) header.push("RUNNER")
+  const row = (e: EndpointView, indent = "") => [
     `${indent}${addressCell(e, me)}`,
+    ...(layout === "flat" ? [e.harness ?? e.kind] : []),
     e.title ?? "",
     listedPresence(e),
     wakeText(e),
@@ -778,11 +781,14 @@ export function printEndpoints(endpoints: EndpointView[], me?: EndpointView | nu
     ...(peek ? [e.peekable ?? ""] : []),
     ...(runner ? [e.runner ? `${e.runner.name}${e.runner.attach ? `  attach: ${e.runner.attach}` : ""}` : ""] : []),
   ]
-  const blank = (first: string) => [first, "", "", "", "", "", "", ...(peek ? [""] : []), ...(runner ? [""] : [])]
-  const rows = [
-    ["ADDRESS", "TITLE", "PRESENCE", "WAKE", "STATUS", "LABELS", "CWD", ...(peek ? ["PEEK"] : []), ...(runner ? ["RUNNER"] : [])],
-    ...endpoints.filter((e) => e.kind === "human").map((e) => row(e, "")),
-  ]
+  return { header, row }
+}
+
+/** the human inbox first, then the agents under a header per machine (this one first; an agent without a machine label is on this one) and per harness */
+export function printEndpoints(endpoints: EndpointView[], me?: EndpointView | null, host = shortHostname()): void {
+  const { header, row } = endpointColumns(endpoints, me, "grouped")
+  const blank = (first: string) => header.map((_, i) => (i === 0 ? first : ""))
+  const rows = [header, ...endpoints.filter((e) => e.kind === "human").map((e) => row(e))]
   const machines = new Map<string, Map<string, EndpointView[]>>()
   for (const e of endpoints) {
     if (e.kind === "human") continue
@@ -1094,7 +1100,16 @@ export async function runVerb(
       const result = await client.request<AgentSearchResult>("list", { kind: "agent", query: positionals.join(" "), all: values.all === true })
       if (!Number.isInteger(result?.omitted) || result.omitted < 0) throw findUnavailable()
       if (asJson) json(result)
-      else out(agentSearchText(result, me, process.env.HOME || homedir(), "cli"))
+      else if (!result.endpoints.length) out(agentSearchText(result, me, process.env.HOME || homedir(), "cli"))
+      else {
+        const { endpoints, omitted } = result
+        const matches = (n: number) => (n === 1 ? "match" : "matches")
+        out(`${endpoints.length} ${matches(endpoints.length)} (quoted text is agent-written)`)
+        const { header, row } = endpointColumns(endpoints, me, "flat")
+        printTable([header, ...endpoints.map((e) => row(e))])
+        for (const line of deliveryLines(endpoints)) out(line)
+        if (omitted) out(`${omitted} more ${matches(omitted)}. Narrow the query.`)
+      }
       return 0
     }
     case "list": {

@@ -904,7 +904,8 @@ mod tests {
         assert_eq!(found.1, [json!({"kind":"agent","query":"old","all":true})]);
         let expected = concat!(
             "1 match (quoted text is agent-written)\n",
-            "local/old  cli  offline\n",
+            "ADDRESS    HARNESS  TITLE  PRESENCE  WAKE  STATUS  LABELS  CWD\n",
+            "local/old  cli             offline   turn  -\n",
             "1 more match. Narrow the query.\n"
         );
         assert_eq!(found.0, (0, expected.to_owned(), String::new()));

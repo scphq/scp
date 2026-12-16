@@ -1,4 +1,5 @@
 // Writes the option tables and the argument parsing goldens the native CLI is tested against; --check fails when they drifted.
+import { deepStrictEqual, ok, strictEqual } from "node:assert";
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -274,6 +275,11 @@ async function fleetOutput(verb: "find" | "list", words: string[], result: objec
   }
 }
 
+function fleetCells(header: string, row: string) {
+  const columns = [...header.matchAll(/\S+/g)];
+  return Object.fromEntries(columns.map((column, i) => [column[0], row.slice(column.index, columns[i + 1]?.index).trim()]));
+}
+
 async function fleetGoldens(): Promise<string> {
   const saved = process.env.HOME;
   process.env.HOME = HOME;
@@ -306,20 +312,44 @@ async function fleetGoldens(): Promise<string> {
         unspawned: [...unspawned(fleet as never[], me as never)].sort(),
       };
     });
+    const labels = { machine: "desk" };
+    const delivery = agent("local/a", { labels, harness: "shell", status: { state: "working", note: "check  docs" }, delivery_note: "no_push" });
     const ranked = [
-      agent("local/z", { harness: "cli", title: 'Index "docs"', cwd: `${HOME}/docs`, presence: "offline", hook_note: "no_hook_reported" }),
-      agent("local/a", { harness: "shell", status: { state: "working", note: "check  links" } }),
+      agent("local/z", { labels, harness: "cli", title: 'Index "docs"', cwd: `${HOME}/docs`, presence: "offline", hook_note: "no_hook_reported" }),
+      delivery,
     ];
+    const single = { endpoints: [delivery], omitted: 0 };
+    const acrossHarnesses = {
+      endpoints: [
+        agent("local/docs", { labels, harness: "shell", title: "Check links", delivery_note: "no_push" }),
+        agent("local/a", { labels, harness: "cli", title: "Index docs", parent: "local/docs", cwd: `${HOME}/docs` }),
+      ],
+      omitted: 0,
+    };
     const find = [];
     for (const result of [
       { endpoints: ranked, omitted: 0 },
       { endpoints: ranked.slice(0, 1), omitted: 0 },
+      single,
+      acrossHarnesses,
       { endpoints: [], omitted: 0 },
       { endpoints: [], omitted: 0, more_in_all: true },
-      { endpoints: Array.from({ length: 10 }, (_, i) => agent(`local/build${i}`)), omitted: 3 },
+      { endpoints: Array.from({ length: 10 }, (_, i) => agent(`local/build${i}`, { labels })), omitted: 3 },
     ]) {
       const me = { id: "ep_local/a" };
       const text = await fleetOutput("find", ["docs"], result, me, false);
+      if (result === single) {
+        const listed = await fleetOutput("list", [], { endpoints: single.endpoints }, me, false);
+        const [header, , harness, row, note] = listed.split("\n");
+        const [, findHeader, findRow, findNote] = text.split("\n");
+        deepStrictEqual(fleetCells(findHeader!, findRow!), { ...fleetCells(header!, row!), HARNESS: harness!.trim() });
+        ok(note);
+        strictEqual(findNote, note);
+      }
+      if (result === acrossHarnesses) {
+        const lines = text.split("\n");
+        for (const [i, e] of acrossHarnesses.endpoints.entries()) strictEqual(lines[i + 2]!.split(" ")[0], e.address);
+      }
       const json = await fleetOutput("find", ["docs"], result, me, true);
       find.push({ result, me, text, json });
     }

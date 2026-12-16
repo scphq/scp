@@ -137,7 +137,7 @@ test("find checks the current hello before searching, including on replay, and n
   const calls: object[] = []
   let supported = false
   let disconnect = false
-  const row = { address: "local/old", kind: "agent", harness: "cli", presence: "offline" }
+  const row = { address: "local/old", kind: "agent", harness: "cli", presence: "offline", labels: { machine: "desk" } }
   let reply: object = { endpoints: [row] }
   const server = createServer((socket) => {
     createInterface({ input: socket }).on("line", (line) => {
@@ -183,7 +183,13 @@ test("find checks the current hello before searching, including on replay, and n
     reply = { endpoints: [row], omitted: 1 }
     expect(await swarm(["find", "old", "--all"], env)).toEqual({
       code: 0,
-      stdout: "1 match (quoted text is agent-written)\nlocal/old  cli  offline\n1 more match. Narrow the query.\n",
+      stdout: [
+        "1 match (quoted text is agent-written)",
+        "ADDRESS    HARNESS  TITLE  PRESENCE  WAKE  STATUS  LABELS  CWD",
+        "local/old  cli             offline   turn  -",
+        "1 more match. Narrow the query.",
+        "",
+      ].join("\n"),
       stderr: "",
     })
     calls.length = 0
@@ -776,10 +782,10 @@ describe("swarm", () => {
     expect(await swarm(["list", "foo", "bar", "--json"])).toEqual(await swarm(["list", "--json"]))
   })
 
-  test("find searches in rank order, including recent offline roots, and prints the broker's JSON", async () => {
+  test("find keeps rank across harnesses, includes recent offline roots and prints the broker's JSON", async () => {
     const peer = await RelayClient.connect(broker.socket)
     try {
-      await peer.hello({ claim: { handle: "indexer-z", harness: "cli", cwd: join(process.env.HOME!, "docs") } })
+      await peer.hello({ claim: { handle: "indexer-z", harness: "shell", cwd: join(process.env.HOME!, "docs") } })
       await peer.request("title", { text: 'Index "manuals"' })
       await swarm(["set-title", "manuals", "--as", "indexer-a"], {}, undefined, "/tmp")
       const args = ["find", "index", "manuals"]
@@ -788,8 +794,9 @@ describe("swarm", () => {
       expect(result.stderr).toBe("")
       expect(result.stdout.split("\n")).toEqual([
         "2 matches (quoted text is agent-written)",
-        'local/indexer-z  cli  online  title "Index \\"manuals\\""  "~/docs"',
-        expect.stringMatching(/^local\/indexer-a  cli  offline  title "manuals"  "/),
+        expect.stringMatching(/^ADDRESS +HARNESS +TITLE +PRESENCE +WAKE +STATUS +LABELS +CWD$/),
+        expect.stringMatching(/^local\/indexer-z +shell +Index "manuals" +online +turn +- +~\/docs$/),
+        expect.stringMatching(/^local\/indexer-a +cli +manuals +offline +turn +- +\//),
         "",
       ])
       const expected = await peer.request("list", { kind: "agent", query: "index manuals", all: true })
