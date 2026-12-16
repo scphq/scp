@@ -110,5 +110,205 @@
     "describe": "relay judge admin commands",
     "name": "the judge and hold commands act on a running relay",
     "reason": "judge.test.ts:374 restricts the admin command suite to rust-sqlite."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/dashboard.test.ts",
+    "describe": "dashboard conformance",
+    "name": "the hosted relay serves its signed-in console, not the bearer dashboard API",
+    "reason": "dashboard.test.ts:22 skips the bearer dashboard API because hosted serves a signed-in console (targets.ts:36)."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/rollout.test.ts",
+    "describe": "rolling updates conformance",
+    "name": "a graceful restart tells every bridge to wait, closes it with 4012, and comes back done under a new id",
+    "reason": "hosted guard without a stated reason at rollout.test.ts:18"
+  },
+  {
+    "kind": "allow",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/compat.test.ts",
+    "describe": "CLI 0.11.3 old pair compatibility",
+    "name": "requires SCP_CONFORMANCE_COMPAT=1",
+    "reason": "compat.test.ts:29 requires SCP_CONFORMANCE_COMPAT=1. The relay step sets it for ts, rust-sqlite and rust-pg. The hosted step leaves it unset."
+  },
+  {
+    "kind": "allow",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/compat.test.ts",
+    "describe": "CLI 0.11.3 old laptop compatibility",
+    "name": "requires SCP_CONFORMANCE_COMPAT=1",
+    "reason": "compat.test.ts:29 requires SCP_CONFORMANCE_COMPAT=1. The relay step sets it for ts, rust-sqlite and rust-pg. The hosted step leaves it unset."
+  },
+  {
+    "kind": "allow",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/compat.test.ts",
+    "describe": "CLI 0.11.3 old desk compatibility",
+    "name": "requires SCP_CONFORMANCE_COMPAT=1",
+    "reason": "compat.test.ts:29 requires SCP_CONFORMANCE_COMPAT=1. The relay step sets it for ts, rust-sqlite and rust-pg. The hosted step leaves it unset."
+  },
+  {
+    "kind": "allow",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/compat.test.ts",
+    "describe": "CLI 1.9.0 old desk compatibility",
+    "name": "requires SCP_CONFORMANCE_COMPAT=1",
+    "reason": "compat.test.ts:29 requires SCP_CONFORMANCE_COMPAT=1. The relay step sets it for ts, rust-sqlite and rust-pg. The hosted step leaves it unset."
+  },
+  {
+    "kind": "allow",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/compat.test.ts",
+    "describe": "CLI 1.9.0 old CLIs on new brokers compatibility",
+    "name": "requires SCP_CONFORMANCE_COMPAT=1",
+    "reason": "compat.test.ts:29 requires SCP_CONFORMANCE_COMPAT=1. The relay step sets it for ts, rust-sqlite and rust-pg. The hosted step leaves it unset."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/wake.test.ts",
+    "describe": "machine wake conformance",
+    "name": "a 403 decline holds further wakes from the same sender",
+    "reason": "wake.test.ts:78 skips the decline test because hosted rejects the debounceS option at line 105 (targets.ts:126)."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/wake.test.ts",
+    "describe": "machine wake conformance",
+    "name": "cross-account delivery leaves the machine asleep by default",
+    "reason": "wake.test.ts:111 skips delivery between contacts (lines 120-121). Hosted keeps no cross-account contacts (targets.ts:35)."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/wake.test.ts",
+    "describe": "machine wake conformance",
+    "name": "crossAccount=true wakes a sleeping contact subscriber for a publish",
+    "reason": "wake.test.ts:133 skips the publish wake because hosted rejects the crossAccount option at line 164 (targets.ts:126) and lacks contacts (targets.ts:35)."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/wake.test.ts",
+    "describe": "machine wake conformance",
+    "name": "crossAccount=true enables one wake for a contact message",
+    "reason": "wake.test.ts:170 skips the message wake because hosted rejects the crossAccount option at line 196 (targets.ts:126) and lacks contacts (targets.ts:35)."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/wire-hub.test.ts",
+    "describe": "hub wire scenarios",
+    "name": "slow: HTTP inbox wait_s 60 is capped at 25 seconds (SCP_CONFORMANCE_SLOW=1)",
+    "reason": "wire-hub.test.ts:922-923 gates the long wait on SCP_CONFORMANCE_SLOW=1 (environment.ts:4), which the hosted step leaves unset."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/topics-xacct.test.ts",
+    "describe": "topics across accounts",
+    "name": "the hosted relay keeps no cross-account contacts",
+    "reason": "topics-xacct.test.ts:24 skips cross-account topics because hosted keeps no cross-account contacts (targets.ts:35)."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/bridge.test.ts",
+    "describe": "hub bridge lifecycle",
+    "name": "across a graceful hub restart a broker shows updating, keeps sends, links again on its own and sends them in order",
+    "reason": "hosted guard without a stated reason at bridge.test.ts:120-121"
+  },
+  {
+    "kind": "allow",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/objectives-bridge-grants.test.ts",
+    "describe": "rust@hub spawn grants",
+    "name": "requires SCP_BROKER_BIN",
+    "reason": "objectives-bridge-grants.test.ts:296 skips without SCP_BROKER_BIN. Native broker spawn grants run only in the spawn-grants step against ts, rust-sqlite and rust-pg, never against hosted."
+  },
+  {
+    "kind": "allow",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/parts.test.ts",
+    "describe": "CLI 1.9.0 broker and endpoint lists in parts",
+    "name": "requires SCP_CONFORMANCE_COMPAT=1",
+    "reason": "parts.test.ts:205 requires SCP_CONFORMANCE_COMPAT=1. The relay step sets it for ts, rust-sqlite and rust-pg. The hosted step leaves it unset."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/topics-hub-drop.test.ts",
+    "describe": "hub topic mail on reconnect",
+    "name": "a publish from a contact counts as one delivery with no local subscription",
+    "reason": "topics-hub-drop.test.ts:155-156 skips the contact publish (lines 163-164). Hosted keeps no cross-account contacts (targets.ts:35)."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/xacct.test.ts",
+    "describe": "cross-account conformance",
+    "name": "the hosted relay keeps no cross-account contacts",
+    "reason": "xacct.test.ts:11 skips cross-account conformance because hosted keeps no cross-account contacts (targets.ts:35)."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/judge.test.ts",
+    "describe": "relay judge conformance",
+    "name": "a released publish reaches the topic's contact subscribers",
+    "reason": "judge.test.ts:146 skips release to a contact subscriber (lines 158-159). Hosted keeps no cross-account contacts (targets.ts:35)."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/judge.test.ts",
+    "describe": "relay judge conformance",
+    "name": "a judged publish refuses a late subscriber, repeats its settled counts, and its judge rows follow the topic",
+    "reason": "judge.test.ts:173-174 skips the publish with a contact subscriber (lines 187-188). Hosted keeps no cross-account contacts (targets.ts:35)."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/objectives/review-multi.test.ts",
+    "describe": "multi-principal review",
+    "name": "P16 a revoked machine cannot write contributor history (requires embedded host control)",
+    "reason": "objectives/review-multi.test.ts:69-71 skips this case via embeddedOnly (review-cases.ts:27,652). Hosted lacks embedded access to contributor history after revocation."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/objectives/review-multi.test.ts",
+    "describe": "multi-principal review",
+    "name": "P16 a missing machine cannot write contributor history (requires embedded host control)",
+    "reason": "objectives/review-multi.test.ts:69-71 skips this case via embeddedOnly (review-cases.ts:27,652). Hosted lacks embedded access to contributor history after machine removal."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/objectives/review-multi.test.ts",
+    "describe": "multi-principal review",
+    "name": "P15 personal account binds mb_0 and warns before requiring review (requires embedded host control)",
+    "reason": "objectives/review-multi.test.ts:69-71 skips this case via embeddedOnly (review-cases.ts:27,1060). Hosted lacks the embedded personal account fixture."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/objectives/review-multi.test.ts",
+    "describe": "multi-principal review",
+    "name": "B1 holder replacement during a directory read invalidates an in-flight vote (requires embedded host control)",
+    "reason": "objectives/review-multi.test.ts:69-71 skips this case via embeddedOnly (review-cases.ts:27,1081). Hosted lacks the embedded directory pause control."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/objectives/review-multi.test.ts",
+    "describe": "multi-principal review",
+    "name": "B2 held dashboard publication rechecks readers before retry (requires embedded host control)",
+    "reason": "objectives/review-multi.test.ts:69-71 skips this case via embeddedOnly (review-cases.ts:27,1105). Hosted lacks the embedded dashboard publication hold control."
   }
 ]

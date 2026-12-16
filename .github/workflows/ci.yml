@@ -616,6 +616,20 @@ jobs:
           bun scripts/conformance-cases.ts "$RUNNER_TEMP/relay.xml" --engines ts,rust-sqlite,rust-pg --reference ts \
             --parity 'packages/conformance/src/*.test.ts' --rules packages/conformance/src/cases.json
 
+      - name: Conformance against the hosted relay
+        env:
+          SCP_CONFORMANCE_HOSTED: "1"
+          SCP_CONFORMANCE_TARGETS: hosted
+          SCP_OBJ_REVIEW_REQUIRE: "1"
+          SCP_OBJ_REVIEW_TARGETS: hosted
+        run: |
+          bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/hosted-relay.xml" packages/conformance/src/*.test.ts
+          bun scripts/conformance-cases.ts "$RUNNER_TEMP/hosted-relay.xml" --engines hosted --named-skips \
+            --rules packages/conformance/src/cases.json --rule-files 'packages/conformance/src/*.test.ts'
+          bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/hosted-review.xml" packages/conformance/src/objectives/review-multi.test.ts
+          bun scripts/conformance-cases.ts "$RUNNER_TEMP/hosted-review.xml" --engines hosted --named-skips \
+            --rules packages/conformance/src/cases.json --rule-files packages/conformance/src/objectives/review-multi.test.ts
+
       - name: Native broker spawn grants against ts, rust-sqlite and rust-pg
         env:
           SCP_BROKER_BIN: ${{ github.workspace }}/crates/target/debug/scp-broker

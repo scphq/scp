@@ -67,3 +67,38 @@ test("relay tags are leading words, and Rust broker grants keep their own identi
   expect(() => checkCases(xml, options)).toThrow("[rust-pg] rust@grants > R&D");
   expect(checkCases(report(grant("ts grants"), grant("rust-pg grants"), grant("other ts grants")), options)).toBe(3);
 });
+
+const review = "packages/conformance/src/objectives/review-multi.test.ts";
+const hosted = { engines: ["hosted"], namedSkips: true };
+const skip = { ...rule, kind: "skip" as const, file: review, describe: "multi-principal review", engines: hosted.engines };
+const reviewCase = (skipped: boolean) => entry("multi-principal review [hosted]", "send", skipped, review);
+
+test("a hosted review skip matches its rule and requires a reason", () => {
+  const xml = report(ts, reviewCase(true));
+  expect(checkCases(xml, { ...hosted, rules: [skip] })).toBe(1);
+  expect(() => checkCases(xml, { ...hosted, rules: [{ ...skip, reason: " " }] })).toThrow("missing reason");
+});
+
+test("a skip rule goes stale when the case runs or its file disappears from a selected suite", () => {
+  const options = { ...hosted, rules: [skip], ruleFiles: review };
+  const stale = `stale entry: ${review} [hosted] multi-principal review > send`;
+  expect(() => checkCases(report(reviewCase(false)), options)).toThrow(stale);
+  expect(() => checkCases(report(ts), options)).toThrow(stale);
+  expect(checkCases(report(ts), { ...options, ruleFiles: "packages/conformance/src/*.test.ts" })).toBe(1);
+});
+
+test("named skips report the exact unlisted case on checked engines", () => {
+  const xml = report(ts, reviewCase(true));
+  expect(() => checkCases(xml, hosted)).toThrow(`unexpected skip: ${review} [hosted] multi-principal review > send`);
+  expect(checkCases(xml, { engines: ["ts"], namedSkips: true })).toBe(1);
+});
+
+test("ordinary skips need no rule by default", () => {
+  expect(checkCases(report(ts, reviewCase(true)), { engines: hosted.engines })).toBe(1);
+});
+
+test("a named skip leaves parity expectations intact", () => {
+  const xml = report(ts, entry("wire [rust]", "send", true));
+  const options = { ...both, namedSkips: true, rules: [{ ...rule, kind: "skip" as const }] };
+  expect(() => checkCases(xml, options)).toThrow(`missing: ${file} [rust] wire > send`);
+});

@@ -4,8 +4,8 @@ import { parseArgs } from "node:util";
 type Test = { "@file": string; "@classname"?: string; "@name": string; skipped?: unknown };
 type Suite = { testcase?: Test | Test[]; testsuite?: Suite | Suite[] };
 type Identity = { file: string; describe: string; name: string };
-type Rule = Identity & { kind: "exclude" | "only" | "allow"; engines: string[]; reason: string };
-type Options = { engines: string[]; reference?: string; parity?: string; rules?: Rule[] };
+type Rule = Identity & { kind: "exclude" | "only" | "allow" | "skip"; engines: string[]; reason: string };
+type Options = { engines: string[]; reference?: string; parity?: string; rules?: Rule[]; namedSkips?: boolean; ruleFiles?: string };
 
 function* cases(suite: Suite): Generator<Test> {
   for (const test of [suite.testcase ?? []].flat()) yield test;
@@ -14,6 +14,7 @@ function* cases(suite: Suite): Generator<Test> {
 
 const brokerTag = / \[(?:(?:broker|broker-provider):)?(ts|ts-node|ts-native|rust|rust-turso)\]$/;
 const relayTag = /(^| > )(rust@)?(ts|rust-sqlite|rust-pg|docker|hosted)(?: |$)/;
+const hostedReviewTag = " [hosted]";
 
 function identify(test: Test) {
   const file = test["@file"];
@@ -27,6 +28,9 @@ function identify(test: Test) {
       engine = tag[3]!;
       describe = describe.replace(relayTag, "$1$2");
     }
+  } else if (file === "packages/conformance/src/objectives/review-multi.test.ts" && describe.endsWith(hostedReviewTag)) {
+    engine = "hosted";
+    describe = describe.slice(0, -hostedReviewTag.length);
   } else {
     const tag = brokerTag.exec(describe) ?? brokerTag.exec(name);
     if (tag) {
@@ -41,7 +45,7 @@ function identify(test: Test) {
 const key = ({ file, describe, name }: Identity) => JSON.stringify([file, describe, name]);
 const label = ({ file, describe, name }: Identity, engine: string) => `${file} [${engine}] ${describe || "(root)"} > ${name}`;
 
-export function checkCases(xml: string, { engines, reference, parity, rules = [] }: Options) {
+export function checkCases(xml: string, { engines, reference, parity, rules = [], namedSkips, ruleFiles }: Options) {
   const root = Bun.XML.parse(xml) as Suite & { testsuites?: Suite };
   const tests = Array.from(cases(root.testsuites ?? root), identify);
   const errors: string[] = [];
@@ -52,18 +56,21 @@ export function checkCases(xml: string, { engines, reference, parity, rules = []
   const listed = new Map(scoped.filter((t) => t.engine === reference).map((t) => [key(t), t]));
   if (scope && !listed.size) errors.push(`no reference cases listed for ${reference} in ${parity}`);
 
+  // Scope shared rules by the test selection so a missing file still produces stale entries.
+  const selection = ruleFiles && new Bun.Glob(ruleFiles);
   for (const engine of [...engines, "untagged"]) {
-    const skipped = tests.filter((t) => t.engine === engine && t.skipped && t.name.startsWith("requires "));
-    const required = new Map(skipped.map((t) => [key(t), t]));
+    const skipped = new Map(tests.filter((t) => t.engine === engine && t.skipped).map((t) => [key(t), t]));
     const expected = new Map<string, Identity>(listed);
     const executed = new Map(scoped.filter((t) => t.engine === engine && !t.skipped).map((t) => [key(t), t]));
     for (const rule of rules) {
-      if (!rule.engines.includes(engine)) continue;
+      if (!rule.engines.includes(engine) || (selection && !selection.match(rule.file))) continue;
       const id = key(rule);
       if (!rule.reason.trim()) errors.push(`missing reason: ${label(rule, engine)}`);
-      if (rule.kind === "allow") {
+      if (rule.kind === "skip") {
+        if (!skipped.delete(id)) errors.push(`stale entry: ${label(rule, engine)}`);
+      } else if (rule.kind === "allow") {
         // An allowed prerequisite skip also excludes that placeholder from parity.
-        if (!required.delete(id)) errors.push(`stale entry: ${label(rule, engine)}`);
+        if (!rule.name.startsWith("requires ") || !skipped.delete(id)) errors.push(`stale entry: ${label(rule, engine)}`);
         expected.delete(id);
       } else if (rule.kind === "only") {
         if (expected.has(id) || !executed.has(id)) errors.push(`stale entry: ${label(rule, engine)}`);
@@ -72,7 +79,7 @@ export function checkCases(xml: string, { engines, reference, parity, rules = []
         errors.push(`stale entry: ${label(rule, engine)}`);
       }
     }
-    for (const t of required.values()) errors.push(`unexpected skip: ${label(t, engine)}`);
+    for (const t of skipped.values()) if (namedSkips || t.name.startsWith("requires ")) errors.push(`unexpected skip: ${label(t, engine)}`);
     if (!scope || engine === "untagged") continue;
     for (const [id, t] of expected) if (!executed.has(id)) errors.push(`missing: ${label(t, engine)}`);
     for (const [id, t] of executed) if (!expected.has(id)) errors.push(`extra: ${label(t, engine)}`);
@@ -84,16 +91,27 @@ export function checkCases(xml: string, { engines, reference, parity, rules = []
 if (import.meta.main) {
   const { positionals, values } = parseArgs({
     allowPositionals: true,
-    options: { engines: { type: "string" }, reference: { type: "string" }, parity: { type: "string" }, rules: { type: "string" } },
+    options: {
+      engines: { type: "string" },
+      reference: { type: "string" },
+      parity: { type: "string" },
+      rules: { type: "string" },
+      "named-skips": { type: "boolean", default: false },
+      "rule-files": { type: "string" },
+    },
   });
   const [file] = positionals;
   if (!file || positionals.length !== 1 || (values.parity && (!values.engines || !values.reference))) {
-    throw new Error("Usage: bun scripts/conformance-cases.ts <junit.xml> [--engines a,b --reference a --parity glob] [--rules file]");
+    throw new Error(
+      "Usage: bun scripts/conformance-cases.ts <junit.xml> [--engines a,b] [--reference a --parity glob] [--rules file] [--rule-files glob] [--named-skips]",
+    );
   }
   try {
     const count = checkCases(readFileSync(file, "utf8"), {
       ...values,
       engines: values.engines?.split(",") ?? [],
+      namedSkips: values["named-skips"],
+      ...(values["rule-files"] && { ruleFiles: values["rule-files"] }),
       rules: values.rules ? JSON.parse(readFileSync(values.rules, "utf8")) : [],
     });
     console.log(`${file}: ${count} executed cases`);
