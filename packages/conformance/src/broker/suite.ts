@@ -1,8 +1,8 @@
-import { afterEach, beforeAll, test as bunTest, describe, expect, setDefaultTimeout } from "bun:test";
+import { afterEach, beforeAll, beforeEach, test as bunTest, describe, expect, setDefaultTimeout } from "bun:test";
 import { ensureBuilt } from "../../../cli/src/testing/fixtures";
 import { brokerReferenceWakers } from "../environment";
 import { type BrokerFiles, BrokerTarget, brokerTargetEnabled, brokerTargetNames, nativeBrokerTarget } from "./target";
-import { BrokerWire, type Hello, violations } from "./wire";
+import { BrokerWire, type Hello, resetViolations, violations } from "./wire";
 
 export type Claim = { handle: string; harness?: string; [key: string]: unknown };
 
@@ -78,6 +78,7 @@ export function brokerSuite(title: string, body: (start: Start) => void, options
     describe.skipIf(skipped)(`${title} [${name}]`, () => {
       const fixtures: BrokerFixture[] = [];
       beforeAll(() => ensureBuilt(), 180_000);
+      beforeEach(resetViolations);
       afterEach(async () => {
         for (const fixture of fixtures.splice(0)) {
           await fixture.closeWires();

@@ -422,6 +422,17 @@ fn cond(field: &str, op: ObjOp, value: Option<Value>) -> ObjFilter {
 /// The text grammar: `field:[cmp]v1,v2`, `-field:…`, `is:flag`, `has:field`, words and "phrases"; words become search
 /// text.
 pub fn parse_obj_query(text: &str) -> Result<ObjQuery, RelayError> {
+    parse_query(text, true)
+}
+
+/// A forwarding broker checks the grammar but leaves review values to the serving home.
+pub fn query_has_review_filter(text: &str) -> Result<bool, RelayError> {
+    Ok(parse_query(text, false)?
+        .filter
+        .is_some_and(|tree| super::review::check_review_filter(&tree, false).is_err()))
+}
+
+fn parse_query(text: &str, validate_reviews: bool) -> Result<ObjQuery, RelayError> {
     let mut conds = Vec::new();
     let mut words = Vec::new();
     for raw in split_terms(text.trim_matches(is_js_space))? {
@@ -519,7 +530,9 @@ pub fn parse_obj_query(text: &str) -> Result<ObjQuery, RelayError> {
                 cond(field, op, typed.pop())
             }
         };
-        super::review::check_review_filter(&c, true)?;
+        if validate_reviews {
+            super::review::check_review_filter(&c, true)?;
+        }
         conds.push(if neg {
             ObjFilter::Not { not: Box::new(c) }
         } else {

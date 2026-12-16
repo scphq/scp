@@ -1,3 +1,5 @@
+mod support;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -199,12 +201,11 @@ fn codex_trust_is_on_user_install_stdout_and_status_stderr() {
     let temp = Temp::new();
     let root = temp.0.canonicalize().unwrap();
     let bin = root.join("codex");
-    fs::write(
+    support::write_executable(
         &bin,
         include_str!("../../scp-cli/tests/fixtures/codex-trust.sh"),
-    )
-    .unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        0o700,
+    );
     fs::write(root.join("mode"), "install\n").unwrap();
     let run = |args: &[&str]| {
         let mut command = temp.swarm(args);
@@ -576,12 +577,11 @@ fn a_broker_with_no_cli_runs_the_claude_bg_task_itself() {
     let bin = temp.0.join("bin");
     let log = temp.0.join("claude.log");
     fs::create_dir(&bin).unwrap();
-    fs::write(
+    support::write_executable(
         bin.join("claude"),
-        format!("#!/bin/sh\necho \"$*\" >> '{}'\necho '[]'\n", log.display()),
-    )
-    .unwrap();
-    fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\necho \"$*\" >> '{}'\necho '[]'\n", log.display()),
+        0o755,
+    );
     let records = temp.0.join("r/claude-bg");
     fs::create_dir_all(&records).unwrap();
     fs::write(records.join("1a2b3c4d.json"), "{}").unwrap();
@@ -609,17 +609,16 @@ fn a_broker_with_no_cli_runs_the_claude_bg_task_itself() {
 fn cold_start(temp: &Temp, mode: Option<&str>) -> Option<String> {
     let script = temp.0.join("cli.sh");
     let started = temp.0.join("started");
-    fs::write(
+    support::write_executable(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"$*\" > '{}.tmp' && mv '{}.tmp' '{}'\n",
             started.display(),
             started.display(),
             started.display()
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let mut command = temp.swarm(&["mcp", "--harness", "claude"]);
     if let Some(mode) = mode {
         command.env("SCP_NATIVE", mode);

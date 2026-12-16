@@ -5,8 +5,8 @@ use crate::client::{CallError, Client, RETIRED_CLOSE, is_broker_read};
 use crate::identity::hello_with_process_key;
 use crate::inbox::{SessionInbox, send_to_session_inbox};
 use crate::render::{
-    INSTRUCTIONS, PREAMBLE, delivery_text, list_of, reach_lines, receipt_lines, short_id, strings,
-    widen_text, wrap_message, wrap_peek,
+    INSTRUCTIONS, PREAMBLE, delivery_text, list_of, pending_receipt, reach_lines,
+    receipt_lines_with_notes, short_id, strings, widen_text, wrap_message, wrap_peek,
 };
 use crate::tools::{
     MCP_PROTOCOLS, ToolInputError, ToolResult, ask_text, bool_arg, delivered, get, group_text,
@@ -981,7 +981,15 @@ impl Shim {
                 let receipts = self
                     .call("receipts", json!({ "id": required(args, "id")? }))
                     .await?;
-                let lines = receipt_lines(&receipts);
+                let listed = if list_of(get(&receipts, "recipients"))
+                    .iter()
+                    .any(pending_receipt)
+                {
+                    self.call("list", json!({})).await.unwrap_or_default()
+                } else {
+                    Value::Null
+                };
+                let lines = receipt_lines_with_notes(&receipts, list_of(get(&listed, "endpoints")));
                 let mut all = vec![format!("{}:", js(get(&receipts, "id")))];
                 if lines.is_empty() {
                     all.push("no deliveries of it are kept any more".into());

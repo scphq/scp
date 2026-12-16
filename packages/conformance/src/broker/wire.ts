@@ -30,14 +30,13 @@ export class WireError extends Error {
   }
 }
 
-/** frames that did not conform, shared by every wire of a test so the fixture can fail it */
-export const violations: string[] = [];
+/** Each wire keeps the list it connected with, even if a later test starts before its socket closes. */
+export let violations: string[] = [];
+export function resetViolations() {
+  violations = [];
+}
 
 const frameRef = (name: string) => `frames.schema.json#/$defs/${name}`;
-function conform(ref: string, value: unknown, what: string) {
-  const problems = validate(ref, value);
-  if (problems.length) violations.push(`${what} against ${ref}: ${problems.slice(0, 5).join("; ")}\n  ${JSON.stringify(value).slice(0, 600)}`);
-}
 
 /** one NDJSON connection to a broker socket; every frame either way is checked against the wire schemas */
 export class BrokerWire {
@@ -47,7 +46,10 @@ export class BrokerWire {
   private pending = "";
   private methods = new Map<string | number, string>();
   closed = false;
-  private constructor(private readonly socket: Socket) {
+  private constructor(
+    private readonly socket: Socket,
+    private readonly violations: string[],
+  ) {
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
       this.pending += chunk;
@@ -68,28 +70,32 @@ export class BrokerWire {
       this.closed = true;
     });
   }
-  static async connect(path: string) {
+  static async connect(path: string, problems = violations) {
     const socket = createConnection(path);
     await new Promise<void>((resolve, reject) => {
       socket.once("connect", resolve);
       socket.once("error", reject);
     });
-    return new BrokerWire(socket);
+    return new BrokerWire(socket, problems);
+  }
+  private conform(ref: string, value: unknown, what: string) {
+    const problems = validate(ref, value);
+    if (problems.length) this.violations.push(`${what} against ${ref}: ${problems.slice(0, 5).join("; ")}\n  ${JSON.stringify(value).slice(0, 600)}`);
   }
   private receive(line: string) {
     let frame: BrokerFrame;
     try {
       frame = JSON.parse(line) as BrokerFrame;
     } catch {
-      violations.push(`unparseable line from the broker: ${line.slice(0, 200)}`);
+      this.violations.push(`unparseable line from the broker: ${line.slice(0, 200)}`);
       return;
     }
     this.frames.push(frame);
-    if (frame.method !== undefined && frame.id === undefined) return conform(frameRef("Notification"), frame, "notification");
-    if (frame.error) return conform(frameRef("ErrorResponse"), frame, "error response");
-    conform(frameRef("SuccessResponse"), frame, "response");
+    if (frame.method !== undefined && frame.id === undefined) return this.conform(frameRef("Notification"), frame, "notification");
+    if (frame.error) return this.conform(frameRef("ErrorResponse"), frame, "error response");
+    this.conform(frameRef("SuccessResponse"), frame, "response");
     const method = frame.id === undefined || frame.id === null ? undefined : this.methods.get(frame.id);
-    if (method && hasMethod(method)) conform(methodRef(method, "Result"), frame.result, `${method} result`);
+    if (method && hasMethod(method)) this.conform(methodRef(method, "Result"), frame.result, `${method} result`);
   }
   /** stops reading at the first chunk that ends inside a line, as a client stuck part way through a large reply; resolves once it has */
   stall() {
@@ -119,9 +125,9 @@ export class BrokerWire {
     const id = ++this.nextId;
     const request = { jsonrpc: "2.0", id, method, params };
     if (!options.unchecked) {
-      conform(frameRef("Request"), request, "request");
-      if (!hasMethod(method)) violations.push(`no schema for method ${method}`);
-      else conform(methodRef(method, "Params"), params, `${method} params`);
+      this.conform(frameRef("Request"), request, "request");
+      if (!hasMethod(method)) this.violations.push(`no schema for method ${method}`);
+      else this.conform(methodRef(method, "Params"), params, `${method} params`);
     }
     this.methods.set(id, method);
     this.socket.write(`${JSON.stringify(request)}\n`);

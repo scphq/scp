@@ -1,7 +1,7 @@
 {
   "endpoints": [
     {
-      "id": "ep_0loyw3v28992b2015ee4b4ceb",
+      "id": "ep_0loyw3v28cd34d28f00d0776a",
       "handle": "_relay",
       "kind": "system",
       "harness": "relay",
@@ -76,10 +76,11 @@
       "obj_provider": null,
       "session_key": null,
       "process_key": null,
-      "hook_turn": null
+      "hook_turn": null,
+      "hook_owned": null
     },
     {
-      "id": "ep_0loyw3v2885569432a39ee5b3",
+      "id": "ep_0loyw3v28ddf4f454dd79ebb9",
       "handle": "_human",
       "kind": "human",
       "harness": "human",
@@ -154,7 +155,8 @@
       "obj_provider": null,
       "session_key": null,
       "process_key": null,
-      "hook_turn": null
+      "hook_turn": null,
+      "hook_owned": null
     }
   ],
   "relay_migrations": [

@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import { LIMITS, type PeerView, PREAMBLE } from "@scp-dev/core"
 import { accountHome, type Broker, RelayClient, relayDir, socketPath, startBroker } from "@scp-dev/broker"
-import { cliVersion, RELAY_BRIEF, RELAY_HELP, verbHelp } from "./main"
+import { cliVersion, deliveryLines, RELAY_BRIEF, RELAY_HELP, verbHelp } from "./main"
 import { claimHarness, grantParams, localHandle, RelayUsage, selectorList, terminalAttached } from "./common"
 import { harnessLineage, hiddenHarness, lineage, parsePsCommTable, parsePsTable, processKey, relayIdentity, shortHostname } from "./identity"
 import { alive, waitFor } from "./testing/fixtures"
@@ -1594,6 +1594,22 @@ describe("swarm, three levels: a lead's named shell and the root's group", () =>
   })
 })
 
+test("swarm status reports missed hook replies since broker start", async () => {
+  const dir = join(process.env.HOME!, "hook-summary")
+  const broker = await startBroker({ dir, idleMs: 0, hook: async () => ({ exit: 0 }) })
+  const client = await RelayClient.connect(broker.socket)
+  try {
+    await client.hello({ observe: true })
+    await client.request("hook", { args: [], payload: {}, env: {}, origin: 1, ends: 2, ppid: 12, procs: [] })
+    const status = await swarm(["status"], { SCP_DIR: dir })
+    expect(status.code, status.stderr).toBe(0)
+    expect(status.stdout.split("\n")[1]).toBe("hooks: 1 answered late, 0 abandoned since start")
+  } finally {
+    client.close()
+    await broker.stop()
+  }
+})
+
 describe("swarm status, a summary", () => {
   let broker: Broker
   const dir = join(process.env.HOME!, "summary-relay")
@@ -1644,6 +1660,19 @@ describe("swarm status, a summary", () => {
     expect((await swarm(["status", "--all"], env)).stdout).toContain("  codex: 1 working, 1 blocked, 1 done\n")
     expect((await swarm(["status", "--as", "watcher"], env)).stdout).toContain("\nyou: local/watcher (agent, cli) online, status -\n")
     expect(JSON.parse((await swarm(["status", "--json"], env)).stdout).unread).toEqual({ "local/near": 1 })
+  })
+
+  test("status shows delivery notes from list without changing the snapshot", async () => {
+    const hook = await RelayClient.connect(broker.socket)
+    clients.push(hook)
+    await hook.hello({ transient: true, claim: { handle: "quiet", harness: "claude-code", session: "s-quiet" } })
+    const line = "local/quiet: no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+    for (const args of [["status"], ["status", "--all"]]) expect((await swarm(args, env)).stdout).toContain(line)
+    expect((await swarm(["status", "--json"], env)).stdout).not.toContain("delivery_note")
+    const snapshot = broker.core.list({ all: true })
+    const row = snapshot.find((e) => e.address === "local/quiet")!
+    const listed = { ...row, delivery_note: "no_push" as const }
+    expect(deliveryLines([{ ...listed, id: "replacement" }, { ...listed, address: "local/renamed" }, listed], snapshot)).toEqual([`  ${line}`])
   })
 })
 

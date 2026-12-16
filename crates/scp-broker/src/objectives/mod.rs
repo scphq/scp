@@ -751,7 +751,7 @@ impl Obj {
                 .provider
                 .capabilities()
                 .into_iter()
-                .filter(|p| !matches!(p.as_str(), "objectives.reviews" | "objectives.reviews.org"))
+                .filter(|p| p != "objectives.reviews.org")
                 .collect(),
             None => scp_objectives::obj_parts(self.source_ready || self.local_review_writer()),
         };
@@ -2019,7 +2019,10 @@ mod review_directory {
         assert!(!replica.engine.reviews_enabled());
         assert!(!replica.engine.sql().supports_sqlite_review_guards());
         core.obj.external = Some(Arc::new(external::External::new(Arc::new(Provider), None)));
-        assert_eq!(core.obj.capabilities(), ["objectives", "objectives.wake"]);
+        assert_eq!(
+            core.obj.capabilities(),
+            ["objectives", "objectives.reviews", "objectives.wake"]
+        );
         assert!(!core.obj.local_review_writer());
         core.obj.served.store(false, Ordering::SeqCst);
         assert!(core.obj.capabilities().is_empty());

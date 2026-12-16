@@ -1,5 +1,31 @@
 # @scp-dev/broker
 
+## 0.19.1
+
+### Patch Changes
+
+- 1db5425: `swarm status`, `swarm list` and `relay_list` show which local agents have called a relay tool without reporting a swarm hook. The note clears as soon as a hook reports.
+- 0e5c0b4: Stored holds stay reviewable and expire with judging off. Retrying the same message with its client ID returns the hold even after a policy change. The hub and TypeScript broker commit each release with its local delivery and still return success if the release audit or sender notice fails. A held turn now appears in chat in the same commit as its delivery, fixing a case where a console release failed after delivery and the turn never appeared. Hub hosts without transactions refuse releases. The hub returns success for stored sends and publishes even if a push or wake fails. A failed contact lookup or check counts only that contact's subscribers as refused. The broker allows another release only after a definite forwarding failure. If delivery remains unconfirmed after a lost reply or internal hub error, the hold stays locked until expiry. The hosted dashboard shows open holds newest first and lists unconfirmed deliveries with their expiry and no review actions.
+- 2deab2b: When a hub asks a bridge to try again later (1013), the broker waits at least 30 seconds before reconnecting and honors longer retry hints from that connection. Cloud status shows when it will try again. An explicit relink still connects immediately.
+- 8db76a9: The hub and TypeScript broker return the delivered message ID and any redaction details even if the judge cannot save its audit entry or retry record.
+- f484b46: The broker saves ask registrations before contacting an external Objectives provider so replies still link to their asks after a restart.
+- c310822: The broker refuses and withdraws a local side chat turn when its launcher is on another machine.
+- 845bf58: The broker stops retrying a held report when it registers the released ask with an external Objectives provider.
+- 426810e: On both the broker and hub, a held Objectives ask keeps its held result if bookkeeping fails after the hold. Retrying with the same `client_id` returns that result without placing a second hold.
+- 72fa1a5: When you send a message to a running local agent, the result says `stored for its next prompt` only if no waker, wake, waiting call, held stop or running turn can show it sooner. The optional `reach: "prompt"` field appears alongside an unchanged `state`, so older clients keep their usual wording. Receipts now show how long an unseen message has been waiting, for example `not shown yet (sent 75s ago)`.
+- Updated dependencies [1db5425]
+- Updated dependencies [853c9b1]
+- Updated dependencies [0e5c0b4]
+- Updated dependencies [8db76a9]
+- Updated dependencies [f484b46]
+- Updated dependencies [426810e]
+- Updated dependencies [62aa932]
+- Updated dependencies [52f8ffe]
+- Updated dependencies [72fa1a5]
+- Updated dependencies [6e632de]
+  - @scp-dev/core@0.26.1
+  - @scp-dev/hub@0.20.1
+
 ## 0.19.0
 
 ### Minor Changes

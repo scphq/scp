@@ -313,6 +313,8 @@ export interface EndpointRow {
   hook_seen: number | null
   /** Last hook signal that the turn is active. A transient session claim alone refreshes hook_seen. */
   hook_turn: number | null
+  /** Last hook from the owning harness, independent of presence and turn boundaries. */
+  hook_owned: number | null
   hook_ended: number | null
   process: string | null
   stop_blocks: number | null
@@ -747,6 +749,8 @@ interface Placement {
 export interface SessionPresence {
   connections: number
   wakers: number
+  countedWaker?: boolean
+  processKeys?: string[]
   sessions: string[]
   draining?: boolean
 }
@@ -922,6 +926,7 @@ export class RelayCore {
   private readonly startOf: ((pid: number, expected: string) => string | undefined) | undefined
   private readonly processPlatform: string | undefined
   private readonly observeProcess: CoreOptions["observeProcess"]
+  private readonly started: number
   /** Skip repeat literal checks only for spellings this broker already verified. */
   private readonly checkedStarts = new Map<string, string>()
   private readonly hostMachine: string | null
@@ -963,6 +968,7 @@ export class RelayCore {
     this.user = options.user ?? DEFAULT_USER
     this.now = options.now ?? Date.now
     this.mailWaits = options.mailWaits
+    this.started = this.now()
     this.hash = options.hash
     const tx = options.transaction ?? ((fn) => fn())
     const failing = options.hostWriteFails
@@ -1107,6 +1113,7 @@ export class RelayCore {
       ["session_key", "TEXT"],
       ["process_key", "TEXT"],
       ["hook_turn", "INTEGER"],
+      ["hook_owned", "INTEGER"],
     ] as const) {
       if (!endpointColumns.includes(column)) this.sql.all(`ALTER TABLE endpoints ADD COLUMN ${column} ${type}`)
     }
@@ -2007,6 +2014,7 @@ export class RelayCore {
        process_key = ?, process = ${keep ? "COALESCE(process, ?)" : "?"}, token_hash = ${keep ? "token_hash" : "?"}, connections = connections + ?, last_seen = ?,
        hook_seen = CASE WHEN ? IS NOT NULL AND (hook_ended IS NULL OR hook_ended < ?) THEN ? ELSE hook_seen END,
        hook_turn = CASE WHEN ? THEN ? WHEN ? OR hook_seen IS NULL OR (? IS NOT NULL AND session IS NOT ?) OR hook_turn <= reset_at THEN NULL ELSE hook_turn END,
+       hook_owned = CASE WHEN ? THEN ? WHEN process IS NOT ? THEN NULL ELSE hook_owned END,
        stop_blocks = CASE WHEN ? IS NOT NULL THEN ? WHEN ? IS NOT NULL AND session IS NOT ? THEN 0 ELSE stop_blocks END,
        briefed = CASE WHEN ? IS NOT NULL AND session IS NOT ? THEN NULL ELSE briefed END, introduced = CASE WHEN ? IS NOT NULL AND session IS NOT ? THEN NULL ELSE introduced END,
        directive_holds = CASE WHEN ? IS NOT NULL AND session IS NOT ? THEN NULL ELSE directive_holds END,
@@ -2031,6 +2039,9 @@ export class RelayCore {
       fresh ? 1 : 0,
       session,
       session,
+      transient && !foreignHook && (!acceptedProcess || (fields.process && sameHarness(acceptedProcess, fields.process))) ? 1 : 0,
+      now,
+      acceptedProcess,
       stopBlocks,
       stopBlocks,
       session,
@@ -2922,7 +2933,8 @@ export class RelayCore {
       const hook = rows.find(discoveryHook)
       if (!hook || (!rows.some((r) => r.process !== hook.process) && !holders.some(([id]) => id !== hook.id))) continue
       const identity = rows.map((r) => [r.id, r.process, r.process_key, r.session, r.session_key, r.harness_session, r.surface, r.created_at])
-      plan.set(pid, JSON.stringify([identity, holders]))
+      const bindings = rows.some((r) => !r.harness_session) && rows.map((r) => [r.connections, r.wakers, r.wake, r.hook_seen])
+      plan.set(pid, JSON.stringify([identity, holders, bindings]))
     }
     return plan
   }
@@ -3571,25 +3583,28 @@ export class RelayCore {
       peekable?: boolean | undefined
     } = {},
     live?: Map<string, SessionPresence>,
-    wakeDiagnostics = true,
+    diagnostics = true,
+    pending?: Map<string, number>,
   ): EndpointView[] {
     const now = this.now()
     this.endExited(now)
     this.settleOffline(now)
-    return this.pass(() => this.listNow(filters, now, live, wakeDiagnostics))
+    return this.pass(() => this.listNow(filters, now, live, diagnostics, pending))
   }
 
   private listNow(
     filters: NonNullable<Parameters<RelayCore["list"]>[0]>,
     now: number,
     live?: Map<string, SessionPresence>,
-    wakeDiagnostics = true,
+    diagnostics = true,
+    pending?: Map<string, number>,
   ): EndpointView[] {
     const cutoff = now - LIMITS.listOfflineWithinS * 1000
     const viewer = filters.viewer === undefined ? undefined : this.mustEndpoint(filters.viewer)
     const shown = viewer ? this.visibility(viewer) : undefined
     const peeker = viewer ?? (filters.peekable === true ? this.byHandle(HUMAN_HANDLE)! : undefined)
-    const notes = wakeDiagnostics && live ? this.wakeNotes(live, viewer, viewer?.kind === "human") : undefined
+    const splits = new Set<string>()
+    const notes = diagnostics && live ? this.wakeNotes(live, viewer, viewer?.kind === "human", splits) : undefined
     return (filters.all ? this.listed() : this.recent(cutoff, filters.historic === true ? undefined : now - this.historicAfterS * 1000))
       .filter(
         (row) =>
@@ -3613,20 +3628,72 @@ export class RelayCore {
         }
         const note = notes?.get(row.id)
         if (view.wake === null || note?.wake === null) Object.assign(view, note)
+        if (diagnostics && live && (!filters.presence || view.presence === filters.presence)) {
+          const delivery = this.deliveryNote(row, now, viewer?.id, splits.has(row.id), pending)
+          if (delivery) view.delivery_note = delivery
+        }
         return peeker && this.peekableBy(peeker, row, viewer?.kind === "human") ? { ...view, peekable: row.peek! } : view
       })
       .filter((view) => !filters.presence || view.presence === filters.presence)
   }
 
-  private wakeNotes(live: Map<string, SessionPresence>, viewer: EndpointRow | undefined, unverified: boolean) {
+  /** Recheck a terminal's candidates after the batch of host observations. */
+  confirmUnattended(listed: EndpointView[], pending: Map<string, number>, observations: Map<number, ProcessObservation>): void {
+    const now = this.now()
+    for (const view of listed) {
+      const pid = pending.get(view.id)
+      const observed = pid && observations.get(pid)
+      if (!observed) continue
+      const row = this.byId(view.id)
+      if (!row || this.address(row) !== view.address) continue
+      const note = this.deliveryNote(row, now, undefined, false, undefined, observed)
+      if (note === "unattended") view.delivery_note = note
+    }
+  }
+
+  private deliveryNote(
+    row: EndpointRow,
+    now: number,
+    viewer: string | undefined,
+    split: boolean,
+    pending?: Map<string, number>,
+    sample?: ProcessObservation,
+  ): EndpointView["delivery_note"] {
+    if (!localAgent(row) || row.connections || row.wake_ticket || row.wake_tickets || row.hold_ref) return
+    if (hasPush(row, this.wakeDeclined(row, viewer)) || (row.status_state === "done" && this.rootWake(row, now)?.root.wakers)) return
+    const cutoff = now - 3_600_000
+    if (viewer === undefined && !row.hibernate && row.process && Math.max(row.created_at, row.reset_at ?? 0, row.hook_owned ?? this.started) < cutoff) {
+      const pid = processPid(row.process)
+      if (pid && one(this.sql, "SELECT 1 FROM deliveries WHERE endpoint = ? AND acked_at IS NULL AND expires_at > ? LIMIT 1", row.id, now)) {
+        const observed = sample ?? this.observeProcess?.(pid, "match")
+        if (!observed) pending?.set(row.id, pid)
+        if (observed && canonical(row.process, row.process_key, observed)) return "unattended"
+      }
+    }
+    if (row.hook_seen === null || row.status_state === "done" || presenceOf(row, now) === "offline" || activeHookTurn(row, now)) return
+    for (const wait of this.mailWaits?.(row.id) ?? []) {
+      if (wait.kind === "inbox" || wait.kind === "reply") return
+      if (this.holds(row, wait, true) && (wait.kind !== "stop" || this.stopShows(row, now))) return
+    }
+    return split ? "possible_split" : "no_push"
+  }
+
+  private wakeNotes(live: Map<string, SessionPresence>, viewer: EndpointRow | undefined, unverified: boolean, splits?: Set<string>) {
     const notes = new Map<string, Pick<EndpointView, "wake_note" | "wake_on" | "wake">>()
     const byProcess = new Map<string, EndpointRow[]>()
     const holders = new Map<string, string[]>()
     const byPid = new Map<number, EndpointRow[]>()
     const heldByPid = new Map<number, EndpointRow[]>()
+    const remembered = new Map<number, EndpointRow[]>()
     const tools = new Set<string>()
     const hooks: EndpointRow[] = []
     for (const row of this.listed()) {
+      const retained = splits && localAgent(row) && row.session_key !== row.session && processPid(row.session_key)
+      if (retained) {
+        const group = remembered.get(retained) ?? []
+        group.push(row)
+        remembered.set(retained, group)
+      }
       if (row.session) {
         const ids = holders.get(row.session) ?? []
         ids.push(row.id)
@@ -3673,6 +3740,20 @@ export class RelayCore {
         if (!other) {
           if (noTool && !outside.some((id) => id !== hook.id)) notes.set(hook.id, { wake_note: "no_tool_surface" })
           continue
+        }
+        if (
+          splits &&
+          pid &&
+          observed &&
+          possible.length === 2 &&
+          possible.includes(hook) &&
+          possibleSplit(hook, other, live, observed) &&
+          outside.every((id) => id === hook.id || id === other.id) &&
+          !remembered.get(pid)?.some((r) => r.id !== hook.id && r.id !== other.id && plausible(r.session_key, observed))
+        ) {
+          tree ??= this.sessionTree()
+          const reader = viewer ?? this.byHandle(HUMAN_HANDLE)!
+          if (this.sessionPlan({ hook, tool: other, key }, tree) && possible.every((r) => this.mayMessage(reader, r, unverified))) splits.add(hook.id)
         }
         // Without session ids, report each literal binding's own MCP surface.
         if (
@@ -5169,11 +5250,11 @@ export class RelayCore {
         const hibernated = view.presence === "hibernated"
         const queued = view.presence === "offline" || hibernated
         const offline = view.presence === "offline" && now - Math.max(recipient.last_seen ?? 0, recipient.hook_seen ?? 0) >= ASK_ENDED_GRACE_MS
-        const declined = recipient.wake_declined !== null && recipient.declined_from === from
+        const declined = this.wakeDeclined(recipient, from)
         const state = this.reach(sender, recipient, offline, declined, now)
         const woken = state === "running" && recipient.status_state === "done"
         const needsHook = state === "running" && !woken && !hasPush(recipient, declined)
-        const midTurn = needsHook && recipient.hook_seen !== null && recipient.hook_turn !== null && recipient.hook_turn >= now - LIMITS.hookIdleS * 1000
+        const midTurn = needsHook && activeHookTurn(recipient, now)
         const waiting = needsHook && !midTurn && this.waitShows(recipient, seq, now)
         const wake = state === "ended" && !hibernated ? wakeOf(recipient) : view.wake
         deliveries.push({
@@ -5223,6 +5304,10 @@ export class RelayCore {
     return result
   }
 
+  private wakeDeclined(row: EndpointRow, sender: string | undefined): boolean {
+    return row.wake_declined !== null && row.declined_from === (sender ?? this.humanId())
+  }
+
   /** A delivery wakes every poll on the endpoint, but only some polls return that delivery. */
   private waitShows(row: EndpointRow, seq: number, now: number): boolean {
     const waits = this.mailWaits?.(row.id)
@@ -5235,7 +5320,7 @@ export class RelayCore {
       } else {
         if (!this.holds(row, wait, true)) continue
         if (wait.kind === "stop") {
-          if (this.stopShows(row, seq, now)) return true
+          if (this.stopShows(row, now, seq)) return true
         } else if (this.injectionPage(row, now, wait.promptOnly, true).shown.some((m) => m.seq === seq)) return true
       }
     }
@@ -5650,12 +5735,15 @@ export class RelayCore {
     return this.sql.all<MessageRow & { seq: number }>(`SELECT m.*, d.seq AS seq ${where} ORDER BY d.seq LIMIT ?`, ...params, LIMITS.inboxPage)
   }
 
-  private stopShows(me: EndpointRow, seq: number, now: number): boolean {
+  private stopShows(me: EndpointRow, now: number, seq?: number): boolean {
     if (!this.pushesLeft(me)) return false
     const { workers, starting, paced } = this.liveWorkers(me, now, "preview")
+    const live = workers.length > 0 || starting > 0
+    if (seq === undefined && live) return true
     const page = this.workerMessages(me, now, true, paced)
+    if (seq === undefined) return !!one(this.sql, `SELECT 1 ${page.where} LIMIT 1`, ...page.params)
     const rows = this.pushRows(page.where, page.params)
-    if (!rows.length && !workers.length && !starting) return false
+    if (!rows.length && !live) return false
     const { shown, used } = this.budget(rows, LIMITS.pushBytes)
     if (shown.some((row) => row.seq === seq)) return true
 
@@ -5814,7 +5902,11 @@ export class RelayCore {
     if (!this.holds(me, options)) return false
     this.reportHook(me, options, options.sessionId ?? options.steerSession ?? null)
     this.finishStop(me, options.steerSession ? { kind: "steer", session: options.steerSession } : undefined)
-    this.sql.all(`UPDATE endpoints SET prompts = COALESCE(prompts, 0) + 1, pushes = 0 WHERE id = ?`, endpoint)
+    this.sql.all(
+      `UPDATE endpoints SET prompts = COALESCE(prompts, 0) + 1, pushes = 0, hook_owned = COALESCE(?, hook_owned) WHERE id = ?`,
+      options.transient ? this.now() : null,
+      endpoint,
+    )
     this.turnRuns(endpoint, options.transient ? this.now() : null)
     this.settle(endpoint)
     return true
@@ -6678,6 +6770,7 @@ export class RelayCore {
       }
     }
     if (own && !agent) this.reportHook(current, options, eventSession, params.kind === "session_end")
+    if (own && !agent && options.transient) this.sql.all("UPDATE endpoints SET hook_owned = ? WHERE id = ?", now, endpoint)
     if (own && !agent && params.kind === "tool") {
       this.settle(endpoint)
       this.turnRuns(endpoint, options.transient ? now : null)
@@ -11659,6 +11752,25 @@ function verifiedProcessWithoutSessionId(row: EndpointRow, live: Map<string, Ses
   )
 }
 
+function possibleSplit(hook: EndpointRow, tool: EndpointRow, live: Map<string, SessionPresence>, observed: ProcessObservation): boolean {
+  if (hook.process === tool.process || (hook.harness_session !== null && tool.harness_session !== null)) return false
+  const quiet = live.get(hook.id)
+  const active = live.get(tool.id)
+  if (hook.connections || hook.wakers || wakeOf(hook) || quiet?.connections || quiet?.wakers) return false
+  if (!tool.connections || !tool.wakers || !mcpWake(tool) || !active?.countedWaker || !active.connections || !active.wakers) return false
+  const ids = new Set<string>()
+  for (const row of [hook, tool]) {
+    if (!row.process || (row.session ?? row.session_key) !== row.process || !derivedKeys(row) || live.get(row.id)?.draining) return false
+    if (live.get(row.id)?.processKeys?.some((key) => key !== observed.key)) return false
+    if (!oldEnough(row, observed) || !canonical(row.process, row.process_key, observed)) return false
+    for (const id of rowSessions(row, live)) {
+      if (!HARNESS_SESSION.test(id)) return false
+      ids.add(id)
+    }
+  }
+  return ids.size <= 1
+}
+
 function candidate(row: EndpointRow): boolean {
   // The socket that requested leave can remain connected after its token was cleared.
   if (!row.token_hash && !row.session && !row.session_key && row.hook_seen === null && row.hook_ended !== null) return false
@@ -11818,6 +11930,10 @@ function wakes(row: EndpointRow): boolean {
 
 function hasPush(row: EndpointRow, declined: boolean): boolean {
   return (row.wakers > 0 && wakeOf(row) !== null) || (!declined && (row.hibernate !== null || (brokerWake(row) && !!row.harness_session)))
+}
+
+function activeHookTurn(row: EndpointRow, now: number): boolean {
+  return row.hook_seen !== null && row.hook_turn !== null && row.hook_turn >= now - LIMITS.hookIdleS * 1000
 }
 
 /** a wake with a live waker, or a hook waker that left within LIMITS.restartGraceS */

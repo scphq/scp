@@ -2,8 +2,7 @@
 
 use super::json::Json;
 pub use crate::setup::codex_trust::HookAdvice;
-use scp_core::protocol::CLI_NAME;
-use scp_mcp::render::{clock, js_space, presence_text};
+use scp_mcp::render::{MISSING_HOOK, clock, js_space, list_notes, presence_text};
 use scp_mcp::tools::js_num;
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -274,14 +273,21 @@ fn runner_cell(e: &Json) -> String {
     format!("{}{tail}", text(runner.get("name")))
 }
 
+fn row_notes(e: &Json) -> [Option<&'static str>; 2] {
+    list_notes(
+        e.get("hook_note").and_then(Json::as_str),
+        e.get("delivery_note").and_then(Json::as_str),
+    )
+}
+
 fn missing_hook(e: &Json) -> bool {
-    is(e.get("hook_note"), "no_hook_reported")
+    row_notes(e)[0].is_some()
 }
 
 fn listed_presence(e: &Json) -> String {
     let presence = presence_text(&e.to_value());
-    if missing_hook(e) {
-        format!("{presence} (no {CLI_NAME} hook reported)")
+    if let [Some(hook), _] = row_notes(e) {
+        format!("{presence} ({hook})")
     } else {
         presence
     }
@@ -622,6 +628,15 @@ pub fn summary(
     hook_advice: HookAdvice,
 ) -> (Vec<String>, bool) {
     let mut lines: Vec<String> = you_line(me).into_iter().collect();
+    if let Some(hooks) = snapshot.get("broker").and_then(|b| b.get("hooks")) {
+        let late = hooks.get("late").map_or(0.0, number);
+        let abandoned = hooks.get("abandoned").map_or(0.0, number);
+        if late > 0.0 || abandoned > 0.0 {
+            lines.push(format!(
+                "hooks: {late} answered late, {abandoned} abandoned since start"
+            ));
+        }
+    }
     let me = Json::from(me);
     let endpoints = snapshot.get("endpoints").map_or(&[][..], Json::items);
     let agents: Vec<&Json> = endpoints
@@ -694,7 +709,7 @@ pub fn summary(
     if !missing.is_empty() {
         missing.sort_by(|a, b| locale_cmp(a, b));
         lines.push(String::new());
-        lines.push(format!("no {CLI_NAME} hook reported:"));
+        lines.push(format!("{}:", *MISSING_HOOK));
         for address in missing {
             lines.push(format!("  {address}"));
         }
@@ -735,6 +750,29 @@ pub fn summary(
     }
     let quotes = (truthy(Some(&me)) && !is(me.get("kind"), "human")) || !stuck.is_empty();
     (lines, quotes)
+}
+
+pub fn delivery_lines<'a>(
+    listed: impl Iterator<Item = &'a Json>,
+    snapshot: Option<&[Json]>,
+) -> Vec<String> {
+    let addresses: Option<std::collections::HashMap<_, _>> = snapshot.map(|rows| {
+        rows.iter()
+            .filter_map(|e| Some((e.get("id")?.as_str()?, e.get("address")?.as_str()?)))
+            .collect()
+    });
+    listed
+        .filter_map(|e| {
+            let note = row_notes(e)[1]?;
+            let address = e.get("address")?.as_str()?;
+            if let Some(seen) = &addresses
+                && seen.get(e.get("id")?.as_str()?).copied() != Some(address)
+            {
+                return None;
+            }
+            Some(format!("  {address}: {note}"))
+        })
+        .collect()
 }
 
 /// `Number(value)`
@@ -902,6 +940,45 @@ mod tests {
     }
 
     #[test]
+    fn list_table_and_summary_ignore_extra_fields() {
+        let render = |data: &Json| {
+            let rows = data.get("endpoints").unwrap().items();
+            (
+                endpoints(&[&rows[0]], &Value::Null, "host", "/home"),
+                summary(data, &Value::Null, true, HookAdvice::Review),
+            )
+        };
+        let mut row = serde_json::json!({
+            "id": "a", "address": "local/a", "kind": "agent", "presence": "online"
+        });
+        let original = render(&Json::from(&serde_json::json!({"endpoints":[row]})));
+        row["delivery_note"] = Value::String("no_push".into());
+        assert_eq!(
+            render(&Json::from(&serde_json::json!({"endpoints":[row]}))),
+            original
+        );
+    }
+
+    #[test]
+    fn delivery_notes_require_the_same_id_and_address() {
+        let snapshot = Json::parse(br#"[{"id":"a","address":"local/one"}]"#).unwrap();
+        let listed = Json::parse(
+            br#"[
+                {"id":"b","address":"local/one","delivery_note":"no_push"},
+                {"id":"a","address":"local/two","delivery_note":"possible_split"},
+                {"id":"a","address":"local/one","delivery_note":"unattended"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            delivery_lines(listed.items().iter(), Some(snapshot.items())),
+            [
+                "  local/one: unread mail, no push and no hook for over an hour: check this session; restarting its MCP server may restore push"
+            ]
+        );
+    }
+
+    #[test]
     fn peer_wake_suffixes_and_json() {
         use super::super::rows_json;
         use serde_json::json;
@@ -965,6 +1042,14 @@ mod tests {
             ]
         );
         assert_eq!(locale_cmp("\u{1}a", "a"), Ordering::Equal);
+    }
+
+    #[test]
+    fn summary_reports_missed_hook_replies() {
+        let snapshot =
+            Json::from(&serde_json::json!({"broker": {"hooks": {"late": 3, "abandoned": 1}}}));
+        let (lines, _) = summary(&snapshot, &Value::Null, false, HookAdvice::Review);
+        assert_eq!(lines[0], "hooks: 3 answered late, 1 abandoned since start");
     }
 
     #[test]

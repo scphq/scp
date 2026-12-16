@@ -79,7 +79,9 @@ const MIGRATION: &[&str] = &[
     PRIMARY KEY (from_ep, client_id)
   )"#,
     r#"CREATE TABLE IF NOT EXISTS pair_events (from_ep TEXT NOT NULL, to_ep TEXT NOT NULL, at INTEGER NOT NULL)"#,
-    r#"CREATE TABLE IF NOT EXISTS judge_holds (id TEXT PRIMARY KEY, from_ep TEXT NOT NULL, params TEXT NOT NULL, origin TEXT NOT NULL, verdict TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, by TEXT, resolved_at INTEGER)"#,
+    r#"CREATE TABLE IF NOT EXISTS judge_holds (id TEXT PRIMARY KEY, from_ep TEXT NOT NULL, params TEXT NOT NULL, origin TEXT NOT NULL, verdict TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, by TEXT, resolved_at INTEGER, claim TEXT)"#,
+    "CREATE INDEX IF NOT EXISTS judge_holds_sender ON judge_holds(from_ep, state)",
+    "CREATE INDEX IF NOT EXISTS judge_holds_state ON judge_holds(state, created_at)",
     r#"CREATE TABLE IF NOT EXISTS judge_sent (from_ep TEXT NOT NULL, client_id TEXT NOT NULL, fingerprint TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (from_ep, client_id))"#,
     r#"CREATE INDEX IF NOT EXISTS pair_events_pair ON pair_events (from_ep, to_ep, at)"#,
     r#"CREATE TABLE IF NOT EXISTS blocks (pair TEXT PRIMARY KEY, until INTEGER NOT NULL)"#,
@@ -161,6 +163,16 @@ const HOT_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS endpoints_harness_session ON endpoints (harness_session) WHERE harness_session IS NOT NULL",
 ];
 
+// Live rows must pass even the largest history cutoff.
+pub(crate) fn mirror_activity_sql() -> String {
+    format!(
+        "CASE WHEN kind != 'agent' OR COALESCE(connections,0) > 0 OR COALESCE(wakers,0) > 0
+               THEN 9223372036854775807
+               ELSE {active} END",
+        active = crate::views::ACTIVE_SQL
+    )
+}
+
 const ENDPOINT_COLUMNS: &[(&str, &str)] = &[
     ("tree", "TEXT"),
     ("parent_ep", "TEXT"),
@@ -217,6 +229,7 @@ const ENDPOINT_COLUMNS: &[(&str, &str)] = &[
     ("session_key", "TEXT"),
     ("process_key", "TEXT"),
     ("hook_turn", "INTEGER"),
+    ("hook_owned", "INTEGER"),
     ("remote", "TEXT"),
     ("auth", "TEXT"),
     ("incarnation", "TEXT"),
@@ -339,6 +352,13 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
     for statement in MIGRATION {
         store.all(statement, &[]).await?;
     }
+    add_columns(
+        store,
+        "judge_holds",
+        &[("claim", "TEXT")],
+        &columns(store, "judge_holds").await?,
+    )
+    .await?;
     add_columns(
         store,
         "idempotency",
@@ -478,6 +498,7 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
             )
             .await?;
     }
+    let mirror_activity = mirror_activity_sql();
     for statement in [
         "CREATE INDEX IF NOT EXISTS endpoints_process ON endpoints (process)",
         "CREATE INDEX IF NOT EXISTS endpoints_parent ON endpoints (parent_ep)",
@@ -485,6 +506,10 @@ async fn migrate_schema(store: &dyn Storage, now_ms: i64) -> StoreResult<()> {
         "CREATE INDEX IF NOT EXISTS endpoints_session_key ON endpoints (session_key)",
         "CREATE INDEX IF NOT EXISTS endpoints_seen ON endpoints (COALESCE(last_seen, created_at))",
         "CREATE UNIQUE INDEX IF NOT EXISTS endpoints_remote ON endpoints (remote) WHERE remote IS NOT NULL",
+        &format!("CREATE INDEX IF NOT EXISTS endpoints_mirror ON endpoints (
+          {mirror_activity},
+          created_at, id
+        ) WHERE remote IS NULL AND kind != 'system' AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_'"),
     ] {
         store.all(statement, &[]).await?;
     }

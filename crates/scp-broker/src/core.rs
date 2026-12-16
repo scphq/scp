@@ -20,6 +20,7 @@ pub type SharedCore = Arc<Mutex<Core>>;
 const TICKET_HOLD_S: i64 = 180;
 
 pub struct Core {
+    pub(crate) started: i64,
     pub store: Arc<dyn Storage>,
     pub endpoints: crate::endpoints::Endpoints,
     pub limits: Limits,
@@ -55,7 +56,8 @@ impl Core {
         crate::store::schema::migrate(store.as_ref(), now_ms()).await?;
         store
             .all(
-                "UPDATE judge_holds SET state = 'held' WHERE state = 'releasing'",
+                "UPDATE judge_holds SET state = 'held', claim = NULL
+                 WHERE state = 'releasing' AND claim IS NOT NULL",
                 &[],
             )
             .await?;
@@ -95,6 +97,7 @@ impl Core {
         let runners = Arc::new(crate::runners::Service::from_env(&policy_file));
         let obj = crate::objectives::Obj::new(store.clone(), paths.dir.clone());
         let mut core = Self {
+            started: now_ms(),
             store,
             endpoints,
             limits,
@@ -138,7 +141,16 @@ impl Core {
             .iter()
             .map(|c| (*c).to_owned())
             .collect();
-        capabilities.extend(self.obj.capabilities());
+        let parts = self.obj.capabilities();
+        let org_reviews = !parts.is_empty()
+            && self
+                .bridge()
+                .and_then(|bridge| bridge.objective_route())
+                .is_some_and(|route| route.reviews);
+        capabilities.extend(parts);
+        if org_reviews {
+            capabilities.push("objectives.reviews.org".into());
+        }
         let mut limits = serde_json::to_value(&self.limits).unwrap_or_else(|_| json!({}));
         if let Some(limits) = limits.as_object_mut() {
             limits.extend(self.obj.limits());
@@ -409,7 +421,11 @@ impl Core {
                 };
                 self.why(&actor, &field("from")?, &field("to")?).await
             }
-            "snapshot" => self.snapshot_for(conn, params).await,
+            "snapshot" => {
+                let mut snapshot = self.snapshot_for(conn, params).await?;
+                snapshot["broker"]["hooks"] = self.state.hooks.snapshot();
+                Ok(snapshot)
+            }
             "policy" => self.policy_view(conn).await,
             "policy_check" => self.policy_check(conn, params).await,
             "cloud_status" => Ok(self
@@ -624,7 +640,7 @@ impl Core {
         method: String,
         params: Map<String, Value>,
     ) -> Result<Value, RpcError> {
-        took(&method);
+        guard.state.holder.took(&method);
         // before any dispatch of its own, objectives' included: an operator connection only grants and answers
         if !matches!(method.as_str(), "hello" | "grant" | "prompt_answer")
             && guard
@@ -657,7 +673,7 @@ impl Core {
             ))
             .await;
             if out.is_err() {
-                Box::pin(shared.lock().await.obj_flush()).await;
+                Box::pin(shared.named("obj_flush").await.obj_flush()).await;
             }
             return out;
         }
@@ -744,7 +760,7 @@ impl Core {
                 _ = tokio::time::sleep_until(deadline) => return Ok(result),
             }
             guard = shared.clone().lock_owned().await;
-            took(&method);
+            guard.state.holder.took(&method);
             if !guard.state.connections.contains_key(&conn) {
                 return Ok(result);
             }
@@ -798,7 +814,7 @@ impl Core {
             drop(guard);
             let answers = futures_util::future::join_all(calls.iter().map(|c| c.ask())).await;
             guard = shared.clone().lock_owned().await;
-            took(method);
+            guard.state.holder.took(method);
             guard.judge.deposit(calls, answers);
             if let Some(shadow) = shadow {
                 let audited = guard.finish_shadow(shadow).await;
@@ -837,7 +853,7 @@ impl Core {
             Some(guard) => guard,
             None => {
                 let mut guard = shared.clone().lock_owned().await;
-                took(method);
+                guard.state.holder.took(method);
                 guard.admit_call(conn, method).await?;
                 guard
             }
@@ -907,8 +923,8 @@ impl Core {
         }
     }
 
-    /// A core that reads what this one holds now, for `conn`, over a pinned read of the store: it shares no state with this one and
-    /// cannot write. `None` when the store has no free reader or no tracked endpoint table.
+    /// A read-only core for `conn` over a pinned store snapshot. Broker diagnostics stay live.
+    /// `None` when the store has no free reader or no tracked endpoint table.
     pub async fn replica(&self, conn: ConnectionId) -> Result<Option<Self>, RpcError> {
         let Some(store) = self.store.pinned().await? else {
             return Ok(None);
@@ -921,11 +937,25 @@ impl Core {
             return Ok(None);
         };
         let mut state = State::default();
+        state.hooks = self.state.hooks.clone();
+        state.holder = self.state.holder.clone();
         if let Some(connection) = self.state.connections.get(&conn) {
             state.connections.insert(conn, connection.clone());
         }
         state.addresses = self.state.addresses.clone();
         state.frozen_sessions = Some(self.state.surface_sessions());
+        for c in self.state.connections.values() {
+            if !c.ended
+                && !c.counts_presence()
+                && let Some(id) = &c.endpoint
+                && self.state.waiters.contains_key(id)
+            {
+                state
+                    .frozen_waits
+                    .entry(id.clone())
+                    .or_insert_with(|| self.state.waiting_calls(id).collect());
+            }
+        }
         let federation = crate::bridge::Federation {
             machine: self.federation.machine.clone(),
             account: self.federation.account.clone(),
@@ -938,6 +968,7 @@ impl Core {
         };
         let store_for_obj = store.clone();
         Ok(Some(Self {
+            started: self.started,
             store,
             endpoints,
             limits: self.limits.clone(),
@@ -1000,23 +1031,39 @@ const SCOPE_METHODS: [&str; 20] = [
     "topic_rm",
 ];
 
-static LAST_TAKEN: std::sync::Mutex<Option<(String, std::time::Instant)>> =
-    std::sync::Mutex::new(None);
+#[derive(Default)]
+pub(crate) struct Holder(std::sync::Mutex<Option<(String, tokio::time::Instant)>>);
 
-pub(crate) fn took(method: &str) {
-    let mut last = LAST_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
-    *last = Some((method.to_owned(), std::time::Instant::now()));
+impl Holder {
+    pub(crate) fn took(&self, name: &str) {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *last = Some((name.to_owned(), tokio::time::Instant::now()));
+    }
+
+    pub(crate) fn last(&self) -> Option<(String, tokio::time::Instant)> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
-/// the request that took the core last and how long ago, for a log line about a core that stays held
-pub fn last_taken() -> String {
-    let last = LAST_TAKEN.lock().unwrap_or_else(|e| e.into_inner());
-    match &*last {
-        Some((method, at)) => format!(
-            "the last request to take it was {method}, {} s ago",
-            at.elapsed().as_secs()
-        ),
-        None => "no request took it yet".to_owned(),
+pub(crate) trait NamedLock {
+    async fn named(&self, name: &'static str) -> tokio::sync::MutexGuard<'_, Core>;
+}
+
+impl NamedLock for Mutex<Core> {
+    async fn named(&self, name: &'static str) -> tokio::sync::MutexGuard<'_, Core> {
+        let guard = self.lock().await;
+        guard.state.holder.took(name);
+        guard
+    }
+}
+
+fn log_line(line: &str, at: i64) -> String {
+    format!("{} {line}", timestamp(at).unwrap_or_default())
+}
+
+pub(crate) fn log(line: &str) {
+    for line in line.lines() {
+        eprintln!("{}", log_line(line, now_ms()));
     }
 }
 
@@ -1054,7 +1101,15 @@ pub fn integer(row: &Row, key: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::timestamp;
+    use super::{log_line, timestamp};
+
+    #[test]
+    fn bridge_logs_have_a_utc_timestamp() {
+        assert_eq!(
+            log_line("relay bridge: linked", 120),
+            "1970-01-01T00:00:00.120Z relay bridge: linked"
+        );
+    }
 
     #[test]
     fn timestamps_always_carry_milliseconds() {

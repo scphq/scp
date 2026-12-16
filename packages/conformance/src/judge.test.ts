@@ -120,6 +120,29 @@ describe.each(targetNames.filter((name) => name !== "docker"))("%s relay judge c
       }
     });
   }, 60000);
+  for (const params of [{ kind: "request", thread: "obj:ordinary" }, { thread: "chat:ordinary" }]) {
+    test(`a held ordinary message to a bare handle releases once (${params.thread})`, async () => {
+      await judged(name, async ({ target, alpha, beta }) => {
+        await alpha.result("mirror", { endpoints: [view("rcpt")] });
+        await target.judge("acme", true);
+        const body = `STUB-HOLD ${params.thread}`;
+        const held = (await send(alpha, body, { to: "rcpt", ...params })).result as SendResult;
+        expect(held.held).toMatchObject({ side: "local" });
+        expect(held.deliveries).toEqual([]);
+        const id = held.held!.hold_id;
+        expect(await target.holds("acme", "held")).toMatchObject([{ id, to: ["acme/alpha/rcpt"] }]);
+        expect(bodies(alpha)).toEqual([]);
+        expect((await target.review("acme", "release", id)).status).toBe(200);
+        await notice(alpha, `held for review as ${id} was released by your human`);
+        expect((await target.review("acme", "release", id)).status).toBe(404);
+        const mail = (alpha.notifications("deliver") as Delivered[]).filter((d) => d.message.body.text === body);
+        expect(mail).toHaveLength(1);
+        expect(mail[0]).toMatchObject({ endpoint: "alpha/rcpt", message: { thread: params.thread, kind: params.kind ?? "message" } });
+        expect(mail[0]!.message.obj).toBeUndefined();
+        expect(bodies(beta)).toEqual([]);
+      });
+    }, 60000);
+  }
   (name === "hosted" ? test.skip : test)("a released publish reaches the topic's contact subscribers", async () => {
     await judged(name, async ({ target, connect }) => {
       const bridge = async (account: string, machine: string, handle: string) => {

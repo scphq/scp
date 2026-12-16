@@ -671,6 +671,25 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     }
   })
 
+  test("relay_list and relay_status show the delivery note at the recipient", async () => {
+    const a = shim(broker, { handle: "sender-note" })
+    const hook = await RelayClient.connect(broker.socket)
+    try {
+      await hook.hello({ transient: true, claim: { handle: "quiet-note", harness: "claude-code", session: "s-quiet" } })
+      const sent = await a.call("relay_send", { to: "quiet-note", body: "check" })
+      const remedy = "no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+      const listing = textOf(await a.call("relay_list", {})).split("\n")
+      expect(listing.find((line) => line.startsWith("local/quiet-note "))).toEndWith(remedy)
+      const status = await a.call("relay_status", { id: sent.structuredContent!.id })
+      expect(textOf(status).split("\n")[1]).toEndWith(remedy)
+      expect(JSON.stringify(status.structuredContent)).not.toContain("delivery_note")
+    } finally {
+      hook.close()
+      a.close()
+      await a.done
+    }
+  })
+
   test("relay_send says when each recipient sees the message, as text and structured; relay_ask and relay_reply name only one that will not soon", async () => {
     const a = shim(broker, { handle: "reach-mcp" })
     const peer = await RelayClient.connect(broker.socket)

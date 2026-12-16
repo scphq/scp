@@ -172,6 +172,15 @@ impl Worker {
     }
 
     fn execute(&mut self, sql: &str, params: &[SqlValue]) -> StoreResult<Vec<Row>> {
+        // A prepared PRAGMA table_info can retain the old columns after ALTER TABLE.
+        if sql
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("PRAGMA"))
+        {
+            let mut statement = self.connection.prepare(sql).map_err(database)?;
+            return run(&mut statement, params);
+        }
         let statement = self.statement(sql)?;
         let result = run(statement, params);
         if result.is_err() {

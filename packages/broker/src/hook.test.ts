@@ -38,6 +38,36 @@ const params = (): HookParams => ({
 })
 
 describe("hook RPC", () => {
+  test("snapshot counts late replies against each hook's revised deadline", async () => {
+    const { client } = await setup(async (input, context) => {
+      if (input.payload.extend) context.notify(Date.now() + 30_000)
+      return { exit: 0 }
+    })
+    const observer = await client()
+    const expired = { ...params(), ends: Date.now() - 1 }
+    await observer.request("hook", expired)
+    await observer.request("hook", { ...expired, payload: { extend: true } })
+    expect(await (await client()).request("snapshot")).toMatchObject({ broker: { hooks: { late: 1, abandoned: 0 } } })
+  })
+
+  test("snapshot counts a hook whose client left before the reply", async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const { client } = await setup(async () => {
+      started.resolve()
+      await release.promise
+      return { exit: 0 }
+    })
+    const observer = await client()
+    const owner = await client()
+    const call = owner.request("hook", { ...params(), ends: Date.now() + 30_000 }).catch(() => {})
+    await started.promise
+    owner.close()
+    await call
+    release.resolve()
+    expect(await observer.request("snapshot")).toMatchObject({ broker: { hooks: { late: 0, abandoned: 1 } } })
+  }, 10_000)
+
   test("a stop during a hook that holds its connection gives up the socket and the lock", async () => {
     const connected = Promise.withResolvers<void>()
     const held = Promise.withResolvers<void>()

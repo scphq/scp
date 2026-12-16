@@ -18,12 +18,13 @@ import {
   type JudgeRedacted,
   LIMITS,
   type LinkPending,
+  listNotes,
   type LocalAgent,
   depthText,
   type MessageReceipts,
+  MISSING_HOOK,
   PREAMBLE,
   peerPresenceText,
-  hookNoteText,
   presenceText,
   reachLines,
   receiptLines,
@@ -748,7 +749,7 @@ function addressCell(e: EndpointView, me: EndpointView | null | undefined): stri
 }
 
 function listedPresence(e: EndpointView): string {
-  const note = hookNoteText(e)
+  const [note] = listNotes(e)
   return note ? `${presenceText(e)} (${note})` : presenceText(e)
 }
 
@@ -1094,6 +1095,7 @@ export async function runVerb(
         const shown = endpoints.filter((e) => e.hook_note === "no_hook_reported" || !folded.has(e.address))
         if (values.tree) printTree(shown, me)
         else printEndpoints(shown, me)
+        for (const line of deliveryLines(shown)) out(line)
         hiddenNotes(hidden, historic)
         foldNote(endpoints.length - shown.length)
       }
@@ -1396,6 +1398,10 @@ export async function runVerb(
           `! the broker is the native one, but mounts with SCP_NATIVE=mcp run on the TypeScript broker: SCP_NATIVE=mcp ${CLI_NAME} daemon restart replaces it`,
         )
       const quotedAgents = printSummary(snapshot, me, values.all === true, hookAdvice)
+      if (broker) {
+        const listed = await client.request<{ endpoints: EndpointView[] }>("list", { all: values.all === true }).catch(() => undefined)
+        if (listed?.endpoints) for (const line of deliveryLines(listed.endpoints, snapshot.endpoints)) out(line)
+      }
       const activity = values.activity === true && snapshot.activity.length > 0
       if (activity) {
         out()
@@ -1894,6 +1900,12 @@ export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: b
     out(
       `you: ${me.address} (${me.kind}${me.harness ? `, ${me.harness}` : ""}) ${presenceText(me)}${me.title ? ` ${quoted(me.title)}` : ""}${me.kind === "human" ? "" : `, status ${me.status ? statusText(me.status) : "-"}`}`,
     )
+  const hooks = snapshot.broker?.hooks
+  if (hooks) {
+    const late = Number(hooks.late ?? 0)
+    const abandoned = Number(hooks.abandoned ?? 0)
+    if (late > 0 || abandoned > 0) out(`hooks: ${late} answered late, ${abandoned} abandoned since start`)
+  }
   const agents = snapshot.endpoints.filter((e) => e.kind !== "human")
   const count = (presence: string) => agents.filter((e) => e.presence === presence).length
   out()
@@ -1918,7 +1930,7 @@ export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: b
   const missing = counted.filter((e) => e.hook_note === "no_hook_reported").sort((a, b) => a.address.localeCompare(b.address))
   if (missing.length) {
     out()
-    out(`no ${CLI_NAME} hook reported:`)
+    out(`${MISSING_HOOK}:`)
     for (const e of missing) out(`  ${e.address}`)
     out(hookAdvice)
   }
@@ -1936,6 +1948,17 @@ export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: b
     out(`unread: ${unread.map(([address, n]) => `${address} ${n}`).join(", ")}`)
   }
   return (!!me && me.kind !== "human") || stuck.length > 0
+}
+
+export function deliveryLines(listed: EndpointView[], snapshot?: EndpointView[]): string[] {
+  const addresses = snapshot && new Map(snapshot.map((e) => [e.id, e.address]))
+  const lines: string[] = []
+  for (const e of listed) {
+    if (addresses && addresses.get(e.id) !== e.address) continue
+    const [, note] = listNotes(e)
+    if (note) lines.push(`  ${e.address}: ${note}`)
+  }
+  return lines
 }
 
 function heldText(held: JudgeHeld): string {

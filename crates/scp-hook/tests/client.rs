@@ -1,3 +1,5 @@
+mod support;
+
 use scp_hook::{self as hook, process};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -246,6 +248,8 @@ fn result_printed_then_committed() {
         let mut reader = handshake(listener);
         let request = line(&mut reader);
         assert_eq!(request["method"], "hook");
+        let origin = request["params"]["origin"].as_u64().unwrap();
+        assert_eq!(request["params"]["ends"], origin + 3500);
         assert_eq!(request["params"]["payload"], json!({"hello":true}));
         assert_eq!(request["params"]["args"], json!(["claude"]));
         assert!(request["params"]["env"].get("PRIVATE_SECRET").is_none());
@@ -651,15 +655,14 @@ fn native_broker_starts_directly() {
     let launcher = temp.0.join("launcher.sh");
     fs::write(&launcher, "printf '%s\\n' \"launcher $*\"\n").unwrap();
     let swarm = temp.0.join("swarm");
-    fs::write(
+    support::write_executable(
         &swarm,
-        format!(
+        &format!(
             "#!/bin/sh\n[ \"$1\" = --version ] && {{ echo 'swarm {}'; exit 0; }}\nprintf '%s\\n' \"native $*\" \"$SCP_CLI_ARGV\" \"$SCP_NATIVE\" \"$SCP_SWARM_BIN\"\n",
             env!("SCP_HOOK_VERSION")
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&swarm, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let env = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
         pairs
             .iter()
@@ -703,15 +706,14 @@ fn native_broker_starts_directly() {
         assert_eq!(hook::native_broker(&env(&pairs), None), None, "{pairs:?}");
     }
     let held = temp.0.join("held");
-    fs::write(
+    support::write_executable(
         &held,
-        format!(
+        &format!(
             "#!/bin/sh\necho 'swarm {}'\nsleep 5 &\nexit 0\n",
             env!("SCP_HOOK_VERSION")
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&held, fs::Permissions::from_mode(0o755)).unwrap();
+        0o755,
+    );
     let began = Instant::now();
     assert_eq!(
         hook::native_broker(
@@ -725,8 +727,7 @@ fn native_broker_starts_directly() {
     );
     assert!(began.elapsed() < Duration::from_secs(3));
     let slow = temp.0.join("slow");
-    fs::write(&slow, "#!/bin/sh\nsleep 5\n").unwrap();
-    fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable(&slow, "#!/bin/sh\nsleep 5\n", 0o755);
     let began = Instant::now();
     assert_eq!(
         hook::native_broker(
@@ -756,8 +757,7 @@ fn native_broker_starts_directly() {
         fs::canonicalize(&swarm).unwrap()
     );
     let stale = temp.0.join("stale");
-    fs::write(&stale, "#!/bin/sh\necho 'swarm 0.0.0-other'\n").unwrap();
-    fs::set_permissions(&stale, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_executable(&stale, "#!/bin/sh\necho 'swarm 0.0.0-other'\n", 0o755);
     assert_eq!(
         hook::native_broker(
             &env(&[

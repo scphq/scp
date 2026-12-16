@@ -564,7 +564,8 @@ impl AccountHub {
         } else {
             vec![]
         };
-        let endpoints = self.endpoints().await?;
+        let endpoints = self.all_endpoints().await?;
+        let mut access = obj::MailAccess::default();
         let mut tried = HashSet::new();
         let mut retry = i64::MAX;
         let mut cursor = 0;
@@ -574,10 +575,13 @@ impl AccountHub {
                 .pending_machine_x(&self.account_id, machine, cursor, cursor, now, 200)
                 .await?;
             for d in &page {
-                let Some(e) = endpoints.iter().find(|e| e.id == d.endpoint) else {
+                let Some(e) = endpoints.iter().find(|e| e.id == d.endpoint && !retired(e)) else {
                     continue;
                 };
-                let message = self.delivery_value(d, false).await?;
+                let message = self.delivery_with_rows(d, false, &endpoints).await?;
+                if !access.can_receive(self, &e.id, &message).await? {
+                    continue;
+                }
                 let key = (e.id.clone(), string(&message["from"], "address").to_owned());
                 if tried.contains(&key) {
                     continue;

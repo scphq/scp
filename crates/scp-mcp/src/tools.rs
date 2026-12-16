@@ -3,7 +3,7 @@
 use crate::render::{
     PREAMBLE, clock, js_space, list_of, presence_text, reach_lines, strings, wrap_message,
 };
-use scp_core::protocol::{CLI_NAME, LIMITS};
+use scp_core::protocol::LIMITS;
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 
@@ -695,6 +695,7 @@ pub fn list_line(e: &Value, me: Option<&Value>, home: Option<&str>) -> String {
         .filter(|v| truthy(Some(v)));
     let title = get(e, "title").filter(|v| truthy(Some(v)));
     let status = get(e, "status").filter(|v| truthy(Some(v)));
+    let notes = crate::render::list_notes(e["hook_note"].as_str(), e["delivery_note"].as_str());
     [
         Some(format!(
             "{}{}",
@@ -710,11 +711,10 @@ pub fn list_line(e: &Value, me: Option<&Value>, home: Option<&str>) -> String {
         attach.map(|a| format!("attach: {}", js(Some(a)))),
         truthy(get(e, "peekable")).then(|| "peekable".to_string()),
         truthy(get(e, "historic")).then(|| "historic".to_string()),
-        (get(e, "hook_note").and_then(Value::as_str) == Some("no_hook_reported"))
-            .then(|| format!("no {CLI_NAME} hook reported")),
     ]
     .into_iter()
     .flatten()
+    .chain(notes.into_iter().flatten().map(str::to_owned))
     .filter(|part| !part.is_empty())
     .collect::<Vec<_>>()
     .join("  ")
@@ -820,6 +820,11 @@ mod tests {
 
     #[test]
     fn list_lines_shorten_home_and_quote_what_agents_wrote() {
+        let hook = json!({"address":"local/q","kind":"agent","presence":"online","delivery_note":"no_push"});
+        assert_eq!(
+            list_line(&hook, None, None),
+            "local/q  agent  online  no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+        );
         let e = json!({ "id": "e1", "address": "local/a", "harness": "codex", "kind": "agent", "presence": "online", "cwd": "/work/proj", "status": { "state": "blocked", "note": "x  y" } });
         let me = json!({ "id": "e1" });
         assert_eq!(

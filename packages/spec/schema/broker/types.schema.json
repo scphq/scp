@@ -420,6 +420,13 @@
         "hook_note": {
           "const": "no_hook_reported"
         },
+        "delivery_note": {
+          "enum": [
+            "no_push",
+            "possible_split",
+            "unattended"
+          ]
+        },
         "wake_note": {
           "enum": [
             "split",

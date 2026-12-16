@@ -707,7 +707,7 @@ async fn rendered_prompt_before_the_shim_counts_without_activity() {
         "procs":[{"pid":pid,"ppid":1,"start":"fixture","args":"codex","comm":"codex"}]
     });
     calls
-        .dispatch(renderer, true, "hook", input.as_object().unwrap())
+        .dispatch(renderer, true, "hook", input.as_object().unwrap(), true)
         .await
         .unwrap();
     let mut core = shared.lock().await;

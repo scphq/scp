@@ -8,7 +8,7 @@ import { RelayClient } from "../../broker/src/client"
 import { startBroker } from "../../broker/src/server"
 import { FederatedCore } from "../../hub/src/federation"
 import { type Deliver, JudgeGate } from "../../hub/src/judge-gate"
-import { type CoreOptions, type EndpointRow, RelayCore, type SessionPresence } from "./core"
+import { type CoreOptions, type EndpointRow, type MailWait, RelayCore, type SessionPresence } from "./core"
 import { parsePolicy } from "./policy"
 import { LIMITS, RelayError, type ScopeActor } from "./protocol"
 import type { Sql, SqlValue } from "./sql"
@@ -26,7 +26,7 @@ afterEach(async () => {
   for (const db of opened.splice(0)) db.close()
 })
 
-function setup(options: Pick<CoreOptions, "observeProcess" | "processPlatform" | "startOf" | "alive"> = {}) {
+function setup(options: Pick<CoreOptions, "observeProcess" | "processPlatform" | "startOf" | "alive" | "mailWaits"> = {}) {
   const db = new Database(":memory:")
   opened.push(db)
   const sql: Sql = { all: <T>(query: string, ...args: SqlValue[]) => db.query(query).all(...args) as T[] }
@@ -1712,6 +1712,143 @@ function zone() {
   return { ...state, live, host, open, pair, contact, joinOnly, report, history }
 }
 
+test("possible split discounts a retained token only for diagnosis and rejects uncertain evidence", () => {
+  const { pair, live, host, history, sql } = zone()
+  const { a, b, note } = pair()
+  const tool = live.get(a)!
+  tool.countedWaker = true
+  sql.all("UPDATE endpoints SET harness_session = NULL, token_hash = 'retained', created_at = ? WHERE id = ?", startMs, b)
+  const before = history()
+  expect(note()?.delivery_note).toBe("possible_split")
+  expect(note()).not.toHaveProperty("wake_on")
+  expect(history()).toEqual(before)
+  tool.countedWaker = false
+  expect(note()?.delivery_note).toBe("no_push")
+  tool.countedWaker = true
+  tool.draining = true
+  expect(note()?.delivery_note).toBe("no_push")
+  tool.draining = false
+  tool.processKeys = ["pid:42:u1704067201"]
+  expect(note()?.delivery_note).toBe("no_push")
+  tool.processKeys = [instant.key]
+  host.readable = false
+  expect(note()?.delivery_note).toBe("no_push")
+  host.readable = true
+  sql.all("UPDATE endpoints SET process_key = 'pid:42:u1704067201' WHERE id = ?", b)
+  expect(note()?.delivery_note).toBe("no_push")
+  sql.all("UPDATE endpoints SET process_key = NULL WHERE id = ?", b)
+  sql.all("INSERT INTO endpoints (id,handle,kind,session_key,created_at) VALUES ('other','other','agent',?,?)", third, startMs)
+  expect(note()?.delivery_note).toBe("no_push")
+  sql.all("UPDATE endpoints SET session_key = NULL WHERE id = 'other'")
+  expect(note()?.delivery_note).toBe("possible_split")
+})
+
+test("delivery notes respect the turn boundary and only count hook waits from a holder", () => {
+  const waits: MailWait[] = []
+  const { core, clock, sql, row } = setup({ mailWaits: () => waits })
+  const owner = { transient: true, process: processKey }
+  const id = core.claim(hook, owner).endpoint.id
+  const note = () => core.list({}, new Map()).find((e) => e.id === id)!.delivery_note
+  core.prompted(id, owner)
+  clock.now += LIMITS.hookIdleS * 1000
+  core.claim(hook, owner)
+  expect(note()).toBeUndefined()
+  clock.now++
+  expect(note()).toBe("no_push")
+  waits.push({ kind: "inject", transient: true, process: "pid:43", promptOnly: false })
+  expect(note()).toBe("no_push")
+  core.grant(self(id), { name: "worker", spawn: true })
+  waits.push({ kind: "stop", ...owner })
+  expect(note()).toBeUndefined()
+  sql.all("UPDATE endpoints SET pushes = ? WHERE id = ?", LIMITS.pushes, id)
+  expect(note()).toBe("no_push")
+  waits.push({ kind: "inject", ...owner, promptOnly: false })
+  expect(note()).toBeUndefined()
+  expect(row(id).process).toBe(processKey)
+})
+
+test("a held stop with pushes left needs a worker or a pending result to show ordinary mail", () => {
+  const owner = { transient: true, process: processKey }
+  const { core } = setup({ mailWaits: () => [{ kind: "stop", ...owner }] })
+  const { id, address } = core.claim(hook, owner).endpoint
+  const note = () => core.list({}, new Map()).find((e) => e.id === id)!.delivery_note
+  const send = () => core.send(core.humanId(), { to: address, body: "check" }).deliveries[0]
+  const grant = core.grant(self(id), { name: "worker", spawn: true })
+  const worker = core.claim({ handle: "worker", harness, grant: grant.token }).endpoint
+  core.status(worker.id, "done", "")
+  expect(core.stopWait(id, { ...owner, peek: true })).toMatchObject({ workers: [], starting: 0, pushes_left: LIMITS.pushes })
+  expect(send()).toMatchObject({ reach: "prompt" })
+  expect(note()).toBe("no_push")
+  core.send(worker.id, { to: address, body: "result" })
+  expect(note()).toBeUndefined()
+  expect(send()).not.toHaveProperty("reach")
+})
+
+test("unattended needs an hour without an owning hook, verified life and unexpired unread mail", () => {
+  const { core, live, host, clock, sql, contact } = zone()
+  const id = contact().endpoint.id
+  const note = (viewer?: string) => core.list({ all: true, viewer }, live).find((row) => row.id === id)?.delivery_note
+  const send = () => core.send(core.humanId(), { to: "coordinator", body: "check", ttl_s: 7200 }).deliveries[0]!.seq
+  const owner = { transient: true, process: west }
+  core.event(id, { kind: "tool" }, owner)
+  clock.now += 60_000
+  core.event(id, { kind: "stop" }, owner)
+  const seq = send()
+  sql.all("UPDATE deliveries SET injected_at = ? WHERE seq = ?", clock.now, seq)
+  clock.now += 3_600_000
+  core.touch(id)
+  core.event(id, { kind: "tool" }, { transient: true, process: "pid:43" })
+  expect(note()).toBe("no_push")
+  clock.now++
+  expect(note()).toBe("unattended")
+  expect(note(core.humanId())).toBe("no_push")
+  expect(note(id)).toBe("no_push")
+  host.readable = false
+  expect(note()).toBe("no_push")
+  const pending = new Map<string, number>()
+  const listed = core.list({ all: true }, live, true, pending)
+  expect(pending.get(id)).toBe(instant.pid)
+  core.ack(id, [seq])
+  core.confirmUnattended(listed, pending, new Map([[instant.pid, instant]]))
+  expect(listed.find((row) => row.id === id)?.delivery_note).toBe("no_push")
+  host.readable = true
+  expect(note()).toBe("no_push")
+  send()
+  expect(note()).toBe("unattended")
+  core.prompted(id, owner)
+  expect(note()).toBeUndefined()
+  clock.now += 3_600_001
+  expect(note()).toBe("unattended")
+  sql.all("UPDATE endpoints SET wake = 'codex-queue', harness_session = 'active' WHERE id = ?", id)
+  expect(note()).toBeUndefined()
+  sql.all("UPDATE endpoints SET wake = NULL, hibernate = 'provider' WHERE id = ?", id)
+  expect(note()).toBeUndefined()
+  sql.all("UPDATE endpoints SET hibernate = NULL WHERE id = ?", id)
+  clock.now += 3_600_000
+  expect(note()).toBeUndefined()
+  send()
+  sql.all("UPDATE endpoints SET hibernate = 'provider', wake_declined = 'budget', declined_from = ?, hook_seen = ? WHERE id = ?", core.humanId(), clock.now, id)
+  expect(note()).toBe("no_push")
+  expect(note(id)).toBeUndefined()
+})
+
+test("a stranded child is unattended only while its root cannot deliver", () => {
+  const { core, clock, live, contact } = zone()
+  const root = contact().endpoint.id
+  const child = core.claim({ handle: "coordinator", ...shifted(west), subagent: { id: "worker" } }, { transient: true }).endpoint
+  core.send(core.humanId(), { to: child.address, body: "check", ttl_s: 7200 })
+  clock.now += 3_600_001
+  const note = () => core.list({ all: true }, live).find((row) => row.id === child.id)?.delivery_note
+  expect(note()).toBe("unattended")
+  core.setWake(root, "channels")
+  core.waker(root, true)
+  expect(note()).toBe("unattended")
+  core.status(child.id, "done", "")
+  expect(note()).toBeUndefined()
+  core.waker(root, false, { grace: true })
+  expect(note()).toBe("unattended")
+})
+
 function resumedPair(spelling = west) {
   const state = zone()
   const pair = state.pair(spelling)
@@ -2842,6 +2979,25 @@ test("only codex shows a missing hook, independently of wake and restart grace",
     expect(view().hook_note).toBe(expected)
     core.resume(token!)
   }
+})
+
+test("a missing hook and no push can coincide on list, while snapshot keeps only the hook note", () => {
+  const { core } = setup()
+  const claim = { handle: "a", harness: "codex", process: processKey, session }
+  const { id } = core.claim(claim).endpoint
+  const live = new Map<string, SessionPresence>()
+  const view = () => core.list({}, live).find((e) => e.id === id)!
+  core.firstToolCall(id)
+  expect(view()).not.toHaveProperty("delivery_note")
+  core.claim(claim, { transient: true })
+  core.disconnect(id)
+  expect(view()).toMatchObject({ hook_note: "no_hook_reported", delivery_note: "no_push" })
+  const seen = core.snapshot({}, live).endpoints.find((e) => e.id === id)!
+  expect(seen.hook_note).toBe("no_hook_reported")
+  expect(seen).not.toHaveProperty("delivery_note")
+  core.event(id, { kind: "stop" }, { transient: true, process: processKey })
+  expect(view()).not.toHaveProperty("hook_note")
+  expect(view().delivery_note).toBe("no_push")
 })
 
 test("only accepted primary transient reports clear the mark, and a new process starts afresh", () => {

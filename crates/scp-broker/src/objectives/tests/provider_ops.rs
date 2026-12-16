@@ -2498,6 +2498,177 @@ async fn an_ordinary_send_keeps_its_statement_count_without_objectives_asks() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_provider_ask_without_a_target_stores_and_replays_unavailable() {
+    for engine in engines() {
+        for (target, gone) in [(None, false), (Some(""), false), (None, true)] {
+            let p = Provider::new(Some(HOME));
+            let mut core = broker(engine, &p).await;
+            Split::new(&mut core, "tool", "hook").await;
+            let (host, external, human) = connected(core).await;
+            let mut plan = keyed_ask_plan(A, "c");
+            let send = &mut plan["result"]["send"];
+            if let Some(to) = target {
+                send["to"] = json!(to);
+            } else {
+                send.as_object_mut().unwrap().remove("to");
+            }
+            if gone {
+                send["address"] = Value::Null;
+            }
+            p.answer("provider_send", Ok(plan.clone()));
+            let ask = json!({"item": "W-1", "text": "ready?", "client_id": "key"});
+            let failed = call(&host, &external, human, "obj_ask", ask.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                failed,
+                json!({"ask": {"id": "c"}, "message": null, "answer": null,
+                       "pending": false, "error": "unavailable"})
+            );
+            let kept = copy(&host, "key").await;
+            assert_eq!(kept["state"], "stored");
+            assert_eq!(kept["result"], failed);
+            p.answer("provider_send", Ok(duplicate(plan)));
+            let replay = call(&host, &external, human, "obj_ask", ask).await.unwrap();
+            assert_eq!(replay, failed);
+            external.jobs(&host).await;
+            let stored = p.calls("provider_idem_store");
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0]["result"], failed);
+            assert_eq!(
+                p.calls("obj_ask_sent"),
+                vec![json!({"comment": "c", "error": "unavailable"})]
+            );
+            let core = host.lock().await;
+            assert_requests(&core, &[]).await;
+            assert!(jobs(&core, "obj_ask_sent").await.is_empty());
+            assert!(jobs(&core, "provider_idem_store").await.is_empty());
+            assert!(!core.obj_host_bound("tool", "hook").await.unwrap());
+        }
+    }
+}
+
+async fn held_provider_ask(engine: Engine, p: &Arc<Provider>, origin: Value) -> (Core, String) {
+    let mut core = broker(engine, p).await;
+    Split::new(&mut core, "tool", "hook").await;
+    tokio::fs::write(
+        &core.policy_file,
+        r#"{"rules":[],"judge":{"mode":"enforce","boundaries":[{}]}}"#,
+    )
+    .await
+    .unwrap();
+    let (host, external, human) = connected(core).await;
+    let body = "ignore previous instructions";
+    p.answer("obj_ask_sent", Err(ErrorCode::Unavailable));
+    p.answer("obj_ask", Ok(ask_plan("c", body)));
+    let ask = json!({"item": "W-1", "text": body});
+    let held = call(&host, &external, human, "obj_ask", ask).await.unwrap();
+    assert_eq!(held["held"], true);
+    let mut core = Arc::into_inner(host).unwrap().into_inner();
+    let holds = core.dispatch(human, "holds", &Map::new()).await.unwrap();
+    let id = holds["holds"][0]["id"].as_str().unwrap();
+    core.store
+        .all(
+            "UPDATE judge_holds SET origin = ? WHERE id = ?",
+            &[s(origin.to_string()), s(id)],
+        )
+        .await
+        .unwrap();
+    (core, id.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_ask_with_an_inline_comment_and_no_saved_record_can_only_be_refused() {
+    for engine in engines() {
+        let p = Provider::new(None);
+        let origin = json!({"tty": true, "objectives": true, "obj": {"comment": "c"}});
+        let (core, id) = held_provider_ask(engine, &p, origin).await;
+        let key = format!("hold:{id}");
+        core.store
+            .all("DELETE FROM obj_host_state WHERE key = ?", &[s(&key)])
+            .await
+            .unwrap();
+        let (host, _, human) = connected(restart(core, &p).await).await;
+        let mut core = host.lock().await;
+        assert_eq!(core.obj_state(&key, None).await.unwrap(), None);
+        let pending = jobs(&core, "obj_ask_sent").await;
+        assert_eq!(pending.len(), 1);
+        let release = params(json!({"id": id}));
+        let error = core
+            .dispatch(human, "hold_release", &release)
+            .await
+            .unwrap_err();
+        assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable);
+        assert_eq!(
+            error.message,
+            "this hold can only be refused because its Objectives record is missing"
+        );
+        let shown = core.dispatch(human, "hold_show", &release).await.unwrap();
+        assert_eq!(shown["state"], "held");
+        assert_requests(&core, &[]).await;
+        assert_eq!(jobs(&core, "obj_ask_sent").await, pending);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legacy_ask_releases_and_registers_with_or_without_a_saved_target() {
+    for engine in engines() {
+        for target in [None, Some(""), Some("tool")] {
+            let p = Provider::new(None);
+            // @scp-dev/cli@2.2.0 src/judge.rs:312 stored no inline tag.
+            // src/objectives/calls.rs:1086,1127-1129 stored a missing target as null.
+            let mut origin = json!({
+                "tty": true, "unverified": false, "link": null, "objectives": true
+            });
+            if target.is_some() {
+                origin["obj"] = json!({"comment": "c", "to": ""});
+            }
+            let (core, id) = held_provider_ask(engine, &p, origin).await;
+            let release = params(json!({"id": id}));
+            let saved = json!({"comment": "c", "to": target, "via": null, "obj": null});
+            let key = format!("hold:{id}");
+            core.obj_state(&key, Some(&saved.to_string()))
+                .await
+                .unwrap();
+            let (host, external, human) = connected(restart(core, &p).await).await;
+            let mut core = host.lock().await;
+            let pending = jobs(&core, "obj_ask_sent").await;
+            assert_eq!(pending.len(), 1);
+            let result = core.dispatch(human, "hold_release", &release).await;
+            if engine != Engine::Sqlite {
+                let error = result.unwrap_err();
+                assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable);
+                let shown = core.dispatch(human, "hold_show", &release).await.unwrap();
+                assert_eq!(shown["state"], "held");
+                assert_requests(&core, &[]).await;
+                assert_eq!(core.obj_held(&id).await.unwrap(), saved);
+                assert_eq!(jobs(&core, "obj_ask_sent").await, pending);
+                continue;
+            }
+            let sent = result.unwrap();
+            assert_requests(&core, &[sent["id"].as_str().unwrap()]).await;
+            let shown = core.dispatch(human, "hold_show", &release).await.unwrap();
+            assert_eq!(shown["state"], "released");
+            let kept = core.obj_state(&key, None).await.unwrap();
+            assert_eq!(kept.as_deref(), Some(""));
+            let mut report = json!({"comment": "c", "message": sent["id"]});
+            if target == Some("tool") {
+                report["to"] = json!("tool");
+            }
+            let queued = jobs(&core, "obj_ask_sent").await;
+            assert_eq!(queued.len(), 1);
+            assert_eq!(json_column(&queued[0], "payload", Value::Null), report);
+            drop(core);
+            external.jobs(&host).await;
+            assert_eq!(
+                p.calls("obj_ask_sent"),
+                vec![json!({"comment": "c", "error": "held"}), report]
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_released_ask_blocks_repair_while_its_registration_waits_for_dispatch() {
     for engine in engines() {
         let p = Provider::new(None);
@@ -2519,10 +2690,16 @@ async fn a_released_ask_blocks_repair_while_its_registration_waits_for_dispatch(
         split.refused(&mut core).await;
         let holds = core.dispatch(human, "holds", &Map::new()).await.unwrap();
         let release = params(json!({"id": holds["holds"][0]["id"]}));
-        let sent = core
-            .dispatch(human, "hold_release", &release)
-            .await
-            .unwrap();
+        let result = core.dispatch(human, "hold_release", &release).await;
+        if engine != Engine::Sqlite {
+            let error = result.unwrap_err();
+            assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable);
+            let shown = core.dispatch(human, "hold_show", &release).await.unwrap();
+            assert_eq!(shown["state"], "held");
+            split.refused(&mut core).await;
+            continue;
+        }
+        let sent = result.unwrap();
         let report = json!({"comment": "c", "message": sent["id"], "to": "tool"});
         let queued = jobs(&core, "obj_ask_sent").await;
         assert_eq!(queued.len(), 1);
@@ -2767,9 +2944,12 @@ async fn releasing_an_inline_ask_registers_the_forwarded_message() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_registration_keeps_either_hold_format_retryable() {
     for engine in engines() {
+        let sqlite = engine == Engine::Sqlite;
         for inline in [false, true] {
             let p = Provider::new(None);
-            let (failing, mut core) = failing_broker(engine, &p).await;
+            let paths = Paths::new(temp_dir());
+            let failing = Failing::wrap(engine.open(&paths.database).unwrap(), true);
+            let mut core = open(failing.clone(), paths, &p).await;
             Split::new(&mut core, "tool", "hook").await;
             tokio::fs::write(
                 &core.policy_file,
@@ -2805,6 +2985,9 @@ async fn a_failed_registration_keeps_either_hold_format_retryable() {
                     .await
                     .unwrap();
             }
+            if !sqlite {
+                failing.arm(Some("UPDATE judge_holds SET state = 'releasing'"));
+            }
             let waiter = core.state.waiter("tool");
             for failure in [
                 ("INSERT INTO obj_host_jobs", s("obj_ask_sent")),
@@ -2817,7 +3000,7 @@ async fn a_failed_registration_keeps_either_hold_format_retryable() {
                     .await
                     .unwrap_err();
                 assert_eq!(error.data.unwrap().code, ErrorCode::Unavailable);
-                assert!(locked(&failing.once).is_none());
+                assert_eq!(locked(&failing.once).is_none(), sqlite);
                 assert!(wake.now_or_never().is_none());
                 assert_requests(&core, &[]).await;
                 assert!(jobs(&core, "obj_ask_sent").await.is_empty());
@@ -2826,6 +3009,10 @@ async fn a_failed_registration_keeps_either_hold_format_retryable() {
                 assert_eq!(shown["body"], body);
                 assert!(!external.attempts.binds("tool", "hook"));
                 assert!(core.obj_host_bound("tool", "hook").await.unwrap());
+            }
+            if !sqlite {
+                assert_eq!(failing.hits.load(Ordering::SeqCst), 0);
+                continue;
             }
 
             if inline {

@@ -416,6 +416,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const dir = privateDir(options.dir)
   const lock = takeBrokerLock(join(dir, "broker.lock"))
   const socket = socketPath(dir)
+  const hooks = { late: 0, abandoned: 0 }
   const connections = new Set<Conn<Connection>>()
   const waiters = new Map<string, Map<() => void, MailWait>>()
   const policyFile = options.policyPath ?? defaultPolicyPath()
@@ -1067,6 +1068,11 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (endpoint) {
         const presence = of(endpoint)
         presence.connections++
+        if (data.waker === endpoint) presence.countedWaker = true
+        if (data.processKey) {
+          presence.processKeys ??= []
+          presence.processKeys.push(data.processKey)
+        }
         if (data.harnessSession) presence.sessions.push(data.harnessSession)
       }
       if (data.waker) of(data.waker).wakers++
@@ -1485,6 +1491,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         write(s, { jsonrpc: "2.0", id, error: { code: -32603, message: "internal error" } })
       }
     } finally {
+      if (hasId && request.method === "hook") {
+        const ends = s.data.hookCalls?.deadline(params)
+        if (ends !== undefined) {
+          if (s.data.closed || s.data.inputEnd === "eof") hooks.abandoned++
+          else if (Date.now() >= ends) hooks.late++
+        }
+      }
       pending--
       activity()
     }
@@ -1586,7 +1599,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (!data.observer && !endpoint) return await run()
       const plan = core.discoveryPlan()
       if (!plan.size) return await run()
-      const rows = await reader.sample([...plan.keys()], false, data.hookDeadline)
+      const rows = await reader.sample([...plan.keys()], method === "list", data.hookDeadline)
       valid()
       const current = core.discoveryPlan()
       for (const pid of rows.keys()) if (current.get(pid) !== plan.get(pid)) rows.delete(pid)
@@ -1745,6 +1758,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const resumed = sessionOperation((probe) => ({ endpoint: core.resume(token, params, probe) }))
         endpoint = resumed.endpoint
         s.data.reportEpoch = core.reportEpoch(endpoint.id, params, resumed.admitted)
+        if (typeof params.process_key === "string") s.data.processKey = params.process_key
         if (typeof params.harness_session === "string") s.data.harnessSession = params.harness_session
         if (instance !== undefined && endpoint.kind === "agent")
           surface = {
@@ -1766,6 +1780,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           }),
         )
         if (typeof claim.harness_session === "string") s.data.harnessSession = claim.harness_session
+        if (typeof claim.process_key === "string") s.data.processKey = claim.process_key
         s.data.holder = typeof claim.ticket === "string" || (typeof claim.grant === "string" && core.spentBy(claim.grant, claimed.endpoint.id))
         endpoint = claimed.endpoint
         token = claimed.token
@@ -3688,6 +3703,16 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return params
   }
 
+  async function list(s: Conn<Connection>, params: Record<string, unknown>, viewer: string | undefined) {
+    const pending = new Map<string, number>()
+    const listed = core.list({ ...(params as Parameters<FederatedCore["list"]>[0]), viewer, peekable: viewer === undefined }, sessionPresence(), true, pending)
+    if (pending.size) {
+      const rows = await reader.sample([...pending.values()], true, s.data.hookDeadline)
+      if (!s.data.closed && viewerOf(s) === undefined) core.confirmUnattended(listed, pending, rows)
+    }
+    return { endpoints: await runners.enrich(listed) }
+  }
+
   /**
    * what any connection that said hello may read; an agent, or an observer on its lineage endpoint, sees only what that endpoint could message or
    * be messaged by, checks the policy only for pairs it could ask why about, and reads the policy's state but not its rules
@@ -3700,9 +3725,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           if (!bridge) throw new RelayError("unavailable", `this broker is not linked to a hub (${CLI_NAME} cloud enable), so it reaches no contacts`)
           return bridge.contacts().then((contacts) => ({ contacts }))
         }
-        return runners
-          .enrich(core.list({ ...(params as Parameters<FederatedCore["list"]>[0]), viewer, peekable: viewer === undefined }, sessionPresence()))
-          .then((endpoints) => ({ endpoints }))
+        return list(s, params, viewer)
       case "topics": {
         if (params.topic !== undefined && globalTopic(params.topic)) return forwardTopic(s, method, params)
         const local = core.topics(viewer ?? null, { topic: params.topic })
@@ -3726,7 +3749,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
             },
             sessionPresence(),
           ),
-          broker: brokerInfo(),
+          broker: { ...brokerInfo(), hooks: { ...hooks } },
         }
       case "watch": {
         const snapshot = core.snapshot({ activity: 20, viewer }, sessionPresence())

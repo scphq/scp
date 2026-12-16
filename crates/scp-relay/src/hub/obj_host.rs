@@ -11,6 +11,7 @@ use scp_objectives::engine::{
 use scp_objectives::types::{
     ObjAgentStatus, ObjCaller, ObjCallerKind, ObjPresence, ObjPrincipalKind, ObjPrincipalView,
 };
+use scp_relay_store::Machine;
 use std::collections::HashSet;
 use std::str::FromStr;
 
@@ -40,6 +41,83 @@ impl Published {
             && let Some(old) = self.order.pop_front()
         {
             self.seen.remove(&old);
+        }
+    }
+}
+
+/// The recipient at acceptance, kept off the wire.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct MailHolder {
+    pub endpoint: String,
+    member: Option<String>,
+    binding: Option<String>,
+    binding_key: Option<String>,
+    unbound: bool,
+}
+
+impl MailHolder {
+    pub async fn read(
+        store: Option<&dyn RelayStore>,
+        account: &str,
+        row: &Endpoint,
+        machines: &[Machine],
+    ) -> Result<Self> {
+        let machine = machines.iter().find(|m| m.name == row.machine);
+        let member = match machine {
+            None => None,
+            Some(m) if fields(row)["auth"] == "account" => match store {
+                Some(store) => store
+                    .claim_member(account, &row.id)
+                    .await?
+                    .filter(|id| id == &m.actor_id),
+                None => None,
+            },
+            Some(m) => Some(m.actor_id.clone()),
+        };
+        Ok(Self::from_binding(&row.id, machine, member))
+    }
+
+    pub fn from_binding(endpoint: &str, machine: Option<&Machine>, member: Option<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            member,
+            binding: machine.and_then(|m| m.binding.clone()),
+            binding_key: machine.map(|m| {
+                let key = json!([m.name, m.token_id, m.actor_id, m.user_id, m.created_at]);
+                crate::hash(&key.to_string())
+            }),
+            unbound: machine.is_none(),
+        }
+    }
+
+    pub fn matches(&self, current: &Self) -> bool {
+        self.endpoint == current.endpoint
+            && scp_relay_store::same_controller(
+                self.member.as_deref(),
+                current.member.as_deref(),
+                self.binding_key.is_some()
+                    && self.binding_key == current.binding_key
+                    && (self.binding.is_none() || self.binding == current.binding),
+            )
+    }
+
+    pub fn can_queue(&self, current: &Self) -> bool {
+        // Mail queued while unbound cannot be handed out. The next bind clears it.
+        self.matches(current)
+            || (self.endpoint == current.endpoint && self.unbound && current.unbound)
+    }
+
+    pub fn guard(&self, row: &Endpoint, changes: &mut HubWrite) {
+        changes.require_endpoints.push((
+            self.endpoint.clone(),
+            row.machine.clone(),
+            row.handle.clone(),
+        ));
+        changes
+            .require_bindings
+            .push((row.machine.clone(), self.binding.clone()));
+        if self.binding.is_none() && !self.unbound {
+            changes.require_machines.push((row.machine.clone(), None));
         }
     }
 }
@@ -358,6 +436,40 @@ impl RelayHost {
                 .any(|m| m.id == actor)
                 .then(|| format!("mb_{actor}"))
         }))
+    }
+
+    async fn mail_holders(
+        &self,
+        recipients: &[String],
+    ) -> std::result::Result<HashMap<String, MailHolder>, RelayError> {
+        let rows = self.rows();
+        let unavailable = || RelayError::new(ErrorCode::Unavailable, "recipient unavailable");
+        let view = self.read_view(|v| (v.directory.clone(), v.objective_machines.is_some()));
+        // A grant already holds the relay writer. Only its snapshot is available.
+        let store =
+            (!view.as_ref().is_some_and(|(_, grant)| *grant)).then_some(self.store.as_ref());
+        let machines;
+        let bindings = match &view {
+            Some((directory, _)) => &directory.machines,
+            None => {
+                machines = self
+                    .store
+                    .machines(&self.account_id)
+                    .await
+                    .map_err(|_| unavailable())?;
+                &machines
+            }
+        };
+        let mut holders = HashMap::new();
+        for id in recipients {
+            if let Some(row) = rows.iter().find(|e| &e.id == id) {
+                let holder = MailHolder::read(store, &self.account_id, row, bindings)
+                    .await
+                    .map_err(|_| unavailable())?;
+                holders.insert(id.clone(), holder);
+            }
+        }
+        Ok(holders)
     }
 
     /// Stages work in the objectives store: inside a change, in its transaction.
@@ -891,8 +1003,13 @@ impl ObjHost for RelayHost {
     }
 
     async fn deliver(&self, delivery: ObjDelivery) -> std::result::Result<(), RelayError> {
-        let payload = json!({"id":validation::new_id("msg_"),"delivery":delivery});
-        self.stage("deliver", &payload).await.inspect_err(|_| {
+        let stage = async {
+            let holders = self.mail_holders(&delivery.to).await?;
+            let payload =
+                json!({"id":validation::new_id("msg_"),"delivery":delivery,"holders":holders});
+            self.stage("deliver", &payload).await
+        };
+        stage.await.inspect_err(|_| {
             self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
         })
     }
@@ -939,9 +1056,15 @@ impl ObjHost for RelayHost {
 
     async fn request(&self, request: ObjRequest) -> std::result::Result<String, RelayError> {
         let queued = self.check_request(&request).await?;
+        let holders = if queued.request.obj.is_some() {
+            self.mail_holders(std::slice::from_ref(&queued.to.id))
+                .await?
+        } else {
+            HashMap::new()
+        };
         self.stage(
             "request",
-            &json!({"id":queued.id,"sender":queued.sender.id,"to":queued.to.id,"request":queued.request}),
+            &json!({"id":queued.id,"sender":queued.sender.id,"to":queued.to.id,"request":queued.request,"holders":holders}),
         )
         .await?;
         Ok(queued.id)

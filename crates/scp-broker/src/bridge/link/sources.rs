@@ -4,7 +4,7 @@ use scp_core::protocol::ErrorCode;
 use serde_json::{Map, Value, json};
 
 use super::{Bridge, in_mirror};
-use crate::core::{Core, SharedCore, now_ms, text};
+use crate::core::{Core, NamedLock, SharedCore, now_ms, text};
 use crate::objectives::chat_source::ChatSource;
 use crate::objectives::chat_sync::HubChat;
 use crate::store::Row;
@@ -15,7 +15,7 @@ pub(super) fn grant_binding(hello: &Value) -> Option<String> {
     let maps = &hello["grant_maps"];
     let binding = maps["binding"].as_str()?;
     let id = binding.strip_prefix("b_")?;
-    (maps["version"] == 1
+    (maps["version"].as_f64() == Some(1.0)
         && id.len() == 32
         && id
             .bytes()
@@ -86,7 +86,7 @@ impl Bridge {
             let mut delay = Duration::from_secs(1);
             loop {
                 let generation = {
-                    let guard = core.lock().await;
+                    let guard = core.named("bridge:source_failure").await;
                     if guard.state.closing
                         || !owner.owns(&guard)
                         || !guard

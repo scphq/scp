@@ -502,7 +502,11 @@ impl Core {
         Ok(Some(if offline { "offline" } else { "running" }))
     }
 
-    fn has_push(row: &Row, declined: bool) -> bool {
+    pub(crate) fn wake_declined(row: &Row, sender: &str) -> bool {
+        text(row, "wake_declined").is_some() && text(row, "declined_from") == Some(sender)
+    }
+
+    pub(crate) fn has_push(row: &Row, declined: bool) -> bool {
         (optional_ms(row, "wakers") > 0 && wake_of(row).is_some())
             || (!declined
                 && (text(row, "hibernate").is_some()
@@ -510,7 +514,7 @@ impl Core {
                         && text(row, "harness_session").is_some_and(|s| !s.is_empty()))))
     }
 
-    fn mid_turn(row: &Row, now: i64) -> bool {
+    pub(crate) fn mid_turn(row: &Row, now: i64) -> bool {
         integer(row, "hook_seen").is_some()
             && integer(row, "hook_turn")
                 .is_some_and(|at| at >= now - LIMITS.hook_idle_s as i64 * 1000)
@@ -539,7 +543,7 @@ impl Core {
                             .iter()
                             .any(|r| integer(r, "seq") == Some(seq))
                     } else {
-                        self.stop_shows(row, seq, now).await?
+                        self.stop_shows(row, Some(seq), now).await?
                     }
                 }
             };
@@ -1100,7 +1104,7 @@ impl Core {
                 let queued = state == "offline" || hibernated;
                 let offline = state == "offline"
                     && now - optional_ms(recipient, "last_seen").max(optional_ms(recipient, "hook_seen")) >= ASK_ENDED_GRACE_MS;
-                let declined = text(recipient, "wake_declined").is_some() && text(recipient, "declined_from") == Some(from);
+                let declined = Self::wake_declined(recipient, from);
                 let reach = self.reach(&sender, recipient, state, offline, declined, now).await?;
                 let woken = reach == Some("running") && text(recipient, "status_state") == Some("done");
                 let needs_hook = reach == Some("running") && !woken && !Self::has_push(recipient, declined);
@@ -1752,7 +1756,7 @@ impl Core {
                 _ = tokio::time::sleep_until(until) => {},
             }
             guard = shared.clone().lock_owned().await;
-            crate::core::took(method);
+            guard.state.holder.took(method);
             if guard.state.closing {
                 return Err(RpcError::new(ErrorCode::Unauthorized, BROKER_STOPPING));
             }

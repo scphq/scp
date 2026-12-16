@@ -15,7 +15,7 @@ use scp_core::protocol::ErrorCode;
 use serde_json::{Map, Value, json};
 use tokio::sync::Notify;
 
-use crate::core::{Core, SharedCore};
+use crate::core::{Core, NamedLock, SharedCore};
 use crate::proto::RpcError;
 use crate::state::{ConnectionId, Mode};
 
@@ -75,7 +75,7 @@ impl HubJob {
                 kick,
             } => {
                 result["mirrored"] = json!(bridge.push_mirror(batch).await);
-                let core = core.lock().await;
+                let core = core.named("bridge:mirror").await;
                 for id in &kick {
                     core.wakers.kick(id);
                 }
@@ -93,7 +93,7 @@ impl HubJob {
                     Ok(json!({"topics": topics}))
                 }
                 (Ok(answer), TopicAnswer::Published { from, params }) => {
-                    core.lock()
+                    core.named("bridge:publish")
                         .await
                         .record_publish(&from, &params, &answer)
                         .await?;
@@ -119,7 +119,7 @@ async fn topic_call(
 ) -> Result<Value, RpcError> {
     bridge.outbox_flushed().await?;
     if let TopicAnswer::Published { from, .. } = then {
-        request["hop_floor"] = json!(core.lock().await.causal_hop(from).await?);
+        request["hop_floor"] = json!(core.named("bridge:topic").await.causal_hop(from).await?);
     }
     bridge.topic_forward(request).await
 }
@@ -292,7 +292,7 @@ impl Core {
 
     /// links the bridge again with the credential on disk; a configuration this broker cannot take without a restart stops it
     pub fn bridge_relink(&mut self) -> Value {
-        let config = daemon_bridge(&self.federation.env, |line| eprintln!("{line}"));
+        let config = daemon_bridge(&self.federation.env, crate::core::log);
         let bridge = self.federation.bridge.clone();
         match (config, bridge) {
             (None, None) => json!({"enabled": false}),

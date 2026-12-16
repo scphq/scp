@@ -52,7 +52,7 @@ fn expected_schema(mut rows: Vec<Value>) -> Value {
         ),
         (
             "judge_holds",
-            "CREATE TABLE judge_holds (id TEXT PRIMARY KEY, from_ep TEXT NOT NULL, params TEXT NOT NULL, origin TEXT NOT NULL, verdict TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, by TEXT, resolved_at INTEGER)",
+            "CREATE TABLE judge_holds (id TEXT PRIMARY KEY, from_ep TEXT NOT NULL, params TEXT NOT NULL, origin TEXT NOT NULL, verdict TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL, by TEXT, resolved_at INTEGER, claim TEXT)",
         ),
         (
             "judge_sent",
@@ -72,7 +72,32 @@ fn expected_schema(mut rows: Vec<Value>) -> Value {
             row["sql"] = json!(format!("{}{added})", &sql[..sql.len() - 1]));
         }
     }
-    rows.push(json!({"type":"index","name":"endpoints_remote","tbl_name":"endpoints","sql":"CREATE UNIQUE INDEX endpoints_remote ON endpoints (remote) WHERE remote IS NOT NULL"}));
+    for (name, sql) in [
+        (
+            "endpoints_remote",
+            "CREATE UNIQUE INDEX endpoints_remote ON endpoints (remote) WHERE remote IS NOT NULL",
+        ),
+        (
+            "endpoints_mirror",
+            "CREATE INDEX endpoints_mirror ON endpoints (
+          CASE WHEN kind != 'agent' OR COALESCE(connections,0) > 0 OR COALESCE(wakers,0) > 0
+               THEN 9223372036854775807
+               ELSE MAX(created_at, COALESCE(last_seen,0), COALESCE(hook_seen,0), COALESCE(last_received_at,0), COALESCE(mail_at,0)) END,
+          created_at, id
+        ) WHERE remote IS NULL AND kind != 'system' AND substr(handle,1,5) != 'gone:' AND substr(handle,1,6) != '_gone_'",
+        ),
+    ] {
+        rows.push(json!({"type":"index","name":name,"tbl_name":"endpoints","sql":sql}));
+    }
+    for (name, columns) in [
+        ("judge_holds_sender", "from_ep, state"),
+        ("judge_holds_state", "state, created_at"),
+    ] {
+        rows.push(json!({
+            "type": "index", "name": name, "tbl_name": "judge_holds",
+            "sql": format!("CREATE INDEX {name} ON judge_holds({columns})")
+        }));
+    }
     rows.sort_by(|a, b| {
         a["type"]
             .as_str()
@@ -190,6 +215,7 @@ fn flat_sql(sql: &Value) -> Value {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+        .replace(", ", ",")
         .replace(" (", "(")
         .replace("( ", "(")
         .replace(" )", ")");
@@ -241,6 +267,42 @@ async fn fresh_schema_matches_reference_with_judge_tables() {
             {"handle": "_human", "kind": "human", "harness": "human", "labels": "{}", "created_at": NOW}
         ])
     );
+    temp.close().await;
+}
+
+#[tokio::test]
+async fn upgrading_an_interrupted_release_does_not_invent_a_claim() {
+    let temp = TempStore::new().await;
+    let store = temp.store.as_ref();
+    store
+        .all(
+            "CREATE TABLE judge_holds (id TEXT PRIMARY KEY, from_ep TEXT NOT NULL,
+             params TEXT NOT NULL, origin TEXT NOT NULL, verdict TEXT NOT NULL,
+             created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, state TEXT NOT NULL,
+             by TEXT, resolved_at INTEGER)",
+            &[],
+        )
+        .await
+        .expect("old schema");
+    store
+        .all(
+            "INSERT INTO judge_holds VALUES ('h', 'ep', '{}', '{}', '{}', 1, 2,
+             'releasing', NULL, NULL)",
+            &[],
+        )
+        .await
+        .expect("old hold");
+    for now in [NOW, NOW + 1] {
+        migrate(store, now).await.expect("upgrade");
+        let rows = store
+            .all("SELECT id, state, claim FROM judge_holds", &[])
+            .await
+            .expect("hold");
+        assert_eq!(
+            json_rows(rows),
+            json!([{"id":"h", "state":"releasing", "claim":null}])
+        );
+    }
     temp.close().await;
 }
 
@@ -503,6 +565,45 @@ async fn bridge_grants_upgrade_preserves_objectives_and_leaves_existing_grants_u
                 .unwrap()
                 .is_empty()
         );
+    }
+    temp.close().await;
+}
+
+#[tokio::test]
+async fn reopening_an_existing_store_adds_the_mirror_index_once() {
+    let temp = TempStore::new().await;
+    let previous = SqliteStore::open(&temp.dir.join("relay.db")).unwrap();
+    migrate(&previous, NOW).await.unwrap();
+    previous
+        .all("DROP INDEX IF EXISTS endpoints_mirror", &[])
+        .await
+        .unwrap();
+    previous
+        .all(
+            "INSERT INTO endpoints (id, handle, kind, created_at) VALUES ('old', 'old', 'agent', 1)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let rows = "SELECT * FROM endpoints ORDER BY id";
+    let before = previous.all(rows, &[]).await.unwrap();
+    previous.close().await.unwrap();
+
+    let store = temp.store.as_ref();
+    let mut version = None;
+    for now in [NOW + 1, NOW + 2] {
+        migrate(store, now).await.unwrap();
+        let native = json_rows(store.all(MASTER, &[]).await.unwrap());
+        let expected = expected_fresh_schema(&temp, &native).await;
+        assert_eq!(engine_schema(native), engine_schema(expected));
+        assert_eq!(store.all(rows, &[]).await.unwrap(), before);
+        if support::engine() == Engine::Sqlite {
+            let current = store.all("PRAGMA schema_version", &[]).await.unwrap();
+            if let Some(first) = &version {
+                assert_eq!(first, &current);
+            }
+            version = Some(current);
+        }
     }
     temp.close().await;
 }

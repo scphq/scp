@@ -13,7 +13,7 @@ import {
   type TopicView,
   type PeekSeen,
 } from "./protocol"
-import { clock, PREAMBLE, presenceText, reachLines, wrapMessage } from "./render"
+import { clock, deliveryNoteText, PREAMBLE, presenceText, reachLines, wrapMessage } from "./render"
 type Json = Record<string, unknown>
 export type ToolResult = {
   content: { type: "text"; text: string }[]
@@ -568,8 +568,14 @@ export function delivered(messages: Envelope[]): string {
   return [PREAMBLE, ...messages.map((message) => `${shown(message)}${wrapMessage(message)}`)].join("\n\n")
 }
 
+export const MISSING_HOOK = `no ${CLI_NAME} hook reported`
+
 export function hookNoteText(e: Pick<EndpointView, "hook_note">): string {
-  return e.hook_note === "no_hook_reported" ? `no ${CLI_NAME} hook reported` : ""
+  return e.hook_note === "no_hook_reported" ? MISSING_HOOK : ""
+}
+
+export function listNotes(e: Pick<EndpointView, "hook_note" | "delivery_note">): [hook: string, delivery: string] {
+  return [hookNoteText(e), deliveryNoteText(e.delivery_note)]
 }
 
 export function listLine(e: EndpointView, me?: EndpointView | null, home?: string): string {
@@ -586,7 +592,7 @@ export function listLine(e: EndpointView, me?: EndpointView | null, home?: strin
     e.runner?.attach ? `attach: ${e.runner.attach}` : "",
     e.peekable ? "peekable" : "",
     e.historic ? "historic" : "",
-    hookNoteText(e),
+    ...listNotes(e),
   ]
     .filter(Boolean)
     .join("  ")

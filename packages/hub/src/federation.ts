@@ -458,6 +458,55 @@ export class FederatedCore extends RelayCore {
     return this.memberRole("mb_0") === "owner" ? "mb_0" : null
   }
 
+  objectiveHolder(endpoint: string) {
+    const machine = this.machineOf(endpoint)
+    const row = machine
+      ? one<{ token_id: string; actor_id: string | null; user_id: string | null; created_at: number; grant_binding: string | null }>(
+          this.sql,
+          "SELECT token_id, actor_id, user_id, created_at, grant_binding FROM machines WHERE name = ?",
+          machine,
+        )
+      : null
+    const bindingKey = row ? this.hash(JSON.stringify([machine, row.token_id, row.actor_id, row.user_id, row.created_at])) : null
+    return { endpoint, member: this.objController(endpoint), binding: row?.grant_binding ?? null, bindingKey }
+  }
+
+  /** An untagged hold has the sender's address spelling, which can be a bare handle. */
+  checkLegacyHold(address: unknown, machine: string | null, heldAt: number): boolean {
+    const row = this.within(machine, () => this.resolve(address, true))
+    return this.checkObjectiveHolder(this.address(row), undefined, row.id, heldAt)
+  }
+
+  /** A held address must still name the same endpoint and controller. */
+  checkObjectiveHolder(address: unknown, prior: ReturnType<FederatedCore["objectiveHolder"]> | undefined, target?: string, heldAt?: number): boolean {
+    const endpoint = prior?.endpoint ?? target ?? this.resolve(address).id
+    if (this.objEndpointLive(endpoint) && this.addressOf(endpoint) === address) {
+      if (prior) {
+        const current = this.objectiveHolder(endpoint)
+        const sameBinding = !!prior.bindingKey && prior.bindingKey === current.bindingKey && (prior.binding === null || prior.binding === current.binding)
+        if (prior.member && current.member ? prior.member === current.member : sameBinding) return true
+      } else if (heldAt !== undefined && this.legacyObjectiveHolder(endpoint, heldAt)) return true
+    }
+    this.audit("objectives_mail_dropped", endpoint, null, { deliveries: 1, reason: "carry" })
+    return false
+  }
+
+  private legacyObjectiveHolder(endpoint: string, heldAt: number): boolean {
+    const row = this.byId(endpoint) as FederatedRow | undefined
+    if (!row || !Number.isSafeInteger(heldAt) || !Number.isSafeInteger(row.created_at) || row.created_at > heldAt) return false
+    const machine = row.remote ? machinePart(row.remote) : null
+    const changes = this.sql.all<{ at: number }>(
+      `SELECT value AS at FROM hub_state WHERE key = ?
+       UNION ALL SELECT created_at FROM machines WHERE name = ?
+       UNION ALL SELECT at FROM machine_tombstones WHERE name = ? AND NOT EXISTS (SELECT 1 FROM machines WHERE name = ?)`,
+      `obj_holder:${endpoint}`,
+      machine,
+      machine,
+      machine,
+    )
+    return changes.every(({ at }) => Number.isSafeInteger(at) && at <= heldAt)
+  }
+
   protected override objController(id: string): string | null {
     if (!this.objHub) return super.objController(id)
     if (id.startsWith("mb_")) return this.memberRow(id) ? id : null
@@ -596,29 +645,26 @@ export class FederatedCore extends RelayCore {
     for (const machine of machines)
       if (this.objBinder(machine))
         this.sql.all("UPDATE endpoints SET obj_controller = NULL WHERE auth = 'account+bridge' AND remote >= ? AND remote < ?", ...prefixRange(`${machine}/`))
-    this.dropObjectiveMail(ids)
+    this.dropObjectiveMail(ids, "reclaim")
     this.changed(ids, before)
   }
 
-  private dropObjectiveMail(ids: string[], adopting?: string): void {
+  private dropObjectiveMail(ids: string[], reason: "reclaim" | "member_ended" | "adoption", machine?: string): void {
     if (!ids.length) return
-    const drop = `DELETE FROM deliveries WHERE endpoint IN (SELECT value FROM json_each(?))
-      AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL)`
-    if (!adopting) {
-      this.sql.all(drop, JSON.stringify(ids))
-      return
-    }
-    // A released claim still records its controller even though its token is gone.
+    // Binding changes already cleared the queue. An unchanged binding covers a missing claim member.
+    const member = machine ? this.binder(machine) : null
+    if (machine && !member && this.objBinder(machine)) return
+    const changed = `SELECT id FROM endpoints WHERE id IN (SELECT value FROM json_each(?)) AND (? IS NULL OR obj_controller <> ?)`
+    const args = [JSON.stringify(ids), member, member] as const
+    // A held send may be the only mail for an endpoint.
+    this.sql.all(`INSERT OR REPLACE INTO hub_state (key, value) SELECT 'obj_holder:' || id, ? FROM (${changed})`, this.now(), ...args)
     const dropped = this.sql.all<{ endpoint: string }>(
-      `${drop} AND NOT EXISTS (
-        SELECT 1 FROM endpoints WHERE id = deliveries.endpoint AND auth = 'account' AND obj_controller = ?
-      ) RETURNING endpoint`,
-      JSON.stringify(ids),
-      this.binder(adopting),
+      `DELETE FROM deliveries WHERE endpoint IN (${changed}) AND message_id IN (SELECT id FROM messages WHERE obj IS NOT NULL) RETURNING endpoint`,
+      ...args,
     )
     const counts = new Map<string, number>()
     for (const { endpoint } of dropped) counts.set(endpoint, (counts.get(endpoint) ?? 0) + 1)
-    for (const [endpoint, deliveries] of counts) this.audit("objectives_mail_dropped", endpoint, null, { deliveries, reason: "adoption" })
+    for (const [endpoint, deliveries] of counts) this.audit("objectives_mail_dropped", endpoint, null, { deliveries, reason })
   }
 
   private changeMembers(updates: MemberRow[]): void {
@@ -649,7 +695,7 @@ export class FederatedCore extends RelayCore {
     if (ended.size) {
       // Expose the gap even if the same member has already rejoined.
       this.sql.all("UPDATE obj_member_names SET role = ? WHERE id IN (SELECT value FROM json_each(?))", MEMBER_ENDED, JSON.stringify([...ended]))
-      this.dropObjectiveMail(lost)
+      this.dropObjectiveMail(lost, "member_ended")
       this.objIdentityChanged(ids)
     }
     for (let i = 0; i < updates.length; i += 512)
@@ -1622,7 +1668,8 @@ export class FederatedCore extends RelayCore {
             return row && auth && row.auth !== auth && row.token_hash === null && row.kind === "agent" ? [row.id] : []
           })
           previous = this.changing(ids)
-          this.dropObjectiveMail(ids, auth === "account+bridge" ? machine : undefined)
+          if (auth === "account+bridge") this.dropObjectiveMail(ids, "adoption", machine)
+          else this.dropObjectiveMail(ids, "reclaim")
           if (affected.size) previous.push(...this.objDescendants([...affected]))
         }
         for (const { row } of moves) this.sql.all(`UPDATE endpoints SET remote = NULL WHERE id = ?`, row.id)
@@ -1892,7 +1939,7 @@ export class FederatedCore extends RelayCore {
         const owner = this.binder(machine)
         if (!created && !joined) {
           this.invalidateRoots([row.id])
-          this.dropObjectiveMail([row.id])
+          this.dropObjectiveMail([row.id], "reclaim", machine)
         }
         this.sql.all(
           "UPDATE endpoints SET obj_controller = ?, depth = CASE WHEN ? THEN 0 ELSE depth END WHERE id = ?",
@@ -2112,7 +2159,7 @@ export class FederatedCore extends RelayCore {
             .map((r) => r.id)
         : []
       const prior = this.changing(ids)
-      this.dropObjectiveMail(ids, machine)
+      this.dropObjectiveMail(ids, "adoption", machine)
       const rows = this.sql.all<{ id: string }>(
         `UPDATE endpoints SET token_hash = NULL, depth = CASE WHEN parent_ep IS NULL THEN COALESCE(depth, 0) ELSE depth END
          WHERE remote >= ? AND remote < ? AND token_hash IS NOT NULL AND connections = 0 ${endpoint ? "AND id = ?" : ""} RETURNING id`,
