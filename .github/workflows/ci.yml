@@ -296,7 +296,7 @@ jobs:
           # A PR that adds or removes native provider cases must update
           # the pinned counts for the affected files and engines.
           PROVIDER_CASES = {
-              "provider-host.test.ts": {"rust": 19, "rust-turso": 19},
+              "provider-host.test.ts": {"rust": 21, "rust-turso": 21},
               "provider-broker.test.ts": {"rust": 1, "rust-turso": 1},
           }
           provider_cases = ET.parse(sys.argv[2]).findall(".//testcase")

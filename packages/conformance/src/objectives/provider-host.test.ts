@@ -395,7 +395,7 @@ async function tsOperationsWithDb() {
 for (const engine of providerOpsEngines) {
   for (const to of [undefined, ""]) {
     for (const key of [undefined, "missing-target"])
-      test(`a provider ask with a ${to === undefined ? "missing" : "blank"} target fails [${engine}, ${key ? "legacy keyed" : "unkeyed"}]`, async () => {
+      test(`a provider ask with a ${to === undefined ? "missing" : "blank"} target fails [${engine}, ${key ? "legacy-keyed" : "unkeyed"}]`, async () => {
         const { provider, human, one, lead } = await operations(engine, false);
         const reports: unknown[] = [];
         let ask: unknown;
