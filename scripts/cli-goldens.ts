@@ -294,14 +294,14 @@ function fleetGoldens(): string {
     });
     const unreported = agent("local/a", { hook_note: "no_hook_reported" }) as EndpointView;
     const row: EndpointView = { ...unreported, delivery_note: "no_push" };
-    const snapshot: Pick<Snapshot, "endpoints" | "activity"> = { endpoints: [unreported], activity: [] };
+    const snapshot: Snapshot = { endpoints: [unreported], activity: [], broker: { hooks: { late: 3, abandoned: 1 } } as Snapshot["broker"] };
     const remedies = deliveryLines([row]);
     const notes = {
       row,
       snapshot,
       endpoints: [...printed(() => printEndpoints([row], null, "laptop")).lines, ...remedies],
       tree: [...printed(() => printTree([row], null)).lines, ...remedies],
-      status: [...printed(() => printSummary(snapshot as Snapshot, null, false, CODEX_ACTION)).lines, ...deliveryLines([row], snapshot.endpoints)],
+      status: [...printed(() => printSummary(snapshot, null, false, CODEX_ACTION)).lines, ...deliveryLines([row], snapshot.endpoints)],
       relay_list: listLine(row),
     };
     const events = [

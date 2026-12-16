@@ -1658,7 +1658,13 @@
           "hook_note": "no_hook_reported"
         }
       ],
-      "activity": []
+      "activity": [],
+      "broker": {
+        "hooks": {
+          "late": 3,
+          "abandoned": 1
+        }
+      }
     },
     "endpoints": [
       "ADDRESS      TITLE  PRESENCE                         WAKE  STATUS  LABELS  CWD",
@@ -1673,6 +1679,7 @@
       "  local/a: no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
     ],
     "status": [
+      "hooks: 3 answered late, 1 abandoned since start",
       "",
       "agents: 1 online, 0 idle, 0 offline",
       "  codex: 1 no status",
