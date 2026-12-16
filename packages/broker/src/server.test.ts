@@ -2305,6 +2305,40 @@ test("pipelined hello, event and status use the confirmed local binding", async 
   expect(sample).not.toHaveBeenCalled()
 })
 
+test("a terminal list query preserves pending process order when the sample deadline cuts the batch short", async () => {
+  let now = Date.now()
+  const { broker } = await setup({ now: () => now })
+  const { ProcessReader } = await import("./process-key")
+  const terminal = await RelayClient.connect(broker.socket)
+  cleanups.push(() => terminal.close())
+  await terminal.hello({ human: true, tty: true })
+  const key = (pid: number) => (process.platform === "linux" ? `pid:${pid}:b0000000000000000000000001-10` : `pid:${pid}:u1704067200`)
+  broker.core.joinSession({ handle: "background", harness: "claude-code", process: key(42) })
+  broker.core.joinSession({ handle: "target", harness: "claude-code", process: key(43) })
+  now += 3_600_001
+  await terminal.request("send", { to: ["background", "target"], body: "check" })
+
+  const sample = spyOn(ProcessReader.prototype, "sample").mockImplementation(async (pids) => {
+    const pid = pids[0]!
+    return new Map([[pid, { pid, key: key(pid), seconds: 1704067200 }]])
+  })
+  cleanups.push(() => {
+    sample.mockRestore()
+  })
+  type List = { endpoints: { address: string; delivery_note?: string }[] }
+  const plain = await terminal.request<List>("list", { kind: "agent" })
+  const queried = await terminal.request<List>("list", { kind: "agent", query: "target" })
+  expect(plain.endpoints.map((row) => row.address)).toEqual(["local/background", "local/target"])
+  expect(queried.endpoints.map((row) => row.address)).toEqual(["local/target"])
+  expect(plain.endpoints[0]!.delivery_note).toBe("unattended")
+  expect(plain.endpoints[1]!.delivery_note).toBeUndefined()
+  expect(queried.endpoints[0]!.delivery_note).toBe(plain.endpoints[1]!.delivery_note)
+  expect(sample.mock.calls.map(([pids, fresh]) => [pids, fresh])).toEqual([
+    [[42, 43], true],
+    [[42, 43], true],
+  ])
+})
+
 test("macOS shares a pending and cached observation across different caller spellings", async () => {
   const { broker } = await setup()
   const { ProcessReader } = await import("./process-key")
