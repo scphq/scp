@@ -1014,7 +1014,7 @@ function subagentOf(payload: Json): { id: string; type?: string } | undefined {
 export function subagentIntro(address: string): string {
   const handle = address.replace(/^(?:local|me)\//, "")
   const cap = LIMITS.waitMaxS
-  return `${CLI_NAME}: you are a subagent with your own relay address ${address}; messages to it reach you after your tool calls. Your shell is your parent session's: pass --as ${handle} to every ${CLI_NAME} command (${CLI_NAME} --as ${handle} inbox), or it acts as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait here, run ${CLI_NAME} --as ${handle} inbox --wait ${cap} (max ${cap} seconds per call). If it returns empty and you still need to wait, run it again.`
+  return `${CLI_NAME}: you are a subagent with your own relay address ${address}; messages to it reach you after your tool calls. Your shell and the relay MCP tools are your parent session's: pass --as ${handle} to every ${CLI_NAME} command and read your own mail with ${CLI_NAME} --as ${handle} inbox, or they act as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait here, run ${CLI_NAME} --as ${handle} inbox --wait ${cap} (max ${cap} seconds per call). If it returns empty and you still need to wait, run it again.`
 }
 
 /** Claims a child endpoint for tool (and Codex prompt) events and resumes it when needed; a stop or session end only marks an existing child done. */

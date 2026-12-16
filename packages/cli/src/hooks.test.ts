@@ -77,6 +77,13 @@ test("other harness markers take precedence over an inherited Kimi session", () 
   }
 })
 
+test("the subagent intro explains whose mail the relay tools read and how to read your own", () => {
+  expect(subagentIntro("local/x-1")).not.toContain("Your shell is your parent session's")
+  expect(subagentIntro("local/x-1")).toContain(
+    "Your shell and the relay MCP tools are your parent session's: pass --as x-1 to every swarm command and read your own mail with swarm --as x-1 inbox, or they act as your parent.",
+  )
+})
+
 test("the subagent intro gives the inbox wait cap and when to repeat the command", () => {
   expect(subagentIntro("local/x-1")).toContain(
     `swarm --as x-1 inbox --wait ${LIMITS.waitMaxS} (max ${LIMITS.waitMaxS} seconds per call). If it returns empty and you still need to wait, run it again.`,
