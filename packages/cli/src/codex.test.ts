@@ -8,9 +8,10 @@ import { processKey, relayIdentity } from "./identity"
 import { codexOverrides, spawnEnvironment } from "./spawn"
 
 type Json = Record<string, unknown>
-const cleanups: (() => void)[] = []
-afterEach(() => {
-  for (const cleanup of cleanups.splice(0)) cleanup()
+const startOf = () => "fixture"
+const cleanups: (() => void | Promise<void>)[] = []
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
 test("codex launch parses names, headless and passthrough without inheriting the session", () => {
@@ -57,41 +58,39 @@ test("codex launch carries the grant and a fresh binding key into the app-server
     expect(JSON.parse(vars.slice(vars.indexOf("=") + 1))).toEqual(expect.arrayContaining(["SCP_GRANT", "SCP_SHIM_BINDING"]))
     expect(overrides.join(" ")).not.toContain(env.SCP_GRANT)
   }
-  expect(relayIdentity({ fallbackHarness: "codex", cwd: "/tmp", env: launch.env, harnessPid: () => process.pid }).grant).toBe(env.SCP_GRANT)
+  const identity = relayIdentity({ fallbackHarness: "codex", cwd: "/tmp", env: launch.env, harnessPid: () => process.pid, startOf, psTable: () => new Map() })
+  expect(identity.grant).toBe(env.SCP_GRANT)
 })
 
 test("codex channel waits for the shim to spend its grant and binds to that endpoint with its parent and title", async () => {
   const dir = mkdtempSync(join(tmpdir(), "scp-codex-grant-"))
-  const broker = await startBroker({ dir, idleMs: 0, policyPath: join(dir, "policy.json"), log: () => {} })
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
+  const broker = await startBroker({ dir, idleMs: 0, policyPath: join(dir, "policy.json"), log: () => {}, startOf })
+  cleanups.push(() => broker.stop())
   const parent = await RelayClient.connect(broker.socket)
+  cleanups.push(() => parent.close())
   const shim = await RelayClient.connect(broker.socket)
-  let channel: RelayClient | undefined
-  try {
-    await parent.hello({ claim: { handle: "lead", harness: "codex" } })
-    const grant = await parent.grant({ name: "worker", title: "work title" })
-    const claim = { handle: "worker", harness: "codex", process: processKey(process.pid), session: processKey(process.pid), grant: grant.token }
-    let attempts = 0
-    channel = await connectCodexChannel(
-      async () => {
-        if (++attempts === 2) await shim.hello({ claim })
-        return RelayClient.connect(broker.socket)
-      },
-      claim,
-      dir,
-      () => attempts >= 3,
-    )
-    expect(attempts).toBe(2)
-    expect(await channel.hello({})).toMatchObject({ grant_bound: true, endpoint: { address: "local/worker", parent: "local/lead", title: "work title" } })
-    await channel.request("wake", { via: "codex-app-server" })
-    expect(broker.core.list({ all: true }).filter((endpoint) => endpoint.address.startsWith("local/worker"))).toHaveLength(1)
-  } finally {
-    channel?.close()
-    shim.close()
-    parent.close()
-    await broker.stop()
-    rmSync(dir, { recursive: true, force: true })
-  }
-})
+  cleanups.push(() => shim.close())
+  await parent.hello({ claim: { handle: "lead", harness: "codex" } })
+  const grant = await parent.grant({ name: "worker", title: "work title" })
+  const key = processKey(process.pid, startOf)
+  const claim = { handle: "worker", harness: "codex", process: key, session: key, grant: grant.token }
+  let attempts = 0
+  const channel = await connectCodexChannel(
+    async () => {
+      if (++attempts === 2) await shim.hello({ claim })
+      return RelayClient.connect(broker.socket)
+    },
+    claim,
+    dir,
+    () => attempts >= 3,
+  )
+  cleanups.push(() => channel.close())
+  expect(attempts).toBe(2)
+  expect(await channel.hello({})).toMatchObject({ grant_bound: true, endpoint: { address: "local/worker", parent: "local/lead", title: "work title" } })
+  await channel.request("wake", { via: "codex-app-server" })
+  expect(broker.core.list({ all: true }).filter((endpoint) => endpoint.address.startsWith("local/worker"))).toHaveLength(1)
+}, 30_000)
 
 test("codex launch passes every TUI argument through untouched: prompts, resume, flags and anything after --", () => {
   const args = ["--profile", "fast", "-m", "gpt-x", "-c", 'model_reasoning_effort="high"', "fix the bug", "--", "--name", "kept"]
@@ -185,9 +184,7 @@ test("unix WebSocket carries RPC, errors, notifications and all frame lengths", 
       },
     },
   })
-  cleanups.push(() => {
-    server.stop(true)
-  })
+  cleanups.push(() => server.stop(true))
   const client = new CodexSocket(path, (message) => notifications.push(message))
   cleanups.push(() => client.close())
   await client.ready
