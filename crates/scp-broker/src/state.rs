@@ -151,6 +151,7 @@ pub struct State {
     pub(crate) frozen_sessions: Option<SurfaceSessions>,
     pub(crate) frozen_waits: HashMap<String, Vec<WaitingCall>>,
     pub presence: HashMap<String, usize>,
+    pub(crate) human_id: String,
     pub addresses: Addresses,
     pub waiters: HashMap<String, Waiters>,
     ask_recipients: Vec<tokio::sync::watch::Sender<Vec<String>>>,

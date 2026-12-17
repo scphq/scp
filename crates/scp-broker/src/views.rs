@@ -19,11 +19,7 @@ pub fn address(row: &Row) -> String {
     if let Some(remote) = text(row, "remote") {
         return crate::bridge::remote_address(remote);
     }
-    match text(row, "kind") {
-        Some("human") => "local/".into(),
-        Some("system") => "local/relay".into(),
-        _ => format!("local/{}", text(row, "handle").unwrap_or("")),
-    }
+    scp_core::address::render("local", text(row, "handle").unwrap_or(""))
 }
 
 pub fn presence(row: &Row, now: i64) -> &'static str {
@@ -1444,6 +1440,68 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_addresses_follow_handles() {
+        for (kind, handle, expected) in [
+            ("human", "_human", "local/"),
+            ("system", "_relay", "local/relay"),
+            ("agent", "worker", "local/worker"),
+            ("human", "_gone_ep_old", "local/_gone_ep_old"),
+        ] {
+            let row = Row::from([
+                ("kind".into(), opt(Some(kind))),
+                ("handle".into(), opt(Some(handle))),
+            ]);
+            assert_eq!(address(&row), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn human_viewers_ignore_retired_mirrors_and_rendered_addresses() -> Result<(), RpcError> {
+        use crate::endpoints::tests::fixture;
+        use crate::state::Mode;
+        use crate::store::Engine;
+
+        let mut core = fixture().await?;
+        let human = core.human_id().await?.expect("local human");
+        let views = json!([{"address":"local/","kind":"human","presence":"online"}]);
+        let mut retired = Vec::new();
+        for i in 0..8 {
+            let machine = format!("old{i}");
+            Box::pin(core.mirror(&machine, &views, true)).await?;
+            retired.push(core.remote_endpoint(&machine, "").await?);
+            assert_eq!(Box::pin(core.drop_machine(&machine)).await?, 1);
+        }
+        let paths = core.paths.clone();
+        let dir = paths.dir.clone();
+        drop(core);
+        let mut core = Core::new(
+            Engine::Sqlite.open(&paths.database)?,
+            Default::default(),
+            paths,
+            dir.join("policy.json"),
+        )
+        .await?;
+        assert_eq!(core.state.addresses[&human], "local/");
+        for id in retired {
+            assert_eq!(core.state.addresses[&id], format!("local/_gone_{id}"));
+        }
+        core.state.addresses.remove(&human);
+        let script = core.state.connect();
+        core.state
+            .bind(script, Some(human.clone()), Mode::Human { tty: false });
+        let observer = core.state.connect();
+        core.state.bind(observer, None, Mode::Observer);
+        for conn in [script, observer] {
+            assert_eq!(core.viewer_of(conn).as_deref(), Some(human.as_str()));
+            let reader = core.replica(conn).await?.expect("reader");
+            assert_eq!(reader.viewer_of(conn).as_deref(), Some(human.as_str()));
+        }
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn only_hook_waits_require_the_holder_and_stops_need_workers() -> Result<(), RpcError> {

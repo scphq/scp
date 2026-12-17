@@ -590,11 +590,7 @@ fn change(list: String, dir: Value) -> Value {
 }
 
 fn address(row: &Row) -> StoreResult<String> {
-    Ok(match text(row, "kind")? {
-        "human" => "local/".to_owned(),
-        "system" => "local/relay".to_owned(),
-        _ => format!("local/{}", text(row, "handle")?),
-    })
+    Ok(scp_core::address::render("local", text(row, "handle")?))
 }
 
 async fn audit(store: &dyn Storage, now_ms: i64, endpoint: &str, detail: Value) -> StoreResult<()> {
