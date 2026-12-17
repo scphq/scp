@@ -1,5 +1,17 @@
 # @scp-dev/broker
 
+## 0.19.2
+
+### Patch Changes
+
+- 4cb5759: Use `swarm find <words...>` or the `query` parameter of local `relay_list` to find agents by handle, address, title, current step, directory or harness. When a direct send or ask returns `not_found`, the broker can suggest up to three reachable agents. Session guidance now asks agents to put their objective in the title and their current step in the now line.
+- cbceb3d: `swarm status` shows how many hooks were answered late or abandoned since broker start. Bridge logs include UTC timestamps, and the native broker reports who held the core for two seconds or more and for how long.
+- f01ba8a: `status` and `relay_list` now flag a local agent whose mail nothing will push: `no_push` when no waker, wake or connection will show new mail before its next prompt, `possible_split` when its hook and its MCP server look like two halves of one session, and `unattended` when unread mail waits on a session no hook has owned for over an hour. Each note names the manual remedy. The native broker now counts a stopped hook as wakeable only when the stopping endpoint has a live waker of its own, as the TypeScript broker does.
+- Updated dependencies [4cb5759]
+- Updated dependencies [f01ba8a]
+  - @scp-dev/core@0.26.2
+  - @scp-dev/hub@0.20.2
+
 ## 0.19.1
 
 ### Patch Changes

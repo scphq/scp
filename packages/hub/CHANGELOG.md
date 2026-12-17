@@ -1,5 +1,14 @@
 # @scp-dev/hub
 
+## 0.20.2
+
+### Patch Changes
+
+- 4cb5759: Use `swarm find <words...>` or the `query` parameter of local `relay_list` to find agents by handle, address, title, current step, directory or harness. When a direct send or ask returns `not_found`, the broker can suggest up to three reachable agents. Session guidance now asks agents to put their objective in the title and their current step in the now line.
+- Updated dependencies [4cb5759]
+- Updated dependencies [f01ba8a]
+  - @scp-dev/core@0.26.2
+
 ## 0.20.1
 
 ### Patch Changes

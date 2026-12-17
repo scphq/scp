@@ -1,5 +1,12 @@
 # @scp-dev/spec
 
+## 0.13.2
+
+### Patch Changes
+
+- 4cb5759: Use `swarm find <words...>` or the `query` parameter of local `relay_list` to find agents by handle, address, title, current step, directory or harness. When a direct send or ask returns `not_found`, the broker can suggest up to three reachable agents. Session guidance now asks agents to put their objective in the title and their current step in the now line.
+- 98b9576: The subagent intro now says that the relay MCP tools act as the parent and that a subagent reads its own mail with `swarm --as <handle> inbox`.
+
 ## 0.13.1
 
 ### Patch Changes
