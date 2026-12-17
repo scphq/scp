@@ -1,5 +1,12 @@
 # @scp-dev/hub
 
+## 0.20.3
+
+### Patch Changes
+
+- Updated dependencies [4903412]
+  - @scp-dev/core@0.26.3
+
 ## 0.20.2
 
 ### Patch Changes
