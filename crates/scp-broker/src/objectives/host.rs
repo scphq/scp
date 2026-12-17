@@ -840,6 +840,57 @@ fn check_scope(scope: &crate::endpoints::ScopeRows) -> Res<()> {
     Ok(())
 }
 
+type Children<'a> = HashMap<&'a str, Vec<&'a str>>;
+
+fn review_children<'a>(core: &Core, rows: &'a crate::endpoints::Rows) -> Res<Option<Children<'a>>> {
+    #[cfg(test)]
+    core.obj
+        .directory
+        .walks
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut keys = HashMap::new();
+    for (id, row) in rows.iter() {
+        endpoint_kind(row)?;
+        if let Some(key) = core.key_of(row)
+            && keys.insert(key, id.as_str()).is_some()
+        {
+            return Ok(None);
+        }
+    }
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (id, row) in rows.iter() {
+        let (parent, linked) = parents(row)?;
+        if let Some(parent) = parent {
+            if !rows.contains_key(parent) {
+                return Ok(None);
+            }
+            children.entry(parent).or_default().push(id);
+        }
+        if let Some(link) = linked {
+            let Some(&parent) = keys.get(link) else {
+                return Ok(None);
+            };
+            children.entry(parent).or_default().push(id);
+        }
+    }
+    Ok(Some(children))
+}
+
+fn below(children: &mut Children<'_>, changed: &[String]) -> Vec<String> {
+    let mut queue: VecDeque<_> = changed.iter().map(String::as_str).collect();
+    let mut seen: HashSet<_> = queue.iter().copied().collect();
+    let mut out = Vec::new();
+    while let Some(id) = queue.pop_front() {
+        for child in children.remove(id).unwrap_or_default() {
+            if seen.insert(child) {
+                out.push(child.to_owned());
+                queue.push_back(child);
+            }
+        }
+    }
+    out
+}
+
 #[async_trait]
 impl ReviewHost for BrokerHost {
     async fn pin(&self) -> Res<Box<dyn ReviewPin>> {
@@ -966,47 +1017,37 @@ impl ReviewHost for BrokerHost {
             .snapshot(core.store.as_ref())
             .await
             .map_err(storage)?;
-        let rows = &snapshot.rows;
-        if changed.iter().any(|id| !rows.contains_key(id)) {
+        if changed.iter().any(|id| !snapshot.rows.contains_key(id)) {
             return Ok(None);
         }
-        let mut keys = HashMap::new();
-        for (id, row) in rows.iter() {
-            endpoint_kind(row)?;
-            if let Some(key) = core.key_of(row)
-                && keys.insert(key, id.as_str()).is_some()
-            {
-                return Ok(None);
-            }
-        }
-        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (id, row) in rows.iter() {
-            let (parent, linked) = parents(row)?;
-            if let Some(parent) = parent {
-                if !rows.contains_key(parent) {
-                    return Ok(None);
-                }
-                children.entry(parent).or_default().push(id);
-            }
-            if let Some(link) = linked {
-                let Some(&parent) = keys.get(link) else {
-                    return Ok(None);
-                };
-                children.entry(parent).or_default().push(id);
-            }
-        }
-        let mut queue: VecDeque<_> = changed.iter().map(String::as_str).collect();
-        let mut seen: HashSet<_> = queue.iter().copied().collect();
-        let mut out = Vec::new();
-        while let Some(id) = queue.pop_front() {
-            for child in children.remove(id).unwrap_or_default() {
-                if seen.insert(child) {
-                    out.push(child.to_owned());
-                    queue.push_back(child);
-                }
-            }
-        }
-        Ok(Some(out))
+        Ok(
+            review_children(core, &snapshot.rows)?
+                .map(|mut children| below(&mut children, changed)),
+        )
+    }
+
+    async fn controller_scopes(&self, ids: &[String]) -> Res<Vec<Option<Vec<String>>>> {
+        let core = self.core()?;
+        let snapshot = core
+            .endpoints
+            .snapshot(core.store.as_ref())
+            .await
+            .map_err(storage)?;
+        let Some(mut children) = review_children(core, &snapshot.rows)? else {
+            return Ok(vec![None; ids.len()]);
+        };
+        // Expand each subtree on first contact. Only a holder's own rebind or release can
+        // change eligibility before deletion, so each root still gets its own turn.
+        Ok(ids
+            .iter()
+            .map(|id| {
+                snapshot.rows.contains_key(id).then(|| {
+                    let mut scope = vec![id.clone()];
+                    scope.extend(below(&mut children, std::slice::from_ref(id)));
+                    scope
+                })
+            })
+            .collect())
     }
 
     async fn human_count(&self) -> Res<usize> {

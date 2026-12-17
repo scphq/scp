@@ -979,6 +979,53 @@ impl Objectives {
             .await
     }
 
+    async fn outstanding_reviews(&self) -> Res<bool> {
+        Ok(sql::one(
+            self.sql(),
+            "SELECT 1 FROM obj_reviews WHERE used_version IS NULL AND state IN ('requested', 'approved') LIMIT 1",
+            &[],
+        )
+        .await?
+        .is_some())
+    }
+
+    /// Retire controllers under the directory writer, before deleting any endpoint. Returns whether
+    /// outstanding rounds can need a post-delete pass, and the outboxes in publication order.
+    pub async fn retire_controllers_in_tx(&self, ids: &[String]) -> Res<(bool, Vec<ObjOutbox>)> {
+        let mut ctx = Ctx::system();
+        ctx.in_tx = true;
+        let write = self.review_write(&ctx)?;
+        let host = self.review_facts()?;
+        let revision = host.identity_revision().map_err(lookup_error)?;
+        let open = self.reviews_enabled() && self.outstanding_reviews().await?;
+        let items = if open {
+            self.retirement_items(ids).await?
+        } else {
+            Vec::new()
+        };
+        let mut effects = Vec::new();
+        // A release can change the next round's holders and emits its own assignment event.
+        for (index, id) in ids.iter().enumerate() {
+            let assigned = self.rebind_holders(&write, id).await?;
+            if let Some(changed) = items.get(index) {
+                let scope = changed.as_deref().map_or(Scope::All, Scope::Items);
+                self.reconcile_rounds(&write, &mut ctx, scope).await?;
+                self.deliver(&mut ctx).await?;
+                if !ctx.events.is_empty() {
+                    effects.push(ctx.outbox());
+                }
+            }
+            if assigned {
+                let (_, out) = Box::pin(self.release_in_tx(id, Some("parent"))).await?;
+                if !out.is_empty() {
+                    effects.push(out);
+                }
+            }
+        }
+        self.check_revision(Some(revision))?;
+        Ok((open, effects))
+    }
+
     async fn identity_delta(
         &self,
         ids: Option<&[String]>,
@@ -997,7 +1044,7 @@ impl Objectives {
         if let Some(id) = binding {
             self.rebind_holders(&write, id).await?;
         }
-        if self.reviews_enabled() {
+        if self.reviews_enabled() && (ids.is_none() || self.outstanding_reviews().await?) {
             let changed = match ids {
                 Some(ids) => Self::affected_identities(host, ids).await?,
                 None => None,
@@ -1011,7 +1058,7 @@ impl Objectives {
     }
 
     async fn affected_identities(
-        host: &dyn ReviewHost,
+        host: &(impl ReviewHost + ?Sized),
         ids: &[String],
     ) -> Res<Option<Vec<String>>> {
         let mut seen: IndexSet<String> = ids.iter().cloned().collect();

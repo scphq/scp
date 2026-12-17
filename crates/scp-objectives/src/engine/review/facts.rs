@@ -20,6 +20,7 @@ pub(in crate::engine) enum Scope<'a> {
     All,
     Space(&'a str),
     Identities(&'a [String]),
+    Items(&'a [String]),
 }
 
 #[derive(Clone)]
@@ -526,6 +527,71 @@ impl Objectives {
         Ok(pages)
     }
 
+    /// An earlier release already reconciles any item whose agent or last agent changes.
+    /// Keep every matching slot for a later holder rebind, even if a parent reached it first.
+    pub(in crate::engine) async fn retirement_items(
+        &self,
+        ids: &[String],
+    ) -> Res<Vec<Option<Vec<String>>>> {
+        let scopes = self
+            .review_facts()?
+            .controller_scopes(ids)
+            .await
+            .map_err(lookup_error)?;
+        if scopes.len() != ids.len() {
+            return Err(sql::storage("incomplete controller scopes"));
+        }
+        let mut slots = HashMap::<String, Vec<usize>>::new();
+        let mut items = vec![Some(Vec::new()); ids.len()];
+        for (index, scope) in scopes.into_iter().enumerate() {
+            let Some(scope) = scope else {
+                // A full pass also rebinds every outstanding item's holders.
+                items[index] = None;
+                break;
+            };
+            for id in scope {
+                slots.entry(id).or_default().push(index);
+            }
+        }
+        if slots.is_empty() {
+            return Ok(items);
+        }
+        // Scope::Identities includes the reviewer and controller from any round on the item.
+        let rows = self
+            .sql
+            .all(
+                "SELECT r.item, h.reviewer, h.reviewer_controller, i.agent, i.last_agent, i.owner
+                 FROM obj_reviews r JOIN obj_reviews h ON h.item = r.item
+                 LEFT JOIN obj_items i ON i.id = r.item
+                 WHERE r.used_version IS NULL AND r.state IN ('requested', 'approved')
+                 ORDER BY r.item",
+                &[],
+            )
+            .await?;
+        for row in rows {
+            let item = row.str("item")?;
+            for key in [
+                "reviewer",
+                "reviewer_controller",
+                "agent",
+                "last_agent",
+                "owner",
+            ] {
+                let SqlValue::Text(id) = row.get(key) else {
+                    continue;
+                };
+                for &index in slots.get(id).into_iter().flatten() {
+                    if let Some(batch) = &mut items[index]
+                        && batch.last() != Some(&item)
+                    {
+                        batch.push(item.clone());
+                    }
+                }
+            }
+        }
+        Ok(items)
+    }
+
     pub(in crate::engine) async fn reconcile_rounds(
         &self,
         write: &ReviewWrite,
@@ -538,6 +604,13 @@ impl Objectives {
             Scope::Space(space) => {
                 args.push(space.into());
                 "AND r.space = ?"
+            }
+            Scope::Items(items) => {
+                if items.is_empty() {
+                    return Ok(());
+                }
+                args.push(SqlValue::json_list(items));
+                "AND r.item IN (SELECT value FROM json_each(?))"
             }
             Scope::Identities(ids) => {
                 args.push(SqlValue::json_list(ids));
@@ -613,12 +686,14 @@ impl Objectives {
         Ok(())
     }
 
+    /// Returns whether the principal has any items as agent.
     pub(in crate::engine) async fn rebind_holders(
         &self,
         write: &ReviewWrite,
         principal: &str,
-    ) -> Res<()> {
+    ) -> Res<bool> {
         let mut after = String::new();
+        let mut assigned = false;
         loop {
             let rows = self.sql.all(
                 "SELECT * FROM obj_items WHERE (agent = ? OR owner = ?) AND id > ? ORDER BY id LIMIT ?",
@@ -626,6 +701,7 @@ impl Objectives {
             ).await?;
             for row in &rows {
                 let mut item = ItemRow::from_row(row)?;
+                assigned |= item.agent.as_deref() == Some(principal);
                 let ids = self
                     .add_contributors(&item, ContributionChange::Rebind)
                     .await?;
@@ -636,6 +712,6 @@ impl Objectives {
                 break;
             }
         }
-        Ok(())
+        Ok(assigned)
     }
 }

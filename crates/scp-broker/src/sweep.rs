@@ -291,10 +291,7 @@ impl Core {
             }
             let tx = self.obj_directory();
             tx.run(async {
-                for id in &ids {
-                    Box::pin(self.obj_before_binding(id)).await?;
-                    Box::pin(self.obj_retire_in_tx(id)).await?;
-                }
+                let impact = Box::pin(self.obj_retire_batch_in_tx(&ids)).await?;
                 for chunk in ids.chunks(50) {
                     let marks = vec!["?"; chunk.len()].join(", ");
                     let values: Vec<SqlValue> = chunk.iter().map(|id| s(id)).collect();
@@ -315,7 +312,7 @@ impl Core {
                             .await?;
                     }
                 }
-                Box::pin(self.obj_changed(&[], Impact::All)).await
+                Box::pin(self.obj_changed(&[], impact)).await
             })
             .await?;
             retired += ids.len();
@@ -344,10 +341,7 @@ impl Core {
             let values: Vec<SqlValue> = chunk.iter().map(|id| s(id)).collect();
             let tx = self.obj_directory();
             tx.run(async {
-                for id in chunk {
-                    Box::pin(self.obj_before_binding(id)).await?;
-                    Box::pin(self.obj_retire_in_tx(id)).await?;
-                }
+                let impact = Box::pin(self.obj_retire_batch_in_tx(chunk)).await?;
                 self.store
                     .all(
                         &format!("DELETE FROM aliases WHERE endpoint IN ({marks})"),
@@ -360,7 +354,7 @@ impl Core {
                         &values,
                     )
                     .await?;
-                Box::pin(self.obj_changed(&[], Impact::All)).await
+                Box::pin(self.obj_changed(&[], impact)).await
             })
             .await?;
             self.forget(chunk);
@@ -416,8 +410,96 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authority::Actor;
     use crate::core::integer;
+    use crate::paths::Paths;
     use crate::proto::Limits;
+    use crate::store::Engine;
+    use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sweep_without_rounds_never_walks_the_directory() {
+        for engine in [
+            Engine::Sqlite,
+            #[cfg(feature = "turso")]
+            Engine::Turso,
+        ] {
+            let dir =
+                std::env::temp_dir().join(format!("scp-sweep-{:032x}", rand::random::<u128>()));
+            std::fs::create_dir(&dir).unwrap();
+            let paths = Paths::new(dir.clone());
+            let store = engine.open(&paths.database).unwrap();
+            let mut limits = Limits::default();
+            limits.0.insert("endpointRetireMax".into(), None);
+            let mut core = Core::new(store, limits, paths, dir.join("policy.json"))
+                .await
+                .unwrap();
+            let caller = core
+                .obj_caller(Some(&Actor::Human { tty: true }))
+                .await
+                .unwrap();
+            let call = |method, params| core.lend(core.obj.engine.call(&caller, method, params));
+            Box::pin(call("obj_space_create", json!({"slug":"work","key":"WK"})))
+                .await
+                .unwrap();
+            let item = Box::pin(call(
+                "obj_create",
+                json!({"space":"work","title":"Held","kind":"issue"}),
+            ))
+            .await
+            .unwrap();
+            Box::pin(core.obj_flush()).await;
+            let insert = "INSERT INTO endpoints (id,handle,kind,created_at,parent_ep) VALUES";
+            core.store
+                .all(
+                    &format!("{insert} ('keep','keep','agent',9000000000000,NULL)"),
+                    &[],
+                )
+                .await
+                .unwrap();
+            for start in (0..2100).step_by(50) {
+                let parent = if start < 2000 { "'keep'" } else { "NULL" };
+                let rows = (start..start + 50)
+                    .map(|n| format!("('ep_{n}','worker{n}','agent',1,{parent})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                core.store
+                    .all(&format!("{insert} {rows}"), &[])
+                    .await
+                    .unwrap();
+            }
+            core.store
+                .all(
+                    "UPDATE obj_items SET agent = 'ep_2000' WHERE id = ?",
+                    &[s(item["id"].as_str().unwrap())],
+                )
+                .await
+                .unwrap();
+            let (probes, walks) = core.review_work();
+            Box::pin(core.sweep()).await.unwrap();
+            let expected = if cfg!(feature = "turso") { 0 } else { 3 };
+            assert_eq!(core.review_work(), (probes + expected, walks));
+            let agents = core
+                .store
+                .all("SELECT id FROM endpoints WHERE kind = 'agent'", &[])
+                .await
+                .unwrap();
+            assert_eq!(agents.len(), 1);
+            assert_eq!(text(&agents[0], "id"), Some("keep"));
+            let released = core
+                .store
+                .all(
+                    "SELECT id FROM obj_items WHERE agent IS NULL AND last_agent = 'ep_2000'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(released.len(), 1);
+            assert_eq!(text(&released[0], "id"), item["id"].as_str());
+            drop(core);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     #[test]
     fn retire_age_none_keeps_every_row_and_max_none_is_no_cap() {
@@ -453,9 +535,317 @@ mod tests {
 #[cfg(all(test, not(feature = "turso")))]
 mod review_sweep {
     use super::*;
+    use crate::core::integer;
     use crate::identity::review_identity::{
         dismissed, execute, history, home, issue, revision, rounds,
     };
+    use crate::objectives::Watch;
+    use crate::state::Mode;
+    use crate::store::Row;
+    use serde_json::{Value, json};
+
+    fn field<'a>(row: &'a Row, key: &str) -> &'a str {
+        text(row, key).unwrap()
+    }
+
+    async fn subscriptions(core: &Core) -> Vec<Row> {
+        core.store
+            .all(
+                "SELECT target, principal, space FROM obj_subs ORDER BY rowid",
+                &[],
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn marked_home_without_outstanding_rounds_still_rebinds_owners() {
+        let mut core = home().await;
+        let item = issue(&core).await;
+        let human = core.human_id().await.unwrap().unwrap();
+        execute(&core, "UPDATE obj_items SET owner = 'ep_review'").await;
+        execute(
+            &core,
+            "UPDATE endpoints SET handle = '_gone_ep_review' WHERE id = 'ep_review'",
+        )
+        .await;
+        let (probes, walks) = core.review_work();
+        core.obj_directory()
+            .run(core.obj_before_binding("ep_other"))
+            .await
+            .unwrap();
+        assert_eq!(core.review_work(), (probes + 1, walks));
+        assert_eq!(Box::pin(core.retire_endpoints(now_ms())).await.unwrap(), 1);
+        assert_eq!(core.review_work(), (probes + 2, walks));
+        let rows = core
+            .store
+            .all("SELECT id, owner, review_contributors FROM obj_items", &[])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(text(&rows[0], "id"), item["id"].as_str());
+        assert_eq!(field(&rows[0], "owner"), "ep_review");
+        assert_eq!(
+            field(&rows[0], "review_contributors"),
+            json!(["ep_peer", human]).to_string()
+        );
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
+    }
+
+    async fn review_batch(prune: bool) -> (Core, String) {
+        let mut core = home().await;
+        execute(
+            &core,
+            "INSERT INTO endpoints (id,handle,kind,harness,created_at,depth) VALUES
+             ('ep_keep','keep','agent','cli',9000000000000,0)",
+        )
+        .await;
+        for reviewer in ["ep_review", "ep_other", "ep_child"] {
+            rounds(&mut core, reviewer).await;
+        }
+        if !prune {
+            execute(
+                &core,
+                "INSERT INTO endpoints (id,handle,kind,harness,created_at,depth) VALUES
+                 ('ep_stay','stay','agent','cli',9000000000000,0)",
+            )
+            .await;
+            rounds(&mut core, "ep_stay").await;
+        }
+        let held = issue(&core).await;
+        let id = held["id"].as_str().unwrap().to_owned();
+        Box::pin(core.obj_flush()).await;
+        core.store
+            .all(
+                "UPDATE obj_items SET agent = 'ep_review' WHERE id = ?",
+                &[s(&id)],
+            )
+            .await
+            .unwrap();
+        execute(&core, "DELETE FROM deliveries").await;
+        execute(&core, "DELETE FROM messages").await;
+        execute(
+            &core,
+            "UPDATE endpoints SET parent_addr = 'desk/review'
+             WHERE id IN ('ep_child','ep_stay')",
+        )
+        .await;
+        if !prune {
+            execute(
+                &core,
+                "UPDATE endpoints SET parent_ep = 'ep_keep', tree = 'ep_keep', depth = 1
+                 WHERE id = 'ep_review'",
+            )
+            .await;
+            execute(
+                &core,
+                "UPDATE endpoints SET handle = '_gone_' || id, created_at = CASE id
+                 WHEN 'ep_other' THEN 2 ELSE 3 END WHERE id IN ('ep_other','ep_child')",
+            )
+            .await;
+        }
+        (core, id)
+    }
+
+    fn check_delivery(
+        after: &[Vec<Row>],
+        frames: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
+        prune: bool,
+        human: &str,
+        id: &str,
+        seq: i64,
+    ) {
+        let (messages, deliveries) = (&after[10], &after[11]);
+        if prune {
+            assert!(messages.is_empty() && deliveries.is_empty());
+        } else {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(deliveries.len(), 1);
+            let message = &messages[0];
+            let mid = field(message, "id");
+            assert_eq!(field(message, "kind"), "status");
+            assert_eq!(field(message, "from_ep"), human);
+            assert_eq!(field(message, "thread"), format!("obj:{id}"));
+            assert_eq!(field(message, "body"), "WK-9 handed back to local/keep");
+            assert_eq!(field(message, "via"), "local/#obj.work.9");
+            assert_eq!(field(message, "to_addr"), field(message, "via"));
+            assert_eq!(
+                serde_json::from_str::<Value>(field(message, "obj")).unwrap(),
+                json!({"space":"local/work","item":id,"seq":seq,"type":"assigned"})
+            );
+            assert_eq!(field(&deliveries[0], "message_id"), mid);
+            assert_eq!(field(&deliveries[0], "endpoint"), "ep_keep");
+            let fleet = frames.try_recv().unwrap();
+            assert_eq!(fleet["method"], "fleet");
+            assert_eq!(fleet["params"]["id"], mid);
+            assert_eq!(fleet["params"]["to"], json!(["local/keep"]));
+        }
+    }
+
+    #[tokio::test]
+    async fn sweep_keeps_binding_release_and_post_delete_event_order() {
+        for prune in [false, true] {
+            let (mut core, held) = review_batch(prune).await;
+            let id = held.as_str();
+            let human = core.human_id().await.unwrap().unwrap();
+            let conn = core.state.connect();
+            core.state
+                .bind(conn, Some(human.clone()), Mode::Human { tty: true });
+            let watcher = core.state.connections.get_mut(&conn).unwrap();
+            let (send, mut frames) = tokio::sync::mpsc::unbounded_channel();
+            watcher.events = Some(send);
+            watcher.watching = true;
+            core.obj.watch.insert(conn, Watch::All);
+
+            let mut before = history(&core).await;
+            let mut subs = subscriptions(&core).await;
+            let initial = revision(&core).await;
+            let (probes, walks) = core.review_work();
+            if prune {
+                Box::pin(core.prune_handle_bound(now_ms())).await.unwrap();
+            } else {
+                assert_eq!(Box::pin(core.retire_endpoints(now_ms())).await.unwrap(), 3);
+            }
+            assert_eq!(core.review_work(), (probes + 1, walks + 1));
+            assert_eq!(revision(&core).await, initial + 1);
+            for reviewer in ["ep_review", "ep_other", "ep_child"] {
+                assert!(core.by_id(reviewer).await.unwrap().is_none());
+                dismissed(&core, reviewer).await;
+            }
+            if !prune {
+                assert!(core.by_id("ep_stay").await.unwrap().is_some());
+                dismissed(&core, "ep_stay").await;
+            }
+            let after = history(&core).await;
+            let space = before[0]
+                .iter_mut()
+                .find(|r| text(r, "slug") == Some("work"))
+                .unwrap();
+            let space_id = field(space, "id").to_owned();
+            let start = integer(space, "seq").unwrap();
+            let count = if prune { 7 } else { 9 };
+            space.insert("seq".into(), SqlValue::Int(start + count));
+            assert_eq!(before[0], after[0]);
+
+            let parent = (!prune).then_some("ep_keep");
+            for (item, saved) in before[1].iter_mut().zip(&after[1]) {
+                if field(item, "id") == id {
+                    let version = integer(item, "version").unwrap();
+                    item.insert("version".into(), SqlValue::Int(version + 1));
+                    item.insert("agent".into(), parent.map_or(SqlValue::Null, s));
+                    item.insert("last_agent".into(), s("ep_review"));
+                    item.insert(
+                        "review_contributors".into(),
+                        s(&json!(["ep_peer", human]).to_string()),
+                    );
+                    let updated = integer(saved, "updated_at").unwrap();
+                    item.insert("updated_at".into(), SqlValue::Int(updated));
+                }
+            }
+            assert_eq!(before[1], after[1]);
+            if let Some(parent) = parent {
+                subs.push(Row::from([
+                    ("target".into(), s(id)),
+                    ("principal".into(), s(parent)),
+                    ("space".into(), s(&space_id)),
+                ]));
+            }
+            assert_eq!(subscriptions(&core).await, subs);
+
+            let mut expected = before[2].clone();
+            for (round, saved) in expected.iter_mut().zip(&after[2]) {
+                round.insert("state".into(), s("dismissed"));
+                round.insert("dismissal".into(), s("ineligible"));
+                let at = integer(saved, "dismissed_at").unwrap();
+                round.insert("dismissed_at".into(), SqlValue::Int(at));
+            }
+            assert_eq!(expected, after[2]);
+            // The linked reviewers lose eligibility before the parent's release. On prune the
+            // two roots remain eligible until deletion, regardless of the chunk's row order.
+            let mut order = vec![(1, id, None)];
+            for round in &before[2] {
+                let phase = match field(round, "reviewer") {
+                    "ep_child" | "ep_stay" => 0,
+                    "ep_review" if !prune => 0,
+                    _ => 2,
+                };
+                order.push((phase, field(round, "item"), Some(round)));
+            }
+            order.sort_by_key(|(phase, item, _)| (*phase, *item));
+            assert_eq!(order.len(), count as usize);
+            assert_eq!(before[3..5], after[3..5]);
+            assert_eq!(before[5][..], after[5][..before[5].len()]);
+            assert_eq!(before[6][..], after[6][..before[6].len()]);
+            assert_eq!(before[7..10], after[7..10]);
+
+            let events = &after[5][before[5].len()..];
+            assert_eq!(events.len(), order.len());
+            let mut notifications = Vec::new();
+            check_delivery(&after, &mut frames, prune, &human, id, start + 7);
+            for (index, ((phase, item, round), event)) in order.into_iter().zip(events).enumerate()
+            {
+                let seq = start + index as i64 + 1;
+                let (kind, summary, changes) = if let Some(round) = round {
+                    if !prune || phase == 0 {
+                        notifications.push((seq, field(round, "reviewer"), "subscribed"));
+                    }
+                    let review = field(round, "id");
+                    let state = field(round, "state");
+                    let changes = json!({"review":{
+                        "from":{"id":review,"state":state,"used_version":null,"dismissal":null},
+                        "to":{"id":review,"state":"dismissed","used_version":null,"dismissal":"ineligible"}
+                    }});
+                    ("updated", "Independent review dismissed", changes)
+                } else {
+                    let summary = if let Some(parent) = parent {
+                        notifications.push((seq, parent, "assigned"));
+                        "handed back to local/keep"
+                    } else {
+                        "handed back to no agent"
+                    };
+                    let changes = json!({"agent":{"from":"ep_review","to":parent}});
+                    ("assigned", summary, changes)
+                };
+                notifications.push((seq, "ep_peer", "owner"));
+                assert_eq!(field(event, "space"), space_id);
+                assert_eq!(integer(event, "seq"), Some(seq));
+                assert_eq!(field(event, "item"), item);
+                assert_eq!(field(event, "actor"), "system");
+                assert_eq!(field(event, "type"), kind);
+                assert_eq!(field(event, "summary"), summary);
+                assert_eq!(
+                    serde_json::from_str::<Value>(field(event, "changes")).unwrap(),
+                    changes
+                );
+                let frame = frames.try_recv().unwrap();
+                assert_eq!(frame["method"], "obj");
+                assert_eq!(frame["params"]["seq"], seq);
+                let emitted = &frame["params"]["event"];
+                assert_eq!(emitted["id"], field(event, "id"));
+                assert_eq!(emitted["item"], item);
+                assert_eq!(emitted["changes"], changes);
+            }
+            assert!(frames.try_recv().is_err());
+            let mut actual = Vec::new();
+            for row in &after[6][before[6].len()..] {
+                let seq = integer(row, "seq").unwrap();
+                let event = &events[(seq - start - 1) as usize];
+                assert_eq!(field(row, "event"), field(event, "id"));
+                for key in ["actor", "space", "item", "summary"] {
+                    assert_eq!(row[key], event[key]);
+                }
+                assert_eq!(row["created_at"], event["at"]);
+                for key in ["read_at", "archived_at", "snoozed_until"] {
+                    assert_eq!(row[key], SqlValue::Null);
+                }
+                actual.push((seq, field(row, "principal"), field(row, "reason")));
+            }
+            notifications.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(actual, notifications);
+            let _ = std::fs::remove_dir_all(&core.paths.dir);
+        }
+    }
 
     #[tokio::test]
     async fn both_deletions_capture_the_outgoing_controller_before_the_row_disappears() {

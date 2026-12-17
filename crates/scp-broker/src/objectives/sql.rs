@@ -314,6 +314,12 @@ impl ObjSql for BrokerSql {
     }
 
     async fn all(&self, query: &str, params: &[ObjValue]) -> Result<Vec<ObjRow>, RelayError> {
+        #[cfg(test)]
+        if query.starts_with("SELECT 1 FROM obj_reviews ")
+            && let Some(writer) = writer()
+        {
+            writer.tx.directory.probes.fetch_add(1, Ordering::Relaxed);
+        }
         if let Some(key) = store::active_key(self.store.as_ref())
             && store::poisoned()
         {
