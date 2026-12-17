@@ -73,6 +73,9 @@ impl Core {
         let endpoints = crate::endpoints::Endpoints::track(store.as_ref()).await;
         let mut state = State::default();
         for (id, row) in endpoints.snapshot(store.as_ref()).await?.rows.iter() {
+            if text(row, "handle") == Some(crate::world::HUMAN_HANDLE) {
+                state.human_id.clone_from(id);
+            }
             state.presence.insert(id.clone(), 0);
             state
                 .addresses
@@ -509,7 +512,7 @@ impl Core {
             None => presence.to_owned(),
         };
         let mut view = json!({
-            "id": text(row, "id"), "address": if remote.is_some() { crate::views::address(row) } else if handle == "_human" { "local/".to_owned() } else { format!("local/{handle}") },
+            "id": text(row, "id"), "address": if remote.is_some() { crate::views::address(row) } else { scp_core::address::render("local", handle) },
             "kind": text(row, "kind"), "harness": text(row, "harness"), "model": text(row, "model"), "cwd": text(row, "cwd"),
             "labels": labels, "title": text(row, "title"), "presence": presence,
             "status": status, "last_seen": integer(row, "last_seen").and_then(timestamp),
@@ -910,6 +913,7 @@ impl Core {
         if let Some(connection) = self.state.connections.get(&conn) {
             state.connections.insert(conn, connection.clone());
         }
+        state.human_id.clone_from(&self.state.human_id);
         state.addresses = self.state.addresses.clone();
         state.frozen_sessions = Some(self.state.surface_sessions());
         for c in self.state.connections.values() {
