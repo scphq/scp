@@ -1011,8 +1011,9 @@ impl Objectives {
                 let scope = changed.as_deref().map_or(Scope::All, Scope::Items);
                 self.reconcile_rounds(&write, &mut ctx, scope).await?;
                 self.deliver(&mut ctx).await?;
-                if !ctx.events.is_empty() {
-                    effects.push(ctx.outbox());
+                let out = ctx.outbox();
+                if !out.is_empty() {
+                    effects.push(out);
                 }
             }
             if assigned {

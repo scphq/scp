@@ -527,8 +527,9 @@ impl Objectives {
         Ok(pages)
     }
 
-    /// An earlier release already reconciles any item whose agent or last agent changes.
-    /// Keep every matching slot for a later holder rebind, even if a parent reached it first.
+    /// Dismissal and eligibility depend only on the item (agent, last_agent, owner), contributors,
+    /// round, policy and endpoint directory. The directory stays fixed until the batch's deletes.
+    /// If a rule reads other mutable state, recompute the plan per controller.
     pub(in crate::engine) async fn retirement_items(
         &self,
         ids: &[String],
@@ -543,6 +544,8 @@ impl Objectives {
         }
         let mut slots = HashMap::<String, Vec<usize>>::new();
         let mut items = vec![Some(Vec::new()); ids.len()];
+        // An earlier release already reconciles any item whose agent or last agent changes.
+        // Keep every matching slot for a later holder rebind, even if a parent reached it first.
         for (index, scope) in scopes.into_iter().enumerate() {
             let Some(scope) = scope else {
                 // A full pass also rebinds every outstanding item's holders.
@@ -560,12 +563,18 @@ impl Objectives {
         let rows = self
             .sql
             .all(
-                "SELECT r.item, h.reviewer, h.reviewer_controller, i.agent, i.last_agent, i.owner
+                "WITH changed AS (SELECT value AS id FROM json_each(?))
+                 SELECT r.item, h.reviewer, h.reviewer_controller, i.agent, i.last_agent, i.owner
                  FROM obj_reviews r JOIN obj_reviews h ON h.item = r.item
                  LEFT JOIN obj_items i ON i.id = r.item
                  WHERE r.used_version IS NULL AND r.state IN ('requested', 'approved')
+                 AND (h.reviewer IN (SELECT id FROM changed)
+                      OR h.reviewer_controller IN (SELECT id FROM changed)
+                      OR i.agent IN (SELECT id FROM changed)
+                      OR i.last_agent IN (SELECT id FROM changed)
+                      OR i.owner IN (SELECT id FROM changed))
                  ORDER BY r.item",
-                &[],
+                &[SqlValue::json_list(&slots.keys().collect::<Vec<_>>())],
             )
             .await?;
         for row in rows {
