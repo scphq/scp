@@ -647,6 +647,117 @@ mod review_sweep {
         (core, id)
     }
 
+    fn check_status(message: &Row, delivery: &Row, human: &str, id: &str, number: i64, seq: i64) {
+        let mid = field(message, "id");
+        assert_eq!(field(message, "kind"), "status");
+        assert_eq!(field(message, "from_ep"), human);
+        assert_eq!(field(message, "thread"), format!("obj:{id}"));
+        assert_eq!(
+            field(message, "body"),
+            format!("WK-{number} handed back to local/keep")
+        );
+        assert_eq!(field(message, "via"), format!("local/#obj.work.{number}"));
+        assert_eq!(field(message, "to_addr"), field(message, "via"));
+        assert_eq!(
+            serde_json::from_str::<Value>(field(message, "obj")).unwrap(),
+            json!({"space":"local/work","item":id,"seq":seq,"type":"assigned"})
+        );
+        assert_eq!(field(delivery, "message_id"), mid);
+        assert_eq!(field(delivery, "endpoint"), "ep_keep");
+    }
+
+    fn check_batch_history(
+        before: &mut [Vec<Row>],
+        after: &[Vec<Row>],
+        count: i64,
+        surviving_reviewer: Option<&str>,
+    ) -> (String, i64) {
+        let space = before[0]
+            .iter_mut()
+            .find(|r| text(r, "slug") == Some("work"))
+            .unwrap();
+        let space_id = field(space, "id").to_owned();
+        let start = integer(space, "seq").unwrap();
+        space.insert("seq".into(), SqlValue::Int(start + count));
+        assert_eq!(before[0], after[0]);
+        let mut expected = before[2].clone();
+        for (round, saved) in expected.iter_mut().zip(&after[2]) {
+            if Some(field(round, "reviewer")) == surviving_reviewer {
+                continue;
+            }
+            round.insert("state".into(), s("dismissed"));
+            round.insert("dismissal".into(), s("ineligible"));
+            let at = integer(saved, "dismissed_at").unwrap();
+            round.insert("dismissed_at".into(), SqlValue::Int(at));
+        }
+        assert_eq!(expected, after[2]);
+        assert_eq!(before[3..5], after[3..5]);
+        assert_eq!(before[5][..], after[5][..before[5].len()]);
+        assert_eq!(before[6][..], after[6][..before[6].len()]);
+        assert_eq!(before[7..10], after[7..10]);
+        (space_id, start)
+    }
+
+    fn dismissal_changes(round: &Row) -> Value {
+        let review = field(round, "id");
+        let state = field(round, "state");
+        json!({"review":{
+            "from":{"id":review,"state":state,"used_version":null,"dismissal":null},
+            "to":{"id":review,"state":"dismissed","used_version":null,"dismissal":"ineligible"}
+        }})
+    }
+
+    fn check_event(
+        event: &Row,
+        space_id: &str,
+        seq: i64,
+        item: &str,
+        kind: &str,
+        summary: &str,
+        changes: &Value,
+    ) {
+        assert_eq!(event["record"], SqlValue::Null);
+        assert_eq!(field(event, "space"), space_id);
+        assert_eq!(integer(event, "seq"), Some(seq));
+        assert_eq!(field(event, "item"), item);
+        assert_eq!(field(event, "actor"), "system");
+        assert_eq!(field(event, "type"), kind);
+        assert_eq!(field(event, "summary"), summary);
+        assert_eq!(
+            &serde_json::from_str::<Value>(field(event, "changes")).unwrap(),
+            changes
+        );
+    }
+
+    fn check_notifications(
+        before: &[Vec<Row>],
+        after: &[Vec<Row>],
+        start: i64,
+        mut notifications: Vec<(i64, &str, &str)>,
+    ) {
+        let events = &after[5][before[5].len()..];
+        let mut previous = start;
+        let mut actual = Vec::new();
+        for row in &after[6][before[6].len()..] {
+            let seq = integer(row, "seq").unwrap();
+            assert!(seq >= previous);
+            previous = seq;
+            let event = &events[(seq - start - 1) as usize];
+            assert_eq!(field(row, "event"), field(event, "id"));
+            for key in ["actor", "space", "item", "summary"] {
+                assert_eq!(row[key], event[key]);
+            }
+            assert_eq!(row["created_at"], event["at"]);
+            for key in ["read_at", "archived_at", "snoozed_until"] {
+                assert_eq!(row[key], SqlValue::Null);
+            }
+            actual.push((seq, field(row, "principal"), field(row, "reason")));
+        }
+        notifications.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, notifications);
+    }
+
     fn check_delivery(
         after: &[Vec<Row>],
         frames: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
@@ -661,20 +772,8 @@ mod review_sweep {
         } else {
             assert_eq!(messages.len(), 1);
             assert_eq!(deliveries.len(), 1);
-            let message = &messages[0];
-            let mid = field(message, "id");
-            assert_eq!(field(message, "kind"), "status");
-            assert_eq!(field(message, "from_ep"), human);
-            assert_eq!(field(message, "thread"), format!("obj:{id}"));
-            assert_eq!(field(message, "body"), "WK-9 handed back to local/keep");
-            assert_eq!(field(message, "via"), "local/#obj.work.9");
-            assert_eq!(field(message, "to_addr"), field(message, "via"));
-            assert_eq!(
-                serde_json::from_str::<Value>(field(message, "obj")).unwrap(),
-                json!({"space":"local/work","item":id,"seq":seq,"type":"assigned"})
-            );
-            assert_eq!(field(&deliveries[0], "message_id"), mid);
-            assert_eq!(field(&deliveries[0], "endpoint"), "ep_keep");
+            check_status(&messages[0], &deliveries[0], human, id, 9, seq);
+            let mid = field(&messages[0], "id");
             let fleet = frames.try_recv().unwrap();
             assert_eq!(fleet["method"], "fleet");
             assert_eq!(fleet["params"]["id"], mid);
@@ -717,15 +816,8 @@ mod review_sweep {
                 dismissed(&core, "ep_stay").await;
             }
             let after = history(&core).await;
-            let space = before[0]
-                .iter_mut()
-                .find(|r| text(r, "slug") == Some("work"))
-                .unwrap();
-            let space_id = field(space, "id").to_owned();
-            let start = integer(space, "seq").unwrap();
             let count = if prune { 7 } else { 9 };
-            space.insert("seq".into(), SqlValue::Int(start + count));
-            assert_eq!(before[0], after[0]);
+            let (space_id, start) = check_batch_history(&mut before, &after, count, None);
 
             let parent = (!prune).then_some("ep_keep");
             for (item, saved) in before[1].iter_mut().zip(&after[1]) {
@@ -752,14 +844,6 @@ mod review_sweep {
             }
             assert_eq!(subscriptions(&core).await, subs);
 
-            let mut expected = before[2].clone();
-            for (round, saved) in expected.iter_mut().zip(&after[2]) {
-                round.insert("state".into(), s("dismissed"));
-                round.insert("dismissal".into(), s("ineligible"));
-                let at = integer(saved, "dismissed_at").unwrap();
-                round.insert("dismissed_at".into(), SqlValue::Int(at));
-            }
-            assert_eq!(expected, after[2]);
             // The linked reviewers lose eligibility before the parent's release. On prune the
             // two roots remain eligible until deletion, regardless of the chunk's row order.
             let mut order = vec![(1, id, None)];
@@ -773,10 +857,6 @@ mod review_sweep {
             }
             order.sort_by_key(|(phase, item, _)| (*phase, *item));
             assert_eq!(order.len(), count as usize);
-            assert_eq!(before[3..5], after[3..5]);
-            assert_eq!(before[5][..], after[5][..before[5].len()]);
-            assert_eq!(before[6][..], after[6][..before[6].len()]);
-            assert_eq!(before[7..10], after[7..10]);
 
             let events = &after[5][before[5].len()..];
             assert_eq!(events.len(), order.len());
@@ -789,12 +869,7 @@ mod review_sweep {
                     if !prune || phase == 0 {
                         notifications.push((seq, field(round, "reviewer"), "subscribed"));
                     }
-                    let review = field(round, "id");
-                    let state = field(round, "state");
-                    let changes = json!({"review":{
-                        "from":{"id":review,"state":state,"used_version":null,"dismissal":null},
-                        "to":{"id":review,"state":"dismissed","used_version":null,"dismissal":"ineligible"}
-                    }});
+                    let changes = dismissal_changes(round);
                     ("updated", "Independent review dismissed", changes)
                 } else {
                     let summary = if let Some(parent) = parent {
@@ -807,16 +882,7 @@ mod review_sweep {
                     ("assigned", summary, changes)
                 };
                 notifications.push((seq, "ep_peer", "owner"));
-                assert_eq!(field(event, "space"), space_id);
-                assert_eq!(integer(event, "seq"), Some(seq));
-                assert_eq!(field(event, "item"), item);
-                assert_eq!(field(event, "actor"), "system");
-                assert_eq!(field(event, "type"), kind);
-                assert_eq!(field(event, "summary"), summary);
-                assert_eq!(
-                    serde_json::from_str::<Value>(field(event, "changes")).unwrap(),
-                    changes
-                );
+                check_event(event, &space_id, seq, item, kind, summary, &changes);
                 let frame = frames.try_recv().unwrap();
                 assert_eq!(frame["method"], "obj");
                 assert_eq!(frame["params"]["seq"], seq);
@@ -826,23 +892,184 @@ mod review_sweep {
                 assert_eq!(emitted["changes"], changes);
             }
             assert!(frames.try_recv().is_err());
-            let mut actual = Vec::new();
-            for row in &after[6][before[6].len()..] {
-                let seq = integer(row, "seq").unwrap();
-                let event = &events[(seq - start - 1) as usize];
-                assert_eq!(field(row, "event"), field(event, "id"));
-                for key in ["actor", "space", "item", "summary"] {
-                    assert_eq!(row[key], event[key]);
-                }
-                assert_eq!(row["created_at"], event["at"]);
-                for key in ["read_at", "archived_at", "snoozed_until"] {
-                    assert_eq!(row[key], SqlValue::Null);
-                }
-                actual.push((seq, field(row, "principal"), field(row, "reason")));
+            check_notifications(&before, &after, start, notifications);
+            let _ = std::fs::remove_dir_all(&core.paths.dir);
+        }
+    }
+
+    async fn linked_chain(prune: bool) -> Core {
+        let mut core = home().await;
+        execute(
+            &core,
+            "INSERT INTO endpoints (id,handle,kind,harness,created_at,depth) VALUES
+             ('ep_keep','keep','agent','cli',9000000000000,0),
+             ('ep_stay','stay','agent','cli',9000000000000,0),
+             ('ep_free','free','agent','cli',9000000000000,0),
+             ('ep_safe','safe','human',NULL,1,0)",
+        )
+        .await;
+        rounds(&mut core, if prune { "ep_review" } else { "ep_safe" }).await;
+        rounds(&mut core, "ep_stay").await;
+        if !prune {
+            rounds(&mut core, "ep_free").await;
+        }
+        execute(&core, "DELETE FROM deliveries").await;
+        execute(&core, "DELETE FROM messages").await;
+        // A parent_ep reference protects a row. The mirror keeps a valid key after retirement.
+        execute(
+            &core,
+            "UPDATE endpoints SET parent_addr = 'desk/review', remote = 'lab/middle'
+             WHERE id = 'ep_other'",
+        )
+        .await;
+        execute(
+            &core,
+            "UPDATE endpoints SET parent_addr = 'lab/middle' WHERE id IN ('ep_child','ep_stay')",
+        )
+        .await;
+        if prune {
+            // Whichever id runs first reaches both sibling rounds. The root stays eligible.
+            execute(
+                &core,
+                "UPDATE obj_items SET agent = 'ep_child', last_agent = 'ep_other'
+                 WHERE id IN (SELECT item FROM obj_reviews WHERE reviewer = 'ep_stay')",
+            )
+            .await;
+        } else {
+            execute(
+                &core,
+                "UPDATE endpoints SET parent_ep = 'ep_keep', tree = 'ep_keep', depth = 1
+                 WHERE id = 'ep_review'",
+            )
+            .await;
+            execute(
+                &core,
+                "UPDATE endpoints SET handle = '_gone_' || id, created_at = CASE id
+                 WHEN 'ep_other' THEN 2 ELSE 3 END WHERE id IN ('ep_other','ep_child')",
+            )
+            .await;
+            // These rounds stay open as the handback replaces ep_other in last_agent.
+            execute(
+                &core,
+                "UPDATE obj_items SET agent = 'ep_review', last_agent = 'ep_other'
+                 WHERE id IN (SELECT item FROM obj_reviews WHERE reviewer = 'ep_safe')",
+            )
+            .await;
+            // Only the child's own rebind adds the independent reviewer's controller.
+            execute(
+                &core,
+                "UPDATE obj_items SET agent = 'ep_child' WHERE id IN
+                 (SELECT item FROM obj_reviews WHERE reviewer = 'ep_free')",
+            )
+            .await;
+        }
+        core
+    }
+
+    #[tokio::test]
+    async fn sweep_rechecks_a_linked_child_after_its_ancestors_release() {
+        for prune in [false, true] {
+            let mut core = linked_chain(prune).await;
+            let human = core.human_id().await.unwrap().unwrap();
+            let mut before = history(&core).await;
+            let initial = revision(&core).await;
+            let (probes, walks) = core.review_work();
+            if prune {
+                Box::pin(core.prune_handle_bound(now_ms())).await.unwrap();
+            } else {
+                assert_eq!(Box::pin(core.retire_endpoints(now_ms())).await.unwrap(), 3);
             }
-            notifications.sort_unstable();
-            actual.sort_unstable();
-            assert_eq!(actual, notifications);
+            assert_eq!(core.review_work(), (probes + 1, walks + 1));
+            assert_eq!(revision(&core).await, initial + 1);
+            for id in ["ep_review", "ep_other", "ep_child"] {
+                assert!(core.by_id(id).await.unwrap().is_none());
+            }
+            for id in ["ep_keep", "ep_stay", "ep_free"] {
+                assert!(core.by_id(id).await.unwrap().is_some());
+            }
+            dismissed(&core, "ep_stay").await;
+            dismissed(&core, if prune { "ep_review" } else { "ep_free" }).await;
+            let after = history(&core).await;
+            let count = if prune { 6 } else { 8 };
+            let survivor = (!prune).then_some("ep_safe");
+            let (space_id, start) = check_batch_history(&mut before, &after, count, survivor);
+
+            let mut order = Vec::new();
+            for round in &before[2] {
+                let id = field(round, "item");
+                let reviewer = field(round, "reviewer");
+                let phase = match reviewer {
+                    "ep_safe" => continue,
+                    "ep_stay" => 0,
+                    _ => 2,
+                };
+                order.push((phase, id, Some(round)));
+            }
+            let mut items = before[1].clone();
+            for ((original, item), saved) in before[1].iter().zip(&mut items).zip(&after[1]) {
+                let Some(agent) = text(original, "agent") else {
+                    continue;
+                };
+                let grandparent = agent == "ep_review";
+                if prune || grandparent {
+                    assert_eq!(field(original, "last_agent"), "ep_other");
+                }
+                let version = integer(item, "version").unwrap();
+                let updated = integer(saved, "updated_at").unwrap();
+                let next = if grandparent {
+                    s("ep_keep")
+                } else {
+                    SqlValue::Null
+                };
+                item.insert("agent".into(), next);
+                item.insert("last_agent".into(), s(agent));
+                item.insert("version".into(), SqlValue::Int(version + 1));
+                item.insert("updated_at".into(), SqlValue::Int(updated));
+                item.insert(
+                    "review_contributors".into(),
+                    s(&json!(["ep_peer", human]).to_string()),
+                );
+                let phase = if prune || grandparent { 1 } else { 3 };
+                order.push((phase, field(original, "id"), None));
+            }
+            assert_eq!(items, after[1]);
+            order.sort_by_key(|(phase, id, _)| (*phase, *id));
+            assert_eq!(order.len(), count as usize);
+            let events = &after[5][before[5].len()..];
+            assert_eq!(events.len(), order.len());
+            let mut notifications = Vec::new();
+            let mut mail = 0;
+            for (index, ((phase, id, round), event)) in order.into_iter().zip(events).enumerate() {
+                let seq = start + index as i64 + 1;
+                notifications.push((seq, "ep_peer", "owner"));
+                let (kind, summary, changes) = if let Some(round) = round {
+                    let reviewer = field(round, "reviewer");
+                    if reviewer != "ep_review" {
+                        notifications.push((seq, reviewer, "subscribed"));
+                        if prune || reviewer == "ep_free" {
+                            notifications.push((seq, "ep_child", "agent"));
+                        }
+                    }
+                    let changes = dismissal_changes(round);
+                    ("updated", "Independent review dismissed", changes)
+                } else if phase == 1 && !prune {
+                    notifications.push((seq, "ep_keep", "assigned"));
+                    let item = items.iter().find(|r| field(r, "id") == id).unwrap();
+                    let number = integer(item, "number").unwrap();
+                    check_status(&after[10][mail], &after[11][mail], &human, id, number, seq);
+                    mail += 1;
+                    let changes = json!({"agent":{"from":"ep_review","to":"ep_keep"}});
+                    ("assigned", "handed back to local/keep", changes)
+                } else {
+                    let changes = json!({"agent":{"from":"ep_child","to":null}});
+                    ("assigned", "handed back to no agent", changes)
+                };
+                check_event(event, &space_id, seq, id, kind, summary, &changes);
+            }
+            check_notifications(&before, &after, start, notifications);
+            assert_eq!(mail, if prune { 0 } else { 2 });
+            assert_eq!(after[10].len(), mail);
+            assert_eq!(after[11].len(), mail);
             let _ = std::fs::remove_dir_all(&core.paths.dir);
         }
     }
