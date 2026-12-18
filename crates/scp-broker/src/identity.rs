@@ -32,7 +32,9 @@ impl Core {
         if let Err(error) =
             write_session_marker(&self.paths.dir.to_string_lossy(), session, &marker)
         {
-            eprintln!("relay broker: the session marker was not written: {error}");
+            crate::core::log(&format!(
+                "relay broker: the session marker was not written: {error}"
+            ));
         }
     }
 
@@ -195,7 +197,7 @@ impl Core {
             }
             self.state
                 .addresses
-                .insert(id.into(), format!("local/{handle}"));
+                .insert(id.into(), scp_core::address::render("local", handle));
             Box::pin(self.obj_flush()).await;
         }
     }
@@ -1412,6 +1414,61 @@ pub(crate) fn verified_process(row: &Row, o: &Observation, near_ok: bool) -> boo
 fn verified_row(row: &Row, o: &Observation) -> bool {
     text(row, "harness_session").is_some_and(crate::claims::harness_session)
         && verified_process(row, o, true)
+}
+
+pub(crate) fn possible_split(
+    hook: &Row,
+    tool: &Row,
+    surfaces: &crate::state::SurfaceSessions,
+    observed: &Observation,
+) -> Option<SessionPair> {
+    let quiet = text(hook, "id")?;
+    let active = text(tool, "id")?;
+    if text(hook, "process") == text(tool, "process")
+        || (text(hook, "harness_session").is_some() && text(tool, "harness_session").is_some())
+        || integer(hook, "hook_seen").is_none()
+        || integer(hook, "connections")? != 0
+        || integer(hook, "wakers")? != 0
+        || crate::wake::wake_of(hook).is_some()
+        || integer(tool, "connections")? <= 0
+        || integer(tool, "wakers")? <= 0
+        || !surfaces.counted_wakers.contains(active)
+        || !consistent_sessions([hook, tool], surfaces, None)
+    {
+        return None;
+    }
+    for row in [hook, tool] {
+        let id = text(row, "id")?;
+        if surfaces.draining.contains(id)
+            || session_key(row)? != text(row, "process")?
+            || surfaces
+                .process_keys
+                .get(id)
+                .is_some_and(|keys| keys.iter().any(|key| key != &observed.key))
+            || !old_enough(row, observed)
+            || !verified_process(row, observed, false)
+            || [text(row, "harness_session"), text(row, "surface")]
+                .into_iter()
+                .flatten()
+                .chain(
+                    surfaces
+                        .ids
+                        .get(id)
+                        .into_iter()
+                        .flatten()
+                        .map(String::as_str),
+                )
+                .any(|s| !crate::claims::harness_session(s))
+        {
+            return None;
+        }
+    }
+    Some(SessionPair {
+        tool: active.into(),
+        hook: quiet.into(),
+        key: session_key(hook)?.into(),
+        process_key: Some(observed.key.clone()),
+    })
 }
 
 pub(crate) fn session_pair(

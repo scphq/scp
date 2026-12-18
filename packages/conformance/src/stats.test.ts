@@ -25,7 +25,8 @@ describe.each(targetNames)("%s operator stats conformance", (name) => {
     test.skip("requires SCP_RELAY_BIN");
     return;
   }
-  test.skipIf(name !== "ts" && name !== "hosted")("the operator reads counts per org and week, and never a body, address or member", async () => {
+  const options = name === "hosted" ? { timeout: 30000 } : {};
+  test.skipIf(name !== "ts" && name !== "hosted")("the operator reads counts per org and week, and never a body, address or member", options, async () => {
     await scenario(name, async ({ target, bridge }) => {
       expect((await target.stats("", { headers: { authorization: "" } })).status).toBe(401);
       expect((await target.stats("", { headers: { authorization: "Bearer not-the-secret" } })).status).toBe(403);

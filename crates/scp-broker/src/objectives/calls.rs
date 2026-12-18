@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use scp_core::protocol::{BROKER_STOPPING, CLI_NAME, ErrorCode, LIMITS};
-use scp_objectives::engine::{AskSent, OBJ_MUTATING, check_unserved_reviews};
+use scp_objectives::engine::query::query_has_review_filter;
+use scp_objectives::engine::{AskSent, OBJ_MUTATING};
 use scp_objectives::types::ObjCaller;
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
@@ -109,9 +110,10 @@ const ID_PREFIXES: [&str; 13] = [
 
 /// an id of [`ID_PREFIXES`] or a short id `^[A-Z][A-Z0-9]{0,9}-\d{1,9}$`
 pub(super) fn org_shaped(text: &str) -> bool {
-    if ID_PREFIXES.iter().any(|p| text.starts_with(p)) {
-        return true;
-    }
+    ID_PREFIXES.iter().any(|p| text.starts_with(p)) || short_id(text)
+}
+
+fn short_id(text: &str) -> bool {
     let Some((key, number)) = text.split_once('-') else {
         return false;
     };
@@ -472,6 +474,79 @@ fn local_ref(value: Option<&Value>) -> bool {
         .is_some_and(|user| ["local", "me", super::HUMAN_NAME].contains(&user))
 }
 
+fn review_method(method: &str) -> bool {
+    matches!(
+        method,
+        "obj_reviews" | "obj_review_request" | "obj_review_decide"
+    )
+}
+
+fn explicit_home(params: &Map<String, Value>) -> Result<Option<Home>, RpcError> {
+    match params.get("home") {
+        None => Ok(None),
+        Some(h) if h == "local" => Ok(Some(Home::Local)),
+        Some(h) if h == "org" => Ok(Some(Home::Org)),
+        _ => Err(RpcError::invalid_params("home is local or org")),
+    }
+}
+
+async fn review_home(
+    core: &Core,
+    params: &Map<String, Value>,
+    inherited: Option<Home>,
+) -> Result<Option<Home>, RpcError> {
+    let home = explicit_home(params)?;
+    let item = params.get("item");
+    let text = item.and_then(Value::as_str).unwrap_or_default().trim();
+    let bridge = core.federation.bridge.as_ref();
+    let account = bridge
+        .and(core.federation.account.as_deref())
+        .filter(|name| !name.is_empty());
+    if let Some((prefix, _)) = text.split_once('/').filter(|(p, _)| !p.is_empty()) {
+        if prefix == super::HUMAN_NAME && account == Some(prefix) {
+            if home.is_some() {
+                return Ok(home);
+            }
+            return Err(RpcError::invalid_params(
+                "the account is also a local alias, qualify the item with local/ or pass home",
+            ));
+        }
+        if local_ref(item) {
+            if home == Some(Home::Org) {
+                return Err(RpcError::invalid_params(
+                    "a local item cannot have an org home",
+                ));
+            }
+            return Ok(Some(Home::Local));
+        }
+        if account.is_some_and(|name| name != prefix)
+            && bridge.and_then(|b| b.objective_route()).is_some()
+        {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                "unknown objectives home",
+            ));
+        }
+        return Ok(Some(Home::Org));
+    }
+    if let Some(selected) = home.or(inherited) {
+        return Ok(Some(selected));
+    }
+    let resolved = ref_home(core, item).await?;
+    if resolved == Some(Home::Local)
+        && core.obj.external.is_none()
+        && short_id(text)
+        && let Some(bridge) = bridge
+        && bridge.objective_route().is_none_or(|route| route.reviews)
+    {
+        let suffix = account.map(|name| format!(" ({name})")).unwrap_or_default();
+        return Err(RpcError::invalid_params(format!(
+            "ambiguous item in local and org{suffix}, qualify the item or pass home"
+        )));
+    }
+    Ok(resolved)
+}
+
 /// the ops a batch op's `$<i>` references name
 fn batch_refs(value: &Value, refs: &mut Vec<usize>) {
     match value {
@@ -519,13 +594,13 @@ pub(super) fn call_home<'a>(
                 return Err(chat_sync::unavailable());
             }
         }
-        let home = params.get("home");
-        if home.is_some_and(|h| h != "local" && h != "org") {
-            return Err(RpcError::invalid_params("home is local or org"));
+        if review_method(method) {
+            return review_home(core, params, None).await;
         }
+        let home = explicit_home(params)?;
         if method == "obj_space_create" {
             return Ok(Some(
-                if params.get("org") == Some(&Value::Bool(true)) || home == Some(&json!("org")) {
+                if params.get("org") == Some(&Value::Bool(true)) || home == Some(Home::Org) {
                     Home::Org
                 } else {
                     Home::Local
@@ -536,10 +611,14 @@ pub(super) fn call_home<'a>(
             && let Some(Value::Array(ops)) = params.get("ops")
         {
             let mut homes = Vec::new();
-            for op in ops {
+            for (i, op) in ops.iter().enumerate() {
                 let name = op
                     .get("method")
                     .map_or_else(|| "undefined".to_owned(), scp_objectives::engine::js_string);
+                if name == "obj_batch" {
+                    homes.push(None);
+                    continue;
+                }
                 let mut inner = op
                     .get("params")
                     .and_then(Value::as_object)
@@ -551,12 +630,26 @@ pub(super) fn call_home<'a>(
                     ));
                 }
                 let mut refs = Vec::new();
+                if review_method(&name) {
+                    if let Some(item) = inner.get("item") {
+                        batch_refs(item, &mut refs);
+                    }
+                    let inherited = refs
+                        .into_iter()
+                        .find_map(|index| homes.get(index).copied().flatten())
+                        .or(home);
+                    let selected = review_home(core, &inner, inherited)
+                        .await
+                        .map_err(|error| batch_error(i, error))?;
+                    homes.push(selected);
+                    continue;
+                }
                 batch_refs(&Value::Object(inner.clone()), &mut refs);
                 let named: Vec<Option<Home>> = refs
                     .into_iter()
                     .map(|i| homes.get(i).copied().flatten())
                     .collect();
-                if let Some(home) = home
+                if let Some(home) = params.get("home")
                     && !inner.contains_key("home")
                     && named.is_empty()
                     && !call_refs(&name, &inner)
@@ -584,13 +677,7 @@ pub(super) fn call_home<'a>(
                     "a batch is on this machine's spaces or on the org's, not both",
                 ));
             }
-            return Ok(if homes.contains(&Some(Home::Org)) {
-                Some(Home::Org)
-            } else if homes.contains(&Some(Home::Local)) {
-                Some(Home::Local)
-            } else {
-                None
-            });
+            return Ok(homes.into_iter().flatten().next().or(home));
         }
         let mut homes = Vec::new();
         for value in call_refs(method, params) {
@@ -599,12 +686,7 @@ pub(super) fn call_home<'a>(
         if homes.contains(&Some(Home::Org)) {
             return Ok(Some(Home::Org));
         }
-        match home.and_then(Value::as_str) {
-            Some("org") => return Ok(Some(Home::Org)),
-            Some("local") => return Ok(Some(Home::Local)),
-            _ => {}
-        }
-        Ok(homes.contains(&Some(Home::Local)).then_some(Home::Local))
+        Ok(home.or_else(|| homes.contains(&Some(Home::Local)).then_some(Home::Local)))
     })
 }
 
@@ -633,6 +715,88 @@ async fn verify_launcher(
     Ok(())
 }
 
+fn has_review_filter(filter: Option<&Value>) -> Result<bool, RpcError> {
+    let Some(filter) = filter else {
+        return Ok(false);
+    };
+    if let Some(text) = filter.as_str() {
+        return query_has_review_filter(text).map_err(rpc);
+    }
+    let mut pending = vec![filter];
+    while let Some(node) = pending.pop() {
+        if node.get("and").is_some() || node.get("or").is_some() {
+            let children = node
+                .get("and")
+                .filter(|v| !v.is_null())
+                .or_else(|| node.get("or"));
+            if let Some(Value::Array(children)) = children {
+                pending.extend(children);
+            }
+        } else if let Some(child) = node.get("not") {
+            pending.push(child);
+        } else if matches!(node["field"].as_str(), Some("review" | "reviewer")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn check_legacy_input(method: &str, params: &Map<String, Value>) -> Result<(), RpcError> {
+    if review_method(method) {
+        return Err(RpcError::new(
+            ErrorCode::MethodNotFound,
+            format!("the hub does not serve {method}"),
+        ));
+    }
+    let settings = match method {
+        "obj_space_create" => params.get("settings"),
+        "obj_space_update" => params.get("set").and_then(|set| set.get("settings")),
+        _ => None,
+    };
+    let filter = method == "obj_items"
+        || (method == "obj_put" && params.get("type").and_then(Value::as_str) == Some("view"));
+    if params.contains_key("reviews")
+        || settings.is_some_and(|s| s.get("review").is_some())
+        || (filter && has_review_filter(params.get("filter"))?)
+    {
+        return Err(RpcError::invalid_params(
+            "the hub does not support review options",
+        ));
+    }
+    Ok(())
+}
+
+fn batch_error(i: usize, mut error: RpcError) -> RpcError {
+    error.message = format!("op {i}: {}", error.message);
+    if let Some(data) = error.data.as_mut() {
+        data.extra.insert("op".into(), json!(i));
+    }
+    error
+}
+
+fn check_legacy_hub(method: &str, params: &Map<String, Value>) -> Result<(), RpcError> {
+    check_legacy_input(method, params)?;
+    if method == "obj_batch"
+        && let Some(Value::Array(ops)) = params.get("ops")
+    {
+        let empty = Map::new();
+        for (i, op) in ops.iter().enumerate() {
+            let Some(name) = op["method"].as_str() else {
+                continue;
+            };
+            let result = if name == "obj_batch" {
+                Err(RpcError::invalid_params(
+                    "a batch cannot contain another batch",
+                ))
+            } else {
+                check_legacy_input(name, op["params"].as_object().unwrap_or(&empty))
+            };
+            result.map_err(|error| batch_error(i, error))?;
+        }
+    }
+    Ok(())
+}
+
 /// an `obj_*` call on the org's spaces, sent to the hub as the connection's endpoint once the core is released
 async fn forward(
     shared: &SharedCore,
@@ -649,11 +813,12 @@ async fn forward(
             ),
         ));
     };
-    if !bridge.objectives() {
-        return Err(RpcError::new(
-            ErrorCode::Unavailable,
-            "the hub does not serve objectives; local spaces are local/<space>",
-        ));
+    let route = bridge
+        .objective_route()
+        .filter(|route| route.objectives)
+        .ok_or_else(|| bridge.objectives_unavailable())?;
+    if !route.reviews {
+        check_legacy_hub(method, params)?;
     }
     let connection = guard.connection(conn)?;
     let from = match connection.lineage.clone().or(connection.endpoint.clone()) {
@@ -670,7 +835,6 @@ async fn forward(
             ),
         ));
     }
-    check_unserved_reviews(method, params).map_err(rpc)?;
     let handle = if text(&sender, "kind") == Some("human") {
         ""
     } else {
@@ -689,7 +853,6 @@ async fn forward(
     let launch = launcher(&guard, method, params).cloned();
     let ready = method == "obj_chat_state" && request["params"]["state"] == "ready";
     let check = ready || method == "obj_chat_reply";
-    let generation = bridge.sync_generation();
     if let Some(key) = &launch {
         verify_launcher(&guard, key, conn, &from).await?;
         if method == "obj_chat_reply" && guard.live_chat(key)?.endpoint_id.is_none() {
@@ -702,9 +865,18 @@ async fn forward(
     }
     let Some(key) = launch else {
         bridge.outbox_flushed().await?;
-        return bridge.obj_forward(request).await;
+        if bridge.objective_route() != Some(route) {
+            return Err(RpcError::new(
+                ErrorCode::Unavailable,
+                "the objectives link changed",
+            ));
+        }
+        return bridge.obj_forward_on(request, Some(route.generation)).await;
     };
-    let generation = generation.ok_or_else(chat_sync::unavailable)?;
+    let generation = route.generation;
+    if !bridge.sync_link(generation) {
+        return Err(chat_sync::unavailable());
+    }
     let state = if check {
         Some(bridge.check_chat(shared, generation, &key).await?)
     } else {
@@ -717,7 +889,10 @@ async fn forward(
     {
         let core = shared.lock().await;
         verify_launcher(&core, &key, conn, &from).await?;
-        if !key.owns(&core) || !bridge.sync_link(generation) {
+        if !key.owns(&core)
+            || !bridge.sync_link(generation)
+            || bridge.objective_route() != Some(route)
+        {
             return Err(chat_sync::unavailable());
         }
         if state == Some(ChatState::Starting)
@@ -787,7 +962,23 @@ enum AskState {
     RolledBack,
 }
 
+pub(crate) enum ReleaseRegistration {
+    New(Registration, Value),
+    AlreadyQueued,
+}
+
 impl<'a> ProviderAsk<'a> {
+    pub(crate) fn target(tag: &Value) -> Option<&str> {
+        tag["to"].as_str().filter(|to| !to.is_empty())
+    }
+
+    fn missing_target() -> RpcError {
+        RpcError::new(
+            ErrorCode::Unavailable,
+            "the provider omitted the ask target",
+        )
+    }
+
     fn new(external: &'a Arc<External>, tag: &'a Value, attempt: Option<Attempt>) -> Self {
         Self {
             external,
@@ -815,28 +1006,41 @@ impl<'a> ProviderAsk<'a> {
             tag["comment"].as_str().unwrap_or_default(),
             AskSent::Sent {
                 message: message.to_owned(),
-                to: tag["to"].as_str().map(str::to_owned),
+                to: Self::target(tag).map(str::to_owned),
             },
         )
     }
 
     pub(crate) async fn queue(&self, core: &Core, message: &str) -> Result<i64, RpcError> {
+        if self.release.is_none() {
+            Self::target(self.tag).ok_or_else(Self::missing_target)?;
+        }
         let payload = Self::payload(self.tag, message);
         let job = core.obj_job_add("obj_ask_sent", &payload, 0).await?;
+        self.resolve_release(core).await?;
+        Ok(job)
+    }
+
+    async fn resolve_release(&self, core: &Core) -> Result<(), RpcError> {
         if let Some((row, by)) = self.release {
             let hold = text(row, "id").ok_or_else(RpcError::internal)?;
+            let comment = self.tag["comment"]
+                .as_str()
+                .ok_or_else(RpcError::internal)?;
             core.obj_atomic(async {
+                core.obj_drop_ask_errors(comment).await?;
                 core.resolve_hold(row, "released", Some(by)).await?;
                 core.obj_state(&format!("hold:{hold}"), Some("")).await?;
                 Ok(())
             })
             .await?;
         }
-        Ok(job)
+        Ok(())
     }
 
     pub(crate) fn committed(&self, message: String, job: i64) {
-        *locked(&self.state) = AskState::Committed(message, self.external.reserve_ask(job));
+        let registration = self.external.reserve_ask(job, self.release.is_some());
+        *locked(&self.state) = AskState::Committed(message, registration);
     }
 
     pub(crate) fn rolled_back(&self) -> RpcError {
@@ -847,8 +1051,64 @@ impl<'a> ProviderAsk<'a> {
         )
     }
 
-    pub(crate) fn registered(&self) -> bool {
-        matches!(*locked(&self.state), AskState::Committed(..))
+    fn into_state(self) -> AskState {
+        self.state.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) async fn finish_release(
+        self,
+        core: &Core,
+        sent: &Value,
+    ) -> Result<Option<ReleaseRegistration>, RpcError> {
+        // A forwarded or duplicate request skipped the local message transaction.
+        let sending = matches!(*locked(&self.state), AskState::Sending(_));
+        if sending && let Some(message) = sent["id"].as_str() {
+            let job = crate::store::transaction(core.store.clone(), async {
+                if core.obj_ask_registering(message).await? {
+                    self.resolve_release(core).await?;
+                    return Ok(None);
+                }
+                self.queue(core, message).await.map(Some)
+            })
+            .await
+            .map_err(|_| self.rolled_back())?;
+            let Some(job) = job else {
+                return Ok(Some(ReleaseRegistration::AlreadyQueued));
+            };
+            self.committed(message.to_owned(), job);
+        }
+        let tag = self.tag;
+        let AskState::Committed(message, registration) = self.into_state() else {
+            return Ok(None);
+        };
+        let payload = Self::payload(tag, &message);
+        Ok(Some(ReleaseRegistration::New(registration, payload)))
+    }
+
+    // The hub confirmed delivery but the local release transaction failed.
+    pub(crate) async fn recover_forward(
+        core: &Core,
+        external: &Arc<External>,
+        tag: &Value,
+        hold: &str,
+        message: &str,
+    ) -> Result<ReleaseRegistration, RpcError> {
+        let registration = if core.obj_ask_registering(message).await? {
+            ReleaseRegistration::AlreadyQueued
+        } else {
+            let payload = Self::payload(tag, message);
+            let job = core.obj_job_add("obj_ask_sent", &payload, 0).await?;
+            ReleaseRegistration::New(external.reserve_ask(job, true), payload)
+        };
+        if let Some(comment) = tag["comment"].as_str()
+            && let Err(error) = core.obj_drop_ask_errors(comment).await
+        {
+            tracing::warn!(%error, %hold, "could not drop stale ask errors");
+        }
+        if let Err(error) = core.obj_state(&format!("hold:{hold}"), Some("")).await {
+            tracing::warn!(%error, %hold, "could not clear the released ask");
+        }
+        Ok(registration)
     }
 }
 
@@ -1062,7 +1322,7 @@ impl External {
         if method != "obj_ask" || result.get("duplicate").is_some_and(truthy) {
             return None;
         }
-        let to = result["send"]["to"].as_str()?;
+        let to = ProviderAsk::target(&result["send"])?;
         Some(self.attempts.begin("obj_ask_sent", json!({"to": to})))
     }
 }
@@ -1180,6 +1440,9 @@ async fn send(
             Sink::Local => None,
         };
         let sent = match &address {
+            _ if provider.is_some() && ProviderAsk::target(&spec).is_none() => {
+                Err(ProviderAsk::missing_target())
+            }
             None => Err(RpcError::new(
                 ErrorCode::NotFound,
                 "the item's agent is gone",
@@ -1191,11 +1454,7 @@ async fn send(
             }
         };
         if let Some(provider) = provider {
-            let state = provider
-                .state
-                .into_inner()
-                .unwrap_or_else(|e| e.into_inner());
-            match state {
+            match provider.into_state() {
                 AskState::Sending(attempt) => ask = attempt,
                 AskState::RolledBack => {}
                 AskState::Committed(message, registration) => {
@@ -1205,7 +1464,7 @@ async fn send(
                             tracing::warn!(%error, "objectives: ask judge bookkeeping failed");
                         }
                     }
-                    let payload = ProviderAsk::payload(provider.tag, &message);
+                    let payload = ProviderAsk::payload(&spec, &message);
                     final_["message"] = json!(message);
                     register_delay().await;
                     if let Err(error) = sink
@@ -1214,13 +1473,7 @@ async fn send(
                     {
                         tracing::warn!(%error, "objectives: could not save the committed ask");
                     }
-                    if let Err(error) = provider
-                        .external
-                        .try_registration(shared, registration, payload)
-                        .await
-                    {
-                        tracing::warn!(%error, "objectives: could not settle the ask registration");
-                    }
+                    registration.dispatch(shared.clone(), payload).await;
                     return Ok(final_);
                 }
             }
@@ -1313,7 +1566,6 @@ pub(super) async fn provider_call(
     local: Map<String, Value>,
     wait: f64,
 ) -> Result<Value, RpcError> {
-    check_unserved_reviews(method, &local).map_err(rpc)?;
     external.principals_fresh(shared).await?;
     let key = params
         .get("client_id")
@@ -1868,28 +2120,26 @@ impl Core {
                 }
             }
             self.obj_state(&format!("hold:{hold}"), Some("")).await?;
-            self.obj_flush().await;
             return Ok(());
         }
-        let comment = ask["comment"].as_str().unwrap_or_default();
-        let outcome = AskSent::Sent {
-            message: id.to_owned(),
-            to: ask["to"].as_str().map(str::to_owned),
-        };
         match self.obj.external.clone() {
             Some(external) => {
                 external
-                    .job_held(self, "obj_ask_sent", ask_sent_payload(comment, outcome))
+                    .job_held(self, "obj_ask_sent", ProviderAsk::payload(ask, id))
                     .await?;
             }
             None => {
+                let comment = ask["comment"].as_str().unwrap_or_default();
+                let outcome = AskSent::Sent {
+                    message: id.to_owned(),
+                    to: ask["to"].as_str().map(str::to_owned),
+                };
                 self.lend(self.obj.engine.for_host().ask_sent(comment, outcome))
                     .await
                     .map_err(rpc)?;
             }
         }
         self.obj_state(&format!("hold:{hold}"), Some("")).await?;
-        self.obj_flush().await;
         Ok(())
     }
 }

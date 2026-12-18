@@ -204,6 +204,7 @@ export const SPAWN_OPTIONS: Option[] = [
 
 export const OBSERVE = new Set([
   "list",
+  "find",
   "status",
   "watch",
   "log",
@@ -412,6 +413,10 @@ export async function connectWithin<T>(budget: number, connect: () => Promise<Re
 
 const RETIRED_CLOSE_MS = 5_000
 
+export function findUnavailable(): RelayError {
+  return new RelayError("unavailable", `${CLI_NAME} find needs a newer local broker. Update the broker or run ${CLI_NAME} list.`)
+}
+
 /** The typed RelayClient methods all go through request, including calls made after a reconnect. */
 export class CommandClient extends RelayClient {
   lostAck = false
@@ -428,6 +433,7 @@ export class CommandClient extends RelayClient {
   }
 
   private async send<T>(client: RelayClient, method: string, params: object): Promise<T> {
+    if (method === "list" && "query" in params && !client.agentSearch) throw findUnavailable()
     const active = this.active.get(client) ?? { count: 0 }
     this.active.set(client, active)
     active.count++
@@ -491,6 +497,10 @@ export class CommandClient extends RelayClient {
 
   override get closed() {
     return this.ended || this.current.closed
+  }
+
+  override get agentSearch() {
+    return this.current.agentSearch
   }
 
   override close() {

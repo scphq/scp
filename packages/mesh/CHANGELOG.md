@@ -1,5 +1,37 @@
 # @scp-dev/mesh
 
+## 0.2.7
+
+### Patch Changes
+
+- Updated dependencies [4cb5759]
+- Updated dependencies [cbceb3d]
+- Updated dependencies [f01ba8a]
+  - @scp-dev/core@0.26.2
+  - @scp-dev/broker@0.19.2
+  - @scp-dev/hub@0.20.2
+
+## 0.2.6
+
+### Patch Changes
+
+- Updated dependencies [1db5425]
+- Updated dependencies [853c9b1]
+- Updated dependencies [0e5c0b4]
+- Updated dependencies [2deab2b]
+- Updated dependencies [8db76a9]
+- Updated dependencies [f484b46]
+- Updated dependencies [c310822]
+- Updated dependencies [845bf58]
+- Updated dependencies [426810e]
+- Updated dependencies [62aa932]
+- Updated dependencies [52f8ffe]
+- Updated dependencies [72fa1a5]
+- Updated dependencies [6e632de]
+  - @scp-dev/core@0.26.1
+  - @scp-dev/broker@0.19.1
+  - @scp-dev/hub@0.20.1
+
 ## 0.2.5
 
 ### Patch Changes

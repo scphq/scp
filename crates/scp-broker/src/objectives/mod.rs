@@ -33,7 +33,7 @@ use tokio::time::Instant;
 
 pub use calls::ProviderAsk;
 pub(crate) use calls::{
-    execute, obj_topic, org_obj_topic, org_subscription, provider_subscription,
+    ReleaseRegistration, execute, obj_topic, org_obj_topic, org_subscription, provider_subscription,
 };
 pub(crate) use external::Report;
 pub use external::provider_from_env;
@@ -319,6 +319,10 @@ pub(super) struct Directory {
     barrier: Arc<RwLock<()>>,
     revision: AtomicU64,
     uncertain: AtomicBool,
+    #[cfg(test)]
+    walks: AtomicU64,
+    #[cfg(test)]
+    probes: AtomicU64,
 }
 
 struct DirectoryPin {
@@ -751,7 +755,7 @@ impl Obj {
                 .provider
                 .capabilities()
                 .into_iter()
-                .filter(|p| !matches!(p.as_str(), "objectives.reviews" | "objectives.reviews.org"))
+                .filter(|p| p != "objectives.reviews.org")
                 .collect(),
             None => scp_objectives::obj_parts(self.source_ready || self.local_review_writer()),
         };
@@ -938,6 +942,37 @@ impl Core {
             .map_err(rpc)?
             .binding(self, principal)
             .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn review_work(&self) -> (u64, u64) {
+        let directory = &self.obj.directory;
+        (
+            directory.probes.load(Ordering::Relaxed),
+            directory.walks.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) async fn obj_retire_batch_in_tx(
+        &self,
+        ids: &[String],
+    ) -> Result<Impact<'static>, RpcError> {
+        let writer = self.directory_writer().map_err(rpc)?;
+        if !writer.tx.enlist {
+            for id in ids {
+                Box::pin(self.obj_retire_in_tx(id)).await?;
+            }
+            return Ok(Impact::All);
+        }
+        let (open, effects) = self
+            .lend(writer.tx.engine.retire_controllers_in_tx(ids))
+            .await
+            .map_err(rpc)?;
+        for out in effects {
+            writer.stage(out);
+        }
+        // Neither release nor deletion opens a round. Still publish the directory revision.
+        Ok(if open { Impact::All } else { Impact::Ids(&[]) })
     }
 
     fn advance_directory(&self) -> Result<Arc<Writer>, RpcError> {
@@ -2019,7 +2054,10 @@ mod review_directory {
         assert!(!replica.engine.reviews_enabled());
         assert!(!replica.engine.sql().supports_sqlite_review_guards());
         core.obj.external = Some(Arc::new(external::External::new(Arc::new(Provider), None)));
-        assert_eq!(core.obj.capabilities(), ["objectives", "objectives.wake"]);
+        assert_eq!(
+            core.obj.capabilities(),
+            ["objectives", "objectives.reviews", "objectives.wake"]
+        );
         assert!(!core.obj.local_review_writer());
         core.obj.served.store(false, Ordering::SeqCst);
         assert!(core.obj.capabilities().is_empty());

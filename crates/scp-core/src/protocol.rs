@@ -718,6 +718,10 @@ pub struct RunnerStatus {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EndpointView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner: Option<RunnerView>,
     pub id: String,
     pub address: String,

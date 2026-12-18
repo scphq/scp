@@ -426,6 +426,15 @@
       "roots",
       "contacts"
     ],
+    "find": [
+      "as",
+      "harness",
+      "human",
+      "json",
+      "cloud",
+      "machine",
+      "all"
+    ],
     "send": [
       "as",
       "harness",

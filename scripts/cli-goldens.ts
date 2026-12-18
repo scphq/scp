@@ -1,12 +1,14 @@
 // Writes the option tables and the argument parsing goldens the native CLI is tested against; --check fails when they drifted.
+import { deepStrictEqual, ok, strictEqual } from "node:assert";
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { CODEX_ACTION } from "../packages/cli/src/codex-hooks";
-import { OPTIONS, RelayUsage, type Values } from "../packages/cli/src/common";
+import { type Opened, OPTIONS, RelayUsage, type Values } from "../packages/cli/src/common";
 import { hookClient } from "../packages/cli/src/hooks";
 import {
+  deliveryLines,
   fleetLine,
   groupText,
   hoistIdentity,
@@ -15,12 +17,15 @@ import {
   printScope,
   printSummary,
   printTree,
+  runVerb,
   type Snapshot,
   unlisted,
   unspawned,
   VERB_OPTIONS,
   VERBS,
 } from "../packages/cli/src/main";
+import { listLine } from "../packages/core/src/mcp-tools";
+import type { EndpointView } from "../packages/core/src/protocol";
 import { ObjectivesClient } from "../packages/core/src/obj-client";
 import { objContextText, objEventLine, objLines } from "../packages/core/src/obj-text";
 import { handbackLinks, handbackOps, spawnObjective } from "../packages/cli/src/obj-fleet";
@@ -91,6 +96,14 @@ const CASES: string[][] = [
   ["admin", "--tree", "local/a"],
   ["admin", "--tree"],
   ["list", "--tree", "--all"],
+  ["list"],
+  ["list", "foo"],
+  ["find"],
+  ["find", "index", "docs"],
+  ["find", "index docs", "--all", "--json"],
+  ["find", "docs", "--roots"],
+  ["find", "docs", "--contacts"],
+  ["find", "docs", "--tree"],
   ["daemon"],
   ["daemon", "--idle", "10m", "--policy", "p.json"],
   ["daemon", "stop"],
@@ -176,7 +189,10 @@ function printed(run: () => unknown): { lines: string[]; result: unknown } {
   const log = console.log;
   const write = process.stdout.write;
   console.log = (line: string) => lines.push(`${line}\n`);
-  process.stdout.write = ((chunk: string) => lines.push(chunk)) as typeof process.stdout.write;
+  process.stdout.write = ((chunk: string) => {
+    lines.push(chunk);
+    return true;
+  }) as typeof process.stdout.write;
   try {
     const result = run();
     return { lines: lines.join("").split("\n").slice(0, -1), result };
@@ -235,7 +251,36 @@ const HOOKS = [
   agent("local/b"),
 ];
 
-function fleetGoldens(): string {
+async function fleetOutput(verb: "find" | "list", words: string[], result: object, me: object | null, json: boolean) {
+  const client = {
+    async request<T>(method: string): Promise<T> {
+      if (method !== "list") throw new Error(`unexpected method ${method}`);
+      return result as T;
+    },
+    onNotification() {},
+    close() {},
+  };
+  const opened = { client, me: me as Opened["me"], capabilities: ["agent_search"], where: "", broker: null, bound: null };
+  const write = process.stdout.write;
+  let output = "";
+  process.stdout.write = ((chunk: string) => {
+    output += chunk;
+    return true;
+  }) as typeof process.stdout.write;
+  try {
+    await runVerb(opened, verb, { json }, words, HOME);
+    return output;
+  } finally {
+    process.stdout.write = write;
+  }
+}
+
+function fleetCells(header: string, row: string) {
+  const columns = [...header.matchAll(/\S+/g)];
+  return Object.fromEntries(columns.map((column, i) => [column[0], row.slice(column.index, columns[i + 1]?.index).trim()]));
+}
+
+async function fleetGoldens(): Promise<string> {
   const saved = process.env.HOME;
   process.env.HOME = HOME;
   try {
@@ -267,6 +312,50 @@ function fleetGoldens(): string {
         unspawned: [...unspawned(fleet as never[], me as never)].sort(),
       };
     });
+    const labels = { machine: "desk" };
+    const delivery = agent("local/a", { labels, harness: "shell", status: { state: "working", note: "check  docs" }, delivery_note: "no_push" });
+    const ranked = [
+      agent("local/z", { labels, harness: "cli", title: 'Index "docs"', cwd: `${HOME}/docs`, presence: "offline", hook_note: "no_hook_reported" }),
+      delivery,
+    ];
+    const single = { endpoints: [delivery], omitted: 0 };
+    const acrossHarnesses = {
+      endpoints: [
+        agent("local/docs", { labels, harness: "shell", title: "Check links", delivery_note: "no_push" }),
+        agent("local/a", { labels, harness: "cli", title: "Index docs", parent: "local/docs", cwd: `${HOME}/docs` }),
+      ],
+      omitted: 0,
+    };
+    const find = [];
+    for (const result of [
+      { endpoints: ranked, omitted: 0 },
+      { endpoints: ranked.slice(0, 1), omitted: 0 },
+      single,
+      acrossHarnesses,
+      { endpoints: [], omitted: 0 },
+      { endpoints: [], omitted: 0, more_in_all: true },
+      { endpoints: Array.from({ length: 10 }, (_, i) => agent(`local/build${i}`, { labels })), omitted: 3 },
+    ]) {
+      const me = { id: "ep_local/a" };
+      const text = await fleetOutput("find", ["docs"], result, me, false);
+      if (result === single) {
+        const listed = await fleetOutput("list", [], { endpoints: single.endpoints }, me, false);
+        const [header, , harness, row, note] = listed.split("\n");
+        const [, findHeader, findRow, findNote] = text.split("\n");
+        deepStrictEqual(fleetCells(findHeader!, findRow!), { ...fleetCells(header!, row!), HARNESS: harness!.trim() });
+        ok(note);
+        strictEqual(findNote, note);
+      }
+      if (result === acrossHarnesses) {
+        const lines = text.split("\n");
+        for (const [i, e] of acrossHarnesses.endpoints.entries()) strictEqual(lines[i + 2]!.split(" ")[0], e.address);
+      }
+      const json = await fleetOutput("find", ["docs"], result, me, true);
+      find.push({ result, me, text, json });
+    }
+    const roster = { endpoints: [agent("local/old", { harness: "cli", presence: "offline" })] };
+    const list = await fleetOutput("list", [], roster, null, true);
+    if (list !== (await fleetOutput("list", ["foo"], roster, null, true))) throw new Error("list foo differs from list");
     const summaries = [
       {
         snapshot: { endpoints: FLEET, activity: [], unread: { "local/w-2": 2, "local/kid": 0, "local/Zed": 1, "local/a_b": 3, "10": 1 } },
@@ -276,11 +365,28 @@ function fleetGoldens(): string {
       { snapshot: { endpoints: FLEET, activity: [] }, me: ME, all: true },
       { snapshot: { endpoints: [human], activity: [] }, me: human, all: false },
       { snapshot: { endpoints: HOOKS, activity: [] }, me: null, all: false },
+      { snapshot: { endpoints: HOOKS, activity: [], broker: { hooks: { late: 3, abandoned: 1 } } }, me: null, all: false },
       { snapshot: { endpoints: FLEET, activity: [] }, me: { ...ME, title: 'say "hi"', harness: null }, all: false },
+      { snapshot: { endpoints: [], activity: [], broker: { hooks: { late: 3, abandoned: 1 } } }, me: null, all: false },
+      { snapshot: { endpoints: [], activity: [], broker: { hooks: { late: 0, abandoned: 0 } } }, me: null, all: false },
+      { snapshot: { endpoints: [], activity: [], broker: { hooks: { abandoned: " 2 " } } }, me: null, all: false },
+      { snapshot: { endpoints: [], activity: [], broker: { hooks: { late: "0", abandoned: -1 } } }, me: null, all: false },
     ].map(({ snapshot, me, all }) => {
       const { lines, result } = printed(() => printSummary(snapshot as unknown as Snapshot, me as never, all, CODEX_ACTION));
       return { snapshot, me, all, lines, quotes: result };
     });
+    const unreported = agent("local/a", { hook_note: "no_hook_reported" }) as EndpointView;
+    const row: EndpointView = { ...unreported, delivery_note: "no_push" };
+    const snapshot: Snapshot = { endpoints: [unreported], activity: [], broker: { hooks: { late: 3, abandoned: 1 } } as Snapshot["broker"] };
+    const remedies = deliveryLines([row]);
+    const notes = {
+      row,
+      snapshot,
+      endpoints: [...printed(() => printEndpoints([row], null, "laptop")).lines, ...remedies],
+      tree: [...printed(() => printTree([row], null)).lines, ...remedies],
+      status: [...printed(() => printSummary(snapshot, null, false, CODEX_ACTION)).lines, ...deliveryLines([row], snapshot.endpoints)],
+      relay_list: listLine(row),
+    };
     const events = [
       { at, type: "presence", endpoint: "local/a", presence: "online", harness: "pi" },
       { at, type: "presence", endpoint: "local/a", presence: "offline" },
@@ -371,7 +477,7 @@ function fleetGoldens(): string {
       ["/opt/scp-hook", 1, "hook"],
       42,
     ].map((command) => ({ command, client: hookClient(command) ?? null }));
-    return `${JSON.stringify({ tables, views, summaries, events, sorted, hooks }, null, 2)}\n`;
+    return `${JSON.stringify({ tables, views, find, list: { roster, json: list }, summaries, notes, events, sorted, hooks }, null, 2)}\n`;
   } finally {
     process.env.HOME = saved;
   }
@@ -1031,7 +1137,7 @@ let drifted = false;
 for (const [file, text] of [
   [OPTIONS_FILE, tables()],
   [PARSE_FILE, goldens()],
-  [FLEET_FILE, fleetGoldens()],
+  [FLEET_FILE, await fleetGoldens()],
   [CLAUDE_BG_FILE, claudeBgGoldens()],
   [SCOPE_FILE, scopeGoldens()],
   [OBJ_FILE, await objGoldens()],

@@ -382,6 +382,14 @@
             "code": {
               "$ref": "#/$defs/ErrorCode"
             },
+            "candidates": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 3,
+              "items": {
+                "$ref": "types.schema.json#/$defs/AgentCandidate"
+              }
+            },
             "retry_after": {
               "type": "number",
               "minimum": 0
@@ -417,8 +425,16 @@
             {
               "properties": {
                 "code": {
+                  "const": "not_found"
+                }
+              }
+            },
+            {
+              "properties": {
+                "code": {
                   "const": "scope_refused"
                 },
+                "candidates": false,
                 "reason": {
                   "enum": [
                     "review_ineligible",
@@ -432,6 +448,7 @@
             },
             {
               "properties": {
+                "candidates": false,
                 "code": {
                   "pattern": "^(?!scope_refused$)"
                 }

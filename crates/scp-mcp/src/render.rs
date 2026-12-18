@@ -17,7 +17,7 @@ pub static INSTRUCTIONS: LazyLock<String> = LazyLock::new(|| {
             "Messages reach you by themselves, at your next turn or by a wake that revives you, so never poll relay_inbox or {CLI_NAME} inbox in a loop: end your turn instead; wait_s / --wait is for one short wait."
         ),
         "A message marked relation=\"parent\" is from the agent that started you and gave you your task: it continues that task, so apply it before you finish, the newer instruction winning, still only within what your user authorised.".to_string(),
-        "Optionally set your title and a one-line now with relay_set_title / relay_set_now so peers can find you; skip it when you only run workers.".to_string(),
+        "When you start, use relay_set_title to describe your work in a few words. Change your title when your main objective changes. Use relay_set_now for a one-line update on your current step.".to_string(),
         format!(
             "To hand work to another agent, call relay_spawn with its harness command (e.g. command [\"codex\", \"exec\", \"...\"], or {CLI_NAME} spawn codex exec \"...\" from your shell): it returns at once with the worker's name; its messages and its result reach you by themselves as relay messages, relay_send to its name steers it meanwhile, and relay_status with a message id says when it read it."
         ),
@@ -495,8 +495,50 @@ pub fn stamp(at: &Value) -> String {
     }
 }
 
+pub static MISSING_HOOK: LazyLock<String> =
+    LazyLock::new(|| format!("no {CLI_NAME} hook reported"));
+
+pub fn list_notes(hook: Option<&str>, delivery: Option<&str>) -> [Option<&'static str>; 2] {
+    [
+        (hook == Some("no_hook_reported")).then(|| MISSING_HOOK.as_str()),
+        delivery_note_text(delivery),
+    ]
+}
+
+pub fn delivery_note_text(note: Option<&str>) -> Option<&'static str> {
+    match note {
+        Some("no_push") => Some(
+            "no push connection: mail waits for its next prompt or tool call; restart this session's MCP server",
+        ),
+        Some("possible_split") => Some(
+            "possible split, no push connection: mail waits for its next prompt or tool call; restart this session's MCP server",
+        ),
+        Some("unattended") => Some(
+            "unread mail, no push and no hook for over an hour: check this session; restarting its MCP server may restore push",
+        ),
+        _ => None,
+    }
+}
+
+pub fn pending_receipt(row: &Value) -> bool {
+    ["read_at", "delivered_at", "shown_at"]
+        .iter()
+        .all(|key| present(get(row, key)).is_none())
+}
+
 /// a sent message's recipients as lines, one each: read, else delivered by a background hook, else shown by a hook, else unread
 pub fn receipt_lines(receipts: &Value) -> Vec<String> {
+    receipt_lines_with_notes(receipts, &[])
+}
+
+pub fn receipt_lines_with_notes(receipts: &Value, endpoints: &[Value]) -> Vec<String> {
+    let notes: std::collections::HashMap<_, _> = endpoints
+        .iter()
+        .filter_map(|e| {
+            let note = delivery_note_text(e["delivery_note"].as_str())?;
+            Some((e["address"].as_str()?, note))
+        })
+        .collect();
     list_of(get(receipts, "recipients"))
         .iter()
         .map(|r| {
@@ -514,7 +556,14 @@ pub fn receipt_lines(receipts: &Value) -> Vec<String> {
             } else {
                 "unread".into()
             };
-            format!("{}: {state}", js(get(r, "address")))
+            let mut line = format!("{}: {state}", js(get(r, "address")));
+            if pending_receipt(r)
+                && let Some(note) = r["address"].as_str().and_then(|a| notes.get(a))
+            {
+                line.push_str("  ");
+                line.push_str(note);
+            }
+            line
         })
         .collect()
 }
@@ -718,6 +767,24 @@ mod tests {
         );
         assert!(reach_lines(&deliveries, true).is_empty());
         assert!(reach_lines(&[json!({ "address": "x", "queued": true })], false).is_empty());
+    }
+
+    #[test]
+    fn delivery_notes_only_describe_pending_receipts() {
+        let endpoint = json!({"address":"local/w","delivery_note":"possible_split"});
+        let receipts = json!({"recipients":[
+            {"address":"local/w"}, {"address":"local/x"},
+            {"address":"local/w","read_at":"2026-01-02T09:05:07"}
+        ]});
+        assert_eq!(
+            receipt_lines_with_notes(&receipts, &[endpoint]),
+            [
+                "local/w: unread  possible split, no push connection: mail waits for its next prompt or tool call; restart this session's MCP server",
+                "local/x: unread",
+                "local/w: read at 09:05:07",
+            ]
+        );
+        assert_eq!(delivery_note_text(Some("future")), None);
     }
 
     #[test]

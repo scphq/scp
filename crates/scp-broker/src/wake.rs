@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinSet;
 
 use crate::claims::{hash, token};
-use crate::core::{Core, SharedCore, integer, now_ms, text, timestamp};
+use crate::core::{Core, NamedLock, SharedCore, integer, now_ms, text, timestamp};
 use crate::hibernate::wake_provider;
 use crate::proto::RpcError;
 use crate::scrub::{redact_secrets, strip_control};
@@ -489,7 +489,7 @@ async fn run(
     busy: Arc<StdMutex<(HashSet<String>, HashSet<String>)>>,
 ) {
     let due = {
-        let mut guard = core.lock().await;
+        let mut guard = core.named("wake:run").await;
         if guard.state.closing {
             None
         } else {
@@ -535,7 +535,7 @@ async fn run(
                 }
             }
         };
-        let mut guard = core.lock().await;
+        let mut guard = core.named("wake:result").await;
         if !guard.state.closing {
             let outcome = WakeOutcome {
                 ms: now_ms() - started,
@@ -558,20 +558,20 @@ async fn run(
         sets.1.remove(&endpoint)
     };
     if again {
-        core.lock().await.wakers.kick(&endpoint);
+        core.named("wake:kick").await.wakers.kick(&endpoint);
     }
 }
 
 /// connects the core's kicks to a new waker task
 pub async fn attach(core: &SharedCore) -> tokio::task::JoinHandle<()> {
-    let kicks = core.lock().await.wakers.connect();
+    let kicks = core.named("wake:attach").await.wakers.connect();
     start(core.clone(), kicks)
 }
 
 /// a delivery reached `endpoint`, admitted locally or from a hub: its waiters and those of the root it wakes return, and its wake hook
 /// runs when due
 pub async fn wake_delivered(core: &Arc<Mutex<Core>>, endpoint: &str) {
-    let mut core = core.lock().await;
+    let mut core = core.named("wake:delivered").await;
     core.delivered(endpoint).await;
 }
 

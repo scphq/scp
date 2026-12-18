@@ -57,6 +57,7 @@ export async function remoteTool(name: string, args: Record<string, unknown>, ca
       )
     }
     case "relay_list": {
+      if ("query" in args) throw new ToolInputError("Agent search requires a local broker.")
       if (bool(args, "contacts") === true) {
         const { contacts } = await call<{ contacts: { address: string; harness: string | null; presence: string }[] }>("list", { contacts: true })
         if (!contacts.length) return text("no endpoints of contacts")

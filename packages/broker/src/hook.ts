@@ -70,6 +70,7 @@ export function validateHook(value: Record<string, unknown>): HookParams {
 
 /** One connection's offers; a commit waits for the handler's confirmation work. */
 export class HookCalls {
+  private readonly deadlines = new WeakMap<object, number>()
   private readonly offers = new Map<string, { accept(): void; done: Promise<unknown>; cancel(): void }>()
   private readonly cancellations = new Set<() => void>()
 
@@ -78,6 +79,10 @@ export class HookCalls {
     private readonly notification: (ends: number) => void,
     private readonly connect: (params: HookParams) => Promise<RelayClient>,
   ) {}
+
+  deadline(params: object): number | undefined {
+    return this.deadlines.get(params)
+  }
 
   run(handler: HookHandler, params: HookParams): Promise<HookResult> {
     let ends = params.ends
@@ -91,6 +96,7 @@ export class HookCalls {
       release?.(false)
     }
     const arm = () => {
+      this.deadlines.set(params, ends)
       clearTimeout(timer)
       timer = setTimeout(cancel, Math.max(0, Math.min(2 ** 31 - 1, ends - Date.now())))
     }

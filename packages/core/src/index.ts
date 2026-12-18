@@ -11,6 +11,7 @@ export {
   newId,
   randomHex,
   RelayCore,
+  SendTargetMiss,
   type Shown,
   seqList,
   SYSTEM_HANDLE,
@@ -34,11 +35,13 @@ export {
   type WakeJob,
 } from "./core"
 export * from "./protocol"
+export * from "./agent-search"
 export { checkBrokerReplay, isBrokerRead } from "./broker-replay"
 export * from "./rollout"
 export {
   clock,
   collapseTools,
+  deliveryNoteText,
   deliveryText,
   depthText,
   PREAMBLE,

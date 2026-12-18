@@ -36,7 +36,9 @@ pub struct LiveWorkers {
 
 /// whether a message wakes the endpoint anyway, so a stop need not wait
 pub fn wakes(row: &Row) -> bool {
-    text(row, "wake").is_some_and(|wake| wake != "none")
+    crate::wake::wake_of(row).is_some_and(|wake| wake != "spawn-resume")
+        && integer(row, "wakers").unwrap_or(0) > 0
+        && text(row, "hibernate").is_none_or(str::is_empty)
 }
 
 fn len(result: &Value, key: &str) -> i64 {
@@ -581,15 +583,31 @@ impl Core {
             .map_err(Into::into)
     }
 
-    pub(crate) async fn stop_shows(&self, me: &Row, seq: i64, now: i64) -> Result<bool, RpcError> {
+    pub(crate) async fn stop_shows(
+        &self,
+        me: &Row,
+        seq: Option<i64>,
+        now: i64,
+    ) -> Result<bool, RpcError> {
         if self.pushes_left(me) == 0 {
             return Ok(false);
         }
         let endpoint = text(me, "id").ok_or_else(RpcError::internal)?;
         let live = self.workers(me, now, Workers::Preview).await?;
+        let running = !live.workers.is_empty() || live.starting > 0;
+        if seq.is_none() && running {
+            return Ok(true);
+        }
         let (clause, args) = self.worker_messages(me, now, true, &live.paced).await?;
+        let Some(seq) = seq else {
+            return Ok(!self
+                .store
+                .all(&format!("SELECT 1 {clause} LIMIT 1"), &args)
+                .await?
+                .is_empty());
+        };
         let rows = self.push_rows(&clause, &args).await?;
-        if rows.is_empty() && live.workers.is_empty() && live.starting == 0 {
+        if rows.is_empty() && !running {
             return Ok(false);
         }
         let bytes = self.cap("pushBytes", 20480);
@@ -1519,14 +1537,14 @@ pub(crate) mod tests {
     use serde_json::{Map, Value, json};
     use tokio::sync::Mutex;
 
-    use super::{handback_output, keep_last};
+    use super::{handback_output, keep_last, wakes};
     use crate::claims::{hash, token};
     use crate::core::{Core, SharedCore, integer, now_ms, text};
     use crate::paths::Paths;
     use crate::proto::Limits;
     use crate::state::ConnectionId;
-    use crate::store::SqlValue;
     use crate::store::sqlite::SqliteStore;
+    use crate::store::{Row, SqlValue};
 
     fn map(value: Value) -> Map<String, Value> {
         value.as_object().cloned().unwrap_or_default()
@@ -1895,6 +1913,25 @@ pub(crate) mod tests {
             .await
             .expect("grant");
         assert!(integer(&grant[0], "ended_at").is_some());
+    }
+
+    #[test]
+    fn stop_requires_a_live_waker_outside_hibernation() {
+        let mut row = Row::from([
+            ("wake".into(), SqlValue::Text("channels".into())),
+            ("wakers".into(), SqlValue::Int(0)),
+            ("waker_left".into(), SqlValue::Int(now_ms())),
+        ]);
+        assert!(!wakes(&row));
+        row.insert("wakers".into(), SqlValue::Int(1));
+        assert!(wakes(&row));
+        row.insert("hibernate".into(), SqlValue::Text("vm".into()));
+        assert!(!wakes(&row));
+        row.insert("hibernate".into(), SqlValue::Null);
+        for wake in ["none", "spawn-resume", "unknown"] {
+            row.insert("wake".into(), SqlValue::Text(wake.into()));
+            assert!(!wakes(&row), "{wake}");
+        }
     }
 
     #[tokio::test]

@@ -10,7 +10,7 @@ pub use runtime::JudgeGate;
 use serde_json::{Map, Value, json};
 
 use crate::core::{Core, integer, now_ms, text};
-use crate::messages::Origin;
+use crate::messages::{Origin, SendAttempt};
 use crate::proto::RpcError;
 use crate::scrub::find_secret;
 use crate::session::clean_text;
@@ -119,8 +119,9 @@ impl Core {
         sender: &Row,
         params: &Map<String, Value>,
         addresses: &[&str],
-        unverified: bool,
+        attempt: &mut SendAttempt<'_>,
     ) -> Result<Vec<String>, RpcError> {
+        let unverified = attempt.origin.unverified;
         let parent = match params.get("reply_to") {
             Some(id) if params.get("kind").and_then(Value::as_str) == Some("reply") => {
                 let from = text(sender, "id").ok_or_else(RpcError::internal)?;
@@ -129,8 +130,8 @@ impl Core {
             _ => None,
         };
         let mut targets = Vec::new();
-        for value in addresses {
-            let value = value.trim();
+        for input in addresses {
+            let value = input.trim();
             let rows = if scp_core::topic::is_topic(value) {
                 let mut reach = self.topic_reach(sender, value, unverified).await?;
                 if let Some(audience) = &self.audience {
@@ -140,10 +141,10 @@ impl Core {
             } else if value.starts_with("group:") || value == "tree:children" {
                 self.expand(sender, value, parent.as_ref()).await?
             } else {
-                let row = self.mail_target(value).await?;
-                self.check_scope(sender, &row, value, parent.as_ref(), unverified)
-                    .await?;
-                vec![row]
+                vec![
+                    self.send_target(sender, input, parent.as_ref(), unverified, attempt)
+                        .await?,
+                ]
             };
             for row in rows {
                 let id = text(&row, "id").ok_or_else(RpcError::internal)?.to_owned();
@@ -162,6 +163,17 @@ impl Core {
         params: &Map<String, Value>,
         origin: Origin<'_>,
     ) -> Result<Value, RpcError> {
+        self.judge_attempt(endpoint, params, &mut SendAttempt::new(origin))
+            .await
+    }
+
+    pub(crate) async fn judge_attempt(
+        &mut self,
+        endpoint: &str,
+        params: &Map<String, Value>,
+        attempt: &mut SendAttempt<'_>,
+    ) -> Result<Value, RpcError> {
+        let origin = attempt.origin;
         // An objectives ask or chat retries with the sender it captured before the model call.
         let rebound = if origin.objectives {
             self.state
@@ -194,14 +206,14 @@ impl Core {
             }
         }
         let Some(policy) = self.judge.policy.clone().filter(|p| p["mode"] != "off") else {
-            return self.send_message(endpoint, params, origin).await;
+            return self.send_attempt(endpoint, params, attempt).await;
         };
         let decided = origin.decision.is_some() || origin.choice.is_some();
         let Some(body) = params.get("body").and_then(Value::as_str).filter(|s| {
             crate::messages::body_cap(&self.limits).is_none_or(|cap| s.len() as u64 <= cap)
                 && (decided || find_secret(s).is_none())
         }) else {
-            return self.send_message(endpoint, params, origin).await;
+            return self.send_attempt(endpoint, params, attempt).await;
         };
         let addresses: Vec<&str> = match params.get("to") {
             Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).collect(),
@@ -209,13 +221,13 @@ impl Core {
             _ => Vec::new(),
         };
         if self.judge_foreign(endpoint, &addresses, body).await? {
-            return self.send_message(endpoint, params, origin).await;
+            return self.send_attempt(endpoint, params, attempt).await;
         }
         self.judge_sweep().await?;
         if policy["mode"] == "shadow" {
-            let result = self.send_message(endpoint, params, origin).await?;
+            let result = self.send_attempt(endpoint, params, attempt).await?;
             let targets = self
-                .judge_targets(&sender, params, &addresses, origin.unverified)
+                .judge_targets(&sender, params, &addresses, attempt)
                 .await?;
             let groups = self.judge_boundaries(&policy, &sender, &targets).await?;
             if groups.is_empty() {
@@ -251,11 +263,11 @@ impl Core {
             return Ok(result);
         }
         let targets = self
-            .judge_targets(&sender, params, &addresses, origin.unverified)
+            .judge_targets(&sender, params, &addresses, attempt)
             .await?;
         let groups = self.judge_boundaries(&policy, &sender, &targets).await?;
         if groups.is_empty() {
-            return self.send_message(endpoint, params, origin).await;
+            return self.send_attempt(endpoint, params, attempt).await;
         }
         let default_ttl = self.limits.get("ttlDefaultS").unwrap_or(604800);
         let ttl = match params.get("ttl_s") {
@@ -335,7 +347,7 @@ impl Core {
                 if verdict.verdict == "redact" {
                     sent.insert("body".into(), json!(applied.text));
                 }
-                let mut result = self.send_message(endpoint, &sent, origin).await?;
+                let mut result = self.send_attempt(endpoint, &sent, attempt).await?;
                 if verdict.verdict == "redact" {
                     let redacted = json!({"n":applied.n,"kinds":applied.kinds});
                     detail["redacted"] = redacted.clone();

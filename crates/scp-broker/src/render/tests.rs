@@ -426,7 +426,7 @@ fn pointers_nudges_and_intros() {
     assert!(intro_text("local/orch", None).contains("(relation=\"parent\")"));
     assert_eq!(
         subagent_intro("local/x-1"),
-        "swarm: you are a subagent with your own relay address local/x-1; messages to it reach you after your tool calls. Your shell is your parent session's: pass --as x-1 to every swarm command (swarm --as x-1 inbox), or it acts as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait here, run swarm --as x-1 inbox --wait 50 (max 50 seconds per call). If it returns empty and you still need to wait, run it again."
+        "swarm: you are a subagent with your own relay address local/x-1; messages to it reach you after your tool calls. Your shell and the relay MCP tools are your parent session's: pass --as x-1 to every swarm command and read your own mail with swarm --as x-1 inbox, or they act as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait here, run swarm --as x-1 inbox --wait 50 (max 50 seconds per call). If it returns empty and you still need to wait, run it again."
     );
 }
 
@@ -1265,7 +1265,10 @@ async fn a_session_start_nudges_an_untitled_session_without_printing() {
         ..Case::stop(&["claude"], json!({}), vec![])
     };
     let ran = case.run().await;
-    assert!(ran.context().contains("relay_set_title"));
+    assert_eq!(
+        ran.context(),
+        "swarm: When you start, use relay_set_title to describe your work in a few words. Change your title when your main objective changes. Use relay_set_now for a one-line update on your current step."
+    );
     assert!(lock(&ran.host.printed).is_empty());
     assert_eq!(
         ran.sent("event"),

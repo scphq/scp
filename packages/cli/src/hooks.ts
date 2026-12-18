@@ -631,7 +631,7 @@ export function tldrEvery(env: Env): number {
   return raw && /^\d{1,6}$/.test(raw) ? Number(raw) : TLDR_EVERY_DEFAULT
 }
 
-const NUDGE = `${CLI_NAME} (optional): a title and a one-line now (relay_set_title / relay_set_now) help peers find you; skip it when you only run workers.`
+const NUDGE = `${CLI_NAME}: When you start, use relay_set_title to describe your work in a few words. Change your title when your main objective changes. Use relay_set_now for a one-line update on your current step.`
 
 /** the conversation ids `swarm agy` resumes: no leading dash, so one never reads as a flag */
 export const AGY_CONVERSATION = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
@@ -1014,7 +1014,7 @@ function subagentOf(payload: Json): { id: string; type?: string } | undefined {
 export function subagentIntro(address: string): string {
   const handle = address.replace(/^(?:local|me)\//, "")
   const cap = LIMITS.waitMaxS
-  return `${CLI_NAME}: you are a subagent with your own relay address ${address}; messages to it reach you after your tool calls. Your shell is your parent session's: pass --as ${handle} to every ${CLI_NAME} command (${CLI_NAME} --as ${handle} inbox), or it acts as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait here, run ${CLI_NAME} --as ${handle} inbox --wait ${cap} (max ${cap} seconds per call). If it returns empty and you still need to wait, run it again.`
+  return `${CLI_NAME}: you are a subagent with your own relay address ${address}; messages to it reach you after your tool calls. Your shell and the relay MCP tools are your parent session's: pass --as ${handle} to every ${CLI_NAME} command and read your own mail with ${CLI_NAME} --as ${handle} inbox, or they act as your parent. Once you stop, a message to you, a worker's result too, waits in your inbox, offered to your parent session to continue you with while that session can be woken: to wait here, run ${CLI_NAME} --as ${handle} inbox --wait ${cap} (max ${cap} seconds per call). If it returns empty and you still need to wait, run it again.`
 }
 
 /** Claims a child endpoint for tool (and Codex prompt) events and resumes it when needed; a stop or session end only marks an existing child done. */

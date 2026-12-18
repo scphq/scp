@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process"
 import { createHash } from "node:crypto"
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join, relative, resolve, sep } from "node:path"
 import { isDeepStrictEqual } from "node:util"
@@ -30,6 +30,7 @@ type Trust = { hooks: Hook[]; disabled: boolean; age?: number } | { reason: stri
 
 const object = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value)
 const malformed = "malformed hooks/list reply"
+const mismatch = "hooks/list did not match hooks.json"
 const turnedOff = "Codex hooks are turned off in Codex's config (features.hooks = false), so SCP's hooks will not run."
 class ProbeError extends Error {}
 
@@ -51,7 +52,7 @@ function installed(text: string, prefixes: string[]): Installed[] {
   return result
 }
 
-function scratchConfig(config: Json, file: string, scratch: string): string {
+function scratchConfig(config: Json, paths: Map<string, string>): string {
   const state = object(config.hooks) ? config.hooks.state : undefined
   if (state === undefined) return ""
   if (!object(state)) throw new ProbeError("invalid hooks.state in config.toml")
@@ -60,8 +61,9 @@ function scratchConfig(config: Json, file: string, scratch: string): string {
     const key = raw.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
     const source = /^(.*):[a-z_]+:\d+:\d+$/.exec(key)?.[1]
     if (!source) continue
-    if (source !== file) {
-      if (resolve(source) === file) throw new ProbeError("ambiguous hooks.json path")
+    const scratch = paths.get(source)
+    if (!scratch) {
+      if (paths.has(resolve(source))) throw new ProbeError("ambiguous hooks.json path")
       continue
     }
     if (
@@ -71,7 +73,7 @@ function scratchConfig(config: Json, file: string, scratch: string): string {
       (value.trusted_content_hash !== undefined && typeof value.trusted_content_hash !== "string")
     )
       throw new ProbeError("invalid hooks.state in config.toml")
-    const slot = scratch + key.slice(file.length)
+    const slot = scratch + key.slice(source.length)
     entries[slot] ??= {}
     if (value.enabled !== undefined) entries[slot].enabled = value.enabled
     if (value.trusted_hash !== undefined) entries[slot].trusted_hash = value.trusted_hash
@@ -147,7 +149,7 @@ async function list(bin: string, cwd: string, env: NodeJS.ProcessEnv, deadline: 
   }
 }
 
-function inventory(reply: Json, cwd: string, scratch: string, file: string, expected: Installed[]): Hook[] {
+function inventory(reply: Json, cwd: string, paths: Map<string, string>, file: string, expected: Installed[]): Hook[] {
   const entry: unknown = Array.isArray(reply.data) && reply.data.length === 1 && reply.data[0]
   if (!object(entry) || entry.cwd !== cwd || !Array.isArray(entry.hooks)) throw new ProbeError(malformed)
   for (const messages of [entry.warnings, entry.errors]) {
@@ -159,10 +161,15 @@ function inventory(reply: Json, cwd: string, scratch: string, file: string, expe
     if (!object(hook) || typeof hook.key !== "string" || byKey.has(hook.key)) throw new ProbeError(malformed)
     byKey.set(hook.key, hook)
   }
+  const sources = [...paths.values()]
+  let selected: string | undefined
   return expected.map(({ event, suffix, command }) => {
+    const [scratch, other] = sources.filter((path) => byKey.has(path + suffix))
+    if (!scratch || other || (selected && selected !== scratch)) throw new ProbeError(mismatch)
+    selected = scratch
     const hook = byKey.get(scratch + suffix)
     if (hook?.source !== "user" || hook.sourcePath !== scratch || hook.command !== command || hook.eventName !== event[0]!.toLowerCase() + event.slice(1))
-      throw new ProbeError("hooks/list did not match hooks.json")
+      throw new ProbeError(mismatch)
     const status = statuses.find((value) => value === hook.trustStatus)
     if (!status || typeof hook.enabled !== "boolean" || typeof hook.currentHash !== "string" || !hook.currentHash) throw new ProbeError(malformed)
     return { event, key: file + suffix, status: hook.enabled ? status : "disabled", currentHash: hook.currentHash }
@@ -200,6 +207,7 @@ export function codexTrustKey(
   binary: string,
   stamp: ReturnType<typeof binaryStamp>,
   version: string,
+  linked?: { real: string; explicit: boolean },
 ) {
   const { size, mtimeNs, ino, ctimeNs, packageHash } = stamp
   return sha256(
@@ -214,6 +222,7 @@ export function codexTrustKey(
       String(ctimeNs),
       packageHash,
       version,
+      ...(linked ? [linked.real, linked.explicit] : []),
     ]),
   )
 }
@@ -289,9 +298,9 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached, no
     const expected = installed(contents.toString("utf8"), prefixes)
     if (!expected.length) return { hooks: [], disabled }
     file = resolve(file)
-    const canonical = realpathSync(file)
-    if (canonical !== file) throw new ProbeError("ambiguous hooks.json path")
-    const codexHome = dirname(canonical)
+    const dir = dirname(file)
+    const codexHome = realpathSync(dir)
+    const linked = codexHome !== dir ? { real: codexHome, explicit: !!env.CODEX_HOME } : undefined
     if (!bin) throw new ProbeError("codex not found")
     let binary: string
     try {
@@ -304,7 +313,7 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached, no
     if (cached && (!stamp || !outsideCodexHome(dirname(path), codexHome))) throw new ProbeError("invalid cache")
     const entry = cached ? readCache(path, seconds()) : undefined
     if (!config && !bytes) throw new ProbeError("could not parse config.toml")
-    const key = (version: string) => stamp && codexTrustKey(file, contents, bytes, binary, stamp, version)
+    const key = (version: string) => stamp && codexTrustKey(file, contents, bytes, binary, stamp, version, linked)
     if (entry) {
       const { saved, version, disabled, age } = entry
       const hooks = cachedHooks(saved, file, expected)
@@ -316,22 +325,33 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached, no
     let hooks: Hook[]
     let version: string | undefined
     try {
-      const home = realpathSync(root)
-      const cwd = join(home, "work")
-      const dirs = {
-        CODEX_HOME: join(home, ".codex"),
-        XDG_CONFIG_HOME: join(home, ".config"),
-        XDG_DATA_HOME: join(home, ".data"),
-        XDG_STATE_HOME: join(home, ".state"),
-        XDG_CACHE_HOME: join(home, ".cache"),
+      const base = realpathSync(root)
+      const cwd = join(base, "work")
+      const home = linked ? join(base, "link") : base
+      const real = linked ? join(base, "home") : base
+      if (linked) {
+        mkdirSync(real, { mode: 0o700 })
+        symlinkSync(real, home)
       }
-      for (const dir of [cwd, ...Object.values(dirs)]) mkdirSync(dir, { mode: 0o700 })
-      const scratch = join(dirs.CODEX_HOME, "hooks.json")
-      writeFileSync(scratch, contents)
-      writeFileSync(join(dirs.CODEX_HOME, "config.toml"), scratchConfig(config, file, scratch))
-      const result = await list(binary, cwd, { PATH: env.PATH ?? "", HOME: home, ...dirs }, deadline)
+      const scratch = join(real, ".codex")
+      const dirs = {
+        XDG_CONFIG_HOME: join(base, ".config"),
+        XDG_DATA_HOME: join(base, ".data"),
+        XDG_STATE_HOME: join(base, ".state"),
+        XDG_CACHE_HOME: join(base, ".cache"),
+      }
+      for (const dir of [cwd, scratch, ...Object.values(dirs)]) mkdirSync(dir, { mode: 0o700 })
+      const probe: NodeJS.ProcessEnv = { PATH: env.PATH ?? "", HOME: home, ...dirs }
+      if (!linked || linked.explicit) probe.CODEX_HOME = join(home, ".codex")
+      // Codex may resolve an explicit home before looking up trust.
+      const paths = new Map([[file, join(home, ".codex", "hooks.json")]])
+      const copy = join(scratch, "hooks.json")
+      if (linked) paths.set(join(codexHome, "hooks.json"), copy)
+      writeFileSync(copy, contents)
+      writeFileSync(join(scratch, "config.toml"), scratchConfig(config, paths))
+      const result = await list(binary, cwd, probe, deadline)
       version = result.version
-      hooks = inventory(result.reply, cwd, scratch, file, expected)
+      hooks = inventory(result.reply, cwd, paths, file, expected)
     } finally {
       rmSync(root, { recursive: true, force: true, maxRetries: 2 })
     }

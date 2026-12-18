@@ -170,6 +170,72 @@ configuration and invocation implementation-defined, so it runs on `ts` and `ts-
 and on `rust` only when `SCP_BROKER_WAKERS=1` says the engine implements that binding.
 Wire-only wake tests remain in `broker wake and hibernation`.
 
+## Checking conformance cases
+
+After each broker, relay or hosted conformance run, CI checks Bun's JUnit report
+with `scripts/conformance-cases.ts`. It rejects empty or all-skipped runs and
+unexpected skips. With `--parity`, it compares the cases each engine ran with
+the cases listed for the reference engine.
+
+Run the case on every engine in the step unless the difference is intentional.
+Broker steps use `packages/conformance/src/broker/cases.json`. Relay and hosted
+steps use `packages/conformance/src/cases.json`. Give each entry a `reason`
+and remove any `stale entry` that no longer matches.
+
+- `exclude` lists engines that omit a reference case.
+- `only` lists engines that run a case absent from the reference.
+- `skip` records an intentional skip with `--named-skips`. It leaves parity checks in place.
+- `allow` records an expected prerequisite skip named `requires ...` and removes it from parity.
+
+These examples come from `packages/conformance/src/cases.json`.
+
+```json
+[
+  {
+    "kind": "exclude",
+    "engines": ["rust-sqlite", "rust-pg"],
+    "file": "packages/conformance/src/wire-hub.test.ts",
+    "describe": "hub wire scenarios",
+    "name": "remote MCP exchanges mail with a local CLI agent on a bridged machine",
+    "reason": "wire-hub.test.ts:107 registers the remote MCP exchange only for ts."
+  },
+  {
+    "kind": "only",
+    "engines": ["rust-sqlite"],
+    "file": "packages/conformance/src/judge.test.ts",
+    "describe": "relay judge admin commands",
+    "name": "the judge and hold commands act on a running relay",
+    "reason": "judge.test.ts:374 restricts the admin command suite to rust-sqlite."
+  },
+  {
+    "kind": "skip",
+    "engines": ["hosted"],
+    "file": "packages/conformance/src/xacct.test.ts",
+    "describe": "cross-account conformance",
+    "name": "the hosted relay keeps no cross-account contacts",
+    "reason": "xacct.test.ts:11 skips cross-account conformance because hosted keeps no cross-account contacts (targets.ts:35)."
+  },
+  {
+    "kind": "allow",
+    "engines": ["ts", "rust-sqlite", "rust-pg"],
+    "file": "packages/conformance/src/objectives-bridge-grants.test.ts",
+    "describe": "rust@hub spawn grants",
+    "name": "requires SCP_BROKER_BIN",
+    "reason": "objectives-bridge-grants.test.ts:295-297 skips the Rust broker here. The next CI step supplies its binary and runs the native spawn grants separately."
+  }
+]
+```
+
+To reproduce a failure, copy the failing step's commands and environment from
+`.github/workflows/ci.yml` or `.github/workflows/broker-turso.yml` and use a local
+JUnit path. For example, run the broker check from the repository root with Node on PATH.
+
+```sh
+SCP_BROKER_NODE=node bun test --reporter=junit --reporter-outfile=/tmp/broker.xml packages/conformance/src/broker
+bun scripts/conformance-cases.ts /tmp/broker.xml --engines ts,ts-node --reference ts \
+  --parity packages/conformance/src/broker/ --rules packages/conformance/src/broker/cases.json
+```
+
 ## Pinned broker compatibility
 
 ```sh

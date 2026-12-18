@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { type Broker, startBroker } from "@scp-dev/broker";
 import { type FakeHubServer, startFakeHubServer } from "@scp-dev/broker/testing";
 import { ObjectivesClient, type ObjTransport } from "@scp-dev/core";
-import { BrokerWire, type View, violations } from "../broker/wire";
+import { BrokerWire, type View } from "../broker/wire";
 import { ProcessTarget, waitFor } from "../targets";
 import { reviewLink } from "./review-bridge-link";
 import { opt, refused, required } from "./review-single";
@@ -50,7 +50,7 @@ class BrokerReviewMachine implements ReviewMachine {
     return this.link.closeCode;
   }
   async connect(params: Record<string, unknown>) {
-    const wire = await BrokerWire.connect(this.broker!.socket);
+    const wire = await BrokerWire.connect(this.broker!.socket, this.pool.violations);
     this.wires.push(wire);
     this.pool.links.set(wire, this.link);
     const hello = await wire.hello(params);
@@ -188,6 +188,7 @@ class BrokerReviewMachine implements ReviewMachine {
 }
 
 class BrokerReviewMachines implements ReviewMachines {
+  readonly violations: string[] = [];
   readonly live = new Map<string, BrokerReviewMachine>();
   readonly slugs = new Set<string>();
   private readonly owned: BrokerReviewMachine[] = [];
@@ -290,7 +291,7 @@ class BrokerReviewMachines implements ReviewMachines {
     try {
       await settle([...this.owned.map(async (m) => m.dispose()), this.personal?.stop() ?? Promise.resolve()]);
     } finally {
-      expect(violations.splice(0).map((v) => v.split(" against ")[0]!.split(":")[0])).toEqual([]);
+      expect(this.violations.splice(0).map((v) => v.split(" against ")[0]!.split(":")[0])).toEqual([]);
     }
   }
 }

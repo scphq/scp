@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::core::{Core, SharedCore};
+use crate::core::{Core, Holder, NamedLock, SharedCore, log};
 use crate::hooks::{HookCalls, HookHandler};
 use crate::paths::{BrokerLock, Paths};
 use crate::proto::{Limits, RpcError};
@@ -32,7 +32,7 @@ const TOUCH_PASS: Duration = Duration::from_secs(1);
 /// how long shutdown waits for the core, the chores and the connections before it stops without them
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 /// how long the core may stay held before the broker logs who took it last
-const CORE_HELD_WARN: Duration = Duration::from_secs(30);
+const CORE_HELD_WARN: Duration = Duration::from_secs(2);
 
 pub struct BrokerOptions {
     pub paths: Paths,
@@ -105,10 +105,8 @@ impl Broker {
         )
         .await
         .map_err(io::Error::other)?;
-        let bridge = crate::bridge::startup_bridge(&options.env, &options.paths.dir, |line| {
-            eprintln!("{line}")
-        })
-        .map(|config| crate::bridge::Bridge::attach(config, &mut core));
+        let bridge = crate::bridge::startup_bridge(&options.env, &options.paths.dir, log)
+            .map(|config| crate::bridge::Bridge::attach(config, &mut core));
         let cli = crate::launch::cli_launch(&options.env, &options.paths.dir);
         crate::objectives::configure(&mut core, &options.env, cli.as_deref())
             .await
@@ -154,7 +152,7 @@ impl Broker {
         let core = Arc::new(Mutex::new(core));
         {
             let shared = core.clone();
-            crate::objectives::spawn(&shared, &mut *core.lock().await);
+            crate::objectives::spawn(&shared, &mut *core.named("startup:objectives").await);
         }
         if let Some(bridge) = bridge {
             bridge.spawn(core.clone());
@@ -175,17 +173,23 @@ impl Broker {
         let mut connections = JoinSet::new();
         let mut idle_since = Instant::now();
         let mut ownership = tokio::time::interval(Duration::from_secs(2));
-        let (restart, stop_waiters, bridge) = {
-            let core = self.core.lock().await;
+        let (restart, stop_waiters, bridge, holder) = {
+            let core = self.core.named("startup").await;
             (
                 core.federation.restart.clone(),
                 core.state.stopping.clone(),
                 core.bridge(),
+                core.state.holder.clone(),
             )
         };
         let wakers = crate::wake::attach(&self.core).await;
         let mut chores = tokio::spawn(chores(self.core.clone(), stopping.clone()));
-        let watchdog = tokio::spawn(watchdog(self.core.clone(), stopping.clone()));
+        let watchdog = tokio::spawn(watchdog(
+            self.core.clone(),
+            holder.clone(),
+            stopping.clone(),
+            log,
+        ));
         let running = crate::tasks::TaskPid::default();
         let tasks = self
             .task
@@ -234,7 +238,7 @@ impl Broker {
         if let Some(bridge) = &bridge {
             bridge.stop();
         }
-        match tokio::time::timeout(SHUTDOWN_WAIT / 3, self.core.lock()).await {
+        match tokio::time::timeout(SHUTDOWN_WAIT / 3, self.core.named("shutdown")).await {
             Ok(mut core) => {
                 core.state.closing = true;
                 if let Some(external) = &core.obj.external {
@@ -243,10 +247,10 @@ impl Broker {
                         .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
             }
-            Err(_) => eprintln!(
+            Err(_) => log(&format!(
                 "relay broker: the core stayed busy at shutdown ({}); stopping without it",
-                crate::core::last_taken()
-            ),
+                shutdown_holder(&holder)
+            )),
         }
         stop_waiters.notify_waiters();
         let _ = stop.send(true);
@@ -270,7 +274,8 @@ impl Broker {
             connections.abort_all();
             while connections.join_next().await.is_some() {}
         }
-        if let Ok(core) = tokio::time::timeout(SHUTDOWN_WAIT / 3, self.core.lock()).await
+        if let Ok(core) =
+            tokio::time::timeout(SHUTDOWN_WAIT / 3, self.core.named("shutdown:flush")).await
             && let Err(error) = core.store.flush().await
         {
             tracing::error!(%error, "touch write failed");
@@ -301,12 +306,12 @@ async fn chores(core: SharedCore, mut stopping: watch::Receiver<bool>) {
         tokio::select! {
             _ = stopping.changed() => return,
             _ = touches.tick() => {
-                if let Err(error) = core.lock().await.store.flush().await {
+                if let Err(error) = core.named("flush").await.store.flush().await {
                     tracing::error!(%error, "touch write failed");
                 }
             },
             _ = presence.tick() => {
-                let core = core.lock().await;
+                let core = core.named("presence").await;
                 if let Err(error) = core.store.flush().await {
                     tracing::error!(%error, "touch write failed");
                 }
@@ -316,12 +321,12 @@ async fn chores(core: SharedCore, mut stopping: watch::Receiver<bool>) {
                 }
             },
             _ = judge.tick() => {
-                if let Err(error) = core.lock().await.judge_sweep().await {
+                if let Err(error) = core.named("judge_sweep").await.judge_sweep().await {
                     tracing::error!(%error, "judge sweep failed");
                 }
             },
             _ = sweeper.tick() => {
-                if let Err(error) = core.lock().await.sweep().await {
+                if let Err(error) = core.named("sweep").await.sweep().await {
                     tracing::error!(%error, "sweep failed");
                 }
             },
@@ -332,31 +337,66 @@ async fn chores(core: SharedCore, mut stopping: watch::Receiver<bool>) {
     }
 }
 
-/// logs, loudly and once per stretch, a core held past [`CORE_HELD_WARN`], naming the request that took it last
-async fn watchdog(core: SharedCore, mut stopping: watch::Receiver<bool>) {
-    let mut check = tokio::time::interval(Duration::from_secs(5));
+fn shutdown_holder(holder: &Holder) -> String {
+    match holder.last() {
+        Some((name, at)) => format!("{name}, {} s ago", at.elapsed().as_secs()),
+        None => "unknown".into(),
+    }
+}
+
+/// Sample without joining the mutex queue. A handoff to an unnamed holder between samples
+/// can extend the measured duration past the last recorded holder's release.
+async fn watchdog(
+    core: SharedCore,
+    holder: Arc<Holder>,
+    mut stopping: watch::Receiver<bool>,
+    report: impl Fn(&str),
+) {
+    let mut check = tokio::time::interval(Duration::from_millis(100));
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut warned: Option<(String, Instant)> = None;
+    let mut free = holder.last().map_or_else(Instant::now, |(_, at)| at);
     loop {
         tokio::select! {
             _ = stopping.changed() => return,
             _ = check.tick() => {}
         }
-        let held = tokio::select! {
-            _ = stopping.changed() => return,
-            held = tokio::time::timeout(CORE_HELD_WARN, core.lock()) => held,
+        let now = Instant::now();
+        let current = if core.try_lock().is_ok() {
+            free = now;
+            None
+        } else {
+            Some(
+                holder
+                    .last()
+                    .filter(|(_, at)| *at >= free)
+                    .unwrap_or_else(|| ("an unknown holder".into(), free)),
+            )
         };
-        if held.is_ok() {
+        if warned == current {
             continue;
         }
-        eprintln!(
-            "relay broker: the core has been held for more than {} s; every request waits behind it ({})",
-            CORE_HELD_WARN.as_secs(),
-            crate::core::last_taken()
-        );
-        tokio::select! {
-            _ = stopping.changed() => return,
-            _ = core.lock() => {}
+        if let Some((name, at)) = warned.take() {
+            let end = current.as_ref().map_or(now, |(_, next)| *next);
+            let event = if current.is_some() {
+                "changed hands"
+            } else {
+                "is free again"
+            };
+            report(&format!(
+                "relay broker: the core {event} after {} ms (last taken by {name})",
+                end.saturating_duration_since(at).as_millis()
+            ));
         }
-        eprintln!("relay broker: the core is free again");
+        if let Some((name, at)) = current
+            && now.saturating_duration_since(at) >= CORE_HELD_WARN
+        {
+            report(&format!(
+                "relay broker: the core has been held for {} s, last taken by {name}; every request waits behind it",
+                CORE_HELD_WARN.as_secs()
+            ));
+            warned = Some((name, at));
+        }
     }
 }
 
@@ -401,9 +441,39 @@ pub struct Request {
     pub params: Map<String, Value>,
 }
 
-/// a line whose unpaired surrogate escapes, which JSON allows and serde refuses, read as U+0000, so the objectives engine or a send's
-/// decision or choice refuses the string as invalid_params; pairs are kept
-fn mend_surrogates(line: &str) -> Option<String> {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ClientOffer {
+    pub(crate) legacy: bool,
+    pub(crate) agent_search: bool,
+}
+
+impl ClientOffer {
+    pub(crate) fn from_hello(params: &Map<String, Value>) -> Self {
+        let offers = |name: &str| {
+            params
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .is_some_and(|caps| caps.iter().any(|c| c == name))
+        };
+        Self {
+            legacy: !offers(scp_core::address::LOCAL_ADDRESSES),
+            agent_search: offers(crate::search::AGENT_SEARCH),
+        }
+    }
+}
+
+pub(crate) fn advertise_hook(result: &mut Value) {
+    crate::hooks::advertise(result);
+    // Without objectives, the hook would otherwise follow agent_search.
+    if let Some(caps) = result["capabilities"].as_array_mut()
+        && let Some(at) = caps.iter().position(|c| c == crate::search::AGENT_SEARCH)
+    {
+        caps[at..].rotate_left(1);
+    }
+}
+
+/// Replace only unpaired surrogate escapes, which JSON allows and serde refuses.
+fn mend_surrogates(line: &str, replacement: &str) -> Option<String> {
     let hex = |at: usize| {
         line.get(at..at + 6)
             .filter(|e| e.starts_with("\\u"))
@@ -427,7 +497,7 @@ fn mend_surrogates(line: &str) -> Option<String> {
                 i += 12;
             }
             Some(0xD800..=0xDFFF) => {
-                out.push_str("\\u0000");
+                out.push_str(replacement);
                 mended = true;
                 i += 6;
             }
@@ -470,21 +540,33 @@ fn unparsable(line: &str, error: &serde_json::Error) -> Value {
     RpcError::invalid_params(message).frame(id)
 }
 
+/// Unpaired surrogates read as U+0000, so the objectives engine or a send's decision or choice refuses the string `invalid_params`.
+fn invalid_unicode_request(line: &str) -> Option<Value> {
+    let mut request: Value = serde_json::from_str(&mend_surrogates(line, "\\u0000")?).ok()?;
+    let method = request["method"].as_str()?;
+    if method.starts_with("obj_")
+        || (matches!(method, "send" | "ask")
+            && ["decision", "choice"]
+                .iter()
+                .any(|k| request["params"].get(k).is_some_and(|v| !v.is_null())))
+    {
+        return Some(request);
+    }
+    if request["method"] != "list" || request["params"].get("query").is_none() {
+        return None;
+    }
+    // Two replacements distinguish a malformed query from a literal NUL elsewhere.
+    let other: Value = serde_json::from_str(&mend_surrogates(line, "\\u0001")?).ok()?;
+    if request["params"]["query"] == other["params"]["query"] {
+        return None;
+    }
+    request["params"]["query"] = Value::Null;
+    Some(request)
+}
+
 pub fn parse_request(line: &str) -> Result<Request, Value> {
-    let parsed = serde_json::from_str::<Value>(line).or_else(|error| {
-        mend_surrogates(line)
-            .and_then(|mended| serde_json::from_str::<Value>(&mended).ok())
-            .filter(|v| {
-                v["method"].as_str().is_some_and(|m| {
-                    m.starts_with("obj_")
-                        || (matches!(m, "send" | "ask")
-                            && ["decision", "choice"]
-                                .iter()
-                                .any(|k| v["params"].get(k).is_some_and(|v| !v.is_null())))
-                })
-            })
-            .ok_or(error)
-    });
+    let parsed = serde_json::from_str::<Value>(line)
+        .or_else(|error| invalid_unicode_request(line).ok_or(error));
     let value: Value = parsed.map_err(|error| unparsable(line, &error))?;
     let object = value.as_object().ok_or_else(|| {
         RpcError::invalid_request("a request is a JSON object").frame(Value::Null)
@@ -601,7 +683,7 @@ pub(crate) async fn serve_connection(
 ) {
     let (events, mut fleet) = mpsc::unbounded_channel::<Value>();
     let (conn, closed) = {
-        let mut core = core.lock().await;
+        let mut core = core.named("connect").await;
         let conn = core.state.connect();
         let connection = core.state.connections.get_mut(&conn);
         let closed = connection.map(|c| {
@@ -663,7 +745,7 @@ pub(crate) async fn serve_connection(
             _ = requests.join_next(), if !requests.is_empty() => {},
             Some(event) = fleet.recv() => {
                 if !output.send_event(event) {
-                    let mut core = core.lock().await;
+                    let mut core = core.named("watch:lagged").await;
                     if let Some(connection) = core.state.connections.get_mut(&conn) {
                         connection.watching = false;
                     }
@@ -677,7 +759,7 @@ pub(crate) async fn serve_connection(
             read = reader.read(&mut chunk), if !too_large => {
                 let size = match read { Ok(0) | Err(_) => break, Ok(size) => size };
                 let (batch, over_cap) = lines.push(&chunk[..size]);
-                if over_cap && let Some(c) = core.lock().await.state.connections.get_mut(&conn) {
+                if over_cap && let Some(c) = core.named("oversize").await.state.connections.get_mut(&conn) {
                     c.ended = true;
                 }
                 if lines.buffered() == 0 || !batch.is_empty() { partial_since = None; }
@@ -701,7 +783,7 @@ pub(crate) async fn serve_connection(
                     {
                         let (handler, calls, output, plain) = (handler.clone(), calls.clone(), output.clone(), !not_plain);
                         requests.spawn(async move {
-                            let result = calls.dispatch(handler, plain, &request.method, &request.params).await;
+                            let result = calls.dispatch(handler, plain, &request.method, &request.params, request.id.is_some()).await;
                             if let Some(id) = request.id {
                                 output.send(match result {
                                     Ok(result) => json!({"jsonrpc":"2.0", "id":id, "result":result}),
@@ -722,12 +804,12 @@ pub(crate) async fn serve_connection(
                     let advertise = hook.is_some() && request.method == "hello";
                     let hello = request.method == "hello";
                     if hello && !output.greeted.load(Ordering::SeqCst) {
-                        let announced = request.params.get("capabilities").and_then(Value::as_array).is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(scp_core::address::LOCAL_ADDRESSES)));
-                        output.legacy.store(!announced, Ordering::SeqCst);
+                        let offer = ClientOffer::from_hello(&request.params);
+                        output.legacy.store(offer.legacy, Ordering::SeqCst);
                     }
                     requests.spawn(async move {
                         let mut result = Core::execute(core, guard, conn, request.method, request.params).await;
-                        if advertise && let Ok(result) = &mut result { crate::hooks::advertise(result); }
+                        if advertise && let Ok(result) = &mut result { advertise_hook(result); }
                         if hello && result.is_ok() { output.greeted.store(true, Ordering::SeqCst); }
                         if let Some(id) = request.id {
                             output.send(match result {
@@ -745,7 +827,7 @@ pub(crate) async fn serve_connection(
         calls.close();
     }
     {
-        let mut core = core.lock().await;
+        let mut core = core.named("disconnect").await;
         if let Some(frame) = core
             .state
             .connections
@@ -1030,6 +1112,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn watchdog_reports_the_last_named_holder_across_an_unnamed_handoff() {
+        let dir = std::env::temp_dir().join(format!("scp-watch-{:016x}", rand::random::<u64>()));
+        tokio::fs::create_dir(&dir).await.expect("directory");
+        let paths = Paths::new(dir.clone());
+        let store = Arc::new(SqliteStore::open(&paths.database).expect("store"));
+        let core = Core::new(store, Limits::default(), paths, dir.join("policy.json"))
+            .await
+            .expect("core");
+        let core = Arc::new(Mutex::new(core));
+        tokio::time::pause();
+        let (stop, stopping) = watch::channel(false);
+        let (log, mut lines) = mpsc::unbounded_channel();
+        let guard = core.named("bridge:snapshot").await;
+        let start = Instant::now();
+        let monitor = tokio::spawn(watchdog(
+            core.clone(),
+            guard.state.holder.clone(),
+            stopping,
+            move |line| log.send(line.to_owned()).unwrap(),
+        ));
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        let warning = lines.try_recv().expect("warning at two seconds");
+        assert!(warning.contains("the core has been held for 2 s, last taken by bridge:snapshot"));
+        assert_eq!(
+            shutdown_holder(&guard.state.holder),
+            "bridge:snapshot, 2 s ago"
+        );
+        drop(guard);
+        let unnamed = core.lock().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(lines.try_recv().is_err());
+        drop(unnamed);
+        let next = core.named("sweep").await;
+        let elapsed = start.elapsed().as_millis();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let released = lines.try_recv().expect("end of hold");
+        assert_eq!(
+            released,
+            format!(
+                "relay broker: the core changed hands after {elapsed} ms (last taken by bridge:snapshot)"
+            )
+        );
+        drop(next);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let unnamed = core.lock().await;
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        let warning = lines.try_recv().expect("unnamed hold");
+        assert!(warning.contains("last taken by an unknown holder"));
+        drop(unnamed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let free = lines.try_recv().expect("free sample");
+        assert!(free.contains("the core is free again after"));
+        assert!(free.ends_with("(last taken by an unknown holder)"));
+        stop.send(true).unwrap();
+        monitor.await.unwrap();
+        tokio::time::resume();
+        drop(core);
+        tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+
+    #[tokio::test]
     async fn shutdown_finishes_while_a_request_holds_the_core() {
         let dir = std::env::temp_dir().join(format!("scp-held-{:016x}", rand::random::<u64>()));
         let broker = Broker::start(BrokerOptions {
@@ -1230,6 +1373,8 @@ mod tests {
                 .await
                 .expect("replica")
                 .expect("a free reader");
+            assert!(Arc::ptr_eq(&core.state.hooks, &replica.state.hooks));
+            assert!(Arc::ptr_eq(&core.state.holder, &replica.state.holder));
             (conn, locked, replica)
         };
         let mut late = open();

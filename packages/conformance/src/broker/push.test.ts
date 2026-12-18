@@ -11,7 +11,7 @@ async function setup(start: Start, noPush = false) {
   const hook = await broker.hook({ handle: "main", ...claim });
   const grant = await main.request<{ token: string; steer: { key: string; parent: string } }>("grant", { name: "w1", spawn: true, no_push: noPush });
   const worker = await broker.agent("w1", "codex", {}, { grant: grant.token, process: key(999991), session: "worker-session" });
-  return { broker, main, hook, worker, grant };
+  return { broker, main, hook, worker, grant, claim };
 }
 
 brokerSuite("broker push", (start) => {
@@ -72,6 +72,33 @@ brokerSuite("broker push", (start) => {
     await main.request("wake", { via: "none" });
     expect(await hook.request("stop_wait", { wait_s: 0 })).not.toHaveProperty("wakeable");
   });
+
+  for (const via of ["channels", "spawn-resume"] as const) {
+    test(`a stop still waits with ${via === "channels" ? "a hook waker in restart grace" : "a live spawn-resume waker"}`, async () => {
+      const { broker, main, hook, worker, claim } = await setup(start);
+      if (via === "channels") {
+        const waker = await broker.hook({ handle: "main", ...claim });
+        await waker.request("wake", { via });
+        expect(await hook.request("inject", { stop: true })).toMatchObject({ wakeable: true });
+        await waker.close();
+      } else {
+        await main.request("wake", { via });
+      }
+      expect(await hook.request("whoami")).toMatchObject({ wake: via });
+      const count = await hook.request("inject", { stop: true });
+      expect(count).toMatchObject({ workers: 1, block: false });
+      expect(count).not.toHaveProperty("wakeable");
+      const began = Date.now();
+      const waited = await hook.request("stop_wait", { wait_s: 0.2 });
+      expect(Date.now() - began).toBeGreaterThanOrEqual(150);
+      expect(waited).toMatchObject({ workers: ["local/w1"], messages: [] });
+      expect(waited).not.toHaveProperty("wakeable");
+      await worker.request("send", { to: "main", body: "result" });
+      const push = await hook.request("inject", { stop: true, push_now: true });
+      expect(push).toMatchObject({ worker_unread: 1, messages: [{ body: { text: "result" } }] });
+      expect(push).not.toHaveProperty("wakeable");
+    });
+  }
 
   test("no_push workers hold no stop and leave ordinary unread messages", async () => {
     const { hook, worker, main } = await setup(start, true);

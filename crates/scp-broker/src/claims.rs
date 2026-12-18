@@ -1594,10 +1594,22 @@ impl Core {
         };
         let replace =
             fresh.is_some() && self.obj.external.is_none() && self.obj.engine.reviews_enabled();
+        let accepted_process = text(&row, "process")
+            .filter(|_| keep)
+            .or(written.process.as_deref());
+        let owning_hook = transient
+            && !foreign_hook
+            && accepted_process.is_none_or(|p| {
+                fields
+                    .process
+                    .as_deref()
+                    .is_some_and(|s| same_harness(p, s))
+            });
         let restore = if replace { ",handle = ?" } else { "" };
         let query = format!(
             "UPDATE endpoints SET harness = ?,model = {},cwd = {},parent = {},labels = {},session = ?,harness_origin = {},process = {},process_key = ?,token_hash = {},connections = connections + ?,last_seen = ?,hook_seen = CASE WHEN ? IS NOT NULL AND (hook_ended IS NULL OR hook_ended < ?) THEN ? ELSE hook_seen END,
              hook_turn = CASE WHEN ? THEN ? WHEN ? OR hook_seen IS NULL OR (? IS NOT NULL AND session IS NOT ?) OR hook_turn <= reset_at THEN NULL ELSE hook_turn END,
+             hook_owned = CASE WHEN ? THEN ? WHEN process IS NOT ? THEN NULL ELSE hook_owned END,
              surface = CASE WHEN ? = 1 THEN ? ELSE surface END{restore} WHERE id = ?",
             field("model"),
             field("cwd"),
@@ -1650,6 +1662,9 @@ impl Core {
             SqlValue::Int(i64::from(fresh.is_some())),
             opt(session.as_deref()),
             opt(session.as_deref()),
+            SqlValue::Int(i64::from(owning_hook)),
+            SqlValue::Int(now_ms()),
+            opt(accepted_process),
             SqlValue::Int(i64::from(
                 !transient && !scope.exact && scope.subagent.is_none(),
             )),

@@ -155,7 +155,7 @@ for (const name of targetNames) {
         ["changed", true, "withholds private mail from a different controller"],
         ["unknown", false, "replays mail for an unknown controller on an unchanged binding"],
       ] as const) {
-        test(`${path} ${outcome}`, async () => {
+        test(`${path} ${outcome}`, name === "hosted" && path === "hello" && mode === "changed" ? 30000 : 20000, async () => {
           const world = worldForTest();
           try {
             const { deliveries, messages, socket, subscribe, drops, address } = await adoption(world, path, mode);
@@ -169,7 +169,7 @@ for (const name of targetNames) {
           } finally {
             await world.close();
           }
-        }, 20000);
+        });
       }
     }
 

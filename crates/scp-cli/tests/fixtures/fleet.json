@@ -729,6 +729,362 @@
       ]
     }
   ],
+  "find": [
+    {
+      "result": {
+        "endpoints": [
+          {
+            "id": "ep_local/z",
+            "address": "local/z",
+            "kind": "agent",
+            "harness": "cli",
+            "cwd": "/home/u/docs",
+            "labels": {
+              "machine": "desk"
+            },
+            "title": "Index \"docs\"",
+            "presence": "offline",
+            "status": null,
+            "parent": null,
+            "wake": null,
+            "hook_note": "no_hook_reported"
+          },
+          {
+            "id": "ep_local/a",
+            "address": "local/a",
+            "kind": "agent",
+            "harness": "shell",
+            "cwd": null,
+            "labels": {
+              "machine": "desk"
+            },
+            "title": null,
+            "presence": "online",
+            "status": {
+              "state": "working",
+              "note": "check  docs"
+            },
+            "parent": null,
+            "wake": null,
+            "delivery_note": "no_push"
+          }
+        ],
+        "omitted": 0
+      },
+      "me": {
+        "id": "ep_local/a"
+      },
+      "text": "2 matches (quoted text is agent-written)\nADDRESS        HARNESS  TITLE         PRESENCE                          WAKE  STATUS                  LABELS  CWD\nlocal/z        cli      Index \"docs\"  offline (no swarm hook reported)  turn  -                               ~/docs\nlocal/a (you)  shell                  online                            turn  working: \"check  docs\"\n  local/a: no push connection: mail waits for its next prompt or tool call; restart this session's MCP server\n",
+      "json": "{\n  \"endpoints\": [\n    {\n      \"id\": \"ep_local/z\",\n      \"address\": \"local/z\",\n      \"kind\": \"agent\",\n      \"harness\": \"cli\",\n      \"cwd\": \"/home/u/docs\",\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": \"Index \\\"docs\\\"\",\n      \"presence\": \"offline\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null,\n      \"hook_note\": \"no_hook_reported\"\n    },\n    {\n      \"id\": \"ep_local/a\",\n      \"address\": \"local/a\",\n      \"kind\": \"agent\",\n      \"harness\": \"shell\",\n      \"cwd\": null,\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": {\n        \"state\": \"working\",\n        \"note\": \"check  docs\"\n      },\n      \"parent\": null,\n      \"wake\": null,\n      \"delivery_note\": \"no_push\"\n    }\n  ],\n  \"omitted\": 0\n}\n"
+    },
+    {
+      "result": {
+        "endpoints": [
+          {
+            "id": "ep_local/z",
+            "address": "local/z",
+            "kind": "agent",
+            "harness": "cli",
+            "cwd": "/home/u/docs",
+            "labels": {
+              "machine": "desk"
+            },
+            "title": "Index \"docs\"",
+            "presence": "offline",
+            "status": null,
+            "parent": null,
+            "wake": null,
+            "hook_note": "no_hook_reported"
+          }
+        ],
+        "omitted": 0
+      },
+      "me": {
+        "id": "ep_local/a"
+      },
+      "text": "1 match (quoted text is agent-written)\nADDRESS  HARNESS  TITLE         PRESENCE                          WAKE  STATUS  LABELS  CWD\nlocal/z  cli      Index \"docs\"  offline (no swarm hook reported)  turn  -               ~/docs\n",
+      "json": "{\n  \"endpoints\": [\n    {\n      \"id\": \"ep_local/z\",\n      \"address\": \"local/z\",\n      \"kind\": \"agent\",\n      \"harness\": \"cli\",\n      \"cwd\": \"/home/u/docs\",\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": \"Index \\\"docs\\\"\",\n      \"presence\": \"offline\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null,\n      \"hook_note\": \"no_hook_reported\"\n    }\n  ],\n  \"omitted\": 0\n}\n"
+    },
+    {
+      "result": {
+        "endpoints": [
+          {
+            "id": "ep_local/a",
+            "address": "local/a",
+            "kind": "agent",
+            "harness": "shell",
+            "cwd": null,
+            "labels": {
+              "machine": "desk"
+            },
+            "title": null,
+            "presence": "online",
+            "status": {
+              "state": "working",
+              "note": "check  docs"
+            },
+            "parent": null,
+            "wake": null,
+            "delivery_note": "no_push"
+          }
+        ],
+        "omitted": 0
+      },
+      "me": {
+        "id": "ep_local/a"
+      },
+      "text": "1 match (quoted text is agent-written)\nADDRESS        HARNESS  TITLE  PRESENCE  WAKE  STATUS                  LABELS  CWD\nlocal/a (you)  shell           online    turn  working: \"check  docs\"\n  local/a: no push connection: mail waits for its next prompt or tool call; restart this session's MCP server\n",
+      "json": "{\n  \"endpoints\": [\n    {\n      \"id\": \"ep_local/a\",\n      \"address\": \"local/a\",\n      \"kind\": \"agent\",\n      \"harness\": \"shell\",\n      \"cwd\": null,\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": {\n        \"state\": \"working\",\n        \"note\": \"check  docs\"\n      },\n      \"parent\": null,\n      \"wake\": null,\n      \"delivery_note\": \"no_push\"\n    }\n  ],\n  \"omitted\": 0\n}\n"
+    },
+    {
+      "result": {
+        "endpoints": [
+          {
+            "id": "ep_local/docs",
+            "address": "local/docs",
+            "kind": "agent",
+            "harness": "shell",
+            "cwd": null,
+            "labels": {
+              "machine": "desk"
+            },
+            "title": "Check links",
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null,
+            "delivery_note": "no_push"
+          },
+          {
+            "id": "ep_local/a",
+            "address": "local/a",
+            "kind": "agent",
+            "harness": "cli",
+            "cwd": "/home/u/docs",
+            "labels": {
+              "machine": "desk"
+            },
+            "title": "Index docs",
+            "presence": "online",
+            "status": null,
+            "parent": "local/docs",
+            "wake": null
+          }
+        ],
+        "omitted": 0
+      },
+      "me": {
+        "id": "ep_local/a"
+      },
+      "text": "2 matches (quoted text is agent-written)\nADDRESS        HARNESS  TITLE        PRESENCE  WAKE  STATUS  LABELS  CWD\nlocal/docs     shell    Check links  online    turn  -\nlocal/a (you)  cli      Index docs   online    turn  -               ~/docs\n  local/docs: no push connection: mail waits for its next prompt or tool call; restart this session's MCP server\n",
+      "json": "{\n  \"endpoints\": [\n    {\n      \"id\": \"ep_local/docs\",\n      \"address\": \"local/docs\",\n      \"kind\": \"agent\",\n      \"harness\": \"shell\",\n      \"cwd\": null,\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": \"Check links\",\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null,\n      \"delivery_note\": \"no_push\"\n    },\n    {\n      \"id\": \"ep_local/a\",\n      \"address\": \"local/a\",\n      \"kind\": \"agent\",\n      \"harness\": \"cli\",\n      \"cwd\": \"/home/u/docs\",\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": \"Index docs\",\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": \"local/docs\",\n      \"wake\": null\n    }\n  ],\n  \"omitted\": 0\n}\n"
+    },
+    {
+      "result": {
+        "endpoints": [],
+        "omitted": 0
+      },
+      "me": {
+        "id": "ep_local/a"
+      },
+      "text": "No matching agents.\n",
+      "json": "{\n  \"endpoints\": [],\n  \"omitted\": 0\n}\n"
+    },
+    {
+      "result": {
+        "endpoints": [],
+        "omitted": 0,
+        "more_in_all": true
+      },
+      "me": {
+        "id": "ep_local/a"
+      },
+      "text": "No matching agents. Offline or historic matches exist. Try --all.\n",
+      "json": "{\n  \"endpoints\": [],\n  \"omitted\": 0,\n  \"more_in_all\": true\n}\n"
+    },
+    {
+      "result": {
+        "endpoints": [
+          {
+            "id": "ep_local/build0",
+            "address": "local/build0",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {
+              "machine": "desk"
+            },
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build1",
+            "address": "local/build1",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {
+              "machine": "desk"
+            },
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build2",
+            "address": "local/build2",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {
+              "machine": "desk"
+            },
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build3",
+            "address": "local/build3",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {
+              "machine": "desk"
+            },
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build4",
+            "address": "local/build4",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {
+              "machine": "desk"
+            },
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build5",
+            "address": "local/build5",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {
+              "machine": "desk"
+            },
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build6",
+            "address": "local/build6",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {
+              "machine": "desk"
+            },
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build7",
+            "address": "local/build7",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {
+              "machine": "desk"
+            },
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build8",
+            "address": "local/build8",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {
+              "machine": "desk"
+            },
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/build9",
+            "address": "local/build9",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {
+              "machine": "desk"
+            },
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          }
+        ],
+        "omitted": 3
+      },
+      "me": {
+        "id": "ep_local/a"
+      },
+      "text": "10 matches (quoted text is agent-written)\nADDRESS       HARNESS  TITLE  PRESENCE  WAKE  STATUS  LABELS  CWD\nlocal/build0  codex           online    turn  -\nlocal/build1  codex           online    turn  -\nlocal/build2  codex           online    turn  -\nlocal/build3  codex           online    turn  -\nlocal/build4  codex           online    turn  -\nlocal/build5  codex           online    turn  -\nlocal/build6  codex           online    turn  -\nlocal/build7  codex           online    turn  -\nlocal/build8  codex           online    turn  -\nlocal/build9  codex           online    turn  -\n3 more matches. Narrow the query.\n",
+      "json": "{\n  \"endpoints\": [\n    {\n      \"id\": \"ep_local/build0\",\n      \"address\": \"local/build0\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build1\",\n      \"address\": \"local/build1\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build2\",\n      \"address\": \"local/build2\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build3\",\n      \"address\": \"local/build3\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build4\",\n      \"address\": \"local/build4\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build5\",\n      \"address\": \"local/build5\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build6\",\n      \"address\": \"local/build6\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build7\",\n      \"address\": \"local/build7\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build8\",\n      \"address\": \"local/build8\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    },\n    {\n      \"id\": \"ep_local/build9\",\n      \"address\": \"local/build9\",\n      \"kind\": \"agent\",\n      \"harness\": \"codex\",\n      \"cwd\": null,\n      \"labels\": {\n        \"machine\": \"desk\"\n      },\n      \"title\": null,\n      \"presence\": \"online\",\n      \"status\": null,\n      \"parent\": null,\n      \"wake\": null\n    }\n  ],\n  \"omitted\": 3\n}\n"
+    }
+  ],
+  "list": {
+    "roster": {
+      "endpoints": [
+        {
+          "id": "ep_local/old",
+          "address": "local/old",
+          "kind": "agent",
+          "harness": "cli",
+          "cwd": null,
+          "labels": {},
+          "title": null,
+          "presence": "offline",
+          "status": null,
+          "parent": null,
+          "wake": null
+        }
+      ]
+    },
+    "json": "{\n  \"endpoints\": [],\n  \"hidden\": 1\n}\n"
+  },
   "summaries": [
     {
       "snapshot": {
@@ -1260,6 +1616,80 @@
       "snapshot": {
         "endpoints": [
           {
+            "id": "ep_local/z",
+            "address": "local/z",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null,
+            "hook_note": "no_hook_reported"
+          },
+          {
+            "id": "ep_local/a",
+            "address": "local/a",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "idle",
+            "status": {
+              "state": "waiting",
+              "note": "review"
+            },
+            "parent": null,
+            "wake": null,
+            "hook_note": "no_hook_reported"
+          },
+          {
+            "id": "ep_local/b",
+            "address": "local/b",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          }
+        ],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "late": 3,
+            "abandoned": 1
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "hooks: 3 answered late, 1 abandoned since start",
+        "",
+        "agents: 2 online, 1 idle, 0 offline",
+        "  codex: 1 waiting, 2 no status",
+        "",
+        "no swarm hook reported:",
+        "  local/a",
+        "  local/z",
+        "Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).",
+        "",
+        "waiting or blocked:",
+        "  local/a waiting: \"review\""
+      ],
+      "quotes": true
+    },
+    {
+      "snapshot": {
+        "endpoints": [
+          {
             "id": "ep_me",
             "address": "local/",
             "kind": "human",
@@ -1472,8 +1902,151 @@
         "  local/w_1 waiting: \"review\""
       ],
       "quotes": true
+    },
+    {
+      "snapshot": {
+        "endpoints": [],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "late": 3,
+            "abandoned": 1
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "hooks: 3 answered late, 1 abandoned since start",
+        "",
+        "agents: 0 online, 0 idle, 0 offline"
+      ],
+      "quotes": false
+    },
+    {
+      "snapshot": {
+        "endpoints": [],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "late": 0,
+            "abandoned": 0
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "",
+        "agents: 0 online, 0 idle, 0 offline"
+      ],
+      "quotes": false
+    },
+    {
+      "snapshot": {
+        "endpoints": [],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "abandoned": " 2 "
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "hooks: 0 answered late, 2 abandoned since start",
+        "",
+        "agents: 0 online, 0 idle, 0 offline"
+      ],
+      "quotes": false
+    },
+    {
+      "snapshot": {
+        "endpoints": [],
+        "activity": [],
+        "broker": {
+          "hooks": {
+            "late": "0",
+            "abandoned": -1
+          }
+        }
+      },
+      "me": null,
+      "all": false,
+      "lines": [
+        "",
+        "agents: 0 online, 0 idle, 0 offline"
+      ],
+      "quotes": false
     }
   ],
+  "notes": {
+    "row": {
+      "id": "ep_local/a",
+      "address": "local/a",
+      "kind": "agent",
+      "harness": "codex",
+      "cwd": null,
+      "labels": {},
+      "title": null,
+      "presence": "online",
+      "status": null,
+      "parent": null,
+      "wake": null,
+      "hook_note": "no_hook_reported",
+      "delivery_note": "no_push"
+    },
+    "snapshot": {
+      "endpoints": [
+        {
+          "id": "ep_local/a",
+          "address": "local/a",
+          "kind": "agent",
+          "harness": "codex",
+          "cwd": null,
+          "labels": {},
+          "title": null,
+          "presence": "online",
+          "status": null,
+          "parent": null,
+          "wake": null,
+          "hook_note": "no_hook_reported"
+        }
+      ],
+      "activity": [],
+      "broker": {
+        "hooks": {
+          "late": 3,
+          "abandoned": 1
+        }
+      }
+    },
+    "endpoints": [
+      "ADDRESS      TITLE  PRESENCE                         WAKE  STATUS  LABELS  CWD",
+      "laptop",
+      "  codex",
+      "    local/a         online (no swarm hook reported)  turn  -",
+      "  local/a: no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+    ],
+    "tree": [
+      "ADDRESS  SCOPE  TITLE  PRESENCE                         WAKE  STATUS  LABELS  CWD",
+      "local/a  open          online (no swarm hook reported)  turn  -",
+      "  local/a: no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+    ],
+    "status": [
+      "hooks: 3 answered late, 1 abandoned since start",
+      "",
+      "agents: 1 online, 0 idle, 0 offline",
+      "  codex: 1 no status",
+      "",
+      "no swarm hook reported:",
+      "  local/a",
+      "Run `codex` interactively once and choose \"Trust all and continue\" at \"Hooks need review\" (or approve the swarm hooks in /hooks).",
+      "  local/a: no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+    ],
+    "relay_list": "local/a  codex  online  no swarm hook reported  no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+  },
   "events": [
     {
       "event": {

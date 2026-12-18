@@ -1,9 +1,8 @@
-//! What list, peers, status and watch print, as lines: the tables, the tree, the summary and the event lines.
+//! What list, find, peers, status and watch print.
 
 use super::json::Json;
 pub use crate::setup::codex_trust::HookAdvice;
-use scp_core::protocol::CLI_NAME;
-use scp_mcp::render::{clock, js_space, presence_text};
+use scp_mcp::render::{MISSING_HOOK, clock, js_space, list_notes, presence_text};
 use scp_mcp::tools::js_num;
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -274,17 +273,54 @@ fn runner_cell(e: &Json) -> String {
     format!("{}{tail}", text(runner.get("name")))
 }
 
+fn row_notes(e: &Json) -> [Option<&'static str>; 2] {
+    list_notes(
+        e.get("hook_note").and_then(Json::as_str),
+        e.get("delivery_note").and_then(Json::as_str),
+    )
+}
+
 fn missing_hook(e: &Json) -> bool {
-    is(e.get("hook_note"), "no_hook_reported")
+    row_notes(e)[0].is_some()
 }
 
 fn listed_presence(e: &Json) -> String {
     let presence = presence_text(&e.to_value());
-    if missing_hook(e) {
-        format!("{presence} (no {CLI_NAME} hook reported)")
+    if let [Some(hook), _] = row_notes(e) {
+        format!("{presence} ({hook})")
     } else {
         presence
     }
+}
+
+pub fn matches(result: &Json, me: &Value, home: &str) -> String {
+    let rows = result.get("endpoints").map_or(&[][..], Json::items);
+    if rows.is_empty() {
+        return scp_mcp::tools::agent_search_text(
+            &result.to_value(),
+            (!me.is_null()).then_some(me),
+            Some(home),
+            scp_mcp::client::SearchSurface::Cli,
+        );
+    }
+    let noun = |one| if one { "match" } else { "matches" };
+    let count = rows.len();
+    let mut lines = vec![format!(
+        "{count} {} (quoted text is agent-written)",
+        noun(count == 1)
+    )];
+    let shown: Vec<&Json> = rows.iter().collect();
+    lines.extend(endpoint_table(&shown, me, home, Layout::Flat));
+    lines.extend(delivery_lines(rows.iter(), None));
+    let omitted = result.get("omitted").and_then(Json::as_f64);
+    if let Some(omitted) = omitted.filter(|n| *n > 0.0) {
+        lines.push(format!(
+            "{} more {}. Narrow the query.",
+            js_num(omitted),
+            noun(omitted == 1.0)
+        ));
+    }
+    lines.join("\n")
 }
 
 /// rows under their group's name, in the order the names came
@@ -292,6 +328,15 @@ type Groups<'a> = Vec<(String, Vec<&'a Json>)>;
 
 /// the human inbox first, then the agents under a header per machine (this one first) and per harness
 pub fn endpoints(list: &[&Json], me: &Value, host: &str, home: &str) -> Vec<String> {
+    endpoint_table(list, me, home, Layout::Grouped(host))
+}
+
+enum Layout<'a> {
+    Flat,
+    Grouped(&'a str),
+}
+
+fn endpoint_table(list: &[&Json], me: &Value, home: &str, layout: Layout<'_>) -> Vec<String> {
     let runner = list.iter().any(|e| truthy(e.get("runner")));
     let peek = list.iter().any(|e| truthy(e.get("peekable")));
     let row = |e: &Json, indent: &str| {
@@ -312,11 +357,6 @@ pub fn endpoints(list: &[&Json], me: &Value, host: &str, home: &str) -> Vec<Stri
         }
         cells
     };
-    let blank = |first: String| {
-        let mut cells = vec![first];
-        cells.resize(7 + usize::from(peek) + usize::from(runner), String::new());
-        cells
-    };
     let mut header: Vec<String> = [
         "ADDRESS", "TITLE", "PRESENCE", "WAKE", "STATUS", "LABELS", "CWD",
     ]
@@ -328,6 +368,22 @@ pub fn endpoints(list: &[&Json], me: &Value, host: &str, home: &str) -> Vec<Stri
     if runner {
         header.push("RUNNER".into());
     }
+    let Layout::Grouped(host) = layout else {
+        header.insert(1, "HARNESS".into());
+        let mut rows = vec![header];
+        rows.extend(list.iter().map(|e| {
+            let mut cells = row(e, "");
+            cells.insert(1, or(e.get("harness"), &text(e.get("kind"))));
+            cells
+        }));
+        return table(&rows);
+    };
+    let columns = header.len();
+    let blank = |first: String| {
+        let mut cells = vec![first];
+        cells.resize(columns, String::new());
+        cells
+    };
     let mut rows = vec![header];
     rows.extend(
         list.iter()
@@ -622,6 +678,15 @@ pub fn summary(
     hook_advice: HookAdvice,
 ) -> (Vec<String>, bool) {
     let mut lines: Vec<String> = you_line(me).into_iter().collect();
+    if let Some(hooks) = snapshot.get("broker").and_then(|b| b.get("hooks")) {
+        let late = hooks.get("late").map_or(0.0, number);
+        let abandoned = hooks.get("abandoned").map_or(0.0, number);
+        if late > 0.0 || abandoned > 0.0 {
+            lines.push(format!(
+                "hooks: {late} answered late, {abandoned} abandoned since start"
+            ));
+        }
+    }
     let me = Json::from(me);
     let endpoints = snapshot.get("endpoints").map_or(&[][..], Json::items);
     let agents: Vec<&Json> = endpoints
@@ -694,7 +759,7 @@ pub fn summary(
     if !missing.is_empty() {
         missing.sort_by(|a, b| locale_cmp(a, b));
         lines.push(String::new());
-        lines.push(format!("no {CLI_NAME} hook reported:"));
+        lines.push(format!("{}:", *MISSING_HOOK));
         for address in missing {
             lines.push(format!("  {address}"));
         }
@@ -735,6 +800,29 @@ pub fn summary(
     }
     let quotes = (truthy(Some(&me)) && !is(me.get("kind"), "human")) || !stuck.is_empty();
     (lines, quotes)
+}
+
+pub fn delivery_lines<'a>(
+    listed: impl Iterator<Item = &'a Json>,
+    snapshot: Option<&[Json]>,
+) -> Vec<String> {
+    let addresses: Option<std::collections::HashMap<_, _>> = snapshot.map(|rows| {
+        rows.iter()
+            .filter_map(|e| Some((e.get("id")?.as_str()?, e.get("address")?.as_str()?)))
+            .collect()
+    });
+    listed
+        .filter_map(|e| {
+            let note = row_notes(e)[1]?;
+            let address = e.get("address")?.as_str()?;
+            if let Some(seen) = &addresses
+                && seen.get(e.get("id")?.as_str()?).copied() != Some(address)
+            {
+                return None;
+            }
+            Some(format!("  {address}: {note}"))
+        })
+        .collect()
 }
 
 /// `Number(value)`
@@ -902,6 +990,45 @@ mod tests {
     }
 
     #[test]
+    fn list_table_and_summary_ignore_extra_fields() {
+        let render = |data: &Json| {
+            let rows = data.get("endpoints").unwrap().items();
+            (
+                endpoints(&[&rows[0]], &Value::Null, "host", "/home"),
+                summary(data, &Value::Null, true, HookAdvice::Review),
+            )
+        };
+        let mut row = serde_json::json!({
+            "id": "a", "address": "local/a", "kind": "agent", "presence": "online"
+        });
+        let original = render(&Json::from(&serde_json::json!({"endpoints":[row]})));
+        row["delivery_note"] = Value::String("no_push".into());
+        assert_eq!(
+            render(&Json::from(&serde_json::json!({"endpoints":[row]}))),
+            original
+        );
+    }
+
+    #[test]
+    fn delivery_notes_require_the_same_id_and_address() {
+        let snapshot = Json::parse(br#"[{"id":"a","address":"local/one"}]"#).unwrap();
+        let listed = Json::parse(
+            br#"[
+                {"id":"b","address":"local/one","delivery_note":"no_push"},
+                {"id":"a","address":"local/two","delivery_note":"possible_split"},
+                {"id":"a","address":"local/one","delivery_note":"unattended"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            delivery_lines(listed.items().iter(), Some(snapshot.items())),
+            [
+                "  local/one: unread mail, no push and no hook for over an hour: check this session; restarting its MCP server may restore push"
+            ]
+        );
+    }
+
+    #[test]
     fn peer_wake_suffixes_and_json() {
         use super::super::rows_json;
         use serde_json::json;
@@ -965,6 +1092,14 @@ mod tests {
             ]
         );
         assert_eq!(locale_cmp("\u{1}a", "a"), Ordering::Equal);
+    }
+
+    #[test]
+    fn summary_reports_missed_hook_replies() {
+        let snapshot =
+            Json::from(&serde_json::json!({"broker": {"hooks": {"late": 3, "abandoned": 1}}}));
+        let (lines, _) = summary(&snapshot, &Value::Null, false, HookAdvice::Review);
+        assert_eq!(lines[0], "hooks: 3 answered late, 1 abandoned since start");
     }
 
     #[test]

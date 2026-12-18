@@ -1,5 +1,70 @@
 # @scp-dev/cli
 
+## 2.2.2
+
+### Patch Changes
+
+- 4cb5759: Use `swarm find <words...>` or the `query` parameter of local `relay_list` to find agents by handle, address, title, current step, directory or harness. When a direct send or ask returns `not_found`, the broker can suggest up to three reachable agents. Session guidance now asks agents to put their objective in the title and their current step in the now line.
+- cbceb3d: `swarm status` shows how many hooks were answered late or abandoned since broker start. Bridge logs include UTC timestamps, and the native broker reports who held the core for two seconds or more and for how long.
+- b48d83a: The native broker uses a new index to find mirrored endpoints. On large stores, this reduces how much data the bridge reads from disk during each reconciliation tick when the store's pages are uncached.
+- f01ba8a: `status` and `relay_list` now flag a local agent whose mail nothing will push: `no_push` when no waker, wake or connection will show new mail before its next prompt, `possible_split` when its hook and its MCP server look like two halves of one session, and `unattended` when unread mail waits on a session no hook has owned for over an hour. Each note names the manual remedy. The native broker now counts a stopped hook as wakeable only when the stopping endpoint has a live waker of its own, as the TypeScript broker does.
+- c36725e: The native broker returns `unavailable` without delivering an Objectives ask when the provider omits the target or sends an empty target. Releasing a held ask uses the saved target if the inline record lacks one. Releasing a held ask that an earlier version saved without a target now succeeds instead of failing.
+- 96aa4df: The native broker waits up to 250 ms for an Objectives provider to register a new ask or a released hold. Registration continues in the background, and the broker keeps replies queued until registration finishes.
+- 98b9576: The subagent intro now says that the relay MCP tools act as the parent and that a subagent reads its own mail with `swarm --as <handle> inbox`.
+- a9e89d3: The experimental Turso store no longer reuses cached `PRAGMA` results after a schema change. Release builds do not include Turso.
+- 473094f: Fix executable discovery on Windows by respecting the native PATH delimiter and finding `.exe` executables without an explicit extension.
+- Updated dependencies [4cb5759]
+- Updated dependencies [cbceb3d]
+- Updated dependencies [f01ba8a]
+  - @scp-dev/core@0.26.2
+  - @scp-dev/broker@0.19.2
+  - @scp-dev/hub@0.20.2
+  - @scp-dev/mcp@0.7.5
+
+## 2.2.1
+
+### Patch Changes
+
+- 48995d6: Preserve Codex hook positions during setup, installation and undo, and warn when new or changed hooks need approval.
+  An edit rewrites the file as standard JSON with two-space indentation and numbers in JavaScript form, while a no-op leaves it untouched.
+- dc321b0: Warn during setup and status when Codex skips swarm hooks that still need approval.
+- 19b8b94: Read Codex hook trust when the Codex home is a symbolic link instead of reporting an ambiguous hooks.json path.
+- 1db5425: `swarm status`, `swarm list` and `relay_list` show which local agents have called a relay tool without reporting a swarm hook. The note clears as soon as a hook reports.
+- a0cb7e5: Native hook connection retries now stop exactly one second before the hook deadline even when the clock ticks during the calculation.
+- 2deab2b: When a hub asks a bridge to try again later (1013), the broker waits at least 30 seconds before reconnecting and honors longer retry hints from that connection. Cloud status shows when it will try again. An explicit relink still connects immediately.
+- 49ba20c: `swarm setup --undo --write` now removes Kimi's `mcp.json` and `config.toml` when setup created them and undo leaves them empty.
+- 766566c: Prevent MCP signal and handshake pipes from leaking into programs launched concurrently on Linux.
+- e565a89: The native broker serves independent review on its built-in SQLite home, as the TypeScript broker does: a space can require an independent approval before Done, and a local human and their agents count as one identity. Review stays off until a space requires it. On a home that never did, objectives and messages behave as before; the broker only checks at startup that it can install the review guards, without keeping them. The Turso-backed build keeps review off. Released brokers refuse objectives writes that would bypass review on a home that requires it.
+- 61f4faf: The native broker now commits a hold release and its local delivery in one transaction to prevent duplicate delivery after a restart. Brokers built with the `turso` feature refuse local hold releases on Turso, so use the built-in SQLite store for judging with holds.
+- 0ef051c: A native broker linked to a hub forwards independent review calls again, as in 2.2.0. In a hub space that requires review, you can request a review, record a decision and mark approved work Done. If you use an external objectives provider, it receives review calls again and `hello` lists review support when the provider offers it.
+- 1fd04db: The native broker offers a stopped subagent's mail to its root session's waker, as the TypeScript broker does, so that mail reaches the root without waiting for the next prompt. A subagent's intro now states that an inbox wait returns after at most 50 seconds and should be repeated.
+- a7ba837: When a lookup fails, the native broker now retries wakeups and live notifications for Objectives messages from an external provider without sending the messages again.
+- 942af80: With an upgraded HTTP objectives provider, the native broker now tracks each grant spent by the same worker separately. Retries survive restarts, and a delayed update for an earlier ask or chat turn can no longer overwrite or forget a newer use of the same key. If the provider changes or is downgraded while a failed turn awaits cleanup, the native broker releases the key at its original deadline and records the expiry in the audit log.
+
+  A malformed queue entry or saved send no longer blocks unrelated grants or cleanup of expired turns.
+
+- ed76ace: Prevent the CLI signal pipe from leaking into programs launched concurrently on Linux.
+- 72fa1a5: When you send a message to a running local agent, the result says `stored for its next prompt` only if no waker, wake, waiting call, held stop or running turn can show it sooner. The optional `reach: "prompt"` field appears alongside an unchanged `state`, so older clients keep their usual wording. Receipts now show how long an unseen message has been waiting, for example `not shown yet (sent 75s ago)`.
+- be94b8f: Native tests write their fake executables through a child shell, so a test that runs one can no longer fail with "Text file busy". No change to the CLI itself.
+- 6e632de: Independent review now fails closed when a contribution cannot be attributed. An item whose creator, new owner or new agent has no identifiable controller can no longer be approved, and a requester who cannot be identified is refused. Hubs keep counting the last proven controller after a device is revoked, an agent leaves or a bridge takes over. A broker now attributes only its own local people and agents, so a mirrored remote person no longer counts as a reviewer there.
+- Updated dependencies [1db5425]
+- Updated dependencies [853c9b1]
+- Updated dependencies [0e5c0b4]
+- Updated dependencies [2deab2b]
+- Updated dependencies [8db76a9]
+- Updated dependencies [f484b46]
+- Updated dependencies [c310822]
+- Updated dependencies [845bf58]
+- Updated dependencies [426810e]
+- Updated dependencies [62aa932]
+- Updated dependencies [52f8ffe]
+- Updated dependencies [72fa1a5]
+- Updated dependencies [6e632de]
+  - @scp-dev/core@0.26.1
+  - @scp-dev/broker@0.19.1
+  - @scp-dev/mcp@0.7.4
+  - @scp-dev/hub@0.20.1
+
 ## 2.2.0
 
 ### Minor Changes

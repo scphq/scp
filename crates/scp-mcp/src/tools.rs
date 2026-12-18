@@ -1,9 +1,10 @@
 //! The relay tools an MCP client sees, their argument checks, and the text their results read as.
 
+use crate::client::SearchSurface;
 use crate::render::{
     PREAMBLE, clock, js_space, list_of, presence_text, reach_lines, strings, wrap_message,
 };
-use scp_core::protocol::{CLI_NAME, LIMITS};
+use scp_core::protocol::LIMITS;
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 
@@ -695,6 +696,7 @@ pub fn list_line(e: &Value, me: Option<&Value>, home: Option<&str>) -> String {
         .filter(|v| truthy(Some(v)));
     let title = get(e, "title").filter(|v| truthy(Some(v)));
     let status = get(e, "status").filter(|v| truthy(Some(v)));
+    let notes = crate::render::list_notes(e["hook_note"].as_str(), e["delivery_note"].as_str());
     [
         Some(format!(
             "{}{}",
@@ -710,14 +712,48 @@ pub fn list_line(e: &Value, me: Option<&Value>, home: Option<&str>) -> String {
         attach.map(|a| format!("attach: {}", js(Some(a)))),
         truthy(get(e, "peekable")).then(|| "peekable".to_string()),
         truthy(get(e, "historic")).then(|| "historic".to_string()),
-        (get(e, "hook_note").and_then(Value::as_str) == Some("no_hook_reported"))
-            .then(|| format!("no {CLI_NAME} hook reported")),
     ]
     .into_iter()
     .flatten()
+    .chain(notes.into_iter().flatten().map(str::to_owned))
     .filter(|part| !part.is_empty())
     .collect::<Vec<_>>()
     .join("  ")
+}
+
+pub fn agent_search_text(
+    result: &Value,
+    me: Option<&Value>,
+    home: Option<&str>,
+    surface: SearchSurface,
+) -> String {
+    let endpoints = list_of(get(result, "endpoints"));
+    if endpoints.is_empty() {
+        let mut line = "No matching agents.".to_owned();
+        if truthy(get(result, "more_in_all")) {
+            let flag = match surface {
+                SearchSurface::Cli => "--all",
+                SearchSurface::Mcp => "all: true",
+            };
+            line.push_str(&format!(" Offline or historic matches exist. Try {flag}."));
+        }
+        return line;
+    }
+    let noun = |one| if one { "match" } else { "matches" };
+    let count = endpoints.len();
+    let mut lines = vec![format!(
+        "{count} {} (quoted text is agent-written)",
+        noun(count == 1)
+    )];
+    lines.extend(endpoints.iter().map(|e| list_line(e, me, home)));
+    if let Some(omitted) = result["omitted"].as_f64().filter(|n| *n > 0.0) {
+        lines.push(format!(
+            "{} more {}. Narrow the query.",
+            js_num(omitted),
+            noun(omitted == 1.0)
+        ));
+    }
+    lines.join("\n")
 }
 
 pub fn ask_text(result: &Value) -> String {
@@ -831,6 +867,11 @@ mod tests {
 
     #[test]
     fn list_lines_shorten_home_and_quote_what_agents_wrote() {
+        let hook = json!({"address":"local/q","kind":"agent","presence":"online","delivery_note":"no_push"});
+        assert_eq!(
+            list_line(&hook, None, None),
+            "local/q  agent  online  no push connection: mail waits for its next prompt or tool call; restart this session's MCP server"
+        );
         let e = json!({ "id": "e1", "address": "local/a", "harness": "codex", "kind": "agent", "presence": "online", "cwd": "/work/proj", "status": { "state": "blocked", "note": "x  y" } });
         let me = json!({ "id": "e1" });
         assert_eq!(

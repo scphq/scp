@@ -57,6 +57,7 @@ fn registration_fault() -> Option<&'static str> {
 
 const RETRY_MS: u64 = 30_000;
 const PRINCIPALS_EVERY: Duration = Duration::from_secs(60);
+const ASK_REGISTRATION_WAIT: Duration = Duration::from_millis(250);
 
 #[cfg(test)]
 tokio::task_local! {
@@ -186,11 +187,72 @@ enum GrantCheck<'a> {
     Recheck(i64),
 }
 
-pub(super) struct Registration(Arc<External>, i64);
+pub(crate) struct Registration {
+    external: Arc<External>,
+    id: i64,
+    released: bool,
+}
+
+impl Registration {
+    pub(crate) async fn dispatch(self, shared: SharedCore, payload: Value) {
+        // A committed delivery keeps its message ID even if settlement fails.
+        let _ = self.dispatch_result(shared, payload).await;
+    }
+
+    async fn dispatch_result(self, shared: SharedCore, payload: Value) -> Result<(), RpcError> {
+        let attempt = tokio::spawn(async move {
+            self.try_registration(&shared, payload)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "objectives: could not settle the ask registration");
+                })
+        });
+        // Dropping the handle leaves the task holding the reservation until settlement.
+        match tokio::time::timeout(ASK_REGISTRATION_WAIT, attempt).await {
+            Ok(result) => result.map_err(|_| RpcError::internal())?,
+            Err(_) => Ok(()),
+        }
+    }
+
+    async fn try_registration(self, shared: &SharedCore, payload: Value) -> Result<(), RpcError> {
+        let Value::Object(params) = payload else {
+            return Err(RpcError::internal());
+        };
+        let external = self.external.clone();
+        let stopping = shared.lock().await.state.stopping.clone();
+        let stopped = stopping.notified();
+        if external.closing() {
+            return Ok(());
+        }
+        let retry = tokio::select! {
+            biased;
+            () = stopped => return Ok(()),
+            retry = async {
+                // A hold can outlive the principal sync that preceded the ask.
+                (self.released && external.principals_fresh(shared).await.is_err())
+                    || external
+                        .provider
+                        .call(&system(), "obj_ask_sent", params)
+                        .await
+                        .is_err_and(|e| e.code == ErrorCode::Unavailable)
+            } => retry,
+        };
+        let core = shared.lock().await;
+        if core.state.closing || external.closing() {
+            return Ok(());
+        }
+        core.obj_job_done(self.id, retry, 0, external.retry_ms)
+            .await?;
+        drop(self);
+        drop(core);
+        external.wake_jobs(Some(shared.clone()));
+        Ok(())
+    }
+}
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        locked(&self.0.registering).remove(&self.1);
+        locked(&self.external.registering).remove(&self.id);
     }
 }
 
@@ -527,9 +589,13 @@ impl External {
         }
     }
 
-    pub(super) fn reserve_ask(self: &Arc<Self>, id: i64) -> Registration {
+    pub(super) fn reserve_ask(self: &Arc<Self>, id: i64, released: bool) -> Registration {
         locked(&self.registering).insert(id);
-        Registration(self.clone(), id)
+        Registration {
+            external: self.clone(),
+            id,
+            released,
+        }
     }
 
     /// A forward or duplicate has no new local message transaction.
@@ -542,35 +608,9 @@ impl External {
     ) -> Result<(), RpcError> {
         let id = core.obj_job_add("obj_ask_sent", &payload, 0).await?;
         drop(ask);
-        let registration = self.reserve_ask(id);
+        let registration = self.reserve_ask(id, false);
         drop(core);
-        self.try_registration(shared, registration, payload).await
-    }
-
-    pub(super) async fn try_registration(
-        self: &Arc<Self>,
-        shared: &SharedCore,
-        registration: Registration,
-        payload: Value,
-    ) -> Result<(), RpcError> {
-        let Value::Object(params) = payload else {
-            return Err(RpcError::internal());
-        };
-        let retry = self
-            .provider
-            .call(&system(), "obj_ask_sent", params)
-            .await
-            .is_err_and(|e| e.code == ErrorCode::Unavailable);
-        if !self.closing() {
-            shared
-                .lock()
-                .await
-                .obj_job_done(registration.1, retry, 0, self.retry_ms)
-                .await?;
-            drop(registration);
-            self.wake_jobs(Some(shared.clone()));
-        }
-        Ok(())
+        registration.dispatch_result(shared.clone(), payload).await
     }
 
     /// Hold reports wait for the caller to release the core and commit.
@@ -611,9 +651,17 @@ impl External {
             return;
         }
         let ready = self.ready(shared).await;
-        let due = match shared.lock().await.obj_jobs_due(50).await {
-            Ok(due) => due,
-            Err(_) => return,
+        let due = {
+            let core = shared.lock().await;
+            let reserved = locked(&self.registering).len();
+            let Ok(mut due) = core.obj_jobs_due(50 + reserved as i64).await else {
+                return;
+            };
+            // A first attempt can enter backoff while this pass syncs principals.
+            let registering = locked(&self.registering);
+            due.retain(|(id, ..)| !registering.contains(id));
+            due.truncate(50);
+            due
         };
         for (id, kind, payload, attempts) in due {
             if self.closing() {
@@ -631,9 +679,6 @@ impl External {
                 self.principals_fresh(shared).await?;
                 {
                     let core = shared.lock().await;
-                    if locked(&self.registering).contains(&id) {
-                        return Ok(());
-                    }
                     if !core.obj_job_live(id).await? {
                         return Ok(());
                     }
@@ -1230,6 +1275,18 @@ impl Core {
         Ok(())
     }
 
+    pub(super) async fn obj_drop_ask_errors(&self, comment: &str) -> Result<(), RpcError> {
+        self.store
+            .all(
+                "DELETE FROM obj_host_jobs WHERE kind = 'obj_ask_sent'
+                 AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.comment') = ?
+                 AND json_extract(CASE WHEN json_valid(payload) THEN payload END, '$.error') IS NOT NULL",
+                &[s(comment)],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Answers must wait for the first registration attempt as well as retries.
     pub(crate) async fn obj_ask_registering(&self, message: &str) -> Result<bool, RpcError> {
         self.obj_host_table().await?;
@@ -1686,7 +1743,7 @@ pub(super) async fn advance_grant_revision(core: &Core, item: &str) -> Result<()
 }
 
 #[cfg(test)]
-pub(super) async fn review_provider(calls: Shared<Vec<String>>) -> Arc<External> {
+pub(super) async fn review_provider(calls: Shared<Vec<String>>, reviews: bool) -> Arc<External> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
@@ -1718,9 +1775,13 @@ pub(super) async fn review_provider(calls: Shared<Vec<String>>) -> Arc<External>
             let mut body = vec![0; length];
             reader.read_exact(&mut body).await.unwrap();
             let result = match path.as_str() {
-                "/capabilities" => json!({"capabilities":[
-                    "objectives.wake","objectives.reviews","objectives.reviews.org"
-                ]}),
+                "/capabilities" => {
+                    let mut parts = vec!["objectives.wake", "objectives.reviews.org"];
+                    if reviews {
+                        parts.push("objectives.reviews");
+                    }
+                    json!({"capabilities":parts})
+                }
                 "/principals" => {
                     locked(&calls).push(path);
                     json!({})
@@ -1732,7 +1793,7 @@ pub(super) async fn review_provider(calls: Shared<Vec<String>>) -> Arc<External>
                     let result = if method == "obj_spaces" {
                         json!({"spaces":[{"address":"local/alpha"}]})
                     } else {
-                        json!({"served":"local"})
+                        json!({"served":"local","params":request["params"]})
                     };
                     json!({"jsonrpc":"2.0","id":request["id"],"result":result})
                 }

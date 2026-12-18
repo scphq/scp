@@ -21,6 +21,10 @@ pub mod setup;
 pub mod spawn;
 pub mod term;
 
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
+
 use args::Parsed;
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::LocalFuture;

@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { basename, dirname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import type { Subprocess } from "bun";
-import { brokerBinary, brokerNode, selectedBrokerTargets, swarmBinary } from "../environment";
+import { brokerBinary, brokerNode, brokerReferenceTargets, selectedBrokerTargets, swarmBinary } from "../environment";
 import { waitFor } from "../targets";
 import { BrokerWire } from "./wire";
 
@@ -24,12 +24,15 @@ export const cli = join(import.meta.dir, "../../../cli/dist/cli.js");
  * SCP_NATIVE unset, the default, which runs the native swarm named by SCP_SWARM_BIN. `ts` and `ts-node` set SCP_NATIVE=0.
  * `rust` and `rust-turso` get the built CLI as SCP_CLI_ARGV, as the CLI hands it to a native broker it starts, for their built-in
  * wakers and side chat launcher. `rust-turso` runs only when SCP_BROKER_TARGETS names it.
+ * SCP_BROKER_REFERENCE_TARGETS registers skipped suites for JUnit parity checks.
  */
-export const brokerTargetNames = ["ts", "ts-node", "rust", "rust-turso", "ts-native"].filter((name) =>
-  selectedBrokerTargets ? selectedBrokerTargets.includes(name) : name !== "rust-turso",
+export const brokerTargetNames = ["ts", "ts-node", "rust", "rust-turso", "ts-native"].filter(
+  (name) => brokerReferenceTargets?.includes(name) || (selectedBrokerTargets ? selectedBrokerTargets.includes(name) : name !== "rust-turso"),
 );
-export const brokerTargetEnabled = (name: string) =>
-  name === "ts" ? true : name === "ts-node" ? !!brokerNode : name === "ts-native" ? !!swarmBinary : !!brokerBinary;
+export const brokerTargetEnabled = (name: string) => {
+  if (brokerReferenceTargets?.includes(name)) return false;
+  return name === "ts" ? true : name === "ts-node" ? !!brokerNode : name === "ts-native" ? !!swarmBinary : !!brokerBinary;
+};
 /** the targets whose broker is the native engine */
 export const nativeBrokerTarget = (name: string) => name === "rust" || name === "rust-turso" || name === "ts-native";
 
@@ -45,6 +48,27 @@ export type BrokerFiles = {
 
 /** how long a broker gets to exit after SIGTERM before the fixture kills it: twice what `daemon stop` waits */
 const STOP_WAIT_MS = 10_000;
+const STDERR_WAIT_MS = 5_000;
+const STDERR_TIMEOUT = `stderr did not close within ${STDERR_WAIT_MS} ms after exit`;
+
+async function readStderr(stream: ReadableStream<Uint8Array>, exited: Subprocess["exited"]) {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  const drained = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return true;
+      text += decoder.decode(value, { stream: true });
+    }
+  })();
+  await exited;
+  const timeout = Promise.withResolvers<boolean>();
+  const timer = setTimeout(() => timeout.resolve(false), STDERR_WAIT_MS);
+  const closed = await Promise.race([drained, timeout.promise]).finally(() => clearTimeout(timer));
+  if (!closed) void reader.cancel().catch(() => {});
+  return { text: text + decoder.decode(), closed };
+}
 
 /**
  * one broker engine over a fresh relay directory and home. The engine contract: `<engine> daemon --idle <s> --policy <file>`
@@ -58,7 +82,7 @@ export class BrokerTarget {
   readonly env: Record<string, string | undefined>;
   private child: Subprocess | undefined;
   private stopping: Promise<void> | undefined;
-  private stderr = "";
+  private stderr = Promise.resolve({ text: "", closed: true });
   constructor(
     readonly name: string,
     files: BrokerFiles = {},
@@ -97,15 +121,21 @@ export class BrokerTarget {
     if (this.name === "ts-node") return [brokerNode === "1" ? "node" : brokerNode!, cli, ...args];
     return [process.execPath, "--no-env-file", cli, ...args];
   }
-  async start() {
+  async start(): Promise<void> {
+    const started = performance.now();
     const child = Bun.spawn(this.command(), { env: this.env, stdin: "ignore", stdout: "ignore", stderr: "pipe" });
     this.child = child;
-    void new Response(child.stderr).text().then((text) => {
-      this.stderr = text;
-    });
+    const stderr = readStderr(child.stderr, child.exited);
+    this.stderr = stderr;
+    const failed = async (reason: string): Promise<never> => {
+      await this.stop(0).catch(() => {});
+      const { text, closed } = await stderr;
+      const note = closed ? "" : `\n${STDERR_TIMEOUT}`;
+      throw new Error(`${reason}, stderr: ${text}${note}`);
+    };
     await waitFor(
       async () => {
-        if (child.exitCode !== null) throw new Error(`${this.name} broker exited (${child.exitCode}): ${this.stderr}`);
+        if (!this.running) return true;
         if (!existsSync(this.socket)) return false;
         try {
           const wire = await BrokerWire.connect(this.socket);
@@ -116,16 +146,21 @@ export class BrokerTarget {
         }
       },
       `${this.name} broker socket`,
-      20000,
-    );
+      20_000,
+    ).catch((error: Error) => {
+      const elapsed = Math.round(performance.now() - started);
+      const state = this.running ? "still running" : `exited (${child.exitCode ?? child.signalCode})`;
+      return failed(`${error.message} after ${elapsed} ms (pid ${child.pid}, ${state})`);
+    });
+    if (!this.running) return failed(`${this.name} broker exited (${child.exitCode ?? child.signalCode})`);
     if (this.name === "ts-native" && !nativeProcess(Number(readFileSync(join(this.dir, "broker.lock"), "utf8").split(":")[0])))
-      throw new Error(`ts-native ran the TypeScript broker: ${this.stderr}`);
+      return failed("ts-native ran the TypeScript broker");
   }
   get pid() {
     return this.child?.pid;
   }
   get running() {
-    return !!this.child && this.child.exitCode === null;
+    return !!this.child && this.child.exitCode === null && this.child.signalCode === null;
   }
   /**
    * SIGTERM and wait for the broker to exit by itself with code 0; the relay directory stays. A broker still running after `waitMs`
@@ -148,10 +183,15 @@ export class BrokerTarget {
         if (started !== undefined) signal(started, "SIGKILL");
       }, waitMs);
       const code = await child.exited.finally(() => clearTimeout(timer));
+      const { text, closed } = await this.stderr;
       this.child = undefined;
       this.stopping = undefined;
+      if (!closed) {
+        const status = child.signalCode ? `signal ${child.signalCode}` : `exit code ${code}`;
+        throw new Error(`the ${this.name} broker's ${STDERR_TIMEOUT} (pid ${child.pid}, ${status}, a process still holds it): ${text.slice(-2000)}`);
+      }
       if (child.signalCode) throw new Error(`the ${this.name} broker did not exit on SIGTERM: it ended on ${child.signalCode}`);
-      if (code !== 0) throw new Error(`the ${this.name} broker exited with code ${code}: ${this.stderr.slice(-2000)}`);
+      if (code !== 0) throw new Error(`the ${this.name} broker exited with code ${code}: ${text.slice(-2000)}`);
     })();
     return this.stopping;
   }

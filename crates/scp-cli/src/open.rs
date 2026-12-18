@@ -27,8 +27,9 @@ use std::rc::Rc;
 pub const CLOUD_OBSERVE: [&str; 5] = ["list", "status", "watch", "log", "machines"];
 
 /// verbs that run with no identity of the caller's
-pub const OBSERVE: [&str; 19] = [
+pub const OBSERVE: [&str; 20] = [
     "list",
+    "find",
     "status",
     "watch",
     "log",

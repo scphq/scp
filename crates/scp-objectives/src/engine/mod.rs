@@ -385,72 +385,6 @@ pub fn invalid(message: impl Into<String>) -> RelayError {
     RelayError::new(ErrorCode::InvalidParams, message)
 }
 
-/// Check only positions that can opt a forwarded call into review.
-pub fn check_unserved_reviews(method: &str, params: &Map<String, Value>) -> Res<()> {
-    fn reference(value: &Value) -> bool {
-        static BATCH_REF: std::sync::LazyLock<regex::Regex> =
-            std::sync::LazyLock::new(|| regex::Regex::new(r"^\$[0-9]+(?:\.[a-z_]+)?$").unwrap());
-        value.as_str().is_some_and(|s| BATCH_REF.is_match(s))
-    }
-
-    fn check(method: &str, p: &Params, batch: bool) -> Res<()> {
-        if matches!(
-            method,
-            "obj_reviews" | "obj_review_request" | "obj_review_decide"
-        ) {
-            return Err(err(
-                ErrorCode::MethodNotFound,
-                format!("unknown method {method}"),
-            ));
-        }
-        if p.contains_key("reviews") {
-            return Err(invalid("reviews is an optional boolean on supported reads"));
-        }
-        let set = p.get("set");
-        let policy = |v: &Value| v.get("review").is_some() || (batch && reference(v));
-        if p.get("settings").is_some_and(policy)
-            || set.and_then(|v| v.get("settings")).is_some_and(policy)
-            || (batch && method == "obj_space_update" && set.is_some_and(reference))
-        {
-            return Err(invalid("unknown setting review"));
-        }
-        if matches!(method, "obj_items" | "obj_put")
-            && let Some(filter) = p.get("filter").filter(|v| !v.is_null())
-        {
-            if batch && reference(filter) {
-                return Err(invalid("review filters are not supported here"));
-            }
-            if let Some(text) = filter.as_str() {
-                if let Some(tree) = query::parse_obj_query(text)?.filter {
-                    review::check_review_filter(&tree, false)?;
-                }
-            } else {
-                let tree = query::check_filter(filter, OBJ_LIMITS.obj_filter_nodes as usize)?;
-                review::check_review_filter(&tree, false)?;
-            }
-        }
-        if method == "obj_batch"
-            && let Some(ops) = p.get("ops").and_then(Value::as_array)
-        {
-            let empty = Params::new();
-            for op in ops {
-                let Some(name) = op.get("method").and_then(Value::as_str) else {
-                    continue;
-                };
-                let params = op.get("params");
-                let fields = params.and_then(Value::as_object).unwrap_or(&empty);
-                check(name, fields, true)?;
-                if params.is_some_and(reference) {
-                    return Err(invalid("batch options must be explicit"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    check(method, params, false)
-}
-
 /// The next per-millisecond counter of the most recent milliseconds ids were made in, newest last.
 static ID_SEQ: Mutex<Vec<(i64, u32)>> = Mutex::new(Vec::new());
 const ID_SEQ_MS: usize = 64;
@@ -1045,6 +979,54 @@ impl Objectives {
             .await
     }
 
+    async fn outstanding_reviews(&self) -> Res<bool> {
+        Ok(sql::one(
+            self.sql(),
+            "SELECT 1 FROM obj_reviews WHERE used_version IS NULL AND state IN ('requested', 'approved') LIMIT 1",
+            &[],
+        )
+        .await?
+        .is_some())
+    }
+
+    /// Retire controllers under the directory writer, before deleting any endpoint. Returns whether
+    /// outstanding rounds can need a post-delete pass, and the outboxes in publication order.
+    pub async fn retire_controllers_in_tx(&self, ids: &[String]) -> Res<(bool, Vec<ObjOutbox>)> {
+        let mut ctx = Ctx::system();
+        ctx.in_tx = true;
+        let write = self.review_write(&ctx)?;
+        let host = self.review_facts()?;
+        let revision = host.identity_revision().map_err(lookup_error)?;
+        let open = self.reviews_enabled() && self.outstanding_reviews().await?;
+        let items = if open {
+            self.retirement_items(ids).await?
+        } else {
+            Vec::new()
+        };
+        let mut effects = Vec::new();
+        // A release can change the next round's holders and emits its own assignment event.
+        for (index, id) in ids.iter().enumerate() {
+            let assigned = self.rebind_holders(&write, id).await?;
+            if let Some(changed) = items.get(index) {
+                let scope = changed.as_deref().map_or(Scope::All, Scope::Items);
+                self.reconcile_rounds(&write, &mut ctx, scope).await?;
+                self.deliver(&mut ctx).await?;
+                let out = ctx.outbox();
+                if !out.is_empty() {
+                    effects.push(out);
+                }
+            }
+            if assigned {
+                let (_, out) = Box::pin(self.release_in_tx(id, Some("parent"))).await?;
+                if !out.is_empty() {
+                    effects.push(out);
+                }
+            }
+        }
+        self.check_revision(Some(revision))?;
+        Ok((open, effects))
+    }
+
     async fn identity_delta(
         &self,
         ids: Option<&[String]>,
@@ -1063,7 +1045,7 @@ impl Objectives {
         if let Some(id) = binding {
             self.rebind_holders(&write, id).await?;
         }
-        if self.reviews_enabled() {
+        if self.reviews_enabled() && (ids.is_none() || self.outstanding_reviews().await?) {
             let changed = match ids {
                 Some(ids) => Self::affected_identities(host, ids).await?,
                 None => None,
@@ -1077,7 +1059,7 @@ impl Objectives {
     }
 
     async fn affected_identities(
-        host: &dyn ReviewHost,
+        host: &(impl ReviewHost + ?Sized),
         ids: &[String],
     ) -> Res<Option<Vec<String>>> {
         let mut seen: IndexSet<String> = ids.iter().cloned().collect();
@@ -2061,7 +2043,7 @@ impl Objectives {
 }
 
 #[cfg(test)]
-mod support {
+pub(crate) mod support {
     use crate as scp_objectives;
     include!("../../tests/support/mod.rs");
 }
@@ -2448,71 +2430,5 @@ mod tests {
         assert_eq!(reopened.ok(&h, method, p).await, made);
         drop((reopened, w, db));
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn unserved_routes_check_typed_options_and_batch_references() {
-        let check = |method: &str, p: Value| check_unserved_reviews(method, p.as_object().unwrap());
-        for method in ["obj_reviews", "obj_review_request", "obj_review_decide"] {
-            let code = ErrorCode::MethodNotFound;
-            assert_eq!(check(method, json!({})).unwrap_err().code, code);
-            let batch = json!({"ops":[{"method":method}]});
-            assert_eq!(check("obj_batch", batch).unwrap_err().code, code);
-        }
-        let tree = json!({"and":[{"not":{"or":[{"field":"reviewer","op":"null"}]}}]});
-        for (method, p) in [
-            ("obj_get", json!({"reviews":false})),
-            ("obj_space_create", json!({"settings":{"review":null}})),
-            (
-                "obj_space_update",
-                json!({"set":{"settings":{"review":{}}}}),
-            ),
-            ("obj_items", json!({"filter":tree})),
-            ("obj_items", json!({"filter":"-review:approved,dismissed"})),
-            ("obj_put", json!({"type":"view","filter":"has:reviewer"})),
-            ("obj_put", json!({"type":"view","filter":tree})),
-        ] {
-            assert_eq!(check(method, p).unwrap_err().code, ErrorCode::InvalidParams);
-        }
-        for (method, p) in [
-            ("obj_put", json!({"type":"view","filter":"$0.filter"})),
-            (
-                "obj_put",
-                json!({"type":"view","filter":{"not":"$0.filter"}}),
-            ),
-            (
-                "obj_put",
-                json!({"type":"view","filter":{"field":"$0.name"}}),
-            ),
-            ("obj_space_update", json!({"set":"$0"})),
-            (
-                "obj_space_update",
-                json!({"set":{"settings":"$0.settings"}}),
-            ),
-            ("obj_space_create", json!({"settings":"$0.settings"})),
-            ("obj_create", json!({"reviews":"$0.archived"})),
-        ] {
-            let op = json!({"method":method,"params":p});
-            let batch = json!({"ops":[{"method":"obj_batch","params":{"ops":[op]}}]});
-            assert_eq!(
-                check("obj_batch", batch).unwrap_err().code,
-                ErrorCode::InvalidParams
-            );
-        }
-        check(
-            "obj_items",
-            json!({"q":"review:approved","view":"viw_saved"}),
-        )
-        .unwrap();
-        check("obj_items", json!({"filter":"\"review:approved\""})).unwrap();
-        check(
-            "obj_batch",
-            json!({"ops":[
-                {"method":"obj_create","params":{"title":"review:approved","body":"reviews"}},
-                {"method":"obj_update","params":{"item":"$0","set":{"state":"done"}}},
-                {"method":"obj_put","params":{"type":"view","filter":{"field":"owner","value":"$0.owner"}}}
-            ]}),
-        )
-        .unwrap();
     }
 }

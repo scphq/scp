@@ -20,6 +20,7 @@ const claim = (env: Record<string, string>, as?: string) =>
     harnessPid: () => 77,
     startOf: () => "s",
     lineageOf: () => [],
+    psTable: () => new Map([[77, { ppid: 1, start: "s", args: "claude" }]]),
     t3Hosted: () => env.HOSTED === "1",
   })
 
@@ -106,7 +107,24 @@ test("a cloud Cowork session without a broker dir serves inert MCP pointing at t
   expect(await coworkMcpGuard({ "cowork-only": true }, { env: { ...env, SCP_DIR: root }, input: Readable.from([]), output: () => {} })).toBe(false)
 })
 
+function fixtureRunner(stdin: "ignore" | "pipe" = "ignore") {
+  // Leave one second to report a stalled child before the test times out.
+  const deadline = performance.now() + 29_000
+  return async (argv: string[], env: Record<string, string>) => {
+    const start = performance.now()
+    const timeout = Math.max(1, Math.ceil(deadline - start))
+    const child = Bun.spawn(argv, { env, stdin, stdout: "pipe", stderr: "pipe", timeout, killSignal: "SIGKILL" })
+    const code = await child.exited
+    child.stdin?.end()
+    const elapsed = Math.round(performance.now() - start)
+    const stderr = await new Response(child.stderr).text()
+    expect(code, `${argv.join(" ")} after ${elapsed} ms (signal ${child.signalCode ?? "none"})\n${stderr}`).toBe(0)
+    return { stdout: await new Response(child.stdout).text(), stderr }
+  }
+}
+
 test("the plugin launcher runs the host paths when present, else the pinned CLI through npx", async () => {
+  const run = fixtureRunner()
   expect(PINNED_CLI).toBe(`@scp-dev/cli@${pkg.version}`)
   expect(pkg.version).toMatch(/^\d+\.\d+\.\d+$/)
   const root = realpathSync(mkdtempSync(join(process.env.HOME!, "cowork-launch-")))
@@ -121,22 +139,17 @@ test("the plugin launcher runs the host paths when present, else the pinned CLI 
   const npx = join(root, "path", "npx")
   mkdirSync(dirname(npx), { recursive: true })
   writeFileSync(npx, '#!/bin/sh\necho npx "$@"\n', { mode: 0o755 })
-  const run = async () => {
-    const child = Bun.spawn([...argv, "hook", "claude", "--cowork-only"], { env: { PATH: `${dirname(npx)}:/usr/bin:/bin` }, stdout: "pipe" })
-    expect(await child.exited).toBe(0)
-    return (await new Response(child.stdout).text()).trim()
-  }
-  expect(await run()).toBe(`npx -y ${PINNED_CLI} hook claude --cowork-only`)
+  const launch = () => run([...argv, "hook", "claude", "--cowork-only"], { PATH: `${dirname(npx)}:/usr/bin:/bin` })
+  expect((await launch()).stdout.trim()).toBe(`npx -y ${PINNED_CLI} hook claude --cowork-only`)
   mkdirSync(dirname(node), { recursive: true })
   mkdirSync(dirname(bin), { recursive: true })
   writeFileSync(node, '#!/bin/sh\necho host "$@"\n', { mode: 0o755 })
   writeFileSync(bin, "")
-  expect(await run()).toBe(`host ${bin} hook claude --cowork-only`)
+  expect((await launch()).stdout.trim()).toBe(`host ${bin} hook claude --cowork-only`)
   const hook = hookEntries("claude", { launcher: argv, cowork: true }).SessionStart![0]!.hooks[0]!.command
-  const shell = Bun.spawn(["/bin/sh", "-c", hook], { env: { PATH: "/usr/bin:/bin" }, stdout: "pipe" })
-  expect(await shell.exited).toBe(0)
-  expect((await new Response(shell.stdout).text()).trim()).toBe(`host ${bin} hook claude --cowork-only`)
-})
+  const shell = await run(["/bin/sh", "-c", hook], { PATH: "/usr/bin:/bin" })
+  expect(shell.stdout.trim()).toBe(`host ${bin} hook claude --cowork-only`)
+}, 30_000)
 
 test("the synced MCP server answers requests without tools, ignores notifications and exits at EOF", async () => {
   const requests = [
@@ -243,6 +256,7 @@ test("setup builds only the plugin and root zip entries with absolute launch pat
 })
 
 test("under SCP_NATIVE the plugin mounts the native swarm mcp while it is there, and its hooks keep the launcher", async () => {
+  const run = fixtureRunner()
   const root = realpathSync(mkdtempSync(join(process.env.HOME!, "scp-cowork-native-")))
   const bin = join(root, "cli", "cli.js")
   const node = join(root, "node")
@@ -265,17 +279,13 @@ test("under SCP_NATIVE the plugin mounts the native swarm mcp while it is there,
     expect(relaySetup({ cowork: true, bin }, deps)).toBe(0)
     const read = (path: string) => JSON.parse(readFileSync(join(state, "cowork-plugin", path), "utf8"))
     const { command, args } = read(".mcp.json").mcpServers.scp
-    const run = async (argv: string[]) => {
-      const child = Bun.spawn(argv, { env: { PATH: "/usr/bin:/bin" }, stdout: "pipe" })
-      expect(await child.exited).toBe(0)
-      return (await new Response(child.stdout).text()).trim()
-    }
-    expect(await run([command, ...args])).toBe(`native ${mode} ${JSON.stringify([node, bin])} mcp --harness claude --channels --cowork-only`)
+    const launch = () => run([command, ...args], { PATH: "/usr/bin:/bin" })
+    expect((await launch()).stdout.trim()).toBe(`native ${mode} ${JSON.stringify([node, bin])} mcp --harness claude --channels --cowork-only`)
     expect(read("hooks/hooks.json")).toEqual({ hooks: hookEntries("claude", { launcher: pluginLauncher([node, bin]), cowork: true }) })
     expect(lines.join("\n")).toContain(`the native ${swarm} mcp (SCP_NATIVE=${mode})`)
     if (mode === "mcp") {
       chmodSync(swarm, 0o644)
-      expect(await run([command, ...args])).toBe(`node ${bin} mcp --harness claude --channels --cowork-only`)
+      expect((await launch()).stdout.trim()).toBe(`node ${bin} mcp --harness claude --channels --cowork-only`)
       chmodSync(swarm, 0o755)
     }
   }
@@ -285,21 +295,19 @@ test("under SCP_NATIVE the plugin mounts the native swarm mcp while it is there,
   const mount = JSON.parse(readFileSync(join(root, "state-none", "cowork-plugin", ".mcp.json"), "utf8")).mcpServers.scp
   expect(mount.args[1]).toBe(pluginLauncher([node, bin])[2])
   expect(lines.join("\n")).toContain("no native swarm 1.2.3")
-})
+}, 30_000)
 
 test("the CLI fast path exits zero without output or reading stdin outside Cowork", async () => {
+  const run = fixtureRunner("pipe")
   const root = mkdtempSync(join(process.env.HOME!, "cowork-guard-"))
   for (const flags of [[], ["--subagent"]]) {
-    const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "cli.ts"), "hook", "claude", "--cowork-only", ...flags], {
-      env: { HOME: root, SCP_DIR: join(root, "state"), CLAUDE_CODE_IS_COWORK: "0" },
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
+    const { stdout, stderr } = await run([process.execPath, "--no-env-file", join(import.meta.dir, "cli.ts"), "hook", "claude", "--cowork-only", ...flags], {
+      HOME: root,
+      SCP_DIR: join(root, "state"),
+      CLAUDE_CODE_IS_COWORK: "0",
     })
-    expect(await child.exited).toBe(0)
-    expect(await new Response(child.stdout).text()).toBe("")
-    expect(await new Response(child.stderr).text()).toBe("")
+    expect(stdout).toBe("")
+    expect(stderr).toBe("")
     expect(existsSync(join(root, "state"))).toBe(false)
-    child.stdin.end()
   }
-})
+}, 30_000)

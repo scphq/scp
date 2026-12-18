@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { ObjectivesClient, type ObjContext, type ObjItemFields, type ObjReviewPolicy, type ObjSpaceSettings } from "@scp-dev/core";
 import { BrokerFixture } from "../broker/suite";
 import { BrokerTarget } from "../broker/target";
-import { violations } from "../broker/wire";
+import { resetViolations, violations } from "../broker/wire";
 import type { Connection } from "./targets";
 
 export const required = { mode: "required", reviewer: "human" } as const;
@@ -65,6 +65,7 @@ export function registerBrokerReviewHistory(label: string, engine: string, serve
     }
 
     beforeEach(async () => {
+      resetViolations();
       broker = new BrokerFixture(new BrokerTarget(engine));
       await start();
     });
@@ -188,6 +189,7 @@ export function registerSingleReview(label: string, open: () => Promise<Connecti
     }
 
     beforeEach(async () => {
+      resetViolations();
       connection = await open();
       ({ parts, client: c } = connection);
       if (!label.startsWith("provider")) expect(parts).toContain("objectives");

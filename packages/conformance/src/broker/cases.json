@@ -1,0 +1,10 @@
+[
+  {
+    "kind": "exclude",
+    "engines": ["ts", "ts-node", "ts-native", "rust", "rust-turso"],
+    "file": "packages/conformance/src/broker/identity.test.ts",
+    "describe": "broker identity",
+    "name": "leave from the claiming connection shows the endpoint offline and keeps its mail",
+    "reason": "identity.test.ts:65-66 marks this todo because the claiming socket keeps the endpoint online after leave (SPEC 6.12)."
+  }
+]

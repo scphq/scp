@@ -1,18 +1,19 @@
 //! The stdio MCP server: newline-delimited JSON-RPC 2.0 to the client, one broker connection behind it.
 
 pub use crate::client::Connect;
-use crate::client::{CallError, Client, RETIRED_CLOSE, is_broker_read};
+use crate::client::{CallError, Client, RETIRED_CLOSE, SearchSurface, is_broker_read};
 use crate::identity::hello_with_process_key;
 use crate::inbox::{SessionInbox, send_to_session_inbox};
 use crate::render::{
-    INSTRUCTIONS, PREAMBLE, delivery_text, list_of, reach_lines, receipt_lines, short_id, strings,
-    widen_text, wrap_message, wrap_peek,
+    INSTRUCTIONS, PREAMBLE, delivery_text, list_of, pending_receipt, reach_lines,
+    receipt_lines_with_notes, short_id, strings, widen_text, wrap_message, wrap_peek,
 };
 use crate::tools::{
-    MCP_PROTOCOLS, ToolInputError, ToolResult, ask_text, bool_arg, decide_text, delivered, get,
-    group_text, held_text, js, js_trim, list_line, one_of, peek_turns, publish_text, quote,
-    recipients, redacted_text, required, scope_text, seconds, seen_text, selectors, sent_content,
-    shown_rows, status_line, str_arg, text, tool_names, tools_json, topic_text, truthy, whole,
+    MCP_PROTOCOLS, ToolInputError, ToolResult, agent_search_text, ask_text, bool_arg, decide_text,
+    delivered, get, group_text, held_text, js, js_trim, list_line, one_of, peek_turns,
+    publish_text, quote, recipients, redacted_text, required, scope_text, seconds, seen_text,
+    selectors, sent_content, shown_rows, status_line, str_arg, text, tool_names, tools_json,
+    topic_text, truthy, whole,
 };
 use crate::{Claim, LocalFuture, Membership};
 use scp_core::protocol::{CLI_NAME, LIMITS, STATUS_STATES};
@@ -860,6 +861,9 @@ impl Shim {
             }
             "relay_list" => {
                 if bool_arg(args, "contacts")? == Some(true) {
+                    if args.contains_key("query") {
+                        return input("query cannot be combined with contacts");
+                    }
                     let listed = self.call("list", json!({ "contacts": true })).await?;
                     let contacts = list_of(get(&listed, "contacts"));
                     if contacts.is_empty() {
@@ -883,6 +887,19 @@ impl Shim {
                 let all = bool_arg(args, "all")? == Some(true);
                 let historic = bool_arg(args, "historic")? == Some(true);
                 self.call("whoami", json!({})).await?;
+                if let Some(query) = args.get("query") {
+                    let params = json!({
+                        "kind": "agent", "query": query, "all": all, "historic": historic
+                    });
+                    let listed = self.call("list", params).await?;
+                    let matches = agent_search_text(
+                        &listed,
+                        self.me_view().as_ref(),
+                        self.home.as_deref(),
+                        SearchSurface::Mcp,
+                    );
+                    return Ok(text(&matches, false));
+                }
                 let listed = self
                     .call("list", json!({ "all": all, "historic": true }))
                     .await?;
@@ -1004,7 +1021,15 @@ impl Shim {
                 let receipts = self
                     .call("receipts", json!({ "id": required(args, "id")? }))
                     .await?;
-                let lines = receipt_lines(&receipts);
+                let listed = if list_of(get(&receipts, "recipients"))
+                    .iter()
+                    .any(pending_receipt)
+                {
+                    self.call("list", json!({})).await.unwrap_or_default()
+                } else {
+                    Value::Null
+                };
+                let lines = receipt_lines_with_notes(&receipts, list_of(get(&listed, "endpoints")));
                 let mut all = vec![format!("{}:", js(get(&receipts, "id")))];
                 if lines.is_empty() {
                     all.push("no deliveries of it are kept any more".into());
@@ -2562,6 +2587,125 @@ mod tests {
                         );
                     }
                 }
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn relay_list_search_forwards_filters_and_keeps_offline_matches() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let calls = Rc::new(RefCell::new(Vec::new()));
+                let seen = calls.clone();
+                let connect = broker(Rc::new(move |_, method, params| {
+                    seen.borrow_mut().push(method.to_owned());
+                    match method {
+                        "hello" => Ok(json!({"capabilities":["agent_search"]})),
+                        "whoami" => Ok(json!({"id":"a"})),
+                        "list" if params["query"] == "index docs" => {
+                            assert_eq!(
+                                params,
+                                &json!({"kind":"agent","query":"index docs","all":true,"historic":true})
+                            );
+                            Ok(json!({"endpoints":[{
+                                "id":"a","address":"local/a","kind":"agent","harness":"cli",
+                                "presence":"offline","title":"Index docs","cwd":"/work/docs"
+                            }],"omitted":1}))
+                        }
+                        "list" => {
+                            assert_eq!(
+                                params,
+                                &json!({"kind":"agent","query":"old","all":false,"historic":false})
+                            );
+                            Ok(json!({"endpoints":[],"omitted":0,"more_in_all":true}))
+                        }
+                        _ => Ok(json!({})),
+                    }
+                }));
+                let mut opts = options(connect, Map::new());
+                opts.env.insert("HOME".into(), "/work".into());
+                let shim = new_shim(opts, Rc::new(|_| {}));
+                let list = |args: Value| {
+                    json!({"name":"relay_list","arguments":args})
+                        .as_object()
+                        .unwrap()
+                        .clone()
+                };
+                let invalid = list(json!({"query":null,"contacts":true}));
+                let result = shim.call_tool(&invalid).await;
+                assert!(result.is_error);
+                assert_eq!(
+                    result.text,
+                    "invalid_params: query cannot be combined with contacts"
+                );
+                assert!(calls.borrow().is_empty());
+                let args = list(json!({"query":"index docs","all":true,"historic":true}));
+                let result = shim.call_tool(&args).await;
+                assert!(!result.is_error);
+                assert_eq!(
+                    result.text,
+                    concat!(
+                        "1 match (quoted text is agent-written)\n",
+                        "local/a (you)  cli  offline  title \"Index docs\"  \"~/docs\"\n",
+                        "1 more match. Narrow the query."
+                    )
+                );
+                assert_eq!(calls.take(), ["hello", "status", "whoami", "list"]);
+                let result = shim.call_tool(&list(json!({"query":"old"}))).await;
+                assert!(!result.is_error);
+                assert_eq!(
+                    result.text,
+                    "No matching agents. Offline or historic matches exist. Try all: true."
+                );
+                assert_eq!(calls.take(), ["whoami", "list"]);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn relay_list_search_rechecks_support_and_rejects_unfiltered_replies() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let calls = Rc::new(RefCell::new(Vec::new()));
+                let seen = calls.clone();
+                let connect = broker(Rc::new(move |at, method, params| {
+                    seen.borrow_mut().push(method.to_owned());
+                    match method {
+                        "hello" if at == 0 => Ok(json!({"capabilities":["agent_search"]})),
+                        "list" if params["query"] == "lost" => Err(("EOF", "lost reply")),
+                        "list" => {
+                            let mut result = json!({"endpoints":[{"address":"local/unfiltered"}]});
+                            if params["query"] != "missing" {
+                                result["omitted"] = params["query"].clone();
+                            }
+                            Ok(result)
+                        }
+                        _ => Ok(json!({})),
+                    }
+                }));
+                let shim = new_shim(options(connect, Map::new()), Rc::new(|_| {}));
+                for query in [
+                    json!("missing"),
+                    json!(-1),
+                    json!(1.5),
+                    json!("lost"),
+                    json!("old"),
+                ] {
+                    let params = json!({"name":"relay_list","arguments":{"query":query}});
+                    let result = shim.call_tool(params.as_object().unwrap()).await;
+                    assert!(result.is_error);
+                    assert_eq!(
+                        result.text,
+                        "unavailable: Agent search needs a newer local broker. Update the broker or use relay_list without query."
+                    );
+                }
+                assert_eq!(
+                    calls.take(),
+                    [
+                        "hello", "status", "whoami", "list", "whoami", "list", "whoami", "list",
+                        "whoami", "list", "hello", "whoami"
+                    ]
+                );
             })
             .await;
     }

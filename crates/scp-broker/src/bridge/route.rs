@@ -10,7 +10,7 @@ use super::rows::parse_time;
 use super::{LocalDelivery, handle_part, is_foreign, valid_remote};
 use crate::claims::{hash, valid_harness};
 use crate::core::{Core, integer, now_ms, text};
-use crate::messages::{Origin, new_id};
+use crate::messages::{Origin, SendAttempt, new_id};
 use crate::proto::RpcError;
 use crate::scrub::find_secret;
 use crate::session::clean_text;
@@ -113,6 +113,17 @@ impl Core {
         params: &Map<String, Value>,
         origin: Origin<'_>,
     ) -> Result<Value, RpcError> {
+        self.forward_attempt(from, params, &mut SendAttempt::new(origin))
+            .await
+    }
+
+    pub(crate) async fn forward_attempt(
+        &mut self,
+        from: &str,
+        params: &Map<String, Value>,
+        attempt: &mut SendAttempt<'_>,
+    ) -> Result<Value, RpcError> {
+        let origin = attempt.origin;
         let Some(bridge) = self.bridge() else {
             let shown: Vec<String> = targets_of(params.get("to"))
                 .iter()
@@ -158,11 +169,14 @@ impl Core {
                 }
                 continue;
             }
-            let Some(row) = self.resolve_remote(to).await? else {
-                return Err(crate::views::not_found(to.trim()));
-            };
+            let row = self
+                .resolve_remote(to)
+                .await
+                .and_then(|row| row.ok_or_else(|| crate::views::not_found(to.trim())))
+                .inspect_err(|e| attempt.record_miss(to, e))?;
             self.check_scope(&sender, &row, to.trim(), parent.as_ref(), origin.unverified)
-                .await?;
+                .await
+                .inspect_err(|e| attempt.record_miss(to, e))?;
             if let Some(refusal) = self.policy_refusal(&sender, &row).await? {
                 return Err(RpcError::new(
                     ErrorCode::PolicyRefused,

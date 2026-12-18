@@ -4,10 +4,14 @@ use std::sync::{Arc, Weak};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
+use crate::session::HookOf;
+
 pub type ConnectionId = u64;
 #[derive(Clone, Default)]
 pub(crate) struct SurfaceSessions {
     pub(crate) ids: HashMap<String, HashSet<String>>,
+    pub(crate) counted_wakers: HashSet<String>,
+    pub(crate) process_keys: HashMap<String, HashSet<String>>,
     pub(crate) draining: HashSet<String>,
 }
 
@@ -125,6 +129,12 @@ pub(crate) enum MailWait {
     Inject { prompt_only: bool },
 }
 
+#[derive(Clone)]
+pub(crate) enum WaitingCall {
+    Mail,
+    Hook { hook: HookOf, stop: bool },
+}
+
 #[derive(Default)]
 pub struct Waiters {
     notify: Arc<Notify>,
@@ -133,11 +143,15 @@ pub struct Waiters {
 
 #[derive(Default)]
 pub struct State {
+    pub(crate) hooks: Arc<crate::hooks::HookStats>,
+    pub(crate) holder: Arc<crate::core::Holder>,
     pub connections: HashMap<ConnectionId, Connection>,
     /// Skip repeat literal checks only for spellings this broker already verified.
     pub(crate) checked_starts: HashMap<String, String>,
     pub(crate) frozen_sessions: Option<SurfaceSessions>,
+    pub(crate) frozen_waits: HashMap<String, Vec<WaitingCall>>,
     pub presence: HashMap<String, usize>,
+    pub(crate) human_id: String,
     pub addresses: Addresses,
     pub waiters: HashMap<String, Waiters>,
     ask_recipients: Vec<tokio::sync::watch::Sender<Vec<String>>>,
@@ -216,6 +230,30 @@ impl State {
                     .get(&p.0)
                     .is_some_and(|c| !c.ended && c.endpoint.as_deref() == Some(endpoint))
             })
+    }
+
+    pub(crate) fn waiting_calls(&self, endpoint: &str) -> impl Iterator<Item = WaitingCall> {
+        let frozen = self.frozen_waits.get(endpoint).into_iter().flatten();
+        self.mail_waits(endpoint)
+            .filter_map(move |poll| {
+                let (conn, wait) = poll.as_ref();
+                let stop = match wait {
+                    MailWait::Inbox(_) | MailWait::Reply(_) => return Some(WaitingCall::Mail),
+                    MailWait::Stop => true,
+                    MailWait::Inject { .. } => false,
+                };
+                let c = self.connections.get(conn)?;
+                Some(WaitingCall::Hook {
+                    hook: HookOf {
+                        transient: c.mode == Mode::Transient,
+                        process: c.process.clone(),
+                        harness_session: c.harness_session.clone(),
+                        connection: Some(*conn),
+                    },
+                    stop,
+                })
+            })
+            .chain(frozen.cloned())
     }
 
     pub fn wake(&self, endpoint: &str) {
@@ -315,6 +353,16 @@ impl State {
             }
             if !c.counts_presence() || c.mode != Mode::Agent {
                 continue;
+            }
+            if c.waker == c.endpoint {
+                sessions.counted_wakers.extend(c.endpoint.iter().cloned());
+            }
+            if let (Some(id), Some(key)) = (&c.endpoint, &c.caller_key) {
+                sessions
+                    .process_keys
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(key.clone());
             }
             if let (Some(id), Some(session)) = (
                 &c.endpoint,

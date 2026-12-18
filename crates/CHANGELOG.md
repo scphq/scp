@@ -1,5 +1,36 @@
 # scp-relay
 
+## 2.1.2
+
+### Patch Changes
+
+- 853c9b1: @scp-dev/hub 0.20.0 lost queued objectives mail (asks and status messages) when a bridge adopted its own direct client's endpoints. The hub now keeps that mail for replay when the same member made the direct claim and bound the bridge's machine. If the members differ or either is unknown, the hub deletes the mail and records an audit row for each affected endpoint with the number of deliveries dropped.
+
+  The native relay adds a nullable column to the SQLite and PostgreSQL endpoint tables to record the member who made each new direct claim. It drops the mail and records the audit row only when both members are known and differ. It keeps the mail if an older claim has no recorded member or the member who bound the bridge's machine is unknown. Repeating a claim on an older relay preserves the member recorded by the earlier claim.
+
+- 62aa932: The hub no longer treats objectives asks and status messages as topic deliveries. When a bridge stops serving topics or takes over from direct clients without enabling topics, the hub logs how many unread publishes and subscriptions it drops.
+- 942af80: With an upgraded HTTP objectives provider, the native broker now tracks each grant spent by the same worker separately. Retries survive restarts, and a delayed update for an earlier ask or chat turn can no longer overwrite or forget a newer use of the same key. If the provider changes or is downgraded while a failed turn awaits cleanup, the native broker releases the key at its original deadline and records the expiry in the audit log.
+
+  A malformed queue entry or saved send no longer blocks unrelated grants or cleanup of expired turns.
+
+- 61ce4a5: The relay no longer holds a delivered message or released topic publish again on a keyed retry, and reviewers see a missing hold if another decision or expiry wins the race.
+
+  The relay rejects a different message under the same key before calling the judge. Once delivery commits, a failure to record the judge's decision, look up contact subscribers or save their delivery counts no longer causes a send error.
+
+  If your custom `scp-relay-store` backend keeps the new defaults, the relay returns `unavailable` for hold releases, keyed sends the judge would check and, while any hold in the account is open, every keyed send without a hold under the sender's exact key (including cross-account forwards, judge on or off). Otherwise eligible sends resume once all holds in the account are resolved or the relay's sweep expires them, including those in `releasing`. To opt in, implement `waiting_hold_keys` with `lists_waiting_hold_keys`, `atomic_judge_fingerprint` and `atomic_hold_release`, follow the updated contracts in the trait docs for `due_holds`, `hold_accounts`, `waiting_hold` and `HubWrite::idempotency_results`, and use `..HubWrite::default()` in literals.
+
+- 52f8ffe: - scp-relay 2.0.0 through 2.1.1 skipped space access checks on replay and queued delivery. After credential revocation, an owner or admin using a full login to re-claim an endpoint or bind a replacement bridge could receive the previous holder's objectives mail, including mail sent while the machine was unbound.
+  - The Rust relay and the TypeScript hub both lacked the access recheck before returning item thread replies through `ask_wait` and `ask`. Both now recheck access before returning a reply or marking it read.
+  - The relay now withholds objectives mail, except chat turns, while the recipient lacks access or its controller is missing from the account. Both hubs now drop pending objectives sends if the recipient changes before delivery.
+  - The relay now deletes read and unread deliveries tagged with `obj` when it unbinds a machine after credential revocation and again when it rebinds the machine. On a direct re-claim or bridge adoption, both hubs keep the remaining objectives mail for the same member and delete it for a different member.
+  - Both hubs log one `objectives_mail_dropped` row per endpoint with deletions on a holder change. The hosted and TypeScript hubs also log deletions when an agent's controller leaves the account.
+  - For held objectives asks and chat turns without a recipient snapshot, both hubs allow release to the same endpoint unless they recorded a holder change after storage. A recorded change stops delivery and triggers notices to the reviewer and sender, while a failed store read leaves the hold available for retry. For ordinary holds with one non-topic recipient and either `kind=request` on an `obj:` thread or no `kind` on a `chat:` thread, both hubs resolve bare handles on the sender's machine and deliver once on release unless they recorded a holder change for that endpoint after storage.
+  - An objectives send stored on scp-relay 2.1.1 or on the TypeScript hub (including the hosted hub) before this release can still reach a new holder if the only holder change went unrecorded between storage and the upgrade. Affected judge holds expire seven days after storage on both hubs.
+  - Earlier relay versions never recorded claim members. On the first upgrade from 2.1.1, the relay keeps queued objectives mail and delivers it when agents reconnect on unchanged machine bindings.
+  - Startup cleanup removes mail only after a downgrade to 2.1.1 and a subsequent upgrade. For bindings it cannot verify, the relay clears recorded claim members, deletes their objectives deliveries and logs the deletions.
+  - On PostgreSQL, cleanup runs after migrations commit and rechecks each affected account under the same lock as hub writes.
+  - For `scp-relay-store` embedders, the new trait methods fail closed by default, with `supports_objective_mail` returning `false` and `objective_recipient` returning an error on objectives releases. Until the store atomically deletes and audits stale deliveries on every holder change and declares that contract through `RelayStore::supports_objective_mail`, the relay logs one startup error and withholds queued objectives mail without deleting it.
+
 ## 2.1.1
 
 ### Patch Changes

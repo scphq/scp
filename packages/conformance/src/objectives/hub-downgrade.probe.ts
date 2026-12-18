@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { BrokerWire, violations } from "../broker/wire";
+import { BrokerWire } from "../broker/wire";
 import { waitFor } from "../targets";
 
 const pins = {
@@ -136,8 +136,9 @@ async function serve<T>(build: Binary, dir: string, run: (session: Session) => P
   const logs = new Response(child.stderr).text();
   const diagnostics: string[] = [];
   const wires: BrokerWire[] = [];
+  const violations: string[] = [];
   const connect = async () => {
-    const wire = await BrokerWire.connect(socket);
+    const wire = await BrokerWire.connect(socket, violations);
     wires.push(wire);
     return wire;
   };
@@ -163,7 +164,6 @@ async function serve<T>(build: Binary, dir: string, run: (session: Session) => P
     runtime(child.pid, build, dir);
     result = await run({ human, owner: endpoint.id, connect });
     assert(!human.closed && child.exitCode === null && child.signalCode === null);
-    assert(!violations.splice(0).some((problem) => problem.startsWith("unparseable line")), "invalid broker frame");
   } finally {
     const timer = setTimeout(() => child.kill("SIGKILL"), 10000);
     try {
@@ -178,6 +178,7 @@ async function serve<T>(build: Binary, dir: string, run: (session: Session) => P
       assert(code === 0 && !child.signalCode, `broker exit ${code} ${child.signalCode}: ${stderr.slice(-2000)}`);
     }
   }
+  assert(!violations.some((problem) => problem.startsWith("unparseable line")), "invalid broker frame");
   return { result, stderr: await logs, diagnostics };
 }
 

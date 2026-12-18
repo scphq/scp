@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use tokio::sync::OwnedMutexGuard;
 
-use crate::core::{Core, integer, now_ms, text, timestamp};
-use crate::objectives::ProviderAsk;
+use crate::core::{Core, SharedCore, integer, now_ms, text, timestamp};
+use crate::objectives::{ProviderAsk, ReleaseRegistration};
 use crate::proto::RpcError;
 use crate::scrub::strip_control;
 use crate::state::ConnectionId;
@@ -112,18 +113,47 @@ impl Drop for RestoreOnDrop<'_> {
 }
 
 impl Core {
-    pub async fn review_hold(
-        &mut self,
-        conn: ConnectionId,
-        method: &str,
-        params: &Map<String, Value>,
-    ) -> Result<Value, RpcError> {
+    fn check_reviewer(&self, conn: ConnectionId) -> Result<(), RpcError> {
         if !self.at_terminal(conn) {
             return Err(RpcError::new(
                 ErrorCode::Unauthorized,
                 "only the human at a terminal reviews held messages",
             ));
         }
+        Ok(())
+    }
+
+    pub(crate) async fn execute_hold_release(
+        shared: SharedCore,
+        mut guard: OwnedMutexGuard<Self>,
+        conn: ConnectionId,
+        params: &Map<String, Value>,
+    ) -> Result<Value, RpcError> {
+        guard.judge.begin_round(false, Vec::new());
+        guard.audience = None;
+        let release = async {
+            guard.admit_call(conn, "hold_release").await?;
+            guard.check_reviewer(conn)?;
+            guard.release_hold(conn, params, Some(shared)).await
+        }
+        .await;
+        guard.judge.end_round();
+        Box::pin(guard.obj_flush()).await;
+        drop(guard);
+        let (sent, registration) = release?;
+        if let Some(registration) = registration {
+            registration.await;
+        }
+        Ok(sent)
+    }
+
+    pub async fn review_hold(
+        &mut self,
+        conn: ConnectionId,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Value, RpcError> {
+        self.check_reviewer(conn)?;
         match method {
             "holds" => {
                 if params.get("state").is_some_and(|s| !s.is_string()) {
@@ -151,13 +181,9 @@ impl Core {
                 Ok(view)
             }
             "hold_release" => {
-                let id = required(params, "id")?;
-                self.load_policy().await?;
-                if let Some(error) = &self.policy_error {
-                    return Err(RpcError::new(ErrorCode::PolicyRefused, error));
-                }
-                self.release_hold(conn, id, params.get("redacted") == Some(&Value::Bool(true)))
-                    .await
+                let (sent, _) = self.release_hold(conn, params, None).await?;
+                Box::pin(self.obj_flush()).await;
+                Ok(sent)
             }
             "hold_refuse" => {
                 let reason = required(params, "reason")?;
@@ -256,9 +282,15 @@ impl Core {
     async fn release_hold(
         &mut self,
         conn: ConnectionId,
-        id: &str,
-        redacted: bool,
-    ) -> Result<Value, RpcError> {
+        params: &Map<String, Value>,
+        shared: Option<SharedCore>,
+    ) -> Result<(Value, Option<impl Future<Output = ()> + use<>>), RpcError> {
+        let id = required(params, "id")?;
+        self.load_policy().await?;
+        if let Some(error) = &self.policy_error {
+            return Err(RpcError::new(ErrorCode::PolicyRefused, error));
+        }
+        let redacted = params.get("redacted") == Some(&Value::Bool(true));
         let row = self.hold_row(id).await?;
         if text(&row, "state") != Some("held")
             || integer(&row, "expires_at").is_none_or(|at| at <= now_ms())
@@ -300,7 +332,10 @@ impl Core {
         let external = self.obj.external.clone();
         let kept = if origin["objectives"] != true {
             None
-        } else if external.is_some() && origin["obj"]["comment"].is_string() {
+        } else if external.is_some()
+            && origin["obj"]["comment"].is_string()
+            && ProviderAsk::target(&origin["obj"]).is_some()
+        {
             Some(origin["obj"].clone())
         } else {
             Some(self.obj_held(id).await?)
@@ -369,43 +404,52 @@ impl Core {
             .inspect_err(|_| reset.store = None)?;
         let ask =
             provider.map(|(external, tag)| ProviderAsk::release(external, tag, &claimed, &by));
-        let delivery = self
-            .send_message(
-                from,
-                &sent,
-                crate::messages::Origin {
-                    tty: origin["tty"].as_bool(),
-                    unverified: origin["unverified"] == true,
-                    link: origin["link"].as_str().map(|_| "session"),
-                    objectives: kept.is_some(),
-                    obj_tag: kept.as_ref().map(|k| (k["via"].as_str(), &k["obj"])),
-                    provider_ask: ask.as_ref(),
-                    ..crate::messages::Origin::default()
+        let delivery = async {
+            let result = self
+                .send_message(
+                    from,
+                    &sent,
+                    crate::messages::Origin {
+                        tty: origin["tty"].as_bool(),
+                        unverified: origin["unverified"] == true,
+                        link: origin["link"].as_str().map(|_| "session"),
+                        objectives: kept.is_some(),
+                        obj_tag: kept.as_ref().map(|k| (k["via"].as_str(), &k["obj"])),
+                        provider_ask: ask.as_ref(),
+                        ..crate::messages::Origin::default()
+                    },
+                )
+                .await?;
+            if remote && result["id"].as_str().is_none_or(str::is_empty) {
+                return Err(RpcError::new(
+                    ErrorCode::Unavailable,
+                    "the hub did not confirm delivery",
+                ));
+            }
+            let registration = match ask {
+                Some(ask) => match ask.finish_release(self, &result).await {
+                    Err(error) if remote => {
+                        tracing::warn!(%error, %id, "confirmed ask registration failed");
+                        None
+                    }
+                    other => other?,
                 },
-            )
-            .await;
-        let registered = ask.is_some_and(|ask| ask.registered());
-        let delivery = match delivery {
-            Ok(result) if !remote && result["duplicate"] == true => self
-                .resolve_hold(&claimed, "released", Some(&by))
-                .await
-                .map(|()| result),
-            other => other,
-        };
+                None => None,
+            };
+            if !remote && result["duplicate"] == true && registration.is_none() {
+                self.resolve_hold(&claimed, "released", Some(&by)).await?;
+            }
+            Ok((result, registration))
+        }
+        .await;
         if let Err(error) = &delivery
             && (!remote || definite_refusal(error))
         {
             restore_hold(self.store.as_ref(), id, &claim).await?;
         }
         reset.store = None;
-        let mut result = delivery?;
-        if remote && result["id"].as_str().is_none_or(str::is_empty) {
-            return Err(RpcError::new(
-                ErrorCode::Unavailable,
-                "the hub did not confirm delivery",
-            ));
-        }
-        let mut settle = remote;
+        let (mut result, mut registration) = delivery?;
+        let mut settle = remote && registration.is_none();
         if !remote && result["duplicate"] != true {
             match self.hold_row(id).await {
                 Ok(row) if text(&row, "state") == Some("releasing") && row["claim"] == claim => {
@@ -459,17 +503,35 @@ impl Core {
         if let Err(error) = self.judge_notice(from, &notice).await {
             tracing::warn!(%error, "release notice failed");
         }
-        if registered {
+        if let Some((external, tag)) = provider
+            && remote
+            && registration.is_none()
+        {
+            match ProviderAsk::recover_forward(self, external, tag, id, message).await {
+                Ok(recovered) => registration = Some(recovered),
+                Err(error) => {
+                    tracing::warn!(%error, %id, "could not queue the confirmed ask");
+                    return Ok((result, None));
+                }
+            }
+        }
+        if let Some(registration) = registration {
+            let ReleaseRegistration::New(registration, payload) = registration else {
+                return Ok((result, None));
+            };
+            if let Some(shared) = shared {
+                return Ok((result, Some(registration.dispatch(shared, payload))));
+            }
+            drop(registration);
             if let Some(external) = &self.obj.external {
                 external.wake_jobs(self.obj.core());
             }
-            Box::pin(self.obj_flush()).await;
         } else if let Some(tag) = kept
             && let Err(error) = Box::pin(self.obj_hold_released(id, &tag, &result)).await
         {
             tracing::warn!(%error, %id, "released message objectives update failed");
         }
-        Ok(result)
+        Ok((result, None))
     }
 
     pub(super) async fn hold_row(&self, id: &str) -> Result<Row, RpcError> {
@@ -495,10 +557,9 @@ impl Core {
         state: &str,
         by: Option<&str>,
     ) -> Result<(), RpcError> {
-        if !self
-            .try_resolve_hold(row, state, by, state == "released")
-            .await?
-        {
+        // A confirmed forward has no local claim and may have crossed expiry at the hub.
+        let require_live = state == "released" && text(row, "claim").is_some();
+        if !self.try_resolve_hold(row, state, by, require_live).await? {
             return Err(no_hold(text(row, "id").ok_or_else(RpcError::internal)?));
         }
         Ok(())

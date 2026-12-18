@@ -394,6 +394,22 @@ async function noNote(reader: BrokerWire) {
   }
 }
 
+async function unattended(start: Start) {
+  const { a } = observation();
+  const broker = await start();
+  const owner = await broker.hook({ handle: "coordinator", ...claim(a, null) });
+  const id = owner.hello.endpoint!.id;
+  await (await broker.human()).request("send", { to: hook, body: "check" });
+  await broker.closeWires();
+  await broker.target.stop();
+  database(broker, (db) => {
+    const old = Date.now() - 3_601_000;
+    db.query("UPDATE endpoints SET created_at = ?, hook_owned = ?, hook_seen = ? WHERE id = ?").run(old, old, old, id);
+  });
+  await broker.target.start();
+  return { broker, id, a };
+}
+
 async function draining(start: Start) {
   const { human, wire } = await held(start);
   for (let i = 0; i < 100; i++) await human.request("send", { to: tool, body: "x".repeat(16_000) });
@@ -971,6 +987,68 @@ brokerSuite("broker session zone", (start) => {
     for (const toolKey of wrong) await noRepair(start, { ...pair, toolKey });
     const atStart = { created: second * 1000, hookSeen: Date.now(), lastSeen: Date.now() };
     await heals(start, { ...pair, toolTimes: atStart, hookTimes: atStart }, null);
+  }, 60_000);
+
+  test("the terminal sees unattended mail on the first list after restart", async () => {
+    const { broker, id, a } = await unattended(start);
+    const terminal = await broker.human();
+    expect((await agents(terminal)).find((e) => e.id === id)?.delivery_note).toBe("unattended");
+    const scoped = await agents(await broker.human(false));
+    expect(scoped.find((e) => e.id === id)).not.toHaveProperty("delivery_note");
+    const resumed = await broker.hook({ handle: "coordinator", ...claim(a, null) });
+    expect(resumed.hello.endpoint!.id).toBe(id);
+    expect((await agents(terminal)).find((e) => e.id === id)?.delivery_note).toBe("no_push");
+  });
+
+  for (const legacy of [false, true]) {
+    test(`a terminal list query preserves delivery notes with ${legacy ? "legacy" : "local"} addresses`, async () => {
+      const { broker, id, a } = await unattended(start);
+      const terminal = await broker.wire();
+      const capabilities = legacy ? ["agent_search"] : ["local_addresses", "agent_search"];
+      await terminal.hello({ human: true, tty: true, capabilities });
+      const address = legacy ? "me/coordinator" : hook;
+      const check = async (note: string) => {
+        const plain = (await agents(terminal)).find((e) => e.id === id);
+        expect(plain).toMatchObject({ address, delivery_note: note });
+        expect(await terminal.request("list", { all: true, query: address })).toMatchObject({
+          endpoints: [{ id, address, delivery_note: plain!.delivery_note }],
+          omitted: 0,
+        });
+      };
+      await check("unattended");
+      const resumed = await broker.hook({ handle: "coordinator", ...claim(a, null) });
+      expect(resumed.hello.endpoint!.id).toBe(id);
+      await check("no_push");
+    });
+  }
+
+  test("possible split requires a unique exact pair and permission to message both", async () => {
+    const { legacy, second } = observation();
+    const before = { created: second * 1000 - 1, hookSeen: Date.now(), lastSeen: Date.now() };
+    for (const [variant, possible] of [
+      [{ toolId: null }, true],
+      [{ hookId: null, hookSurface: harness }, true],
+      [{ toolId: null, hookId: null }, true],
+      [{ toolId: null, toolSurface: "other" }, false],
+      [{ toolId: null, third: legacy(0) }, false],
+      [{ toolId: null, silent: true }, false],
+      [{ toolId: null, a: legacy(7201) }, false],
+      [{ toolId: null, toolTimes: before }, false],
+      [{ hookId: null, hookTimes: before }, false],
+    ] as const) {
+      const { broker, human, wire, survivor } = await held(start, variant);
+      const row = (await agents(human)).find((e) => e.id === survivor);
+      expect(row?.delivery_note).toBe(possible ? "possible_split" : "no_push");
+      expect(row).not.toHaveProperty("wake_on");
+      if (possible) {
+        await wire.request("rules_set", { in: ["tree:children"] });
+        const hidden = await agents(await broker.human(false));
+        expect(hidden.find((e) => e.id === survivor)?.delivery_note).toBe("no_push");
+        expect(JSON.stringify(hidden)).not.toContain(tool);
+      }
+      await broker.target.stop();
+      database(broker, (db) => history(db));
+    }
   }, 60_000);
 
   test("zone discovery without session ids shows the hook and only the active MCP wake after reconnect", async () => {

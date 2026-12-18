@@ -57,6 +57,20 @@ fn list_and_tree_print_as_the_typescript_cli_does() {
 }
 
 #[test]
+fn find_prints_ranked_text_and_json_as_the_typescript_cli_does() {
+    for case in get(&fixture(), "find").items() {
+        let result = get(case, "result");
+        let me = get(case, "me").to_value();
+        let text = view::matches(result, &me, "/home/u");
+        assert_eq!(format!("{text}\n"), get(case, "text").as_str().unwrap());
+        assert_eq!(
+            format!("{}\n", result.pretty()),
+            get(case, "json").as_str().unwrap()
+        );
+    }
+}
+
+#[test]
 fn the_status_summary_prints_as_the_typescript_cli_does() {
     for case in get(&fixture(), "summaries").items() {
         let me = get(case, "me").to_value();
@@ -65,6 +79,32 @@ fn the_status_summary_prints_as_the_typescript_cli_does() {
         assert_eq!(lines, strings(get(case, "lines")), "me {me}");
         assert_eq!(Json::Bool(quotes), *get(case, "quotes"), "me {me}");
     }
+}
+
+#[test]
+fn a_list_row_with_both_a_hook_note_and_a_delivery_note() {
+    let data = fixture();
+    let case = get(&data, "notes");
+    let row = get(case, "row");
+    let snapshot = get(case, "snapshot");
+    let me = serde_json::Value::Null;
+    let mut list = view::endpoints(&[row], &me, "laptop", "/home/u");
+    let mut tree = view::tree(&[row], &me, "/home/u");
+    let remedies = view::delivery_lines(std::iter::once(row), None);
+    list.extend_from_slice(&remedies);
+    tree.extend(remedies);
+    let (mut status, _) = view::summary(snapshot, &me, false, HookAdvice::Review);
+    status.extend(view::delivery_lines(
+        std::iter::once(row),
+        Some(get(snapshot, "endpoints").items()),
+    ));
+    assert_eq!(list, strings(get(case, "endpoints")));
+    assert_eq!(tree, strings(get(case, "tree")));
+    assert_eq!(status, strings(get(case, "status")));
+    assert_eq!(
+        scp_mcp::tools::list_line(&row.to_value(), None, None),
+        get(case, "relay_list").as_str().unwrap()
+    );
 }
 
 #[test]

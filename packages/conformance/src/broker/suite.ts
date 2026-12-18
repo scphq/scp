@@ -1,8 +1,13 @@
-import { afterEach, beforeAll, test as bunTest, describe, expect, setDefaultTimeout } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, test as bunTest, describe, expect, setDefaultTimeout } from "bun:test";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { REGISTRY_FILE } from "../../../cli/src/route";
 import { ensureBuilt } from "../../../cli/src/testing/fixtures";
-import { brokerReferenceWakers } from "../environment";
+import { brokerReferenceWakers, swarmBinary } from "../environment";
+import { command } from "../targets";
 import { type BrokerFiles, BrokerTarget, brokerTargetEnabled, brokerTargetNames, nativeBrokerTarget } from "./target";
-import { BrokerWire, type Hello, violations } from "./wire";
+import { BrokerWire, type Hello, resetViolations, violations } from "./wire";
 
 export type Claim = { handle: string; harness?: string; [key: string]: unknown };
 
@@ -63,6 +68,18 @@ export const test = Object.assign((name: string, fn: () => undefined | Promise<u
   return bunTest(name, fn, timeout);
 }, bunTest) as typeof bunTest;
 
+// Multiple suites in one file share the CLI's registry across broker starts.
+let swarmDir: string | undefined;
+
+async function prepareSwarm() {
+  if (swarmDir) return;
+  const bin = resolve(swarmBinary!);
+  const registry = await command([bin, "__verbs", "--json"], process.env, 60_000);
+  swarmDir = mkdtempSync(join(tmpdir(), "scp-swarm-"));
+  symlinkSync(bin, join(swarmDir, "swarm"));
+  writeFileSync(join(swarmDir, REGISTRY_FILE), registry);
+}
+
 /**
  * registers `body` once per broker target; each test calls `start` for a fresh broker. A disabled target is skipped by name.
  * After every test the fixture fails it when any frame either way broke the wire schemas.
@@ -75,9 +92,19 @@ export function brokerSuite(title: string, body: (start: Start) => void, options
       describe.todo(`${title} [${name}]`, () => {});
       continue;
     }
+    if (name === "ts-native" && !skipped) {
+      afterAll(() => {
+        if (swarmDir) rmSync(swarmDir, { recursive: true, force: true });
+        swarmDir = undefined;
+      });
+    }
     describe.skipIf(skipped)(`${title} [${name}]`, () => {
       const fixtures: BrokerFixture[] = [];
-      beforeAll(() => ensureBuilt(), 180_000);
+      beforeAll(async () => {
+        ensureBuilt();
+        if (name === "ts-native") await prepareSwarm();
+      }, 180_000);
+      beforeEach(resetViolations);
       afterEach(async () => {
         for (const fixture of fixtures.splice(0)) {
           await fixture.closeWires();
@@ -88,6 +115,7 @@ export function brokerSuite(title: string, body: (start: Start) => void, options
       registering = { title, name };
       body(async (files) => {
         const target = new BrokerTarget(name, files);
+        if (name === "ts-native") target.env.SCP_SWARM_BIN = join(swarmDir!, "swarm");
         const fixture = new BrokerFixture(target);
         fixtures.push(fixture);
         await target.start();

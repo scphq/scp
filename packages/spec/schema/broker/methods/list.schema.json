@@ -23,8 +23,28 @@
         },
         "contacts": {
           "type": "boolean"
+        },
+        "query": {
+          "type": "string",
+          "description": "1 to 16 words separated by ASCII whitespace. The broker enforces a limit of 256 UTF-8 bytes. maxLength counts characters.",
+          "maxLength": 256,
+          "pattern": "^[\\u0009-\\u000D ]*[^\\u0009-\\u000D ]+(?:[\\u0009-\\u000D ]+[^\\u0009-\\u000D ]+){0,15}[\\u0009-\\u000D ]*$"
         }
       },
+      "anyOf": [
+        {
+          "properties": {
+            "query": false
+          }
+        },
+        {
+          "properties": {
+            "contacts": {
+              "const": false
+            }
+          }
+        }
+      ],
       "additionalProperties": false
     },
     "Result": {
@@ -37,8 +57,56 @@
               "items": {
                 "$ref": "../types.schema.json#/$defs/EndpointView"
               }
+            },
+            "omitted": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "more_in_all": {
+              "const": true
             }
           },
+          "anyOf": [
+            {
+              "properties": {
+                "omitted": false,
+                "more_in_all": false
+              }
+            },
+            {
+              "properties": {
+                "endpoints": {
+                  "maxItems": 10
+                },
+                "omitted": {
+                  "const": 0
+                },
+                "more_in_all": false
+              }
+            },
+            {
+              "properties": {
+                "endpoints": {
+                  "minItems": 10,
+                  "maxItems": 10
+                },
+                "more_in_all": false
+              }
+            },
+            {
+              "properties": {
+                "endpoints": {
+                  "maxItems": 0
+                },
+                "omitted": {
+                  "const": 0
+                }
+              },
+              "required": [
+                "omitted"
+              ]
+            }
+          ],
           "required": [
             "endpoints"
           ],

@@ -34,6 +34,8 @@ brokerSuite("broker hook rpc", (start) => {
     expect(await refusal(observer.request("hook", { ...params, env: { NOT_A_HOOK_VAR: "1" } }, { unchecked: true }))).toBe("invalid_params");
     expect(await refusal(observer.request("hook", { ...params, ppid: 0 }, { unchecked: true }))).toBe("invalid_params");
     expect(await observer.request("hook_commit", { commit: "unknown" })).toEqual({});
+    await observer.request("hook", { ...params, ends: params.origin - 1 });
+    expect(await observer.request("snapshot")).toMatchObject({ broker: { hooks: { late: 1, abandoned: 0 } } });
   });
 
   test("a daemon-hosted session's hook registers nothing before its shim, and joins the shim's endpoint after", async () => {

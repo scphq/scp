@@ -1,4 +1,8 @@
 import {
+  AGENT_SEARCH,
+  type AgentCandidate,
+  agentNotFoundMessage,
+  SendTargetMiss,
   LOCAL_ADDRESSES,
   legacyAddresses,
   OBJ_MUTATING,
@@ -167,6 +171,7 @@ interface Connection {
   closeWaiters?: Set<() => void>
   /** the hello did not announce `local_addresses`: a client before SPEC 1.1, which reads local addresses as `me/` */
   legacy?: boolean
+  agentSearch?: boolean
   hookCalls?: HookCalls
   plainObserver?: boolean
 
@@ -416,6 +421,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   const dir = privateDir(options.dir)
   const lock = takeBrokerLock(join(dir, "broker.lock"))
   const socket = socketPath(dir)
+  const hooks = { late: 0, abandoned: 0 }
   const connections = new Set<Conn<Connection>>()
   const waiters = new Map<string, Map<() => void, MailWait>>()
   const policyFile = options.policyPath ?? defaultPolicyPath()
@@ -1067,6 +1073,11 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (endpoint) {
         const presence = of(endpoint)
         presence.connections++
+        if (data.waker === endpoint) presence.countedWaker = true
+        if (data.processKey) {
+          presence.processKeys ??= []
+          presence.processKeys.push(data.processKey)
+        }
         if (data.harnessSession) presence.sessions.push(data.harnessSession)
       }
       if (data.waker) of(data.waker).wakers++
@@ -1485,6 +1496,13 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         write(s, { jsonrpc: "2.0", id, error: { code: -32603, message: "internal error" } })
       }
     } finally {
+      if (hasId && request.method === "hook") {
+        const ends = s.data.hookCalls?.deadline(params)
+        if (ends !== undefined) {
+          if (s.data.closed || s.data.inputEnd === "eof") hooks.abandoned++
+          else if (Date.now() >= ends) hooks.late++
+        }
+      }
       pending--
       activity()
     }
@@ -1586,7 +1604,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       if (!data.observer && !endpoint) return await run()
       const plan = core.discoveryPlan()
       if (!plan.size) return await run()
-      const rows = await reader.sample([...plan.keys()], false, data.hookDeadline)
+      const rows = await reader.sample([...plan.keys()], method === "list", data.hookDeadline)
       valid()
       const current = core.discoveryPlan()
       for (const pid of rows.keys()) if (current.get(pid) !== plan.get(pid)) rows.delete(pid)
@@ -1625,6 +1643,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     if (method === "hello") {
       if (s.data.endpoint || s.data.observer) throw new RelayError("invalid_params", "hello was already called on this connection")
       s.data.legacy = !(Array.isArray(params.capabilities) && params.capabilities.includes(LOCAL_ADDRESSES))
+      s.data.agentSearch = Array.isArray(params.capabilities) && params.capabilities.includes(AGENT_SEARCH)
       if (params.protocol !== PROTOCOL) throw new RelayError("invalid_params", `this broker speaks ${PROTOCOL}`)
       if (params.transient === true) {
         if (params.human === true || params.observe === true || params.resume !== undefined) {
@@ -1743,6 +1762,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const resumed = sessionOperation((probe) => ({ endpoint: core.resume(token, params, probe) }))
         endpoint = resumed.endpoint
         s.data.reportEpoch = core.reportEpoch(endpoint.id, params, resumed.admitted)
+        if (typeof params.process_key === "string") s.data.processKey = params.process_key
         if (typeof params.harness_session === "string") s.data.harnessSession = params.harness_session
         if (instance !== undefined && endpoint.kind === "agent")
           surface = {
@@ -1764,6 +1784,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           }),
         )
         if (typeof claim.harness_session === "string") s.data.harnessSession = claim.harness_session
+        if (typeof claim.process_key === "string") s.data.processKey = claim.process_key
         s.data.holder = typeof claim.grant === "string" || typeof claim.ticket === "string"
         endpoint = claimed.endpoint
         token = claimed.token
@@ -1864,11 +1885,24 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         const asked: SendParams = { ...(params as unknown as SendParams), ...(attachments ? { attachments } : {}) }
         if (method === "ask") asked.kind = "request"
         const { params: send, decided } = core.decided(me, asked)
-        const origin = {
+        const origin: JudgeOrigin = {
           ...(s.data.tty === undefined ? {} : { tty: s.data.tty, ...(atTerminal(s) ? {} : { unverified: true }) }),
           ...(decided ? { decided } : {}),
         }
-        const result = await judge.send(me, send, origin, deliver)
+        let result: SendResult
+        try {
+          result = await judge.send(me, send, origin, deliver)
+        } catch (error) {
+          if (!s.data.agentSearch || !(error instanceof SendTargetMiss)) throw error
+          let candidates: AgentCandidate[]
+          try {
+            candidates = core.sendCandidates(me, error.target, origin.unverified === true, s.data.legacy === true)
+          } catch {
+            throw error
+          }
+          if (!candidates.length) throw error
+          throw new RelayError(error.code, agentNotFoundMessage(error.target, candidates), undefined, { code: error.code, candidates })
+        }
         if (method === "send" || result.held || result.queued) return result
         return awaitReply(s, result.id, waitSeconds(params.wait_s), result)
       }
@@ -3343,7 +3377,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const org = "objectives.reviews.org"
     const local = objServed ? ["objectives", ...(objProvider?.capabilities() ?? core.objParts())].filter((part) => part !== org) : []
     if (objServed && bridge?.objForward && servesReviews(bridge.objectiveRoute?.())) local.push(org)
-    return [...BROKER_CAPABILITIES, ...(options.hook ? ["hook"] : []), ...local]
+    return [...BROKER_CAPABILITIES, ...(options.hook ? ["hook"] : []), ...local, AGENT_SEARCH]
   }
 
   /** a watcher whose endpoint disappeared no longer receives frames */
@@ -3693,6 +3727,21 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     return params
   }
 
+  async function list(s: Conn<Connection>, params: Record<string, unknown>, viewer: string | undefined) {
+    const pending = new Map<string, number>()
+    const filters = { ...(params as Parameters<FederatedCore["list"]>[0]), viewer, peekable: viewer === undefined }
+    const query = "query" in params
+    const legacy = query && s.data.legacy === true
+    const listed = query
+      ? core.searchList(params.query, filters, legacy, sessionPresence(), pending)
+      : { endpoints: core.list(filters, sessionPresence(), true, pending) }
+    if (pending.size) {
+      const rows = await reader.sample([...pending.values()], true, s.data.hookDeadline)
+      if (!s.data.closed && viewerOf(s) === undefined) core.confirmUnattended(listed.endpoints, pending, rows, legacy)
+    }
+    return { ...listed, endpoints: await runners.enrich(listed.endpoints) }
+  }
+
   /**
    * what any connection that said hello may read; an agent, or an observer on its lineage endpoint, sees only what that endpoint could message or
    * be messaged by, checks the policy only for pairs it could ask why about, and reads the policy's state but not its rules
@@ -3700,14 +3749,14 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   function observe(s: Conn<Connection>, method: string, params: Record<string, unknown>): unknown {
     const viewer = viewerOf(s)
     switch (method) {
-      case "list":
+      case "list": {
         if (params.contacts === true) {
+          if ("query" in params) throw new RelayError("invalid_params", "query cannot be combined with contacts")
           if (!bridge) throw new RelayError("unavailable", `this broker is not linked to a hub (${CLI_NAME} cloud enable), so it reaches no contacts`)
           return bridge.contacts().then((contacts) => ({ contacts }))
         }
-        return runners
-          .enrich(core.list({ ...(params as Parameters<FederatedCore["list"]>[0]), viewer, peekable: viewer === undefined }, sessionPresence()))
-          .then((endpoints) => ({ endpoints }))
+        return list(s, params, viewer)
+      }
       case "topics": {
         if (params.topic !== undefined && globalTopic(params.topic)) return forwardTopic(s, method, params)
         const local = core.topics(viewer ?? null, { topic: params.topic })
@@ -3731,7 +3780,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
             },
             sessionPresence(),
           ),
-          broker: brokerInfo(),
+          broker: { ...brokerInfo(), hooks: { ...hooks } },
         }
       case "watch": {
         const snapshot = core.snapshot({ activity: 20, viewer }, sessionPresence())

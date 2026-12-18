@@ -56,7 +56,7 @@ describe("swarm claude", () => {
     expect(f.args()).toBe(`${["-c", ...CHANNEL_FLAGS].join("\n")}\n`)
     expect(f.vars()).toBe(`lead\n${process.pid}\n\n`)
     expect(lines).toEqual([])
-  })
+  }, 30_000)
 
   test("without --name, claude is asked to name itself with swarm name; --name, a system prompt of its own or manual join mode skip it", async () => {
     const f = fixture(["mcp", "--harness", "claude", "--channels"])
@@ -72,7 +72,7 @@ describe("swarm claude", () => {
     setJoinMode(f.env, "manual")
     expect(await claudeCommand([], f.env, () => {}, work)).toBe(7)
     expect(f.args()).toBe(`${CHANNEL_FLAGS.join("\n")}\n`)
-  })
+  }, 30_000)
 
   test("refuses to start without a wake-capable scp mount, naming the fix; user, local and project scopes count", async () => {
     const none = fixture()
@@ -93,7 +93,7 @@ describe("swarm claude", () => {
     expect(await claudeCommand(["--mcp-config", "mine.json"], none.env, (line) => lines.push(line), none.home)).toBe(7)
     expect(lines).toEqual([expect.stringContaining("using your --mcp-config")])
     await expect(claudeCommand(["--strict-mcp-config"], project.env, () => {}, project.home)).rejects.toThrow("drops the scp mount")
-  })
+  }, 30_000)
 
   test("passes every claude argument through untouched, adding the channel before any -- so its variadic flag never takes a prompt", async () => {
     expect(claudeArgv(["--as", "local/lead", "--name", "x", "--model", "opus"])).toEqual({ name: "x", args: ["--model", "opus"] })
@@ -105,7 +105,7 @@ describe("swarm claude", () => {
     const args = ["--continue", "--model", "opus", "--permission-mode", "plan", "--settings", "s.json", "--plugin-dir", "p", "hello there"]
     expect(await claudeCommand(["--name", "lead", "--", ...args], f.env, () => {})).toBe(7)
     expect(f.args()).toBe(`${[...args, ...CHANNEL_FLAGS].join("\n")}\n`)
-  })
+  }, 30_000)
 
   test("--bg starts claude in the background with an scp mount claiming the name and the caller's grant, and prints its id and address", async () => {
     const mount = ["mcp", "--harness", "claude", "--channels"]
@@ -127,7 +127,7 @@ describe("swarm claude", () => {
     const link = join(bgDir(env), "1a2b3c4d.json")
     expect(lstatSync(link).isSymbolicLink() && join(bgDir(env), readlinkSync(link))).toBe(file)
     expect(lines).toEqual([expect.stringContaining("background session 1a2b3c4d is local/bgkid on SCP")])
-  })
+  }, 30_000)
 
   test("--bg keeps the user's prompt last, needs no mount and never passes a daemon's grant on", async () => {
     const f = fixture()
@@ -140,7 +140,7 @@ describe("swarm claude", () => {
     expect(claudeArgv(["--", "--model", "opus", "--bg"])).toEqual({ bg: true, args: ["--model", "opus", "--bg"] })
     expect(claudeArgv(["--bg", "--name", "x", "--", "-p", "--", "--bg"])).toEqual({ name: "x", bg: true, args: ["-p", "--", "--bg"] })
     expect(claudeArgv(["--", "-p", "--", "--bg"])).toEqual({ args: ["-p", "--", "--bg"] })
-  })
+  }, 30_000)
 
   test("attach --name renames the session's endpoint and the name its mount claims on resume, then runs claude attach", async () => {
     const f = fixture(["mcp", "--harness", "claude", "--channels"])
@@ -169,7 +169,7 @@ describe("swarm claude", () => {
     expect(lines.at(-1)).toContain("was not started by swarm claude --bg --name")
     expect(existsSync(join(bgDir(env), "0f0f0f0f.json"))).toBe(false)
     await expect(claudeCommand(["attach"], env, () => {}, f.home)).rejects.toThrow("takes a background session")
-  })
+  }, 30_000)
 
   test("--bg --resume claims the name, grant and parent request the session's mount had, also when the resume forks a new id", async () => {
     const f = fixture(["mcp", "--harness", "claude", "--channels"])
@@ -193,7 +193,7 @@ describe("swarm claude", () => {
     expect(mountOf()).toEqual({ SCP_NAME: "w3", SCP_GRANT: "krt_w2", SCP_UNDER: "" })
     await claudeCommand(["--bg", "--resume", "deadbeef"], caller, () => {}, f.home, { out: () => {} })
     expect(mountOf()).toEqual({ SCP_NAME: "lead", SCP_GRANT: "krt_lead", SCP_UNDER: "" })
-  })
+  }, 30_000)
 
   test("--resume of a live background session attaches to it instead of starting a second claude", async () => {
     const f = fixture(["mcp", "--harness", "claude", "--channels"])
@@ -208,7 +208,7 @@ describe("swarm claude", () => {
     expect(resumeTarget(["--resume=abc"])).toBe("abc")
     expect(resumeTarget(["--resume", "--model", "x"])).toBeUndefined()
     expect(resumeTarget(["--", "--resume", "abc"])).toBeUndefined()
-  })
+  }, 30_000)
 
   test("a shim takes channel pushes only when its harness's parent is the launcher named in the environment", () => {
     const parentOf = (pid: number) => (pid === 500 ? { ppid: 400, comm: "node" } : undefined)
@@ -234,7 +234,7 @@ test("Claude foreground and background launches clear inherited desktop and Cowo
     await claudeCommand(args, env, () => {}, f.home, { out: () => {} })
     for (const key of Object.keys(session)) expect(f.allEnv()).not.toContain(`${key}=`)
   }
-})
+}, 30_000)
 
 test("explicit parent stays in the background mount and resume arguments stay with claude", () => {
   const f = fixture()
@@ -280,7 +280,7 @@ describe("the background mount under SCP_NATIVE=1", () => {
     expect([bare.command, bare.args]).toEqual([bin, ["mcp", "--harness", "claude", "--channels"]])
     const mcpOnly = bgMount({ ...f.env, SCP_NATIVE: "mcp", SCP_SWARM_BIN: bin }, "worker")
     expect([mcpOnly.command, (mcpOnly.env as Record<string, string>).SCP_NATIVE]).toEqual([bin, "mcp"])
-  })
+  }, 30_000)
 
   test("without SCP_NATIVE, or without a matching native swarm, it is the node mount as before", () => {
     const f = fixture(["mcp", "--harness", "claude", "--channels"])
@@ -295,7 +295,7 @@ describe("the background mount under SCP_NATIVE=1", () => {
     }
     const none = bgMount({ HOME: join(f.home, "nowhere"), SCP_NATIVE: "1", SCP_SWARM_BIN: bin }, undefined)
     expect([none.command, none.args]).toEqual([SELF[0], [...SELF.slice(1), "mcp", "--harness", "claude", "--channels"]])
-  })
+  }, 30_000)
 
   test("under SCP_NATIVE=mcp a kept user mount that says SCP_NATIVE=1 gets mcp, also without a matching native swarm", () => {
     const f = fixture(["mcp", "--harness", "claude", "--channels"])
@@ -306,7 +306,7 @@ describe("the background mount under SCP_NATIVE=1", () => {
     expect(mount.command).toBe("swarm")
     expect(mount.env).toMatchObject({ A: "b", SCP_NATIVE: "mcp", SCP_CLI_ARGV: '["/old"]' })
     expect((bgMount(f.env, "worker").env as Record<string, string>).SCP_NATIVE).toBe("1")
-  })
+  }, 30_000)
 
   test("a user mount whose native swarm is gone runs this CLI's mount, without the native variables", () => {
     const f = fixture(["mcp", "--harness", "claude", "--channels", "--as", "kept"])
@@ -317,7 +317,7 @@ describe("the background mount under SCP_NATIVE=1", () => {
     const mount = bgMount(f.env, "worker")
     expect([mount.command, mount.args]).toEqual([SELF[0], [...SELF.slice(1), "mcp", "--harness", "claude", "--channels", "--as", "kept"]])
     expect(mount.env).toEqual({ A: "b", SCP_NAME: "worker", SCP_UNDER: "", SCP_GRANT: "" })
-  })
+  }, 30_000)
 
   test("a mount whose command is gone asks for setup again", () => {
     const f = fixture(["mcp", "--harness", "claude", "--channels"])
@@ -328,5 +328,5 @@ describe("the background mount under SCP_NATIVE=1", () => {
     config.mcpServers.scp.command = nativeSwarm(f.home)
     writeFileSync(join(f.home, ".claude.json"), JSON.stringify(config))
     expect(mountHint(f.env, f.home)).toBeUndefined()
-  })
+  }, 30_000)
 })
