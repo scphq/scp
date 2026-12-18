@@ -403,6 +403,7 @@ export function withoutLocal(address: string): string {
 
 /** the client capability of a connection that reads `local/` addresses; a connection without it gets them as `me/` */
 export const LOCAL_ADDRESSES = "local_addresses"
+export const AGENT_SEARCH = "agent_search"
 
 const RENDERED_LOCAL = /^local\/([a-z0-9_][a-z0-9._-]{0,127})?$/
 /** members whose string value is free text or an opaque id, never an address a client parses */

@@ -394,6 +394,22 @@ async function noNote(reader: BrokerWire) {
   }
 }
 
+async function unattended(start: Start) {
+  const { a } = observation();
+  const broker = await start();
+  const owner = await broker.hook({ handle: "coordinator", ...claim(a, null) });
+  const id = owner.hello.endpoint!.id;
+  await (await broker.human()).request("send", { to: hook, body: "check" });
+  await broker.closeWires();
+  await broker.target.stop();
+  database(broker, (db) => {
+    const old = Date.now() - 3_601_000;
+    db.query("UPDATE endpoints SET created_at = ?, hook_owned = ?, hook_seen = ? WHERE id = ?").run(old, old, old, id);
+  });
+  await broker.target.start();
+  return { broker, id, a };
+}
+
 async function draining(start: Start) {
   const { human, wire } = await held(start);
   for (let i = 0; i < 100; i++) await human.request("send", { to: tool, body: "x".repeat(16_000) });
@@ -974,18 +990,7 @@ brokerSuite("broker session zone", (start) => {
   }, 60_000);
 
   test("the terminal sees unattended mail on the first list after restart", async () => {
-    const { a } = observation();
-    const broker = await start();
-    const owner = await broker.hook({ handle: "coordinator", ...claim(a, null) });
-    const id = owner.hello.endpoint!.id;
-    await (await broker.human()).request("send", { to: hook, body: "check" });
-    await broker.closeWires();
-    await broker.target.stop();
-    database(broker, (db) => {
-      const old = Date.now() - 3_601_000;
-      db.query("UPDATE endpoints SET created_at = ?, hook_owned = ?, hook_seen = ? WHERE id = ?").run(old, old, old, id);
-    });
-    await broker.target.start();
+    const { broker, id, a } = await unattended(start);
     const terminal = await broker.human();
     expect((await agents(terminal)).find((e) => e.id === id)?.delivery_note).toBe("unattended");
     const scoped = await agents(await broker.human(false));
@@ -994,6 +999,28 @@ brokerSuite("broker session zone", (start) => {
     expect(resumed.hello.endpoint!.id).toBe(id);
     expect((await agents(terminal)).find((e) => e.id === id)?.delivery_note).toBe("no_push");
   });
+
+  for (const legacy of [false, true]) {
+    test(`a terminal list query preserves delivery notes with ${legacy ? "legacy" : "local"} addresses`, async () => {
+      const { broker, id, a } = await unattended(start);
+      const terminal = await broker.wire();
+      const capabilities = legacy ? ["agent_search"] : ["local_addresses", "agent_search"];
+      await terminal.hello({ human: true, tty: true, capabilities });
+      const address = legacy ? "me/coordinator" : hook;
+      const check = async (note: string) => {
+        const plain = (await agents(terminal)).find((e) => e.id === id);
+        expect(plain).toMatchObject({ address, delivery_note: note });
+        expect(await terminal.request("list", { all: true, query: address })).toMatchObject({
+          endpoints: [{ id, address, delivery_note: plain!.delivery_note }],
+          omitted: 0,
+        });
+      };
+      await check("unattended");
+      const resumed = await broker.hook({ handle: "coordinator", ...claim(a, null) });
+      expect(resumed.hello.endpoint!.id).toBe(id);
+      await check("no_push");
+    });
+  }
 
   test("possible split requires a unique exact pair and permission to message both", async () => {
     const { legacy, second } = observation();

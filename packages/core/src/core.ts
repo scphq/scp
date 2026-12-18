@@ -1,4 +1,13 @@
 import { canonical, canonicalPid, type ProcessObservation, processPid, sameInstance, validProcessHint } from "./process-key"
+import {
+  type AgentCandidate,
+  type AgentSearchResult,
+  agentCandidates,
+  agentNotFoundMessage,
+  agentTargetSegment,
+  searchAgents,
+  validateAgentQuery,
+} from "./agent-search"
 import { RATE_DURATIONS, RATE_LIMITS, type RateLimits } from "./protocol"
 import { RUNNER_NAME, runnerReply, type ViaRecord } from "./runner"
 import { canonicalPolicy, GROUP_NAME, matches, type Policy, policyRefusal, type PolicySubject, type ScopeSubject, validSelector } from "./policy"
@@ -63,6 +72,7 @@ import {
   type WhyResult,
   DEFAULT_USER,
   isLocalUser,
+  legacyAddresses,
   LOCAL_USERS,
   stripLocal,
 } from "./protocol"
@@ -3586,66 +3596,97 @@ export class RelayCore {
     diagnostics = true,
     pending?: Map<string, number>,
   ): EndpointView[] {
+    return this.listPass((now) => [...this.listNow(filters, now, { live, diagnostics, pending })])
+  }
+
+  searchList(
+    query: unknown,
+    filters: NonNullable<Parameters<RelayCore["list"]>[0]>,
+    legacy: boolean,
+    live?: Map<string, SessionPresence>,
+    pending?: Map<string, number>,
+  ): AgentSearchResult {
+    const tokens = validateAgentQuery(query)
+    return this.listPass((now) => {
+      const search = { legacy }
+      const rows = this.listNow(filters, now, { live, search, pending })
+      const wider = filters.all === true ? undefined : this.listNow({ ...filters, all: true }, now, { search })
+      return searchAgents(rows, tokens, wider)
+    })
+  }
+
+  sendCandidates(from: string, address: string, unverified: boolean, legacy: boolean): AgentCandidate[] {
+    const segment = agentTargetSegment(address, this.addressUsers())
+    if (segment === null) return []
+    return this.listPass((now) => {
+      const rows = this.listNow({ kind: "agent", viewer: from }, now, { search: { legacy, sender: { unverified } } })
+      return agentCandidates(rows, segment)
+    })
+  }
+
+  private listPass<T>(read: (now: number) => T): T {
     const now = this.now()
     this.endExited(now)
     this.settleOffline(now)
-    return this.pass(() => this.listNow(filters, now, live, diagnostics, pending))
+    return this.pass(() => read(now))
   }
 
-  private listNow(
+  private *listNow(
     filters: NonNullable<Parameters<RelayCore["list"]>[0]>,
     now: number,
-    live?: Map<string, SessionPresence>,
-    diagnostics = true,
-    pending?: Map<string, number>,
-  ): EndpointView[] {
+    options: {
+      live?: Map<string, SessionPresence> | undefined
+      diagnostics?: boolean
+      pending?: Map<string, number> | undefined
+      search?: { legacy: boolean; sender?: { unverified: boolean } }
+    },
+  ): IterableIterator<EndpointView> {
+    const { live, diagnostics = true, pending, search } = options
     const cutoff = now - LIMITS.listOfflineWithinS * 1000
     const viewer = filters.viewer === undefined ? undefined : this.mustEndpoint(filters.viewer)
     const shown = viewer ? this.visibility(viewer) : undefined
     const peeker = viewer ?? (filters.peekable === true ? this.byHandle(HUMAN_HANDLE)! : undefined)
+    const unverified = viewer?.kind === "human" && (search?.sender?.unverified ?? true)
     const splits = new Set<string>()
-    const notes = diagnostics && live ? this.wakeNotes(live, viewer, viewer?.kind === "human", splits) : undefined
-    return (filters.all ? this.listed() : this.recent(cutoff, filters.historic === true ? undefined : now - this.historicAfterS * 1000))
-      .filter(
-        (row) =>
-          filters.all ||
-          row.connections > 0 ||
-          row.kind === "human" ||
-          (row.last_seen ?? 0) >= cutoff ||
-          waking(row, now) ||
-          this.rootWake(row, now) !== null ||
-          this.hibernated(row),
-      )
-      .filter((row) => filters.all || filters.historic === true || !this.historic(row, now))
-      .filter((row) => !filters.harness || row.harness === filters.harness)
-      .filter((row) => !filters.kind || row.kind === filters.kind)
-      .filter((row) => !viewer || row.id === viewer.id || this.mayMessage(viewer, row, viewer.kind === "human"))
-      .map((row) => {
-        const view = this.view(row, shown)
-        if (missingHook(row) && (view.presence === "online" || view.presence === "idle")) {
-          const binding = live?.get(row.id)
-          if (!binding?.draining && !binding?.sessions.some((id) => row.report_session && row.report_session !== id)) view.hook_note = "no_hook_reported"
-        }
-        const note = notes?.get(row.id)
-        if (view.wake === null || note?.wake === null) Object.assign(view, note)
-        if (diagnostics && live && (!filters.presence || view.presence === filters.presence)) {
-          const delivery = this.deliveryNote(row, now, viewer?.id, splits.has(row.id), pending)
-          if (delivery) view.delivery_note = delivery
-        }
-        return peeker && this.peekableBy(peeker, row, viewer?.kind === "human") ? { ...view, peekable: row.peek! } : view
-      })
-      .filter((view) => !filters.presence || view.presence === filters.presence)
+    const notes = diagnostics && live ? this.wakeNotes(live, viewer, unverified, splits) : undefined
+    const rows = filters.all ? this.listed() : this.recent(cutoff, filters.historic === true ? undefined : now - this.historicAfterS * 1000)
+    for (const row of rows) {
+      if (!filters.all) {
+        const recent = row.connections > 0 || row.kind === "human" || (row.last_seen ?? 0) >= cutoff
+        if (!recent && !waking(row, now) && !this.rootWake(row, now) && !this.hibernated(row)) continue
+        if (filters.historic !== true && this.historic(row, now)) continue
+      }
+      if (filters.harness && row.harness !== filters.harness) continue
+      if (filters.kind && row.kind !== filters.kind) continue
+      if (search?.sender && row.id === viewer?.id) continue
+      if (viewer && row.id !== viewer.id && !this.mayMessage(viewer, row, unverified)) continue
+      const view = this.view(row, shown, search ? now : undefined)
+      if (filters.presence && view.presence !== filters.presence) continue
+      if (search?.legacy) view.address = legacyAddresses(view.address) as string
+      if (missingHook(row) && (view.presence === "online" || view.presence === "idle")) {
+        const binding = live?.get(row.id)
+        if (!binding?.draining && !binding?.sessions.some((id) => row.report_session && row.report_session !== id)) view.hook_note = "no_hook_reported"
+      }
+      const note = notes?.get(row.id)
+      if (view.wake === null || note?.wake === null) Object.assign(view, note)
+      if (diagnostics && live) {
+        const delivery = this.deliveryNote(row, now, viewer?.id, splits.has(row.id), pending)
+        if (delivery) view.delivery_note = delivery
+      }
+      if (peeker && this.peekableBy(peeker, row, unverified)) view.peekable = row.peek!
+      yield view
+    }
   }
 
   /** Recheck a terminal's candidates after the batch of host observations. */
-  confirmUnattended(listed: EndpointView[], pending: Map<string, number>, observations: Map<number, ProcessObservation>): void {
+  confirmUnattended(listed: EndpointView[], pending: Map<string, number>, observations: Map<number, ProcessObservation>, legacy = false): void {
     const now = this.now()
     for (const view of listed) {
       const pid = pending.get(view.id)
       const observed = pid && observations.get(pid)
       if (!observed) continue
       const row = this.byId(view.id)
-      if (!row || this.address(row) !== view.address) continue
+      if (!row || (legacy ? legacyAddresses(this.address(row)) : this.address(row)) !== view.address) continue
       const note = this.deliveryNote(row, now, undefined, false, undefined, observed)
       if (note === "unattended") view.delivery_note = note
     }
@@ -5076,6 +5117,14 @@ export class RelayCore {
     return { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments }
   }
 
+  private sendTarget(sender: EndpointRow, address: string, replyTo: MessageRow | undefined, unverified: boolean): EndpointRow {
+    return SendTargetMiss.check(address, () => {
+      const row = this.resolve(address, true)
+      this.checkScope(sender, row, address.trim(), replyTo, unverified)
+      return row
+    })
+  }
+
   send(
     from: string,
     params: SendParams,
@@ -5104,9 +5153,7 @@ export class RelayCore {
         unjoined.set(spawned.token_hash, spawned)
         continue
       }
-      const row = this.resolve(address, true)
-      this.checkScope(sender, row, String(text), kind === "reply" ? parent : undefined, unverified)
-      resolved.push(row)
+      resolved.push(this.sendTarget(sender, address, kind === "reply" ? parent : undefined, unverified))
     }
     const recipients = [...new Map(resolved.map((row) => [row.id, row])).values()]
     if (params.live !== undefined && typeof params.live !== "boolean") throw new RelayError("invalid_params", "live must be true or false")
@@ -10093,15 +10140,15 @@ export class RelayCore {
 
   protected address(row: EndpointRow): string {
     if (row.handle.startsWith(GONE_PREFIX)) return `${this.user}/${row.handle}`
-    if (row.kind === "human") return `${this.user}/`
-    if (row.kind === "system") return `${this.user}/relay`
+    if (row.handle === HUMAN_HANDLE) return `${this.user}/`
+    if (row.handle === SYSTEM_HANDLE) return `${this.user}/relay`
     return `${this.user}/${row.handle}`
   }
 
-  /** with `shown`, the ids a viewer sees: a parent outside it is null */
-  protected view(row: EndpointRow, shown?: Shown): EndpointView {
-    const now = this.now()
-    const presence = this.presence(row, now)
+  /** Search and its wider probe render every row at the same time. A parent outside `shown` is null. */
+  protected view(row: EndpointRow, shown?: Shown, now?: number): EndpointView {
+    const at = now ?? this.now()
+    const presence = this.presence(row, at)
     const via = this.viaFor(row)
     return {
       id: row.id,
@@ -10119,15 +10166,15 @@ export class RelayCore {
       ...(row.kind === "agent"
         ? {
             ...this.placeView(row, shown),
-            wake: row.hibernate ? (`hook:${row.hibernate}` as const) : (wakeOf(row) ?? this.rootWake(row, now)?.wake ?? null),
+            wake: row.hibernate ? (`hook:${row.hibernate}` as const) : (wakeOf(row) ?? this.rootWake(row, at)?.wake ?? null),
             active_at: iso(this.activeAt(row)),
-            ...(this.historic(row, now) ? { historic: true as const } : {}),
+            ...(this.historic(row, at) ? { historic: true as const } : {}),
           }
         : {}),
       ...((row.hibernate || brokerWake(row)) && row.wake_note ? { wake_failed: row.wake_note.replace(/^wake_failed: /, "") } : {}),
       ...((row.hibernate || brokerWake(row)) && row.wake_declined ? { wake_declined: row.wake_declined } : {}),
       ...(revivable(row) ? { revivable: true as const } : {}),
-      ...this.objectiveView(row),
+      ...this.objectiveView(row, now),
     }
   }
 
@@ -10564,14 +10611,13 @@ export class RelayCore {
   }
 
   /** the open item a grant mapped this agent to, while it is still its agent */
-  private objectiveView(row: EndpointRow): Pick<EndpointView, "objective"> {
+  private objectiveView(row: EndpointRow, now?: number): Pick<EndpointView, "objective"> {
     if (!row.objective) return {}
     const objective = JSON.parse(row.objective) as NonNullable<EndpointView["objective"]>
     if (row.obj_spend) {
       const live = this.objConfirmed.get(row.obj_spend)
-      return live && this.objBridge?.connected() && live.until > this.now() && !row.handle.startsWith(GONE_PREFIX) && live.holder === this.mirrorHolder(row)
-        ? { objective }
-        : {}
+      if (!live || !this.objBridge?.connected() || live.until <= (now ?? this.now())) return {}
+      return !row.handle.startsWith(GONE_PREFIX) && live.holder === this.mirrorHolder(row) ? { objective } : {}
     }
     if (row.obj_provider) {
       const current = this.objExternal?.binding?.()
@@ -11470,9 +11516,7 @@ export class RelayCore {
         })
         continue
       }
-      const row = this.resolve(address, true)
-      this.checkScope(sender, row, String(text), replyTo, unverified)
-      resolved.push(row)
+      resolved.push(this.sendTarget(sender, address, replyTo, unverified))
     }
     return {
       sender: named(sender),
@@ -11554,14 +11598,33 @@ function selectorList(value: unknown, where: string, groupRules = false): string
   })
 }
 
-/** the not_found for an address the caller cannot reach, in the same words whether it is hidden or does not exist */
 /** where a send to a `swarm spawn` that has not joined waits: a deliveries endpoint no row has, keyed by the grant */
 export function pendingKey(tokenHash: string): string {
   return `spawn:${tokenHash}`
 }
 
+/** the not_found for an address the caller cannot reach, in the same words whether it is hidden or does not exist */
 export function unreachable(address: unknown): RelayError {
-  return new RelayError("not_found", `no endpoint ${String(address).trim()} that you can reach (${CLI_NAME} peers lists who you may message)`)
+  return new RelayError("not_found", agentNotFoundMessage(String(address), []))
+}
+
+/** Only direct resolution and scope checks carry the input target, never in the wire detail. */
+export class SendTargetMiss extends RelayError {
+  private constructor(
+    readonly target: string,
+    error: RelayError,
+  ) {
+    super(error.code, error.message, error.retryAfterS, error.detail)
+  }
+
+  static check<T>(address: unknown, resolve: () => T): T {
+    try {
+      return resolve()
+    } catch (error) {
+      if (typeof address === "string" && error instanceof RelayError && error.code === "not_found") throw new SendTargetMiss(address.trim(), error)
+      throw error
+    }
+  }
 }
 
 /** a key derived from one harness process (`pid:<pid>:<start time>`): only that process's children compute it */

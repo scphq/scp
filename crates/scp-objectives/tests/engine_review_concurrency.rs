@@ -276,9 +276,7 @@ struct Home {
 
 impl Home {
     async fn new(concurrent: bool) -> Self {
-        let dialect = if std::env::var("SCP_TEST_PG_URL").is_ok()
-            || std::env::var("SCP_RELAY_TEST_PG").is_ok()
-        {
+        let dialect = if support::pg_url().is_some() {
             Dialect::Postgres
         } else {
             Dialect::Sqlite

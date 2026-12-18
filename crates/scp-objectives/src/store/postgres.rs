@@ -1320,9 +1320,7 @@ mod tests {
 
     #[tokio::test]
     async fn losing_the_writer_before_rollback_keeps_the_refusal() {
-        let Ok(url) =
-            std::env::var("SCP_TEST_PG_URL").or_else(|_| std::env::var("SCP_RELAY_TEST_PG"))
-        else {
+        let Some(url) = crate::engine::support::pg_url() else {
             return;
         };
         let store = PostgresObjStore::connect(&url).await.unwrap();

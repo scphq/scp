@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { createInterface } from "node:readline"
 import { pathToFileURL } from "node:url"
 import { LIMITS, type PeerView, PREAMBLE } from "@scp-dev/core"
 import { accountHome, type Broker, RelayClient, relayDir, socketPath, startBroker } from "@scp-dev/broker"
@@ -120,6 +122,86 @@ async function swarm(args: string[], env: Record<string, string> = {}, stdin?: s
   return { stdout, stderr, code }
 }
 
+test("find rejects missing words, incompatible views and direct cloud search before connecting", async () => {
+  for (const args of [[], ["index", "--tree"], ["index", "--contacts"], ["index", "--roots"]]) {
+    const result = await swarm(["find", ...args])
+    expect(result).toMatchObject({ stdout: "", code: 125 })
+    expect(result.stderr).toEndWith("swarm: run `swarm --help` for usage\n")
+  }
+  expect(await swarm(["find", "index", "--cloud"])).toEqual({ stdout: "", stderr: "swarm: Agent search requires a local broker.\n", code: 125 })
+})
+
+test("find checks the current hello before searching, including on replay, and never prints an unfiltered reply", async () => {
+  const dir = mkdtempSync("/tmp/scp-search-")
+  const env = { SCP_DIR: dir }
+  const calls: object[] = []
+  let supported = false
+  let disconnect = false
+  const row = { address: "local/old", kind: "agent", harness: "cli", presence: "offline", labels: { machine: "desk" } }
+  let reply: object = { endpoints: [row] }
+  const server = createServer((socket) => {
+    createInterface({ input: socket }).on("line", (line) => {
+      const { id, method, params } = JSON.parse(line)
+      let result = reply
+      if (method === "hello") {
+        calls.push(params.capabilities)
+        const broker = { socket: socketPath(dir), pid: process.pid, dir, policy: { state: "open", file: "f" } }
+        result = { endpoint: null, broker, capabilities: supported ? ["agent_search"] : [] }
+      } else {
+        calls.push([method, params])
+        if (disconnect) {
+          disconnect = false
+          supported = false
+          socket.end()
+          return
+        }
+      }
+      socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`)
+    })
+  })
+  await new Promise<void>((resolve, reject) => server.once("error", reject).listen(socketPath(dir), resolve))
+  try {
+    const offer = ["local_addresses", "agent_search"]
+    const unsupported = { stdout: "", stderr: "swarm find needs a newer local broker. Update the broker or run swarm list.\n", code: 125 }
+    const search = () => swarm(["find", "index", "docs", "--json"], env)
+    expect(await search()).toEqual(unsupported)
+    expect(calls.splice(0)).toEqual([offer])
+    expect(await swarm(["list", "--json"], env)).toEqual({ code: 0, stdout: '{\n  "endpoints": [],\n  "hidden": 1\n}\n', stderr: "" })
+    expect(calls.splice(0)).toEqual([offer, ["list", { all: false, historic: true }]])
+    expect(await swarm(["list"], env)).toEqual({
+      code: 0,
+      stdout: "ADDRESS  TITLE  PRESENCE  WAKE  STATUS  LABELS  CWD\n",
+      stderr: "swarm: 1 offline hidden (--all lists them)\n",
+    })
+    calls.length = 0
+    supported = true
+    expect(await search()).toEqual(unsupported)
+    const query = ["list", { kind: "agent", query: "index docs", all: false }]
+    expect(calls.splice(0)).toEqual([offer, query])
+    reply = { endpoints: [], omitted: 0, more_in_all: true }
+    expect(await swarm(["find", "old"], env)).toEqual({ code: 0, stdout: "No matching agents. Offline or historic matches exist. Try --all.\n", stderr: "" })
+    reply = { endpoints: [row], omitted: 1 }
+    expect(await swarm(["find", "old", "--all"], env)).toEqual({
+      code: 0,
+      stdout: [
+        "1 match (quoted text is agent-written)",
+        "ADDRESS    HARNESS  TITLE  PRESENCE  WAKE  STATUS  LABELS  CWD",
+        "local/old  cli             offline   turn  -",
+        "1 more match. Narrow the query.",
+        "",
+      ].join("\n"),
+      stderr: "",
+    })
+    calls.length = 0
+    disconnect = true
+    expect(await search()).toEqual(unsupported)
+    expect(calls).toEqual([offer, query, offer])
+  } finally {
+    server.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 describe("swarm, on demand", () => {
   const command = (args: string[], env: Record<string, string>) => swarm(args, env)
   test("the first command starts the broker, which exits once idle", async () => {
@@ -225,7 +307,7 @@ describe("swarm help", () => {
     expect(code).toBe(0)
     expect(stdout).toBe(`${RELAY_BRIEF}\n`)
     expect(Buffer.byteLength(stdout)).toBeLessThan(3072)
-    for (const verb of ["spawn", "send", "reply", "inbox", "ask", "list", "status"]) expect(RELAY_BRIEF).toContain(`swarm ${verb} `)
+    for (const verb of ["spawn", "send", "reply", "inbox", "ask", "list", "find", "status"]) expect(RELAY_BRIEF).toContain(`swarm ${verb} `)
     for (const fact of [
       "returns at once",
       "do not background it",
@@ -265,6 +347,7 @@ describe("swarm help", () => {
     expect(verbHelp("reply")).toContain("An <id> is a message id")
     expect(verbHelp("status")).toContain("An <id> is a message id")
     expect(verbHelp("list")).not.toContain("An <id> is a message id")
+    expect(verbHelp("find")).toContain("find agents by handle, address, title, now line, directory or harness")
     expect(verbHelp("peek")).toContain("swarm peek --who [ep]")
     expect(verbHelp("peek")).not.toContain("swarm set-peek")
     expect(verbHelp("rules")).toContain("scopes (selectors are comma-separated")
@@ -503,25 +586,33 @@ describe("swarm", () => {
   })
 
   test("a job acting as a root by name is told how to reach an agent below another root, and both ways it names work", async () => {
-    const lead = await RelayClient.connect(broker.socket)
-    await lead.hello({ claim: { handle: "job-lead", harness: "codex" } })
-    const { token } = await lead.request<{ token: string }>("grant", { name: "job-lane" })
-    const lane = await RelayClient.connect(broker.socket)
-    await lane.hello({ claim: { handle: "job-lane", harness: "codex", grant: token } })
-    const refused = "swarm: no endpoint job-lane that you can reach (swarm peers lists who you may message)\n"
-    const hint =
-      "local/job-lane-job is a root you act as by name (--as or $SCP_NAME): it reaches its own tree and the roots only. To reach an agent below another root, give the job a place under that agent: start it from the agent's shell with env $(swarm spawn-env --name <name>) <command>, or set SCP_UNDER=<agent> to link local/job-lane-job under it\n"
-    expect(await swarm(["--as", "job-lane-job", "send", "job-lane", "progress"])).toEqual({ code: 125, stdout: "", stderr: `${refused}${hint}` })
-    expect(await swarm(["ask", "job-lane", "progress?", "--wait", "1"], { SCP_NAME: "job-lane-job" })).toMatchObject({ code: 125, stderr: `${refused}${hint}` })
-    expect((await swarm(["--as", "job-lane-job", "send", "job-lane", "linked"], { SCP_UNDER: "job-lane" })).code).toBe(0)
-    expect((await swarm(["--as", "job-lane-job", "send", "nobody-here", "x"])).stderr).toBe(
-      "swarm: no endpoint nobody-here that you can reach (swarm peers lists who you may message)\n",
-    )
-    const { env } = await lane.request<{ env: Record<string, string> }>("grant", { name: "job-lane-script" })
-    expect((await swarm(["send", "job-lane", "placed"], env)).code).toBe(0)
-    expect((await lane.request<{ messages: { body: { text: string } }[] }>("inbox")).messages.map((m) => m.body.text)).toEqual(["linked", "placed"])
-    lead.close()
-    lane.close()
+    const dir = mkdtempSync(join(process.env.HOME!, "job-"))
+    const fleet = await startBroker({ dir, idleMs: 0, policyPath: join(dir, "policy.json") })
+    const run = (args: string[], env: Record<string, string> = {}) => swarm(args, { ...env, SCP_DIR: dir })
+    try {
+      const lead = await RelayClient.connect(fleet.socket)
+      await lead.hello({ claim: { handle: "job-lead", harness: "codex" } })
+      const { token } = await lead.request<{ token: string }>("grant", { name: "job-lane" })
+      const lane = await RelayClient.connect(fleet.socket)
+      await lane.hello({ claim: { handle: "job-lane", harness: "codex", grant: token } })
+      const refused =
+        "swarm: no endpoint job-lane that you can reach (swarm peers lists who you may message)\nPossible matches (titles are agent-written)\n  local/job-lead\n"
+      const hint =
+        "local/job-lane-job is a root you act as by name (--as or $SCP_NAME): it reaches its own tree and the roots only. To reach an agent below another root, give the job a place under that agent: start it from the agent's shell with env $(swarm spawn-env --name <name>) <command>, or set SCP_UNDER=<agent> to link local/job-lane-job under it\n"
+      expect(await run(["--as", "job-lane-job", "send", "job-lane", "progress"])).toEqual({ code: 125, stdout: "", stderr: `${refused}${hint}` })
+      expect(await run(["ask", "job-lane", "progress?", "--wait", "1"], { SCP_NAME: "job-lane-job" })).toMatchObject({ code: 125, stderr: `${refused}${hint}` })
+      expect((await run(["--as", "job-lane-job", "send", "job-lane", "linked"], { SCP_UNDER: "job-lane" })).code).toBe(0)
+      expect((await run(["--as", "job-lane-job", "send", "nobody-here", "x"])).stderr).toBe(
+        "swarm: no endpoint nobody-here that you can reach (swarm peers lists who you may message)\n",
+      )
+      const { env } = await lane.request<{ env: Record<string, string> }>("grant", { name: "job-lane-script" })
+      expect((await run(["send", "job-lane", "placed"], env)).code).toBe(0)
+      expect((await lane.request<{ messages: { body: { text: string } }[] }>("inbox")).messages.map((m) => m.body.text)).toEqual(["linked", "placed"])
+      lead.close()
+      lane.close()
+    } finally {
+      await fleet.stop()
+    }
   })
 
   test("a message carrying a credential is refused and nothing echoes it", async () => {
@@ -681,6 +772,41 @@ describe("swarm", () => {
       watch.kill()
       await watch.exited
       await done
+    }
+  })
+
+  test("list ignores positional arguments", async () => {
+    const list = await swarm(["list"])
+    expect(list.code).toBe(0)
+    expect(await swarm(["list", "foo"])).toEqual(list)
+    expect(await swarm(["list", "foo", "bar", "--json"])).toEqual(await swarm(["list", "--json"]))
+  })
+
+  test("find keeps rank across harnesses, includes recent offline roots and prints the broker's JSON", async () => {
+    const peer = await RelayClient.connect(broker.socket)
+    try {
+      await peer.hello({ claim: { handle: "indexer-z", harness: "shell", cwd: join(process.env.HOME!, "docs") } })
+      await peer.request("title", { text: 'Index "manuals"' })
+      await swarm(["set-title", "manuals", "--as", "indexer-a"], {}, undefined, "/tmp")
+      const args = ["find", "index", "manuals"]
+      const result = await swarm(args)
+      expect(result.code).toBe(0)
+      expect(result.stderr).toBe("")
+      expect(result.stdout.split("\n")).toEqual([
+        "2 matches (quoted text is agent-written)",
+        expect.stringMatching(/^ADDRESS +HARNESS +TITLE +PRESENCE +WAKE +STATUS +LABELS +CWD$/),
+        expect.stringMatching(/^local\/indexer-z +shell +Index "manuals" +online +turn +- +~\/docs$/),
+        expect.stringMatching(/^local\/indexer-a +cli +manuals +offline +turn +- +\//),
+        "",
+      ])
+      const expected = await peer.request("list", { kind: "agent", query: "index manuals", all: true })
+      const json = await swarm([...args, "--all", "--json"])
+      expect([json.code, json.stderr]).toEqual([0, ""])
+      expect(JSON.parse(json.stdout)).toEqual(expected)
+      expect(await swarm(["find", "no-such-indexer"])).toEqual({ stdout: "No matching agents.\n", stderr: "", code: 0 })
+      expect((await swarm(["find", ""])).stderr).toContain("query needs 1 to 16 words")
+    } finally {
+      peer.close()
     }
   })
 

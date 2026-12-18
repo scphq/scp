@@ -110,7 +110,7 @@ jobs:
   rust:
     name: Rust relay
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         working-directory: crates
@@ -126,8 +126,6 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 20
-    env:
-      SCP_RELAY_TEST_PG: postgres://postgres:postgres@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v7
         with:
@@ -148,7 +146,15 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test
+        env:
+          SCP_RELAY_TEST_PG: postgres://postgres:postgres@127.0.0.1:5432/postgres
+          SCP_TEST_DIALECT: postgres
         run: cargo test --locked
+
+      - name: Test the objectives on SQLite
+        env:
+          SCP_TEST_DIALECT: sqlite
+        run: cargo test --locked -p scp-objectives
 
       - name: Package publish dry run
         run: cargo publish --workspace --dry-run --locked
@@ -191,10 +197,20 @@ jobs:
       - name: Build packages
         run: bun run build:packages
 
+      - name: Broker shutdown under Node
+        env:
+          SCP_BROKER_NODE: node
+        run: |
+          bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/shutdown.xml" packages/broker/src/shutdown.test.ts -t '^broker shutdown under Node$'
+          bun scripts/conformance-cases.ts "$RUNNER_TEMP/shutdown.xml"
+
       - name: Broker conformance against ts and ts-node
         env:
           SCP_BROKER_NODE: node
-        run: bun test packages/conformance/src/broker
+        run: |
+          bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/broker.xml" packages/conformance/src/broker
+          bun scripts/conformance-cases.ts "$RUNNER_TEMP/broker.xml" --engines ts,ts-node --reference ts \
+            --parity packages/conformance/src/broker/ --rules packages/conformance/src/broker/cases.json
 
   native-broker:
     name: Native broker (${{ matrix.build }})
@@ -207,7 +223,7 @@ jobs:
           - build: plain
             flags: ""
             brokers: rust
-            targets: broker:rust
+            targets: broker:rust,broker-provider:rust
             review: required
           - build: turso
             flags: --features turso
@@ -255,10 +271,14 @@ jobs:
         run: cargo test --locked -p scp-broker --features turso
 
       - name: Broker and objectives conformance
+        env:
+          SCP_BROKER_REFERENCE_TARGETS: ts
         run: |
           bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/native.xml" \
             packages/conformance/src/broker \
             packages/conformance/src/objectives/{portable,native-send,review}.test.ts
+          bun scripts/conformance-cases.ts "$RUNNER_TEMP/native.xml" --engines "${{ matrix.brokers }}" --reference ts \
+            --parity packages/conformance/src/broker/ --rules packages/conformance/src/broker/cases.json
 
       - name: Native provider conformance
         run: |
@@ -372,6 +392,33 @@ jobs:
           SCP_SWARM_BIN: ${{ github.workspace }}/crates/target/debug/swarm
           SCP_ROUTE_LOG: ${{ runner.temp }}/route.log
         run: bun test packages/cli/src --path-ignore-patterns '**/codex.e2e.test.ts'
+
+      - name: Build the native MCP server
+        working-directory: crates
+        run: cargo build --locked --bin scp-mcp
+
+      - name: MCP and CLI tests with the native MCP server
+        env:
+          SCP_MCP_BIN: ${{ github.workspace }}/crates/target/debug/scp-mcp
+          SCP_MCP_REQUIRE: "1"
+        run: |
+          bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/mcp.xml" \
+            packages/mcp/src \
+            packages/cli/src/{identity-native,claude-bg-grant,ps-table}.test.ts
+          python3 - "$RUNNER_TEMP/mcp.xml" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          ran = {c.get("classname") for c in ET.parse(sys.argv[1]).iter("testcase")
+                 if c.find("skipped") is None and ("assertions" not in c.attrib or int(c.get("assertions")) > 0)}
+          for suite in (
+              "relay MCP shim, in process (native)",
+              "relay MCP peek tools (native)",
+              "relay MCP shim with a judging broker (native)",
+              "the native server introduces itself as runRelayMcp does",
+              "native shim identity",
+          ):
+              if suite not in ran:
+                  sys.exit(f"No cases ran in {suite}")
+          PY
 
       - name: Install Codex 0.159.0 and 0.177.1 for the end-to-end test
         run: |
@@ -534,12 +581,23 @@ jobs:
         working-directory: crates
         run: cargo build --locked --bin scp-relay --bin scp-broker --bin swarm
 
+      - name: Dashboard against the Rust relay
+        env:
+          SCP_RELAY_BIN: ${{ github.workspace }}/crates/target/debug/scp-relay
+        run: |
+          bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/dashboard.xml" packages/dashboard/test/relay.test.ts
+          bun scripts/conformance-cases.ts "$RUNNER_TEMP/dashboard.xml"
+
       - name: Broker conformance against the CLI-started native swarm
         env:
           SCP_SWARM_BIN: ${{ github.workspace }}/crates/target/debug/swarm
           SCP_BROKER_TARGETS: ts-native
           SCP_BROKER_WAKERS: "1"
-        run: bun test packages/conformance/src/broker
+          SCP_BROKER_REFERENCE_TARGETS: ts
+        run: |
+          bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/swarm.xml" packages/conformance/src/broker
+          bun scripts/conformance-cases.ts "$RUNNER_TEMP/swarm.xml" --engines ts-native --reference ts \
+            --parity packages/conformance/src/broker/ --rules packages/conformance/src/broker/cases.json
 
       - name: CLI with SCP_NATIVE=1
         env:
@@ -553,7 +611,24 @@ jobs:
           SCP_COMPAT_DIR: ${{ runner.temp }}/scp-compat
           SCP_RELAY_BIN: ${{ github.workspace }}/crates/target/debug/scp-relay
           SCP_CONFORMANCE_PG: postgres://postgres:postgres@127.0.0.1:5432/postgres
-        run: bun test packages/conformance/src/*.test.ts
+        run: |
+          bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/relay.xml" packages/conformance/src/*.test.ts
+          bun scripts/conformance-cases.ts "$RUNNER_TEMP/relay.xml" --engines ts,rust-sqlite,rust-pg --reference ts \
+            --parity 'packages/conformance/src/*.test.ts' --rules packages/conformance/src/cases.json
+
+      - name: Conformance against the hosted relay
+        env:
+          SCP_CONFORMANCE_HOSTED: "1"
+          SCP_CONFORMANCE_TARGETS: hosted
+          SCP_OBJ_REVIEW_REQUIRE: "1"
+          SCP_OBJ_REVIEW_TARGETS: hosted
+        run: |
+          bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/hosted-relay.xml" packages/conformance/src/*.test.ts
+          bun scripts/conformance-cases.ts "$RUNNER_TEMP/hosted-relay.xml" --engines hosted --named-skips \
+            --rules packages/conformance/src/cases.json --rule-files 'packages/conformance/src/*.test.ts'
+          bun test --reporter=junit --reporter-outfile="$RUNNER_TEMP/hosted-review.xml" packages/conformance/src/objectives/review-multi.test.ts
+          bun scripts/conformance-cases.ts "$RUNNER_TEMP/hosted-review.xml" --engines hosted --named-skips \
+            --rules packages/conformance/src/cases.json --rule-files packages/conformance/src/objectives/review-multi.test.ts
 
       - name: Native broker spawn grants against ts, rust-sqlite and rust-pg
         env:

@@ -1,6 +1,8 @@
+import type { AgentSearchResult } from "./agent-search"
 import {
   CLI_NAME,
   LIMITS,
+  RelayError,
   STATUS_STATES,
   type AskResult,
   type EndpointView,
@@ -47,6 +49,10 @@ export const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        query: {
+          type: "string",
+          description: "Find agents by handle, address, title, now, directory or harness. All words must match. Use the returned address to message an agent.",
+        },
         all: { type: "boolean", description: "include offline and historic agents" },
         historic: { type: "boolean", description: "include historic agents: those idle for an hour or more" },
         contacts: {
@@ -598,6 +604,26 @@ export function listLine(e: EndpointView, me?: EndpointView | null, home?: strin
     .join("  ")
 }
 
+export function agentSearchUnavailable(): RelayError {
+  return new RelayError("unavailable", "Agent search needs a newer local broker. Update the broker or use relay_list without query.")
+}
+
+export function agentSearchText(
+  { endpoints, omitted, more_in_all }: AgentSearchResult,
+  me: EndpointView | null,
+  home: string | undefined,
+  surface: "cli" | "mcp",
+): string {
+  if (!endpoints.length) {
+    const hint = more_in_all ? ` Offline or historic matches exist. Try ${surface === "cli" ? "--all" : "all: true"}.` : ""
+    return `No matching agents.${hint}`
+  }
+  const matches = (n: number) => (n === 1 ? "match" : "matches")
+  const lines = [`${endpoints.length} ${matches(endpoints.length)} (quoted text is agent-written)`, ...endpoints.map((e) => listLine(e, me, home))]
+  if (omitted) lines.push(`${omitted} more ${matches(omitted)}. Narrow the query.`)
+  return lines.join("\n")
+}
+
 export function askText(result: AskResult): string {
   if (result.reply) {
     return delivered([result.reply])
@@ -626,6 +652,7 @@ const REMOTE_NAMES = new Set([
 ])
 export const REMOTE_TOOLS = TOOLS.filter((tool) => REMOTE_NAMES.has(tool.name)).map((tool) => {
   const schema = JSON.parse(JSON.stringify(tool))
+  if (schema.name === "relay_list") delete schema.inputSchema.properties.query
   if (schema.inputSchema.properties?.wait_s) schema.inputSchema.properties.wait_s.maximum = 50
   schema.description = schema.description.replaceAll(`max ${LIMITS.waitMaxS}`, "max 50")
   if (schema.name === "relay_join") {

@@ -59,6 +59,15 @@ describe("remote MCP", () => {
     ).toMatchObject({ status: 202, body: null })
   })
 
+  test("relay_list refuses a query on the remote relay", async () => {
+    const { call } = setup()
+    expect(await call("relay_list", { query: "index" })).toEqual({
+      isError: true,
+      content: [{ type: "text", text: "invalid_params: Agent search requires a local broker.\n0 unread" }],
+      _meta: { unread: 0 },
+    })
+  })
+
   test("send, reply, inbox framing, acknowledgments and unread counts", async () => {
     const { call, agent } = setup()
     const rpc = await agent()

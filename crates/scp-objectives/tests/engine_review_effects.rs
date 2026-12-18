@@ -21,8 +21,7 @@ const OWNER: &str = "mb_owner";
 async fn setup(private: bool, concurrent: bool) -> (World, Arc<Counting>) {
     let sql = Arc::new(Counting::new(store().await));
     let w = World::with_reviews(sql.clone(), concurrent).await;
-    let pg = std::env::var("SCP_TEST_PG_URL").or_else(|_| std::env::var("SCP_RELAY_TEST_PG"));
-    let expected = if pg.is_ok() {
+    let expected = if support::pg_url().is_some() {
         Dialect::Postgres
     } else {
         Dialect::Sqlite
@@ -1083,10 +1082,7 @@ async fn skipped_wake_replays_shared_batch_key() {
 
 #[tokio::test]
 async fn postgres_wake_survives_row_update() {
-    if std::env::var("SCP_TEST_PG_URL")
-        .or_else(|_| std::env::var("SCP_RELAY_TEST_PG"))
-        .is_err()
-    {
+    if support::pg_url().is_none() {
         return;
     }
     let (w, _) = setup(false, false).await;

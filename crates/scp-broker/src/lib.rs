@@ -27,6 +27,7 @@ mod reports;
 pub mod rules;
 pub mod runners;
 pub mod scrub;
+mod search;
 pub mod server;
 pub mod session;
 pub mod spawn;

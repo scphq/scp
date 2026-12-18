@@ -1289,7 +1289,10 @@ async fn a_session_start_nudges_an_untitled_session_without_printing() {
         ..Case::stop(&["claude"], json!({}), vec![])
     };
     let ran = case.run().await;
-    assert!(ran.context().contains("relay_set_title"));
+    assert_eq!(
+        ran.context(),
+        "swarm: When you start, use relay_set_title to describe your work in a few words. Change your title when your main objective changes. Use relay_set_now for a one-line update on your current step."
+    );
     assert!(lock(&ran.host.printed).is_empty());
     assert_eq!(
         ran.sent("event"),

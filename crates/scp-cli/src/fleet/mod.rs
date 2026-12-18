@@ -1,10 +1,10 @@
-//! List, status, peers, watch, log, policy and why.
+//! List, find, status, peers, watch, log, policy and why.
 
 pub mod json;
 pub mod mounts;
 pub mod view;
 
-use crate::open::Opened;
+use crate::open::{Opened, cloud_transport, with_opened};
 use crate::setup::codex_trust::hook_status;
 use crate::term::{err, note, out};
 use crate::{Call, Done, Fail, Run, Verb, usage};
@@ -21,6 +21,10 @@ pub const VERBS: &[Verb] = &[
     Verb {
         name: "list",
         run: Run::Opened(list),
+    },
+    Verb {
+        name: "find",
+        run: Run::Parsed(find),
     },
     Verb {
         name: "status",
@@ -158,6 +162,40 @@ fn rows_json(key: &str, rows: &[&Json], hidden: usize) -> String {
         entries.push(("hidden", Json::Num(hidden as f64)));
     }
     Json::object(entries).pretty()
+}
+
+fn find(call: &Call) -> Done {
+    if call.parsed.positionals.is_empty() {
+        return Err(usage(format!("{CLI_NAME} find needs at least one word")));
+    }
+    if cloud_transport(&call.parsed, call.env) {
+        return Err(
+            CallError::relay("unavailable", "Agent search requires a local broker.").into(),
+        );
+    }
+    with_opened(call, search)
+}
+
+fn search<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
+    Box::pin(async move {
+        let flags = &call.parsed;
+        let reply = ask(
+            opened,
+            "list",
+            vec![
+                ("kind", Value::from("agent")),
+                ("query", Value::from(flags.positionals.join(" "))),
+                ("all", Value::Bool(flags.on("all"))),
+            ],
+        )
+        .await?;
+        if flags.on("json") {
+            out(&reply.pretty());
+        } else {
+            out(&view::matches(&reply, &opened.me, &home(call)));
+        }
+        Ok(0)
+    })
 }
 
 fn list<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
@@ -724,6 +762,154 @@ fn watch<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::open::tests::scripted;
+    use serde_json::json;
+
+    #[test]
+    fn find_and_list() {
+        const ARGS: &str = "SCP_TEST_FLEET_ARGS";
+        const START: &str = "fleet output\n";
+        if let Ok(args) = std::env::var(ARGS) {
+            let host = crate::Host {
+                daemon: |_| unreachable!(),
+                beside: |_| unreachable!(),
+                hook: |_, _| unreachable!(),
+            };
+            let words: Vec<String> = serde_json::from_str(&args).unwrap();
+            assert!(matches!(words[0].as_str(), "find" | "list"));
+            crate::term::print(START);
+            std::process::exit(crate::main(&words, &host));
+        }
+
+        let run = |words: &[&str], supported: bool, result: Option<Value>| {
+            let (output, seen) = scripted(
+                "find",
+                move |at, request| {
+                    if request["method"] == "hello" {
+                        let caps = if supported && at == 1 {
+                            json!(["agent_search"])
+                        } else {
+                            json!([])
+                        };
+                        return Some(json!({"result":{"endpoint":null,"capabilities":caps}}));
+                    }
+                    result.as_ref().map(|value| json!({"result":value}))
+                },
+                |env| async move {
+                    tokio::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "fleet::tests::find_and_list"])
+                        .env_clear()
+                        .envs(env)
+                        .env(ARGS, serde_json::to_string(words).unwrap())
+                        .output()
+                        .await
+                        .unwrap()
+                },
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stdout = stdout.split_once(START).unwrap().1.to_owned();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let mut lists = Vec::new();
+            for (_, req) in &seen {
+                match req["method"].as_str() {
+                    Some("hello") => assert_eq!(
+                        req["params"]["capabilities"],
+                        json!(["local_addresses", "agent_search"])
+                    ),
+                    Some("list") => lists.push(req["params"].clone()),
+                    _ => panic!("unexpected request {req}"),
+                }
+            }
+            let response = (output.status.code().unwrap(), stdout, stderr);
+            (response, lists, seen.len())
+        };
+        for (args, reason) in [
+            (&["find"][..], "swarm find needs at least one word"),
+            (
+                &["find", "index", "--contacts"],
+                "swarm find does not take --contacts",
+            ),
+            (
+                &["find", "index", "--tree"],
+                "swarm find does not take --tree",
+            ),
+            (
+                &["find", "index", "--roots"],
+                "swarm find does not take --roots",
+            ),
+        ] {
+            let ((code, stdout, stderr), _, calls) = run(args, false, None);
+            assert_eq!((code, stdout, calls), (125, String::new(), 0));
+            assert_eq!(
+                stderr,
+                format!("{reason}\nswarm: run `swarm --help` for usage\n")
+            );
+        }
+        let cloud = run(&["find", "index", "--cloud"], false, None);
+        assert_eq!(cloud.2, 0);
+        assert_eq!(
+            cloud.0,
+            (
+                125,
+                String::new(),
+                "swarm: Agent search requires a local broker.\n".to_owned()
+            )
+        );
+        let fleet: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/fleet.json")).unwrap();
+        let roster = fleet["list"]["roster"].clone();
+        let listed = run(&["list", "--json"], false, Some(roster.clone()));
+        assert_eq!(
+            listed,
+            run(&["list", "foo", "--json"], false, Some(roster.clone()))
+        );
+        let ((code, stdout, stderr), _, _) = listed;
+        assert_eq!((code, stderr), (0, String::new()));
+        assert_eq!(stdout, fleet["list"]["json"].as_str().unwrap());
+        let plain = run(&["list"], false, Some(roster.clone()));
+        assert_eq!(plain, run(&["list", "foo"], false, Some(roster.clone())));
+        assert_eq!(
+            plain.0,
+            (
+                0,
+                "ADDRESS  TITLE  PRESENCE  WAKE  STATUS  LABELS  CWD\n".to_owned(),
+                "swarm: 1 offline hidden (--all lists them)\n".to_owned()
+            )
+        );
+        assert_eq!(plain.1, [json!({"all":false,"historic":true})]);
+
+        let args = ["find", "index", "docs", "--json"];
+        let query = json!({"kind":"agent","query":"index docs","all":false});
+        let unsupported = (
+            125,
+            String::new(),
+            "swarm find needs a newer local broker. Update the broker or run swarm list.\n"
+                .to_owned(),
+        );
+        let old = run(&args, false, Some(roster.clone()));
+        assert_eq!(old, (unsupported.clone(), vec![], 1));
+        let lost = run(&args, true, None);
+        assert_eq!(lost, (unsupported.clone(), vec![query.clone()], 3));
+        let unfiltered = run(&args, true, Some(roster.clone()));
+        assert_eq!(unfiltered, (unsupported, vec![query.clone()], 2));
+        let empty = json!({"endpoints":[],"omitted":0,"more_in_all":true});
+        let json = run(&args, true, Some(empty.clone()));
+        assert_eq!(json.1, [query]);
+        let pretty = serde_json::to_string_pretty(&empty).unwrap();
+        assert_eq!(json.0, (0, format!("{pretty}\n"), String::new()));
+
+        let mut result = roster;
+        result["omitted"] = json!(1);
+        let found = run(&["find", "old", "--all"], true, Some(result));
+        assert_eq!(found.1, [json!({"kind":"agent","query":"old","all":true})]);
+        let expected = concat!(
+            "1 match (quoted text is agent-written)\n",
+            "ADDRESS    HARNESS  TITLE  PRESENCE  WAKE  STATUS  LABELS  CWD\n",
+            "local/old  cli             offline   turn  -\n",
+            "1 more match. Narrow the query.\n"
+        );
+        assert_eq!(found.0, (0, expected.to_owned(), String::new()));
+    }
 
     #[test]
     fn counts_take_digits_only() {

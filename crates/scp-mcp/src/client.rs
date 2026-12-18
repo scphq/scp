@@ -19,6 +19,28 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(crate) const RETIRED_CLOSE: Duration = Duration::from_secs(5);
 const SANDBOX_BLOCKED: &str = "the sandbox blocks the relay socket";
+const AGENT_SEARCH: &str = "agent_search";
+
+#[derive(Clone, Copy)]
+pub enum SearchSurface {
+    Cli,
+    Mcp,
+}
+
+impl SearchSurface {
+    fn unavailable(self) -> CallError {
+        let message = match self {
+            Self::Cli => format!(
+                "{CLI_NAME} find needs a newer local broker. Update the broker or run {CLI_NAME} list."
+            ),
+            Self::Mcp => {
+                "Agent search needs a newer local broker. Update the broker or use relay_list without query."
+                    .into()
+            }
+        };
+        CallError::relay("unavailable", message)
+    }
+}
 
 /// a broker refusal (`code: message`) or a transport failure
 #[derive(Debug, Clone, PartialEq)]
@@ -195,10 +217,17 @@ impl Pending {
     }
 }
 
+enum Request {
+    Hello,
+    Search(SearchSurface),
+    Other,
+}
+
 struct Inner {
     max_line: usize,
     next_id: Cell<u64>,
-    pending: RefCell<HashMap<u64, Pending>>,
+    agent_search: Cell<bool>,
+    pending: RefCell<HashMap<u64, (Request, Pending)>>,
     closed: RefCell<Option<String>>,
     writer: RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>,
     retired_writer: RefCell<Option<mpsc::UnboundedSender<Vec<u8>>>>,
@@ -236,7 +265,7 @@ impl Inner {
             .pending
             .borrow_mut()
             .drain()
-            .map(|(_, reply)| reply)
+            .map(|(_, (_, reply))| reply)
             .collect();
         for reply in pending {
             reply.fail(CallError::Io(error.to_string()));
@@ -255,7 +284,7 @@ impl Inner {
         let Some(id) = get(&message, "id").and_then(Value::as_u64) else {
             return Ok(());
         };
-        let Some(reply) = self.pending.borrow_mut().remove(&id) else {
+        let Some((request, reply)) = self.pending.borrow_mut().remove(&id) else {
             return Ok(());
         };
         if self.pending.borrow().is_empty() {
@@ -276,7 +305,23 @@ impl Inner {
                         .and_then(Value::as_f64),
                 })
             }
-            None => None,
+            None => match request {
+                Request::Hello => {
+                    self.agent_search.set(
+                        message["result"]["capabilities"]
+                            .as_array()
+                            .is_some_and(|caps| caps.iter().any(|c| c == AGENT_SEARCH)),
+                    );
+                    None
+                }
+                Request::Search(surface) => {
+                    let valid = message["result"]["omitted"]
+                        .as_f64()
+                        .is_some_and(|n| n >= 0.0 && n.fract() == 0.0);
+                    (!valid).then(|| surface.unavailable())
+                }
+                Request::Other => None,
+            },
         };
         match (reply, failed) {
             (reply, Some(error)) => reply.fail(error),
@@ -356,6 +401,7 @@ impl Client {
         let inner = Rc::new(Inner {
             max_line: MAX_LINE,
             next_id: Cell::new(1),
+            agent_search: Cell::new(false),
             pending: RefCell::new(HashMap::new()),
             closed: RefCell::new(None),
             writer: RefCell::new(Some(tx)),
@@ -378,6 +424,7 @@ impl Client {
         let inner = Rc::new(Inner {
             max_line: usize::MAX,
             next_id: Cell::new(1),
+            agent_search: Cell::new(false),
             pending: RefCell::new(HashMap::new()),
             closed: RefCell::new(None),
             writer: RefCell::new(Some(tx)),
@@ -494,6 +541,21 @@ impl Client {
         if let Some(error) = self.inner.closed.borrow().clone() {
             return Err(CallError::Io(error));
         }
+        let request = match method {
+            "hello" => Request::Hello,
+            "list" if params.get("query").is_some() => {
+                // The CLI keeps the broker's key order. MCP requests decoded values.
+                let surface = match &reply {
+                    Pending::Line(_) => SearchSurface::Cli,
+                    Pending::Value(_) => SearchSurface::Mcp,
+                };
+                if !self.inner.agent_search.get() {
+                    return Err(surface.unavailable());
+                }
+                Request::Search(surface)
+            }
+            _ => Request::Other,
+        };
         let id = self.inner.next_id.get();
         self.inner.next_id.set(id + 1);
         let mut line =
@@ -508,7 +570,7 @@ impl Client {
             ));
         }
         line.push('\n');
-        self.inner.pending.borrow_mut().insert(id, reply);
+        self.inner.pending.borrow_mut().insert(id, (request, reply));
         let sent = self
             .inner
             .writer
@@ -524,7 +586,7 @@ impl Client {
         Ok(())
     }
 
-    /// `hello` with the protocol and no capabilities, then `fields`
+    /// `hello` with the protocol and local capabilities, then `fields`
     pub async fn hello(&self, fields: Map<String, Value>) -> Result<Value, CallError> {
         if let Some(bound) = self.bound.borrow().clone() {
             return Ok(bound);
@@ -559,7 +621,7 @@ fn hello_params(fields: Map<String, Value>) -> Value {
     params.insert("protocol".into(), PROTOCOL.into());
     params.insert(
         "capabilities".into(),
-        json!([scp_core::address::LOCAL_ADDRESSES]),
+        json!([scp_core::address::LOCAL_ADDRESSES, AGENT_SEARCH]),
     );
     params.extend(fields);
     Value::Object(params)
@@ -1017,7 +1079,7 @@ mod tests {
             expected.insert("protocol".into(), PROTOCOL.into());
             expected.insert(
                 "capabilities".into(),
-                json!([scp_core::address::LOCAL_ADDRESSES]),
+                json!(["local_addresses", "agent_search"]),
             );
             let (hello, ()) = tokio::join!(client.hello(fields), async {
                 let line = requests.recv().await.unwrap();
@@ -1061,6 +1123,7 @@ mod tests {
         let inner = Inner {
             max_line: MAX_LINE,
             next_id: Cell::new(1),
+            agent_search: Cell::new(false),
             pending: RefCell::new(HashMap::new()),
             closed: RefCell::new(None),
             writer: RefCell::new(None),
@@ -1068,7 +1131,10 @@ mod tests {
             notifications: RefCell::new(None),
         };
         let (tx, mut rx) = oneshot::channel();
-        inner.pending.borrow_mut().insert(3, Pending::Value(tx));
+        inner
+            .pending
+            .borrow_mut()
+            .insert(3, (Request::Other, Pending::Value(tx)));
         let line = br#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"slow down","data":{"code":"rate_limited","retry_after":2}}}"#;
         assert_eq!(inner.dispatch(line), Ok(()));
         assert_eq!(
@@ -1088,6 +1154,7 @@ mod tests {
         let inner = Inner {
             max_line: MAX_LINE,
             next_id: Cell::new(1),
+            agent_search: Cell::new(false),
             pending: RefCell::new(HashMap::new()),
             closed: RefCell::new(None),
             writer: RefCell::new(None),
@@ -1095,7 +1162,10 @@ mod tests {
             notifications: RefCell::new(Some(sink)),
         };
         let (tx, mut rx) = oneshot::channel();
-        inner.pending.borrow_mut().insert(4, Pending::Line(tx));
+        inner
+            .pending
+            .borrow_mut()
+            .insert(4, (Request::Other, Pending::Line(tx)));
         let event = br#"{"jsonrpc":"2.0","method":"fleet","params":{"z":1,"a":2}}"#;
         let reply = br#"{"jsonrpc":"2.0","id":4,"result":{"z":1,"a":2}}"#;
         assert_eq!(inner.dispatch(event), Ok(()));

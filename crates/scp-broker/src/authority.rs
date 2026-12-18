@@ -86,13 +86,7 @@ impl Core {
         }
         match c.mode {
             Mode::Human { tty: true } => None,
-            Mode::Human { .. } | Mode::Observer => Some(
-                self.state
-                    .addresses
-                    .iter()
-                    .find(|(_, address)| address.as_str() == "local/")
-                    .map_or_else(String::new, |(id, _)| id.clone()),
-            ),
+            Mode::Human { .. } | Mode::Observer => Some(self.state.human_id.clone()),
             _ => c.endpoint.clone(),
         }
     }

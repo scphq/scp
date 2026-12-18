@@ -200,7 +200,7 @@ impl Core {
             }
             self.state
                 .addresses
-                .insert(id.into(), format!("local/{handle}"));
+                .insert(id.into(), scp_core::address::render("local", handle));
             Box::pin(self.obj_flush()).await;
         }
     }

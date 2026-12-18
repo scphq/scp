@@ -57,6 +57,20 @@ fn list_and_tree_print_as_the_typescript_cli_does() {
 }
 
 #[test]
+fn find_prints_ranked_text_and_json_as_the_typescript_cli_does() {
+    for case in get(&fixture(), "find").items() {
+        let result = get(case, "result");
+        let me = get(case, "me").to_value();
+        let text = view::matches(result, &me, "/home/u");
+        assert_eq!(format!("{text}\n"), get(case, "text").as_str().unwrap());
+        assert_eq!(
+            format!("{}\n", result.pretty()),
+            get(case, "json").as_str().unwrap()
+        );
+    }
+}
+
+#[test]
 fn the_status_summary_prints_as_the_typescript_cli_does() {
     for case in get(&fixture(), "summaries").items() {
         let me = get(case, "me").to_value();

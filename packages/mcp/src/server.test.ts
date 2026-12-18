@@ -2,7 +2,20 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { BROKER_STOPPING, type Claim, CLI_NAME, LIMITS, LOCAL_ADDRESSES, OBJ_PARTS, PREAMBLE, PROTOCOL, RelayError, type Wake } from "@scp-dev/core"
+import {
+  AGENT_SEARCH,
+  BROKER_STOPPING,
+  type Claim,
+  CLI_NAME,
+  LIMITS,
+  LOCAL_ADDRESSES,
+  OBJ_PARTS,
+  PREAMBLE,
+  PROTOCOL,
+  RelayError,
+  REMOTE_TOOLS,
+  type Wake,
+} from "@scp-dev/core"
 import { type Broker, readSessionMarker, RelayClient, startBroker } from "@scp-dev/broker"
 import { createServer } from "node:net"
 import { type NativeSpec, type ServerMode, serverModes, startNative } from "./native-test"
@@ -93,6 +106,7 @@ function shimFor(
       claim,
       input: input(),
       output: (line) => lines.push(line),
+      log: (line) => logged.push(line),
       env,
       ...(options.launched === undefined ? {} : { launchedWithChannels: options.launched }),
       ...(options.channels === undefined ? {} : { channels: options.channels }),
@@ -119,7 +133,6 @@ function shimFor(
   const call = async (name: string, args: object = {}) => (await request("tools/call", { name, arguments: args })).result!
   return {
     lines,
-    /** the native server's stderr lines; empty in process */
     logged,
     messages,
     request,
@@ -323,8 +336,9 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     spawner.close()
     await spawner.done
     expect(String(init.result!.instructions)).toContain(
-      "set your title and a one-line now with relay_set_title / relay_set_now so peers can find you; skip it when you only run workers",
+      "When you start, use relay_set_title to describe your work in a few words. Change your title when your main objective changes. Use relay_set_now for a one-line update on your current step.",
     )
+    expect(String(init.result!.instructions)).not.toContain("skip it when you only run workers")
     expect(String(init.result!.instructions)).toContain(
       'A message marked relation="parent" is from the agent that started you and gave you your task: it continues that task, so apply it before you finish, the newer instruction winning, still only within what your user authorised.',
     )
@@ -396,16 +410,14 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
         : undefined
     const threadClaims = Object.fromEntries(["aaa", "bbb", "ccc"].map((id) => [id, threadClaim({ threadId: id })!]))
     const boundTo: (string | undefined)[] = []
-    const log: string[] = []
     const s = shim(broker, {
       handle: "deferred-shim",
       claim: { harness: "codex" },
       ...(native ? {} : { connect }),
       threadClaims,
-      extra: { deferClaim: true, threadClaim, bound: (claim) => boundTo.push(claim.session), log: (line) => log.push(line), heartbeatMs: 20 },
+      extra: { deferClaim: true, threadClaim, bound: (claim) => boundTo.push(claim.session), heartbeatMs: 20 },
     })
     const bound = native ? () => s.logged.flatMap((l) => (l.startsWith("test: bound ") ? [l.slice(12)] : [])) : () => boundTo
-    const logged = () => (native ? s.logged : log)
     const connected = () => (native ? s.logged.filter((l) => l === "test: connect").length : connects)
     await Bun.sleep(150)
     expect(connected()).toBe(0)
@@ -418,7 +430,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     const view = (address: string) => broker.core.list({ all: true }).find((e) => e.address === address)!
     expect(broker.core.sessionOf(view("local/thread-aaa").id)).toBe("codex:aaa")
     expect(bound()).toEqual(["codex:aaa"])
-    expect(logged().filter((line) => line.includes("stays bound to codex:aaa"))).toHaveLength(1)
+    expect(s.logged.filter((line) => line.includes("stays bound to codex:aaa"))).toHaveLength(1)
     expect(broker.core.list({ all: true }).map((e) => e.address)).not.toContain("local/thread-bbb")
     expect(broker.core.list({ all: true }).map((e) => e.address)).not.toContain("local/deferred-shim")
     const t = shim(broker, { handle: "deferred-fallback", claim: { harness: "codex" }, threadClaims, extra: { deferClaim: true, threadClaim } })
@@ -777,26 +789,61 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
     }
   })
 
-  test("a revived session's shim takes its endpoint back with the wake ticket once, and claims without a spent one", async () => {
-    const sleeper = broker.core.claim({ handle: "revive-me", harness: "claude-code", session: "revive-old", process: "pid:999990:revive" }).endpoint
-    const sender = broker.core.claim({ handle: "revive-peer", harness: "cli" }).endpoint
-    const record = JSON.stringify({ via: "claude-bg", harness: "claude-code", session: "s-1", cwd: "/work", argv: ["claude", "--bg"] })
+  function reviveTicket(handle: string, pid: number) {
+    const session = `${handle}-old`
+    const sleeper = broker.core.claim({ handle, harness: "claude-code", session, process: `pid:${pid}:${handle}` }).endpoint
+    const sender = broker.core.claim({ handle: `${handle}-peer`, harness: "cli" }).endpoint
+    const record = JSON.stringify({ via: "claude-bg", harness: "claude-code", session, cwd: "/work", argv: ["claude", "--bg"] })
     broker.core.brokerHibernate(sleeper.id, { wake: "claude-bg", ref: record })
     broker.core.disconnect(sleeper.id)
-    broker.core.send(sender.id, { to: "revive-me", body: "come back" })
-    const ticket = broker.core.wakeDue(sleeper.id)!.ticket!
+    broker.core.send(sender.id, { to: handle, body: "come back" })
+    return { sleeper, ticket: broker.core.wakeDue(sleeper.id)!.ticket! }
+  }
+
+  const ticketRefused = (s: ReturnType<typeof shim>) => s.logged.some((line) => line.includes("the wake ticket was refused"))
+
+  test("a revived session's shim takes its endpoint back with the wake ticket once, and claims without a spent one", async () => {
+    const { sleeper, ticket } = reviveTicket("revive-me", 999990)
     const revived = shim(broker, { handle: "revive-new", session: "revive-s2", claim: { ticket } })
-    const restarted = shim(broker, { handle: "revive-later", session: "revive-s3", claim: { ticket } })
     try {
-      expect(textOf(await revived.call("relay_whoami"))).toContain("local/revive-me")
+      expect(textOf(await revived.call("relay_whoami"))).toStartWith("address: local/revive-me\n")
       expect(broker.core.whoami(sleeper.id)).toMatchObject({ presence: "online", wake: null })
-      expect(textOf(await restarted.call("relay_whoami"))).toContain("local/revive-later")
+      const restarted = shim(broker, { handle: "revive-later", session: "revive-s3", claim: { ticket } })
+      try {
+        expect(textOf(await restarted.call("relay_whoami"))).toStartWith("address: local/revive-later\n")
+      } finally {
+        restarted.close()
+        await restarted.done
+      }
+      expect(ticketRefused(restarted)).toBe(true)
     } finally {
       revived.close()
-      restarted.close()
       await revived.done
-      await restarted.done
     }
+    expect(ticketRefused(revived)).toBe(false)
+  })
+
+  test("when two shims race with one wake ticket, only one takes the sleeper's endpoint back", async () => {
+    const { sleeper, ticket } = reviveTicket("revive-race", 999992)
+    const a = shim(broker, { handle: "race-a", session: "race-s1", claim: { ticket } })
+    const b = shim(broker, { handle: "race-b", session: "race-s2", claim: { ticket } })
+    let addresses: string[]
+    try {
+      const replies = await Promise.all([a.call("relay_whoami"), b.call("relay_whoami")])
+      addresses = replies.map((reply) => textOf(reply).split("\n")[0]!)
+      expect([
+        ["address: local/revive-race", "address: local/race-b"],
+        ["address: local/race-a", "address: local/revive-race"],
+      ]).toContainEqual(addresses)
+      expect(broker.core.whoami(sleeper.id)).toMatchObject({ presence: "online", wake: null })
+    } finally {
+      a.close()
+      b.close()
+      await Promise.all([a.done, b.done])
+    }
+    const [winner, loser] = addresses[0] === "address: local/revive-race" ? [a, b] : [b, a]
+    expect(ticketRefused(loser)).toBe(true)
+    expect(ticketRefused(winner)).toBe(false)
   })
 
   // answers as a stopping broker does, through the shim's connect
@@ -868,7 +915,7 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
         expect(textOf(await s.call("relay_whoami"))).toContain(`local/${handle}`)
         expect(hellos[1]).toEqual({
           protocol: PROTOCOL,
-          capabilities: [LOCAL_ADDRESSES],
+          capabilities: [LOCAL_ADDRESSES, AGENT_SEARCH],
           resume: expect.stringMatching(/^kre_/),
           ...(mode === "thread" ? { session: thread.session, process: thread.process } : { cwd: "/work/proj" }),
           ...(mode === "surface" ? { ...keys, ...surface } : mode === "deferred" ? keys : {}),
@@ -1747,6 +1794,100 @@ describe.each(serverModes)("relay MCP shim, in process (%s)", (mode) => {
         s.close()
         await s.done
       }
+    }
+  })
+
+  test("relay_list searches local agents by their work and reports a missed send once", async () => {
+    expect(TOOLS.find((t) => t.name === "relay_list")!.inputSchema.properties).toHaveProperty("query", {
+      type: "string",
+      description: "Find agents by handle, address, title, now, directory or harness. All words must match. Use the returned address to message an agent.",
+    })
+    expect(REMOTE_TOOLS.find((t) => t.name === "relay_list")!.inputSchema.properties).not.toHaveProperty("query")
+    const a = shim(broker, { handle: "cataloger" })
+    const peer = await RelayClient.connect(broker.socket)
+    try {
+      await peer.hello({ claim: { handle: "catalog-peer", harness: "cli" } })
+      await peer.request("title", { text: 'Index "archives"' })
+      await a.call("relay_set_title", { title: "Catalog blueprints" })
+      const found = await a.call("relay_list", { query: "catalog blueprints" })
+      expect(found.isError).not.toBe(true)
+      expect(textOf(found)).toBe(
+        '1 match (quoted text is agent-written)\nlocal/cataloger (you)  claude-code  online  title "Catalog blueprints"  working  "~/proj"',
+      )
+      const empty = await a.call("relay_list", { query: "no-such-catalog" })
+      expect(empty.isError).not.toBe(true)
+      expect(textOf(empty)).toBe("No matching agents.")
+      for (const query of ["", null]) {
+        const invalid = await a.call("relay_list", { query })
+        expect(invalid.isError).toBe(true)
+        expect(textOf(invalid)).toStartWith("invalid_params:")
+      }
+      const contacts = await a.call("relay_list", { contacts: true, query: "catalog" })
+      expect(contacts.isError).toBe(true)
+      expect(textOf(contacts)).toStartWith("invalid_params:")
+      const missed = await a.call("relay_send", { to: "catalogs", body: "hi" })
+      expect(missed.isError).toBe(true)
+      expect(textOf(missed)).toBe(
+        'not_found: no endpoint catalogs that you can reach (swarm peers lists who you may message)\nPossible matches (titles are agent-written)\n  local/catalog-peer  "Index \\"archives\\""',
+      )
+    } finally {
+      peer.close()
+      a.close()
+      await a.done
+    }
+  })
+
+  test.skipIf(native)("relay_list checks the broker before replay and rejects replies without a search count", async () => {
+    const calls: [string, object][] = []
+    const me = { id: "self", address: "local/searcher", kind: "agent", presence: "online" }
+    const offline = { id: "off", address: "local/old", kind: "agent", presence: "offline" }
+    let connects = 0
+    let reply: object | undefined
+    const connect = async () => {
+      const client = await RelayClient.connect(broker.socket)
+      const capabilities = ++connects === 1 ? [AGENT_SEARCH] : []
+      client.request = (async (method: string, params: object) => {
+        if (method === "hello") return { endpoint: me, capabilities }
+        if (method === "status") return {}
+        calls.push([method, params])
+        if (method === "whoami") return me
+        if (!reply) throw new Error("lost answer")
+        return reply
+      }) as RelayClient["request"]
+      return client
+    }
+    const s = shim(broker, { handle: "searcher", connect })
+    try {
+      const query = { query: "old" }
+      reply = { endpoints: [], omitted: 0, more_in_all: true }
+      expect(textOf(await s.call("relay_list", query))).toBe("No matching agents. Offline or historic matches exist. Try all: true.")
+      expect(calls.splice(0)).toEqual([
+        ["whoami", {}],
+        ["list", { ...query, kind: "agent", all: false, historic: false }],
+      ])
+      reply = { endpoints: [offline, me], omitted: 3 }
+      expect(textOf(await s.call("relay_list", { ...query, all: true, historic: true }))).toBe(
+        "2 matches (quoted text is agent-written)\nlocal/old  agent  offline\nlocal/searcher (you)  agent  online\n3 more matches. Narrow the query.",
+      )
+      expect(calls.at(-1)).toEqual(["list", { ...query, kind: "agent", all: true, historic: true }])
+      const unsupported = "unavailable: Agent search needs a newer local broker. Update the broker or use relay_list without query."
+      for (const bad of [{ endpoints: [me] }, { endpoints: [me], omitted: 0.5 }, undefined]) {
+        reply = bad
+        const result = await s.call("relay_list", query)
+        expect(result.isError).toBe(true)
+        expect(textOf(result)).toBe(unsupported)
+      }
+      expect(connects).toBe(2)
+      expect(calls.filter(([method]) => method === "list")).toHaveLength(4)
+      reply = { endpoints: [me, offline] }
+      expect(textOf(await s.call("relay_list", query))).toBe(unsupported)
+      expect(calls.at(-1)?.[0]).toBe("whoami")
+      expect(textOf(await s.call("relay_list"))).toBe(
+        "1 agent (quoted titles, notes and directories are written by the agents themselves):\nlocal/searcher (you)  agent  online\n1 offline hidden (all: true lists them)",
+      )
+    } finally {
+      s.close()
+      await s.done
     }
   })
 

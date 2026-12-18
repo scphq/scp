@@ -198,7 +198,8 @@ describe.each(targetNames)("%s hub objectives access", (name) => {
 
   type Delivery = { seq: number; endpoint: string; message: { body: { text: string }; via?: string | null; obj?: { type: string } | null } };
 
-  test("an ask reaches its agent's bridge with its objectives envelope on the first delivery", async () => {
+  const options = name === "hosted" ? { timeout: 30000 } : {};
+  test("an ask reaches its agent's bridge with its objectives envelope on the first delivery", options, async () => {
     await fixture(target, async ({ account, owner, bind }) => {
       const b = await bind("worker", "b", ["impl"]);
       await owner.call("", "obj_space_create", { slug: "env", key: "ENV", access: "org_write" });

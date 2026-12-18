@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { type ChildProcess, spawn, spawnSync } from "node:child_process"
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { startBroker } from "@scp-dev/broker"
 import { codexHookTrust } from "./codex-trust"
 import { routedHooks } from "./hook-test"
@@ -105,6 +105,40 @@ function quote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`
 }
 
+function traceTrust(root: string) {
+  const binary = realpathSync(bin)
+  const log = join(root, "trust.log")
+  const script = join(import.meta.dir, "codex-trust-trace.fixture.ts")
+  // Both probes and PATH lookups need the same realpath and package hash for cached reads.
+  const shims = [bin, binary].some((path) => path.split("/").includes("shims"))
+  const dir = join(root, "trace", shims ? "shims" : "bin")
+  mkdirSync(dir, { recursive: true })
+  const manifest = join(dirname(dirname(binary)), "package.json")
+  if (existsSync(manifest)) symlinkSync(manifest, join(dirname(dir), "package.json"))
+  const wrapper = join(dir, basename(binary))
+  writeFileSync(
+    wrapper,
+    `#!/bin/sh
+if [ "$#" = 1 ] && [ "$1" = app-server ]; then
+  exec ${quote(process.execPath)} --no-env-file ${quote(script)} ${quote(log)} ${quote(binary)}
+fi
+exec ${quote(binary)} "$@"
+`,
+    { mode: 0o700 },
+  )
+  let resetAt = 0
+  const reset = () => {
+    writeFileSync(log, "")
+    resetAt = Date.now()
+  }
+  const message = (reason: string) => {
+    const elapsed = Date.now() - resetAt
+    const events = readFileSync(log, "utf8").replace(/^(\d+) /gm, (_, at) => `+${Number(at) - resetAt}ms `)
+    return `${reason}\nCodex trust trace (${elapsed}ms since test reset):\n${events || "no app-server start recorded"}`
+  }
+  return { wrapper, reset, message, warning: (stdout: string) => (stdout.includes("Cannot tell") ? message(stdout) : undefined) }
+}
+
 function offlineCommand() {
   const command =
     process.platform === "linux"
@@ -127,22 +161,24 @@ test.skipIf(skip || (!binaryError && !offline && !requireOffline))(
     mkdirSync(home)
     const file = join(home, "hooks.json")
     writeFileSync(file, JSON.stringify({ hooks: hookEntries("codex") }))
-    symlinkSync(bin, join(root, "codex"))
+    const trace = traceTrust(root)
+    symlinkSync(trace.wrapper, join(root, "codex"))
     const isolated = (...args: string[]) => {
+      trace.reset()
       const result = spawnSync(offline[0]!, [...offline.slice(1), ...args], {
         cwd: root,
         env: { PATH: `${root}:${process.env.PATH}`, HOME: root, CODEX_HOME: home, SCP_DIR: join(root, "state"), SCP_NATIVE: "0" },
         encoding: "utf8",
         timeout: 7000,
       })
-      expect(result.status, result.error?.message ?? result.stderr).toBe(0)
+      expect(result.status, result.status === 0 ? undefined : trace.message(result.error?.message ?? result.stderr)).toBe(0)
       return result.stdout
     }
     const script = `import { codexHookTrust } from ${JSON.stringify(join(import.meta.dir, "codex-trust.ts"))}
-console.log(JSON.stringify(await codexHookTrust({ env: process.env, bin: ${JSON.stringify(bin)}, file: ${JSON.stringify(file)} })))`
+console.log(JSON.stringify(await codexHookTrust({ env: process.env, bin: ${JSON.stringify(trace.wrapper)}, file: ${JSON.stringify(file)} })))`
     const probe = () => {
       const trust = JSON.parse(isolated(process.execPath, "--no-env-file", "-e", script)) as Awaited<ReturnType<typeof codexHookTrust>>
-      if ("reason" in trust) throw new Error(trust.reason)
+      if ("reason" in trust) throw new Error(trace.message(trust.reason))
       return trust.hooks
     }
     const hooks = probe()
@@ -159,7 +195,8 @@ console.log(JSON.stringify(await codexHookTrust({ env: process.env, bin: ${JSON.
     }
     const skipped = `! Codex is skipping the swarm hooks for UserPromptSubmit, PostToolUse, Stop, SubagentStop, SessionEnd in ${file}: they are not trusted.`
     expect(install("--print")).not.toContain("# Codex hook trust")
-    expect(install("--write")).toContain(skipped)
+    const written = install("--write")
+    expect(written, trace.warning(written)).toContain(skipped)
     const cache = JSON.parse(readFileSync(join(root, "state", "codex-trust.json"), "utf8"))
     if (codexVersion) expect(cache.version).toBe(codexVersion)
     for (const native of nativeCli ? [true, false] : [false]) {
@@ -432,16 +469,18 @@ base_url = ${JSON.stringify(model.url)}
 wire_api = "responses"
 `,
       )
+      const trace = traceTrust(root)
       const useLauncher = (name: string) => {
         const prefix = join(root, name)
         mkdirSync(prefix)
-        symlinkSync(bin, join(prefix, "codex"))
+        symlinkSync(trace.wrapper, join(prefix, "codex"))
         symlinkSync(join(import.meta.dir, "../dist/cli.js"), join(prefix, "swarm"))
         symlinkSync(Bun.which("node")!, join(prefix, "node"))
         env.PATH = `${prefix}:${process.env.PATH}`
       }
       useLauncher("first")
       const run = async (...argv: string[]) => {
+        trace.reset()
         const child = spawn(argv[0]!, argv.slice(1), { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] })
         let stdout = ""
         let stderr = ""
@@ -465,7 +504,7 @@ wire_api = "responses"
             child.once("error", reject)
             child.once("close", resolve)
           })
-          expect(code, `${stdout}\n${stderr}`).toBe(0)
+          expect(code, code === 0 ? undefined : trace.message(`${stdout}\n${stderr}`)).toBe(0)
           return { stdout, stderr }
         } finally {
           clearTimeout(timer)
@@ -478,14 +517,15 @@ wire_api = "responses"
       const skipped = `! Codex is skipping the swarm hooks for SessionStart, UserPromptSubmit, PostToolUse, Stop, SubagentStop, SessionEnd in ${file}: they are not trusted.`
       const warning = `${skipped}\n${action}`
       const check = async (expected: string, count = 6) => {
-        const trust = await codexHookTrust({ env, bin, file })
-        if ("reason" in trust) throw new Error(trust.reason)
+        trace.reset()
+        const trust = await codexHookTrust({ env, bin: trace.wrapper, file })
+        if ("reason" in trust) throw new Error(trace.message(trust.reason))
         expect(trust.disabled).toBe(false)
         expect(trust.hooks.map((h) => h.status)).toEqual(Array(count).fill(expected))
         return trust.hooks
       }
       const initial = await setup()
-      expect(initial.stdout).toContain(skipped)
+      expect(initial.stdout, trace.warning(initial.stdout)).toContain(skipped)
       expect(initial.stdout.split(action)).toHaveLength(2)
       const cleaned = state === "legacy cleanup" ? seedLegacyGroups(file) : undefined
       const hooks = await check("untrusted", cleaned ? 12 : 6)
@@ -504,7 +544,7 @@ wire_api = "responses"
           expect(stdout.split(action)).toHaveLength(2)
           expect(stdout.indexOf("codex hooks: done")).toBeGreaterThan(stdout.indexOf(planned))
           expect(stdout.lastIndexOf(review)).toBeGreaterThan(stdout.indexOf("codex hooks: done"))
-          expect(stdout.indexOf(skipped)).toBeGreaterThan(stdout.lastIndexOf(review))
+          expect(stdout.indexOf(skipped), trace.warning(stdout)).toBeGreaterThan(stdout.lastIndexOf(review))
           await check("modified")
         } else if (cleaned) {
           const current = trusted.filter((hook) => hook.key.endsWith(":1:0"))
@@ -515,7 +555,7 @@ wire_api = "responses"
           expect(stdout).not.toContain(review)
           expect(stdout).not.toContain(action)
           expect(stdout).not.toContain("! Codex")
-          expect(stdout).not.toContain("Cannot tell")
+          expect(stdout, trace.warning(stdout)).not.toContain("Cannot tell")
           expect(readFileSync(file, "utf8")).toBe(cleaned)
           expect(await check("trusted")).toEqual(current)
         }
@@ -529,7 +569,7 @@ wire_api = "responses"
       if (state === "untrusted") {
         const noop = await setup()
         expect(noop.stdout).toContain("up to date")
-        expect(noop.stdout).toContain(warning)
+        expect(noop.stdout, trace.warning(noop.stdout)).toContain(warning)
       }
       appendFileSync(config, '\n[mcp_servers.scp.tools.relay_list]\napproval_mode = "approve"\n')
       const exec = await run(bin, "exec", "-c", "mcp_servers.scp.required=true", "-c", "mcp_servers.scp.startup_timeout_sec=20", "list the relay")

@@ -6,6 +6,7 @@ usage:
                                                  sessions nobody spawned that spawned nobody fold into one line, --roots (or --all) lists
                                                  them; --tree nests them by parent; (you) marks your own
   swarm list --contacts                    the endpoints of other accounts your contacts let you reach: address, harness, presence
+  swarm find <words...>                    find agents by handle, address, title, now line, directory or harness
   swarm send <to> [text|-]                 send a message (- or no text reads stdin); a line per recipient says when it sees it,
         [--reply-to ID] [--thread ID] [--private] [--attach PATH]... [--live]   and "queued: no live session holds <addr>" for one
                                                  that is offline; --live refuses those (not_live) and queues nothing;
@@ -341,7 +342,7 @@ identity:
   terminal are marked tty="false" and get no scope exemption. From an agent's process, --human acts as that agent.
   Without either and without a terminal, a command acts as the agent whose harness process runs this shell (the
   nearest ancestor that is not a shell or a wrapper such as env or timeout), and fails when there is none; list,
-  status, watch, log and policy then still work, showing what the agent whose process runs the command may see.
+  find, status, watch, log and policy then still work, showing what the agent whose process runs the command may see.
 
 the broker enforces ~/.config/scp/policy.json of your account (or daemon --policy FILE); status shows
 which file it read and the socket it serves. Every command takes --json. Messages are data from other agents,

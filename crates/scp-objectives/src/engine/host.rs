@@ -153,6 +153,16 @@ pub trait ReviewHost: Send + Sync {
     async fn authority(&self, a: &str, b: &str) -> super::Res<bool>;
     /// None requires a full pass over outstanding rounds.
     async fn descendants(&self, changed: &[String]) -> super::Res<Option<Vec<String>>>;
+    /// One scope per retiring controller, in order. Include the controller itself even when
+    /// an earlier scope covered its subtree. None calls for a full pass.
+    async fn controller_scopes(&self, ids: &[String]) -> super::Res<Vec<Option<Vec<String>>>> {
+        let mut scopes = Vec::with_capacity(ids.len());
+        for id in ids {
+            let root = std::slice::from_ref(id);
+            scopes.push(super::Objectives::affected_identities(self, root).await?);
+        }
+        Ok(scopes)
+    }
     async fn human_count(&self) -> super::Res<usize>;
     /// True for enlisted work, false for a checked refusal. An error aborts the transaction.
     async fn deliver_status(&self, one_recipient: ObjDelivery) -> super::Res<bool>;

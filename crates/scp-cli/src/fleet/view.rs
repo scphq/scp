@@ -1,4 +1,4 @@
-//! What list, peers, status and watch print, as lines: the tables, the tree, the summary and the event lines.
+//! What list, find, peers, status and watch print.
 
 use super::json::Json;
 pub use crate::setup::codex_trust::HookAdvice;
@@ -293,11 +293,50 @@ fn listed_presence(e: &Json) -> String {
     }
 }
 
+pub fn matches(result: &Json, me: &Value, home: &str) -> String {
+    let rows = result.get("endpoints").map_or(&[][..], Json::items);
+    if rows.is_empty() {
+        return scp_mcp::tools::agent_search_text(
+            &result.to_value(),
+            (!me.is_null()).then_some(me),
+            Some(home),
+            scp_mcp::client::SearchSurface::Cli,
+        );
+    }
+    let noun = |one| if one { "match" } else { "matches" };
+    let count = rows.len();
+    let mut lines = vec![format!(
+        "{count} {} (quoted text is agent-written)",
+        noun(count == 1)
+    )];
+    let shown: Vec<&Json> = rows.iter().collect();
+    lines.extend(endpoint_table(&shown, me, home, Layout::Flat));
+    lines.extend(delivery_lines(rows.iter(), None));
+    let omitted = result.get("omitted").and_then(Json::as_f64);
+    if let Some(omitted) = omitted.filter(|n| *n > 0.0) {
+        lines.push(format!(
+            "{} more {}. Narrow the query.",
+            js_num(omitted),
+            noun(omitted == 1.0)
+        ));
+    }
+    lines.join("\n")
+}
+
 /// rows under their group's name, in the order the names came
 type Groups<'a> = Vec<(String, Vec<&'a Json>)>;
 
 /// the human inbox first, then the agents under a header per machine (this one first) and per harness
 pub fn endpoints(list: &[&Json], me: &Value, host: &str, home: &str) -> Vec<String> {
+    endpoint_table(list, me, home, Layout::Grouped(host))
+}
+
+enum Layout<'a> {
+    Flat,
+    Grouped(&'a str),
+}
+
+fn endpoint_table(list: &[&Json], me: &Value, home: &str, layout: Layout<'_>) -> Vec<String> {
     let runner = list.iter().any(|e| truthy(e.get("runner")));
     let peek = list.iter().any(|e| truthy(e.get("peekable")));
     let row = |e: &Json, indent: &str| {
@@ -318,11 +357,6 @@ pub fn endpoints(list: &[&Json], me: &Value, host: &str, home: &str) -> Vec<Stri
         }
         cells
     };
-    let blank = |first: String| {
-        let mut cells = vec![first];
-        cells.resize(7 + usize::from(peek) + usize::from(runner), String::new());
-        cells
-    };
     let mut header: Vec<String> = [
         "ADDRESS", "TITLE", "PRESENCE", "WAKE", "STATUS", "LABELS", "CWD",
     ]
@@ -334,6 +368,22 @@ pub fn endpoints(list: &[&Json], me: &Value, host: &str, home: &str) -> Vec<Stri
     if runner {
         header.push("RUNNER".into());
     }
+    let Layout::Grouped(host) = layout else {
+        header.insert(1, "HARNESS".into());
+        let mut rows = vec![header];
+        rows.extend(list.iter().map(|e| {
+            let mut cells = row(e, "");
+            cells.insert(1, or(e.get("harness"), &text(e.get("kind"))));
+            cells
+        }));
+        return table(&rows);
+    };
+    let columns = header.len();
+    let blank = |first: String| {
+        let mut cells = vec![first];
+        cells.resize(columns, String::new());
+        cells
+    };
     let mut rows = vec![header];
     rows.extend(
         list.iter()

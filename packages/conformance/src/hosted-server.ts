@@ -2,6 +2,7 @@
 // contract's listening line and an `/_admin` route on a second port that writes D1 as the hosted console would.
 import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import type { Readable } from "node:stream";
 import { parseArgs } from "node:util";
 import { RESERVED_ACCOUNTS } from "@scp-dev/core";
 import { parseReviewSeed, reviewSeedUrl } from "./objectives/review-seed";
@@ -58,19 +59,10 @@ const out = await Bun.build({
 if (!out.success) throw new Error(out.logs.join("\n"));
 const script = await out.outputs[0]!.text();
 
-const freePort = () => {
-  const probe = Bun.serve({ hostname: host, port: 0, fetch: () => new Response() });
-  const port = probe.port;
-  probe.stop(true);
-  return port;
-};
-const port = Number(portText) || freePort();
-const origin = `http://${host}:${port}`;
-const mf = new Miniflare({
+const options = {
   modules: true,
   script,
   host,
-  port,
   compatibilityDate: "2026-06-01",
   compatibilityFlags: ["nodejs_compat", "global_fetch_strictly_public"],
   kvNamespaces: ["OAUTH_KV"],
@@ -81,7 +73,6 @@ const mf = new Miniflare({
   d1Persist: join(dir, "d1"),
   durableObjectsPersist: join(dir, "do"),
   bindings: {
-    RELAY_ORIGIN: origin,
     MAILER: "log",
     MAIL_FROM: "login@scp.test",
     SESSION_SECRET: "conformance-session-secret",
@@ -93,8 +84,52 @@ const mf = new Miniflare({
   },
   // the Worker's fetches go out through this process, so a judge model stub on loopback answers under global_fetch_strictly_public
   ...(judgeEnv.JUDGE_BASE_URL ? { outboundService: (request: Request) => fetch(request) } : {}),
-});
-await mf.ready;
+};
+
+async function start(requested: number) {
+  const ports: number[] = [];
+  for (;;) {
+    let port = requested;
+    if (!port) {
+      const probe = Bun.serve({ hostname: host, port: 0, fetch: () => new Response() });
+      port = probe.port!;
+      await probe.stop(true);
+    }
+    ports.push(port);
+    const origin = `http://${host}:${port}`;
+    // workerd reports bind failures on stderr even when ready rejects with a generic runtime error.
+    let diagnostic: string | undefined = "";
+    const mf = new Miniflare({
+      ...options,
+      port,
+      bindings: { ...options.bindings, RELAY_ORIGIN: origin },
+      handleRuntimeStdio(stdout: Readable, stderr: Readable) {
+        stdout.pipe(process.stdout, { end: false });
+        stderr.on("data", (chunk: Buffer) => {
+          if (diagnostic !== undefined) diagnostic += chunk.toString();
+          process.stderr.write(chunk);
+        });
+      },
+    });
+    try {
+      await mf.ready;
+      diagnostic = undefined;
+      return { mf, origin };
+    } catch (error) {
+      try {
+        await mf.dispose();
+      } catch {
+        // Disposal can reject after failed initialization. Keep the startup error.
+      }
+      const code = (error as NodeJS.ErrnoException)?.code;
+      const inUse = code === "ERR_ADDRESS_IN_USE" || code === "EADDRINUSE" || /EADDRINUSE|address already in use/i.test(`${error}\n${diagnostic}`);
+      if (requested || !inUse) throw error;
+      if (ports.length === 5) throw new Error(`hosted relay address in use after ${ports.length} attempts on ports ${ports.join(", ")}`, { cause: error });
+    }
+  }
+}
+
+const { mf, origin } = await start(Number(portText));
 const db = await mf.getD1Database("DB");
 await db.prepare("CREATE TABLE IF NOT EXISTS _conformance_migrations (name TEXT PRIMARY KEY)").run();
 for (const file of readdirSync(join(relay, "migrations"))

@@ -13,6 +13,7 @@ export const brokerNode = process.env.SCP_BROKER_NODE;
 /** the native `swarm` the `ts-native` broker target runs through the CLI, which picks it by default */
 export const swarmBinary = process.env.SCP_SWARM_BIN;
 export const selectedBrokerTargets = process.env.SCP_BROKER_TARGETS?.split(",").map((name) => name.trim());
+export const brokerReferenceTargets = process.env.SCP_BROKER_REFERENCE_TARGETS?.split(",").map((name) => name.trim());
 export const brokerReferenceWakers = process.env.SCP_BROKER_WAKERS === "1";
 export const compatConformance = process.env.SCP_CONFORMANCE_COMPAT === "1";
 export const compatDirectory = process.env.SCP_COMPAT_DIR;

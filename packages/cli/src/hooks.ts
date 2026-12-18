@@ -631,7 +631,7 @@ export function tldrEvery(env: Env): number {
   return raw && /^\d{1,6}$/.test(raw) ? Number(raw) : TLDR_EVERY_DEFAULT
 }
 
-const NUDGE = `${CLI_NAME} (optional): a title and a one-line now (relay_set_title / relay_set_now) help peers find you; skip it when you only run workers.`
+const NUDGE = `${CLI_NAME}: When you start, use relay_set_title to describe your work in a few words. Change your title when your main objective changes. Use relay_set_now for a one-line update on your current step.`
 
 /** the conversation ids `swarm agy` resumes: no leading dash, so one never reads as a flag */
 export const AGY_CONVERSATION = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/

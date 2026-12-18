@@ -454,9 +454,39 @@ pub struct Request {
     pub params: Map<String, Value>,
 }
 
-/// a line whose unpaired surrogate escapes, which JSON allows and serde refuses, read as U+0000, so the objectives engine refuses the
-/// string as invalid_params; pairs are kept
-fn mend_surrogates(line: &str) -> Option<String> {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ClientOffer {
+    pub(crate) legacy: bool,
+    pub(crate) agent_search: bool,
+}
+
+impl ClientOffer {
+    pub(crate) fn from_hello(params: &Map<String, Value>) -> Self {
+        let offers = |name: &str| {
+            params
+                .get("capabilities")
+                .and_then(Value::as_array)
+                .is_some_and(|caps| caps.iter().any(|c| c == name))
+        };
+        Self {
+            legacy: !offers(scp_core::address::LOCAL_ADDRESSES),
+            agent_search: offers(crate::search::AGENT_SEARCH),
+        }
+    }
+}
+
+pub(crate) fn advertise_hook(result: &mut Value) {
+    crate::hooks::advertise(result);
+    // Without objectives, the hook would otherwise follow agent_search.
+    if let Some(caps) = result["capabilities"].as_array_mut()
+        && let Some(at) = caps.iter().position(|c| c == crate::search::AGENT_SEARCH)
+    {
+        caps[at..].rotate_left(1);
+    }
+}
+
+/// Replace only unpaired surrogate escapes, which JSON allows and serde refuses.
+fn mend_surrogates(line: &str, replacement: &str) -> Option<String> {
     let hex = |at: usize| {
         line.get(at..at + 6)
             .filter(|e| e.starts_with("\\u"))
@@ -480,7 +510,7 @@ fn mend_surrogates(line: &str) -> Option<String> {
                 i += 12;
             }
             Some(0xD800..=0xDFFF) => {
-                out.push_str("\\u0000");
+                out.push_str(replacement);
                 mended = true;
                 i += 6;
             }
@@ -523,13 +553,26 @@ fn unparsable(line: &str, error: &serde_json::Error) -> Value {
     RpcError::invalid_params(message).frame(id)
 }
 
+fn invalid_unicode_request(line: &str) -> Option<Value> {
+    let mut request: Value = serde_json::from_str(&mend_surrogates(line, "\\u0000")?).ok()?;
+    if request["method"].as_str()?.starts_with("obj_") {
+        return Some(request);
+    }
+    if request["method"] != "list" || request["params"].get("query").is_none() {
+        return None;
+    }
+    // Two replacements distinguish a malformed query from a literal NUL elsewhere.
+    let other: Value = serde_json::from_str(&mend_surrogates(line, "\\u0001")?).ok()?;
+    if request["params"]["query"] == other["params"]["query"] {
+        return None;
+    }
+    request["params"]["query"] = Value::Null;
+    Some(request)
+}
+
 pub fn parse_request(line: &str) -> Result<Request, Value> {
-    let parsed = serde_json::from_str::<Value>(line).or_else(|error| {
-        mend_surrogates(line)
-            .and_then(|mended| serde_json::from_str::<Value>(&mended).ok())
-            .filter(|v| v["method"].as_str().is_some_and(|m| m.starts_with("obj_")))
-            .ok_or(error)
-    });
+    let parsed = serde_json::from_str::<Value>(line)
+        .or_else(|error| invalid_unicode_request(line).ok_or(error));
     let value: Value = parsed.map_err(|error| unparsable(line, &error))?;
     let object = value.as_object().ok_or_else(|| {
         RpcError::invalid_request("a request is a JSON object").frame(Value::Null)
@@ -777,12 +820,12 @@ pub(crate) async fn serve_connection(
                     let advertise = hook.is_some() && request.method == "hello";
                     let hello = request.method == "hello";
                     if hello && !output.greeted.load(Ordering::SeqCst) {
-                        let announced = request.params.get("capabilities").and_then(Value::as_array).is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some(scp_core::address::LOCAL_ADDRESSES)));
-                        output.legacy.store(!announced, Ordering::SeqCst);
+                        let offer = ClientOffer::from_hello(&request.params);
+                        output.legacy.store(offer.legacy, Ordering::SeqCst);
                     }
                     requests.spawn(async move {
                         let mut result = Core::execute(core, guard, conn, request.method, request.params).await;
-                        if advertise && let Ok(result) = &mut result { crate::hooks::advertise(result); }
+                        if advertise && let Ok(result) = &mut result { advertise_hook(result); }
                         if hello && result.is_ok() { output.greeted.store(true, Ordering::SeqCst); }
                         if let Some(id) = request.id {
                             output.send(match result {

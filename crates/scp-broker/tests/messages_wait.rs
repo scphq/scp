@@ -9,27 +9,36 @@ use scp_broker::state::Mode;
 use serde_json::json;
 use tokio::sync::Mutex;
 
+// Expiry also re-reads the inbox, so a missing wake must time out first.
+const WAIT_S: u64 = 120;
+const WAKE_TIMEOUT: Duration = Duration::from_secs(WAIT_S / 4);
+const SEND_WAKE_BOUND: Duration = Duration::from_secs(5);
+
 #[tokio::test]
 async fn inbox_wait_releases_core_and_wakes_on_send() {
     let test = TestCore::new().await;
     let shared = Arc::new(Mutex::new(test.core));
     let mut guard = shared.clone().lock_owned().await;
+    guard.limits.0.insert("waitMaxS".into(), Some(WAIT_S));
     let conn = guard.state.connect();
     guard
         .state
         .bind(conn, Some("recipient".into()), Mode::Agent);
     let receiver = shared.clone();
+    let started = tokio::time::Instant::now();
     let waiting = tokio::spawn(Core::execute(
         receiver,
         guard,
         conn,
         "inbox".into(),
-        params(json!({"wait_s":5})),
+        params(json!({"wait_s":WAIT_S})),
     ));
-    let mut sender = tokio::time::timeout(Duration::from_secs(1), shared.clone().lock_owned())
+    let mut sender = tokio::time::timeout(WAKE_TIMEOUT, shared.clone().lock_owned())
         .await
         .expect("mutex released");
-    sender
+    assert!(sender.state.waiters.contains_key("recipient"));
+    assert!(!waiting.is_finished());
+    let sent = sender
         .send_message(
             "sender",
             &params(json!({"to":"recipient","body":"ping"})),
@@ -37,12 +46,20 @@ async fn inbox_wait_releases_core_and_wakes_on_send() {
         )
         .await
         .expect("send");
+    let sent_at = tokio::time::Instant::now();
     drop(sender);
-    let result = tokio::time::timeout(Duration::from_secs(1), waiting)
+    let result = tokio::time::timeout(WAKE_TIMEOUT, waiting)
         .await
         .expect("wakes promptly")
         .expect("task")
         .expect("inbox");
+    let latency = sent_at.elapsed();
+    assert!(
+        latency <= SEND_WAKE_BOUND,
+        "send wake took {latency:?}, exceeding SEND_WAKE_BOUND of {SEND_WAKE_BOUND:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(WAIT_S / 2));
+    assert_eq!(result["messages"][0]["id"], sent["id"]);
     assert_eq!(result["messages"][0]["body"]["text"], "ping");
     let core = Arc::try_unwrap(shared)
         .ok()
@@ -151,22 +168,34 @@ async fn inbox_wait_honors_configured_cap_and_disconnect() {
     .expect("cap")
     .expect("inbox");
     let mut guard = shared.clone().lock_owned().await;
-    guard.limits.0.insert("waitMaxS".into(), Some(50));
+    guard.limits.0.insert("waitMaxS".into(), Some(WAIT_S));
+    let started = tokio::time::Instant::now();
     let waiting = tokio::spawn(Core::execute(
         shared.clone(),
         guard,
         conn,
         "inbox".into(),
-        params(json!({"wait_s":5})),
+        params(json!({"wait_s":WAIT_S})),
     ));
-    let mut guard = shared.clone().lock_owned().await;
+    let mut guard = tokio::time::timeout(WAKE_TIMEOUT, shared.clone().lock_owned())
+        .await
+        .expect("mutex released");
+    assert!(guard.state.waiters.contains_key("recipient"));
+    assert!(!waiting.is_finished());
     guard.disconnect(conn).await;
+    let disconnected_at = tokio::time::Instant::now();
     drop(guard);
-    tokio::time::timeout(Duration::from_secs(1), waiting)
+    tokio::time::timeout(WAKE_TIMEOUT, waiting)
         .await
         .expect("disconnect wakes")
         .expect("task")
         .expect("inbox");
+    let latency = disconnected_at.elapsed();
+    assert!(
+        latency <= SEND_WAKE_BOUND,
+        "disconnect wake took {latency:?}, exceeding SEND_WAKE_BOUND of {SEND_WAKE_BOUND:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(WAIT_S / 2));
     let core = Arc::try_unwrap(shared)
         .ok()
         .expect("sole core")
