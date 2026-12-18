@@ -635,6 +635,7 @@ impl Core {
         let Some(taken) = taken.first() else {
             return Ok(false);
         };
+        self.state.unmember(&[id], "process");
         if let Some(conn) = hook.connection
             && let Some(c) = self.state.connections.get_mut(&conn)
             && c.report_epoch == Some(epoch)

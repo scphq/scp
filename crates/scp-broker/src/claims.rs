@@ -182,6 +182,12 @@ struct Claimed {
     retired: Option<String>,
     retired_addresses: Vec<String>,
     created: bool,
+    /// the grant that placed the endpoint this claim created
+    placed: Option<Row>,
+    /// the claim took its row back with the row's resume token or a wake ticket
+    kept: bool,
+    /// the claim presented a wake ticket the broker validated
+    ticketed: bool,
     subagent: bool,
     superseded: bool,
     /// the claim joined, rehomed or handed off its session, whose marker then follows the row once the claim commits
@@ -455,6 +461,39 @@ impl Core {
         };
         let issuer = self.by_id(text(&grant, "issuer").unwrap_or("")).await?;
         let under = self.by_id(text(&grant, "under").unwrap_or("")).await?;
+        let handle = exclude
+            .and_then(|r| text(r, "handle"))
+            .unwrap_or(&scope.handle);
+        // only an operator mints a grant under the human (SPEC 6.13): while its operator is connected and no claim presented it, it
+        // places a root, and only a claim no lineage places; otherwise it places nothing
+        if under.as_ref().and_then(|r| text(r, "kind")) == Some("human")
+            && text(&grant, "issuer") == text(&grant, "under")
+        {
+            let live =
+                text(&grant, "token_hash").is_some_and(|h| self.state.approvals().outstanding(h));
+            if !live
+                || integer(&grant, "expires_at").unwrap_or(0) <= now_ms()
+                || integer(&grant, "revoked_at").is_some()
+                || text(&grant, "used_by").is_some()
+                || lineage.is_some()
+            {
+                return Ok(Placement {
+                    parent: lineage,
+                    grant: None,
+                    refused: None,
+                    ignored: Some("grant invalid"),
+                });
+            }
+            if text(&grant, "name").is_some_and(|name| name != handle) {
+                return Ok(refused("grant for another name", lineage));
+            }
+            return Ok(Placement {
+                parent: None,
+                grant: Some(grant),
+                refused: None,
+                ignored: None,
+            });
+        }
         if integer(&grant, "expires_at").unwrap_or(0) <= now_ms()
             || integer(&grant, "revoked_at").is_some()
             || !live(&issuer)
@@ -467,9 +506,6 @@ impl Core {
             return Ok(stale("grant used", lineage));
         }
         let under = under.ok_or_else(RpcError::internal)?;
-        let handle = exclude
-            .and_then(|r| text(r, "handle"))
-            .unwrap_or(&scope.handle);
         if text(&grant, "name").is_some_and(|name| name != handle) {
             return Ok(refused("grant for another name", lineage));
         }
@@ -866,13 +902,13 @@ impl Core {
                 .then_some((parent, false)),
         })
     }
-    /// a new row's tree, caps (besides those a reset kept), own rules and the grant's groups
+    /// a new row's tree, caps (besides those a reset kept), own rules and the grant's groups; returns the grant it spent
     pub(crate) async fn place(
         &mut self,
         row: &Row,
         scope: &Scope,
         fields: &Fields,
-    ) -> Result<(), RpcError> {
+    ) -> Result<Option<Row>, RpcError> {
         let id = text(row, "id").ok_or_else(RpcError::internal)?;
         let place = self.placement(scope, Some(row), None).await?;
         if let Some(reason) = place.refused {
@@ -949,7 +985,7 @@ impl Core {
             }
             self.audit("scope_place", Some(id), None, detail).await?;
         }
-        Ok(())
+        Ok(place.grant)
     }
 
     async fn insert_claim(&self, handle: &str, harness: &str) -> Result<Row, RpcError> {
@@ -1751,9 +1787,12 @@ impl Core {
                     .await?;
             }
         }
+        let mut placed = None;
         if created || fresh == Some("grant") {
-            self.place(&self.must_endpoint(id).await?, scope, fields)
+            let grant = self
+                .place(&self.must_endpoint(id).await?, scope, fields)
                 .await?;
+            placed = grant.filter(|_| created);
         } else if let Some((_, true)) = &rehome {
             let placed = self.must_endpoint(id).await?;
             let scope = Scope {
@@ -1844,6 +1883,9 @@ impl Core {
             retired,
             retired_addresses,
             created,
+            placed,
+            kept: ticketed.is_some(),
+            ticketed: ticketed.is_some(),
             subagent: scope.subagent.is_some(),
             superseded,
         })
@@ -2010,6 +2052,7 @@ impl Core {
             .await?;
             return Ok(None);
         }
+        let retiring = self.state.retiring();
         let tx = self.obj_directory();
         let result = tx
             .run(async {
@@ -2025,6 +2068,10 @@ impl Core {
                     .await
             })
             .await;
+        // a hand-off that rolled back retires no one
+        if result.is_err() {
+            self.state.keep_retiring(retiring);
+        }
         let retired = match result {
             Ok(retired) => retired,
             Err(error) => {
@@ -2704,6 +2751,8 @@ pub async fn hello_claim(
             Ok::<_, RpcError>((claimed, merged))
         })
         .await;
+        // what the attempt took out of approval sets counts only once it committed
+        core.state.settle(matches!(attempt, Ok(Some(_))));
         match attempt {
             Ok(Some(claimed)) => break claimed,
             Ok(None) => {}
@@ -2752,6 +2801,37 @@ pub async fn hello_claim(
         core.state.align_process(&id, from, process);
     }
     core.state.bind(conn, Some(id.clone()), mode);
+    let presented = params
+        .get("claim")
+        .and_then(|c| c.get("grant"))
+        .and_then(Value::as_str)
+        .map(hash);
+    // a hook's claim never adds to a set nor takes one away, but presenting a start grant spends it; a repair or a hand-off joins
+    // no set either, the endpoint taking another session's place
+    let created_by = claimed.placed.as_ref().filter(|_| !repaired && !transient);
+    core.state.claimed(
+        &id,
+        &address(&row),
+        created_by,
+        claimed.retired.is_some(),
+        presented.as_deref(),
+        claimed.kept || transient,
+    );
+    // a durable spawn ref is given only by the endpoint that spent the grant presented, or by a validated wake ticket's run
+    let spender = match &presented {
+        Some(hash) => core
+            .store
+            .all(
+                "SELECT used_by FROM grants WHERE token_hash = ? AND revoked_at IS NULL",
+                &[opt(Some(hash))],
+            )
+            .await?
+            .into_iter()
+            .next(),
+        None => None,
+    };
+    let holder =
+        claimed.ticketed || spender.as_ref().and_then(|g| text(g, "used_by")) == Some(id.as_str());
     if let Some(instance) = instance.and_then(Value::as_str)
         && text(&row, "kind") == Some("agent")
     {
@@ -2851,10 +2931,7 @@ pub async fn hello_claim(
             .zip(text(&row, "process"))
             .is_some_and(|(a, b)| a == b && process_key(a, true))
             && (accepted || c.caller_process.is_none() || c.caller_process == c.process);
-        c.holder = params.get("claim").is_some_and(|v| {
-            v.get("grant").is_some_and(Value::is_string)
-                || v.get("ticket").is_some_and(Value::is_string)
-        });
+        c.holder = holder;
     }
     Box::pin(core.obj_flush()).await;
     if repaired {
@@ -3034,6 +3111,9 @@ async fn hello_transaction(
                 retired: None,
                 retired_addresses: Vec::new(),
                 created: false,
+                placed: None,
+                kept: true,
+                ticketed: false,
                 admitted,
                 align_from: None,
                 subagent: false,
@@ -3051,6 +3131,9 @@ async fn hello_transaction(
                 retired: None,
                 retired_addresses: Vec::new(),
                 created: false,
+                placed: None,
+                kept: false,
+                ticketed: false,
                 admitted: false,
                 align_from: None,
                 subagent: false,

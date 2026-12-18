@@ -2791,6 +2791,11 @@ export class RelayCore {
     return endpoint !== null && !!spender && (endpoint === spender || this.descendantOf(endpoint, spender))
   }
 
+  /** whether `endpoint` is the one that spent grant `token`, which a grant a claim carried but did not spend is not */
+  spentBy(token: string, endpoint: string): boolean {
+    return one<GrantRow>(this.sql, `SELECT * FROM grants WHERE token_hash = ? AND revoked_at IS NULL`, this.hash(token))?.used_by === endpoint
+  }
+
   /** the user's own inbox, claimed by the CLI; `tty` is whether the client said a terminal is attached */
   claimHuman(tty: boolean): EndpointView {
     const human = this.byHandle(HUMAN_HANDLE)!

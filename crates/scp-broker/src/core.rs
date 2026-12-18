@@ -44,6 +44,8 @@ pub struct Core {
     /// the subscribers the publish being judged would reach when its first round read them; kept across its rounds
     pub(crate) audience: Option<std::collections::HashSet<String>>,
     pub obj: crate::objectives::Obj,
+    /// the broker renders hooks, so it serves operators and permission prompts (SPEC 6.13); set before it serves, without the lock
+    pub approvals: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Core {
@@ -122,6 +124,7 @@ impl Core {
             hub_job: None,
             audience: None,
             obj,
+            approvals: Arc::default(),
         };
         core.lend(core.obj.engine.migrate())
             .await
@@ -176,7 +179,10 @@ impl Core {
             return self.hello(conn, params).await;
         }
         let connection = self.admit_call(conn, method).await?;
-        self.route_call(conn, method, params, connection).await
+        let result = self.route_call(conn, method, params, connection).await;
+        // a takeover a method's own transaction did not settle ends its approvals, failing safe
+        self.state.settle(true);
+        result
     }
 
     /// checks that the connection may call `method` and notes the caller's endpoint as seen
@@ -188,6 +194,20 @@ impl Core {
         let connection = self.connection(conn)?;
         if !connection.bound() {
             return Err(RpcError::new(ErrorCode::Unauthorized, "call hello first"));
+        }
+        // `Core::execute` refuses an operator the rest first, objectives' included; this holds for any other way in
+        let operator = connection.mode == Mode::Operator;
+        if operator && !matches!(method, "grant" | "prompt_answer") {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "an operator connection only starts agents and answers their permission prompts",
+            ));
+        }
+        if !operator && method == "prompt_answer" {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "only the operator that started an agent answers its permission prompts",
+            ));
         }
         let observes = OBSERVER_METHODS.contains(&method);
         let scoped = SCOPE_METHODS.contains(&method);
@@ -375,6 +395,7 @@ impl Core {
                 Ok(result)
             }
             "rules" => self.scope_view(conn, params).await,
+            "prompt_answer" => self.prompt_answer(conn, params),
             "rules_set" | "rules_widen" | "rules_lift" | "group" | "admin" | "grant" => {
                 let result = match method {
                     "rules_set" => self.rules_set(conn, params).await,
@@ -443,6 +464,15 @@ impl Core {
         }
         if params.get("protocol").and_then(Value::as_str) != Some(PROTOCOL) {
             return Err(RpcError::invalid_params("this broker speaks scp/1"));
+        }
+        if params
+            .get("resume")
+            .is_some_and(|resume| !resume.is_string())
+        {
+            return Err(RpcError::invalid_params("resume is a token"));
+        }
+        if params.contains_key("operator") {
+            return self.operator_hello(conn, params).await;
         }
         let result = crate::claims::hello_claim(self, conn, params).await?;
         self.offers
@@ -625,6 +655,19 @@ impl Core {
         params: Map<String, Value>,
     ) -> Result<Value, RpcError> {
         guard.state.holder.took(&method);
+        // before any dispatch of its own, objectives' included: an operator connection only grants and answers
+        if !matches!(method.as_str(), "hello" | "grant" | "prompt_answer")
+            && guard
+                .state
+                .connections
+                .get(&conn)
+                .is_some_and(|c| c.mode == Mode::Operator)
+        {
+            return Err(RpcError::new(
+                ErrorCode::Unauthorized,
+                "an operator connection only starts agents and answers their permission prompts",
+            ));
+        }
         if OFF_CORE_METHODS.contains(&method.as_str()) {
             return Self::read_off_core(shared, guard, conn, &method, &params).await;
         }
@@ -967,6 +1010,7 @@ impl Core {
             hub_job: None,
             audience: None,
             obj: self.obj.replica(store_for_obj),
+            approvals: self.approvals.clone(),
         }))
     }
 }

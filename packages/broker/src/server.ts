@@ -193,7 +193,7 @@ interface Connection {
   lineage?: string | undefined
   /** the lineage endpoint is the one of the harness whose shell runs the command, bound with no grant: it acts with the endpoint's session reach */
   own?: boolean
-  /** the connection claimed with a grant or a wake ticket, as a spawn holding its worker does: it may give a durable ref */
+  /** the connection claimed with a grant its endpoint spent or a wake ticket, as a spawn holding its worker does: it may give a durable ref */
   holder?: boolean
   /** a broker wake's waker run bound by its wake ticket: the connection acts only while the ticket is current */
   ticket?: string
@@ -1645,6 +1645,8 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
       s.data.legacy = !(Array.isArray(params.capabilities) && params.capabilities.includes(LOCAL_ADDRESSES))
       s.data.agentSearch = Array.isArray(params.capabilities) && params.capabilities.includes(AGENT_SEARCH)
       if (params.protocol !== PROTOCOL) throw new RelayError("invalid_params", `this broker speaks ${PROTOCOL}`)
+      // operators and permission prompts (SPEC 6.13, 8.11) are served by the native broker only; this one never lists `approvals`
+      if (params.operator !== undefined) throw new RelayError("invalid_params", "this broker serves no operators")
       if (params.transient === true) {
         if (params.human === true || params.observe === true || params.resume !== undefined) {
           throw new RelayError("invalid_params", "a hook connection claims an agent endpoint: transient does not go with human, observe or resume")
@@ -1785,7 +1787,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
         )
         if (typeof claim.harness_session === "string") s.data.harnessSession = claim.harness_session
         if (typeof claim.process_key === "string") s.data.processKey = claim.process_key
-        s.data.holder = typeof claim.grant === "string" || typeof claim.ticket === "string"
+        s.data.holder = typeof claim.ticket === "string" || (typeof claim.grant === "string" && core.spentBy(claim.grant, claimed.endpoint.id))
         endpoint = claimed.endpoint
         token = claimed.token
         s.data.reportEpoch = core.reportEpoch(endpoint.id, claim, claimed.admitted)

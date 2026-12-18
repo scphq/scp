@@ -1,6 +1,6 @@
-import { spawn, spawnSync } from "node:child_process"
+import { spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { existsSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { basename, join } from "node:path"
 import { privateDir, relayDir } from "@scp-dev/broker"
 import { CLI_NAME, validHandle } from "@scp-dev/core"
@@ -90,6 +90,7 @@ export const LAUNCHER_IDENTITY = [
   "SCP_SPAWN_RUNNER",
   "SCP_HARNESS_ORIGIN",
   CHANNELS_ENV,
+  "SCP_ROOT",
 ]
 /** where the shim finds the broker and its labels, passed on since a background session's environment is the daemon's */
 const SHIM_VARS = ["SCP_LABELS", "SCP_DIR", "XDG_STATE_HOME"]
@@ -116,7 +117,10 @@ export function bgMount(env: Env, name: string | undefined, origin?: string): Re
   const fresh = mcpMount(SELF, channels ? mcpWords(mounted, CLAUDE_MCP) : CLAUDE_MCP, env)
   const repaired = channels && goneCommand(mounted[0])
   const argv = fresh.native || !channels || repaired ? fresh.argv : mounted
-  const base = entry?.env && typeof entry.env === "object" ? (entry.env as Record<string, string>) : {}
+  // the root mark is the launch's own, never one saved in the configured mount
+  const base = Object.fromEntries(
+    Object.entries(entry?.env && typeof entry.env === "object" ? (entry.env as Record<string, string>) : {}).filter(([key]) => key !== "SCP_ROOT"),
+  )
   const vars = Object.fromEntries(SHIM_VARS.flatMap((key) => (env[key] ? [[key, env[key]]] : [])))
   return {
     type: "stdio",
@@ -128,6 +132,8 @@ export function bgMount(env: Env, name: string | undefined, origin?: string): Re
       ...(name !== undefined ? { SCP_NAME: name } : {}),
       SCP_UNDER: env.SCP_UNDER ?? "",
       SCP_GRANT: env.SCP_GRANT ?? "",
+      // a grant that places a root (an operator's start grant) keeps the session as protected from cleanup as --root does
+      ...(env.SCP_ROOT === "1" && env.SCP_GRANT ? { SCP_ROOT: "1" } : {}),
       ...(origin !== undefined ? { SCP_HARNESS_ORIGIN: origin } : {}),
     },
   }
@@ -190,31 +196,98 @@ const SHORT_ID = /^[0-9a-f]{8}$/
 /** the short id `claude --bg` prints for the session it backgrounded */
 export const BACKGROUNDED = /backgrounded\s*\S\s*([0-9a-f]{8})/
 
+/**
+ * `claude agents <args>` without blocking the process, stdin closed and stderr dropped, ended after 15 s or once it printed 1 MiB: what it printed,
+ * and whether it exited successfully
+ */
+function agentsListing(bin: string, args: string[], env: Env): Promise<{ ok: boolean; out: string }> {
+  return new Promise((done) => {
+    const child = spawn(bin, ["agents", ...args], { env, stdio: ["ignore", "pipe", "ignore"] })
+    let out = ""
+    const timer = setTimeout(() => child.kill("SIGTERM"), 15_000)
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      out += chunk
+      if (out.length > 1 << 20) child.kill("SIGTERM")
+    })
+    const end = (ok: boolean) => {
+      clearTimeout(timer)
+      done({ ok, out })
+    }
+    child.once("error", () => end(false))
+    child.once("close", (code) => end(code === 0))
+  })
+}
+
 /** claude's live background sessions, from `claude agents --json` */
-function liveAgents(bin: string, env: Env): Agent[] {
-  const run = spawnSync(bin, ["agents", "--json"], { env, encoding: "utf8", timeout: 15_000 })
+async function liveAgents(bin: string, env: Env): Promise<Agent[]> {
+  const run = await agentsListing(bin, ["--json"], env)
   try {
-    const listed = JSON.parse(run.stdout) as unknown
+    const listed = JSON.parse(run.out) as unknown
     return Array.isArray(listed) ? (listed as Agent[]).filter((agent) => typeof agent?.id === "string" && agent.state !== "failed") : []
   } catch {
     return []
   }
 }
 
+type Mount = Record<"SCP_NAME" | "SCP_GRANT" | "SCP_UNDER" | "SCP_ROOT", string>
+
 /**
- * the name, grant and parent request the scp mount of the background session `--resume` names ran with, from `<short id>.json`: a resumed
- * session, or a fork of it under a new id, claims them again rather than the caller's
+ * the name, grant, parent request and root mark the scp mount of the background session `--resume` names ran with, from `<short id>.json`: a resumed
+ * session, or a fork of it under a new id, claims them again rather than the caller's. Anything longer than a short id names a session only by its full
+ * id, given or as a `<id>.jsonl` transcript path, and Claude Code's listing gives its short id, never its first characters; with no record at all there
+ * is nothing to protect and no listing is read. Throws when the listing leaves out a full id whose first characters name a recorded mount, which may
+ * be that session's
  */
-function priorMount(args: string[], env: Env): Record<"SCP_NAME" | "SCP_GRANT" | "SCP_UNDER", string> | undefined {
-  const short = /^[0-9a-f]{8}/.exec(resumeTarget(args) ?? "")?.[0]
-  if (!short) return undefined
+async function priorMount(args: string[], env: Env, bin: string): Promise<Mount | undefined> {
+  const target = resumeTarget(args) ?? ""
+  const session = resumedSession(args)
+  if (SHORT_ID.test(target)) return recordedMount(env, target)
+  if (session === undefined || !anyRecord(env)) return undefined
+  const short = await listedShort(bin, env, session)
+  if (short) return recordedMount(env, short)
+  const prefix = session.slice(0, 8)
+  if (!recordedMount(env, prefix)) return undefined
+  throw new Error(
+    `${CLI_NAME} claude: cannot tell which background session --resume names (claude agents --json --all does not list ${session}, and a background session recorded here as ${prefix} may be it), so it is not resumed under this shell's name and grant`,
+  )
+}
+
+/**
+ * the scp mount variables recorded for the background session `short`: none when no record exists; throws when one exists but cannot be read, as while
+ * a rename rewrites it
+ */
+function recordedMount(env: Env, short: string): Mount | undefined {
+  const unreadable = () =>
+    new Error(
+      `${CLI_NAME} claude: cannot tell which background session --resume names (the background session record ${short}.json cannot be read), so it is not resumed under this shell's name and grant`,
+    )
+  const file = join(bgDir(env), `${short}.json`)
+  let text: string
   try {
-    const vars = JSON.parse(readFileSync(join(bgDir(env), `${short}.json`), "utf8"))?.mcpServers?.scp?.env
-    if (!vars || typeof vars !== "object") return undefined
-    const of = (key: string) => (typeof vars[key] === "string" ? (vars[key] as string) : "")
-    return { SCP_NAME: of("SCP_NAME"), SCP_GRANT: of("SCP_GRANT"), SCP_UNDER: of("SCP_UNDER") }
+    text = readFileSync(file, "utf8")
+  } catch (error) {
+    // a link whose target is gone is a record that cannot be read, not an absent one
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && !lstatSync(file, { throwIfNoEntry: false })) return undefined
+    throw unreadable()
+  }
+  let vars: unknown
+  try {
+    vars = JSON.parse(text)?.mcpServers?.scp?.env
   } catch {
-    return undefined
+    vars = undefined
+  }
+  if (!vars || typeof vars !== "object") throw unreadable()
+  const record = vars as Record<string, unknown>
+  const of = (key: string) => (typeof record[key] === "string" ? (record[key] as string) : "")
+  return { SCP_NAME: of("SCP_NAME"), SCP_GRANT: of("SCP_GRANT"), SCP_UNDER: of("SCP_UNDER"), SCP_ROOT: of("SCP_ROOT") }
+}
+
+/** whether a `<short id>.json` record exists, or may: a directory that cannot be listed counts */
+function anyRecord(env: Env): boolean {
+  try {
+    return readdirSync(bgDir(env)).some((name) => name.endsWith(".json") && SHORT_ID.test(name.slice(0, -".json".length)))
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT"
   }
 }
 
@@ -222,26 +295,70 @@ function priorMount(args: string[], env: Env): Record<"SCP_NAME" | "SCP_GRANT" |
 export const resumes = (args: string[]): boolean =>
   optionsOf(args).some((arg) => ["-c", "--continue", "-r", "--resume", "--from-pr"].includes(arg) || arg.startsWith("--resume="))
 
-/** the session `--resume`/`-r` names among claude's options */
+/** the session `--resume`/`-r` names among claude's options, an id in lower case */
 export function resumeTarget(args: string[]): string | undefined {
   const options = optionsOf(args)
   for (const [i, arg] of options.entries()) {
-    if (arg.startsWith("--resume=")) return arg.slice("--resume=".length)
-    if ((arg === "--resume" || arg === "-r") && options[i + 1] && !options[i + 1]!.startsWith("-")) return options[i + 1]
+    if (arg.startsWith("--resume=")) return idCase(arg.slice("--resume=".length))
+    if ((arg === "--resume" || arg === "-r") && options[i + 1] && !options[i + 1]!.startsWith("-")) return idCase(options[i + 1]!)
   }
   return undefined
 }
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+/** a short id or a session id typed in any case, in the lower case Claude Code lists it in; anything else as given */
+const idCase = (text: string): string => (SHORT_ID.test(text.toLowerCase()) || SESSION_ID.test(text) ? text.toLowerCase() : text)
+
+/** claude's arguments with the id `--resume` or `-r` names in lower case, so the session's claims carry the origin its mount records */
+function resumeCase(args: string[]): string[] {
+  const options = optionsOf(args).length
+  return args.map((arg, i) =>
+    i >= options
+      ? arg
+      : arg.startsWith("--resume=")
+        ? `--resume=${idCase(arg.slice("--resume=".length))}`
+        : args[i - 1] === "--resume" || args[i - 1] === "-r"
+          ? idCase(arg)
+          : arg,
+  )
+}
+
 /**
  * the session id `--resume` names, by id or `<id>.jsonl` transcript path: Claude Code may resume a background session under a new id, whose claims
- * then carry it as their origin
+ * then carry it as their origin; in lower case, as the broker matches it
  */
 export function resumedSession(args: string[]): string | undefined {
+  const id = resumeName(args)
+  return id !== undefined && SESSION_ID.test(id) ? id.toLowerCase() : undefined
+}
+
+/** what `--resume` names, a `<id>.jsonl` transcript path read as its id */
+function resumeName(args: string[]): string | undefined {
   const target = resumeTarget(args)
-  const id = target === undefined ? undefined : basename(target).replace(/\.jsonl$/, "")
-  return id !== undefined && SESSION_ID.test(id) ? id : undefined
+  return target?.endsWith(".jsonl") ? basename(target.slice(0, -".jsonl".length)) : target
+}
+
+/**
+ * the short id Claude Code lists the background session `session` under, from `claude agents --json --all` run without the launcher's identity, so that
+ * the caller's grant and root mark never reach it; throws when that listing did not exit successfully or printed no JSON list
+ */
+async function listedShort(bin: string, env: Env, session: string): Promise<string | undefined> {
+  const clean = Object.fromEntries(Object.entries(env).filter(([key]) => !LAUNCHER_IDENTITY.includes(key)))
+  const run = await agentsListing(bin, ["--json", "--all"], clean)
+  let listed: unknown
+  try {
+    listed = run.ok ? (JSON.parse(run.out) as unknown) : undefined
+  } catch {
+    listed = undefined
+  }
+  if (!Array.isArray(listed)) {
+    throw new Error(
+      `${CLI_NAME} claude: cannot tell which background session --resume names (claude agents --json --all failed or printed no JSON list), so it is not resumed under this shell's name and grant`,
+    )
+  }
+  const agent = (listed as Agent[]).find((agent) => agent?.sessionId === session)
+  return typeof agent?.id === "string" && SHORT_ID.test(agent.id) ? agent.id : undefined
 }
 
 /** runs claude with the terminal passed through; resolves with its exit code */
@@ -374,16 +491,21 @@ async function attachCommand(argv: string[], env: Env, err: (line: string) => vo
   return runClaude(bin, ["attach", target], env, cwd)
 }
 
-/** renames the endpoint of the background session `target` (its short id, or its name) to `to`, and the name its scp mount claims on resume */
+/**
+ * renames the endpoint of the background session `target` (its short id, or its name) to `to`, and the name its scp mount claims on resume; an id
+ * in upper case is its short id unless a session has that exact name
+ */
 async function renameBackground(target: string, to: string, env: Env, err: (line: string) => void, bin: string, deps: ClaudeDeps): Promise<void> {
-  const agent = SHORT_ID.test(target) ? undefined : liveAgents(bin, env).find((a) => a.name === target || a.sessionId === target)
-  const id = SHORT_ID.test(target) ? target : agent?.id
+  const key = idCase(target)
+  const agent = SHORT_ID.test(target) ? undefined : (await liveAgents(bin, env)).find((a) => a.name === target || a.sessionId === key)
+  const short = SHORT_ID.test(key) && agent?.name !== target
+  const id = agent?.id ?? (short ? key : undefined)
   const link = id ? join(bgDir(env), `${id}.json`) : undefined
   let config: { mcpServers?: { scp?: { env?: Record<string, string> } } } | undefined
   try {
     config = link ? JSON.parse(readFileSync(link, "utf8")) : undefined
   } catch {}
-  const from = config?.mcpServers?.scp?.env?.SCP_NAME ?? (SHORT_ID.test(target) ? undefined : target)
+  const from = config?.mcpServers?.scp?.env?.SCP_NAME ?? (short ? undefined : target)
   if (!link || !config?.mcpServers?.scp?.env || from === undefined) {
     err(`${CLI_NAME} claude: ${target} was not started by ${CLI_NAME} claude --bg --name, so its name is unknown; run ${CLI_NAME} name ${to} in it`)
     return
@@ -421,17 +543,18 @@ export async function claudeCommand(
     return attachCommand(argv.slice(1), env, err, cwd, bin, deps)
   }
   if (argv[0] === "ls" || argv[0] === "prune") return (await import("./claude-bg")).claudeBgCommand(argv[0], argv.slice(1), env, out, deps.bg)
-  const { name, bg, root, under, args } = claudeArgv(argv)
+  const { name, bg, root, under, args: typed } = claudeArgv(argv)
+  const args = resumeCase(typed)
   if (!bin) throw new RelayUsage("claude is not on PATH")
   if (bg) {
     const objective = spawnObjective({}, undefined, "project", env)
     const attribution = await attribute("claude", { name, root, under, resume: resumes(args), objective }, env, cwd, err, deps.attribute)
-    const prior = attribution || root ? undefined : priorMount(args, env)
+    const prior = attribution || root ? undefined : await priorMount(args, env, bin)
     if (prior) return backgroundCommand(name ?? (prior.SCP_NAME || undefined), args, { ...env, ...prior }, cwd, bin, out, err)
     return backgroundCommand(name, args, attributed(env, attribution), cwd, bin, out, err, attribution)
   }
   const resume = resumeTarget(args)
-  const live = resume === undefined ? undefined : liveAgents(bin, env).find((agent) => agent.id === resume || agent.sessionId === resume)
+  const live = resume === undefined ? undefined : (await liveAgents(bin, env)).find((agent) => agent.id === resume || agent.sessionId === resume)
   if (live) {
     err(`${CLI_NAME} claude: ${resume} is a live background session, already woken through claude-inbox; attaching to it (claude attach ${live.id})`)
     return runClaude(bin, ["attach", live.id], env, cwd)
@@ -445,7 +568,8 @@ export async function claudeCommand(
     bin,
     claudeLaunchArgs(args, namePrompt(name, args, launchEnv, cwd)),
     {
-      ...Object.fromEntries(Object.entries(launchEnv).filter(([key]) => !CLAUDE_SESSION_ENV.includes(key))),
+      // the root mark is consumed here: only a launcher that records a session keeps it
+      ...Object.fromEntries(Object.entries(launchEnv).filter(([key]) => !CLAUDE_SESSION_ENV.includes(key) && key !== "SCP_ROOT")),
       ...(name !== undefined ? { SCP_NAME: name } : {}),
       [CHANNELS_ENV]: String(process.pid),
     },

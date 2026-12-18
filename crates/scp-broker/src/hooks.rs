@@ -210,7 +210,7 @@ pub fn not_plain(params: &Map<String, Value>) -> bool {
     NOT_PLAIN.iter().any(|key| params.contains_key(*key))
 }
 
-/// Adds the "hook" capability to a hello result.
+/// Adds the "hook" and "approvals" capabilities to a hello result.
 pub fn advertise(result: &mut Value) {
     if let Some(capabilities) = result.get_mut("capabilities").and_then(Value::as_array_mut)
         && !capabilities.iter().any(|c| c == "hook")
@@ -219,7 +219,7 @@ pub fn advertise(result: &mut Value) {
             .iter()
             .position(|c| c.as_str().is_some_and(|c| c.starts_with("objectives")))
             .unwrap_or(capabilities.len());
-        capabilities.insert(at, json!("hook"));
+        capabilities.splice(at..at, [json!("hook"), json!("approvals")]);
     }
 }
 
@@ -506,6 +506,10 @@ impl HookContext {
 
     pub fn closed(&self) -> bool {
         lock(&self.call.state).cancelled || self.call.calls.is_closed()
+    }
+
+    pub fn core(&self) -> SharedCore {
+        self.call.calls.core.clone()
     }
 
     /// Offers stdout as the RPC answer; true once the hook binary commits it in time.

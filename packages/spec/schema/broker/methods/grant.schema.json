@@ -106,7 +106,8 @@
           "type": "object",
           "additionalProperties": {
             "type": "string"
-          }
+          },
+          "description": "An operator's start grant also sets SCP_ROOT to 1: the session it starts is a root."
         },
         "steer": {
           "type": "object",
@@ -123,6 +124,10 @@
             "parent"
           ],
           "additionalProperties": false
+        },
+        "expires_at": {
+          "type": "string",
+          "description": "An operator's start grant only: when it runs out."
         }
       },
       "required": [

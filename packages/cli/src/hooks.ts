@@ -1301,6 +1301,9 @@ export function hookClient(command: unknown): { bin: string; guarded: boolean } 
 }
 
 /** Prompt, stop, session end and Claude subagent context run in the foreground; activity runs in the background. */
+/** Claude Code's own default for a command hook: a permission request may wait this long */
+const PERMISSION_TIMEOUT_S = 600
+
 export function hookEntries(
   harness: "claude" | "codex",
   options: { blockStop?: boolean; pushWait?: number; cowork?: boolean } & HookLaunch = {},
@@ -1322,6 +1325,8 @@ export function hookEntries(
     ],
     SubagentStop: [{ hooks: [background, ...subagent.map((handler) => ({ ...handler, async: true as const }))] }],
     SessionEnd: [{ hooks: [{ type: "command", command, timeout: 2 }] }],
+    // a permission prompt waits for the operator's answer (SPEC 8.11); the TS hook prints nothing for it
+    ...(harness === "claude" ? { PermissionRequest: [{ hooks: [{ type: "command" as const, command, timeout: PERMISSION_TIMEOUT_S }] }] } : {}),
   }
 }
 

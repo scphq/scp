@@ -693,3 +693,294 @@ fn unset_scp_native_cold_starts_the_native_broker_and_0_the_cli_one() {
     assert_eq!(cold_start(&temp, Some("0")).as_deref(), Some("daemon"));
     assert!(!temp.0.join("r/broker.lock").exists());
 }
+
+/// a connection to the test broker that said hello with `params`, and the hello's result
+fn hello(temp: &Temp, mut params: Value) -> (BufReader<UnixStream>, Value) {
+    let stream = UnixStream::connect(temp.0.join("r/relay.sock")).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    params["protocol"] = json!("scp/1");
+    params["capabilities"] = json!(["local_addresses"]);
+    let result = call(&mut reader, "hello", params);
+    (reader, result)
+}
+
+/// the result of `method`, else its error frame
+fn call(reader: &mut BufReader<UnixStream>, method: &str, params: Value) -> Value {
+    send(
+        reader,
+        json!({"jsonrpc":"2.0","id":9,"method":method,"params":params}),
+    );
+    let frame = until(reader, |f| f["id"] == 9);
+    frame.get("result").cloned().unwrap_or(frame)
+}
+
+fn until(reader: &mut BufReader<UnixStream>, wanted: impl Fn(&Value) -> bool) -> Value {
+    loop {
+        let frame = line(reader);
+        if wanted(&frame) {
+            return frame;
+        }
+    }
+}
+
+/// this test process's harness key, as the native hook client reads it for a hook that names it in CLAUDE_PID
+fn own_key() -> String {
+    let pid = std::process::id().to_string();
+    let started = Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid])
+        .env("LC_ALL", "C")
+        .env_remove("TZ")
+        .output()
+        .unwrap();
+    let words: Vec<&str> = std::str::from_utf8(&started.stdout)
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    format!("pid:{pid}:{}", words.join("-"))
+}
+
+/// `swarm hook claude PermissionRequest` for harness session `session`, its payload sent; it runs as this process's Claude Code hook
+fn permission(temp: &Temp, session: &str, command: &str) -> std::process::Child {
+    let mut hook = temp.swarm(&["hook", "claude", "PermissionRequest"]);
+    hook.env("CLAUDECODE", "1")
+        .env("CLAUDE_PID", std::process::id().to_string())
+        .env("SCP_SESSION", session)
+        .env("SCP_TLDR_EVERY", "0");
+    let mut child = hook.spawn().unwrap();
+    let payload = json!({"hook_event_name": "PermissionRequest", "session_id": session, "cwd": temp.0, "permission_mode": "default", "tool_name": "Bash", "tool_input": {"command": command, "description": "clean"}});
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    child
+}
+
+#[test]
+fn a_session_started_with_a_start_grants_env_is_recorded_as_a_root() {
+    let temp = Temp::new();
+    let start = output(temp.swarm(&["daemon", "restart"]));
+    assert!(start.status.success(), "{}", text(&start.stderr));
+    let (mut operator, _) = hello(&temp, json!({"operator": true}));
+    let answer = call(&mut operator, "grant", json!({"name": "lead"}));
+    assert_eq!(
+        answer["env"],
+        json!({"SCP_GRANT": answer["token"], "SCP_NAME": "lead", "SCP_ROOT": "1"})
+    );
+    let mut env: scp_mcp::ps::Env = answer["env"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_owned()))
+        .collect();
+    env.insert("HOME".into(), temp.0.display().to_string());
+    let mount = scp_cli::claude::launch::bg_mount(&env, Some("lead"), None, &["swarm".into()]);
+    let record = scp_cli::fleet::json::Json::object(vec![(
+        "mcpServers",
+        scp_cli::fleet::json::Json::object(vec![("scp", mount)]),
+    )]);
+    let record =
+        scp_cli::claude::bg_state::BgRecord::parse("r.json".into(), &record.pretty()).unwrap();
+    assert_eq!(record.handle.as_deref(), Some("lead"));
+    assert!(!record.parented, "cleanup keeps the operator's root");
+}
+
+#[test]
+fn the_foreground_launcher_consumes_the_root_mark_and_gives_claude_a_resumed_id_in_lower_case() {
+    let temp = Temp::new();
+    let bin = temp.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let seen = temp.0.join("seen");
+    fs::write(
+        bin.join("claude"),
+        format!(
+            "#!/bin/sh\n[ \"$1\" = agents ] && {{ echo '[]'; exit 0; }}\n{{ env; echo \"ARGS $*\"; }} > '{}'\n",
+            seen.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        temp.0.join(".claude.json"),
+        r#"{"mcpServers": {"scp": {"type": "stdio", "command": "swarm", "args": ["mcp", "--harness", "claude", "--channels"]}}}"#,
+    )
+    .unwrap();
+    let mut command = temp.swarm(&[
+        "claude",
+        "--root",
+        "-r",
+        "0F0F0F0F-0000-4000-8000-000000000000",
+    ]);
+    command
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("SCP_ROOT", "1")
+        .env("SCP_HARNESS_DETECT", "0");
+    let ran = output(command);
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    let seen = fs::read_to_string(&seen).unwrap();
+    assert!(!seen.contains("SCP_ROOT="), "{seen}");
+    assert!(
+        seen.contains("ARGS -r 0f0f0f0f-0000-4000-8000-000000000000 "),
+        "{seen}"
+    );
+}
+
+#[test]
+fn a_permission_request_waits_for_the_operator_that_started_its_agent() {
+    const ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#;
+    const DENY: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"The user denied this."}}}"#;
+    let temp = Temp::new();
+    let start = output(temp.swarm(&["daemon", "restart"]));
+    assert!(start.status.success(), "{}", text(&start.stderr));
+    let (mut operator, greeted) = hello(&temp, json!({"operator": true}));
+    let capabilities = greeted["capabilities"].as_array().unwrap();
+    assert!(capabilities.contains(&json!("approvals")), "{greeted}");
+    let token = call(&mut operator, "grant", json!({"name": "lead"}))["token"].clone();
+    let key = own_key();
+    let claim = |handle: &str, session: &str, grant: Value| json!({"instance": format!("mcp-{handle}"), "claim": {"handle": handle, "harness": "claude-code", "grant": grant, "process": key, "session": format!("env:{session}"), "harness_session": session}});
+    let (_lead, bound) = hello(&temp, claim("lead", "perm", token));
+    let started = until(&mut operator, |f| f["method"] == "started");
+    assert_eq!(
+        started["params"],
+        json!({"endpoint": {"id": bound["endpoint"]["id"], "address": "local/lead"}, "placed": true, "approvals": true})
+    );
+    let mut solo = claim("solo", "solo", Value::Null);
+    solo["claim"].as_object_mut().unwrap().remove("grant");
+    let (_solo, _) = hello(&temp, solo);
+    let (mut human, _) = hello(&temp, json!({"human": true, "tty": true}));
+
+    for (choice, printed) in [("allow", ALLOW), ("deny", DENY)] {
+        let hook = permission(&temp, "perm", "rm -rf build");
+        let prompt = until(&mut operator, |f| f["method"] == "prompt")["params"]["prompt"].clone();
+        assert_eq!(prompt["tool_input"]["command"], "rm -rf build");
+        let refused = call(
+            &mut human,
+            "prompt_answer",
+            json!({"id": prompt["id"], "choice": "allow"}),
+        );
+        assert_eq!(refused["error"]["data"]["code"], "unauthorized");
+        let answered = call(
+            &mut operator,
+            "prompt_answer",
+            json!({"id": prompt["id"], "choice": choice}),
+        );
+        assert_eq!(answered, json!({}));
+        let out = hook.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(text(&out.stdout), format!("{printed}\n"));
+    }
+
+    let quiet = |session: &str, command: &str| {
+        let out = permission(&temp, session, command)
+            .wait_with_output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(text(&out.stdout), "", "{session}");
+    };
+    quiet("perm", &"x".repeat(300_000));
+    quiet("solo", "rm -rf build");
+    let hook = permission(&temp, "perm", "rm -rf build");
+    let prompt = until(&mut operator, |f| f["method"] == "prompt")["params"]["prompt"].clone();
+    assert_eq!(
+        prompt["tool_input"]["command"], "rm -rf build",
+        "the oversized request never reached it"
+    );
+    drop(operator);
+    let out = hook.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(text(&out.stdout), "", "withdrawn with its operator");
+    quiet("perm", "rm -rf build");
+}
+
+#[test]
+fn a_permission_request_reaches_only_a_broker_that_serves_approvals_and_never_the_cli() {
+    let cli = |temp: &Temp| {
+        let script = temp.0.join("cli.sh");
+        fs::write(&script, "echo cli ran\n").unwrap();
+        json!(["/bin/sh", script.to_str().unwrap()]).to_string()
+    };
+    for capabilities in [json!(["hook"]), json!([])] {
+        let temp = Temp::new();
+        fs::create_dir(temp.0.join("r")).unwrap();
+        let listener = UnixListener::bind(temp.0.join("r/relay.sock")).unwrap();
+        let caps = capabilities.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(6)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            line(&mut reader);
+            send(
+                &mut reader,
+                json!({"jsonrpc":"2.0","id":1,"result":{"capabilities":caps}}),
+            );
+            let mut rest = String::new();
+            let _ = reader.read_line(&mut rest);
+            rest
+        });
+        let mut hook = temp.swarm(&["hook", "claude", "PermissionRequest"]);
+        hook.env("SCP_CLI_ARGV", cli(&temp));
+        let mut child = hook.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"hook_event_name":"PermissionRequest"}"#)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(text(&out.stdout), "", "{capabilities}");
+        assert_eq!(
+            server.join().unwrap(),
+            "",
+            "no hook request: {capabilities}"
+        );
+    }
+    let temp = Temp::new();
+    let mut hook = temp.swarm(&["hook", "claude", "PermissionRequest"]);
+    hook.env("SCP_ENGINE", "ts").env("SCP_CLI_ARGV", cli(&temp));
+    let mut child = hook.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"{}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        text(&out.stdout),
+        "",
+        "the TypeScript engine's CLI is not run"
+    );
+}
+
+#[test]
+fn a_permission_request_tries_a_silent_broker_once_and_briefly() {
+    let temp = Temp::new();
+    fs::create_dir(temp.0.join("r")).unwrap();
+    let listener = UnixListener::bind(temp.0.join("r/relay.sock")).unwrap();
+    let (accepted, at) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        accepted.send(std::time::Instant::now()).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        drop(stream);
+    });
+    let mut child = temp
+        .swarm(&["hook", "claude", "PermissionRequest"])
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"hook_event_name":"PermissionRequest"}"#)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(text(&out.stdout), "");
+    // measured from the broker's accept, so a slow start of the binary does not count
+    let waited = at.recv().unwrap().elapsed();
+    assert!(waited < Duration::from_millis(2000), "{waited:?}");
+    server.join().unwrap();
+}

@@ -165,6 +165,9 @@ fn num(n: u32) -> Json {
     Json::Num(f64::from(n))
 }
 
+/// Claude Code's own default for a command hook: a permission request may wait this long
+const PERMISSION_TIMEOUT_S: u32 = 600;
+
 fn handler(command: &str, timeout: u32, background: bool) -> Json {
     let mut entries = vec![
         ("type", Json::str("command")),
@@ -215,7 +218,7 @@ pub fn hook_entries(harness: &str, options: &HookOptions) -> Json {
     };
     let mut subagent_stop = vec![background.clone()];
     subagent_stop.extend(subagent.iter().map(|c| handler(c, HOOK_TIMEOUT_S, true)));
-    Json::object(vec![
+    let mut entries = Json::object(vec![
         ("SessionStart", Json::Arr(vec![group(vec![background])])),
         ("UserPromptSubmit", Json::Arr(vec![group(vec![foreground])])),
         ("PostToolUse", Json::Arr(vec![post])),
@@ -225,7 +228,16 @@ pub fn hook_entries(harness: &str, options: &HookOptions) -> Json {
             "SessionEnd",
             Json::Arr(vec![group(vec![handler(&command, 2, false)])]),
         ),
-    ])
+    ]);
+    if claude {
+        // a permission prompt waits for the operator's answer (SPEC 8.11)
+        let permission = handler(&command, PERMISSION_TIMEOUT_S, false);
+        entries.set(
+            "PermissionRequest",
+            Json::Arr(vec![group(vec![permission])]),
+        );
+    }
+    entries
 }
 
 /// agy names events in argv and receives context before model calls, never after tools.

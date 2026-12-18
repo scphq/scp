@@ -249,13 +249,13 @@ mod tests {
         crate::server::advertise_hook(&mut hello);
         assert_eq!(
             hello["capabilities"],
-            json!(["holds", "hook", "agent_search"])
+            json!(["holds", "hook", "approvals", "agent_search"])
         );
         let mut hello = json!({"capabilities":["holds","objectives","agent_search"]});
         crate::server::advertise_hook(&mut hello);
         assert_eq!(
             hello["capabilities"],
-            json!(["holds", "hook", "objectives", "agent_search"])
+            json!(["holds", "hook", "approvals", "objectives", "agent_search"])
         );
     }
 
