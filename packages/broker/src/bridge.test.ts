@@ -1465,6 +1465,30 @@ describe("bridge", () => {
     expect((await review.request<Inbox>("inbox")).messages.map((m) => m.body.text)).toEqual(["sent while b was away"])
   })
 
+  test("a decision for another machine is refused before the bridge sees it", async () => {
+    const fake = hubServer()
+    const a = await machine(fake, "a")
+    const b = await machine(fake, "b")
+    const impl = await agent(a, "impl")
+    const human = await RelayClient.connect(b.socket)
+    cleanups.push(() => human.close())
+    await human.hello({ human: true, tty: true })
+    await agent(b, "review")
+    await waitFor(
+      async () => (await impl.request<{ endpoints: { address: string }[] }>("list")).endpoints.some((e) => e.address === "ada/b/review"),
+      "b/review on a",
+    )
+    const decision = { title: "Pick", options: [{ id: "x", label: "X" }] }
+    for (const to of ["b/", "b/me", "ada/b/me", "b/review", "ada/b/review"])
+      expect([to, await code(impl.request("ask", { to, decision, wait_s: 0 }))]).toEqual([to, "invalid_params"])
+    const plain = await impl.request<{ id: string }>("send", { to: "b/", kind: "request", body: "plain" })
+    const got = await waitFor(async () => {
+      const { messages } = await human.request<Inbox>("inbox")
+      return messages.length ? messages : null
+    }, "the plain request on b")
+    expect(got.map((m) => [m.id, m.decision])).toEqual([[plain.id, undefined]])
+  })
+
   test("a message from another machine reaches the receiving session's hooks once, through hold and confirm, and a redelivery does not offer it again", async () => {
     const fake = hubServer()
     const a = await machine(fake, "a")

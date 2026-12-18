@@ -30,7 +30,7 @@ test("injected with a pending stop can retry a stopping refusal but not a lost r
 test("only reads can replay across endpoints", async () => {
   const { checkBrokerReplay, isBrokerRead } = await import("./index")
   const lost = new Error("lost reply")
-  for (const method of ["list", "peers", "inbox", "spawn_steers", "obj_get"]) {
+  for (const method of ["list", "peers", "inbox", "spawn_steers", "decisions", "obj_get"]) {
     expect(isBrokerRead(method, {})).toBe(true)
     expect(() => checkBrokerReplay(method, {}, lost)).not.toThrow()
   }

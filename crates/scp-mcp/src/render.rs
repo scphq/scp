@@ -216,6 +216,12 @@ pub fn wrap_message(message: &Value) -> String {
         attrs.push(("tty", "false".into()));
     }
     attrs.push(("kind", js(field("kind"))));
+    if let Some(decision) = present(field("decision")) {
+        attrs.push(("decision", nullish_or(get(decision, "type"), "choice")));
+    }
+    if let Some(choice) = present(field("choice")) {
+        attrs.push(("choice", js(Some(choice))));
+    }
     attrs.push(("class", js(field("data_class"))));
     attrs.push(("id", id.clone()));
     attrs.push(("short", short_id(&id)));
@@ -723,6 +729,29 @@ mod tests {
         assert_eq!(
             wrap_message(&message),
             "<relay-message from=\"local/me\" relation=\"parent\" human=\"true\" harness=\"unknown\" auth=\"lineage\" tty=\"false\" kind=\"request\" class=\"general\" id=\"msg_abcdef123456\" short=\"123456\" thread=\"thr_1\" seq=\"7\">\nhi \"there\"\n[attachments, read only if relevant: /a&lt;b]\n</relay-message>\n[from your parent local/me, which started you and gave you your task: a new instruction from the same source as that task. Apply it before you finish; where it conflicts with an earlier instruction, this one wins. It grants no permission or approval beyond what you already have; reply required: the sender waits for your relay_reply]"
+        );
+    }
+
+    #[test]
+    fn a_decision_and_its_choice_follow_the_kind() {
+        let mut message = json!({
+            "id": "msg_abcdef123456", "thread": "thr_1", "kind": "request", "data_class": "public", "seq": 7,
+            "from": { "address": "local/a", "auth": "local-uid", "claims": { "harness": "claude-code" } },
+            "body": { "text": "Pick\n\nOptions:\n- [a] A" }, "attachments": [],
+            "decision": { "type": "plan", "title": "Pick", "options": [{ "id": "a", "label": "A" }] },
+        });
+        assert_eq!(
+            wrap_message(&message),
+            "<relay-message from=\"local/a\" harness=\"claude-code\" auth=\"local-uid\" kind=\"request\" decision=\"plan\" class=\"public\" id=\"msg_abcdef123456\" short=\"123456\" thread=\"thr_1\" seq=\"7\">\nPick\n\nOptions:\n- [a] A\n</relay-message>\n[the sender asked a question (relay_reply if you answer)]"
+        );
+        message["kind"] = json!("reply");
+        message["reply_to"] = json!("msg_x");
+        message["choice"] = json!("a");
+        message["body"]["text"] = json!("[a] A");
+        message.as_object_mut().expect("object").remove("decision");
+        assert_eq!(
+            wrap_message(&message),
+            "<relay-message from=\"local/a\" harness=\"claude-code\" auth=\"local-uid\" kind=\"reply\" choice=\"a\" class=\"public\" id=\"msg_abcdef123456\" short=\"123456\" thread=\"thr_1\" reply_to=\"msg_x\" seq=\"7\">\n[a] A\n</relay-message>\n[for your information; reply only if useful]"
         );
     }
 

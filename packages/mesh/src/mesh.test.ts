@@ -343,6 +343,10 @@ describe("mesh brokers", () => {
     expect((await review.request<Inbox>("inbox")).messages.map((row) => row.body.text)).toEqual(["allowed"])
     expect((await forward({ body: "deep" }, { hop_floor: 1000 })).error).toBeUndefined()
     expect((await forward({}, { hop_floor: 1001 })).error?.data.code).toBe("invalid_params")
+    const junk = { decision: { title: "Pick", options: [{ id: "x", label: "X" }] }, choice: "x" }
+    expect((await forward({ body: "structured", ...junk })).error).toBeUndefined()
+    const shown = (await review.request<{ messages: { body: { text: string }; decision?: unknown; choice?: unknown }[] }>("inbox")).messages.at(-1)!
+    expect([shown.body.text, shown.decision, shown.choice]).toEqual(["structured", undefined, undefined])
   })
 
   test("frames after authentication are sealed, and a replayed, altered or cleartext frame closes the link", async () => {

@@ -1,6 +1,8 @@
 import {
   applyRedactions,
+  type Decided,
   DEFAULT_JUDGE_BUDGET,
+  decidedKey,
   findSecret,
   type HoldRelease,
   HttpJudgeClient,
@@ -32,6 +34,7 @@ import type { FederatedCore } from "./federation"
 export type JudgeClientFactory = (model: JudgeModelConfig, key: () => Promise<string>) => JudgeClient
 /** `machine`: the hub machine a direct client's unqualified addresses resolve on */
 /** where a send came from; `obj` is the objectives envelope an ask's message is stored with, before it is routed */
+/** `decided`: the decision or choice the broker checked at the send's entry (SPEC 7.14) */
 export type Origin = {
   tty?: boolean
   unverified?: boolean
@@ -43,6 +46,7 @@ export type Origin = {
   /** Set by the broker when delivery committed the ask link with this message. */
   recordedAsk?: string
   release?: HoldRelease & { id?: string; forwarding(): () => void }
+  decided?: Decided
 }
 export class ObjectiveHolderChanged extends RelayError {
   constructor() {
@@ -220,12 +224,18 @@ export class JudgeGate {
 
   async send(from: string, params: SendParams, origin: Origin, deliver: Deliver): Promise<SendResult> {
     if (typeof params.client_id === "string") {
-      const held = this.heldRetry(from, params)
+      const held = this.heldRetry(from, params, origin.decided)
       if (held) return held
     }
     const policy = this.policy
     const body = params.body
-    if (!policy || policy.mode === "off" || typeof body !== "string" || new TextEncoder().encode(body).length > LIMITS.bodyBytes || findSecret(body))
+    if (
+      !policy ||
+      policy.mode === "off" ||
+      typeof body !== "string" ||
+      new TextEncoder().encode(body).length > LIMITS.bodyBytes ||
+      (!origin.decided && findSecret(body))
+    )
       return deliver(from, params, origin)
     const targets = Array.isArray(params.to) ? params.to : [params.to]
     if (targets.some((to) => this.o.core.foreignAccount(to) !== null)) {
@@ -250,12 +260,12 @@ export class JudgeGate {
     }
     const { groups, tree } = this.boundaries(policy, from, params, origin)
     if (!groups.size) {
-      const before = params.client_id !== undefined && isTopicAddress(params.to) ? this.seen(from, params) : undefined
+      const before = params.client_id !== undefined && isTopicAddress(params.to) ? this.seen(from, params, origin.decided) : undefined
       return before ?? deliver(from, params, origin)
     }
     const ttl = params.ttl_s ?? LIMITS.ttlDefaultS
     if (!Number.isInteger(ttl) || ttl < 1 || ttl > LIMITS.ttlMaxS) throw new RelayError("invalid_params", `ttl_s must be 1 to ${LIMITS.ttlMaxS}`)
-    const seen = params.client_id === undefined ? undefined : this.seen(from, params)
+    const seen = params.client_id === undefined ? undefined : this.seen(from, params, origin.decided)
     if (seen) return seen
     const waiting = one<{ n: number }>(this.o.sql, "SELECT COUNT(*) AS n FROM judge_holds WHERE from_ep = ? AND state IN ('held', 'releasing')", from)!.n
     if (waiting >= this.limits.heldPerSender)
@@ -272,7 +282,8 @@ export class JudgeGate {
     from = sender[0]!
     if (!this.o.core.objEndpointLive(from)) throw new RelayError("unauthorized", "endpoint released")
     const detail = this.detail(verdict, params, groups)
-    switch (verdict.verdict) {
+    // shortcut: a decision or choice the judge would hold or redact is refused instead; upgrade to reviewable holds that show and purge the decision
+    switch (origin.decided && verdict.verdict !== "pass" ? "refuse" : verdict.verdict) {
       case "refuse":
         this.o.core.auditJudge("judge_refuse", from, null, detail)
         throw new RelayError(
@@ -295,12 +306,12 @@ export class JudgeGate {
       }
       case "pass": {
         const result = await deliver(from, params, origin)
-        return this.recordDelivery(from, params, result, detail)
+        return this.recordDelivery(from, params, result, detail, origin.decided)
       }
     }
   }
 
-  private recordDelivery(from: string, params: SendParams, result: SendResult, detail: JudgeAuditDetail): SendResult {
+  private recordDelivery(from: string, params: SendParams, result: SendResult, detail: JudgeAuditDetail, decided?: Decided): SendResult {
     const event = detail.source === "error" ? "judge_skipped" : detail.redacted ? "judge_redact" : null
     if (event) {
       try {
@@ -309,13 +320,13 @@ export class JudgeGate {
         this.logDeliveryFailure("audit", result.id, error)
       }
     }
-    this.rememberDelivered(from, params, result)
+    this.rememberDelivered(from, params, result, decided)
     return result
   }
 
-  private rememberDelivered(from: string, params: SendParams, result: SendResult): void {
+  private rememberDelivered(from: string, params: SendParams, result: SendResult, decided?: Decided): void {
     try {
-      this.remember(from, params, result)
+      this.remember(from, params, result, decided)
     } catch (error) {
       this.logDeliveryFailure("judge_sent", result.id, error)
     }
@@ -327,7 +338,7 @@ export class JudgeGate {
     } catch {}
   }
 
-  private heldRetry(from: string, params: SendParams): SendResult | undefined {
+  private heldRetry(from: string, params: SendParams, decided?: Decided): SendResult | undefined {
     const held = one<{ id: string; params: string }>(
       this.o.sql,
       `SELECT id, params FROM judge_holds WHERE from_ep = ? AND state IN ('held', 'releasing') AND json_extract(params, '$.client_id') = ?`,
@@ -335,11 +346,11 @@ export class JudgeGate {
       params.client_id!,
     )
     if (!held) return undefined
-    checkRetry(params, fingerprint(JSON.parse(held.params) as SendParams))
+    checkRetry(params, fingerprint(JSON.parse(held.params) as SendParams), decided)
     return heldResult(held.id, params)
   }
 
-  private seen(from: string, params: SendParams): SendResult | undefined {
+  private seen(from: string, params: SendParams, decided?: Decided): SendResult | undefined {
     const sent = one<{ fingerprint: string; result: string }>(
       this.o.sql,
       `SELECT fingerprint, result FROM judge_sent WHERE from_ep = ? AND client_id = ? AND created_at > ?`,
@@ -348,17 +359,17 @@ export class JudgeGate {
       this.o.now() - LIMITS.idempotencyS * 1000,
     )
     if (!sent) return undefined
-    checkRetry(params, sent.fingerprint)
+    checkRetry(params, sent.fingerprint, decided)
     return { ...(JSON.parse(sent.result) as SendResult), duplicate: true }
   }
 
-  private remember(from: string, params: SendParams, result: SendResult | Published): void {
+  private remember(from: string, params: SendParams, result: SendResult | Published, decided?: Decided): void {
     if (params.client_id !== undefined && !result.duplicate) {
       this.o.sql.all(
         `INSERT OR REPLACE INTO judge_sent (from_ep, client_id, fingerprint, result, created_at) VALUES (?, ?, ?, ?, ?)`,
         from,
         params.client_id,
-        fingerprint(params),
+        fingerprint(params, decided),
         JSON.stringify(result),
         this.o.now(),
       )
@@ -444,16 +455,19 @@ export class JudgeGate {
     let origin: Origin
     let remembered = false
     try {
-      params = JSON.parse(row.params) as SendParams
+      // a hold from before decisions may keep these members: never a checked decision or choice
+      const { decision: _decision, choice: _choice, ...kept } = JSON.parse(row.params) as SendParams
+      params = kept as SendParams
       verdict = JSON.parse(row.verdict) as StoredVerdict
       let sent = params
       if (options.redacted) {
-        const applied = applyRedactions(params.body, verdict.redactions)
+        const applied = applyRedactions(params.body ?? "", verdict.redactions)
         if (!applied.n) throw new RelayError("invalid_params", `hold ${id} has no redactions: release it as it is or refuse it`)
         sent = { ...params, body: applied.text }
         redacted = { n: applied.n, kinds: applied.kinds }
       }
-      origin = JSON.parse(row.origin) as Origin
+      const { decided: _decided, ...stored } = JSON.parse(row.origin) as Origin
+      origin = stored
       origin.objHold = {
         createdAt: row.created_at,
         drop: () => {
@@ -589,8 +603,7 @@ export class JudgeGate {
         const { groups, tree } = this.boundaries(policy, from, params, origin)
         if (!groups.size) return
         this.spend(policy, from, tree)
-        const body = params.body
-        const verdict = await this.judge(policy, from, body, groups)
+        const verdict = await this.judge(policy, from, params.body ?? "", groups)
         this.o.core.auditJudge("judge_shadow", from, ref, this.detail(verdict, params, groups))
       } catch (error) {
         this.o.log(`relay broker: a shadow judgement failed: ${error instanceof Error ? error.message : String(error)}`)
@@ -603,7 +616,9 @@ export class JudgeGate {
   private hold(from: string, params: SendParams, origin: Origin, verdict: Verdict, groups: Map<string, string[]>, detail: JudgeAuditDetail): SendResult {
     const now = this.o.now()
     const id = newId("hold", now)
-    const stored: SendParams = { ...params, client_id: params.client_id ?? id }
+    // a hold never keeps a decision or choice: only decided hands them on, and the judge refuses those it would hold
+    const { decision: _decision, choice: _choice, ...kept } = params
+    const stored = { ...kept, client_id: params.client_id ?? id } as SendParams
     const to = [...groups.values()].flat()
     const record: StoredVerdict = { ...verdict, boundary: [...groups.keys()].join(" | "), to }
     const insert = () =>
@@ -630,7 +645,7 @@ export class JudgeGate {
       boundary: [...groups.keys()].join(" | "),
       prompt_version: verdict.prompt_version,
       categories: verdict.categories,
-      sha256: sha256Hex(params.body),
+      sha256: sha256Hex(params.body ?? ""),
       verdict: verdict.verdict,
       source: verdict.source,
       reason: verdict.reason,
@@ -659,7 +674,7 @@ export class JudgeGate {
   private resolve(row: HoldRow, state: "released" | "refused" | "expired", by: string | null): void {
     const { body, ...params } = JSON.parse(row.params) as SendParams
     const verdict = JSON.parse(row.verdict) as StoredVerdict
-    const purged = { ...params, bytes: new TextEncoder().encode(body).length, sha256: sha256Hex(body) }
+    const purged = { ...params, bytes: new TextEncoder().encode(body ?? "").length, sha256: sha256Hex(body ?? "") }
     const kinds = { ...verdict, redactions: verdict.redactions.map((r) => ({ kind: r.kind })) }
     const now = this.o.now()
     const updated = one(
@@ -725,7 +740,7 @@ export class JudgeGate {
 }
 
 /** what makes two sends under one client_id the same message, close to what core's idempotency compares */
-const fingerprint = (p: SendParams): string =>
+const fingerprint = (p: SendParams, decided?: Decided): string =>
   sha256Hex(
     JSON.stringify([
       [p.to].flat().map(String).sort(),
@@ -738,11 +753,12 @@ const fingerprint = (p: SendParams): string =>
       p.mime ?? null,
       p.ttl_s ?? LIMITS.ttlDefaultS,
       p.require_reply ?? null,
+      ...decidedKey(decided),
     ]),
   )
 
-function checkRetry(params: SendParams, before: string): void {
-  if (before !== fingerprint(params)) throw new RelayError("invalid_params", `client_id ${params.client_id} was already used for a different message`)
+function checkRetry(params: SendParams, before: string, decided?: Decided): void {
+  if (before !== fingerprint(params, decided)) throw new RelayError("invalid_params", `client_id ${params.client_id} was already used for a different message`)
 }
 
 function heldResult(id: string, params: SendParams): SendResult {

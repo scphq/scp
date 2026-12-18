@@ -361,6 +361,7 @@ export const MESSAGING_TOOLS = [
   "relay_send",
   "relay_ask",
   "relay_ask_wait",
+  "relay_decide",
   "relay_reply",
   "relay_inbox",
   "relay_list",

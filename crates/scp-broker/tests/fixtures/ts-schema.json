@@ -139,6 +139,12 @@
   },
   {
     "type": "index",
+    "name": "messages_open_decisions",
+    "tbl_name": "messages",
+    "sql": "CREATE INDEX messages_open_decisions ON messages (id) WHERE decision IS NOT NULL AND answered_at IS NULL"
+  },
+  {
+    "type": "index",
     "name": "messages_reply_to",
     "tbl_name": "messages",
     "sql": "CREATE INDEX messages_reply_to ON messages (reply_to)"
@@ -795,7 +801,7 @@
     "type": "table",
     "name": "messages",
     "tbl_name": "messages",
-    "sql": "CREATE TABLE messages (\n    id TEXT PRIMARY KEY,\n    thread TEXT NOT NULL,\n    reply_to TEXT,\n    kind TEXT NOT NULL,\n    from_ep TEXT NOT NULL,\n    to_addr TEXT NOT NULL,\n    body TEXT NOT NULL,\n    mime TEXT NOT NULL,\n    data_class TEXT NOT NULL,\n    attachments TEXT NOT NULL,\n    hop INTEGER NOT NULL,\n    created_at INTEGER NOT NULL,\n    expires_at INTEGER NOT NULL,\n    sender_tty INTEGER,\n    require_reply INTEGER\n  , link_parent TEXT, via TEXT, topic_seq INTEGER, obj TEXT)"
+    "sql": "CREATE TABLE messages (\n    id TEXT PRIMARY KEY,\n    thread TEXT NOT NULL,\n    reply_to TEXT,\n    kind TEXT NOT NULL,\n    from_ep TEXT NOT NULL,\n    to_addr TEXT NOT NULL,\n    body TEXT NOT NULL,\n    mime TEXT NOT NULL,\n    data_class TEXT NOT NULL,\n    attachments TEXT NOT NULL,\n    hop INTEGER NOT NULL,\n    created_at INTEGER NOT NULL,\n    expires_at INTEGER NOT NULL,\n    sender_tty INTEGER,\n    require_reply INTEGER\n  , link_parent TEXT, via TEXT, topic_seq INTEGER, obj TEXT, decision TEXT, choice TEXT, answered_at INTEGER)"
   },
   {
     "type": "table",

@@ -786,6 +786,17 @@ pub fn ask_text(result: &Value) -> String {
     lines.join("\n")
 }
 
+/// relay_decide's answer: the reply or expiry as relay_ask shows them, else that the answer reaches the agent as a message
+pub fn decide_text(result: &Value) -> String {
+    if truthy(get(result, "reply")) || truthy(get(result, "expired")) {
+        return ask_text(result);
+    }
+    let id = js(get(result, "id"));
+    format!(
+        "decision {id} has no answer yet: end your turn, since your user's answer reaches you as a message; relay_ask_wait with id {id} waits for it here instead"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -807,11 +818,11 @@ mod tests {
 
     #[test]
     fn the_tools_list_keeps_order_and_drops_spawn_without_one() {
-        assert_eq!(tool_names(true).len(), 24);
-        assert_eq!(tool_names(false).len(), 23);
+        assert_eq!(tool_names(true).len(), 25);
+        assert_eq!(tool_names(false).len(), 24);
         assert!(!tool_names(false).iter().any(|n| n == "relay_spawn"));
         let all: Vec<Value> = serde_json::from_str(tools_json(true)).unwrap_or_default();
-        assert_eq!(all.len(), 24);
+        assert_eq!(all.len(), 25);
         assert_eq!(all[0]["name"], "relay_whoami");
         assert!(serde_json::from_str::<Vec<Value>>(tools_json(false)).is_ok());
     }

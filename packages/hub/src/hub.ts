@@ -2402,7 +2402,7 @@ export class RelayHub {
         machine: sender.machine,
         harness: sender.harness,
       },
-      body: send.body,
+      body: send.body ?? "",
       kind: send.kind ?? "message",
       thread: result.thread,
       hop: result.hop,

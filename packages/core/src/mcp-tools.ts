@@ -149,6 +149,38 @@ export const TOOLS = [
     },
   },
   {
+    name: "relay_decide",
+    description: `Ask your user for a decision that is theirs to make: the question as title, 2 to 4 options with one recommended when you have a view, and the context they need to choose. It waits up to wait_s seconds (default ${ASK_WAIT_DEFAULT_S}, max ${LIMITS.waitMaxS}) for the answer; without one, end your turn instead of calling relay_ask_wait in a loop: the answer reaches you as a message, with choice="<option id>" unless your user answered in their own words. ${UNTRUSTED}`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string", maxLength: 200, description: "the question, one line" },
+        options: {
+          type: "array",
+          minItems: 1,
+          maxItems: 16,
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{0,31}$" },
+              label: { type: "string", maxLength: 200 },
+              effect: { type: "string", maxLength: 280, description: "what choosing it does" },
+              recommended: { type: "boolean" },
+            },
+            required: ["id", "label"],
+            additionalProperties: false,
+          },
+        },
+        context: { type: "string", maxLength: 4096, description: "what your user needs to know to decide" },
+        refs: { type: "array", items: { type: "string", maxLength: 512 }, maxItems: 8, description: "paths, URLs or message ids it concerns" },
+        private: { type: "boolean", description: "only for recipients allowed private data" },
+        wait_s: { type: "number", minimum: 0, maximum: LIMITS.waitMaxS },
+      },
+      required: ["title", "options"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "relay_set_status",
     description: `Set your status line, which every agent and your user see in relay_list and ${CLI_NAME} status.`,
     inputSchema: {
@@ -632,6 +664,12 @@ export function askText(result: AskResult): string {
   if (result.ended?.length)
     return result.ended.map((e) => `${e.address} ended (${e.state ?? "no status"}) without replying; the request stays queued`).join("\n")
   return [`no reply yet, call relay_ask_wait with id ${result.id}`, ...reachLines(result.deliveries ?? [], true)].join("\n")
+}
+
+/** relay_decide's answer: the reply or expiry as relay_ask shows them, else that the answer reaches the agent as a message */
+export function decideText(result: AskResult): string {
+  if (result.reply || result.expired) return askText(result)
+  return `decision ${result.id} has no answer yet: end your turn, since your user's answer reaches you as a message; relay_ask_wait with id ${result.id} waits for it here instead`
 }
 
 const REMOTE_NAMES = new Set([

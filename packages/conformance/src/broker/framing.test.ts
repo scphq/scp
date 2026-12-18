@@ -25,7 +25,13 @@ brokerSuite("broker framing and hello", (start) => {
     const broker = await start();
     const { hello } = await broker.agent("a");
     expect(
-      [...new Set(hello.capabilities.filter((capability) => capability !== "hook" && capability !== "topics" && !capability.startsWith("objectives")))].sort(),
+      [
+        ...new Set(
+          hello.capabilities.filter(
+            (capability) => capability !== "hook" && capability !== "topics" && capability !== "decisions" && !capability.startsWith("objectives"),
+          ),
+        ),
+      ].sort(),
     ).toEqual(["inbox.wait", "ask", "scopes", "groups", "peek", "judge", "holds", "first_tool_call", "agent_search"].sort());
     expect(Math.abs(Date.parse(hello.server_time) - Date.now())).toBeLessThan(60_000);
     expect(hello.limits).toMatchObject({

@@ -658,6 +658,11 @@ impl AccountHub {
         let id = validation::new_id("hold_");
         let mut stored = p.clone();
         stored["client_id"] = json!(send::client_key(p)?.as_deref().unwrap_or(&id));
+        // a hold never keeps a decision or choice (SPEC 7.14): a hub serves neither
+        if let Some(params) = stored.as_object_mut() {
+            params.remove("decision");
+            params.remove("choice");
+        }
         let mut record = serde_json::to_value(verdict)
             .map_err(|_| Error::new("unavailable", "the hold could not be stored"))?;
         record["boundary"] = json!(BOUNDARY);

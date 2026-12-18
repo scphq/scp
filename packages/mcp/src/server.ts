@@ -28,6 +28,7 @@ import {
   TOOLS,
   listLine,
   askText,
+  decideText,
   objLines,
   ObjectivesClient,
   objToolCall,
@@ -445,13 +446,18 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
     await report.pending
   }
 
-  async function call<T>(method: string, params: object = {}, source: "tool" | "background" = "tool"): Promise<T> {
+  /**
+   * a broker call; a dropped connection, or one a stopping broker refused over, is reopened (resume, else the same claim) and the call tried once
+   * more. `ready` runs before each attempt, against what the connection that attempt uses serves
+   */
+  async function call<T>(method: string, params: object = {}, source: "tool" | "background" = "tool", ready?: () => void): Promise<T> {
     let current = await ensure()
     const endpoint = me?.id
     for (let attempt = 0; ; attempt++) {
       if (source === "tool") await reportToolCall(current)
       // A disconnect during the report has not sent the tool request, even for a non-replayable write.
       if (!current.closed || attempt || stopped) {
+        ready?.()
         if (method === "list" && "query" in params && !current.agentSearch) throw agentSearchUnavailable()
         try {
           const result = await current.request<T>(method, params)
@@ -625,6 +631,27 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
         const result = await call<AskResult>("ask_wait", { id: str(args, "id", true), wait_s: seconds(args, ASK_WAIT_DEFAULT_S) })
         if (result.reply) remember(result.reply)
         return text(askText(result))
+      }
+      case "relay_decide": {
+        const decision = {
+          title: str(args, "title", true),
+          options: args.options,
+          ...(args.context !== undefined ? { context: args.context } : {}),
+          ...(args.refs !== undefined ? { refs: args.refs } : {}),
+        }
+        const serves = () => {
+          if (!served.includes("decisions")) throw new RelayError("unavailable", "the relay broker serves no decisions: update it")
+        }
+        const asked = {
+          to: "local/",
+          decision,
+          wait_s: seconds(args, ASK_WAIT_DEFAULT_S),
+          ...(bool(args, "private") ? { data_class: "private" } : {}),
+          client_id: clientId(),
+        }
+        const result = await call<AskResult>("ask", asked, "tool", serves)
+        if (result.reply) remember(result.reply)
+        return text(decideText(result))
       }
       case "relay_set_status": {
         const state = str(args, "state", true)

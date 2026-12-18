@@ -600,6 +600,13 @@ impl Core {
                 &[opt(Some(id))],
             )
             .await?;
+        // an open decision ends with the incarnation that asked it
+        self.store
+            .all(
+                "UPDATE messages SET answered_at = ? WHERE from_ep = ? AND decision IS NOT NULL AND answered_at IS NULL",
+                &[SqlValue::Int(now), opt(Some(id))],
+            )
+            .await?;
         self.wake_done(id, "reset").await?;
         let grant = match (kind, &scope.grant) {
             ("grant", Some(hash)) => self
