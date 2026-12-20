@@ -18,6 +18,8 @@ import { codexMount, codexOverrides, toml } from "./spawn"
 import { SELF } from "./term"
 import { WebSocketLink } from "./websocket"
 import { safeCwd } from "./cwd"
+import { defaultProgram } from "./path-lookup"
+import { shimArgv } from "./win-shim"
 
 type Env = Record<string, string | undefined>
 type Json = Record<string, unknown>
@@ -387,17 +389,24 @@ export async function codexCommand(args: string[]): Promise<number> {
   const resume = parsed.resume !== undefined || optionsBefore(parsed.codexArgs).includes("resume")
   const attribution = await attribute("codex", { ...parsed, resume }, process.env, cwd, (line) => void process.stderr.write(`${line}\n`))
   const launch = attribution ? codexLaunch(args, attributed(process.env, attribution), SELF) : parsed
-  const bin = launch.env.SCP_CODEX_BIN || "codex"
   const thread = codexThread(launch.resume)
   const owner = thread ? await codexOwner(thread, launch.env) : "none"
   if (thread && owner !== "none" && owner !== "unknown") {
     process.stderr.write(`${heldThreadText(thread, owner)}\n`)
     return 1
   }
+  const bin = launch.env.SCP_CODEX_BIN || defaultProgram("codex", launch.env)
+  if (!bin) throw new RelayUsage("codex is not on PATH")
+  const command = shimArgv([bin], launch.env)
+  if ("problem" in command) throw new RelayUsage(command.problem)
+  const [program, ...prefix] = command.argv
   const overrides = [...codexOverrides(launch.env, codexMount(launch.env), SELF), ...serverOptions(launch.codexArgs, launch.env)]
   const dir = mkdtempSync(join(tmpdir(), "scp-codex-"))
   const path = join(dir, "app.sock")
-  const server = spawn(bin, ["app-server", "--listen", `unix://${path}`, ...overrides], { env: launch.env, stdio: ["ignore", "ignore", "pipe"] })
+  const server = spawn(program!, [...prefix, "app-server", "--listen", `unix://${path}`, ...overrides], {
+    env: launch.env,
+    stdio: ["ignore", "ignore", "pipe"],
+  })
   let stderr = Buffer.alloc(0)
   server.stderr!.on("data", (data: Buffer) => {
     stderr = Buffer.concat([stderr, data]).subarray(-8192)
@@ -545,7 +554,7 @@ export async function codexCommand(args: string[]): Promise<number> {
     if (launch.headless) {
       process.stderr.write(`${CLI_NAME} codex: ${launch.name ?? claim.handle} waiting for messages (thread ${threadId})\n`)
     } else {
-      tui = spawn(bin, ["--remote", `unix://${path}`, ...launch.codexArgs], { env: launch.env, stdio: "inherit" })
+      tui = spawn(program!, [...prefix, "--remote", `unix://${path}`, ...launch.codexArgs], { env: launch.env, stdio: "inherit" })
       tui.once("error", (error) => {
         process.stderr.write(`${CLI_NAME} codex: ${error.message}\n`)
         finish(1)

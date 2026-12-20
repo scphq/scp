@@ -14,6 +14,7 @@ import { SELF } from "./term"
 import { safeCwd } from "./cwd"
 import type { ClaudeBgDeps } from "./claude-bg"
 import { spawnObjective } from "./obj-fleet"
+import { shimArgv } from "./win-shim"
 
 export const CHANNEL_FLAGS = ["--dangerously-load-development-channels", "server:scp"]
 
@@ -192,7 +193,9 @@ export const BACKGROUNDED = /backgrounded\s*\S\s*([0-9a-f]{8})/
 
 /** claude's live background sessions, from `claude agents --json` */
 function liveAgents(bin: string, env: Env): Agent[] {
-  const run = spawnSync(bin, ["agents", "--json"], { env, encoding: "utf8", timeout: 15_000 })
+  const command = shimArgv([bin, "agents", "--json"], env)
+  if ("problem" in command) throw new RelayUsage(command.problem)
+  const run = spawnSync(command.argv[0]!, command.argv.slice(1), { env, encoding: "utf8", timeout: 15_000 })
   try {
     const listed = JSON.parse(run.stdout) as unknown
     return Array.isArray(listed) ? (listed as Agent[]).filter((agent) => typeof agent?.id === "string" && agent.state !== "failed") : []
@@ -260,7 +263,9 @@ async function runClaudeExit(
   stdout: "inherit" | "pipe" = "inherit",
   onOut?: (text: string) => void,
 ): Promise<Exit> {
-  const child = spawn(bin, args, { cwd, stdio: ["inherit", stdout, "inherit"], env })
+  const command = shimArgv([bin, ...args], env)
+  if ("problem" in command) throw new RelayUsage(command.problem)
+  const child = spawn(command.argv[0]!, command.argv.slice(1), { cwd, stdio: ["inherit", stdout, "inherit"], env })
   child.stdout?.on("data", (chunk: Buffer) => {
     process.stdout.write(chunk)
     onOut?.(chunk.toString("utf8"))

@@ -15,6 +15,7 @@ import { hooksTarget } from "./install"
 import { whichOnPath } from "./setup"
 import { agyNote, messagingAllow } from "./spawn"
 import { safeCwd } from "./cwd"
+import { shimArgv } from "./win-shim"
 
 type Env = Record<string, string | undefined>
 type Json = Record<string, unknown>
@@ -270,6 +271,8 @@ export async function resumeCommand(
   const spec = SPECS[harness]
   const bin = env[spec.bin] || whichOnPath(harness, env)
   if (!bin) throw new RelayUsage(`${harness} is not on PATH: install it, or set $${spec.bin} to its binary`)
+  const command = shimArgv([bin], env)
+  if ("problem" in command) throw new RelayUsage(command.problem)
   if (harness === "agy") {
     const problem = agyHooksProblem(env, cwd)
     if (problem) throw new RelayUsage(problem)
@@ -308,7 +311,7 @@ export async function resumeCommand(
   })
 
   const turn = (argv: string[]) => {
-    const child = spawn(bin, argv, { env: runEnv as NodeJS.ProcessEnv, stdio: ["ignore", "inherit", "inherit"] })
+    const child = spawn(command.argv[0]!, [...command.argv.slice(1), ...argv], { env: runEnv as NodeJS.ProcessEnv, stdio: ["ignore", "inherit", "inherit"] })
     running = child
     let settled = false
     child.once("error", (error) => {
