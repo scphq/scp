@@ -144,7 +144,7 @@ function home(env: Env): string {
   return env.HOME || homedir()
 }
 
-function runCommand(argv: string[], env: Env, cwd?: string): RunResult {
+export function runCommand(argv: string[], env: Env, cwd?: string): RunResult {
   try {
     const command = shimArgv(argv, env)
     if ("problem" in command) return { code: 127, output: command.problem }

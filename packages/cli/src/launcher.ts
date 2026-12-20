@@ -60,7 +60,7 @@ function nodeFor(line: string, bin: string, target: string, which: (name: string
 /** The argv prefix a GUI app can run without the login shell's PATH, including the interpreter for node scripts and npm shims. */
 export function launcher(bin: string, env: Env, which: (name: string) => string | undefined, platform = process.platform): Launcher {
   if (platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
-    const command = shimArgv([bin], env, platform)
+    const command = shimArgv([bin], env, platform, which)
     if ("problem" in command) return { argv: [bin], problem: command.problem }
     return command.argv.length === 2 ? { argv: command.argv, node: command.argv[0]! } : command
   }

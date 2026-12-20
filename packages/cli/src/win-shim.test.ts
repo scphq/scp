@@ -3,11 +3,13 @@ import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { CLI_NAME } from "@scp-dev/core"
 import { launcher } from "./launcher"
 import { whichOnPath } from "./path-lookup"
 import { shimArgv } from "./win-shim"
 
 const head = ["@ECHO off", "GOTO start", ":find_dp0", "SET dp0=%~dp0", "EXIT /b", ":start", "SETLOCAL", "CALL :find_dp0"]
+const title = "endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "
 const script = "node_modules\\fixture\\echo.js"
 const npm = [
   ...head,
@@ -19,7 +21,7 @@ const npm = [
   "  SET PATHEXT=%PATHEXT:;.JS;=;%",
   ")",
   "",
-  `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\${script}" %*`,
+  `${title}"%_prog%"  "%dp0%\\${script}" %*`,
   "",
 ].join("\r\n")
 const pnpm = [
@@ -50,7 +52,7 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }))
 
 const problem = (file: string) =>
-  `${file} is a Windows batch file that swarm cannot run: only npm-style shims (a .cmd that starts a node script or an .exe) are supported`
+  `${file} is a Windows batch file that ${CLI_NAME} cannot run: only npm-style shims (a .cmd that starts a node script or an .exe) are supported`
 
 test("npm cmd-shim 8 runs the script with the adjacent node and preserves arguments", () => {
   writeFileSync(bin, npm)
@@ -61,6 +63,14 @@ test("npm cmd-shim 8 runs the script with the adjacent node and preserves argume
   writeFileSync(join(tools, "node.EXE"), "")
   expect(shimArgv([bin, "a b", ""], { PATH: tools }, "win32")).toEqual({ argv: [node, target, "a b", ""] })
   expect(launcher(bin, {}, () => undefined, "win32")).toEqual({ argv: [node, target], node })
+})
+
+test("launcher uses its node lookup when a shim has no sibling node", () => {
+  writeFileSync(bin, npm)
+  writeFileSync(target, "")
+  const program = join(root, "tools", "node.exe")
+  const which = (name: string) => (name === "node" ? program : undefined)
+  expect(launcher(bin, {}, which, "win32")).toEqual({ argv: [program, target], node: program })
 })
 
 test("@zkochan/cmd-shim uses node from PATH when there is no sibling", () => {
@@ -116,6 +126,10 @@ test("non-Windows arguments and Windows executables pass through unchanged", () 
 })
 
 const unsupported = {
+  "an npm node shim without the dp0 header": npm.slice(head.join("\r\n").length),
+  "an npm native shim without the dp0 header": native.slice(head.join("\r\n").length),
+  "the npm title prefix on the IF EXIST line": npm.replace(title, "").replace("IF EXIST", `${title}IF EXIST`),
+  "an npm node shim without the title prefix": npm.replace(title, ""),
   "/bin/sh": npm.replaceAll("node.exe", "/bin/sh.exe").replace("_prog=node", "_prog=/bin/sh"),
   "another fallback program": npm.replace("_prog=node", "_prog=pwsh"),
   "arguments after the target": npm.replace(" %*", " --extra %*"),
@@ -131,6 +145,7 @@ for (const [name, text] of Object.entries(unsupported)) {
   test(`refuses ${name}`, () => {
     writeFileSync(bin, text)
     writeFileSync(join(root, "other.js"), "")
+    writeFileSync(join(root, "node_modules", "fixture", "tool.exe"), "")
     writeFileSync(node, "")
     writeFileSync(target, "")
     expect(shimArgv([bin], {}, "win32")).toEqual({ problem: problem(bin) })
@@ -149,12 +164,23 @@ test.skipIf(process.platform !== "win32")("win32: npm shim runs node with argume
   expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(args)
 })
 
-test.skipIf(process.platform !== "win32")("win32: a plain .bat is refused", () => {
+test.skipIf(process.platform !== "win32")("win32: setup refuses a plain .bat without running it", async () => {
+  const { runCommand } = await import("./setup")
   const bat = join(root, "plain.bat")
   const file = join(root, "ran")
   writeFileSync(bat, `@echo ran > "${file}"\r\n`)
-  expect(shimArgv([bat], process.env)).toEqual({ problem: problem(bat) })
+  expect(runCommand([bat], process.env)).toEqual({ code: 127, output: problem(bat) })
   expect(existsSync(file)).toBe(false)
+})
+
+test.skipIf(process.platform !== "win32")("win32: a durable ref refuses a batch file found through PATH", async () => {
+  const { durableRef } = await import("./spawn")
+  const cmd = join(root, "codex.cmd")
+  const base = ["env", "A=1", "codex", "exec", "resume", "s1"]
+  const env = { PATH: root, PATHEXT: ".cmd" }
+  writeFileSync(cmd, "@echo hello\r\n")
+  expect(() => durableRef("codex", "s1", root, base, 600, "local/lead", env)).toThrow(problem(cmd))
+  expect(base[2]).toBe("codex")
 })
 
 test.skipIf(process.platform !== "win32")("win32: real PATHEXT finds fixture.cmd by its bare name", () => {
