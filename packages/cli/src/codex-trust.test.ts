@@ -1,4 +1,5 @@
-import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test"
+import * as childProcess from "node:child_process"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
@@ -508,10 +509,7 @@ test("the deadline reports the pending request or the server exit, even with inh
     ["exec /bin/sleep 30", pending],
     [`/bin/sleep 5.05; echo '{"id":1,"result":{}}'; exec /bin/sleep 30`, pending],
     ["printf 'first\\nboom: bad thing\\n' >&2; /bin/sleep 30 & exit 3", "exited with code 3: boom: bad thing"],
-    [
-      `echo '{"id":1,"result":{}}'; read -r msg; read -r msg; printf 'discard\\n%4096s' '' >&2; /bin/sleep 30 & kill -TERM $$`,
-      "exited on signal SIGTERM",
-    ],
+    [`echo '{"id":1,"result":{}}'; read -r msg; read -r msg; printf 'discard\\n%4096s' '' >&2; /bin/sleep 30 & kill -TERM $$`, "exited on signal SIGTERM"],
     [
       `printf '%262144s\\n\\033[31m \\t\\377\\177\\302\\201${"🙂".repeat(201)}\\033[0m\\n \\n' x >&2; /bin/sleep 30 & exit 3`,
       `exited with code 3: �${"🙂".repeat(199)}...`,
@@ -524,6 +522,20 @@ test("the deadline reports the pending request or the server exit, even with inh
       expect(await codexTrustLines(f)).toEqual([`Cannot tell whether Codex trusts the swarm hooks (timed out after 5 s; codex app-server ${phase}).`])
     }),
   )
+})
+
+test("the deadline reads buffered stderr exactly once before its readable event", async () => {
+  const f = fixture()
+  writeFileSync(f.bin, "#!/bin/sh\nread -r request\nprintf last >&2; /bin/sleep 30 & exit 3\n")
+  const spawn = spyOn(childProcess, "spawn")
+  try {
+    const result = codexHookTrust(f)
+    const child = spawn.mock.results[0]!.value as childProcess.ChildProcessWithoutNullStreams
+    child.stderr.removeAllListeners("readable").on("readable", () => {})
+    expect(await result).toMatchObject({ reason: "timed out after 5 s; codex app-server exited with code 3: last" })
+  } finally {
+    spawn.mockRestore()
+  }
 })
 
 test("inherited stderr alone does not delay a server exit", async () => {

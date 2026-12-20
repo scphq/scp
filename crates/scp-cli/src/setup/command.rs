@@ -845,7 +845,9 @@ mod tests {
             check(),
             (
                 false,
-                format!("{prefix} written in ~/.claude.json, check it later with: claude mcp get scp")
+                format!(
+                    "{prefix} written in ~/.claude.json, check it later with: claude mcp get scp"
+                )
             )
         );
         for bad in [r#"{"mcpServers":{"scp":{"command":"other"}}}"#, "{"] {
@@ -881,18 +883,28 @@ mod tests {
             check(true, "scp swarm mcp --harness codex\n", Some(&mount)),
             (
                 true,
-                "configured (codex mcp list lists it; codex does not start servers to check them)".into()
+                "configured (codex mcp list lists it; codex does not start servers to check them)"
+                    .into()
             )
         );
     }
 
     #[test]
     fn a_sleeping_opencode_listing_fails_setup_after_writing_the_mount() {
+        assert_listing_timeout("exec /bin/sleep 30");
+    }
+
+    #[test]
+    fn a_listing_that_exits_zero_on_term_still_times_out() {
+        assert_listing_timeout("trap 'exit 0' TERM; /bin/sleep 1; exit 1");
+    }
+
+    fn assert_listing_timeout(script: &str) {
         let (root, env) = setup_home();
         write_executable(root.0.join("swarm"), "#!/bin/sh\necho swarm mcp\n", 0o700);
         write_executable(
             root.0.join("opencode"),
-            "#!/bin/sh\nexec /bin/sleep 30\n",
+            &format!("#!/bin/sh\n{script}\n"),
             0o700,
         );
         let options = SetupOptions {

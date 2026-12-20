@@ -157,7 +157,7 @@ export function runCommand(argv: string[], env: Env, cwd?: string, timeout = VER
       stdio: ["ignore", "pipe", "pipe"],
       timeout,
     })
-    const timedOut = result.status === null && (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT"
+    const timedOut = (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT"
     return {
       code: result.status ?? (timedOut ? 124 : 127),
       output: `${result.stdout ?? ""}${result.stderr ?? ""}${result.error ? message(result.error) : ""}`,

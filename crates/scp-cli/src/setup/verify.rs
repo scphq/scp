@@ -2,8 +2,8 @@
 
 use super::files::agy_settings;
 use super::harness::{
-    RunResult, SERVER, VERIFY_TIMEOUT, entry_right, is_object, last_line, mounted_entry, strip_ansi,
-    tilde,
+    RunResult, SERVER, VERIFY_TIMEOUT, entry_right, is_object, last_line, mounted_entry,
+    strip_ansi, tilde,
 };
 use super::plan::same_path;
 use crate::fleet::json::Json;

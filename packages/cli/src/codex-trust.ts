@@ -90,7 +90,7 @@ function stderrLine(tail: Buffer): string {
     const line = raw.replace(/\p{Cc}/gu, "").trim()
     if (!line) continue
     const chars = [...line]
-    return chars.length > 200 ? chars.slice(0, 200).join("") + "..." : line
+    return chars.length > 200 ? `${chars.slice(0, 200).join("")}...` : line
   }
   return ""
 }
@@ -99,11 +99,14 @@ async function list(argv: string[], cwd: string, env: NodeJS.ProcessEnv, deadlin
   const child = spawn(argv[0]!, argv.slice(1), { env, cwd, detached: true, stdio: ["pipe", "pipe", "pipe"] })
   const tail = Buffer.alloc(4096)
   child.stderr.on("error", () => {})
-  child.stderr.on("data", (chunk: Buffer) => {
-    const bytes = chunk.subarray(-tail.length)
-    tail.copyWithin(0, bytes.length)
-    bytes.copy(tail, tail.length - bytes.length)
-  })
+  const drainStderr = () => {
+    for (let chunk = child.stderr.read(); chunk !== null; chunk = child.stderr.read()) {
+      const bytes = chunk.subarray(-tail.length)
+      tail.copyWithin(0, bytes.length)
+      bytes.copy(tail, tail.length - bytes.length)
+    }
+  }
+  child.stderr.on("readable", drainStderr)
   let closed = false
   const exited = new Promise<void>((done) =>
     child.once("close", () => {
@@ -117,11 +120,15 @@ async function list(argv: string[], cwd: string, env: NodeJS.ProcessEnv, deadlin
       const fail = (reason: string) => reject(new ProbeError(reason))
       let id = 1
       let exit: string | undefined
-      timer = setTimeout(() => {
-        const phase = id === 1 ? "started but did not answer initialize" : "answered initialize but not hooks/list"
-        const line = exit && stderrLine(tail)
-        fail(`timed out after 5 s; codex app-server ${exit ?? phase}${line ? `: ${line}` : ""}`)
-      }, Math.max(0, deadline - Date.now()))
+      timer = setTimeout(
+        () => {
+          if (exit) drainStderr()
+          const phase = id === 1 ? "started but did not answer initialize" : "answered initialize but not hooks/list"
+          const line = exit && stderrLine(tail)
+          fail(`timed out after 5 s; codex app-server ${exit ?? phase}${line ? `: ${line}` : ""}`)
+        },
+        Math.max(0, deadline - Date.now()),
+      )
       child.once("error", () => fail("could not start codex"))
       // A descendant holding only stderr must not delay the end of the probe.
       let stdoutClosed = false

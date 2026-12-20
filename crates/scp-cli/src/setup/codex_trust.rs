@@ -22,7 +22,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -162,7 +162,7 @@ struct Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        // SAFETY: the launcher and server share a private process group.
+        // SAFETY: the launcher and server share a private group whose leader is still unreaped.
         if unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) } != 0 {
             let _ = self.child.kill();
         }
@@ -171,13 +171,52 @@ impl Drop for Server {
 }
 
 impl Server {
+    fn exit_reason(&self) -> Option<String> {
+        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        // SAFETY: waitid writes a child status or leaves the zeroed pid when none is ready.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::waitid(libc::P_PID, self.child.id(), &mut info, flags) } != 0 {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        let (pid, status) = (info.si_pid, info.si_status);
+        #[cfg(not(target_os = "macos"))]
+        // SAFETY: waitid uses the child fields of siginfo_t.
+        let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
+        if pid == 0 {
+            return None;
+        }
+        match info.si_code {
+            libc::CLD_EXITED => Some(format!("exited with code {status}")),
+            libc::CLD_KILLED | libc::CLD_DUMPED => {
+                Some(format!("exited on signal {}", signal_name(status)))
+            }
+            _ => None,
+        }
+    }
+
     fn timeout(&mut self) -> String {
         let prefix = "timed out after 5 s; codex app-server";
-        if let Ok(Some(status)) = self.child.try_wait() {
-            let mut reason = match status.signal() {
-                Some(signal) => format!("{prefix} exited on signal {}", signal_name(signal)),
-                None => format!("{prefix} exited with code {}", status.code().unwrap()),
-            };
+        if let Some(exit) = self.exit_reason() {
+            let mut reason = format!("{prefix} {exit}");
+            // A descendant can keep writing after the leader exits.
+            for _ in 0..16 {
+                let Some(stderr) = &self.child.stderr else {
+                    break;
+                };
+                let mut pipe = libc::pollfd {
+                    fd: stderr.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: poll borrows the live stderr descriptor.
+                if unsafe { libc::poll(&mut pipe, 1, 0) } <= 0
+                    || pipe.revents & (libc::POLLIN | libc::POLLHUP) == 0
+                {
+                    break;
+                }
+                self.drain_stderr();
+            }
             let line = stderr_line(&self.tail);
             if !line.is_empty() {
                 reason.push_str(": ");

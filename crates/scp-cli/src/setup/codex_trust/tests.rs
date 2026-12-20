@@ -475,7 +475,10 @@ fn missing_binary_bad_config_ambiguous_paths_and_foreign_hooks_never_start_codex
         Some("codex not found")
     );
     fs::write(&f.config, "[").unwrap();
-    assert_eq!(f.probe().err().as_deref(), Some("could not parse config.toml"));
+    assert_eq!(
+        f.probe().err().as_deref(),
+        Some("could not parse config.toml")
+    );
     assert_eq!(f.lines(true), [UNCHECKED]);
     for bad in [
         "state = false",
@@ -565,7 +568,9 @@ fn deadline_reaps_a_stuck_server_and_removes_scratch() {
     let start = Instant::now();
     assert_eq!(
         f.lines(false),
-        ["Cannot tell whether Codex trusts the swarm hooks (timed out after 5 s; codex app-server answered initialize but not hooks/list)."]
+        [
+            "Cannot tell whether Codex trusts the swarm hooks (timed out after 5 s; codex app-server answered initialize but not hooks/list)."
+        ]
     );
     assert!((Duration::from_secs(5)..Duration::from_secs(7)).contains(&start.elapsed()));
     f.assert_clean();
@@ -604,6 +609,38 @@ fn exit_takes_precedence_while_a_descendant_holds_stdout_open() {
     assert_eq!(
         stalled("/bin/sleep 30 >/dev/null & exit 3"),
         "Codex exited before replying"
+    );
+}
+
+#[test]
+fn timeout_reads_pending_stderr_and_leaves_the_leader_waitable() {
+    let child = Command::new("/bin/sh")
+        .args(["-c", "printf last >&2; exit 3"])
+        .process_group(0)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut server = Server {
+        child,
+        deadline: Instant::now(),
+        tail: Vec::new(),
+        id: 1,
+    };
+    let observe = || {
+        let flags = libc::WEXITED | libc::WNOWAIT;
+        // SAFETY: waitid only writes to the local siginfo and leaves the child for Drop.
+        unsafe {
+            let mut info = std::mem::zeroed();
+            libc::waitid(libc::P_PID, pid, &mut info, flags)
+        }
+    };
+    assert_eq!(observe(), 0);
+    let reason = server.timeout();
+    assert_eq!(observe(), 0);
+    assert_eq!(
+        reason,
+        "timed out after 5 s; codex app-server exited with code 3: last"
     );
 }
 

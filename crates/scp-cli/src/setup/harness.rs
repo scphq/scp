@@ -454,7 +454,7 @@ pub(super) fn run_command_with_timeout(
     RunResult {
         code: code.unwrap_or(if timed_out { 124 } else { 127 }),
         output,
-        timed_out: timed_out && code.is_none(),
+        timed_out,
     }
 }
 

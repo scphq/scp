@@ -2034,7 +2034,9 @@ describe("relay setup symlinks", () => {
 
 describe("relay setup verify", () => {
   const f = fixture()
-  const reply = (code: number, output: string, timedOut = false) => () => ({ code, output, timedOut })
+  const reply =
+    (code: number, output: string, timedOut = false) =>
+    () => ({ code, output, timedOut })
   const expected = (harness: "codex" | "grok" | "agy" | "claude" | "opencode") => ["swarm", "mcp", "--harness", harness]
 
   test("a listing timeout checks the requested entry on disk, including Claude's user config", () => {
@@ -2067,9 +2069,17 @@ describe("relay setup verify", () => {
   })
 
   test("a sleeping OpenCode listing fails setup after the mount is written", () => {
+    assertListingTimeout("exec /bin/sleep 30")
+  })
+
+  test("a listing that exits zero on TERM still times out", () => {
+    assertListingTimeout("trap 'exit 0' TERM; /bin/sleep 1; exit 1")
+  })
+
+  function assertListingTimeout(script: string) {
     const g = fixture()
     put(g.swarm, "#!/bin/sh\necho swarm mcp\n", 0o755)
-    put(join(g.home, "bin/opencode"), "#!/bin/sh\nexec /bin/sleep 30\n", 0o755)
+    put(join(g.home, "bin/opencode"), `#!/bin/sh\n${script}\n`, 0o755)
     const lines: string[] = []
     const code = relaySetup(
       { write: true, harness: "opencode", hooks: false },
@@ -2079,7 +2089,7 @@ describe("relay setup verify", () => {
     expect(lines).toContain(
       "  opencode: failed: opencode mcp list did not answer within 60 s, so setup could not confirm the entry; scp is written in ~/.config/opencode/opencode.json, check it later with: opencode mcp list",
     )
-  })
+  }
 
   test("Claude and OpenCode count only a connected server running the mounted command; captured real outputs", () => {
     const connected = `${SERVER}:\n  Scope: User config (available in all your projects)\n  Status: ✔ Connected\n  Type: stdio\n  Command: swarm\n  Args: mcp --harness claude\n`
