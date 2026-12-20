@@ -196,30 +196,23 @@ jobs:
         run: bun run build:packages
 
       - name: Test the CLI
-        id: cli
         working-directory: packages/cli
+        timeout-minutes: 18
         continue-on-error: true
-        run: |
-          bun test --reporter=junit --reporter-outfile="$env:RUNNER_TEMP/cli.xml" > "$env:RUNNER_TEMP/cli.log" 2>&1
-          "code=$LASTEXITCODE" >> $env:GITHUB_OUTPUT
+        run: bun ../../scripts/windows-test-files.ts "$env:RUNNER_TEMP/windows-ts/cli"
 
       - name: Test the broker
-        id: broker
+        if: always()
         working-directory: packages/broker
+        timeout-minutes: 5
         continue-on-error: true
-        run: |
-          bun test --reporter=junit --reporter-outfile="$env:RUNNER_TEMP/broker.xml" > "$env:RUNNER_TEMP/broker.log" 2>&1
-          "code=$LASTEXITCODE" >> $env:GITHUB_OUTPUT
+        run: bun ../../scripts/windows-test-files.ts "$env:RUNNER_TEMP/windows-ts/broker"
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: windows-ts
-          path: |
-            ${{ runner.temp }}/cli.xml
-            ${{ runner.temp }}/cli.log
-            ${{ runner.temp }}/broker.xml
-            ${{ runner.temp }}/broker.log
+          path: ${{ runner.temp }}/windows-ts
           if-no-files-found: error
 
       - uses: dtolnay/rust-toolchain@5059963b1731bf1580991b5f3b1eecfb5da406c0 # 1.98.0
@@ -232,15 +225,11 @@ jobs:
 
       - name: Check CLI failures
         if: always()
-        run: >-
-          bun scripts/windows-known-failures.ts "$env:RUNNER_TEMP/cli.xml" packages/cli/windows-known-failures.json
-          --label cli --exit-code "${{ steps.cli.outputs.code }}"
+        run: bun scripts/windows-known-failures.ts "$env:RUNNER_TEMP/windows-ts/cli" packages/cli/windows-known-failures.json --label cli
 
       - name: Check broker failures
         if: always()
-        run: >-
-          bun scripts/windows-known-failures.ts "$env:RUNNER_TEMP/broker.xml" packages/broker/windows-known-failures.json
-          --label broker --exit-code "${{ steps.broker.outputs.code }}"
+        run: bun scripts/windows-known-failures.ts "$env:RUNNER_TEMP/windows-ts/broker" packages/broker/windows-known-failures.json --label broker
 
   broker-conformance:
     name: Broker conformance
