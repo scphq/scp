@@ -5,7 +5,9 @@ import { join, resolve } from "node:path"
 import { connectBroker, type RelayClient, relayDir } from "@scp-dev/broker"
 import { CLI_NAME, type Envelope } from "@scp-dev/core"
 import { CODEX_THREAD, codexSubcommand, type PsCommTable, readPsTable } from "./identity"
+import { defaultProgram } from "./path-lookup"
 import { note } from "./term"
+import { shimArgv } from "./win-shim"
 
 type Env = Record<string, string | undefined>
 export type Run = (bin: string, args: string[]) => Promise<{ code: number | null; stdout: string; stderr: string; missing?: true }>
@@ -191,7 +193,9 @@ export async function codexWakeCommand(
       if (!hold || !messages.some((message) => message.seq !== undefined)) break
       for (const batch of batches(messages, framed)) {
         await client.request("whoami", {})
-        const result = await run(env.SCP_CODEX_BIN || "codex", ["queue", `--thread=${thread}`, `--message=${framed(batch)}`])
+        const bin = env.SCP_CODEX_BIN || defaultProgram("codex", env, deps.platform)
+        const command = bin && shimArgv([bin, "queue", `--thread=${thread}`, `--message=${framed(batch)}`], env, deps.platform)
+        const result = command && "argv" in command ? await run(command.argv[0]!, command.argv.slice(1)) : { code: null, missing: true, stderr: "" }
         if (result.code !== 0) {
           if (/no rollout found/i.test(result.stderr)) {
             out(`${NO_ROLLOUT}\n`)

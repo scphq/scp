@@ -10,57 +10,56 @@ function readShim(file: string): string | undefined {
   try {
     const buffer = Buffer.alloc(4096)
     const size = readSync(fd, buffer, 0, buffer.length, 0)
-    if (size < buffer.length) return buffer.toString("utf8", 0, size)
+    if (size < buffer.length) return buffer.toString("latin1", 0, size)
   } finally {
     closeSync(fd)
   }
 }
 
-const TARGET = /"%(?:~dp0|dp0%)\\([^"]+?)"\s+%[*]/
+const TARGET = /"%(?:~dp0|dp0%)\\([^"\r\n]+?)"[ \t]+%[*]/
 const HEADER = "echo off\ngoto start\n:find_dp0\nset dp0=%~dp0\nexit /b\n:start\nsetlocal\ncall :find_dp0\n"
 const PATHEXT = "set pathext=%pathext:;.js;=;%"
 const NPM = [
+  "",
   'if exist "%dp0%\\node.exe" (',
   'set "_prog=%dp0%\\node.exe"',
   ") else (",
   'set "_prog=node"',
   PATHEXT,
   ")",
+  "",
   'endlocal & goto #_undefined_# 2>nul || title %comspec% & "%_prog%" <target>',
+  "",
 ].join("\n")
-const PNPM = ['if exist "%~dp0\\node.exe" (', '"%~dp0\\node.exe" <target>', ") else (", PATHEXT, "node <target>", ")"].join("\n")
+const PNPM = ['if exist "%~dp0\\node.exe" (', '"%~dp0\\node.exe" <target>', ") else (", PATHEXT, "node <target>", ")", ""].join("\n")
 const PNPM_NO_PATHEXT = PNPM.replace(`${PATHEXT}\n`, "")
 
-/** Match both branches so interpreter flags, environment settings and different fallback targets cannot be lost. */
+/** both branches must agree on the interpreter, target and arguments */
 function parseShim(text: string): { target: string; node: boolean } | undefined {
-  const match = TARGET.exec(text)
+  const lines = text.replaceAll("\r\n", "\n")
+  if (/[^\t\n\x20-\x7e]|[ \t]$|<target>/im.test(lines)) return
+  const match = TARGET.exec(lines)
   const target = match?.[1]
-  if (!match || !target || /[\r\n]/.test(match[0]) || /[%:]/.test(target) || /^[\\/]/.test(target) || /<target>/i.test(text)) return
-  const body = text
+  if (!match || !target || /[%:!^]/.test(target) || /^[\\/]/.test(target)) return
+  const body = lines
     .replaceAll(match[0], "<target>")
     .toLowerCase()
-    .split(/\r?\n/)
-    .map((line) =>
-      line
-        .trim()
-        .replace(/^@/, "")
-        .replace(/[ \t]+/g, " "),
-    )
-    .filter(Boolean)
-    .join("\n")
+    .replace(/^[ \t]*@?(?=.)/gm, "")
+    .replace(/[ \t]+<target>/g, " <target>")
   const npm = match[0].startsWith('"%dp0%')
   if (npm && !body.startsWith(HEADER)) return
   const command = npm ? body.slice(HEADER.length) : body.replace(/^setlocal\n/, "")
-  if (command === "<target>" && /\.exe$/i.test(target)) return { target, node: false }
+  if (command === "<target>\n" && /\.exe$/i.test(target)) return { target, node: false }
+  if (!match[0].endsWith('" %*')) return
   if (npm ? command === NPM : command === PNPM || command === PNPM_NO_PATHEXT) return { target, node: true }
 }
 
-/** Resolve supported Windows batch shims to an executable and literal arguments. */
+/** the executable and literal arguments behind a supported Windows shim */
 export function shimArgv(
   argv: string[],
   env: Env,
   platform = process.platform,
-  which: (name: string) => string | undefined = (name) => whichOnPath(name, env, platform),
+  which: (name: string) => string | undefined = (name) => whichOnPath(name, env, platform, ".JS"),
 ): { argv: string[] } | { problem: string } {
   const bin = argv[0]
   if (platform !== "win32" || !bin || !/\.(cmd|bat)$/i.test(bin)) return { argv }
@@ -70,7 +69,7 @@ export function shimArgv(
     const text = readShim(bin)
     const shim = text && parseShim(text)
     if (!shim) return { problem }
-    const dir = dirname(bin)
+    const dir = resolve(dirname(bin))
     const target = resolve(dir, ...shim.target.split("\\"))
     if (!executable(target, platform)) return { problem }
     if (!shim.node) return { argv: [target, ...argv.slice(1)] }

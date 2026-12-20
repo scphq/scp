@@ -181,7 +181,7 @@ jobs:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
       - name: CLI path tests on Windows
-        run: bun test packages/cli/src/setup-path.test.ts packages/cli/src/win-shim.test.ts
+        run: bun test ./packages/cli/src/setup-path.test.ts ./packages/cli/src/win-shim.test.ts
 
   windows-ts:
     name: Windows TypeScript suites

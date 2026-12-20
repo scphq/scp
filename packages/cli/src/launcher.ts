@@ -57,7 +57,10 @@ function nodeFor(line: string, bin: string, target: string, which: (name: string
   return which("node")
 }
 
-/** The argv prefix a GUI app can run without the login shell's PATH, including the interpreter for node scripts and npm shims. */
+/**
+ * the argv prefix a GUI app can run without the login shell's PATH, including the interpreter for node scripts and npm shims
+ * a native build or a Volta shim runs as `bin` itself
+ */
 export function launcher(bin: string, env: Env, which: (name: string) => string | undefined, platform = process.platform): Launcher {
   if (platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
     const command = shimArgv([bin], env, platform, which)

@@ -1279,7 +1279,13 @@ export function durableCheck(values: Values, command: string[], cwd: string, idl
       "--durable resumes a headless session: codex exec (not --ephemeral), agy -p, grok -p or kimi -p with its prompt in the command, or muse exec with a session log",
     )
   }
-  const problem = refProblem(durableRef(harness, "0".repeat(64), resolve(cwd), base, SPAWN_IDLE_S, `local/${"x".repeat(63)}`, process.env))
+  let problem: string | undefined
+  try {
+    problem = refProblem(durableRef(harness, "0".repeat(64), resolve(cwd), base, SPAWN_IDLE_S, `local/${"x".repeat(63)}`, process.env))
+  } catch (error) {
+    if (!(error instanceof RelayUsage)) throw error
+    problem = error.message
+  }
   if (problem) throw new RelayUsage(`--durable cannot keep this worker: ${problem}`)
 }
 

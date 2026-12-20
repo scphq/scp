@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 import { CLI_NAME } from "@scp-dev/core"
 import { launcher } from "./launcher"
 import { whichOnPath } from "./path-lookup"
@@ -73,7 +73,26 @@ test("launcher uses its node lookup when a shim has no sibling node", () => {
   expect(launcher(bin, {}, which, "win32")).toEqual({ argv: [program, target], node: program })
 })
 
-test("@zkochan/cmd-shim uses node from PATH when there is no sibling", () => {
+test("a relative shim path resolves both the sibling node and script to absolute paths", () => {
+  writeFileSync(bin, npm)
+  writeFileSync(node, "")
+  writeFileSync(target, "")
+  expect(shimArgv([relative(process.cwd(), bin)], {}, "win32")).toEqual({ argv: [node, target] })
+})
+
+test("the shim skips .JS when looking up node on PATH", () => {
+  writeFileSync(bin, npm)
+  writeFileSync(target, "")
+  const dir = join(root, "tools")
+  mkdirSync(dir)
+  const program = join(dir, "node.EXE")
+  writeFileSync(join(dir, "node.Js"), "")
+  writeFileSync(program, "")
+  const env = { Path: dir, PathExt: ".COM;.Js;.EXE" }
+  expect(shimArgv([bin], env, "win32")).toEqual({ argv: [program, target] })
+})
+
+test("pnpm's cmd-shim uses node from PATH when there is no sibling", () => {
   const shims = join(root, "node_modules", ".bin")
   mkdirSync(shims)
   const cmd = join(shims, "fixture.CMD")
@@ -118,6 +137,14 @@ test("a hand-written batch file is refused", () => {
   expect(shimArgv([bat], {}, "win32")).toEqual({ problem: problem(bat) })
 })
 
+test("refuses a valid npm shim with a .bat extension", () => {
+  const bat = join(root, "fixture.bat")
+  writeFileSync(bat, npm)
+  writeFileSync(node, "")
+  writeFileSync(target, "")
+  expect(shimArgv([bat], {}, "win32")).toEqual({ problem: problem(bat) })
+})
+
 test("non-Windows arguments and Windows executables pass through unchanged", () => {
   const argv = [bin, "--flag"]
   expect(shimArgv(argv, {}, "darwin")).toEqual({ argv })
@@ -126,6 +153,21 @@ test("non-Windows arguments and Windows executables pass through unchanged", () 
 })
 
 const unsupported = {
+  "% in the target": npm.replace(script, `%VAR%\\..\\${script}`),
+  ": in the target": npm.replace(script, `dir:stream\\..\\${script}`),
+  "a leading slash in the target": npm.replace(script, `/${script}`),
+  "a leading backslash in the target": npm.replace(script, `\\${script}`),
+  "a literal <target> in the file": pnpm.replace(`"%~dp0\\${script}" %*`, "<target>"),
+  "! in the target": npm.replace(script, `!VAR!\\..\\${script}`),
+  "^ in the target": npm.replace(script, `dir^name\\..\\${script}`),
+  "a NBSP-only line": npm.replace("\r\n\r\n", "\r\n\u00a0\r\n"),
+  "trailing NBSP after %*": npm.replace("%*", "%*\u00a0"),
+  "a trailing space on SET dp0": npm.replace("SET dp0=%~dp0", "SET dp0=%~dp0 "),
+  "a vertical tab before %*": npm.replace(" %*", "\v%*"),
+  "a trailing tab on SET dp0": npm.replace("SET dp0=%~dp0", "SET dp0=%~dp0\t"),
+  "an extra blank line in the header": npm.replace("GOTO start", "\r\nGOTO start"),
+  "extra spaces in SET dp0": npm.replace("SET dp0", "SET  dp0"),
+  "extra spaces after the script": npm.replace(" %*", "  %*"),
   "an npm node shim without the dp0 header": npm.slice(head.join("\r\n").length),
   "an npm native shim without the dp0 header": native.slice(head.join("\r\n").length),
   "the npm title prefix on the IF EXIST line": npm.replace(title, "").replace("IF EXIST", `${title}IF EXIST`),
