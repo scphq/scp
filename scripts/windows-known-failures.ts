@@ -1,12 +1,13 @@
 // ID: <file> > <classname> > <name> from Bun's testcase, or <file> > <name> for an empty classname.
 // Use package-relative paths with "/" and the decoded classname as emitted (innermost describe first).
-// If file is absent, use the outer testsuite name. Only cause "timeout" uses the file path alone.
+// If file is absent, use the outer testsuite name. File paths alone identify timeouts or nonzero exits without JUnit.
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 
-const causes = ["local transport", "POSIX shell", "signals and process groups", "paths and modes", "timeout"];
-type Known = { groups: { cause: string; reason: string; tests: string[] }[] };
+const causes = ["local transport", "POSIX shell", "signals and process groups", "paths and modes", "timeout", "unattributed"];
+type Group = { reason: string; tests: string[] };
+type Known = { groups: (Group & { cause: string })[]; unstable?: Group[] };
 type Failure = string | { "@message"?: string; "#text"?: string };
 type Test = {
   "@file"?: string;
@@ -20,19 +21,25 @@ type Suite = { "@name"?: string; testsuite?: Suite | Suite[]; testcase?: Test | 
 
 function knownFailures(known: Known) {
   if (!Array.isArray(known?.groups)) throw new Error("expected a groups array");
+  if (known.unstable !== undefined && !Array.isArray(known.unstable)) throw new Error("expected an unstable array");
   const entries = new Map<string, string>();
-  for (const { cause, reason, tests } of known.groups) {
-    if (!causes.includes(cause)) throw new Error(`unknown cause: ${cause}`);
+  const unstable = new Set<string>();
+  function add(cause: string, { reason, tests }: Group) {
     if (typeof reason !== "string" || !reason.trim() || !Array.isArray(tests)) throw new Error(`expected a reason and tests for ${cause}`);
     for (const id of tests) {
       if (typeof id !== "string" || !id.trim()) throw new Error(`invalid test ID for ${cause}`);
-      const fileOnly = !id.includes(" > ");
-      if (fileOnly !== (cause === "timeout")) throw new Error(`invalid test ID for ${cause}: ${id}`);
-      if (entries.has(id)) throw new Error(`duplicate entry: ${id}`);
-      entries.set(id, cause);
+      if (cause === "timeout" && id.includes(" > ")) throw new Error(`invalid test ID for ${cause}: ${id}`);
+      if (entries.has(id) || unstable.has(id)) throw new Error(`duplicate entry: ${id}`);
+      if (cause === "unstable") unstable.add(id);
+      else entries.set(id, cause);
     }
   }
-  return entries;
+  for (const group of known.groups) {
+    if (!causes.includes(group.cause)) throw new Error(`unknown cause: ${group.cause}`);
+    add(group.cause, group);
+  }
+  for (const group of known.unstable ?? []) add("unstable", group);
+  return { entries, unstable };
 }
 
 function* cases(suite: Suite, file = suite["@name"]): Generator<{ id: string; test: Test }> {
@@ -60,7 +67,7 @@ export function checkFailures(xml: string, known: Known, exitCode?: string) {
   return checkReports([{ file: "", xml, exitCode }], known);
 }
 
-type Report = { file: string; xml: string; exitCode: string | undefined };
+type Report = { file: string; xml: string | undefined; exitCode: string | undefined };
 
 export function checkDirectory(dir: string, known: Known) {
   const files: string[] = JSON.parse(readFileSync(join(dir, "files.json"), "utf8"));
@@ -68,14 +75,14 @@ export function checkDirectory(dir: string, known: Known) {
   const reports = files.map((file) => {
     const path = join(dir, file);
     const exitCode = existsSync(`${path}.status`) ? readFileSync(`${path}.status`, "utf8") : "";
-    const xml = existsSync(`${path}.xml`) ? readFileSync(`${path}.xml`, "utf8") : "";
+    const xml = existsSync(`${path}.xml`) ? readFileSync(`${path}.xml`, "utf8") : undefined;
     return { file, xml, exitCode };
   });
   return checkReports(reports, known);
 }
 
 function checkReports(reports: Report[], known: Known) {
-  const entries = knownFailures(known);
+  const { entries, unstable } = knownFailures(known);
   const counts = new Map(causes.map((cause) => [cause, 0]));
   const failed = new Set<string>();
   const stale = new Set<string>();
@@ -85,15 +92,22 @@ function checkReports(reports: Report[], known: Known) {
   for (const { file, xml, exitCode } of reports) {
     const prefix = file ? `${file}: ` : "";
     const timedOut = file !== "" && exitCode === "timeout";
-    if (timedOut) {
-      failed.add(file);
-      if (entries.has(file)) counts.set("timeout", counts.get("timeout")! + 1);
-      else errors.push(`new timeout: ${file}`);
+    const loadError = xml === undefined && /^-?[1-9]\d*$/.test(exitCode ?? "");
+    if (timedOut || loadError) {
+      const cause = entries.get(file);
+      if (unstable.has(file)) {
+        failed.add(file);
+      } else if (cause && (cause === "timeout") === timedOut) {
+        failed.add(file);
+        counts.set(cause, counts.get(cause)! + 1);
+      } else {
+        errors.push(`new ${timedOut ? "timeout" : "load error"}: ${file}`);
+      }
       if (!xml) continue;
     }
     let tests: { id: string; test: Test }[] = [];
     try {
-      if (!xml.trim()) throw new Error("missing or empty JUnit report");
+      if (!xml?.trim()) throw new Error("missing or empty JUnit report");
       tests = Array.from(parseReport(xml));
       if (!tests.length) throw new Error("zero test cases in JUnit report");
     } catch (error) {
@@ -108,7 +122,7 @@ function checkReports(reports: Report[], known: Known) {
         hasFailure = true;
         failed.add(id);
         if (cause) counts.set(cause, counts.get(cause)! + 1);
-        else errors.push(`new failure: ${id}: ${firstLine(problem)}`);
+        else if (!unstable.has(id)) errors.push(`new failure: ${id}: ${firstLine(problem)}`);
       } else {
         if ("skipped" in test) skipped++;
         if (cause) stale.add(id);
@@ -122,7 +136,12 @@ function checkReports(reports: Report[], known: Known) {
   if (total === skipped) errors.push("no tests executed");
   for (const id of entries.keys()) if (!failed.has(id)) stale.add(id);
   for (const id of stale) errors.push(`stale entry: ${id}, remove it from the file`);
-  const summary = [`${total} cases, ${skipped} skipped`, ...Array.from(counts, ([cause, count]) => `${cause}: ${count}`)].join(", ");
+  const unstableFailed = Array.from(unstable).filter((id) => failed.has(id)).length;
+  const summary = [
+    `${total} cases, ${skipped} skipped`,
+    ...Array.from(counts, ([cause, count]) => `${cause}: ${count}`),
+    `unstable: ${unstableFailed} of ${unstable.size} failed`,
+  ].join(", ");
   if (errors.length) throw new Error([summary, ...errors].join("\n"));
   return summary;
 }
