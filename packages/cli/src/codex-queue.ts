@@ -195,7 +195,11 @@ export async function codexWakeCommand(
         await client.request("whoami", {})
         const bin = env.SCP_CODEX_BIN || defaultProgram("codex", env, deps.platform)
         const command = bin && shimArgv([bin, "queue", `--thread=${thread}`, `--message=${framed(batch)}`], env, deps.platform)
-        const result = command && "argv" in command ? await run(command.argv[0]!, command.argv.slice(1)) : { code: null, missing: true, stderr: "" }
+        if (command && "problem" in command) {
+          note(`${CLI_NAME} codex-wake: codex queue failed: ${command.problem}`)
+          return 1
+        }
+        const result = command ? await run(command.argv[0]!, command.argv.slice(1)) : { code: null, missing: true, stderr: "" }
         if (result.code !== 0) {
           if (/no rollout found/i.test(result.stderr)) {
             out(`${NO_ROLLOUT}\n`)

@@ -25,6 +25,7 @@ const npm = [
   "",
 ].join("\r\n")
 const pnpm = [
+  "@SETLOCAL",
   '@IF EXIST "%~dp0\\node.exe" (',
   `  "%~dp0\\node.exe"  "%~dp0\\${script}" %*`,
   ") ELSE (",
@@ -105,6 +106,13 @@ test("pnpm's cmd-shim uses node from PATH when there is no sibling", () => {
   expect(shimArgv([cmd, "--version"], { PATH: dir }, "win32")).toEqual({ argv: [program, target, "--version"] })
 })
 
+test("accepts a pnpm shim without SETLOCAL", () => {
+  writeFileSync(bin, pnpm.replace("@SETLOCAL\r\n", ""))
+  writeFileSync(node, "")
+  writeFileSync(target, "")
+  expect(shimArgv([bin], {}, "win32")).toEqual({ argv: [node, target] })
+})
+
 test("an npm native shim runs its exe directly", () => {
   writeFileSync(bin, native)
   const exe = join(root, "node_modules", "fixture", "tool.exe")
@@ -153,6 +161,17 @@ test("non-Windows arguments and Windows executables pass through unchanged", () 
 })
 
 const unsupported = {
+  "a pnpm shim that sets NODE_PATH": pnpm.replace(
+    "@SETLOCAL",
+    [
+      "@SETLOCAL",
+      "@IF NOT DEFINED NODE_PATH (",
+      '  @SET "NODE_PATH=C:\\x\\node_modules"',
+      ") ELSE (",
+      '  @SET "NODE_PATH=C:\\x\\node_modules;%NODE_PATH%"',
+      ")",
+    ].join("\r\n"),
+  ),
   "% in the target": npm.replace(script, `%VAR%\\..\\${script}`),
   ": in the target": npm.replace(script, `dir:stream\\..\\${script}`),
   "a leading slash in the target": npm.replace(script, `/${script}`),
