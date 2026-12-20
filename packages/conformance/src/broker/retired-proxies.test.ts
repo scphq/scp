@@ -124,9 +124,11 @@ brokerSuite("broker retired proxies", (start) => {
         return locals(db);
       });
       expect(original).toHaveLength(2);
-      const sweep = async (expected: string[], check?: (db: Database) => void) => {
+      const sweep = async () => {
         await broker.target.start();
         await broker.human();
+      };
+      const checkRows = async (expected: string[], check?: (db: Database) => void) => {
         await stopped(broker, (db) => {
           expect(locals(db)).toEqual(original);
           const ids = db.query<{ id: string }, []>(
@@ -136,7 +138,12 @@ brokerSuite("broker retired proxies", (start) => {
           check?.(db);
         });
       };
-      await sweep(["pending", "sent"], (db) => {
+      await sweep();
+      const recipient = await broker.agent("receiver", "test");
+      expect(await recipient.request("inbox", { after: 0 })).toMatchObject({
+        messages: [{ id: sent.id, from: { endpoint: "sent", address: "local/_gone_sent" } }],
+      });
+      await checkRows(["pending", "sent"], (db) => {
         expect(db.query("SELECT endpoint, seq, acked_at FROM deliveries WHERE message_id = ?").all(pending.id)).toEqual([
           { endpoint: "pending", seq: pending.deliveries[0]!.seq, acked_at: null },
         ]);
@@ -144,11 +151,15 @@ brokerSuite("broker retired proxies", (start) => {
         db.query("UPDATE deliveries SET expires_at = ? WHERE message_id IN (?, ?)").run(now, pending.id, sent.id);
         db.query("UPDATE messages SET expires_at = ? WHERE id = ?").run(now, sent.id);
       });
-      await sweep(bound ? ["sent"] : [], (db) => {
+      await sweep();
+      await checkRows(bound ? ["sent"] : [], (db) => {
         expect(db.query("SELECT from_ep FROM messages WHERE id = ?").get(sent.id)).toEqual({ from_ep: "sent" });
         db.query("UPDATE messages SET expires_at = 1 WHERE id = ?").run(sent.id);
       });
-      if (bound) await sweep([]);
+      if (bound) {
+        await sweep();
+        await checkRows([]);
+      }
     });
   }
 });
