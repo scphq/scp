@@ -173,15 +173,6 @@ jobs:
           workspaces: crates
       - working-directory: crates
         run: cargo build --locked --bin scp-relay
-      - uses: actions/setup-node@v7.0.0
-        with:
-          node-version: "24"
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: package.json
-      - run: bun install --frozen-lockfile
-      - name: CLI path tests on Windows
-        run: bun test ./packages/cli/src/setup-path.test.ts ./packages/cli/src/win-shim.test.ts
 
   windows-ts:
     name: Windows TypeScript suites
