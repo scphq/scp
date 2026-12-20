@@ -851,7 +851,7 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (full) {
       core.dropMachine(machine)
       for (const name of new Set(core.remoteViews().map((view) => view.machine)))
-        if (name !== account && !byMachine.has(name) && !follow.has(name)) core.dropMachine(name)
+        if (!name.startsWith("@") && name !== account && !byMachine.has(name) && !follow.has(name)) core.dropMachine(name)
     }
     for (const [name, list] of byMachine) {
       try {

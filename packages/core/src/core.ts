@@ -603,6 +603,8 @@ export interface CoreOptions {
   endpointRetireS?: number
   /** overrides LIMITS.endpointRetireMax; `Infinity` retires every eligible row in one sweep */
   endpointRetireMax?: number
+  /** @internal broker only, include retired human and system proxies in both sweeps */
+  retireProxies?: boolean
   /** overrides LIMITS.historicAfterS; `Infinity` makes no agent historic */
   historicAfterS?: number
 }
@@ -942,8 +944,7 @@ export class RelayCore {
   private readonly hostMachine: string | null
   private readonly namedMachine: string | null
   private readonly hostname: string | null
-  /** endpoint retention: the offline age and the rows one sweep retires */
-  private readonly retention: { afterS: number; max: number }
+  private readonly retention: { afterS: number; max: number; proxies: boolean }
   /** the idle time after which an agent is historic */
   protected readonly historicAfterS: number
   private policy: Policy | null = null
@@ -1013,7 +1014,11 @@ export class RelayCore {
     this.hostMachine = options.machine ?? options.hostname ?? null
     this.namedMachine = options.machine ?? null
     this.hostname = options.hostname ?? null
-    this.retention = { afterS: options.endpointRetireS ?? LIMITS.endpointRetireS, max: options.endpointRetireMax ?? LIMITS.endpointRetireMax }
+    this.retention = {
+      afterS: options.endpointRetireS ?? LIMITS.endpointRetireS,
+      max: options.endpointRetireMax ?? LIMITS.endpointRetireMax,
+      proxies: options.retireProxies === true,
+    }
     this.historicAfterS = options.historicAfterS ?? LIMITS.historicAfterS
   }
 
@@ -6602,7 +6607,7 @@ export class RelayCore {
     this.objectives.sweepChats()
     const unreferenced = this.sql
       .all<{ id: string }>(
-        `SELECT id FROM endpoints WHERE kind = 'agent' AND connections = 0 AND COALESCE(last_seen, created_at) <= ? AND (hibernate IS NULL OR revive IS NULL)
+        `SELECT id FROM endpoints WHERE ${this.retentionKinds()} AND connections = 0 AND COALESCE(last_seen, created_at) <= ? AND (hibernate IS NULL OR revive IS NULL)
          AND id NOT IN (SELECT endpoint FROM deliveries) AND id NOT IN (SELECT from_ep FROM messages) AND id NOT IN (SELECT parent_ep FROM endpoints WHERE parent_ep IS NOT NULL)
          AND id NOT IN (SELECT spawner FROM spawn_via) AND NOT (${this.purgeKeeps()})`,
         now - LIMITS.handleBoundS * 1000,
@@ -6678,11 +6683,12 @@ export class RelayCore {
     }
   }
 
-  /**
-   * deletes, leaves first and at most `retire.max` a sweep, the local agent rows offline past `retire.afterS` that nothing references: a
-   * child (a subagent's or a worker's endpoint) never named or linked, or a `_gone_` row. Its deliveries, memberships, peek turns, activity
-   * and idempotency keys go with it; its audit rows stay. The number deleted
-   */
+  private retentionKinds(): string {
+    if (!this.retention.proxies || !this.hasRemote) return "kind = 'agent'"
+    return `(kind = 'agent' OR (kind IN ('human', 'system') AND remote IS NULL AND substr(handle, 1, ${GONE_PREFIX.length}) = '${GONE_PREFIX}'))`
+  }
+
+  /** deletes unreferenced children never named or linked and retired rows, leaves first, up to the retention cap. Audit rows stay. */
   private retireEndpoints(now: number): number {
     const { afterS, max } = this.retention
     if (afterS === Infinity || !(max > 0)) return 0
@@ -6694,7 +6700,7 @@ export class RelayCore {
     for (let pass = 0; pass < 8 && retired < max; pass++) {
       const ids: string[] = []
       for (const row of this.sql.all<EndpointRow>(
-        `SELECT * FROM endpoints WHERE kind = 'agent' AND connections = 0
+        `SELECT * FROM endpoints WHERE ${this.retentionKinds()} AND connections = 0
          AND ((parent_ep IS NOT NULL AND named IS NULL AND linked IS NULL) OR substr(handle, 1, ${GONE_PREFIX.length}) = '${GONE_PREFIX}')
          AND COALESCE(last_seen, created_at) <= ? AND COALESCE(hook_seen, 0) <= ? AND COALESCE(hook_ended, 0) <= ?
          AND hibernate IS NULL AND wake IS NULL AND wakers = 0 AND wake_ticket IS NULL AND hold_ref IS NULL
