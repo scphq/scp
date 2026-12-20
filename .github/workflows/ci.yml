@@ -174,6 +174,74 @@ jobs:
       - working-directory: crates
         run: cargo build --locked --bin scp-relay
 
+  windows-ts:
+    name: Windows TypeScript suites
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "24"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build packages
+        run: bun run build:packages
+
+      - name: Test the CLI
+        id: cli
+        working-directory: packages/cli
+        continue-on-error: true
+        run: |
+          bun test --reporter=junit --reporter-outfile="$env:RUNNER_TEMP/cli.xml" > "$env:RUNNER_TEMP/cli.log" 2>&1
+          "code=$LASTEXITCODE" >> $env:GITHUB_OUTPUT
+
+      - name: Test the broker
+        id: broker
+        working-directory: packages/broker
+        continue-on-error: true
+        run: |
+          bun test --reporter=junit --reporter-outfile="$env:RUNNER_TEMP/broker.xml" > "$env:RUNNER_TEMP/broker.log" 2>&1
+          "code=$LASTEXITCODE" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-ts
+          path: |
+            ${{ runner.temp }}/cli.xml
+            ${{ runner.temp }}/cli.log
+            ${{ runner.temp }}/broker.xml
+            ${{ runner.temp }}/broker.log
+          if-no-files-found: error
+
+      - uses: dtolnay/rust-toolchain@5059963b1731bf1580991b5f3b1eecfb5da406c0 # 1.98.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates
+      - name: Check Windows crates
+        working-directory: crates
+        run: cargo check --locked --all-targets --all-features -p scp-relay-server -p scp-dev-core -p scp-objectives -p scp-relay-store
+
+      - name: Check CLI failures
+        if: always()
+        run: >-
+          bun scripts/windows-known-failures.ts "$env:RUNNER_TEMP/cli.xml" packages/cli/windows-known-failures.json
+          --label cli --exit-code "${{ steps.cli.outputs.code }}"
+
+      - name: Check broker failures
+        if: always()
+        run: >-
+          bun scripts/windows-known-failures.ts "$env:RUNNER_TEMP/broker.xml" packages/broker/windows-known-failures.json
+          --label broker --exit-code "${{ steps.broker.outputs.code }}"
+
   broker-conformance:
     name: Broker conformance
     runs-on: ubuntu-latest
