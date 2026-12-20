@@ -167,7 +167,7 @@ function addArgs(args: string[]): { env: Record<string, string>; command: string
 
 /** stands in for the harness CLIs: edits the fixture files the way each one does (agy resets the file mode, grok and codex rewrite the whole entry) */
 function fakeRun(f: Fixture, options: { relayHelp?: (bin: string) => string; fail?: string } = {}) {
-  return (argv: string[], cwd?: string): RunResult => {
+  const run = (argv: string[], cwd?: string): Omit<RunResult, "timedOut"> => {
     f.calls.push(argv)
     f.cwds.push(cwd)
     const [cli, ...args] = argv
@@ -299,6 +299,7 @@ function fakeRun(f: Fixture, options: { relayHelp?: (bin: string) => string; fai
     }
     return { code: 127, output: `unexpected ${argv.join(" ")}\n` }
   }
+  return (argv: string[], cwd?: string): RunResult => ({ ...run(argv, cwd), timedOut: false })
 }
 
 function setup(f: Fixture, options: SetupOptions = {}, run = fakeRun(f), which = (name: string) => whichOnPath(name, f.env), env = f.env) {
@@ -2033,8 +2034,52 @@ describe("relay setup symlinks", () => {
 
 describe("relay setup verify", () => {
   const f = fixture()
-  const reply = (code: number, output: string) => () => ({ code, output })
+  const reply = (code: number, output: string, timedOut = false) => () => ({ code, output, timedOut })
   const expected = (harness: "codex" | "grok" | "agy" | "claude" | "opencode") => ["swarm", "mcp", "--harness", harness]
+
+  test("a listing timeout checks the requested entry on disk, including Claude's user config", () => {
+    const g = fixture()
+    const timeout = reply(124, "late", true)
+    const check = () => verifyMount("opencode", "opencode", g.env, timeout, expected("opencode"))
+    const prefix = "failed: opencode mcp list did not answer within 60 s, so setup could not confirm the entry; scp is"
+    const missing = { ok: false, line: `${prefix} not in ~/.config/opencode/opencode.json` }
+    expect(check()).toEqual(missing)
+    lived(g)
+    expect(check()).toEqual({ ok: false, line: `${prefix} written in ~/.config/opencode/opencode.json, check it later with: opencode mcp list` })
+    expect(verifyMount("claude", "claude", g.env, timeout, expected("claude"))).toEqual({
+      ok: false,
+      line: "failed: claude mcp get scp did not answer within 60 s, so setup could not confirm the entry; scp is written in ~/.claude.json, check it later with: claude mcp get scp",
+    })
+    writeFileSync(g.files.opencode, '{"mcp":{"scp":{"command":["other"]}}}')
+    expect(check()).toEqual(missing)
+    writeFileSync(g.files.opencode, "{")
+    expect(check()).toEqual(missing)
+  })
+
+  test("exit 124, undo and a listing printed before timeout keep their results", () => {
+    const check = (run: ReturnType<typeof reply>) => verifyMount("codex", "codex", f.env, run, expected("codex"))
+    expect(check(reply(124, "late"))).toEqual({ ok: false, line: "failed: codex mcp list does not list scp (exit 124: late)" })
+    expect(verifyMount("codex", "codex", f.env, reply(124, "late", true))).toEqual({ ok: false, line: "unknown: codex mcp list exited 124: late" })
+    expect(check(reply(124, "scp swarm mcp --harness codex\n", true))).toEqual({
+      ok: true,
+      line: "configured (codex mcp list lists it; codex does not start servers to check them)",
+    })
+  })
+
+  test("a sleeping OpenCode listing fails setup after the mount is written", () => {
+    const g = fixture()
+    put(g.swarm, "#!/bin/sh\necho swarm mcp\n", 0o755)
+    put(join(g.home, "bin/opencode"), "#!/bin/sh\nexec /bin/sleep 30\n", 0o755)
+    const lines: string[] = []
+    const code = relaySetup(
+      { write: true, harness: "opencode", hooks: false },
+      { env: { ...g.env, SCP_NATIVE: "0" }, cwd: g.home, out: (line) => lines.push(line), verifyTimeoutMs: 500 },
+    )
+    expect(code).toBe(1)
+    expect(lines).toContain(
+      "  opencode: failed: opencode mcp list did not answer within 60 s, so setup could not confirm the entry; scp is written in ~/.config/opencode/opencode.json, check it later with: opencode mcp list",
+    )
+  })
 
   test("Claude and OpenCode count only a connected server running the mounted command; captured real outputs", () => {
     const connected = `${SERVER}:\n  Scope: User config (available in all your projects)\n  Status: ✔ Connected\n  Type: stdio\n  Command: swarm\n  Args: mcp --harness claude\n`
@@ -2174,7 +2219,7 @@ describe("relay setup failures and leftovers", () => {
     const fake = fakeRun(f)
     let adds = 0
     const run = (argv: string[], cwd?: string) =>
-      basename(argv[0]!) === "claude" && argv[2] === "add-json" && adds++ === 0 ? { code: 1, output: "config is locked\n" } : fake(argv, cwd)
+      basename(argv[0]!) === "claude" && argv[2] === "add-json" && adds++ === 0 ? { code: 1, output: "config is locked\n", timedOut: false } : fake(argv, cwd)
     const { code, text } = setup(f, { write: true, harness: "claude" }, run)
     expect(code).toBe(1)
     expect(text).toContain("claude mcp: FAILED, claude mcp add-json exited 1: config is locked; the previous mount is back")
@@ -2187,7 +2232,7 @@ describe("relay setup failures and leftovers", () => {
     const run = (argv: string[], cwd?: string) => {
       if (basename(argv[0]!) === "agy" && argv[2] === "add") {
         fake(argv, cwd)
-        return { code: 2, output: "agy: crashed after writing\n" }
+        return { code: 2, output: "agy: crashed after writing\n", timedOut: false }
       }
       return fake(argv, cwd)
     }
@@ -2201,7 +2246,7 @@ describe("relay setup failures and leftovers", () => {
     const run = (argv: string[], cwd?: string) => {
       if (basename(argv[0]!) === "agy" && argv[2] === "add") {
         fake(argv, cwd)
-        return { code: 2, output: "agy: crashed after writing\n" }
+        return { code: 2, output: "agy: crashed after writing\n", timedOut: false }
       }
       return fake(argv, cwd)
     }
@@ -2219,7 +2264,7 @@ describe("relay setup failures and leftovers", () => {
     const run = (argv: string[], cwd?: string) => {
       if (basename(argv[0]!) === "muse" && argv[2] === "install") {
         fake(argv, cwd)
-        return { code: 1, output: "error: half installed\n" }
+        return { code: 1, output: "error: half installed\n", timedOut: false }
       }
       return fake(argv, cwd)
     }

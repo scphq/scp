@@ -230,7 +230,7 @@ test.skipIf(process.platform !== "win32")("win32: setup refuses a plain .bat wit
   const bat = join(root, "plain.bat")
   const file = join(root, "ran")
   writeFileSync(bat, `@echo ran > "${file}"\r\n`)
-  expect(runCommand([bat], process.env)).toEqual({ code: 127, output: problem(bat) })
+  expect(runCommand([bat], process.env)).toEqual({ code: 127, output: problem(bat), timedOut: false })
   expect(existsSync(file)).toBe(false)
 })
 

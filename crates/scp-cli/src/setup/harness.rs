@@ -24,7 +24,7 @@ pub const SERVER: &str = "scp";
 pub const HOOKED: [&str; 6] = ["claude", "codex", "opencode", "agy", "muse", "kimi"];
 /// the harnesses whose mount setup writes into their file itself, since they have no `mcp add`
 pub const FILE_MOUNTED: [&str; 3] = ["opencode", "muse", "kimi"];
-const VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const VERIFY_TIMEOUT: Duration = Duration::from_secs(60);
 /// keys of a remote server entry, dropped when a JSON entry becomes the local mount
 pub const REMOTE_KEYS: [&str; 5] = ["url", "httpUrl", "serverUrl", "headers", "oauth"];
 
@@ -348,6 +348,7 @@ pub fn shown(argv: &[String]) -> String {
 pub struct RunResult {
     pub code: i32,
     pub output: String,
+    pub timed_out: bool,
 }
 
 fn spawn_failed(error: &std::io::Error) -> &'static str {
@@ -371,10 +372,20 @@ fn drain(mut stream: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
 
 /// `spawnSync` with piped output and a time limit: the exit code, 124 after the limit, 127 when it did not start or a signal ended it
 pub fn run_command(argv: &[String], env: &Env, cwd: Option<&str>) -> RunResult {
+    run_command_with_timeout(argv, env, cwd, VERIFY_TIMEOUT)
+}
+
+pub(super) fn run_command_with_timeout(
+    argv: &[String],
+    env: &Env,
+    cwd: Option<&str>,
+    timeout: Duration,
+) -> RunResult {
     let Some((program, rest)) = argv.split_first() else {
         return RunResult {
             code: 127,
             output: String::new(),
+            timed_out: false,
         };
     };
     let mut command = Command::new(program);
@@ -394,6 +405,7 @@ pub fn run_command(argv: &[String], env: &Env, cwd: Option<&str>) -> RunResult {
             return RunResult {
                 code: 127,
                 output: format!("spawnSync {program} {}", spawn_failed(&error)),
+                timed_out: false,
             };
         }
     };
@@ -401,7 +413,7 @@ pub fn run_command(argv: &[String], env: &Env, cwd: Option<&str>) -> RunResult {
         child.stdout.take().map(drain),
         child.stderr.take().map(drain),
     ];
-    let deadline = Instant::now() + VERIFY_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut parts: [Option<Vec<u8>>; 2] = [None, None];
     let mut status = None;
     let mut timed_out = false;
@@ -442,6 +454,7 @@ pub fn run_command(argv: &[String], env: &Env, cwd: Option<&str>) -> RunResult {
     RunResult {
         code: code.unwrap_or(if timed_out { 124 } else { 127 }),
         output,
+        timed_out: timed_out && code.is_none(),
     }
 }
 

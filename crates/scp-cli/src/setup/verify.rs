@@ -2,7 +2,8 @@
 
 use super::files::agy_settings;
 use super::harness::{
-    RunResult, SERVER, entry_right, is_object, last_line, mounted_entry, strip_ansi,
+    RunResult, SERVER, VERIFY_TIMEOUT, entry_right, is_object, last_line, mounted_entry, strip_ansi,
+    tilde,
 };
 use super::plan::same_path;
 use crate::fleet::json::Json;
@@ -131,6 +132,22 @@ pub fn verify_mount(
         return (gone, line);
     };
     if !listed {
+        if result.timed_out {
+            let entry = mounted_entry(harness, &file).ok().flatten();
+            let path = tilde(&file, env);
+            let detail = if entry.is_some_and(|e| entry_right(harness, &e, mount)) {
+                format!("written in {path}, check it later with: {command}")
+            } else {
+                format!("not in {path}")
+            };
+            let seconds = VERIFY_TIMEOUT.as_secs();
+            return (
+                false,
+                format!(
+                    "failed: {command} did not answer within {seconds} s, so setup could not confirm the entry; {SERVER} is {detail}"
+                ),
+            );
+        }
         let why = if result.code != 0 {
             format!(" (exit {}: {})", result.code, last_line(&result.output))
         } else {

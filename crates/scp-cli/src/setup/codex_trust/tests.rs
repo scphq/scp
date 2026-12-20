@@ -128,7 +128,7 @@ impl Fixture {
         files
     }
 
-    fn probe(&self) -> Probe<Vec<Hook>> {
+    fn probe(&self) -> Result<Vec<Hook>, String> {
         check(
             &self.env,
             &self.file,
@@ -454,7 +454,7 @@ trusted_hash = "prompt"
 #[test]
 fn linked_home_rejects_an_inventory_split_across_both_paths() {
     let f = fixture_with_home("split", true);
-    assert_eq!(f.probe().err(), Some(MISMATCH));
+    assert_eq!(f.probe().err().as_deref(), Some(MISMATCH));
 }
 
 #[test]
@@ -470,11 +470,12 @@ fn missing_binary_bad_config_ambiguous_paths_and_foreign_hooks_never_start_codex
             0,
             &mut Report::default(),
         )
-        .err(),
+        .err()
+        .as_deref(),
         Some("codex not found")
     );
     fs::write(&f.config, "[").unwrap();
-    assert_eq!(f.probe().err(), Some("could not parse config.toml"));
+    assert_eq!(f.probe().err().as_deref(), Some("could not parse config.toml"));
     assert_eq!(f.lines(true), [UNCHECKED]);
     for bad in [
         "state = false",
@@ -484,14 +485,14 @@ fn missing_binary_bad_config_ambiguous_paths_and_foreign_hooks_never_start_codex
     ] {
         let state = bad.replace("<slot>", &format!("{}:stop:1:1", f.file));
         fs::write(&f.config, format!("[hooks]\n{state}")).unwrap();
-        assert_eq!(f.probe().err(), Some(INVALID));
+        assert_eq!(f.probe().err().as_deref(), Some(INVALID));
     }
     fs::write(
         &f.config,
         format!("[hooks.state.\"{}/./hooks.json:stop:1:1\"]", f.home),
     )
     .unwrap();
-    assert_eq!(f.probe().err(), Some(AMBIGUOUS));
+    assert_eq!(f.probe().err().as_deref(), Some(AMBIGUOUS));
     symlink(&f.home, f.path("alias")).unwrap();
     let alias = f.path("alias/hooks.json");
     assert_eq!(
@@ -504,7 +505,8 @@ fn missing_binary_bad_config_ambiguous_paths_and_foreign_hooks_never_start_codex
             0,
             &mut Report::default(),
         )
-        .err(),
+        .err()
+        .as_deref(),
         Some(AMBIGUOUS)
     );
     fs::write(&f.file, HOOKS.replace("swarm", "myswarm")).unwrap();
@@ -522,9 +524,9 @@ fn live_checks_resolve_codex_before_config_in_plain_and_linked_homes() {
     symlink(&f.home, f.path("alias")).unwrap();
     fs::remove_file(&f.bin).unwrap();
     fs::write(&f.config, "[").unwrap();
-    assert_eq!(f.probe().err(), Some("codex not found"));
+    assert_eq!(f.probe().err().as_deref(), Some("codex not found"));
     f.file = f.path("alias/hooks.json");
-    assert_eq!(f.probe().err(), Some("codex not found"));
+    assert_eq!(f.probe().err().as_deref(), Some("codex not found"));
     assert!(!exists(&f.path("calls")));
 }
 
@@ -550,7 +552,7 @@ fn rejects_rpc_errors_and_unmatched_inventories_and_removes_scratch() {
     ] {
         let f = fixture(mode);
         let before = f.snapshot();
-        assert_eq!(f.probe().err(), Some(reason), "{mode}");
+        assert_eq!(f.probe().err().as_deref(), Some(reason), "{mode}");
         f.assert_clean();
         assert_eq!(f.snapshot(), before, "{mode}");
     }
@@ -561,10 +563,63 @@ fn deadline_reaps_a_stuck_server_and_removes_scratch() {
     let f = fixture("timeout");
     let before = f.snapshot();
     let start = Instant::now();
-    assert_eq!(f.probe().err(), Some(TIMEOUT));
+    assert_eq!(
+        f.lines(false),
+        ["Cannot tell whether Codex trusts the swarm hooks (timed out after 5 s; codex app-server answered initialize but not hooks/list)."]
+    );
     assert!((Duration::from_secs(5)..Duration::from_secs(7)).contains(&start.elapsed()));
     f.assert_clean();
     assert_eq!(f.snapshot(), before);
+}
+
+fn stalled(script: &str) -> String {
+    let f = fixture("timeout");
+    executable(&f.bin, &format!("#!/bin/sh\nread -r request\n{script}\n"));
+    let deadline = Instant::now() + Duration::from_millis(500);
+    list(&mut Command::new(&f.bin), &f.root.0, deadline).unwrap_err()
+}
+
+#[test]
+fn no_reply_and_a_late_initialize_reply_both_report_initialize() {
+    let reason = "timed out after 5 s; codex app-server started but did not answer initialize";
+    assert_eq!(stalled("exec /bin/sleep 30"), reason);
+    assert_eq!(
+        stalled(r#"/bin/sleep 0.55; echo '{"id":1,"result":{}}'; exec /bin/sleep 30"#),
+        reason
+    );
+}
+
+#[test]
+fn exit_takes_precedence_while_a_descendant_holds_stdout_open() {
+    assert_eq!(
+        stalled(r"printf 'first\nboom: bad thing\n' >&2; /bin/sleep 30 & exit 3"),
+        "timed out after 5 s; codex app-server exited with code 3: boom: bad thing"
+    );
+    assert_eq!(
+        stalled(
+            r#"echo '{"id":1,"result":{}}'; read -r msg; read -r msg; printf 'discard\n%4096s' '' >&2; /bin/sleep 30 & kill -TERM $$"#
+        ),
+        "timed out after 5 s; codex app-server exited on signal SIGTERM"
+    );
+    assert_eq!(
+        stalled("/bin/sleep 30 >/dev/null & exit 3"),
+        "Codex exited before replying"
+    );
+}
+
+#[test]
+fn stderr_is_drained_cleaned_and_cut_by_code_point() {
+    let script = format!(
+        r"printf '%262144s\n\033[31m \t\377\177\302\201{}\033[0m\n \n' x >&2; /bin/sleep 30 & exit 3",
+        "🙂".repeat(201)
+    );
+    assert_eq!(
+        stalled(&script),
+        format!(
+            "timed out after 5 s; codex app-server exited with code 3: �{}...",
+            "🙂".repeat(199)
+        )
+    );
 }
 
 #[test]

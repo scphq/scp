@@ -557,7 +557,7 @@ describe("claude-version", () => {
 
   test("cacheClaudeVersion writes a conforming file", () => {
     const env = { XDG_CONFIG_HOME: scratch() }
-    cacheClaudeVersion("claude", env, () => ({ code: 0, output: "2.1.170 (Claude Code)\n" }))
+    cacheClaudeVersion("claude", env, () => ({ code: 0, output: "2.1.170 (Claude Code)\n", timedOut: false }))
     expect(conforms("claude-version", readFileSync(claudeVersionFile(env), "utf8"))).toEqual([])
   })
 })

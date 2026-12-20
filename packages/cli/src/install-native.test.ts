@@ -161,7 +161,9 @@ for (const engine of ["ts", "native"] as const) {
       const start = Date.now()
       const result = swarm(engine, dir, [...user, "--write"])
       expect(result.code, result.stderr).toBe(0)
-      expect(result.stdout).toContain("Cannot tell whether Codex trusts the swarm hooks (timed out after 5 s).")
+      expect(result.stdout).toContain(
+        "Cannot tell whether Codex trusts the swarm hooks (timed out after 5 s; codex app-server started but did not answer initialize).",
+      )
       expect(Date.now() - start).toBeLessThan(8000)
       expect(swarm(engine, dir, user).stdout).not.toContain("# Codex hook trust")
       expect(readFileSync(ran, "utf8")).toBe("codex app-server\n")

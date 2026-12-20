@@ -4,6 +4,7 @@ use super::files::{make_temp_dir, parse_toml};
 use super::harness::is_object;
 use super::hook_cmd::{HookLaunch, ours};
 use super::hooks_install::{hooks_target, launcher_prefixes};
+use crate::claude::start::signal_name;
 use crate::fleet::json::Json;
 use crate::launch::launcher;
 use crate::spawn::argv::which_on_path;
@@ -12,6 +13,7 @@ use regex::Regex;
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::identity::{private_dir, read_owned_file, relay_dir, safe_cwd};
 use scp_mcp::ps::{Env, dirname, join, resolve};
+use scp_mcp::render::js_space;
 use scp_mcp::tools::truthy;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -20,7 +22,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -33,7 +35,7 @@ const AMBIGUOUS: &str = "ambiguous hooks.json path";
 const INVALID: &str = "invalid hooks.state in config.toml";
 const MALFORMED: &str = "malformed hooks/list reply";
 const MISMATCH: &str = "hooks/list did not match hooks.json";
-const TIMEOUT: &str = "timed out after 5 s";
+const STDERR_LIMIT: usize = 4096;
 const READ_ERROR: &str = "could not read the Codex reply";
 const WRITE_ERROR: &str = "Codex closed its input";
 const MISS: &str = "invalid cache";
@@ -132,87 +134,171 @@ fn scratch_config(config: &Json, paths: &HashMap<String, String>) -> Probe<Strin
     toml::to_string(&json!({"hooks": {"state": entries}})).map_err(|_| FAILED)
 }
 
-struct Server(Child);
+fn stderr_line(tail: &[u8]) -> String {
+    let ansi = Regex::new(
+        r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b[ -/]*[0-~]",
+    )
+    .unwrap();
+    let text = String::from_utf8_lossy(tail);
+    for raw in ansi.replace_all(&text, "").rsplit('\n') {
+        let line: String = raw.chars().filter(|c| !c.is_control()).collect();
+        let line = line.trim_matches(js_space);
+        if !line.is_empty() {
+            return match line.char_indices().nth(200) {
+                Some((end, _)) => format!("{}...", &line[..end]),
+                None => line.to_owned(),
+            };
+        }
+    }
+    String::new()
+}
+
+struct Server {
+    child: Child,
+    deadline: Instant,
+    tail: Vec<u8>,
+    id: u8,
+}
 
 impl Drop for Server {
     fn drop(&mut self) {
-        drop(self.0.stdin.take());
-        // SAFETY: the launcher and server share a private group whose leader is still unreaped.
-        if unsafe { libc::kill(-(self.0.id() as i32), libc::SIGKILL) } != 0 {
-            let _ = self.0.kill();
+        // SAFETY: the launcher and server share a private process group.
+        if unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL) } != 0 {
+            let _ = self.child.kill();
         }
-        drop(self.0.stdout.take());
-        let _ = self.0.wait();
+        let _ = self.child.wait();
     }
 }
 
-fn wait_for(
-    pipe: &impl AsRawFd,
-    events: libc::c_short,
+impl Server {
+    fn timeout(&mut self) -> String {
+        let prefix = "timed out after 5 s; codex app-server";
+        if let Ok(Some(status)) = self.child.try_wait() {
+            let mut reason = match status.signal() {
+                Some(signal) => format!("{prefix} exited on signal {}", signal_name(signal)),
+                None => format!("{prefix} exited with code {}", status.code().unwrap()),
+            };
+            let line = stderr_line(&self.tail);
+            if !line.is_empty() {
+                reason.push_str(": ");
+                reason.push_str(&line);
+            }
+            reason
+        } else if self.id == 1 {
+            format!("{prefix} started but did not answer initialize")
+        } else {
+            format!("{prefix} answered initialize but not hooks/list")
+        }
+    }
+
+    fn drain_stderr(&mut self) {
+        let Some(stderr) = self.child.stderr.as_mut() else {
+            return;
+        };
+        let mut buf = [0; STDERR_LIMIT];
+        match stderr.read(&mut buf) {
+            Ok(0) => self.child.stderr = None,
+            Ok(n) => {
+                let discard = (self.tail.len() + n).saturating_sub(STDERR_LIMIT);
+                self.tail.drain(..discard);
+                self.tail.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => self.child.stderr = None,
+        }
+    }
+
+    fn wait_for(
+        &mut self,
+        pipe: &impl AsRawFd,
+        events: libc::c_short,
+        error: &str,
+    ) -> Result<(), String> {
+        let fd = |fd, events| libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        loop {
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(self.timeout());
+            }
+            let stderr = self.child.stderr.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+            let mut pipes = [fd(pipe.as_raw_fd(), events), fd(stderr, libc::POLLIN)];
+            // SAFETY: poll borrows both descriptors, ignoring the negative one after stderr EOF.
+            let ready =
+                unsafe { libc::poll(pipes.as_mut_ptr(), 2, left.as_millis().max(1) as i32) };
+            if ready < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error.into());
+            }
+            if Instant::now() >= self.deadline {
+                return Err(self.timeout());
+            }
+            if pipes[1].revents != 0 {
+                self.drain_stderr();
+            }
+            if pipes[0].revents != 0 {
+                return Ok(());
+            }
+        }
+    }
+}
+
+fn list(
+    command: &mut Command,
+    cwd: &str,
     deadline: Instant,
-    error: &'static str,
-) -> Probe<()> {
-    let mut poll = libc::pollfd {
-        fd: pipe.as_raw_fd(),
-        events,
-        revents: 0,
-    };
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(TIMEOUT);
-        }
-        // SAFETY: one live pollfd for the pipe this call owns.
-        let ready = unsafe { libc::poll(&mut poll, 1, left.as_millis().max(1) as i32) };
-        if ready > 0 {
-            return Ok(());
-        }
-        if ready < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-}
-
-fn list(command: &mut Command, cwd: &str, deadline: Instant) -> Probe<(Value, Option<String>)> {
+) -> Result<(Value, Option<String>), String> {
     let child = command
         .arg("app-server")
         .current_dir(cwd)
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| "could not start codex")?;
-    let mut server = Server(child);
-    let stdin = server.0.stdin.as_mut().ok_or(FAILED)?;
-    let stdout = server.0.stdout.as_mut().ok_or(FAILED)?;
-    let mut send = |value: Value| -> Probe<()> {
+    let mut server = Server {
+        child,
+        deadline,
+        tail: Vec::with_capacity(STDERR_LIMIT),
+        id: 1,
+    };
+    let mut stdin = server.child.stdin.take().ok_or(FAILED)?;
+    let mut stdout = server.child.stdout.take().ok_or(FAILED)?;
+    let mut send = |server: &mut Server, value: Value| -> Result<(), String> {
         // Stay within POSIX's minimum PIPE_BUF even with a long scratch path.
         for part in format!("{value}\n").as_bytes().chunks(512) {
-            wait_for(stdin, libc::POLLOUT, deadline, WRITE_ERROR)?;
+            server.wait_for(&stdin, libc::POLLOUT, WRITE_ERROR)?;
             stdin.write_all(part).map_err(|_| WRITE_ERROR)?;
         }
         Ok(())
     };
-    send(json!({"id": 1, "method": "initialize", "params": {
-        "clientInfo": {"name": CLI_NAME, "version": "1"}
-    }}))?;
+    send(
+        &mut server,
+        json!({"id": 1, "method": "initialize", "params": {
+            "clientInfo": {"name": CLI_NAME, "version": "1"}
+        }}),
+    )?;
     let mut version = None;
-    let mut id = 1;
     let mut chunk = vec![0; 65536];
     let mut buffer = Vec::new();
     let mut bytes = 0;
     loop {
-        wait_for(stdout, libc::POLLIN, deadline, READ_ERROR)?;
+        server.wait_for(&stdout, libc::POLLIN, READ_ERROR)?;
         let n = match stdout.read(&mut chunk) {
-            Ok(0) => return Err("Codex exited before replying"),
+            Ok(0) => return Err("Codex exited before replying".into()),
             Ok(n) => n,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(READ_ERROR),
+            Err(_) => return Err(READ_ERROR.into()),
         };
         bytes += n;
         if bytes > LIMIT {
-            return Err("Codex reply too large");
+            return Err("Codex reply too large".into());
         }
         for part in chunk[..n].split_inclusive(|&b| b == b'\n') {
             buffer.extend_from_slice(part);
@@ -224,20 +310,20 @@ fn list(command: &mut Command, cwd: &str, deadline: Instant) -> Probe<(Value, Op
             if reply.get("id").is_none() && reply["method"].is_string() {
                 continue;
             }
-            if reply["id"].as_f64() != Some(f64::from(id)) {
-                return Err(MALFORMED);
+            if reply["id"].as_f64() != Some(f64::from(server.id)) {
+                return Err(MALFORMED.into());
             }
             if truthy(reply.get("error")) {
-                return Err(if id == 1 {
-                    "Codex initialization failed"
+                return Err(if server.id == 1 {
+                    "Codex initialization failed".into()
                 } else {
-                    "hooks/list failed or is unsupported"
+                    "hooks/list failed or is unsupported".into()
                 });
             }
             if !reply["result"].is_object() {
-                return Err(MALFORMED);
+                return Err(MALFORMED.into());
             }
-            if id == 2 {
+            if server.id == 2 {
                 return Ok((reply["result"].take(), version));
             }
             version = reply["result"]["userAgent"]
@@ -245,9 +331,12 @@ fn list(command: &mut Command, cwd: &str, deadline: Instant) -> Probe<(Value, Op
                 .and_then(|agent| agent.split(' ').next()?.split_once('/'))
                 .filter(|(name, _)| !name.is_empty())
                 .map(|(_, version)| version.to_owned());
-            id = 2;
-            send(json!({"method": "initialized"}))?;
-            send(json!({"id": 2, "method": "hooks/list", "params": {"cwds": [cwd]}}))?;
+            server.id = 2;
+            send(&mut server, json!({"method": "initialized"}))?;
+            send(
+                &mut server,
+                json!({"id": 2, "method": "hooks/list", "params": {"cwds": [cwd]}}),
+            )?;
         }
     }
 }
@@ -546,7 +635,7 @@ fn check(
     cached: bool,
     now: i64,
     report: &mut Report,
-) -> Probe<Vec<Hook>> {
+) -> Result<Vec<Hook>, String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let config = hook_config(file);
     if config.disabled {
@@ -556,7 +645,7 @@ fn check(
     let contents = match fs::read(file) {
         Ok(contents) => contents,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err(FAILED),
+        Err(_) => return Err(FAILED.into()),
     };
     let expected = installed(&contents, prefixes)?;
     if expected.is_empty() {
@@ -573,7 +662,7 @@ fn check(
     let saved = if cached {
         let stamp = stamp.as_ref().ok_or(MISS)?;
         if !outside_codex_home(&dirname(&path), &codex_home) {
-            return Err(MISS);
+            return Err(MISS.into());
         }
         Some((read_cache(&path, now).ok_or(MISS)?, stamp))
     } else {
@@ -699,7 +788,7 @@ fn trust_lines(
     mode: Mode,
     review_shown: bool,
     report: Report,
-    result: Probe<Vec<Hook>>,
+    result: Result<Vec<Hook>, String>,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     if report.disabled {

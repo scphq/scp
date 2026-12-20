@@ -6,9 +6,9 @@ use super::cowork::cowork_setup;
 use super::desktop::{claude_desktop_setup, parse_claude_desktop_args};
 use super::files::{exists, fs_error, make_temp_dir, read_json, read_text, rewritable_text};
 use super::harness::{
-    SETUP_HARNESSES, agy_rules, agy_settings_file, detect_harnesses, detect_t3, manifest_file,
-    read_manifest, run_command, setup_mount, setup_skip, shell_words, spawn_rules, spawn_warning,
-    tilde, write_manifest,
+    SETUP_HARNESSES, VERIFY_TIMEOUT, agy_rules, agy_settings_file, detect_harnesses, detect_t3,
+    manifest_file, read_manifest, run_command, run_command_with_timeout, setup_mount, setup_skip,
+    shell_words, spawn_rules, spawn_warning, tilde, write_manifest,
 };
 use super::hook_cmd::BLOCK_STOP;
 use super::hooks_install::{desired_hooks, resolved};
@@ -30,6 +30,7 @@ use scp_mcp::identity::safe_cwd;
 use scp_mcp::ps::{Env, capture, join, resolve};
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 const HOOK_VERSION_TIMEOUT_MS: u64 = 2000;
 const HOOK_VERSION_MAX_BYTES: usize = 4096;
@@ -185,6 +186,18 @@ pub fn relay_setup_with_output(
     now: i64,
     print: &dyn Fn(&str),
     stderr: &dyn Fn(&str),
+) -> Done {
+    relay_setup_with_timeout(options, env, cwd, now, print, stderr, VERIFY_TIMEOUT)
+}
+
+fn relay_setup_with_timeout(
+    options: &SetupOptions,
+    env: Env,
+    cwd: &str,
+    now: i64,
+    print: &dyn Fn(&str),
+    stderr: &dyn Fn(&str),
+    verify_timeout: Duration,
 ) -> Done {
     let env = Rc::new(env);
     let version = crate::VERSION;
@@ -653,7 +666,8 @@ pub fn relay_setup_with_output(
     let scratch = make_temp_dir(&base).map_err(io)?;
     let neutral = join(&[&scratch, "relay-setup-check"]);
     std::fs::create_dir(&neutral).map_err(|e| io(fs_error("mkdir", &neutral)(e)))?;
-    let run_neutral = |argv: &[String]| run_command(argv, &env, Some(&neutral));
+    let run_neutral =
+        |argv: &[String]| run_command_with_timeout(argv, &env, Some(&neutral), verify_timeout);
     let applied_step = |harness: &str, label: &str| -> Option<&Step> {
         plan.steps
             .iter()
@@ -786,6 +800,8 @@ pub fn setup(call: &Call, words: &[String]) -> Done {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::setup::harness::RunResult;
+    use crate::support::write_executable;
 
     struct Root(std::path::PathBuf);
 
@@ -793,6 +809,114 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn setup_home() -> (Root, Env) {
+        let base = join(&[&std::env::temp_dir().to_string_lossy(), "setup-test-"]);
+        let home = make_temp_dir(&base).unwrap();
+        let env = Env::from([
+            ("HOME".into(), home.clone()),
+            ("PATH".into(), home.clone()),
+            ("SCP_NATIVE".into(), "0".into()),
+        ]);
+        (Root(home.into()), env)
+    }
+
+    #[test]
+    fn a_listing_timeout_checks_the_requested_mount_in_claudes_user_config() {
+        let (root, env) = setup_home();
+        let file = root.0.join(".claude.json");
+        let mount = setup_mount("claude", &["swarm".into()], None, &env);
+        let run = |_: &[String]| RunResult {
+            code: 124,
+            output: "late".into(),
+            timed_out: true,
+        };
+        let check = || verify_mount("claude", "claude", &env, &run, Some(&mount));
+        let prefix = "failed: claude mcp get scp did not answer within 60 s, so setup could not confirm the entry; scp is";
+        let missing = (false, format!("{prefix} not in ~/.claude.json"));
+        assert_eq!(check(), missing);
+        std::fs::write(
+            &file,
+            r#"{"mcpServers":{"scp":{"type":"stdio","command":"swarm","args":["mcp","--harness","claude","--channels"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            check(),
+            (
+                false,
+                format!("{prefix} written in ~/.claude.json, check it later with: claude mcp get scp")
+            )
+        );
+        for bad in [r#"{"mcpServers":{"scp":{"command":"other"}}}"#, "{"] {
+            std::fs::write(&file, bad).unwrap();
+            assert_eq!(check(), missing);
+        }
+    }
+
+    #[test]
+    fn exit_124_undo_and_output_before_timeout_keep_their_results() {
+        let env = Env::new();
+        let mount = setup_mount("codex", &["swarm".into()], None, &env);
+        let check = |timed_out, output: &str, want| {
+            let run = |_: &[String]| RunResult {
+                code: 124,
+                output: output.into(),
+                timed_out,
+            };
+            verify_mount("codex", "codex", &env, &run, want)
+        };
+        assert_eq!(
+            check(false, "late", Some(&mount)),
+            (
+                false,
+                "failed: codex mcp list does not list scp (exit 124: late)".into()
+            )
+        );
+        assert_eq!(
+            check(true, "late", None),
+            (false, "unknown: codex mcp list exited 124: late".into())
+        );
+        assert_eq!(
+            check(true, "scp swarm mcp --harness codex\n", Some(&mount)),
+            (
+                true,
+                "configured (codex mcp list lists it; codex does not start servers to check them)".into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_sleeping_opencode_listing_fails_setup_after_writing_the_mount() {
+        let (root, env) = setup_home();
+        write_executable(root.0.join("swarm"), "#!/bin/sh\necho swarm mcp\n", 0o700);
+        write_executable(
+            root.0.join("opencode"),
+            "#!/bin/sh\nexec /bin/sleep 30\n",
+            0o700,
+        );
+        let options = SetupOptions {
+            write: true,
+            no_hooks: true,
+            harness: Some("opencode".into()),
+            ..SetupOptions::default()
+        };
+        let lines = std::cell::RefCell::new(Vec::new());
+        let code = relay_setup_with_timeout(
+            &options,
+            env,
+            root.0.to_str().unwrap(),
+            now_s(),
+            &|line| lines.borrow_mut().push(line.to_owned()),
+            &|_| {},
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        assert_eq!(code, 1);
+        let expected = "  opencode: failed: opencode mcp list did not answer within 60 s, \
+                        so setup could not confirm the entry; scp is written in \
+                        ~/.config/opencode/opencode.json, check it later with: opencode mcp list";
+        assert!(lines.borrow().iter().any(|line| line == expected));
     }
 
     #[test]

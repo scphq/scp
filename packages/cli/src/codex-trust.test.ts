@@ -502,11 +502,41 @@ test("the setup plan distinguishes absent, unrelated and installed user hooks an
   expect(f.starts()).toHaveLength(0)
 })
 
+test("the deadline reports the pending request or the server exit, even with inherited pipes", async () => {
+  const pending = "started but did not answer initialize"
+  const cases = [
+    ["exec /bin/sleep 30", pending],
+    [`/bin/sleep 5.05; echo '{"id":1,"result":{}}'; exec /bin/sleep 30`, pending],
+    ["printf 'first\\nboom: bad thing\\n' >&2; /bin/sleep 30 & exit 3", "exited with code 3: boom: bad thing"],
+    [
+      `echo '{"id":1,"result":{}}'; read -r msg; read -r msg; printf 'discard\\n%4096s' '' >&2; /bin/sleep 30 & kill -TERM $$`,
+      "exited on signal SIGTERM",
+    ],
+    [
+      `printf '%262144s\\n\\033[31m \\t\\377\\177\\302\\201${"🙂".repeat(201)}\\033[0m\\n \\n' x >&2; /bin/sleep 30 & exit 3`,
+      `exited with code 3: �${"🙂".repeat(199)}...`,
+    ],
+  ] as const
+  await Promise.all(
+    cases.map(async ([script, phase]) => {
+      const f = fixture()
+      writeFileSync(f.bin, `#!/bin/sh\nread -r request\n${script}\n`)
+      expect(await codexTrustLines(f)).toEqual([`Cannot tell whether Codex trusts the swarm hooks (timed out after 5 s; codex app-server ${phase}).`])
+    }),
+  )
+})
+
+test("inherited stderr alone does not delay a server exit", async () => {
+  const f = fixture()
+  writeFileSync(f.bin, "#!/bin/sh\nread -r request\n/bin/sleep 30 >/dev/null & exit 3\n")
+  expect(await codexHookTrust(f)).toMatchObject({ reason: "Codex exited before replying" })
+})
+
 test("deadline kills and reaps a stuck server and removes scratch", async () => {
   const f = fixture("timeout")
   const before = snapshot(f.home)
   const time = Date.now()
-  expect(await codexHookTrust(f)).toMatchObject({ reason: "timed out after 5 s" })
+  expect(await codexHookTrust(f)).toMatchObject({ reason: "timed out after 5 s; codex app-server answered initialize but not hooks/list" })
   expect(Date.now() - time).toBeLessThan(7000)
   const [start] = f.starts()
   expect(() => process.kill(start.pid, 0)).toThrow()
@@ -750,7 +780,7 @@ test("setup plans never launch Codex, skipping undo, no-hooks and undetected Cod
   const f = fixture("mixed")
   writeFileSync(join(f.root, "swarm"), "#!/bin/sh\n", { mode: 0o700 })
   const lines: string[] = []
-  const deps = { env: f.env, cwd: f.root, out: (line: string) => lines.push(line), run: () => ({ code: 0, output: "swarm mcp swarm hook" }) }
+  const deps = { env: f.env, cwd: f.root, out: (line: string) => lines.push(line), run: () => ({ code: 0, output: "swarm mcp swarm hook", timedOut: false }) }
   const options = { harness: "codex" }
   await setupWithTrust(options, deps)
   expect(f.starts()).toHaveLength(0)
