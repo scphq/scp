@@ -169,8 +169,7 @@ export function detectHarnesses(env: Env, which: (name: string) => string | unde
   const found = new Map<SetupHarness, string>()
   for (const harness of SETUP_HARNESSES) {
     const path =
-      which(harness) ??
-      KNOWN[harness].flatMap((rel) => pathCandidates(join(home(env), rel), platform, env)).find((file) => executable(file, platform))
+      which(harness) ?? KNOWN[harness].flatMap((rel) => pathCandidates(join(home(env), rel), platform, env)).find((file) => executable(file, platform))
     if (path) found.set(harness, path)
   }
   return found

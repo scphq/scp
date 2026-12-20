@@ -40,7 +40,12 @@ function parseShim(text: string): { target: string; node: boolean } | undefined 
     .replaceAll(match[0], "<target>")
     .toLowerCase()
     .split(/\r?\n/)
-    .map((line) => line.trim().replace(/^@/, "").replace(/[ \t]+/g, " "))
+    .map((line) =>
+      line
+        .trim()
+        .replace(/^@/, "")
+        .replace(/[ \t]+/g, " "),
+    )
     .filter(Boolean)
     .join("\n")
   const npm = match[0].startsWith('"%dp0%')
