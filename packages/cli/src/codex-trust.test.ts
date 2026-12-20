@@ -129,6 +129,11 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
   switch(mode){
     case "versionless": break
     case "timeout": return setInterval(()=>{},1000)
+    case "stderr": {
+      const child = require("node:child_process").spawn("/bin/sleep", ["30"], {stdio:["ignore","ignore","inherit"]})
+      fs.writeFileSync(${JSON.stringify(join(root, "background"))}, String(child.pid))
+      break
+    }
     case "unsupported": return send({id:2,error:{code:-32601}})
     case "json": return console.log("{")
     case "oversize": return process.stdout.write("x".repeat(4194305))
@@ -542,6 +547,23 @@ test("inherited stderr alone does not delay a server exit", async () => {
   const f = fixture()
   writeFileSync(f.bin, "#!/bin/sh\nread -r request\n/bin/sleep 30 >/dev/null & exit 3\n")
   expect(await codexHookTrust(f)).toMatchObject({ reason: "Codex exited before replying" })
+})
+
+test("a successful probe kills a descendant holding only stderr", async () => {
+  const f = fixture("stderr")
+  expect(await codexHookTrust(f)).toMatchObject({ disabled: false, hooks: [{ status: "trusted" }, { status: "trusted" }] })
+  const pid = Number(readFileSync(join(f.root, "background"), "utf8"))
+  const deadline = performance.now() + 500
+  for (;;) {
+    try {
+      process.kill(pid, 0)
+    } catch (error) {
+      expect(error).toMatchObject({ code: "ESRCH" })
+      return
+    }
+    expect(performance.now(), `background process ${pid} survived`).toBeLessThan(deadline)
+    await Bun.sleep(10)
+  }
 })
 
 test("deadline kills and reaps a stuck server and removes scratch", async () => {

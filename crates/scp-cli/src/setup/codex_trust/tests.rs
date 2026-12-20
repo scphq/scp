@@ -613,6 +613,26 @@ fn exit_takes_precedence_while_a_descendant_holds_stdout_open() {
 }
 
 #[test]
+fn successful_probe_kills_a_descendant_holding_only_stderr() {
+    let f = fixture("stderr");
+    let hooks = f.probe().unwrap();
+    assert_eq!(hooks.len(), 2);
+    assert!(hooks.iter().all(|hook| hook.status == "trusted"));
+
+    let pid: i32 = f.read("background").trim().parse().unwrap();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    // SAFETY: signal zero checks existence without sending a signal.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "background process {pid} survived"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+}
+
+#[test]
 fn timeout_reads_pending_stderr_and_leaves_the_leader_waitable() {
     let child = Command::new("/bin/sh")
         .args(["-c", "printf last >&2; exit 3"])
@@ -620,24 +640,18 @@ fn timeout_reads_pending_stderr_and_leaves_the_leader_waitable() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let pid = child.id();
+    let pid = Pid::from_child(&child);
     let mut server = Server {
         child,
         deadline: Instant::now(),
         tail: Vec::new(),
         id: 1,
     };
-    let observe = || {
-        let flags = libc::WEXITED | libc::WNOWAIT;
-        // SAFETY: waitid only writes to the local siginfo and leaves the child for Drop.
-        unsafe {
-            let mut info = std::mem::zeroed();
-            libc::waitid(libc::P_PID, pid, &mut info, flags)
-        }
-    };
-    assert_eq!(observe(), 0);
+    let flags = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    let observe = || waitid(WaitId::Pid(pid), flags).unwrap().unwrap();
+    assert!(observe().exited());
     let reason = server.timeout();
-    assert_eq!(observe(), 0);
+    assert!(observe().exited());
     assert_eq!(
         reason,
         "timed out after 5 s; codex app-server exited with code 3: last"

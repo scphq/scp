@@ -10,6 +10,7 @@ use crate::launch::launcher;
 use crate::spawn::argv::which_on_path;
 use indexmap::IndexSet;
 use regex::Regex;
+use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::identity::{private_dir, read_owned_file, relay_dir, safe_cwd};
 use scp_mcp::ps::{Env, dirname, join, resolve};
@@ -172,26 +173,16 @@ impl Drop for Server {
 
 impl Server {
     fn exit_reason(&self) -> Option<String> {
-        let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-        // SAFETY: waitid writes a child status or leaves the zeroed pid when none is ready.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        if unsafe { libc::waitid(libc::P_PID, self.child.id(), &mut info, flags) } != 0 {
-            return None;
-        }
-        #[cfg(target_os = "macos")]
-        let (pid, status) = (info.si_pid, info.si_status);
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: waitid uses the child fields of siginfo_t.
-        let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
-        if pid == 0 {
-            return None;
-        }
-        match info.si_code {
-            libc::CLD_EXITED => Some(format!("exited with code {status}")),
-            libc::CLD_KILLED | libc::CLD_DUMPED => {
-                Some(format!("exited on signal {}", signal_name(status)))
-            }
-            _ => None,
+        let pid = Pid::from_child(&self.child);
+        let flags = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        let status = waitid(WaitId::Pid(pid), flags).ok()??;
+        if status.exited() {
+            Some(format!("exited with code {}", status.exit_status()?))
+        } else if status.killed() || status.dumped() {
+            let signal = status.terminating_signal()?;
+            Some(format!("exited on signal {}", signal_name(signal)))
+        } else {
+            None
         }
     }
 
@@ -273,9 +264,6 @@ impl Server {
                     continue;
                 }
                 return Err(error.into());
-            }
-            if Instant::now() >= self.deadline {
-                return Err(self.timeout());
             }
             if pipes[1].revents != 0 {
                 self.drain_stderr();
