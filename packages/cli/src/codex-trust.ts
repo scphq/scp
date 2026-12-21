@@ -12,6 +12,7 @@ import { ours } from "./hooks"
 import { hooksTarget } from "./install"
 import { launcher } from "./launcher"
 import { launcherPrefixes, relaySetup, type SetupDeps, type SetupOptions, whichOnPath } from "./setup"
+import { shimArgv } from "./win-shim"
 
 type Json = Record<string, unknown>
 type Mode = "write" | "plan" | "warning"
@@ -83,8 +84,8 @@ function scratchConfig(config: Json, paths: Map<string, string>): string {
 
 type InventoryReply = { reply: Json; version: string | undefined }
 
-async function list(bin: string, cwd: string, env: NodeJS.ProcessEnv, deadline: number): Promise<InventoryReply> {
-  const child = spawn(bin, ["app-server"], { env, cwd, detached: true, stdio: ["pipe", "pipe", "ignore"] })
+async function list(argv: string[], cwd: string, env: NodeJS.ProcessEnv, deadline: number): Promise<InventoryReply> {
+  const child = spawn(argv[0]!, argv.slice(1), { env, cwd, detached: true, stdio: ["pipe", "pipe", "ignore"] })
   let closed = false
   const exited = new Promise<void>((done) =>
     child.once("close", () => {
@@ -349,7 +350,9 @@ export async function codexHookTrust({ env, file, bin, prefixes = [], cached, no
       if (linked) paths.set(join(codexHome, "hooks.json"), copy)
       writeFileSync(copy, contents)
       writeFileSync(join(scratch, "config.toml"), scratchConfig(config, paths))
-      const result = await list(binary, cwd, probe, deadline)
+      const command = shimArgv([binary, "app-server"], env)
+      if ("problem" in command) throw new ProbeError(command.problem)
+      const result = await list(command.argv, cwd, probe, deadline)
       version = result.version
       hooks = inventory(result.reply, cwd, paths, file, expected)
     } finally {

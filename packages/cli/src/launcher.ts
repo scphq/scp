@@ -1,5 +1,7 @@
-import { accessSync, closeSync, constants, openSync, readSync, realpathSync, statSync } from "node:fs"
+import { closeSync, openSync, readSync, realpathSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
+import { executable } from "./path-lookup"
+import { shimArgv } from "./win-shim"
 
 type Env = Record<string, string | undefined>
 
@@ -7,17 +9,8 @@ type Env = Record<string, string | undefined>
 export interface Launcher {
   argv: string[]
   node?: string
-  /** why `argv` is the bare binary although it is a node script */
+  /** why the launcher could not resolve the script or shim */
   problem?: string
-}
-
-function executable(path: string): boolean {
-  try {
-    accessSync(path, constants.X_OK)
-    return statSync(path).isFile()
-  } catch {
-    return false
-  }
 }
 
 function real(path: string): string {
@@ -65,11 +58,15 @@ function nodeFor(line: string, bin: string, target: string, which: (name: string
 }
 
 /**
- * The argv prefix that runs `bin` from a GUI app, whose PATH is not the login shell's: a node script (`#!/usr/bin/env node`, as npm,
- * nvm, fnm and Homebrew install `swarm`) runs as absolute node plus the script's real path; anything else (a native build, a Volta
- * shim) runs as `bin` itself.
+ * the argv prefix a GUI app can run without the login shell's PATH, including the interpreter for node scripts and npm shims
+ * a native build or a Volta shim runs as `bin` itself
  */
-export function launcher(bin: string, env: Env, which: (name: string) => string | undefined): Launcher {
+export function launcher(bin: string, env: Env, which: (name: string) => string | undefined, platform = process.platform): Launcher {
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(bin)) {
+    const command = shimArgv([bin], env, platform, which)
+    if ("problem" in command) return { argv: [bin], problem: command.problem }
+    return command.argv.length === 2 ? { argv: command.argv, node: command.argv[0]! } : command
+  }
   const target = real(bin)
   const line = shebang(target)
   if (!line || !/(^|[\s/])node(\s|$)/.test(line)) return { argv: [lasting(bin)] }

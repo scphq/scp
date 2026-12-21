@@ -63,6 +63,7 @@ import { readConversation } from "./resume"
 import { goneCommand, mcpMount, mcpWords, pinMode } from "./native"
 import { agyAllow, agySettingsFile, allowsAgyTools, entryArgv, MESSAGING_TOOLS, mcpFile, mountedEntry, spawnRules, unreadableAgy, whichOnPath } from "./setup"
 import { SELF, note } from "./term"
+import { shimArgv } from "./win-shim"
 
 export { SPAWN_HELP } from "./help-spawn"
 export { SPAWN_RUNNER, spawnEnvironment } from "./common"
@@ -1208,10 +1209,17 @@ async function holdWorker(options: {
   const cwd = resolve(options.cwd)
   const durable = (endpoint: EndpointView) => {
     if (!options.durable || !endpoint.parent) return undefined
-    const ref = durableRef(options.harness, options.session, cwd, base, options.idleS, endpoint.parent, options.env)
-    const problem = refProblem(ref)
-    if (problem) note(`${CLI_NAME} spawn: ${options.name} is held, not durably: ${problem}`)
-    return problem ? undefined : ref
+    let problem: string | undefined
+    try {
+      const ref = durableRef(options.harness, options.session, cwd, base, options.idleS, endpoint.parent, options.env)
+      problem = refProblem(ref)
+      if (!problem) return ref
+    } catch (error) {
+      if (!(error instanceof RelayUsage)) throw error
+      problem = error.message
+    }
+    note(`${CLI_NAME} spawn: ${options.name} is held, not durably: ${problem}`)
+    return undefined
   }
   const key = randomBytes(16).toString("hex")
   const claim = holdClaim({
@@ -1236,10 +1244,21 @@ export function durableRef(
   idleS: number,
   parent: string,
   env: Record<string, string | undefined>,
+  platform = process.platform,
 ): string {
   const at = programAt(base)
-  const program = base[at]!.includes("/") ? resolve(cwd, base[at]!) : (whichOnPath(base[at]!, env) ?? base[at]!)
-  const argv = base.map((word, i) => (i === at ? program : word))
+  const program = base[at]!
+  const found = program.includes("/") ? undefined : whichOnPath(program, env, platform)
+  const argv = [...base]
+  if (found) {
+    const command = shimArgv([found], env, platform)
+    if ("problem" in command) throw new RelayUsage(command.problem)
+    argv.splice(at, 1, ...command.argv)
+    if (command.argv[0] !== found && resumable(argv) !== harness)
+      throw new RelayUsage(`${found} resolves to ${command.argv[0]}, which the wake runner cannot identify as ${harness}`)
+  } else if (program.includes("/")) {
+    argv[at] = resolve(cwd, program)
+  }
   return JSON.stringify({ harness, session, cwd, argv, idle_s: Number.isFinite(idleS) ? idleS : null, parent } satisfies HoldRef)
 }
 
@@ -1260,7 +1279,13 @@ export function durableCheck(values: Values, command: string[], cwd: string, idl
       "--durable resumes a headless session: codex exec (not --ephemeral), agy -p, grok -p or kimi -p with its prompt in the command, or muse exec with a session log",
     )
   }
-  const problem = refProblem(durableRef(harness, "0".repeat(64), resolve(cwd), base, SPAWN_IDLE_S, `local/${"x".repeat(63)}`, process.env))
+  let problem: string | undefined
+  try {
+    problem = refProblem(durableRef(harness, "0".repeat(64), resolve(cwd), base, SPAWN_IDLE_S, `local/${"x".repeat(63)}`, process.env))
+  } catch (error) {
+    if (!(error instanceof RelayUsage)) throw error
+    problem = error.message
+  }
   if (problem) throw new RelayUsage(`--durable cannot keep this worker: ${problem}`)
 }
 

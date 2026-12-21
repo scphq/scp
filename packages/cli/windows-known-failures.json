@@ -14,6 +14,7 @@
         "src/codex-queue.test.ts > codex-wake > nothing is delivered twice: a hook sees no queued message, and a message a hook showed is not queued",
         "src/codex-queue.test.ts > codex-wake > opens only for the desktop app; other holders drain the queue themselves, and a running exec keeps the messages",
         "src/codex-queue.test.ts > codex-wake > queues the framed messages with argv kept verbatim, confirms them read and opens the thread nobody holds",
+        "src/codex-queue.test.ts > codex-wake > reports why a Windows shim was refused and leaves the message unread",
         "src/codex-queue.test.ts > desktop child threads and forks > a child thread's hooks claim a subagent of its root thread's endpoint; an app server's ephemeral fork claims nothing, an ephemeral exec does",
         "src/codex-queue.test.ts > desktop threads > threads of one app server are separate roots, and a new thread never takes an idle thread's endpoint",
         "src/codex.test.ts > codex channel waits for the shim to spend its grant and binds to that endpoint with its parent and title",

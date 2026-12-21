@@ -9,6 +9,7 @@ import { gitToplevel } from "./identity"
 import { hooksTarget } from "./install"
 import { mcpFile, mountedEntry, whichOnPath } from "./setup"
 import { safeCwd } from "./cwd"
+import { shimArgv } from "./win-shim"
 
 type Env = Record<string, string | undefined>
 
@@ -108,8 +109,10 @@ export async function opencodeCommand(
   const resume = hasFlag(parsed.argv.slice(1), ["-c", "--continue", "-s", "--session"])
   const attribution = await attribute("opencode", { ...parsed, resume }, env, cwd, err)
   const launch = attribution ? opencodeLaunch(args, attributed(env, attribution), bin) : parsed
+  const command = shimArgv(launch.argv, launch.env)
+  if ("problem" in command) throw new RelayUsage(command.problem)
   return await new Promise<number>((resolve, reject) => {
-    const child = spawn(launch.argv[0]!, launch.argv.slice(1), { env: launch.env as NodeJS.ProcessEnv, stdio: "inherit" })
+    const child = spawn(command.argv[0]!, command.argv.slice(1), { env: launch.env as NodeJS.ProcessEnv, stdio: "inherit" })
     const forward = (signal: NodeJS.Signals) => child.kill(signal)
     const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"]
     const ignore = () => {}

@@ -2314,6 +2314,14 @@ describe("relay setup for desktop apps", () => {
 
   test("--undo removes the absolute hooks it wrote and keeps the others", () => {
     const f = fixture()
+    const fake = fakeRun(f)
+    let run = fake
+    if (process.platform === "win32") {
+      const codex = join(f.home, ".local/bin/codex")
+      const exe = `${codex}.EXE`
+      renameSync(codex, exe)
+      run = (argv, cwd) => fake(argv[0] === exe ? [codex, ...argv.slice(1)] : argv, cwd)
+    }
     const bin = join(f.home, "node-bin")
     const script = join(f.home, "unusual path/cli.js")
     put(join(bin, "node"), "#!/bin/sh\n", 0o755)
@@ -2322,11 +2330,11 @@ describe("relay setup for desktop apps", () => {
     const other = { type: "command", command: "notify-tool --done", timeout: 3 }
     put(userHooks(f).codex, `${JSON.stringify({ hooks: { Stop: [{ hooks: [other] }] } }, null, 2)}\n`, 0o644)
     const which = (name: string) => (name === "swarm" ? join(bin, "swarm") : undefined)
-    expect(setup(f, { write: true, harness: "codex" }, fakeRun(f), which).code).toBe(0)
+    expect(setup(f, { write: true, harness: "codex" }, run, which).code).toBe(0)
     const prefix = [join(bin, "node"), realpathSync(script)].map(shellQuote).join(" ")
     expect(hasOurHooks(userHooks(f).codex, [prefix])).toBe(true)
-    expect(setup(f, { write: true, harness: "codex" }, fakeRun(f), which).text).toContain("hooks: up to date")
-    expect(setup(f, { write: true, undo: true, harness: "codex" }, fakeRun(f), which).code).toBe(0)
+    expect(setup(f, { write: true, harness: "codex" }, run, which).text).toContain("hooks: up to date")
+    expect(setup(f, { write: true, undo: true, harness: "codex" }, run, which).code).toBe(0)
     expect(readJson(userHooks(f).codex).hooks).toEqual({ Stop: [{ hooks: [other] }] })
   })
 })
