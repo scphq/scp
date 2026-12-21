@@ -31,6 +31,10 @@ request
 request
 case "$mode" in
     timeout) exec /bin/sleep 30 ;;
+    stderr)
+        /bin/sleep 30 </dev/null >/dev/null &
+        echo "$!" > "$root/background"
+        ;;
     unsupported) echo '{"id":2,"error":{"code":-32601}}'; exit ;;
     json) echo '{'; exit ;;
     oversize) printf '%4194305s' x; exit ;;

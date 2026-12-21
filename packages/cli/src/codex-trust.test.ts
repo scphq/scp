@@ -1,4 +1,5 @@
-import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test"
+import * as childProcess from "node:child_process"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
@@ -21,7 +22,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { parse } from "smol-toml"
 import { CODEX_ACTION } from "./codex-hooks"
-import { codexHookStatus, codexHookTrust, codexTrustKey, codexTrustLines, installedCodexTrust, setupWithTrust } from "./codex-trust"
+import { codexHookStatus, codexHookTrust, codexTrustKey, codexTrustLines, installedCodexTrust, setupWithTrust, stderrLine } from "./codex-trust"
 
 const unchecked =
   "Codex hook trust not checked. `swarm hooks install --harness codex --scope user --write` installs or updates SCP's Codex hooks, then checks trust."
@@ -128,6 +129,11 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
   switch(mode){
     case "versionless": break
     case "timeout": return setInterval(()=>{},1000)
+    case "stderr": {
+      const child = require("node:child_process").spawn("/bin/sleep", ["30"], {stdio:["ignore","ignore","inherit"]})
+      fs.writeFileSync(${JSON.stringify(join(root, "background"))}, String(child.pid))
+      break
+    }
     case "unsupported": return send({id:2,error:{code:-32601}})
     case "json": return console.log("{")
     case "oversize": return process.stdout.write("x".repeat(4194305))
@@ -502,16 +508,82 @@ test("the setup plan distinguishes absent, unrelated and installed user hooks an
   expect(f.starts()).toHaveLength(0)
 })
 
+test("the deadline reports the pending request or the server exit, even with inherited pipes", async () => {
+  const pending = "started but did not answer initialize"
+  const cases = [
+    ["exec /bin/sleep 30", pending],
+    [`/bin/sleep 5.05; echo '{"id":1,"result":{}}'; exec /bin/sleep 30`, pending],
+    ["printf 'first\\nboom: bad thing\\n' >&2; /bin/sleep 30 & exit 3", "exited with code 3: boom: bad thing"],
+    [`echo '{"id":1,"result":{}}'; read -r msg; read -r msg; printf 'discard\\n%4096s' '' >&2; /bin/sleep 30 & kill -TERM $$`, "exited on signal SIGTERM"],
+    [
+      `printf '%262144s\\n\\033[31m \\t\\377\\177\\302\\201${"🙂".repeat(201)}\\033[0m\\n \\n' x >&2; /bin/sleep 30 & exit 3`,
+      `exited with code 3: �${"🙂".repeat(199)}...`,
+    ],
+  ] as const
+  await Promise.all(
+    cases.map(async ([script, phase]) => {
+      const f = fixture()
+      writeFileSync(f.bin, `#!/bin/sh\nread -r request\n${script}\n`)
+      expect(await codexTrustLines(f)).toEqual([`Cannot tell whether Codex trusts the swarm hooks (timed out after 5 s; codex app-server ${phase}).`])
+    }),
+  )
+})
+
+test("the deadline reads buffered stderr exactly once before its readable event", async () => {
+  const f = fixture()
+  writeFileSync(f.bin, "#!/bin/sh\nread -r request\nprintf last >&2; /bin/sleep 30 & exit 3\n")
+  const spawn = spyOn(childProcess, "spawn")
+  try {
+    const result = codexHookTrust(f)
+    const child = spawn.mock.results[0]!.value as childProcess.ChildProcessWithoutNullStreams
+    child.stderr.removeAllListeners("readable").on("readable", () => {})
+    expect(await result).toMatchObject({ reason: "timed out after 5 s; codex app-server exited with code 3: last" })
+  } finally {
+    spawn.mockRestore()
+  }
+})
+
+test("inherited stderr alone does not delay a server exit", async () => {
+  const f = fixture()
+  writeFileSync(f.bin, "#!/bin/sh\nread -r request\n/bin/sleep 30 >/dev/null & exit 3\n")
+  expect(await codexHookTrust(f)).toMatchObject({ reason: "Codex exited before replying" })
+})
+
+test("a successful probe kills a descendant holding only stderr", async () => {
+  const f = fixture("stderr")
+  expect(await codexHookTrust(f)).toMatchObject({ disabled: false, hooks: [{ status: "trusted" }, { status: "trusted" }] })
+  const pid = Number(readFileSync(join(f.root, "background"), "utf8"))
+  const deadline = performance.now() + 500
+  for (;;) {
+    try {
+      process.kill(pid, 0)
+    } catch (error) {
+      expect(error).toMatchObject({ code: "ESRCH" })
+      return
+    }
+    expect(performance.now(), `background process ${pid} survived`).toBeLessThan(deadline)
+    await Bun.sleep(10)
+  }
+})
+
 test("deadline kills and reaps a stuck server and removes scratch", async () => {
   const f = fixture("timeout")
   const before = snapshot(f.home)
   const time = Date.now()
-  expect(await codexHookTrust(f)).toMatchObject({ reason: "timed out after 5 s" })
+  expect(await codexHookTrust(f)).toMatchObject({ reason: "timed out after 5 s; codex app-server answered initialize but not hooks/list" })
   expect(Date.now() - time).toBeLessThan(7000)
   const [start] = f.starts()
   expect(() => process.kill(start.pid, 0)).toThrow()
   expect(existsSync(start.env.HOME)).toBe(false)
   expect(snapshot(f.home)).toEqual(before)
+})
+
+test("the stderr excerpt removes format characters and line separators but keeps non-ASCII letters", () => {
+  expect(stderrLine(Buffer.from("ab\u202Ecd"))).toBe("abcd")
+  expect(stderrLine(Buffer.from("ab\u200Dcd"))).toBe("abcd")
+  expect(stderrLine(Buffer.from("ab\u2028cd"))).toBe("abcd")
+  expect(stderrLine(Buffer.from("ab\u2029cd"))).toBe("abcd")
+  expect(stderrLine(Buffer.from("Größe naïve 日本"))).toBe("Größe naïve 日本")
 })
 
 test("the Codex trust key matches Rust", () => {
@@ -750,7 +822,7 @@ test("setup plans never launch Codex, skipping undo, no-hooks and undetected Cod
   const f = fixture("mixed")
   writeFileSync(join(f.root, "swarm"), "#!/bin/sh\n", { mode: 0o700 })
   const lines: string[] = []
-  const deps = { env: f.env, cwd: f.root, out: (line: string) => lines.push(line), run: () => ({ code: 0, output: "swarm mcp swarm hook" }) }
+  const deps = { env: f.env, cwd: f.root, out: (line: string) => lines.push(line), run: () => ({ code: 0, output: "swarm mcp swarm hook", timedOut: false }) }
   const options = { harness: "codex" }
   await setupWithTrust(options, deps)
   expect(f.starts()).toHaveLength(0)

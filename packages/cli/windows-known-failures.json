@@ -495,7 +495,9 @@
         "src/setup.test.ts > relay setup on a lived-in HOME > updates keep each entry's own fields: JSON entries merged, CLI ones carry env, and the plan lists what a CLI drops without printing env values",
         "src/setup.test.ts > relay setup on a lived-in HOME > with no agy on this PATH, a settings file setup cannot read is a note and stays as it is",
         "src/setup.test.ts > relay setup on a lived-in HOME > with no agy on this PATH, the rules an older setup added still go, and a settings file setup has no record of is only named",
-        "src/setup.test.ts > relay setup symlinks > a dangling symlink is written through when its directory exists, and refused otherwise or for a CLI-edited file"
+        "src/setup.test.ts > relay setup symlinks > a dangling symlink is written through when its directory exists, and refused otherwise or for a CLI-edited file",
+        "src/setup.test.ts > relay setup verify > a listing that exits zero on TERM still times out",
+        "src/setup.test.ts > relay setup verify > a sleeping OpenCode listing fails setup after the mount is written"
       ]
     },
     {
@@ -523,6 +525,7 @@
         "src/codex-trust.test.ts > Codex can use the resolved state independently of the link state",
         "src/codex-trust.test.ts > a linked default home copies trusted state to the scratch link",
         "src/codex-trust.test.ts > a linked home rejects an inventory split across both paths",
+        "src/codex-trust.test.ts > a successful probe kills a descendant holding only stderr",
         "src/codex-trust.test.ts > a symlink into CODEX_HOME above SCP_DIR prevents both cache writes and reads",
         "src/codex-trust.test.ts > a symlinked hooks.json uses the plain home and the original hook keys",
         "src/codex-trust.test.ts > cannot tell after command, removes scratch and leaves the original alone",
@@ -545,11 +548,14 @@
         "src/codex-trust.test.ts > copies only user state into an isolated home, preserving groups and handler slots",
         "src/codex-trust.test.ts > corrupt and malformed cache entries are never used or repaired on a read",
         "src/codex-trust.test.ts > deadline kills and reaps a stuck server and removes scratch",
+        "src/codex-trust.test.ts > inherited stderr alone does not delay a server exit",
         "src/codex-trust.test.ts > no binary, invalid config, ambiguous paths and absent hooks never start a server",
         "src/codex-trust.test.ts > only successful probes cache results, outside CODEX_HOME",
         "src/codex-trust.test.ts > replacing Codex with identical bytes and mtime invalidates cached trust",
         "src/codex-trust.test.ts > reports only skipped events once and separates disabled hooks from managed hooks",
         "src/codex-trust.test.ts > setting CODEX_HOME to the same link changes the scratch environment and cache key",
+        "src/codex-trust.test.ts > the deadline reads buffered stderr exactly once before its readable event",
+        "src/codex-trust.test.ts > the deadline reports the pending request or the server exit, even with inherited pipes",
         "src/codex-trust.test.ts > the saved key uses the full nanosecond timestamps from stat",
         "src/codex-trust.test.ts > trust saved only for the resolved home does not trust the link",
         "src/codex-trust.test.ts > trusted and managed hooks show only the cached plan summary"
