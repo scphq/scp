@@ -1247,6 +1247,27 @@ describe("review bridge", () => {
 })
 
 describe("bridge", () => {
+  test("the broker prunes a released human at the handle bound while the hub keeps it", async () => {
+    let time = Date.now()
+    const now = () => time
+    const fake = hubServer(now)
+    const broker = await machine(fake, "desk", { now })
+    const hub = fake.hub("ada") as unknown as { relay: Broker["core"] }
+    const release = (core: Broker["core"]) => {
+      core.mirror("lab", [{ address: "local/", kind: "human", presence: "offline" }])
+      const id = core.remoteEndpoint("lab", "")
+      core.dropMachine("lab")
+      return id
+    }
+    const local = release(broker.core)
+    const remote = release(hub.relay)
+    time += LIMITS.handleBoundS * 1000
+    broker.core.sweep()
+    hub.relay.sweep()
+    expect(broker.core.addressOf(local)).toBe(local)
+    expect(hub.relay.addressOf(remote)).toBe(`ada/_gone_${remote}`)
+  })
+
   test("the default grant drain polls every five seconds", async () => {
     const intervals = spyOn(globalThis, "setInterval")
     try {
@@ -2941,6 +2962,24 @@ describe("across accounts", () => {
     cleanups.push(() => fake.stop())
     return fake
   }
+
+  test("a relink keeps the endpoint of a contact's terminal sender", async () => {
+    const fake = contacts()
+    const a = await machine(fake, "a")
+    const b = await machine(fake, "b", { token: BOB_TOKEN })
+    const human = await reviewClient(a, { human: true, tty: true })
+    const receiver = await agent(b, "receiver", "test")
+    const hub = fake.hub("bob")
+    await waitFor(() => hub.overview().endpoints.some((e) => e.address === "bob/b/receiver"), "receiver on the hub")
+    await human.request("send", { to: "bob/b/receiver", body: "before" })
+    const { messages } = await receiver.request<Inbox>("inbox", { wait_s: 5 })
+    const sender = b.core.remoteEndpoint("@ada", "me")
+    expect(messages[0]!.from).toMatchObject({ address: "ada/me", endpoint: sender })
+    const before = b.bridge!.status().since
+    fake.drop("bob", "b")
+    await waitFor(() => b.bridge!.status().since !== before && b.bridge!.status().connected, "b to reconnect")
+    expect(b.core.remoteEndpoint("@ada", "me")).toBe(sender)
+  })
 
   test("an agent asks an agent of a contact's account, sees it in list --contacts, and the reply in its thread resolves the ask", async () => {
     const fake = contacts()

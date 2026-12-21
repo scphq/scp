@@ -8,7 +8,7 @@ const key = (pid: number) => `pid:${pid}:Thu-Oct-15-10:00:00-2026`
 const HUMAN: ScopeActor = { kind: "human", tty: true }
 const DAY = 86_400_000
 
-function setup(options: { endpointRetireS?: number; endpointRetireMax?: number } = {}) {
+function setup(options: { endpointRetireS?: number; endpointRetireMax?: number; retireProxies?: boolean } = {}) {
   const clock = { now: 1_800_000_000_000 }
   const dead = new Set<number>()
   const db = new Database(":memory:")
@@ -36,6 +36,33 @@ function setup(options: { endpointRetireS?: number; endpointRetireMax?: number }
 }
 
 describe("endpoint retention", () => {
+  for (const bound of [false, true]) {
+    test(`${bound ? "handle-bound pruning" : "early retention"} includes retired proxies only with a remote column`, () => {
+      for (const remote of [false, true]) {
+        const { core, db, clock, exists } = setup({ retireProxies: true, endpointRetireS: bound ? Infinity : LIMITS.endpointRetireS })
+        if (remote) {
+          db.exec("ALTER TABLE endpoints ADD COLUMN remote TEXT")
+          core.migrate()
+          db.query("INSERT INTO endpoints (id, handle, kind, created_at, remote) VALUES ('remote', '_gone_remote', 'human', ?, 'lab/')").run(clock.now)
+        }
+        for (const kind of ["agent", "human", "system"]) {
+          db.query("INSERT INTO endpoints (id, handle, kind, created_at) VALUES (?, ?, ?, ?)").run(kind, `_gone_${kind}`, kind, clock.now)
+        }
+        db.query("INSERT INTO endpoints (id, handle, kind, created_at, parent_ep) VALUES ('other', 'xgonex', 'system', ?, 'human')").run(clock.now)
+        clock.now += (bound ? LIMITS.handleBoundS : LIMITS.endpointRetireS) * 1000 - 1
+        core.sweep()
+        expect(["agent", "human", "system"].map(exists)).toEqual([true, true, true])
+        clock.now++
+        core.sweep()
+        expect(["agent", "human", "system", "other"].map(exists)).toEqual([false, true, !remote, true])
+        if (remote) expect(exists("remote")).toBe(true)
+        db.run("DELETE FROM endpoints WHERE id = 'other'")
+        core.sweep()
+        expect(exists("human")).toBe(!remote)
+      }
+    })
+  }
+
   test("an ended subagent's row offline past the retention age is deleted with its acked mail; its root and audit stay", () => {
     const { core, db, hook, sub, end, exists } = setup()
     const root = hook(9)
