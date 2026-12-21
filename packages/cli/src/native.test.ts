@@ -1,8 +1,10 @@
 import { afterAll, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { RelayClient, socketPath } from "@scp-dev/broker"
 import pkg from "../package.json" with { type: "json" }
 import { daemonEnv } from "./common"
+import { processKey } from "./identity"
 import { mcpLine } from "./main"
 import {
   brokerEngine,
@@ -314,6 +316,32 @@ test("brokerEngine names a swarm or scp-broker executable native and anything el
 })
 
 describe.skipIf(!swarmBinary)("SCP_NATIVE=1 with the native swarm in SCP_SWARM_BIN", () => {
+  test("native whoami prints the exact placement refusal under reader with exit 125", async () => {
+    const env = { SCP_DIR: join(root, "native-placement"), SCP_IDLE: "30s", SCP_NATIVE: "1", SCP_SWARM_BIN: swarmBinary! }
+    const args = ["whoami", "--as", "writer", "--harness", "cli"]
+    const log = join(root, "placement-route")
+    let reader: RelayClient | undefined
+    let pid: number | undefined
+    try {
+      expect((await swarm(args, env)).code).toBe(0)
+      pid = lockPid(env.SCP_DIR)
+      expect(brokerEngine(pid)).toBe("native")
+      reader = await RelayClient.connect(socketPath(env.SCP_DIR))
+      const here = processKey(process.pid)
+      await reader.hello({ claim: { handle: "reader", harness: "cli", process: here, lineage: [here] } })
+      const reason = "writer is placed in another tree or under another parent than this shell"
+      expect(await swarm(args, { ...env, SCP_ROUTE_LOG: log })).toEqual({
+        code: 125,
+        stdout: "",
+        stderr: `swarm: ${reason}, which runs under local/reader\n`,
+      })
+      expect(readFileSync(log, "utf8")).toMatch(/^whoami native /m)
+    } finally {
+      reader?.close()
+      if (pid !== undefined) stopStarted(pid)
+    }
+  })
+
   test("a command starts the native broker on demand, status names it, and daemon stop stops it", async () => {
     const env = { SCP_DIR: join(root, "native-relay"), SCP_IDLE: "30s", SCP_NATIVE: "1", SCP_SWARM_BIN: swarmBinary! }
     let pid: number | undefined

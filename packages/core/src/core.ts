@@ -762,6 +762,25 @@ interface Placement {
   ignored?: string
 }
 
+type ShellPlace = { kind: "unknown" } | { kind: "none" } | { kind: "self" } | { kind: "inside"; address: string } | { kind: "under"; address: string }
+
+export function placementRefusal(handle: string, place: ShellPlace): string {
+  const reason = `${handle} is placed in another tree or under another parent than this shell`
+  const shell = `${reason}, which runs under`
+  switch (place.kind) {
+    case "unknown":
+      return reason
+    case "none":
+      return `${shell} no agent`
+    case "self":
+      return `${shell} ${handle} itself`
+    case "inside":
+      return `${shell} ${place.address} inside ${handle}'s tree: give this job its own name`
+    case "under":
+      return `${shell} ${place.address}`
+  }
+}
+
 export interface SessionPresence {
   connections: number
   wakers: number
@@ -829,6 +848,7 @@ interface ClaimScope {
   /** a hook's claim that takes only what its session owns: no new row, none by handle search */
   joinOnly?: true
   lineage: string[]
+  self?: string[]
   /** the hash of the claim's grant, or of the grant bound to its lineage */
   grant: string | null
   rules: ScopeRules
@@ -936,6 +956,7 @@ export class RelayCore {
   protected readonly now: () => number
   protected readonly hash: (value: string) => string
   protected readonly tx: <T>(fn: () => T) => T
+  private readonly hasTransaction: boolean
   private readonly capEverySender: boolean
   readonly rates: Readonly<RateLimits>
   private readonly alive: (pid: number) => boolean
@@ -967,7 +988,10 @@ export class RelayCore {
   private readonly subagentTitles = new Map<string, string>()
   private readonly pendingMail = new Set<string[]>()
   private readonly mailWaits: CoreOptions["mailWaits"]
-  private readonly deferred = new WeakMap<RelayError, { endpoint: string | null; detail: Record<string, unknown>; once?: boolean }>()
+  private readonly deferred = new WeakMap<
+    RelayError,
+    { endpoint: string | null; detail: Record<string, unknown>; once?: boolean } | { placement: () => RelayError }
+  >()
   private readonly noise = new Map<string, number>()
 
   protected readonly sql: Sql
@@ -985,6 +1009,7 @@ export class RelayCore {
     this.mailWaits = options.mailWaits
     this.started = this.now()
     this.hash = options.hash
+    this.hasTransaction = options.transaction !== undefined
     const tx = options.transaction ?? ((fn) => fn())
     const failing = options.hostWriteFails
     this.tx = (fn) => {
@@ -1421,6 +1446,7 @@ export class RelayCore {
       ...(options.holders ? { holders: options.holders } : {}),
     }
     const self = lineageKeys(options.self)
+    if (scope.exact) scope.self = self
     const nearest = self.at(-1)
     if (nearest !== undefined && PROCESS_KEY.test(nearest) && self.every((key, i) => scope.lineage[i] === key)) scope.nearest = nearest
     return this.scopeTx(() => {
@@ -1989,9 +2015,11 @@ export class RelayCore {
     }
     const held = !row && scope.exact ? this.byHandle(wanted) : undefined
     const rehome = held ? this.rehomes(held, harness, scope, now) : undefined
+    const refusal =
+      held && !rehome?.placed ? this.exactRefusal(held, wanted, harness, now, () => this.shellPlace(held, scope, now, original.harness_session)) : undefined
     if (rehome) row = held
     if (!row) {
-      if (held) throw this.exactRefusal(held, wanted, harness, now)
+      if (refusal) throw refusal
       if (scope.exact) throw new RelayError("unauthorized", `${wanted} is reserved`)
       throw new RelayError("invalid_params", `no free handle for ${wanted}`)
     }
@@ -2113,7 +2141,7 @@ export class RelayCore {
         if (!this.mayLinkUnder(me, rehome.parent)) throw unreachable(this.address(rehome.parent))
         this.link(me, rehome.parent, { by: this.address(me), auth: "session" })
       } catch (error) {
-        if (error instanceof RelayError) throw this.exactRefusal(held!, wanted, harness, now)
+        if (error instanceof RelayError) throw refusal!
         throw error
       }
     }
@@ -2447,8 +2475,28 @@ export class RelayCore {
     return this.mayLinkUnder(held, parent) ? { parent, placed: false } : undefined
   }
 
+  /** where the shell sits for this claim; an agent is named only when this shell's observer hello binds it, which tells the shell its name */
+  private shellPlace(held: EndpointRow, scope: ClaimScope, now: number, harnessSession?: string | null): ShellPlace {
+    const unknown = { kind: "unknown" } as const
+    try {
+      if (this.defaults().verifyLineage === true) return unknown
+      const { parent, grant, refused, ignored } = this.placement(scope, now)
+      if (grant || refused || ignored) return unknown
+      if (this.placeLineage(scope.self, undefined, harnessSession) !== (parent?.id ?? null)) return unknown
+      if (!parent) return held.parent_ep === null ? unknown : { kind: "none" }
+      if (parent.id === held.parent_ep || !this.localRow(parent)) return unknown
+      if (parent.id === held.id) return { kind: "self" }
+      const above = this.ancestorsOf(parent)
+      const root = above.at(-1)
+      if (root && this.byId(root)?.parent_ep !== null) return unknown
+      return { kind: above.includes(held.id) ? "inside" : "under", address: this.address(parent) }
+    } catch {
+      return unknown
+    }
+  }
+
   /** why an exact claim of `handle`, which `held` holds, is refused */
-  protected exactRefusal(held: EndpointRow, handle: string, harness: string, now: number): RelayError {
+  protected exactRefusal(held: EndpointRow, handle: string, harness: string, now: number, place?: () => ShellPlace): RelayError {
     if ((held.session !== null || held.process !== null) && presenceOf(held, now) !== "offline") {
       return new RelayError(
         "unauthorized",
@@ -2456,7 +2504,9 @@ export class RelayCore {
       )
     }
     if (!harnessFits(held.harness, harness)) return new RelayError("unauthorized", `${handle} is a ${held.harness} endpoint: pass --harness ${held.harness}`)
-    return new RelayError("unauthorized", `${handle} is placed in another tree or under another parent than this shell`)
+    const error = new RelayError("unauthorized", placementRefusal(handle, { kind: "unknown" }))
+    if (place && this.hasTransaction) this.deferred.set(error, { placement: () => new RelayError("unauthorized", placementRefusal(handle, place())) })
+    return error
   }
 
   /**
@@ -8659,6 +8709,8 @@ export class RelayCore {
       return this.tx(fn)
     } catch (error) {
       const row = error instanceof RelayError ? this.deferred.get(error) : undefined
+      // The rollback restores session ordering and any endpoint the claim tried to rehome.
+      if (row && "placement" in row) throw row.placement()
       if (row?.once && this.scopeDepth === 1) this.auditOnce("scope_refused", row.endpoint, row.detail)
       else if (row && this.scopeDepth === 1) this.audit("scope_refused", row.endpoint, null, row.detail)
       throw error

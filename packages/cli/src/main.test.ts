@@ -585,6 +585,51 @@ describe("swarm", () => {
     expect((JSON.parse(asJson.stdout) as { pending: boolean; ended: unknown }).ended).toEqual([{ address: "local/ender", state: "blocked" }])
   })
 
+  test("exact placement refusals stay unauthorized and print the broker's line with exit 125", async () => {
+    const dir = mkdtempSync(join(process.env.HOME!, "placement-"))
+    const fleet = await startBroker({ dir, idleMs: 0, policyPath: join(dir, "policy.json") })
+    const { core } = fleet
+    const here = processKey(process.pid)
+    const root = "pid:1:root"
+    const refused = async (handle: string, suffix: string, grant?: string) => {
+      const message = `${handle} is placed in another tree or under another parent than this shell${suffix}`
+      const claim = { handle, harness: "cli", exact: true, lineage: [here], ...(grant ? { grant } : {}) }
+      expect(() => core.claim(claim, { self: [here] })).toThrow(expect.objectContaining({ code: "unauthorized", message }))
+      const env = { SCP_DIR: dir, ...(grant ? { SCP_GRANT: grant } : {}) }
+      const expected = { code: 125, stdout: "", stderr: `swarm: ${message}\n` }
+      expect(await swarm(["whoami", "--as", handle, "--harness", "cli"], env)).toEqual(expected)
+      return expected
+    }
+    try {
+      const lead = core.claim({ handle: "lead", process: root }).endpoint
+      core.claim({ handle: "writer", lineage: [root] })
+      await refused("writer", ", which runs under no agent")
+      const reader = core.claim({ handle: "reader", process: here, lineage: [here, root] }).endpoint
+      const underReader = await refused("writer", ", which runs under local/reader")
+      const env = { SCP_DIR: dir }
+      expect(await swarm(["whoami", "--harness", "cli"], { ...env, SCP_NAME: "writer" })).toEqual(underReader)
+      expect(await swarm(["send", "lead", "as the current reader"], env)).toMatchObject({ code: 0 })
+      expect(await swarm(["send", "--as", "reporter", "lead", "named by --as"], env)).toMatchObject({ code: 0 })
+      expect(await swarm(["send", "lead", "named by SCP_NAME"], { ...env, SCP_NAME: "editor" })).toMatchObject({ code: 0 })
+      expect(core.inbox(lead.id).map(({ from }) => core.whoami(from.endpoint))).toMatchObject([
+        { id: reader.id, address: "local/reader", parent: "local/lead" },
+        { address: "local/reporter", parent: "local/reader" },
+        { address: "local/editor", parent: "local/reader" },
+      ])
+      expect((await swarm(["list", "--as", "helper"], env)).stdout).toContain("local/reader")
+      const grant = core.grant({ kind: "endpoint", id: reader.id, auth: "session" }, {})
+      await refused("writer", "", grant.token)
+      core.disconnect(lead.id)
+      await refused("lead", ", which runs under local/reader inside lead's tree: give this job its own name")
+      core.disconnect(reader.id)
+      await refused("reader", "", `krt_${"0".repeat(64)}`)
+      const served = await swarm(["whoami", "--as", "reader", "--harness", "cli"], env)
+      expect([served.code, served.stdout.split("\n")[0]]).toEqual([0, "local/reader (agent, cli)"])
+    } finally {
+      await fleet.stop()
+    }
+  })
+
   test("a job acting as a root by name is told how to reach an agent below another root, and both ways it names work", async () => {
     const dir = mkdtempSync(join(process.env.HOME!, "job-"))
     const fleet = await startBroker({ dir, idleMs: 0, policyPath: join(dir, "policy.json") })
