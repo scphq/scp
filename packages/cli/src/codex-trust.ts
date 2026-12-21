@@ -84,10 +84,10 @@ function scratchConfig(config: Json, paths: Map<string, string>): string {
 
 type InventoryReply = { reply: Json; version: string | undefined }
 
-function stderrLine(tail: Buffer): string {
+export function stderrLine(tail: Buffer): string {
   const ansi = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b[ -/]*[0-~]/g
   for (const raw of tail.toString("utf8").replace(ansi, "").split("\n").reverse()) {
-    const line = raw.replace(/\p{Cc}/gu, "").trim()
+    const line = raw.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "").trim()
     if (!line) continue
     const chars = [...line]
     return chars.length > 200 ? `${chars.slice(0, 200).join("")}...` : line

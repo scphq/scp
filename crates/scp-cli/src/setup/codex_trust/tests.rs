@@ -674,6 +674,18 @@ fn stderr_is_drained_cleaned_and_cut_by_code_point() {
 }
 
 #[test]
+fn stderr_removes_format_characters_and_line_separators_but_keeps_non_ascii_letters() {
+    assert_eq!(stderr_line("ab\u{202E}cd".as_bytes()), "abcd");
+    assert_eq!(stderr_line("ab\u{200D}cd".as_bytes()), "abcd");
+    assert_eq!(stderr_line("ab\u{2028}cd".as_bytes()), "abcd");
+    assert_eq!(stderr_line("ab\u{2029}cd".as_bytes()), "abcd");
+    assert_eq!(
+        stderr_line("Größe naïve 日本".as_bytes()),
+        "Größe naïve 日本"
+    );
+}
+
+#[test]
 fn status_explains_hooks_off_even_without_codex_on_path() {
     let f = fixture("trusted");
     fs::write(&f.config, "features.hooks = false\n").unwrap();

@@ -22,7 +22,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { parse } from "smol-toml"
 import { CODEX_ACTION } from "./codex-hooks"
-import { codexHookStatus, codexHookTrust, codexTrustKey, codexTrustLines, installedCodexTrust, setupWithTrust } from "./codex-trust"
+import { codexHookStatus, codexHookTrust, codexTrustKey, codexTrustLines, installedCodexTrust, setupWithTrust, stderrLine } from "./codex-trust"
 
 const unchecked =
   "Codex hook trust not checked. `swarm hooks install --harness codex --scope user --write` installs or updates SCP's Codex hooks, then checks trust."
@@ -576,6 +576,14 @@ test("deadline kills and reaps a stuck server and removes scratch", async () => 
   expect(() => process.kill(start.pid, 0)).toThrow()
   expect(existsSync(start.env.HOME)).toBe(false)
   expect(snapshot(f.home)).toEqual(before)
+})
+
+test("the stderr excerpt removes format characters and line separators but keeps non-ASCII letters", () => {
+  expect(stderrLine(Buffer.from("ab\u202Ecd"))).toBe("abcd")
+  expect(stderrLine(Buffer.from("ab\u200Dcd"))).toBe("abcd")
+  expect(stderrLine(Buffer.from("ab\u2028cd"))).toBe("abcd")
+  expect(stderrLine(Buffer.from("ab\u2029cd"))).toBe("abcd")
+  expect(stderrLine(Buffer.from("Größe naïve 日本"))).toBe("Größe naïve 日本")
 })
 
 test("the Codex trust key matches Rust", () => {

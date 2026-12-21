@@ -140,9 +140,10 @@ fn stderr_line(tail: &[u8]) -> String {
         r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|\x1b[ -/]*[0-~]",
     )
     .unwrap();
+    let controls = Regex::new(r"[\p{Cc}\p{Cf}\u{2028}\u{2029}]").unwrap();
     let text = String::from_utf8_lossy(tail);
     for raw in ansi.replace_all(&text, "").rsplit('\n') {
-        let line: String = raw.chars().filter(|c| !c.is_control()).collect();
+        let line = controls.replace_all(raw, "");
         let line = line.trim_matches(js_space);
         if !line.is_empty() {
             return match line.char_indices().nth(200) {

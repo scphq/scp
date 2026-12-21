@@ -2044,13 +2044,16 @@ describe("relay setup verify", () => {
     const timeout = reply(124, "late", true)
     const check = () => verifyMount("opencode", "opencode", g.env, timeout, expected("opencode"))
     const prefix = "failed: opencode mcp list did not answer within 60 s, so setup could not confirm the entry; scp is"
-    const missing = { ok: false, line: `${prefix} not in ~/.config/opencode/opencode.json` }
+    const home = process.platform === "win32" ? g.home : "~"
+    const opencode = join(home, ".config", "opencode", "opencode.json")
+    const claude = join(home, ".claude.json")
+    const missing = { ok: false, line: `${prefix} not in ${opencode}` }
     expect(check()).toEqual(missing)
     lived(g)
-    expect(check()).toEqual({ ok: false, line: `${prefix} written in ~/.config/opencode/opencode.json, check it later with: opencode mcp list` })
+    expect(check()).toEqual({ ok: false, line: `${prefix} written in ${opencode}, check it later with: opencode mcp list` })
     expect(verifyMount("claude", "claude", g.env, timeout, expected("claude"))).toEqual({
       ok: false,
-      line: "failed: claude mcp get scp did not answer within 60 s, so setup could not confirm the entry; scp is written in ~/.claude.json, check it later with: claude mcp get scp",
+      line: `failed: claude mcp get scp did not answer within 60 s, so setup could not confirm the entry; scp is written in ${claude}, check it later with: claude mcp get scp`,
     })
     writeFileSync(g.files.opencode, '{"mcp":{"scp":{"command":["other"]}}}')
     expect(check()).toEqual(missing)
