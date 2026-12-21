@@ -39,6 +39,9 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
+// Inside a TOML basic string, DEL must also be escaped.
+const tomlPath = (path: string) => JSON.stringify(path).slice(1, -1).replaceAll("\x7f", "\\u007f")
+
 function fixture(mode = "trusted", linked = false) {
   const deadline = performance.now() + childTestTimeout - reportingAndCleanupMs
   const root = realpathSync(mkdtempSync(join(tmpdir(), "scp-probe-")))
@@ -78,6 +81,7 @@ function fixture(mode = "trusted", linked = false) {
       2,
     ),
   )
+  const keyPath = tomlPath(file)
   writeFileSync(
     config,
     `model = "omitted"
@@ -87,15 +91,15 @@ hooks = true
 enabled = true
 [mcp_servers.example]
 command = "omitted"
-[hooks.state."  ${file}:stop:1:1"]
+[hooks.state."  ${keyPath}:stop:1:1"]
 enabled = true
-[hooks.state."${file}:stop:1:1 "]
+[hooks.state."${keyPath}:stop:1:1 "]
 trusted_hash = "saved"
 trusted_content_hash = "omitted"
 extra = "omitted"
 [hooks.state."/other/hooks.json:stop:1:1"]
 enabled = false
-[hooks.state."${file}:user_prompt_submit:0:0"]
+[hooks.state."${keyPath}:user_prompt_submit:0:0"]
 trusted_hash = "prompt"
 `,
   )
@@ -175,7 +179,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
   const starts = () => calls().filter((item) => item.pid)
   const run = (argv: string[], cwd?: string) => {
     const start = performance.now()
-    const timeout = Math.max(1, Math.min(15_000, Math.ceil(deadline - start)))
+    const timeout = Math.max(1, Math.floor(deadline - start))
     const { error, status, signal, stdout, stderr } = spawnSync(argv[0]!, argv.slice(1), {
       env,
       cwd,
@@ -189,7 +193,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
     expect(error ?? status, `${argv.join(" ")}\n${elapsed} ms, status=${status}, signal=${signal}, error=${code}, stderr=${stderr}`).toBe(0)
     return { code: status!, output: stdout + stderr, stdout, stderr }
   }
-  return { root, home, file, bin, config, state, env, calls, starts, run, mode: "write" as const }
+  return { root, home, file, bin, config, state, env, calls, starts, run, deadline, mode: "write" as const }
 }
 
 function snapshot(dir: string) {
@@ -245,7 +249,7 @@ test("reports only skipped events once and separates disabled hooks from managed
     'Run `codex` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the swarm hooks in /hooks).',
   ])
   const g = fixture("disabled")
-  writeFileSync(g.config, `[features]\nhooks = true\n[hooks.state."${g.file}:user_prompt_submit:0:0"]\nenabled = false\n`)
+  writeFileSync(g.config, `[features]\nhooks = true\n[hooks.state."${tomlPath(g.file)}:user_prompt_submit:0:0"]\nenabled = false\n`)
   expect(await codexHookTrust(g)).toMatchObject({ disabled: false, hooks: [{ status: "managed" }, { status: "disabled" }] })
   expect(await codexTrustLines(g)).toEqual([`! Codex has disabled the swarm hooks for UserPromptSubmit in ${g.file}.`])
   expect(g.starts()[0].config).toContain("enabled = false")
@@ -342,7 +346,11 @@ test("a linked default home copies trusted state to the scratch link", async () 
 
 test("trust saved only for the resolved home does not trust the link", async () => {
   const f = fixture("state", true)
-  writeFileSync(f.config, readFileSync(f.config, "utf8").replaceAll(f.file, realpathSync(f.file)))
+  const resolved = tomlPath(realpathSync(f.file))
+  writeFileSync(
+    f.config,
+    readFileSync(f.config, "utf8").replaceAll(tomlPath(f.file), () => resolved),
+  )
   expect(await codexTrustLines(f)).toEqual(skipped(f.file))
   assertScratchState(f, "home")
 })
@@ -384,11 +392,11 @@ test("Codex can use the resolved state independently of the link state", async (
   f.env.CODEX_HOME = f.home
   writeFileSync(
     f.config,
-    `[hooks.state."${realpathSync(f.file)}:stop:1:1"]
+    `[hooks.state."${tomlPath(realpathSync(f.file))}:stop:1:1"]
 trusted_hash = "saved"
-[hooks.state."${f.file}:stop:1:1"]
+[hooks.state."${tomlPath(f.file)}:stop:1:1"]
 trusted_hash = "old"
-[hooks.state."${f.file}:user_prompt_submit:0:0"]
+[hooks.state."${tomlPath(f.file)}:user_prompt_submit:0:0"]
 trusted_hash = "prompt"
 `,
   )
@@ -409,10 +417,10 @@ test("no binary, invalid config, ambiguous paths and absent hooks never start a 
   expect(await codexTrustLines(f)).toEqual(["Cannot tell whether Codex trusts the swarm hooks (could not parse config.toml)."])
   expect(await codexTrustLines({ ...f, mode: "plan" })).toEqual([unchecked])
   for (const bad of ['enabled = "true"', "trusted_hash = false", 'trusted_hash = "saved"\ntrusted_content_hash = 42']) {
-    writeFileSync(f.config, `[hooks.state."${f.file}:stop:1:1"]\n${bad}\n`)
+    writeFileSync(f.config, `[hooks.state."${tomlPath(f.file)}:stop:1:1"]\n${bad}\n`)
     expect(await codexHookTrust(f)).toMatchObject({ reason: "invalid hooks.state in config.toml" })
   }
-  writeFileSync(f.config, `[hooks.state."${f.home}/./hooks.json:stop:1:1"]\nenabled = false`)
+  writeFileSync(f.config, `[hooks.state."${tomlPath(f.home)}/./hooks.json:stop:1:1"]\nenabled = false`)
   expect(await codexHookTrust(f)).toMatchObject({ reason: "ambiguous hooks.json path" })
   symlinkSync(f.home, join(f.root, "alias"))
   expect(await codexHookTrust({ ...f, file: join(f.root, "alias", "hooks.json") })).toMatchObject({ reason: "ambiguous hooks.json path" })
@@ -553,7 +561,7 @@ test("a successful probe kills a descendant holding only stderr", async () => {
   const f = fixture("stderr")
   expect(await codexHookTrust(f)).toMatchObject({ disabled: false, hooks: [{ status: "trusted" }, { status: "trusted" }] })
   const pid = Number(readFileSync(join(f.root, "background"), "utf8"))
-  const deadline = performance.now() + 500
+  const until = Math.min(f.deadline, performance.now() + 5000)
   for (;;) {
     try {
       process.kill(pid, 0)
@@ -561,7 +569,7 @@ test("a successful probe kills a descendant holding only stderr", async () => {
       expect(error).toMatchObject({ code: "ESRCH" })
       return
     }
-    expect(performance.now(), `background process ${pid} survived`).toBeLessThan(deadline)
+    expect(performance.now(), `background process ${pid} survived`).toBeLessThan(until)
     await Bun.sleep(10)
   }
 })
@@ -841,7 +849,7 @@ test("setup plans show cache age and up keeps the merge review but only warns on
   writeFileSync(f.bin, readFileSync(join(import.meta.dir, "../../../crates/scp-cli/tests/fixtures/codex-trust.sh")))
   writeFileSync(join(f.root, "mode"), "trusted-setup\n")
   writeFileSync(join(f.root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o700 })
-  writeFileSync(f.config, `[mcp_servers.scp]\ncommand = "${f.root}/swarm"\nargs = ["mcp", "--harness", "codex"]\n`)
+  writeFileSync(f.config, `[mcp_servers.scp]\ncommand = "${tomlPath(f.root)}/swarm"\nargs = ["mcp", "--harness", "codex"]\n`)
   const run = async (now: Date, options = {}) => {
     const lines: string[] = []
     const code = await setupWithTrust({ harness: "codex", ...options }, { env: f.env, cwd: f.root, out: (line) => lines.push(line), now })

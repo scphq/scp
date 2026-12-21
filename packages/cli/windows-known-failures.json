@@ -279,6 +279,9 @@
       "reason": "The fixture depends on running a POSIX shell script as an executable.",
       "tests": [
         "src/codex-queue.test.ts > swarm codex --resume > a thread the desktop app holds is refused with a hint, not codex's exit 125",
+        "src/codex-trust.test.ts > inherited stderr alone does not delay a server exit",
+        "src/codex-trust.test.ts > the deadline reads buffered stderr exactly once before its readable event",
+        "src/codex-trust.test.ts > the deadline reports the pending request or the server exit, even with inherited pipes",
         "src/login.test.ts > swarm login > device approval after two pending polls opens the complete URL and stores the credential per origin",
         "src/mcp-native.test.ts > swarm mcp routes to the native server, mcp install and an unusable binary do not",
         "src/mcp-native.test.ts > the server gets the words, this process's parent and this CLI, and its exit code is passed on",
@@ -515,7 +518,7 @@
     },
     {
       "cause": "paths and modes",
-      "reason": "Unescaped backslashes in quoted TOML keys prevent the trust probe from parsing its configuration.",
+      "reason": "The trust probe cannot start the extensionless fake codex installed by the fixture.",
       "tests": [
         "src/codex-trust.test.ts > Codex at bin/codex resolving to bin/mise ignores matching cache entries and never saves",
         "src/codex-trust.test.ts > Codex at bin/codex resolving to bin/volta-shim ignores matching cache entries and never saves",
@@ -528,34 +531,14 @@
         "src/codex-trust.test.ts > a successful probe kills a descendant holding only stderr",
         "src/codex-trust.test.ts > a symlink into CODEX_HOME above SCP_DIR prevents both cache writes and reads",
         "src/codex-trust.test.ts > a symlinked hooks.json uses the plain home and the original hook keys",
-        "src/codex-trust.test.ts > cannot tell after command, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > cannot tell after duplicate, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > cannot tell after errors, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > cannot tell after event, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > cannot tell after exit, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > cannot tell after id, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > cannot tell after init, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > cannot tell after json, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > cannot tell after missing, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > cannot tell after oversize, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > cannot tell after shape, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > cannot tell after source, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > cannot tell after unknown, removes scratch and leaves the original alone",
         "src/codex-trust.test.ts > cannot tell after unsupported, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > cannot tell after warnings, removes scratch and leaves the original alone",
-        "src/codex-trust.test.ts > changing only package.json above the canonical bin directory invalidates cached trust",
         "src/codex-trust.test.ts > changing the linked home target invalidates cached trust even with identical files",
         "src/codex-trust.test.ts > copies only user state into an isolated home, preserving groups and handler slots",
-        "src/codex-trust.test.ts > corrupt and malformed cache entries are never used or repaired on a read",
         "src/codex-trust.test.ts > deadline kills and reaps a stuck server and removes scratch",
-        "src/codex-trust.test.ts > inherited stderr alone does not delay a server exit",
-        "src/codex-trust.test.ts > no binary, invalid config, ambiguous paths and absent hooks never start a server",
         "src/codex-trust.test.ts > only successful probes cache results, outside CODEX_HOME",
         "src/codex-trust.test.ts > replacing Codex with identical bytes and mtime invalidates cached trust",
         "src/codex-trust.test.ts > reports only skipped events once and separates disabled hooks from managed hooks",
         "src/codex-trust.test.ts > setting CODEX_HOME to the same link changes the scratch environment and cache key",
-        "src/codex-trust.test.ts > the deadline reads buffered stderr exactly once before its readable event",
-        "src/codex-trust.test.ts > the deadline reports the pending request or the server exit, even with inherited pipes",
         "src/codex-trust.test.ts > the saved key uses the full nanosecond timestamps from stat",
         "src/codex-trust.test.ts > trust saved only for the resolved home does not trust the link",
         "src/codex-trust.test.ts > trusted and managed hooks show only the cached plan summary"
@@ -665,12 +648,39 @@
     },
     {
       "cause": "unattributed",
+      "reason": "ENOENT: no such file or directory opening codex-trust.json",
+      "tests": [
+        "src/codex-trust.test.ts > corrupt and malformed cache entries are never used or repaired on a read"
+      ]
+    },
+    {
+      "cause": "unattributed",
       "reason": "JSON Parse error: Unexpected EOF",
       "tests": [
         "src/main.test.ts > swarm, on demand > a broker started before cloud enable links once the config is written, without a restart by hand",
         "src/main.test.ts > swarm, on demand > daemon restart replaces the running broker with a fresh one, and daemon stop stops it",
         "src/main.test.ts > swarm, on demand > the broker it starts enforces the account's policy file whatever the caller's environment, logs to the relay dir, and survives a null line",
         "src/term.test.ts > a slow reader gets all of a large result > through a socket, as a harness's piped stdio"
+      ]
+    },
+    {
+      "cause": "unattributed",
+      "reason": "TypeError: undefined is not an object (evaluating 'f.starts()[0].env')",
+      "tests": [
+        "src/codex-trust.test.ts > cannot tell after command, removes scratch and leaves the original alone",
+        "src/codex-trust.test.ts > cannot tell after duplicate, removes scratch and leaves the original alone",
+        "src/codex-trust.test.ts > cannot tell after errors, removes scratch and leaves the original alone",
+        "src/codex-trust.test.ts > cannot tell after event, removes scratch and leaves the original alone",
+        "src/codex-trust.test.ts > cannot tell after exit, removes scratch and leaves the original alone",
+        "src/codex-trust.test.ts > cannot tell after id, removes scratch and leaves the original alone",
+        "src/codex-trust.test.ts > cannot tell after init, removes scratch and leaves the original alone",
+        "src/codex-trust.test.ts > cannot tell after json, removes scratch and leaves the original alone",
+        "src/codex-trust.test.ts > cannot tell after missing, removes scratch and leaves the original alone",
+        "src/codex-trust.test.ts > cannot tell after oversize, removes scratch and leaves the original alone",
+        "src/codex-trust.test.ts > cannot tell after shape, removes scratch and leaves the original alone",
+        "src/codex-trust.test.ts > cannot tell after source, removes scratch and leaves the original alone",
+        "src/codex-trust.test.ts > cannot tell after unknown, removes scratch and leaves the original alone",
+        "src/codex-trust.test.ts > cannot tell after warnings, removes scratch and leaves the original alone"
       ]
     },
     {
@@ -697,6 +707,7 @@
       "cause": "unattributed",
       "reason": "expect(received).toEqual(expected)",
       "tests": [
+        "src/codex-trust.test.ts > changing only package.json above the canonical bin directory invalidates cached trust",
         "src/node-smoke.test.ts > under Node, a shell whose stdout is a socket, as Node hands a child, keeps writing to it after a swarm command exits",
         "src/state-fixtures.test.ts > state schemas > claude-version: valid fixtures conform, tolerated ones do not"
       ]
