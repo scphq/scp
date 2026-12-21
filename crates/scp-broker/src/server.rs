@@ -540,9 +540,16 @@ fn unparsable(line: &str, error: &serde_json::Error) -> Value {
     RpcError::invalid_params(message).frame(id)
 }
 
+/// Unpaired surrogates read as U+0000, so the objectives engine or a send's decision or choice refuses the string `invalid_params`.
 fn invalid_unicode_request(line: &str) -> Option<Value> {
     let mut request: Value = serde_json::from_str(&mend_surrogates(line, "\\u0000")?).ok()?;
-    if request["method"].as_str()?.starts_with("obj_") {
+    let method = request["method"].as_str()?;
+    if method.starts_with("obj_")
+        || (matches!(method, "send" | "ask")
+            && ["decision", "choice"]
+                .iter()
+                .any(|k| request["params"].get(k).is_some_and(|v| !v.is_null())))
+    {
         return Some(request);
     }
     if request["method"] != "list" || request["params"].get("query").is_none() {

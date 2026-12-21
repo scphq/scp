@@ -76,13 +76,56 @@
         "wait_s": {
           "type": "number",
           "minimum": 0
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "$ref": "../types.schema.json#/$defs/DecisionInput"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "choice": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
         }
       },
       "required": [
-        "to",
-        "body"
+        "to"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "body"
+          ]
+        },
+        {
+          "required": [
+            "decision"
+          ],
+          "properties": {
+            "decision": {
+              "$ref": "../types.schema.json#/$defs/DecisionInput"
+            }
+          }
+        },
+        {
+          "required": [
+            "choice"
+          ],
+          "properties": {
+            "choice": {
+              "type": "string"
+            }
+          }
+        }
+      ]
     },
     "Result": {
       "type": "object",

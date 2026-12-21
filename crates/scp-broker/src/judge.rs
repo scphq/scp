@@ -43,7 +43,7 @@ fn required<'a>(params: &'a Map<String, Value>, key: &str) -> Result<&'a str, Rp
         .filter(|s| !s.is_empty())
         .ok_or_else(|| RpcError::invalid_params(format!("{key} is required")))
 }
-fn fingerprint(params: &Map<String, Value>, default_ttl: u64) -> String {
+fn fingerprint(params: &Map<String, Value>, default_ttl: u64, origin: &Origin<'_>) -> String {
     let mut to = recipients(params);
     to.sort();
     let mut paths: Vec<_> = params
@@ -55,21 +55,20 @@ fn fingerprint(params: &Map<String, Value>, default_ttl: u64) -> String {
         .collect();
     paths.sort_by_key(Value::to_string);
     let get = |k: &str, default: Value| params.get(k).cloned().unwrap_or(default);
-    hash(
-        &json!([
-            to,
-            params.get("body"),
-            get("kind", json!("message")),
-            get("thread", Value::Null),
-            get("reply_to", Value::Null),
-            get("data_class", json!("public")),
-            paths,
-            get("mime", Value::Null),
-            get("ttl_s", json!(default_ttl)),
-            get("require_reply", Value::Null)
-        ])
-        .to_string(),
-    )
+    let mut print = vec![
+        json!(to),
+        json!(params.get("body")),
+        get("kind", json!("message")),
+        get("thread", Value::Null),
+        get("reply_to", Value::Null),
+        get("data_class", json!("public")),
+        json!(paths),
+        get("mime", Value::Null),
+        get("ttl_s", json!(default_ttl)),
+        get("require_reply", Value::Null),
+    ];
+    print.extend(crate::messages::decided_key(origin));
+    hash(&Value::Array(print).to_string())
 }
 fn recipients(params: &Map<String, Value>) -> Vec<String> {
     match params.get("to") {
@@ -126,7 +125,7 @@ impl Core {
         let parent = match params.get("reply_to") {
             Some(id) if params.get("kind").and_then(Value::as_str) == Some("reply") => {
                 let from = text(sender, "id").ok_or_else(RpcError::internal)?;
-                Some(self.reply_parent(from, id).await?)
+                Some(self.reply_parent(from, id, true).await?)
             }
             _ => None,
         };
@@ -193,19 +192,26 @@ impl Core {
             .filter(|row| !crate::world::is_gone(row))
             .ok_or_else(|| RpcError::new(ErrorCode::Unauthorized, "endpoint released"))?;
         if let Some(client_id) = clean_text(params.get("client_id"), "client_id", 128)? {
-            if let Some(result) = self.held_retry(endpoint, params, &client_id).await? {
+            if let Some(result) = self
+                .held_retry(endpoint, params, &client_id, &origin)
+                .await?
+            {
                 return Ok(result);
             }
-            if let Some(result) = self.judge_seen(endpoint, params, &client_id).await? {
+            if let Some(result) = self
+                .judge_seen(endpoint, params, &client_id, &origin)
+                .await?
+            {
                 return Ok(result);
             }
         }
         let Some(policy) = self.judge.policy.clone().filter(|p| p["mode"] != "off") else {
             return self.send_attempt(endpoint, params, attempt).await;
         };
+        let decided = origin.decision.is_some() || origin.choice.is_some();
         let Some(body) = params.get("body").and_then(Value::as_str).filter(|s| {
             crate::messages::body_cap(&self.limits).is_none_or(|cap| s.len() as u64 <= cap)
-                && find_secret(s).is_none()
+                && (decided || find_secret(s).is_none())
         }) else {
             return self.send_attempt(endpoint, params, attempt).await;
         };
@@ -293,7 +299,12 @@ impl Core {
             ));
         }
         let mut detail = about(params, judge_detail(&verdict, body, &groups));
-        match verdict.verdict.as_str() {
+        // shortcut: a decision or choice the judge would hold or redact is refused instead; upgrade to reviewable holds that show and purge the decision
+        match if decided && verdict.verdict != "pass" {
+            "refuse"
+        } else {
+            verdict.verdict.as_str()
+        } {
             "refuse" => {
                 self.audit("judge_refuse", Some(endpoint), None, detail)
                     .await?;
@@ -318,6 +329,9 @@ impl Core {
                 let now = now_ms();
                 let mut stored_params = params.clone();
                 stored_params.entry("client_id").or_insert(json!(id));
+                // a hold never keeps a decision or choice: only decided hands them on, and the judge refuses those it would hold
+                stored_params.remove("decision");
+                stored_params.remove("choice");
                 let mut stored_verdict =
                     serde_json::to_value(&verdict).map_err(|_| RpcError::internal())?;
                 stored_verdict["boundary"] = detail["boundary"].clone();
@@ -358,7 +372,8 @@ impl Core {
                     )
                     .await?;
                 }
-                self.judge_remember(endpoint, params, &result).await?;
+                self.judge_remember(endpoint, params, &result, &origin)
+                    .await?;
                 Ok(result)
             }
         }
@@ -396,6 +411,7 @@ impl Core {
         from: &str,
         params: &Map<String, Value>,
         client_id: &str,
+        origin: &Origin<'_>,
     ) -> Result<Option<Value>, RpcError> {
         let holds = self
             .store
@@ -421,7 +437,8 @@ impl Core {
             if fingerprint(
                 before.as_object().ok_or_else(RpcError::internal)?,
                 default_ttl,
-            ) != fingerprint(params, default_ttl)
+                &Origin::default(),
+            ) != fingerprint(params, default_ttl, origin)
             {
                 return Err(RpcError::invalid_params(format!(
                     "client_id {client_id} was already used for a different message"
@@ -437,6 +454,7 @@ impl Core {
         from: &str,
         params: &Map<String, Value>,
         client_id: &str,
+        origin: &Origin<'_>,
     ) -> Result<Option<Value>, RpcError> {
         let default_ttl = self.limits.get("ttlDefaultS").unwrap_or(604800);
         let window = self.limits.get("idempotencyS").unwrap_or(86400) as i64 * 1000;
@@ -454,7 +472,8 @@ impl Core {
             )
             .await?;
         if let Some(sent) = sent.first() {
-            if text(sent, "fingerprint") != Some(fingerprint(params, default_ttl).as_str()) {
+            if text(sent, "fingerprint") != Some(fingerprint(params, default_ttl, origin).as_str())
+            {
                 return Err(RpcError::invalid_params(format!(
                     "client_id {client_id} was already used for a different message"
                 )));
@@ -471,11 +490,12 @@ impl Core {
         from: &str,
         params: &Map<String, Value>,
         result: &Value,
+        origin: &Origin<'_>,
     ) -> Result<(), RpcError> {
         if let Some(client_id) = clean_text(params.get("client_id"), "client_id", 128)?
             && result["duplicate"] != true
         {
-            self.store.all("INSERT OR REPLACE INTO judge_sent (from_ep,client_id,fingerprint,result,created_at) VALUES (?,?,?,?,?)",&[string(from),string(client_id),string(fingerprint(params,self.limits.get("ttlDefaultS").unwrap_or(604800))),string(result.to_string()),SqlValue::Int(now_ms())]).await?;
+            self.store.all("INSERT OR REPLACE INTO judge_sent (from_ep,client_id,fingerprint,result,created_at) VALUES (?,?,?,?,?)",&[string(from),string(client_id),string(fingerprint(params,self.limits.get("ttlDefaultS").unwrap_or(604800),origin)),string(result.to_string()),SqlValue::Int(now_ms())]).await?;
         }
         Ok(())
     }

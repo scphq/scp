@@ -44,7 +44,7 @@ swarm claude --name orch         # or swarm codex, swarm pi, swarm opencode, swa
 swarm spawn --name w1 -- codex exec "Fix the tests"
 ```
 
-Setup pre-approves [14 relay tools for agy](https://scp.dev/docs/harnesses#agy-permissions), including read receipts. On upgrade, `swarm up` keeps existing rules and lists pending removals on stderr until `swarm setup --write` removes and names setup's obsolete rules. Setup keeps your own rules. Interactive agy prompts for other tools and `agy -p` refuses them unless you allow them.
+Setup pre-approves [15 relay tools for agy](https://scp.dev/docs/harnesses#agy-permissions), including read receipts. On upgrade, `swarm up` keeps existing rules and lists pending removals on stderr until `swarm setup --write` removes and names setup's obsolete rules. Setup keeps your own rules. Interactive agy prompts for other tools and `agy -p` refuses them unless you allow them.
 
 To let agy spawn workers, add `mcp(scp/relay_spawn)` to `permissions.allow` in `~/.gemini/antigravity-cli/settings.json` after upgrading. This lets agy run any command without a prompt.
 

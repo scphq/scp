@@ -2355,7 +2355,7 @@ export class FederatedCore extends RelayCore {
         kind,
         from,
         targets.map(String).join(","),
-        params.body,
+        params.body ?? "",
         params.mime ?? "text/markdown",
         params.data_class ?? "public",
         JSON.stringify((params.attachments ?? []).map((a) => ({ kind: "path", path: a.path }))),

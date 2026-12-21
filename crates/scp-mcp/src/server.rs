@@ -9,10 +9,11 @@ use crate::render::{
     receipt_lines_with_notes, short_id, strings, widen_text, wrap_message, wrap_peek,
 };
 use crate::tools::{
-    MCP_PROTOCOLS, ToolInputError, ToolResult, agent_search_text, ask_text, bool_arg, delivered,
-    get, group_text, held_text, js, js_trim, list_line, one_of, peek_turns, publish_text, quote,
-    recipients, redacted_text, required, scope_text, seconds, seen_text, selectors, sent_content,
-    shown_rows, status_line, str_arg, text, tool_names, tools_json, topic_text, truthy, whole,
+    MCP_PROTOCOLS, ToolInputError, ToolResult, agent_search_text, ask_text, bool_arg, decide_text,
+    delivered, get, group_text, held_text, js, js_trim, list_line, one_of, peek_turns,
+    publish_text, quote, recipients, redacted_text, required, scope_text, seconds, seen_text,
+    selectors, sent_content, shown_rows, status_line, str_arg, text, tool_names, tools_json,
+    topic_text, truthy, whole,
 };
 use crate::{Claim, LocalFuture, Membership};
 use scp_core::protocol::{CLI_NAME, LIMITS, STATUS_STATES};
@@ -730,7 +731,18 @@ impl Shim {
     }
 
     async fn call(self: &Rc<Self>, method: &str, params: Value) -> Result<Value, CallError> {
-        self.dispatch(method, params, Source::Tool).await
+        self.dispatch(method, params, Source::Tool, None).await
+    }
+
+    /// [`Self::call`], each attempt refused `unavailable` before it is sent when its connection's broker does not list `needs`:
+    /// the capability and the refusal
+    async fn call_serving(
+        self: &Rc<Self>,
+        method: &str,
+        params: Value,
+        needs: Option<(&str, &str)>,
+    ) -> Result<Value, CallError> {
+        self.dispatch(method, params, Source::Tool, needs).await
     }
 
     async fn dispatch(
@@ -738,7 +750,16 @@ impl Shim {
         method: &str,
         params: Value,
         source: Source,
+        needs: Option<(&str, &str)>,
     ) -> Result<Value, CallError> {
+        let serves = || match needs {
+            Some((capability, refusal))
+                if !self.served.borrow().iter().any(|c| c == capability) =>
+            {
+                Err(CallError::relay("unavailable", refusal))
+            }
+            _ => Ok(()),
+        };
         let mut current = self.ensure().await?;
         let endpoint = || {
             self.me
@@ -754,6 +775,7 @@ impl Shim {
             }
             // A close during the report leaves even a non-replayable write unsent.
             if !current.closed() || retried || self.stopped.get() {
+                serves()?;
                 let error = match self.request(&current, method, params.clone()).await {
                     Ok(result) => return Ok(result),
                     Err(error) => error,
@@ -776,7 +798,9 @@ impl Shim {
     }
 
     async fn heartbeat(self: Rc<Self>) {
-        let _ = self.dispatch("whoami", json!({}), Source::Background).await;
+        let _ = self
+            .dispatch("whoami", json!({}), Source::Background, None)
+            .await;
     }
 
     fn me_view(&self) -> Option<Value> {
@@ -1122,6 +1146,32 @@ impl Shim {
                     self.remember(reply);
                 }
                 Ok(text(&ask_text(&result), false))
+            }
+            "relay_decide" => {
+                let mut decision = Map::new();
+                decision.insert("title".into(), Value::String(required(args, "title")?));
+                for key in ["options", "context", "refs"] {
+                    put(&mut decision, key, args.get(key).cloned());
+                }
+                let mut params = Map::new();
+                params.insert("to".into(), "local/".into());
+                params.insert("decision".into(), Value::Object(decision));
+                params.insert("wait_s".into(), seconds(args, ASK_WAIT_DEFAULT_S)?);
+                if bool_arg(args, "private")? == Some(true) {
+                    params.insert("data_class".into(), "private".into());
+                }
+                params.insert("client_id".into(), Value::String(client_id()));
+                let needs = (
+                    "decisions",
+                    "the relay broker serves no decisions: update it",
+                );
+                let result = self
+                    .call_serving("ask", Value::Object(params), Some(needs))
+                    .await?;
+                if let Some(reply) = get(&result, "reply").filter(|r| truthy(Some(r))) {
+                    self.remember(reply);
+                }
+                Ok(text(&decide_text(&result), false))
             }
             "relay_set_status" => {
                 let state = required(args, "state")?;
@@ -1600,6 +1650,7 @@ impl Shim {
                 "inbox",
                 json!({ "wait_s": LIMITS.inject_hold_s, "offer": true }),
                 Source::Background,
+                None,
             )
             .await?;
         *failures = 0;
@@ -1637,7 +1688,7 @@ impl Shim {
             let mut params = Map::new();
             params.insert("seqs".into(), Value::Array(pushed));
             put(&mut params, "hold", get(&result, "hold").cloned());
-            self.dispatch("injected", Value::Object(params), Source::Background)
+            self.dispatch("injected", Value::Object(params), Source::Background, None)
                 .await?;
         }
         Ok(())
@@ -2193,7 +2244,7 @@ mod tests {
         assert_eq!(out[0]["result"]["protocolVersion"], MCP_PROTOCOLS[0]);
         assert_eq!(out[0]["result"]["instructions"], INSTRUCTIONS.as_str());
         assert!(INSTRUCTIONS.contains("\nTo hand work to another agent, call relay_spawn"));
-        assert_eq!(out[1]["result"]["tools"].as_array().map(Vec::len), Some(23));
+        assert_eq!(out[1]["result"]["tools"].as_array().map(Vec::len), Some(24));
         assert_eq!(out[2]["error"]["message"], "unknown tool \"relay_spawn\"");
         let by_id = |id: i64| {
             out.iter()

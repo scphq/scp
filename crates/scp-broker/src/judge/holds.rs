@@ -299,7 +299,10 @@ impl Core {
         }
         let from = text(&row, "from_ep").ok_or_else(RpcError::internal)?;
         let params = stored(&row, "params")?;
-        let original = params.as_object().ok_or_else(RpcError::internal)?;
+        let mut original = params.as_object().ok_or_else(RpcError::internal)?.clone();
+        // a hold from before decisions may keep these members: never a checked decision or choice
+        original.remove("decision");
+        original.remove("choice");
         let mut sent = original.clone();
         let mut detail = stored_detail(&row)?;
         let by = self
@@ -379,7 +382,11 @@ impl Core {
                 string(&by),
                 string(params),
                 string(verdict),
-                string(super::fingerprint(original, ttl)),
+                string(super::fingerprint(
+                    &original,
+                    ttl,
+                    &crate::messages::Origin::default(),
+                )),
                 detail
                     .get("redacted")
                     .map_or(SqlValue::Null, |v| string(v.to_string())),
@@ -409,6 +416,7 @@ impl Core {
                         objectives: kept.is_some(),
                         obj_tag: kept.as_ref().map(|k| (k["via"].as_str(), &k["obj"])),
                         provider_ask: ask.as_ref(),
+                        ..crate::messages::Origin::default()
                     },
                 )
                 .await?;
@@ -469,7 +477,14 @@ impl Core {
             result["redacted"] = detail["redacted"].clone();
         }
         if (decision.is_none() || settle)
-            && let Err(error) = self.judge_remember(from, original, &result).await
+            && let Err(error) = self
+                .judge_remember(
+                    from,
+                    &original,
+                    &result,
+                    &crate::messages::Origin::default(),
+                )
+                .await
         {
             tracing::warn!(%error, "released message receipt failed");
         }

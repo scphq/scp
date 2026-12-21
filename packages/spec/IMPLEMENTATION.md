@@ -406,6 +406,7 @@ The server advertises the wake again on each connection. It suppresses duplicate
 | `relay_inbox` | `wait_s` (0 to 50), `ack` (default true) | `inbox`, `ack` |
 | `relay_ask` | `to`, `body`, `wait_s` (default 30), `require_reply?` | `ask` |
 | `relay_ask_wait` | `id`, `wait_s` (default 30) | `ask_wait` |
+| `relay_decide` | `title`, `options` (1 to 16 `{id, label, effect?, recommended?}`), `context?`, `refs?`, `private?`, `wait_s` (default 30) | `ask {to: "local/", decision}` with a `client_id` (SPEC section 7.14) |
 | `relay_set_status` | `state`, `note?` | `status` |
 | `relay_set_now` | `now` | `status {note}` |
 | `relay_set_title` | `title` (at most 64) | `title` |
@@ -419,6 +420,7 @@ The server advertises the wake again on each connection. It suppresses duplicate
 
 - `relay_spawn` is listed only when the server is given a way to spawn. Without `cwd` the worker runs in the caller's working directory when that exists. `harness` builds `claude -p <task>` or `codex exec <task>`, with `--model <model>` when given. It returns the worker's name and its runner's pid once its harness started; a failed spawn is a tool error carrying the spawn's message.
 - `relay_send` adds a line pointing to `relay_status` with the message's short id when a recipient's state is `running` or `starting`.
+- `relay_decide` refuses `unavailable` ("the relay broker serves no decisions: update it") when the broker of the connection a call attempt uses does not list `decisions`, checked again on the connection a retry opens; the broker writes the question's body. An answer is shown as `relay_ask` shows a reply, its block carrying `choice="<id>"` unless the human answered in their own words; without one the tool says `decision <id> has no answer yet: end your turn, since your user's answer reaches you as a message; relay_ask_wait with id <id> waits for it here instead`.
 - `relay_inbox` precedes a message with `shown_at` by the line `(a hook already showed you this at <HH:MM:SS>; that copy may reach you after this call)`.
 
 With `--channels`, the server advertises the `claude/channel` experimental capability and pushes messages as `notifications/claude/channel` (SPEC section 8.4). It pushes only to a client that declares the capability, or to the Claude Code that `swarm claude [--name N or --as N] [--] [claude args...]` started: the launcher adds `--dangerously-load-development-channels server:scp` after the user's arguments (before any `--`), unless they already name `server:scp`, and runs claude with `SCP_CHANNELS=<its pid>` (and `SCP_NAME=N` when named); the server pushes when its harness's parent is that pid. The launcher refuses to start when Claude Code has no `scp` mount with `--channels` at user, local or project (`.mcp.json`) scope, or when `--strict-mcp-config` comes without `--mcp-config`; with `--mcp-config` it trusts that configuration and warns. Without `--name`, in auto join mode, and unless the arguments set a system prompt, it also passes `--append-system-prompt` asking the session to pick a name with `swarm name <name>`. Any other client keeps the hook path, since a push marks the delivery injected. `setup` mounts Claude Code's server with `--channels`.
@@ -493,7 +495,7 @@ Kimi Code reads hooks from the `[[hooks]]` tables of `~/.kimi-code/config.toml` 
 
 agy reads hooks from `~/.gemini/config/hooks.json` (user) or `<repo>/.agents/hooks.json` (project) and MCP servers from `~/.gemini/config/mcp_config.json` or `<repo>/.agents/mcp_config.json`.
 
-Both CLIs read the active preset in `schema/cli/agy-tools.json`. With `B+status`, setup pre-approves 14 tools for agy.
+Both CLIs read the active preset in `schema/cli/agy-tools.json`. With `B+status`, setup pre-approves 15 tools for agy.
 
 - Setup allows `relay_send`, `relay_ask`, `relay_ask_wait`, `relay_reply`, `relay_inbox`, `relay_list`, `relay_peers`, `relay_publish`, `relay_subscribe`, `relay_whoami`, `relay_set_status`, `relay_set_now`, `relay_set_title` and `relay_status`.
 - Setup no longer pre-approves `relay_join`, `relay_link_accept`, `relay_leave`, `relay_rules`, `relay_group`, `relay_topics`, `relay_objectives`, `relay_peek`, `relay_set_peek` and `relay_spawn`.

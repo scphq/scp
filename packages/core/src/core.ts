@@ -20,6 +20,7 @@ import {
   type AuditRow,
   type Claim,
   type DataClass,
+  type Decision,
   type EndpointKind,
   type EndpointView,
   type Envelope,
@@ -108,7 +109,7 @@ import { utf8Bytes } from "./utf8"
 import { isTopicAddress, narrowsAccess, localTopic, parseTopic, topicAccess, topicPublish } from "./topics"
 import type { ObjCaller, ObjEvent, ObjLimits, ObjPrincipalView } from "./obj-types"
 import { objParts } from "./obj-provider"
-import { migrateObjectives, type ObjEndpointState, type ObjHost, Objectives } from "./objectives"
+import { migrateObjectives, type ObjEndpointState, type ObjHost, Objectives, wellFormed } from "./objectives"
 
 const GENERIC_SQL = `harness IN (${[...GENERIC_HARNESSES].map((h) => `'${h}'`).join(", ")})`
 
@@ -519,6 +520,9 @@ export interface MessageRow {
   via?: string | null
   topic_seq?: number | null
   obj?: string | null
+  decision?: string | null
+  choice?: string | null
+  answered_at?: number | null
 }
 
 /** the ids a viewer sees, as a set or decided per id */
@@ -914,6 +918,84 @@ export function oneLine(value: unknown, field: string, max: number): string | nu
   return cleanText(typeof value === "string" ? value.replace(/\s+/g, " ") : value, field, max)
 }
 
+const OPTION_ID = /^[a-z0-9][a-z0-9_-]{0,31}$/
+const DECISION_TYPE = /^[a-z][a-z0-9_-]{0,31}$/
+
+function decisionMembers(value: unknown, what: string, known: string[]): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new RelayError("invalid_params", `${what} is an object`)
+  for (const key of Object.keys(value)) if (!known.includes(key)) throw new RelayError("invalid_params", `${what} takes no ${key}`)
+  return value as Record<string, unknown>
+}
+
+/** a send's `decision` as the broker stores it (SPEC 7.14): checked, its text cleaned, empty and false members dropped, null as absent */
+export function decisionParam(value: unknown): Decision {
+  const d = decisionMembers(value, "decision", ["type", "title", "context", "options", "refs"])
+  const type = d.type ?? "choice"
+  if (typeof type !== "string" || !DECISION_TYPE.test(type))
+    throw new RelayError("invalid_params", "decision.type is a lowercase name of at most 32 characters")
+  const title = oneLine(d.title, "decision.title", 200)
+  if (!title) throw new RelayError("invalid_params", "decision.title is the question, one line")
+  const context = cleanText(d.context, "decision.context", 4096)
+  if (!Array.isArray(d.options) || d.options.length < 1 || d.options.length > 16)
+    throw new RelayError("invalid_params", "decision.options holds 1 to 16 options")
+  const ids = new Set<string>()
+  const options = d.options.map((raw) => {
+    const o = decisionMembers(raw, "a decision option", ["id", "label", "effect", "recommended"])
+    if (typeof o.id !== "string" || !OPTION_ID.test(o.id) || ids.has(o.id))
+      throw new RelayError("invalid_params", "an option's id is a lowercase name of at most 32 characters, unique in the decision")
+    ids.add(o.id)
+    const label = oneLine(o.label, `option ${o.id}'s label`, 200)
+    if (!label) throw new RelayError("invalid_params", `option ${o.id} needs a label`)
+    const effect = oneLine(o.effect, `option ${o.id}'s effect`, 280)
+    if (o.recommended != null && typeof o.recommended !== "boolean") throw new RelayError("invalid_params", "recommended is true or false")
+    return { id: o.id, label, ...(effect ? { effect } : {}), ...(o.recommended === true ? { recommended: true as const } : {}) }
+  })
+  if (options.filter((o) => o.recommended).length > 1) throw new RelayError("invalid_params", "at most one option is recommended")
+  if (d.refs != null && (!Array.isArray(d.refs) || d.refs.length > 8)) throw new RelayError("invalid_params", "decision.refs holds at most 8 references")
+  const refs = ((d.refs ?? []) as unknown[]).map((ref) => {
+    const line = oneLine(ref, "a decision ref", 512)
+    if (!line) throw new RelayError("invalid_params", "a decision ref is a non-empty line")
+    return line
+  })
+  return { type, title, ...(context ? { context } : {}), options, ...(refs.length ? { refs } : {}) }
+}
+
+/** the body the broker writes for a decision (SPEC 7.14) */
+export function decisionBody(d: Decision): string {
+  const options = d.options.map((o) => `- [${o.id}] ${o.label}${o.recommended ? " (recommended)" : ""}${o.effect ? ` - ${o.effect}` : ""}`)
+  return [
+    d.title,
+    ...(d.context ? [d.context] : []),
+    ["Options:", ...options].join("\n"),
+    ...(d.refs ? [`Refs: ${d.refs.join(", ")}`] : []),
+    "Answer with one option's id, or in your own words.",
+  ].join("\n\n")
+}
+
+/** a stored decision as idempotency keys and judge fingerprints compare it, in an order no JSON member order changes */
+export function decisionKey(d: Decision): unknown[] {
+  return [d.type, d.title, d.context ?? null, d.options.map((o) => [o.id, o.label, o.effect ?? null, o.recommended === true]), d.refs ?? []]
+}
+
+/** what {@link RelayCore.decided} checked at a send's entry: the only source the core stores or hashes a decision or a choice from */
+export type Decided = { decision?: Decision; choice?: string }
+
+/** the idempotency and fingerprint members of a decided send; none for any other, so its key stays as it was */
+export function decidedKey(decided: Decided | undefined): unknown[] {
+  return [...(decided?.decision ? [["decision", decisionKey(decided.decision)]] : []), ...(decided?.choice ? [["choice", decided.choice]] : [])]
+}
+
+/** a stored decision: JSON of an object with a string title and an options array; anything else counts as none */
+function storedDecision(text: string | null | undefined): Decision | undefined {
+  if (!text) return undefined
+  try {
+    const value = JSON.parse(text) as Partial<Decision> | null
+    return value && typeof value === "object" && typeof value.title === "string" && Array.isArray(value.options) ? (value as Decision) : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export function cleanLabels(labels: unknown): Record<string, string> {
   if (labels === undefined || labels === null) return {}
   if (typeof labels !== "object" || Array.isArray(labels)) throw new RelayError("invalid_params", "labels must be an object of strings")
@@ -1062,6 +1144,10 @@ export class RelayCore {
     if (!messageColumns.includes("via")) this.sql.all(`ALTER TABLE messages ADD COLUMN via TEXT`)
     if (!messageColumns.includes("topic_seq")) this.sql.all(`ALTER TABLE messages ADD COLUMN topic_seq INTEGER`)
     if (!messageColumns.includes("obj")) this.sql.all(`ALTER TABLE messages ADD COLUMN obj TEXT`)
+    if (!messageColumns.includes("decision")) this.sql.all(`ALTER TABLE messages ADD COLUMN decision TEXT`)
+    if (!messageColumns.includes("choice")) this.sql.all(`ALTER TABLE messages ADD COLUMN choice TEXT`)
+    if (!messageColumns.includes("answered_at")) this.sql.all(`ALTER TABLE messages ADD COLUMN answered_at INTEGER`)
+    this.sql.all(`CREATE INDEX IF NOT EXISTS messages_open_decisions ON messages (id) WHERE decision IS NOT NULL AND answered_at IS NULL`)
     migrateObjectives(this.sql, this.sqliteReviewGuards())
     const endpointColumns = this.sql.all<{ name: string }>(`PRAGMA table_info(endpoints)`).map((c) => c.name)
     if (!endpointColumns.includes("session")) this.sql.all(`ALTER TABLE endpoints ADD COLUMN session TEXT`)
@@ -2363,6 +2449,8 @@ export class RelayCore {
         row.id,
       )
     this.sql.all(`DELETE FROM peek_turns WHERE endpoint = ?`, row.id)
+    // an open decision ends with the incarnation that asked it
+    this.sql.all(`UPDATE messages SET answered_at = ? WHERE from_ep = ? AND decision IS NOT NULL AND answered_at IS NULL`, now, row.id)
     this.wakeDone(row.id, "reset")
     let dropped = 0
     if (kind === "grant") {
@@ -4498,6 +4586,7 @@ export class RelayCore {
   }
 
   private transferIdentity(row: EndpointRow, held: EndpointRow): void {
+    this.sql.all(`UPDATE messages SET from_ep = ? WHERE from_ep = ? AND decision IS NOT NULL AND expires_at > ?`, row.id, held.id, this.now())
     this.sql.all(`UPDATE grants SET issuer = ? WHERE issuer = ?`, row.id, held.id)
     this.sql.all(`UPDATE grants SET under = ? WHERE under = ?`, row.id, held.id)
     this.sql.all(`UPDATE grants SET used_by = ? WHERE used_by = ?`, row.id, held.id)
@@ -5001,7 +5090,7 @@ export class RelayCore {
     const firstReply =
       kind === "reply" &&
       parent?.from_ep === recipient.id &&
-      one(this.sql, `SELECT 1 FROM deliveries WHERE message_id = ? AND endpoint = ?`, parent.id, from) !== undefined &&
+      (this.askedHuman(parent, sender) || one(this.sql, `SELECT 1 FROM deliveries WHERE message_id = ? AND endpoint = ?`, parent.id, from) !== undefined) &&
       one(this.sql, `SELECT 1 FROM messages WHERE reply_to = ? AND from_ep = ? AND kind = 'reply'`, parent.id, from) === undefined
     if (!firstReply) {
       const unacked = one<{ n: number }>(
@@ -5085,14 +5174,15 @@ export class RelayCore {
   }
 
   /** the checks every send and publish makes on its own fields, in order, before it resolves any recipient */
-  private sendFields(from: string, params: SendParams, origin: { tty?: boolean; unverified?: boolean }) {
+  private sendFields(from: string, params: SendParams, origin: { tty?: boolean; unverified?: boolean; decided?: Decided }) {
     const sender = this.mustEndpoint(from)
     const senderTty = sender.kind === "human" ? (origin.tty === true ? 1 : 0) : null
     const unverified = sender.kind === "human" && origin.unverified === true
     const now = this.now()
     const clientId = cleanText(params.client_id, "client_id", 128)
-    if (typeof params.body !== "string") throw new RelayError("invalid_params", "body must be a string")
-    const bytes = utf8Bytes(params.body)
+    const body = params.body
+    if (typeof body !== "string") throw new RelayError("invalid_params", "body must be a string")
+    const bytes = utf8Bytes(body)
     if (bytes > LIMITS.bodyBytes) throw new RelayError("too_large", `the body is ${bytes} bytes, more than ${LIMITS.bodyBytes}`)
     const kind = params.kind ?? "message"
     if (!MESSAGE_KINDS.includes(kind)) throw new RelayError("invalid_params", `kind must be one of ${MESSAGE_KINDS.join(", ")}`)
@@ -5112,9 +5202,77 @@ export class RelayCore {
         throw new RelayError("invalid_params", "an attachment is {kind: path, path: an absolute path}")
       }
     }
-    const secret = findSecret(params.body) ?? attachments.map((a) => findSecret(a.path)).find(Boolean) ?? null
+    // decided scanned each string of a decision or choice: their joined body would match across fields
+    const secret = (origin.decided ? null : findSecret(body)) ?? attachments.map((a) => findSecret(a.path)).find(Boolean) ?? null
     if (secret) throw this.refuse(from, "secret_refused", `the message looks like it carries a credential (${secret}); send a reference instead`)
-    return { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments }
+    return { sender, senderTty, unverified, now, clientId, body, bytes, kind, dataClass, mime, ttl, attachments }
+  }
+
+  /**
+   * a send's `decision` or `choice`, and any reply to a decision (SPEC 7.14), checked where the send enters, before the judge or any routing:
+   * a decision goes from an agent of this machine to its human alone and gets the body the broker writes for it; a reply to one comes from
+   * that human, goes to the decision's sender alone and comes before it expires; a choice's body is `[<id>] <label>`, then the human's note.
+   * The params come back without either member, which only `decided` carries on to {@link send}
+   */
+  decided(from: string, params: SendParams): { params: SendParams; decided?: Decided } {
+    const { decision, choice, ...rest } = params
+    const kind = params.kind ?? "message"
+    if (decision == null && choice == null && (kind !== "reply" || params.reply_to === undefined)) return { params: rest as SendParams }
+    if ((decision != null || choice != null) && !wellFormed(params))
+      throw new RelayError("invalid_params", "a send with a decision or choice holds U+0000 or an unpaired surrogate")
+    const sender = this.mustEndpoint(from)
+    const targets = [params.to].flat()
+    const target = (): EndpointRow | undefined => {
+      const [only] = targets
+      if (targets.length !== 1 || typeof only !== "string" || /^(group:|tree:)/.test(only.trim())) return undefined
+      try {
+        return this.resolve(only)
+      } catch (error) {
+        if (error instanceof RelayError) return undefined
+        throw error
+      }
+    }
+    const scan = (texts: (string | undefined)[], what: string) => {
+      for (const text of texts) {
+        const secret = text ? findSecret(text) : null
+        if (secret) throw this.refuse(from, "secret_refused", `${what} looks like it carries a credential (${secret}); send a reference instead`)
+      }
+    }
+    if (decision != null) {
+      if (choice != null || kind !== "request") throw new RelayError("invalid_params", "a decision goes on a request")
+      if (params.body !== undefined) throw new RelayError("invalid_params", "a decision carries no body: the broker writes it from the decision")
+      const to = target()
+      if (sender.kind !== "agent" || !this.localRow(sender) || to?.kind !== "human" || !this.localRow(to))
+        throw new RelayError("invalid_params", "a decision goes from an agent of this machine to its human alone (to local/)")
+      const stored = decisionParam(decision)
+      scan([stored.type, stored.title, stored.context, ...stored.options.flatMap((o) => [o.id, o.label, o.effect]), ...(stored.refs ?? [])], "the decision")
+      return { params: { ...rest, body: decisionBody(stored) } as SendParams, decided: { decision: stored } }
+    }
+    if (choice != null) {
+      if (typeof choice !== "string" || !OPTION_ID.test(choice)) throw new RelayError("invalid_params", "choice is the id of an option of the decision")
+      if (kind !== "reply" || params.reply_to === undefined) throw new RelayError("invalid_params", "a choice goes on a reply to a decision")
+      if (params.body !== undefined && typeof params.body !== "string") throw new RelayError("invalid_params", "body must be a string")
+    }
+    const named =
+      choice != null ? this.replyParent(from, params.reply_to, true) : one<MessageRow>(this.sql, `SELECT * FROM messages WHERE id = ?`, String(params.reply_to))
+    const asked = storedDecision(named?.decision)
+    if (choice == null && !asked) return { params: rest as SendParams }
+    const parent = choice != null ? named! : this.replyParent(from, params.reply_to, true)
+    const option = asked?.options.find((o) => o.id === choice)
+    if (choice != null && !option) throw new RelayError("invalid_params", `${choice} is not an option of a decision ${parent.id}`)
+    const to = target()
+    if (!this.askedHuman(parent, sender) || !to || !this.localRow(to) || to.id !== parent.from_ep)
+      throw new RelayError("invalid_params", "a reply to a decision goes from the human it asked to the decision's sender alone")
+    if (parent.expires_at <= this.now()) throw new RelayError("not_found", `the decision ${parent.id} expired`)
+    if (choice == null || !option) return { params: rest as SendParams }
+    const note = params.body ?? ""
+    scan([choice, note], "the message")
+    return { params: { ...rest, body: `[${choice}] ${option.label}${note ? `\n\n${note}` : ""}` } as SendParams, decided: { choice } }
+  }
+
+  /** whether `row` is the human a stored decision `message` asked: decisions go to this machine's human alone */
+  private askedHuman(message: MessageRow, row: EndpointRow): boolean {
+    return storedDecision(message.decision) !== undefined && row.kind === "human" && this.localRow(row)
   }
 
   private sendTarget(sender: EndpointRow, address: string, replyTo: MessageRow | undefined, unverified: boolean): EndpointRow {
@@ -5125,18 +5283,27 @@ export class RelayCore {
     })
   }
 
+  /** `origin.decided`: what {@link decided} checked; `params` never supply a decision or a choice */
   send(
     from: string,
     params: SendParams,
-    origin: { tty?: boolean; unverified?: boolean; link?: "session" | "self"; objectives?: boolean; obj?: ObjTag; release?: HoldRelease } = {},
+    origin: {
+      tty?: boolean
+      unverified?: boolean
+      link?: "session" | "self"
+      objectives?: boolean
+      obj?: ObjTag
+      release?: HoldRelease
+      decided?: Decided
+    } = {},
   ): SendResult {
     if ("link" in params) throw new RelayError("invalid_params", "link is set by the relay, not the sender")
-    const { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
+    const { sender, senderTty, unverified, now, clientId, body, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
 
     const targets = Array.isArray(params.to) ? params.to : [params.to]
     if (targets.length < 1 || targets.length > LIMITS.recipients) throw new RelayError("invalid_params", `to takes 1 to ${LIMITS.recipients} addresses`)
 
-    const parent = params.reply_to === undefined ? undefined : this.replyParent(from, params.reply_to)
+    const parent = params.reply_to === undefined ? undefined : this.replyParent(from, params.reply_to, kind === "reply")
     const fanOut: string[] = []
     const resolved: EndpointRow[] = []
     const unjoined = new Map<string, GrantRow>()
@@ -5185,7 +5352,7 @@ export class RelayCore {
     const payloadHash = this.hash(
       JSON.stringify([
         [...recipients.map((r) => r.id), ...pending.map((p) => p.key)].sort(),
-        params.body,
+        body,
         kind,
         requestedThread,
         parent?.id ?? null,
@@ -5195,6 +5362,7 @@ export class RelayCore {
         ttl,
         params.require_reply === true,
         ...(origin.link ? [origin.link] : []),
+        ...decidedKey(origin.decided),
       ]),
     )
     if (clientId) {
@@ -5251,19 +5419,26 @@ export class RelayCore {
 
     const result = this.tx(() => {
       origin.release?.resolve()
+      if (kind === "reply" && parent && storedDecision(parent.decision)) {
+        if (!this.askedHuman(parent, sender) || recipients.length !== 1 || pending.length || recipients[0]!.id !== parent.from_ep)
+          throw new RelayError("invalid_params", "a reply to a decision goes from the human it asked to the decision's sender alone")
+        if (parent.expires_at <= now) throw new RelayError("not_found", `the decision ${parent.id} expired`)
+        if (!this.sql.all(`UPDATE messages SET answered_at = ? WHERE id = ? AND answered_at IS NULL RETURNING id`, now, parent.id).length)
+          throw new RelayError("invalid_params", "this decision is already answered")
+      }
       const id = newId("msg", now)
       const expires = now + ttl * 1000
       const to = targets.length === 1 ? String(targets[0]) : targets.join(",")
       this.sql.all(
-        `INSERT INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, link_parent, via, obj)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO messages (id, thread, reply_to, kind, from_ep, to_addr, body, mime, data_class, attachments, hop, created_at, expires_at, sender_tty, require_reply, link_parent, via, obj, decision, choice)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         id,
         thread,
         parent?.id ?? null,
         kind,
         from,
         to,
-        params.body,
+        body,
         mime,
         dataClass,
         JSON.stringify(attachments.map((a) => ({ kind: "path", path: a.path }))),
@@ -5275,6 +5450,8 @@ export class RelayCore {
         origin.link ? this.address(sender) : null,
         origin.obj?.via ?? null,
         origin.obj?.obj ? JSON.stringify(origin.obj.obj) : null,
+        origin.decided?.decision ? JSON.stringify(origin.decided.decision) : null,
+        origin.decided?.choice ?? null,
       )
       if (origin.obj?.comment) {
         const { comment, to } = origin.obj
@@ -5285,8 +5462,8 @@ export class RelayCore {
       }
       if (parent) this.sql.all(`UPDATE deliveries SET acked_at = ? WHERE message_id = ? AND endpoint = ? AND acked_at IS NULL`, now, parent.id, from)
       if (parent && kind === "reply" && parent.thread.startsWith("obj:")) {
-        if (this.objExternal) this.objExternal.answered(parent.id, from, params.body)
-        else this.objectives.answered(parent.id, from, params.body)
+        if (this.objExternal) this.objExternal.answered(parent.id, from, body)
+        else this.objectives.answered(parent.id, from, body)
       }
       const deliveries: SendResult["deliveries"] = []
       for (const recipient of recipients) {
@@ -5467,6 +5644,28 @@ export class RelayCore {
       const envelope = this.envelope(row, row.seq)
       return row.acked_at !== null && row.deferred_at !== null ? { ...envelope, shown_at: new Date(row.deferred_at).toISOString() } : envelope
     })
+  }
+
+  /**
+   * the open decisions addressed to `endpoint`, oldest first, after the decision id `after`: stored, unanswered and unexpired, whatever became
+   * of their deliveries. Only this machine's human is ever asked one
+   */
+  decisions(endpoint: string, options: { after?: unknown; limit?: unknown } = {}): { decisions: Envelope[]; next: string | null } {
+    if (options.after !== undefined && typeof options.after !== "string") throw new RelayError("invalid_params", "after is a decision's id")
+    if (options.limit !== undefined && typeof options.limit !== "number") throw new RelayError("invalid_params", "limit is a number")
+    const after = options.after ?? null
+    const row = this.mustEndpoint(endpoint)
+    if (row.kind !== "human" || !this.localRow(row)) return { decisions: [], next: after }
+    const limit = Math.min(Math.max(1, Math.floor(options.limit ?? LIMITS.inboxPage)), LIMITS.inboxPage)
+    const rows = this.sql.all<MessageRow>(
+      `SELECT * FROM messages WHERE decision IS NOT NULL AND answered_at IS NULL AND expires_at > ? AND id > ?
+       AND CASE WHEN json_valid(decision) THEN json_type(decision, '$.title') = 'text' AND json_type(decision, '$.options') = 'array' ELSE 0 END
+       ORDER BY id LIMIT ?`,
+      this.now(),
+      after ?? "",
+      limit,
+    )
+    return { decisions: rows.map((message) => this.envelope(message, undefined, endpoint)), next: rows.at(-1)?.id ?? after }
   }
 
   /**
@@ -6410,9 +6609,11 @@ export class RelayCore {
    * the message a reply from `from` names: one in a thread it sent or got a message in. Only one it got passes the scope as a reply
    * ({@link decide}), so a reply to another message of the thread reaches no one an ordinary send would not
    */
-  private replyParent(from: string, id: unknown): MessageRow {
+  private replyParent(from: string, id: unknown, reply = false): MessageRow {
     const parent = one<MessageRow>(this.sql, `SELECT * FROM messages WHERE id = ?`, String(id))
-    if (!parent || !this.member(parent.thread, from)) throw new RelayError("not_found", `no message ${id} to reply to`)
+    // the human may answer an open decision after the sweep dropped the delivery it acknowledged
+    const open = reply && parent && storedDecision(parent.decision) && parent.answered_at === null && parent.expires_at > this.now() && from === this.humanId()
+    if (!parent || !(open || this.member(parent.thread, from))) throw new RelayError("not_found", `no message ${id} to reply to`)
     return parent
   }
 
@@ -6485,15 +6686,20 @@ export class RelayCore {
   }
 
   private firstReply(endpoint: string, request: string, now: number) {
+    // a decision is answered by the human it asked, whatever became of its delivery
+    const decision = storedDecision(one<{ decision: string | null }>(this.sql, `SELECT decision FROM messages WHERE id = ?`, request)?.decision) !== undefined
+    const answerer = decision
+      ? `m.from_ep = ?`
+      : `(m.from_ep IN (SELECT a.endpoint FROM deliveries a WHERE a.message_id = m.reply_to) OR NOT EXISTS (SELECT 1 FROM deliveries a WHERE a.message_id = m.reply_to))`
     return one<MessageRow & { seq: number }>(
       this.sql,
       `SELECT m.*, d.seq AS seq FROM messages m JOIN deliveries d ON d.message_id = m.id
-       WHERE m.reply_to = ? AND m.kind = 'reply' AND d.endpoint = ? AND d.expires_at > ?
-       AND (m.from_ep IN (SELECT a.endpoint FROM deliveries a WHERE a.message_id = m.reply_to) OR NOT EXISTS (SELECT 1 FROM deliveries a WHERE a.message_id = m.reply_to))
+       WHERE m.reply_to = ? AND m.kind = 'reply' AND d.endpoint = ? AND d.expires_at > ? AND ${answerer}
        ORDER BY d.seq LIMIT 1`,
       request,
       endpoint,
       now,
+      ...(decision ? [this.humanId()] : []),
     )
   }
 
@@ -8430,6 +8636,7 @@ export class RelayCore {
   /** whether `row` got `message` since its last takeover: a delivery here, or for another machine's row, an address the message was sent to */
   protected got(message: MessageRow, row: EndpointRow): boolean {
     if (row.reset_at !== null && message.created_at <= row.reset_at) return false
+    if (this.askedHuman(message, row)) return true
     if (one(this.sql, `SELECT 1 FROM deliveries WHERE message_id = ? AND endpoint = ?`, message.id, row.id)) return true
     return !this.localRow(row) && message.to_addr.split(",").some((address) => this.lookup(address)?.id === row.id)
   }
@@ -9674,7 +9881,7 @@ export class RelayCore {
   ): Published {
     if ("link" in params) throw new RelayError("invalid_params", "link is set by the relay, not the sender")
     if (Array.isArray(params.to)) throw new RelayError("invalid_params", "a publish goes to one topic")
-    const { sender, senderTty, unverified, now, clientId, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
+    const { sender, senderTty, unverified, now, clientId, body, bytes, kind, dataClass, mime, ttl, attachments } = this.sendFields(from, params, origin)
     if (params.require_reply !== undefined) throw new RelayError("invalid_params", "a publish requires no reply: ask the agent whose answer you need")
     if (params.live !== undefined) throw new RelayError("invalid_params", "live goes only on a send")
     if (kind === "reply" || params.reply_to !== undefined)
@@ -9694,7 +9901,7 @@ export class RelayCore {
     }
     const requestedThread = this.threadRef(from, cleanText(params.thread, "thread", 64))
     const payloadHash = this.hash(
-      JSON.stringify([`topic:${topic.id}`, params.body, kind, requestedThread, dataClass, attachments.map((a) => a.path).sort(), mime, ttl]),
+      JSON.stringify([`topic:${topic.id}`, body, kind, requestedThread, dataClass, attachments.map((a) => a.path).sort(), mime, ttl]),
     )
     if (clientId) {
       const seen = one<{ result: string; payload_hash: string; created_at: number }>(
@@ -9770,7 +9977,7 @@ export class RelayCore {
         kind,
         from,
         address,
-        params.body,
+        body,
         mime,
         dataClass,
         JSON.stringify(attachments.map((a) => ({ kind: "path", path: a.path }))),
@@ -11403,6 +11610,7 @@ export class RelayCore {
     const seen = sender && to ? relation(this.subject(sender), this.subject(to)) : undefined
     const rel = seen === "human" && row.sender_tty === 0 ? "human, no terminal" : seen
     const kin = this.kinship(sender, to, row.created_at)
+    const decision = storedDecision(row.decision)
     return {
       ...(seq !== undefined ? { seq } : {}),
       id: row.id,
@@ -11432,6 +11640,8 @@ export class RelayCore {
       ...(row.link_parent ? { link: { parent: row.link_parent } } : {}),
       ...(row.via ? { via: row.via } : kin),
       ...(row.obj ? { obj: JSON.parse(row.obj) as NonNullable<Envelope["obj"]> } : {}),
+      ...(decision ? { decision } : {}),
+      ...(row.choice ? { choice: row.choice } : {}),
     }
   }
 
@@ -11496,7 +11706,7 @@ export class RelayCore {
       return { sender: named(sender), recipients: this.topicReach(sender, params.to, unverified).map(named), tree: sender.tree ?? sender.id }
     const targets = Array.isArray(params.to) ? params.to : [params.to]
     if (targets.length < 1 || targets.length > LIMITS.recipients) throw new RelayError("invalid_params", `to takes 1 to ${LIMITS.recipients} addresses`)
-    const parent = params.reply_to === undefined ? undefined : this.replyParent(from, params.reply_to)
+    const parent = params.reply_to === undefined ? undefined : this.replyParent(from, params.reply_to, params.kind === "reply")
     const replyTo = params.kind === "reply" ? parent : undefined
     const resolved: EndpointRow[] = []
     const pending: (PolicySubject & { address: string })[] = []
