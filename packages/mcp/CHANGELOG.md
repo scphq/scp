@@ -1,5 +1,14 @@
 # @scp-dev/mcp
 
+## 0.7.6
+
+### Patch Changes
+
+- Updated dependencies [4903412]
+- Updated dependencies [fed3b2e]
+  - @scp-dev/core@0.26.3
+  - @scp-dev/broker@0.19.3
+
 ## 0.7.5
 
 ### Patch Changes
