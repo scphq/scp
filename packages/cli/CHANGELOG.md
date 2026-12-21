@@ -1,5 +1,21 @@
 # @scp-dev/cli
 
+## 2.2.3
+
+### Patch Changes
+
+- 4903412: The native broker now finds the human endpoint by its handle when it picks the view of a human without a terminal or an observer, and renders local addresses by the same handle rule as the TypeScript broker, so a retired human endpoint left by an earlier hub link renders as `local/_gone_<id>` instead of `local/`.
+- dc92468: fix a client timeout on the native broker's first start with a large store that has never been swept.
+- fed3b2e: keep contact sender IDs stable across bridge reconnects and clean up retired human and system proxies under the same retention rules as retired agents.
+- f823174: show where the Codex hook trust check timed out and whether setup wrote the expected entry when a harness listing times out.
+- 9878c19: On Windows, swarm now finds harnesses in PATH and PATHEXT order and runs npm-installed commands directly through Node or their native executable. Setup also records the paths needed to run an npm-installed swarm from desktop apps.
+- Updated dependencies [4903412]
+- Updated dependencies [fed3b2e]
+  - @scp-dev/core@0.26.3
+  - @scp-dev/broker@0.19.3
+  - @scp-dev/hub@0.20.3
+  - @scp-dev/mcp@0.7.6
+
 ## 2.2.2
 
 ### Patch Changes
