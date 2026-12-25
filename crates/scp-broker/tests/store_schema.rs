@@ -27,7 +27,11 @@ const FEDERATED: [(&str, &str); 8] = [
     ("mirrored_active", "INTEGER"),
 ];
 
-const TS_ONLY_OBJECTS: &[(&str, &str)] = &[];
+const TS_ONLY_OBJECTS: &[(&str, &str)] = &[
+    // The TypeScript core reads its active agents through these.
+    ("index", "endpoints_active"),
+    ("index", "endpoints_other"),
+];
 
 const TS_ONLY_COLUMNS: &[(&str, &str)] = &[
     // The embedded engine still uses the legacy idempotency schema.

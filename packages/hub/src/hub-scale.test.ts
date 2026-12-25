@@ -212,6 +212,7 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
     await measure("client list all", () => rpc(client, "list", { all: true, historic: true }))
     await measure("client log 1000", () => rpc(client, "log", { limit: 1000 }))
     await measure("client peers", () => rpc(client, "peers", { all: true, historic: true }))
+    await measure("client peers current", () => rpc(client, "peers"))
     await measure("client machines", () => rpc(client, "machines"))
     await measure("client send", () => rpc(client, "send", { to: "m1/a20", body: "hello" }))
     await measure("client status", () => rpc(client, "status", { state: "working", note: "busy" }))
@@ -272,6 +273,29 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
     expect(walks("client watch")).toEqual([])
     expect(cost("next alarm").steps).toContain("SEARCH endpoints USING INDEX endpoints_waking (waking_until>?)")
     expect(cost("client watch").steps).toContain("SEARCH deliveries USING INDEX deliveries_unacked (expires_at>?)")
+  })
+
+  test("list, watch and peers find the agents they show through the indexes, never by a scan of every endpoint", () => {
+    for (const op of [
+      "client list",
+      "client watch",
+      "client snapshot",
+      "client peers current",
+      "bridge list",
+      "bridge watch",
+      "dashboard overview",
+      "dashboard graph",
+    ]) {
+      const scans = cost(op).steps.filter((step) => step.startsWith("SCAN endpoints"))
+      expect([op, scans]).toEqual([op, ["SCAN endpoints USING COVERING INDEX endpoints_other"]])
+      expect(cost(op).steps).toEqual(
+        expect.arrayContaining([
+          "SEARCH endpoints USING INTEGER PRIMARY KEY (rowid=?)",
+          "SEARCH endpoints USING COVERING INDEX endpoints_seen (<expr>>?)",
+          "SEARCH endpoints USING INDEX endpoints_active_mirrored (<expr>>?)",
+        ]),
+      )
+    }
   })
 
   test("a machine's bridge paths and every one-endpoint call read only the rows they touch, never every endpoint", () => {

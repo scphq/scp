@@ -286,7 +286,11 @@ const HOT_INDEXES = [
   `CREATE INDEX IF NOT EXISTS endpoints_revive ON endpoints (wake_tried) WHERE hibernate IS NOT NULL AND revive IS NOT NULL AND wake_ticket IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS messages_expires ON messages (expires_at)`,
   `CREATE INDEX IF NOT EXISTS endpoints_harness_session ON endpoints (harness_session) WHERE harness_session IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS endpoints_other ON endpoints (kind) WHERE kind != 'agent'`,
 ]
+
+/** how far an agent's activity runs ahead of its last_seen before the {@link RelayCore.activeBy} index holds it: an agent in contact never writes there */
+const ACTIVE_LEAD_MS = 3_600_000
 
 export interface EndpointRow {
   /** the objectives item a spawn grant mapped this agent to, `{item, short_id, address}` as JSON */
@@ -1048,7 +1052,11 @@ export class RelayCore {
 
   /** creates or upgrades the schema in one transaction, so a cold start commits once */
   migrate(): void {
-    this.tx(() => this.migrateSchema())
+    this.tx(() => {
+      this.migrateSchema()
+      const { index, expr } = this.activeBy()
+      this.sql.all(`CREATE INDEX IF NOT EXISTS ${index} ON endpoints (${expr}) WHERE ${this.activeAhead()}`)
+    })
   }
 
   protected migrateSchema(): void {
@@ -3649,7 +3657,7 @@ export class RelayCore {
     const unverified = viewer?.kind === "human" && (search?.sender?.unverified ?? true)
     const splits = new Set<string>()
     const notes = diagnostics && live ? this.wakeNotes(live, viewer, unverified, splits) : undefined
-    const rows = filters.all ? this.listed() : this.recent(cutoff, filters.historic === true ? undefined : now - this.historicAfterS * 1000)
+    const rows = filters.all ? this.listed() : filters.historic === true ? this.recent(cutoff) : (this.active(now) ?? this.recent(cutoff))
     for (const row of rows) {
       if (!filters.all) {
         const recent = row.connections > 0 || row.kind === "human" || (row.last_seen ?? 0) >= cutoff
@@ -3902,7 +3910,7 @@ export class RelayCore {
     const now = this.now()
     const historic = options.all === true || options.historic === true
     const notes = live && this.wakeNotes(live, me, unverified)
-    return this.listed()
+    return ((historic ? null : this.active(now)) ?? this.listed())
       .filter((row) => row.id !== me.id && (historic || !this.historic(row, now)) && this.mayMessage(me, row, unverified))
       .map((row) => {
         const view = this.view(row)
@@ -8780,33 +8788,69 @@ export class RelayCore {
     return rows
   }
 
+  /** the listed rows `list` may show with `historic` and without `all`: a superset of its filter */
+  private recent(cutoff: number): EndpointRow[] {
+    return this.listedWhere(
+      `(connections > 0 OR kind = 'human' OR COALESCE(last_seen, 0) >= ? OR wake IS NOT NULL OR hibernate IS NOT NULL OR substr(session, 1, 4) = 'sub:' OR ${this.recentAlso()})`,
+      cutoff,
+    )
+  }
+
   /**
-   * the listed rows `list` may show without `all`: a superset of its filter, so the rest of the table is never read; with `activeSince`, no
-   * agent whose activity ({@link activeAt}) is all before it, as a historic one is
+   * the listed rows that are not historic, a superset, or null when no agent ever is. Reads only those rows: every row of another kind
+   * (endpoints_other), which is never historic, and the agents whose activity is their last_seen within ACTIVE_LEAD_MS (endpoints_seen), further ahead of it
+   * ({@link activeBy}), or known in memory ({@link activeIds})
    */
-  private recent(cutoff: number, activeSince?: number): EndpointRow[] {
-    const active = activeSince === undefined || !Number.isFinite(activeSince) ? undefined : this.activeSql(activeSince)
+  private active(now: number): EndpointRow[] | null {
+    const since = now - this.historicAfterS * 1000
+    if (!Number.isFinite(since)) return null
+    const { index, expr } = this.activeBy()
+    return this.listedWhere(
+      `rowid IN (SELECT rowid FROM endpoints INDEXED BY endpoints_other WHERE kind != 'agent'
+       UNION ALL SELECT rowid FROM endpoints INDEXED BY endpoints_seen WHERE COALESCE(last_seen, created_at) >= ?
+       UNION ALL SELECT rowid FROM endpoints INDEXED BY ${index} WHERE ${this.activeAhead()} AND ${expr} >= ?
+       UNION ALL SELECT rowid FROM endpoints WHERE id IN (SELECT value FROM json_each(?)))`,
+      since - ACTIVE_LEAD_MS,
+      since,
+      JSON.stringify(this.activeIds(since)),
+    )
+  }
+
+  private listedWhere(condition: string, ...params: SqlValue[]): EndpointRow[] {
     const rows = this.sql
       .all<EndpointRow>(
-        `SELECT * FROM endpoints WHERE kind != 'system' AND substr(handle, 1, ${GONE_PREFIX.length}) != '${GONE_PREFIX}'
-         AND (connections > 0 OR kind = 'human' OR COALESCE(last_seen, 0) >= ? OR wake IS NOT NULL OR hibernate IS NOT NULL OR substr(session, 1, 4) = 'sub:' OR ${this.recentAlso()})
-         ${active ? `AND (kind != 'agent' OR ${active.sql})` : ""}
+        `SELECT * FROM endpoints WHERE kind != 'system' AND substr(handle, 1, ${GONE_PREFIX.length}) != '${GONE_PREFIX}' AND ${condition}
          ORDER BY kind DESC, handle`,
-        cutoff,
-        ...(active?.params ?? []),
+        ...params,
       )
       .filter((row) => this.listable(row))
-    const memo = this.passMemo
-    if (memo) for (const row of rows) memo.rows.set(row.id, row)
+    this.known(rows)
     return rows
+  }
+
+  /**
+   * {@link activeAt} in SQL, but for what only memory holds, and the index over it. A changed expression takes a new index name: a store
+   * keeps the index it built under the old one
+   */
+  protected activeBy(): { index: string; expr: string } {
+    return {
+      index: "endpoints_active",
+      expr: "MAX(created_at, COALESCE(last_seen, 0), COALESCE(hook_seen, 0), COALESCE(last_received_at, 0), COALESCE(mail_at, 0))",
+    }
+  }
+
+  /** the ids of rows active at or after `since` by what only memory holds */
+  protected activeIds(_since: number): string[] {
+    return []
+  }
+
+  private activeAhead(): string {
+    return `${this.activeBy().expr} > COALESCE(last_seen, created_at) + ${ACTIVE_LEAD_MS}`
   }
 
   /** an SQL condition that holds for every row whose {@link activeAt} is `since` or later: a superset, so a subclass's activity is never lost */
   protected activeSql(since: number): { sql: string; params: SqlValue[] } {
-    return {
-      sql: "MAX(created_at, COALESCE(last_seen, 0), COALESCE(hook_seen, 0), COALESCE(last_received_at, 0), COALESCE(mail_at, 0)) >= ?",
-      params: [since],
-    }
+    return { sql: `${this.activeBy().expr} >= ?`, params: [since] }
   }
 
   /**
