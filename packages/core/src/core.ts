@@ -286,7 +286,7 @@ const HOT_INDEXES = [
   `CREATE INDEX IF NOT EXISTS endpoints_revive ON endpoints (wake_tried) WHERE hibernate IS NOT NULL AND revive IS NOT NULL AND wake_ticket IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS messages_expires ON messages (expires_at)`,
   `CREATE INDEX IF NOT EXISTS endpoints_harness_session ON endpoints (harness_session) WHERE harness_session IS NOT NULL`,
-  `CREATE INDEX IF NOT EXISTS endpoints_human ON endpoints (kind) WHERE kind = 'human'`,
+  `CREATE INDEX IF NOT EXISTS endpoints_other ON endpoints (kind) WHERE kind != 'agent'`,
 ]
 
 /** how far an agent's activity runs ahead of its last_seen before the {@link RelayCore.activeBy} index holds it: an agent in contact never writes there */
@@ -8797,15 +8797,16 @@ export class RelayCore {
   }
 
   /**
-   * the listed rows that are not historic, a superset, or null when no agent ever is. Reads only those rows: an agent's activity is its
-   * last_seen within ACTIVE_LEAD_MS (endpoints_seen), further ahead of it ({@link activeBy}), or known in memory ({@link activeIds})
+   * the listed rows that are not historic, a superset, or null when no agent ever is. Reads only those rows: every row of another kind
+   * (endpoints_other), which is never historic, and the agents whose activity is their last_seen within ACTIVE_LEAD_MS (endpoints_seen), further ahead of it
+   * ({@link activeBy}), or known in memory ({@link activeIds})
    */
   private active(now: number): EndpointRow[] | null {
     const since = now - this.historicAfterS * 1000
     if (!Number.isFinite(since)) return null
     const { index, expr } = this.activeBy()
     return this.listedWhere(
-      `rowid IN (SELECT rowid FROM endpoints INDEXED BY endpoints_human WHERE kind = 'human'
+      `rowid IN (SELECT rowid FROM endpoints INDEXED BY endpoints_other WHERE kind != 'agent'
        UNION ALL SELECT rowid FROM endpoints INDEXED BY endpoints_seen WHERE COALESCE(last_seen, created_at) >= ?
        UNION ALL SELECT rowid FROM endpoints INDEXED BY ${index} WHERE ${this.activeAhead()} AND ${expr} >= ?
        UNION ALL SELECT rowid FROM endpoints WHERE id IN (SELECT value FROM json_each(?)))`,

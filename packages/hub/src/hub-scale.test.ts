@@ -286,11 +286,11 @@ describe(`an org at scale on Durable Object SQLite limits (${MACHINES} machines 
       "dashboard overview",
       "dashboard graph",
     ]) {
-      expect([op, cost(op).scans.filter((scan) => scan.startsWith("endpoints:"))]).toEqual([op, []])
+      const scans = cost(op).steps.filter((step) => step.startsWith("SCAN endpoints"))
+      expect([op, scans]).toEqual([op, ["SCAN endpoints USING COVERING INDEX endpoints_other"]])
       expect(cost(op).steps).toEqual(
         expect.arrayContaining([
           "SEARCH endpoints USING INTEGER PRIMARY KEY (rowid=?)",
-          "SEARCH endpoints USING COVERING INDEX endpoints_human (kind=?)",
           "SEARCH endpoints USING COVERING INDEX endpoints_seen (<expr>>?)",
           "SEARCH endpoints USING INDEX endpoints_active_mirrored (<expr>>?)",
         ]),

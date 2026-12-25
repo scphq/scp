@@ -69,7 +69,7 @@ test("list and peers read active agents through the indexes and answer what a re
       `UPDATE endpoints SET kind = ?, created_at = ?, last_seen = ?, hook_seen = ?, last_received_at = ?, mail_at = ?, mirrored_active = ?, connections = ?,
        mirrored_presence = ?, token_hash = ?, remote = CASE WHEN ? THEN remote END WHERE id = ?`,
     ).run(
-      i % 50 ? "agent" : "human",
+      ["human", "robot"][i % 12] ?? "agent",
       at(),
       maybe(),
       maybe(),
@@ -92,7 +92,7 @@ test("list and peers read active agents through the indexes and answer what a re
   expect(listed.length).toBeLessThan((rows * 3) / 4)
 })
 
-test("each active index keeps one definition under its name, as a store built with it is read through it", () => {
+test("each index list and peers read through keeps one definition under its name, as a store built with it is read through it", () => {
   const seen = "MAX(created_at, COALESCE(last_seen, 0), COALESCE(hook_seen, 0), COALESCE(last_received_at, 0), COALESCE(mail_at, 0))"
   const mirrored = `CASE WHEN remote IS NULL OR token_hash IS NOT NULL THEN ${seen} ELSE COALESCE(mirrored_active, last_seen, created_at) END`
   const { db } = setup()
@@ -102,8 +102,9 @@ test("each active index keeps one definition under its name, as a store built wi
     [plain, "endpoints_active", seen],
     [db, "endpoints_active_mirrored", mirrored],
   ] as const)
-    expect(store.query("SELECT name, sql FROM sqlite_master WHERE name LIKE 'endpoints_active%'").all()).toEqual([
+    expect(store.query("SELECT name, sql FROM sqlite_master WHERE name LIKE 'endpoints_active%' OR name = 'endpoints_other' ORDER BY name").all()).toEqual([
       { name, sql: `CREATE INDEX ${name} ON endpoints (${expr}) WHERE ${expr} > COALESCE(last_seen, created_at) + 3600000` },
+      { name: "endpoints_other", sql: "CREATE INDEX endpoints_other ON endpoints (kind) WHERE kind != 'agent'" },
     ])
 })
 

@@ -55,9 +55,9 @@
   },
   {
     "type": "index",
-    "name": "endpoints_human",
+    "name": "endpoints_other",
     "tbl_name": "endpoints",
-    "sql": "CREATE INDEX endpoints_human ON endpoints (kind) WHERE kind = 'human'"
+    "sql": "CREATE INDEX endpoints_other ON endpoints (kind) WHERE kind != 'agent'"
   },
   {
     "type": "index",

@@ -115,7 +115,7 @@ describe("rows a hub call reads and writes", () => {
     }
   });
 
-  test("a wake, a connection and an agent in contact write no row for the active index", async () => {
+  test("a wake, a connection and an agent in regular contact write no row for the active index, activity an hour past the last contact writes one", async () => {
     const written = async (call: RowsCall) => (await read(call)).map((c) => c.written);
     const wake = (until: number | null): RowsCall => ({
       sql: `UPDATE endpoints SET waking_until = ${until} WHERE id = (SELECT id FROM endpoints WHERE remote = 'm3/a1')`,
@@ -131,7 +131,7 @@ describe("rows a hub call reads and writes", () => {
 
   test("a store from before the indexes reads each endpoint once per index, at its first open only", async () => {
     for (const [i, { run, cost }] of accounts.entries()) {
-      await run({ sql: "DROP INDEX endpoints_human" }, { sql: "DROP INDEX endpoints_active_mirrored" });
+      await run({ sql: "DROP INDEX endpoints_other" }, { sql: "DROP INDEX endpoints_active_mirrored" });
       const first = await cost({ run: "open" });
       expect(first.read).toBeLessThan(2 * SIZES[i]! + 500);
       expect(first.written).toBeLessThan(10);

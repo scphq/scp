@@ -30,7 +30,7 @@ const FEDERATED: [(&str, &str); 8] = [
 const TS_ONLY_OBJECTS: &[(&str, &str)] = &[
     // The TypeScript core reads its active agents through these.
     ("index", "endpoints_active"),
-    ("index", "endpoints_human"),
+    ("index", "endpoints_other"),
 ];
 
 const TS_ONLY_COLUMNS: &[(&str, &str)] = &[
