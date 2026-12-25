@@ -1442,11 +1442,22 @@ export class FederatedCore extends RelayCore {
   /** another machine's rows are active by what it mirrors, and any row by activity seen here in memory */
   protected override activeSql(since: number): { sql: string; params: SqlValue[] } {
     const base = super.activeSql(since)
-    const seen = [...this.observed].flatMap(([id, at]) => (at >= since ? [id] : []))
+    const seen = this.activeIds(since)
     return {
       sql: `(remote IS NOT NULL OR ${base.sql}${seen.length ? ` OR id IN (SELECT value FROM json_each(?))` : ""})`,
       params: [...base.params, ...(seen.length ? [JSON.stringify(seen)] : [])],
     }
+  }
+
+  protected override activeBy(): { index: string; expr: string } {
+    return {
+      index: "endpoints_active_mirrored",
+      expr: `CASE WHEN remote IS NULL OR token_hash IS NOT NULL THEN ${super.activeBy().expr} ELSE COALESCE(mirrored_active, last_seen, created_at) END`,
+    }
+  }
+
+  protected override activeIds(since: number): string[] {
+    return [...this.observed].flatMap(([id, at]) => (at >= since ? [id] : []))
   }
 
   protected override recentAlso(): string {

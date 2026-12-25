@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import { describe, expect, test } from "bun:test"
-import { type Envelope, GONE_PREFIX, LIMITS, RelayError, type Sql, type SqlValue, wrapMessage } from "@scp-dev/core"
+import { type Envelope, GONE_PREFIX, LIMITS, RelayCore, RelayError, type Sql, type SqlValue, wrapMessage } from "@scp-dev/core"
 import { FederatedCore, type FederatedOptions, type RemoteView } from "./federation"
 
 const START = 1_800_000_000_000
@@ -44,6 +44,67 @@ const view = (address: string, extra: Record<string, unknown> = {}) => ({
   parent_ep: null,
   depth: 0,
   ...extra,
+})
+
+test("list and peers read active agents through the indexes and answer what a read of every row answers", () => {
+  const { core, clock, db } = setup({ user: "team", auth: "account" })
+  const me = core.claim({ handle: "viewer", harness: "claude-code" }).endpoint.id
+  let seed = 7
+  const pick = <T>(from: readonly T[]): T => {
+    seed = (seed * 48_271) % 2_147_483_647
+    return from[seed % from.length]!
+  }
+  const minutes = [0, 1, 59, 60, 61, 90, 119, 120, 121, 300, 3000]
+  const at = () => clock.now - pick(minutes) * 60_000
+  const maybe = () => (pick([0, 0, 1]) ? at() : null)
+  const rows = 600
+  core.mirror(
+    "lab",
+    Array.from({ length: rows }, (_, i) => view(`local/a${i}`)),
+    { full: true },
+  )
+  for (let i = 0; i < rows; i++) {
+    const { id } = db.query("SELECT id FROM endpoints WHERE remote = ?").get(`lab/a${i}`) as { id: string }
+    db.query(
+      `UPDATE endpoints SET kind = ?, created_at = ?, last_seen = ?, hook_seen = ?, last_received_at = ?, mail_at = ?, mirrored_active = ?, connections = ?,
+       mirrored_presence = ?, token_hash = ?, remote = CASE WHEN ? THEN remote END WHERE id = ?`,
+    ).run(
+      i % 50 ? "agent" : "human",
+      at(),
+      maybe(),
+      maybe(),
+      maybe(),
+      maybe(),
+      maybe(),
+      pick([0, 1]),
+      pick(["online", "offline", "hibernated"]),
+      pick([null, `hash${i}`]),
+      pick([0, 1, 1]),
+      id,
+    )
+    if (pick([0, 0, 0, 1])) core.observe(id, at())
+  }
+  const current = <T extends { address: string; historic?: boolean }>(all: T[]) => all.filter((row) => !row.historic)
+  const listed = core.list()
+  expect(listed).toEqual(current(core.list({ historic: true })))
+  expect(core.peers(me)).toEqual(current(core.peers(me, { historic: true })))
+  expect(listed.length).toBeGreaterThan(rows / 4)
+  expect(listed.length).toBeLessThan((rows * 3) / 4)
+})
+
+test("each active index keeps one definition under its name, as a store built with it is read through it", () => {
+  const seen = "MAX(created_at, COALESCE(last_seen, 0), COALESCE(hook_seen, 0), COALESCE(last_received_at, 0), COALESCE(mail_at, 0))"
+  const mirrored = `CASE WHEN remote IS NULL OR token_hash IS NOT NULL THEN ${seen} ELSE COALESCE(mirrored_active, last_seen, created_at) END`
+  const { db } = setup()
+  const plain = new Database(":memory:")
+  new RelayCore({ all: <T>(query: string, ...params: SqlValue[]) => plain.query(query).all(...params) as T[] }, { hash: (value) => value }).migrate()
+  for (const [store, name, expr] of [
+    [plain, "endpoints_active", seen],
+    [db, "endpoints_active_mirrored", mirrored],
+  ] as const)
+    expect(store.query("SELECT name, sql FROM sqlite_master WHERE name LIKE 'endpoints_active%'").all()).toEqual([
+      { name, sql: `CREATE INDEX ${name} ON endpoints (${expr}) WHERE ${expr} > COALESCE(last_seen, created_at) + 3600000` },
+    ])
 })
 
 test("dropping topic mail counts unread publishes from both inboxes and preserves either objectives marker", () => {
