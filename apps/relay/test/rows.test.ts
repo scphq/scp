@@ -71,6 +71,8 @@ async function account(size: number) {
   }
   await run({ connect: "cli" }, { socket: "cli", method: "hello", params: { protocol: PROTOCOL, machine: "cli", claim: { handle: "lead" } } });
   await run({ sql: `UPDATE endpoints SET waking_until = ${START + HOUR} WHERE remote IN ('m0/a1', 'm1/a1', 'm2/a1')` });
+  // workerd drops the small account's idle object when the large one takes long to build, so every run measures objects started afresh
+  await mf.unsafeEvictDurableObject("", "RowsHub", { name: `/${size}` });
   return { run, cost };
 }
 
