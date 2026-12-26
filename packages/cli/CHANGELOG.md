@@ -1,5 +1,15 @@
 # @scp-dev/cli
 
+## 2.2.4
+
+### Patch Changes
+
+- Updated dependencies [c781a6e]
+  - @scp-dev/core@0.26.4
+  - @scp-dev/hub@0.20.4
+  - @scp-dev/broker@0.19.4
+  - @scp-dev/mcp@0.7.7
+
 ## 2.2.3
 
 ### Patch Changes
