@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { join } from "node:path";
 import { PROTOCOL } from "@scp-dev/core";
 import { Miniflare } from "miniflare";
@@ -57,7 +57,6 @@ async function account(size: number) {
     if (!res.ok) throw new Error(await res.text());
     return (await res.json()) as RowsCost[];
   };
-  const cost = async (call: RowsCall) => (await run(call))[0]!;
   await run({ now: START, run: "open" });
   const each = size / MACHINES;
   for (let m = 0; m < MACHINES; m++) {
@@ -71,7 +70,9 @@ async function account(size: number) {
   }
   await run({ connect: "cli" }, { socket: "cli", method: "hello", params: { protocol: PROTOCOL, machine: "cli", claim: { handle: "lead" } } });
   await run({ sql: `UPDATE endpoints SET waking_until = ${START + HOUR} WHERE remote IN ('m0/a1', 'm1/a1', 'm2/a1')` });
-  return { run, cost };
+  // workerd drops the small account's idle object when the large one takes long to build, so every run measures objects started afresh
+  await mf.unsafeEvictDurableObject("", "RowsHub", { name: `/${size}` });
+  return { run };
 }
 
 const accounts: Awaited<ReturnType<typeof account>>[] = [];
@@ -79,12 +80,24 @@ beforeAll(async () => {
   for (const size of SIZES) accounts.push(await account(size));
 });
 
+/** workerd may drop one account's idle object between two tests, and its hub's memory with it, so every test starts from hubs opened afresh */
+beforeEach(async () => {
+  for (const { run } of accounts) await run({ run: "open" });
+});
+
 const mirror = (i: number, extra: Record<string, unknown> = {}): RowsCall => ({ socket: "m3", method: "mirror", params: { endpoints: [view(i, extra)] } });
 
+/** calls after which a hub has noted three agents as active in memory, both senders and the receiver, so list, watch and peers also look those up by id */
+const activity: RowsCall[] = [
+  { socket: "m0", method: "event", params: { from: "a0", kind: "tool", tool: "Bash", summary: "ls" } },
+  { socket: "cli", method: "send", params: { to: "m1/a0", body: "hello" } },
+];
+
 describe("rows a hub call reads and writes", () => {
-  const read = async (call: RowsCall) => {
+  /** what the last call costs each account, after the others in the same request */
+  const read = async (...calls: RowsCall[]) => {
     const costs = [];
-    for (const { cost } of accounts) costs.push(await cost(call));
+    for (const { run } of accounts) costs.push((await run(...calls)).at(-1)!);
     return costs;
   };
 
@@ -92,8 +105,7 @@ describe("rows a hub call reads and writes", () => {
     for (const call of [
       { run: "nextAlarm" },
       { socket: "cli", method: "status", params: { state: "working", note: "on it" } },
-      { socket: "m0", method: "event", params: { from: "a0", kind: "tool", tool: "Bash", summary: "ls" } },
-      { socket: "cli", method: "send", params: { to: "m1/a0", body: "hello" } },
+      ...activity,
     ] satisfies RowsCall[])
       for (const { read: rows } of await read(call)) expect([call, rows < 40]).toEqual([call, true]);
   });
@@ -106,7 +118,7 @@ describe("rows a hub call reads and writes", () => {
       ["m0", "list"],
       ["m0", "watch"],
     ] as const) {
-      const [small, large] = await read({ socket, method });
+      const [small, large] = await read(...activity, { socket, method });
       const result = large!.result as { endpoints?: unknown[]; peers?: unknown[] };
       const shown = result.endpoints ?? result.peers!;
       expect(shown.length).toBeGreaterThanOrEqual(ACTIVE);
@@ -129,15 +141,19 @@ describe("rows a hub call reads and writes", () => {
     expect(await written(mirror(0, { last_seen: at, active_at: iso(START + 2 * HOUR) }))).toEqual([2, 2]);
   });
 
+  /** the drops and the opens are one request: a restart in between would build the indexes before the open that is measured */
   test("a store from before the indexes reads each endpoint once per index, at its first open only", async () => {
-    for (const [i, { run, cost }] of accounts.entries()) {
-      await run({ sql: "DROP INDEX endpoints_other" }, { sql: "DROP INDEX endpoints_active_mirrored" });
-      const first = await cost({ run: "open" });
-      expect(first.read).toBeLessThan(2 * SIZES[i]! + 500);
-      expect(first.written).toBeLessThan(10);
-      const later = await cost({ run: "open" });
-      expect(later.read).toBeLessThan(500);
-      expect(later.written).toBe(0);
+    for (const [i, { run }] of accounts.entries()) {
+      const [, , first, later] = await run(
+        { sql: "DROP INDEX endpoints_other" },
+        { sql: "DROP INDEX endpoints_active_mirrored" },
+        { run: "open" },
+        { run: "open" },
+      );
+      expect(first!.read).toBeLessThan(2 * SIZES[i]! + 500);
+      expect(first!.written).toBeLessThan(10);
+      expect(later!.read).toBeLessThan(500);
+      expect(later!.written).toBe(0);
     }
   });
 });

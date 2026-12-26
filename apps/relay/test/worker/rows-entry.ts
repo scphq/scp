@@ -25,22 +25,49 @@ export interface RowsCost {
   statements: { query: string; runs: number; read: number; written: number }[];
 }
 
+const SOCKET = "socket:";
+
 class Socket implements HubSocket {
   frames: { id?: number; result?: unknown; error?: unknown }[] = [];
-  constructor(public conn: HubConn) {}
+  constructor(
+    readonly name: string,
+    public conn: HubConn,
+  ) {}
   send(text: string): void {
     this.frames.push(JSON.parse(text));
   }
   close(): void {}
 }
 
-/** a hub on Durable Object storage that answers each call with the rows its statements read and wrote */
+/**
+ * a hub on Durable Object storage that answers each call with the rows its statements read and wrote. workerd drops an idle object after
+ * some seconds, so the clock and the sockets' state are stored, and a fresh object reopens from them as the relay does from its sockets' attachments
+ */
 export class RowsHub extends DurableObject {
   private hub: RelayHub | null = null;
   private now = Date.now();
   private next = 1;
   private readonly sockets = new Map<string, Socket>();
   private costs = new Map<string, { runs: number; read: number; written: number }>();
+
+  constructor(ctx: DurableObjectState, env: Cloudflare.Env) {
+    super(ctx, env);
+    const now = ctx.storage.kv.get<number>("now");
+    if (now === undefined) return;
+    this.now = now;
+    for (const [key, conn] of ctx.storage.kv.list<HubConn>({ prefix: SOCKET })) this.add(key.slice(SOCKET.length), conn);
+    this.open();
+  }
+
+  private add(name: string, conn: HubConn): Socket {
+    const socket = new Socket(name, conn);
+    this.sockets.set(name, socket);
+    return socket;
+  }
+
+  private save(socket: Socket): void {
+    this.ctx.storage.kv.put(SOCKET + socket.name, socket.conn);
+  }
 
   private all<T>(query: string, ...params: SqlValue[]): T[] {
     const cursor = this.ctx.storage.sql.exec(query, ...params);
@@ -60,14 +87,17 @@ export class RowsHub extends DurableObject {
       transaction: (fn) => storage.transactionSync(fn),
       now: () => this.now,
       sockets: () => [...this.sockets.values()],
-      save: () => {},
+      save: (socket) => this.save(socket as Socket),
       limits: { machines: Infinity, endpoints: Infinity, sockets: Infinity, frameBytes: Infinity, storedBytes: Infinity },
     });
     this.hub.init({ user: "acme" });
   }
 
   private async call(call: RowsCall): Promise<unknown> {
-    if (call.now !== undefined) this.now = call.now;
+    if (call.now !== undefined) {
+      this.now = call.now;
+      this.ctx.storage.kv.put("now", call.now);
+    }
     if (call.sql) return this.all(call.sql);
     if (call.run === "open") return this.open();
     if (call.run === "nextAlarm") return this.hub!.nextAlarm();
@@ -81,7 +111,7 @@ export class RowsHub extends DurableObject {
         scoped: false,
         role: "owner",
       };
-      this.sockets.set(call.connect, new Socket(RelayHub.connection(grant)));
+      this.save(this.add(call.connect, RelayHub.connection(grant)));
       return null;
     }
     if (!call.method) return null;
