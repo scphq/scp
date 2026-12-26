@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { join } from "node:path";
 import { PROTOCOL } from "@scp-dev/core";
 import { Miniflare } from "miniflare";
@@ -81,12 +81,24 @@ beforeAll(async () => {
   for (const size of SIZES) accounts.push(await account(size));
 });
 
+/** workerd may drop one account's idle object between two tests, and its hub's memory with it, so every test starts from hubs opened afresh */
+beforeEach(async () => {
+  for (const { run } of accounts) await run({ run: "open" });
+});
+
 const mirror = (i: number, extra: Record<string, unknown> = {}): RowsCall => ({ socket: "m3", method: "mirror", params: { endpoints: [view(i, extra)] } });
 
+/** calls after which a hub knows two agents as active in memory only, so list, watch and peers also look those up by id */
+const activity: RowsCall[] = [
+  { socket: "m0", method: "event", params: { from: "a0", kind: "tool", tool: "Bash", summary: "ls" } },
+  { socket: "cli", method: "send", params: { to: "m1/a0", body: "hello" } },
+];
+
 describe("rows a hub call reads and writes", () => {
-  const read = async (call: RowsCall) => {
+  /** what the last call costs each account, after the others in the same request */
+  const read = async (...calls: RowsCall[]) => {
     const costs = [];
-    for (const { cost } of accounts) costs.push(await cost(call));
+    for (const { run } of accounts) costs.push((await run(...calls)).at(-1)!);
     return costs;
   };
 
@@ -94,8 +106,7 @@ describe("rows a hub call reads and writes", () => {
     for (const call of [
       { run: "nextAlarm" },
       { socket: "cli", method: "status", params: { state: "working", note: "on it" } },
-      { socket: "m0", method: "event", params: { from: "a0", kind: "tool", tool: "Bash", summary: "ls" } },
-      { socket: "cli", method: "send", params: { to: "m1/a0", body: "hello" } },
+      ...activity,
     ] satisfies RowsCall[])
       for (const { read: rows } of await read(call)) expect([call, rows < 40]).toEqual([call, true]);
   });
@@ -108,7 +119,7 @@ describe("rows a hub call reads and writes", () => {
       ["m0", "list"],
       ["m0", "watch"],
     ] as const) {
-      const [small, large] = await read({ socket, method });
+      const [small, large] = await read(...activity, { socket, method });
       const result = large!.result as { endpoints?: unknown[]; peers?: unknown[] };
       const shown = result.endpoints ?? result.peers!;
       expect(shown.length).toBeGreaterThanOrEqual(ACTIVE);
