@@ -1,6 +1,6 @@
 {
   "name": "@scp-dev/cli",
-  "version": "2.2.3",
+  "version": "2.2.4",
   "description": "The swarm command line tool.",
   "license": "Apache-2.0",
   "homepage": "https://scp.dev",
@@ -40,10 +40,10 @@
     "provenance": true
   },
   "optionalDependencies": {
-    "@scp-dev/native-darwin-arm64": "2.2.3",
-    "@scp-dev/native-darwin-x64": "2.2.3",
-    "@scp-dev/native-linux-x64-gnu": "2.2.3",
-    "@scp-dev/native-linux-arm64-gnu": "2.2.3",
-    "@scp-dev/native-linux-x64-musl": "2.2.3"
+    "@scp-dev/native-darwin-arm64": "2.2.4",
+    "@scp-dev/native-darwin-x64": "2.2.4",
+    "@scp-dev/native-linux-x64-gnu": "2.2.4",
+    "@scp-dev/native-linux-arm64-gnu": "2.2.4",
+    "@scp-dev/native-linux-x64-musl": "2.2.4"
   }
 }
