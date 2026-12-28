@@ -1,5 +1,11 @@
 # @scp-dev/core
 
+## 0.26.5
+
+### Patch Changes
+
+- 3d84683: Placement errors for exact claims can now name the agent the shell runs under or say that it runs under no agent.
+
 ## 0.26.4
 
 ### Patch Changes

@@ -1,5 +1,0 @@
----
-"@scp-dev/cli": patch
----
-
-The native broker applies `machine:<name>` selectors to this machine's own agents, as the TypeScript broker does and the spec says. Until now such a selector matched none of them, so upgrading changes what these rules do on the native broker, the default one. A rule that blocks this machine's agents starts to block. A rule that allows sending to this machine, or only this machine's agents to send, starts to allow, so agents that could not be reached become reachable. A judge boundary that names this machine starts to judge its agents' messages. This covers the policy file (rules, scopes, groups and judge boundaries) and agents' own `in` and `out` rules, also those of agents on your other machines. Which name counts matters for rules that allow and for rules that block. When a hub link is configured it is the machine's name in that configuration, whether or not the broker is connected or signed in. Otherwise it is the short hostname, lowercased. Only installs with a hand-written `machine:` selector change: `swarm setup`, `swarm spawn` and the defaults write none.
