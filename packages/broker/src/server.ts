@@ -592,6 +592,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           insert()
           core.objState(`hold:${id}`, JSON.stringify(tag))
         }),
+      accountUnknown: () => bridge?.status().account === null,
       expired: (id) => {
         objHoldRefused(id).catch((error) => log(`relay broker: an expired hold's chat turn was not taken back: ${(error as Error).message}`))
       },

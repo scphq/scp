@@ -106,6 +106,31 @@ impl Core {
         Ok(remote > 0)
     }
 
+    /// whether one of `to` has the form of another account's address while the configured link has had
+    /// no hello yet: it may be this account's, and neither the judge nor the policy saw it as local
+    pub fn account_unknown(&self, to: &[impl AsRef<str>]) -> bool {
+        self.federation.bridge.is_some()
+            && self.federation.account.is_none()
+            && to
+                .iter()
+                .any(|to| self.foreign_account(to.as_ref()).is_some())
+    }
+
+    /// what an earlier forward under the same client_id was answered
+    pub async fn forward_answered(
+        &mut self,
+        from: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Option<Value>, RpcError> {
+        if let Some(earlier) = self.forwarded(from, params).await? {
+            return Ok(Some(earlier));
+        }
+        match params.get("client_id").and_then(Value::as_str) {
+            Some(client_id) => self.outbox_kept(from, client_id).await,
+            None => Ok(None),
+        }
+    }
+
     /// a send whose recipients are all on other machines, on behalf of the local endpoint `from`
     pub async fn forward(
         &mut self,
@@ -144,6 +169,12 @@ impl Core {
             .iter()
             .map(|t| t.as_str().map_or_else(|| t.to_string(), str::to_owned))
             .collect();
+        if self.account_unknown(&texts) {
+            return match self.forward_answered(from, params).await? {
+                Some(earlier) => Ok(earlier),
+                None => Err(bridge.unavailable()),
+            };
+        }
         if texts.iter().any(|to| self.foreign_account(to).is_some()) {
             cross_account(params, targets.len())?;
         }
@@ -216,13 +247,8 @@ impl Core {
                 ),
             ));
         }
-        if let Some(earlier) = self.forwarded(from, params).await? {
+        if let Some(earlier) = self.forward_answered(from, params).await? {
             return Ok(earlier);
-        }
-        if let Some(client_id) = params.get("client_id").and_then(Value::as_str)
-            && let Some(kept) = self.outbox_kept(from, client_id).await?
-        {
-            return Ok(kept);
         }
         if !self.mirrored(&bridge.config.mirror, &sender) {
             return Err(RpcError::new(
