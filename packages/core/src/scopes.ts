@@ -417,13 +417,16 @@ export function isAncestor(a: ScopeNode, b: ScopeNode): boolean {
   return a.subject.kind === "agent" && !!x?.local && !!a.subject.scope?.local && x.tree === a.subject.scope.tree && x.ancestors.includes(a.id)
 }
 
-/** how the recipient sees the sender: parent, child, ancestor, descendant, sibling, group:<name>, tree, fleet:<root handle> or human */
+/**
+ * how the recipient sees the sender: parent, child, ancestor, descendant, sibling, group:<name>, tree, fleet:<root handle> or human; unset
+ * when either is an agent on another machine
+ */
 export function relation(sender: PolicySubject, recipient: PolicySubject): string | undefined {
   if (sender.kind === "human") return "human"
   const s = sender.scope
   const r = recipient.scope
-  if (!s || !r) return undefined
-  if (!s.local || !r.local || s.tree !== r.tree) return `fleet:${s.rootHandle}`
+  if (!s?.local || !r?.local) return undefined
+  if (s.tree !== r.tree) return `fleet:${s.rootHandle}`
   if (r.ancestors[0] === s.id) return "parent"
   if (s.ancestors[0] === r.id) return "child"
   if (r.ancestors.includes(s.id)) return "ancestor"
