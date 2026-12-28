@@ -94,11 +94,7 @@ impl Core {
         addresses: &[&str],
         body: &str,
     ) -> Result<bool, RpcError> {
-        let foreign = |a: &&str| {
-            a.split_once('/')
-                .is_some_and(|(u, _)| !scp_core::address::LOCAL_USERS.contains(&u))
-        };
-        if !addresses.iter().any(foreign) {
+        if !addresses.iter().any(|a| self.foreign_account(a).is_some()) {
             return Ok(false);
         }
         if self
@@ -1271,6 +1267,52 @@ mod tests {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.answer.clone()
         }
+    }
+
+    #[tokio::test]
+    async fn the_model_judges_the_account_by_every_spelling_and_no_other_account() {
+        let mut core = fixture().await.unwrap();
+        core.federation.machine = Some("desk".into());
+        core.federation.aliases = std::collections::HashSet::from(["team".to_owned()]);
+        let views = json!([{
+            "address":"local/tool", "kind":"agent", "presence":"online",
+            "tree":"tool", "parent_ep":null, "depth":0
+        }]);
+        core.mirror("lab", &views, true).await.unwrap();
+        let client = Arc::new(FakeClient {
+            answer: Ok(
+                json!({"verdict":"hold","categories":[],"reason":"check it","redactions":[]})
+                    .to_string(),
+            ),
+            calls: AtomicUsize::new(0),
+        });
+        let policy = json!({"mode":"enforce","boundaries":[{}]});
+        core.judge.configure(Some(&parse_policy(&policy).unwrap()));
+        core.judge.set_client(client.clone());
+        let names = [
+            "worker",
+            "team/worker",
+            "desk/worker",
+            "team/desk/worker",
+            "team/lab/tool",
+            "lab/tool",
+            "local/lab/tool",
+        ];
+        for (n, to) in names.into_iter().enumerate() {
+            let send = json!({"to":to, "body":format!("status {n}")});
+            let sent = core
+                .judged_send("parent", send.as_object().unwrap(), Origin::default())
+                .await
+                .unwrap();
+            assert_eq!(sent["held"]["side"], "local", "{to}");
+            assert_eq!(client.calls.load(Ordering::Relaxed), n + 1, "{to}");
+        }
+        let send = json!({"to":"acme/box/bot", "body":"status"});
+        core.judged_send("parent", send.as_object().unwrap(), Origin::default())
+            .await
+            .unwrap_err();
+        assert_eq!(client.calls.load(Ordering::Relaxed), names.len());
+        std::fs::remove_dir_all(&core.paths.dir).unwrap();
     }
 
     #[tokio::test]
