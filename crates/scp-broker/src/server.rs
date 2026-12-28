@@ -125,7 +125,6 @@ impl Broker {
                 env: options.env.clone(),
             });
         core.federation.env = options.env;
-        core.relabel_machine().await.map_err(io::Error::other)?;
         core.sweep().await.map_err(io::Error::other)?;
         tokio::fs::set_permissions(
             &options.paths.database,

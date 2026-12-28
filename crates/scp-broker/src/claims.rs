@@ -2301,55 +2301,6 @@ impl Core {
         }
         Ok(json!({"changed": false}))
     }
-    /// a `machine` label naming this host by its hostname, as clients default it, names it by its machine name on the hub
-    fn machine_label(&self, mut labels: Value) -> Value {
-        if let Some(machine) = &self.federation.machine
-            && labels["machine"].as_str() == Some(scp_mcp::identity::short_hostname().as_str())
-        {
-            labels["machine"] = json!(machine);
-        }
-        labels
-    }
-
-    /// this host's own agent rows labelled with another machine (its name before a rename, or its hostname) take its machine name on the hub
-    pub(crate) async fn relabel_machine(&mut self) -> Result<(), RpcError> {
-        let Some(machine) = self.federation.machine.clone() else {
-            return Ok(());
-        };
-        let tx = self.obj_directory();
-        tx.run(async {
-            let rows = self
-                .store
-                .all(
-                    "SELECT id, labels FROM endpoints WHERE kind = 'agent' AND remote IS NULL AND labels LIKE '%\"machine\"%'",
-                    &[],
-                )
-                .await?;
-            let mut changed = false;
-            for row in &rows {
-                let mut labels = crate::grants::json_column(row, "labels", json!({}));
-                if labels["machine"].as_str().is_none_or(|own| own == machine.as_str()) {
-                    continue;
-                }
-                labels["machine"] = json!(machine);
-                self.store
-                    .all(
-                        "UPDATE endpoints SET labels = ? WHERE id = ?",
-                        &[opt(Some(&labels.to_string())), opt(text(row, "id"))],
-                    )
-                    .await?;
-                changed = true;
-            }
-            if changed {
-                Box::pin(self.obj_changed(&[], Impact::All)).await?;
-            }
-            Ok(())
-        })
-        .await?;
-        Box::pin(self.obj_flush()).await;
-        Ok(())
-    }
-
     async fn claim_agent(
         &mut self,
         claim: &Map<String, Value>,
@@ -2376,7 +2327,7 @@ impl Core {
             model: clean_text(claim.get("model"), "model", 128)?,
             cwd: clean_text(claim.get("cwd"), "cwd", 1024)?,
             parent: clean_text(claim.get("parent"), "parent", 128)?,
-            labels: self.machine_label(clean_labels(claim.get("labels"))?),
+            labels: clean_labels(claim.get("labels"))?,
             session: clean_text(claim.get("session"), "session", 128)?,
             original_process: process.clone(),
             process,
@@ -3806,58 +3757,6 @@ mod review_claims {
                     .unwrap()
                     .authority("ep_review", "ep_other"),
                 team == "ops"
-            );
-            dismissed(&core, "ep_review").await;
-        }
-        let _ = std::fs::remove_dir_all(&core.paths.dir);
-    }
-
-    #[tokio::test]
-    async fn a_relabel_to_the_hub_name_moves_policy_membership_once() {
-        let mut core = home().await;
-        rounds(&mut core, "ep_review").await;
-        core.policy = Some(json!({"groups":[{"name":"ops","members":["label:machine=desk"]}]}));
-        execute(
-            &core,
-            "INSERT INTO admins (subject, scope_kind, scope, scope_id, granted_at)
-            VALUES ('ep_review','group','ops','policy',1)",
-        )
-        .await;
-        execute(
-            &core,
-            r#"UPDATE endpoints SET labels = '{"lane":"x","machine":"old-name"}' WHERE id = 'ep_other'"#,
-        )
-        .await;
-        execute(
-            &core,
-            r#"INSERT INTO endpoints (id, handle, kind, created_at, depth, remote, labels)
-            VALUES ('ep_lab','_r_ep_lab','agent',1,0,'lab/worker','{"machine":"lab"}')"#,
-        )
-        .await;
-        execute(&core, "UPDATE obj_items SET last_agent = 'ep_other'").await;
-        let start = revision(&core).await;
-        core.federation.machine = None;
-        core.relabel_machine().await.unwrap();
-        assert_eq!(revision(&core).await, start);
-        core.federation.machine = Some("desk".into());
-        for _ in 0..2 {
-            core.relabel_machine().await.unwrap();
-            assert_eq!(revision(&core).await, start + 1);
-            for (id, labels) in [
-                ("ep_other", json!({"lane":"x","machine":"desk"})),
-                ("ep_lab", json!({"machine":"lab"})),
-            ] {
-                let row = core.must_endpoint(id).await.unwrap();
-                assert_eq!(
-                    crate::grants::json_column(&row, "labels", Value::Null),
-                    labels
-                );
-            }
-            assert!(
-                core.world()
-                    .await
-                    .unwrap()
-                    .authority("ep_review", "ep_other")
             );
             dismissed(&core, "ep_review").await;
         }
