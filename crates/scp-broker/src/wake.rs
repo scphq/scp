@@ -450,8 +450,8 @@ fn decline_of(code: Option<i32>, stdout: &str) -> Option<String> {
 pub fn start(
     core: SharedCore,
     kicks: mpsc::UnboundedReceiver<String>,
+    machine: String,
 ) -> tokio::task::JoinHandle<()> {
-    let machine = short_hostname();
     tokio::spawn(dispatch(core, kicks, machine))
 }
 
@@ -564,8 +564,15 @@ async fn run(
 
 /// connects the core's kicks to a new waker task
 pub async fn attach(core: &SharedCore) -> tokio::task::JoinHandle<()> {
-    let kicks = core.named("wake:attach").await.wakers.connect();
-    start(core.clone(), kicks)
+    let (kicks, machine) = {
+        let held = core.named("wake:attach").await;
+        let machine = held.federation.machine.clone();
+        (
+            held.wakers.connect(),
+            machine.unwrap_or_else(short_hostname),
+        )
+    };
+    start(core.clone(), kicks, machine)
 }
 
 /// a delivery reached `endpoint`, admitted locally or from a hub: its waiters and those of the root it wakes return, and its wake hook
