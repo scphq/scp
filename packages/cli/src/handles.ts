@@ -2,7 +2,7 @@ import { relayDir } from "@scp-dev/broker"
 import { CLI_NAME } from "@scp-dev/core"
 import { lstatSync } from "node:fs"
 import { join } from "node:path"
-import { configDir, type Env, type HandleMode, type JoinMode, setSetupConfig } from "./relay"
+import { configDir, type Env, type HandleMode, setSetupConfig } from "./relay"
 
 type Fresh = "existing" | HandleMode
 
@@ -20,7 +20,7 @@ function present(path: string): boolean {
   }
 }
 
-function initialHandles(env: Env, token: boolean, evidence: string[], policyDir?: string): Fresh {
+export function initialHandles(env: Env, token: boolean, evidence: string[], policyDir?: string): Fresh {
   if (!env.HOME && !env.XDG_CONFIG_HOME) return "existing"
   const config = configDir(env)
   const paths = [join(config, "config.json"), ...evidence]
@@ -37,17 +37,9 @@ function initialHandles(env: Env, token: boolean, evidence: string[], policyDir?
   return freshHandles({ found: paths.filter(present), token, ci: env.CI })
 }
 
-export function applySettings(
-  env: Env,
-  options: { join?: JoinMode; handles?: HandleMode; token?: boolean },
-  evidence: string[],
-  policyDir: string | undefined,
-  out: (line: string) => void,
-): void {
-  const { join: mode, handles } = options
-  const fresh = handles ? "existing" : initialHandles(env, options.token === true, evidence, policyDir)
-  const selected = handles ?? (fresh === "code" ? "code" : undefined)
-  if (mode || selected) setSetupConfig(env, mode, selected)
-  if (fresh === "code") out(`New sessions get short names like claude-3fa9c2. To use folder names, run \`${CLI_NAME} setup --handles folder --write\`.`)
-  if (fresh === "folder") out(`To give new sessions short names like claude-3fa9c2, run \`${CLI_NAME} setup --handles code --write\`.`)
+export function applyFreshHandles(env: Env, fresh: Fresh, out: (line: string) => void): void {
+  if (fresh === "code") {
+    setSetupConfig(env, undefined, "code")
+    out(`New sessions get short names like claude-3fa9c2. To use folder names, run \`${CLI_NAME} setup --handles folder --write\`.`)
+  } else if (fresh === "folder") out(`To give new sessions short names like claude-3fa9c2, run \`${CLI_NAME} setup --handles code --write\`.`)
 }

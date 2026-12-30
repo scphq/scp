@@ -9,7 +9,7 @@ use scp_mcp::ps::{Env, join};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fresh {
+pub(super) enum Fresh {
     Existing,
     Code,
     Folder,
@@ -80,30 +80,51 @@ pub(crate) fn apply_settings(
     policy: Option<&str>,
     out: &dyn Fn(&str),
 ) -> Result<(), Fail> {
+    let fresh = prepare_settings(env, mode, handles, token, policy)?;
+    apply_fresh_handles(env, fresh, out)
+}
+
+pub(super) fn prepare_settings(
+    env: &Env,
+    mode: Option<&str>,
+    handles: Option<&str>,
+    token: bool,
+    policy: Option<&str>,
+) -> Result<Fresh, Fail> {
     let fresh = if handles.is_some() {
         Fresh::Existing
     } else {
         initial_handles(env, token, policy)
     };
-    let selected = handles.or((fresh == Fresh::Code).then_some("code"));
-    if mode.is_some() || selected.is_some() {
-        let path = config_file(env, "config.json")?;
-        if exists(&path) {
-            rewritable_text(&path).map_err(|error| usage(format!("{path}: {error}")))?;
-        }
-        let mut config = read_object(&path)?.unwrap_or(Json::Obj(Vec::new()));
-        if let Some(mode) = mode {
-            config.set("join", Json::str(mode));
-        }
-        if let Some(selected) = selected {
-            config.set("handles", Json::str(selected));
-        }
-        write_private_json(&path, &config)?;
+    if mode.is_some() || handles.is_some() {
+        set_setup_config(env, mode, handles)?;
     }
+    Ok(fresh)
+}
+
+fn set_setup_config(env: &Env, mode: Option<&str>, handles: Option<&str>) -> Result<(), Fail> {
+    let path = config_file(env, "config.json")?;
+    if exists(&path) {
+        rewritable_text(&path).map_err(|error| usage(format!("{path}: {error}")))?;
+    }
+    let mut config = read_object(&path)?.unwrap_or(Json::Obj(Vec::new()));
+    if let Some(mode) = mode {
+        config.set("join", Json::str(mode));
+    }
+    if let Some(handles) = handles {
+        config.set("handles", Json::str(handles));
+    }
+    write_private_json(&path, &config)
+}
+
+pub(super) fn apply_fresh_handles(env: &Env, fresh: Fresh, out: &dyn Fn(&str)) -> Result<(), Fail> {
     match fresh {
-        Fresh::Code => out(&format!(
-            "New sessions get short names like claude-3fa9c2. To use folder names, run `{CLI_NAME} setup --handles folder --write`."
-        )),
+        Fresh::Code => {
+            set_setup_config(env, None, Some("code"))?;
+            out(&format!(
+                "New sessions get short names like claude-3fa9c2. To use folder names, run `{CLI_NAME} setup --handles folder --write`."
+            ));
+        }
         Fresh::Folder => out(&format!(
             "To give new sessions short names like claude-3fa9c2, run `{CLI_NAME} setup --handles code --write`."
         )),
@@ -240,7 +261,8 @@ mod tests {
         }
         let mut m = Machine::new();
         let runners = m.root.join("elsewhere");
-        m.env.insert("SCP_RUNNERS_FILE".into(), runners.display().to_string());
+        m.env
+            .insert("SCP_RUNNERS_FILE".into(), runners.display().to_string());
         m.put("elsewhere", "");
         assert!(m.up(false).is_empty());
         m.env.remove("SCP_RUNNERS_FILE");

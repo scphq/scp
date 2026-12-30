@@ -5,7 +5,7 @@ use super::codex_trust::{self, Mode};
 use super::cowork::cowork_setup;
 use super::desktop::{claude_desktop_setup, parse_claude_desktop_args};
 use super::files::{fs_error, make_temp_dir, read_json, read_text};
-use super::handles::{apply_settings, policy_dir};
+use super::handles::{Fresh, apply_fresh_handles, policy_dir, prepare_settings};
 use super::harness::{
     SETUP_HARNESSES, VERIFY_TIMEOUT, agy_rules, agy_settings_file, detect_harnesses, detect_t3,
     manifest_file, read_manifest, run_command, run_command_with_timeout, setup_mount, setup_skip,
@@ -253,7 +253,9 @@ fn relay_setup_with_timeout(
         return Err(usage("--join sets how sessions join: not with --undo"));
     }
     if options.handles.is_some() && options.undo {
-        return Err(usage("--handles sets how sessions are named: not with --undo"));
+        return Err(usage(
+            "--handles sets how sessions are named: not with --undo",
+        ));
     }
     let added = read_manifest(&env).map_err(|error| {
         usage(format!(
@@ -309,16 +311,17 @@ fn relay_setup_with_timeout(
     ));
     let mut hooks = !options.no_hooks;
     let mut unresolved = 0_usize;
-    if options.write && !options.undo && !options.from_up {
-        apply_settings(
+    let fresh = if options.write && !options.undo && !options.from_up {
+        prepare_settings(
             &env,
             options.join.as_deref(),
             options.handles.as_deref(),
             false,
             options.policy_dir.as_deref(),
-            &out,
-        )?;
-    }
+        )?
+    } else {
+        Fresh::Existing
+    };
     if let Some(handles) = &options.handles {
         let suffix = if options.write {
             ""
@@ -426,6 +429,7 @@ fn relay_setup_with_timeout(
                 return Ok(1);
             }
         }
+        apply_fresh_handles(&env, fresh, &out)?;
         if hooks && env.get("SCP_TRANSPORT").map(String::as_str) == Some("cloud") {
             out(&format!(
                 "! the hooks report to the local broker, and SCP_TRANSPORT=cloud bypasses it: hooks are skipped; link the broker instead ({CLI_NAME} cloud enable), unset it and rerun"
@@ -843,6 +847,73 @@ mod tests {
     }
 
     #[test]
+    fn missing_shim_keeps_only_explicit_settings_before_the_check() {
+        use serde_json::{Value, json};
+        use std::cell::RefCell;
+        use std::fs;
+
+        for expected in [
+            json!({}),
+            json!({"join":"manual"}),
+            json!({"handles":"code"}),
+            json!({"join":"manual","handles":"code"}),
+        ] {
+            let (root, env) = setup_home();
+            write_executable(
+                root.0.join("swarm"),
+                r#"#!/bin/sh
+echo "$*" >> "$HOME/calls"
+if [ -f "$HOME/.config/scp/config.json" ]; then echo saved >> "$HOME/calls"; fi
+"#,
+                0o700,
+            );
+            let options = SetupOptions {
+                write: true,
+                no_hooks: true,
+                handles: expected["handles"].as_str().map(str::to_owned),
+                join: expected["join"].as_str().map(str::to_owned),
+                ..SetupOptions::default()
+            };
+            let lines = RefCell::new(Vec::new());
+            let code = relay_setup_with_output(
+                &options,
+                env.clone(),
+                root.0.to_str().unwrap(),
+                now_s(),
+                &|line| lines.borrow_mut().push(line.to_owned()),
+                &|_| {},
+            )
+            .unwrap();
+            assert_eq!(code, 1);
+            let mut output = vec!["swarm setup: applying"];
+            if options.handles.is_some() {
+                output.push("handles: code");
+            }
+            if options.join.is_some() {
+                output.push(
+                    "join: manual (a session stays off the relay until it runs swarm join <name>)",
+                );
+            }
+            output.extend([
+                "hooks: not installed (--no-hooks); only the MCP shim is mounted",
+                "mounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)",
+                "! ~/swarm has no `swarm mcp` (its `help --all` does not list it): update it, or pass --bin with a swarm that has the relay",
+            ]);
+            assert_eq!(lines.into_inner(), output);
+            let config = root.0.join(".config/scp/config.json");
+            let calls = fs::read_to_string(root.0.join("calls")).unwrap();
+            if expected == json!({}) {
+                assert_eq!(calls, "help --all\n");
+                assert!(!config.exists());
+            } else {
+                assert_eq!(calls, "help --all\nsaved\n");
+                let saved: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+                assert_eq!(saved, expected);
+            }
+        }
+    }
+
+    #[test]
     fn setup_handles_dry_run_write_and_rerun() {
         use std::cell::RefCell;
         use std::fs;
@@ -880,12 +951,11 @@ mod tests {
         let plan = setup(&["--handles", "code"]).unwrap();
         assert!(plan.contains("handles: code, saved with --write"));
         assert!(!config.exists());
-        let fresh = setup(&["--join", "auto", "--write"]).unwrap();
+        let fresh = setup(&["--join", "manual", "--write"]).unwrap();
         assert!(fresh.contains("--handles folder --write"));
-        let read = || {
-            serde_json::from_slice::<serde_json::Value>(&fs::read(&config).unwrap()).unwrap()
-        };
-        assert_eq!(read(), serde_json::json!({"join":"auto","handles":"code"}));
+        let read =
+            || serde_json::from_slice::<serde_json::Value>(&fs::read(&config).unwrap()).unwrap();
+        assert_eq!(read(), serde_json::json!({"join":"manual","handles":"code"}));
         fs::write(&config, "{").unwrap();
         assert!(setup(&["--handles", "code", "--write"]).is_err());
         assert_eq!(fs::read_to_string(&config).unwrap(), "{");
@@ -906,6 +976,18 @@ mod tests {
             fs::write(&config, &text).unwrap();
             assert_eq!(setup(&["--write"]).unwrap(), old);
             assert_eq!(fs::read_to_string(&config).unwrap(), text);
+        }
+        fs::remove_file(&config).unwrap();
+        for (marker, text) in [
+            (".local/state/scp/relay.db", ""),
+            (".config/scp/setup.json", r#"{"added":[]}"#),
+        ] {
+            let path = root.0.join(marker);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            assert_eq!(setup(&["--write"]).unwrap(), old);
+            assert!(!config.exists());
+            fs::remove_file(path).unwrap();
         }
     }
 

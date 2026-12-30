@@ -51,8 +51,8 @@ import { shimArgv } from "./win-shim"
 import { coworkSetup } from "./cowork"
 import { CLAUDE_DESKTOP_HELP, claudeDesktopSetup, parseClaudeDesktopArgs } from "./mcpb"
 import { policyPath } from "@scp-dev/broker"
-import { applySettings } from "./handles"
-import type { HandleMode, JoinMode } from "./relay"
+import { applyFreshHandles, initialHandles } from "./handles"
+import { type HandleMode, type JoinMode, setSetupConfig } from "./relay"
 
 export { pathCandidates, whichOnPath }
 
@@ -1719,13 +1719,16 @@ export function verifyMusePlugin(cli: string, dir: string, run: (argv: string[])
   }
 }
 
-export function setupSettings(
-  env: Env,
-  options: Pick<SetupOptions, "join" | "handles"> & { token?: boolean },
-  out: (line: string) => void,
-  policyDir?: string,
-): void {
-  applySettings(env, options, [manifestFile(env), claudeVersionFile(env)], policyDir, out)
+type Settings = Pick<SetupOptions, "join" | "handles"> & { token?: boolean }
+
+function prepareSettings(env: Env, { join, handles, token }: Settings, policyDir?: string) {
+  const fresh = handles ? "existing" : initialHandles(env, token === true, [manifestFile(env), claudeVersionFile(env)], policyDir)
+  if (join || handles) setSetupConfig(env, join, handles)
+  return fresh
+}
+
+export function setupSettings(env: Env, options: Settings, out: (line: string) => void, policyDir?: string): void {
+  applyFreshHandles(env, prepareSettings(env, options, policyDir), out)
 }
 
 /** `swarm setup`: the plan, and with `write` its application and a check per harness */
@@ -1781,7 +1784,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   out(`${CLI_NAME} setup${options.undo ? " --undo" : ""}: ${action}`)
   let hooks = options.hooks !== false
   let unresolved = 0
-  if (options.write && !options.undo && !options.fromUp) setupSettings(env, options, out, deps.policyDir)
+  const fresh = options.write && !options.undo && !options.fromUp ? prepareSettings(env, options, deps.policyDir) : "existing"
   if (options.handles) out(`handles: ${options.handles}${options.write ? "" : ", saved with --write"}`)
   if (options.join !== undefined) {
     out(
@@ -1822,6 +1825,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
       out(`! ${bin} has no \`${CLI_NAME} mcp\` (its \`help --all\` does not list it): update it, or pass --bin with a ${CLI_NAME} that has the relay`)
       if (options.write) return 1
     }
+    applyFreshHandles(env, fresh, out)
     if (hooks && env.SCP_TRANSPORT === "cloud") {
       out(
         `! the hooks report to the local broker, and SCP_TRANSPORT=cloud bypasses it: hooks are skipped; link the broker instead (${CLI_NAME} cloud enable), unset it and rerun`,

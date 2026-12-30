@@ -89,8 +89,10 @@ test("fresh rule and up before login agree on CI and --token", () => {
 
 test("each installation file alone keeps the existing setup output and leaves the config untouched", () => {
   const baseline = machine()
-  put(baseline.config, "{}")
+  const original = '{ "join": "manual" }\n'
+  put(baseline.config, original)
   const output = baseline.setup()
+  expect(readFileSync(baseline.config, "utf8")).toBe(original)
   expect(output).toBe(
     [
       "swarm setup: applying",

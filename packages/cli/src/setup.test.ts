@@ -331,6 +331,10 @@ function snapshot(root: string): Record<string, string> {
   return files
 }
 
+function withCodeHandles(f: Fixture, before: Record<string, string>) {
+  return { ...before, [join(f.home, ".config/scp/config.json")]: '600 {\n  "handles": "code"\n}\n' }
+}
+
 const mutating = (f: Fixture) => f.calls.filter((argv) => ["add", "add-json", "remove", "install", "enable", "approve"].includes(argv[2]!))
 const userHooks = (f: Fixture) => ({
   claude: join(f.home, ".claude", "settings.json"),
@@ -441,7 +445,8 @@ describe("relay setup", () => {
       expect(text).not.toContain("everything is in place")
       expect(text).not.toContain("kimi: configured")
       expect(existsSync(home)).toBe(false)
-      expect(snapshot(f.home)).toEqual(before)
+      expect(snapshot(f.home)).toEqual(options.write ? withCodeHandles(f, before) : before)
+      if (!options.write) expect(text).not.toContain("New sessions get short names")
     }
     mkdirSync(home)
     f.env.KIMI_CODE_HOME = ""
@@ -663,7 +668,8 @@ describe("relay setup", () => {
       "  skipped, no Kimi Code home at ~/.kimi-code: if this `kimi` is Kimi Code, run it once and rerun setup (the Python kimi-cli is not supported).",
     ])
     expect(existsSync(dirname(f.files.kimi))).toBe(false)
-    expect(snapshot(f.home)).toEqual(before)
+    expect(text).toContain("New sessions get short names")
+    expect(snapshot(f.home)).toEqual(withCodeHandles(f, before))
   })
 
   test("Kimi hooks follow the first line break and leave a CRLF config intact on uninstall", () => {
@@ -840,9 +846,41 @@ describe("relay setup", () => {
     const f = fixture()
     const before = snapshot(f.home)
     const run = fakeRun(f, { relayHelp: () => "usage: swarm session ...\n" })
-    expect(setup(f, {}, run).text).toContain("has no `swarm mcp`")
-    expect(setup(f, { write: true }, run).code).toBe(1)
-    expect(snapshot(f.home)).toEqual(before)
+    for (const options of [{ write: false }, { write: true }] as const) {
+      const result = setup(f, options, run)
+      expect(result.code).toBe(options.write ? 1 : 0)
+      expect(result.text).toContain("has no `swarm mcp`")
+      expect(result.text).not.toContain("New sessions get short names")
+      expect(result.text).not.toContain("handles: code")
+      expect(result.text).not.toContain("join: manual")
+      expect(snapshot(f.home)).toEqual(before)
+    }
+  })
+
+  test("a refused write saves and reports only explicit settings before checking the shim", () => {
+    for (const options of [{ join: "manual" }, { handles: "code" }, { join: "manual", handles: "code" }] as const) {
+      const f = fixture()
+      const config = join(f.home, ".config/scp/config.json")
+      const before = snapshot(f.home)
+      const run = fakeRun(f, {
+        relayHelp: () => {
+          expect(readJson(config)).toEqual(options)
+          return ""
+        },
+      })
+      const { code, text } = setup(f, { write: true, hooks: false, ...options }, run)
+      expect(code).toBe(1)
+      expect(f.calls).toEqual([[f.swarm, "help", "--all"]])
+      expect(text.split("\n")).toEqual([
+        "swarm setup: applying",
+        ...("handles" in options ? ["handles: code"] : []),
+        ...("join" in options ? ["join: manual (a session stays off the relay until it runs swarm join <name>)"] : []),
+        "hooks: not installed (--no-hooks); only the MCP shim is mounted",
+        "mounts run: ~/bin/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)",
+        "! ~/bin/swarm has no `swarm mcp` (its `help --all` does not list it): update it, or pass --bin with a swarm that has the relay",
+      ])
+      expect(snapshot(f.home)).toEqual({ ...before, [config]: `600 ${JSON.stringify(options, null, 2)}\n` })
+    }
   })
 
   test("a Muse file with mcp_servers and an unreadable OpenCode file are left alone; the rest is set up", () => {

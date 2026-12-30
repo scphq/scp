@@ -86,7 +86,14 @@ pub fn up(call: &Call) -> Done {
         return Err(usage(format!("{CLI_NAME} up takes only flags")));
     }
     let (url, _) = active_relay(env)?;
-    apply_settings(env, None, None, flags.has("token"), Some(&policy_dir()), &out)?;
+    apply_settings(
+        env,
+        None,
+        None,
+        flags.has("token"),
+        Some(&policy_dir()),
+        &out,
+    )?;
     let headless = flags.has("token") || env_token(env).is_some();
     if headless || relay_credential(env, &url)?.token.is_none() {
         let values = Values {

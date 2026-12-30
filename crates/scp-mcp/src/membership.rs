@@ -126,7 +126,7 @@ mod tests {
             assert_eq!(code_handles(&env), case["mode"] == "code", "{case}");
         }
         fs::write(&path, r#"{"handles":"code"}"#).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::read(&path).is_err() {
             assert!(!code_handles(&env));
         }
