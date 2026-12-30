@@ -4,7 +4,8 @@ import { type BrokerWire, WireError } from "./wire";
 
 const SEED = 7140;
 const SEQUENCES = 12;
-const STEPS = 40;
+// about 28 s per broker locally: the suite's wire polls for each response every 20 ms
+const STEPS = 80;
 const ID = /^msg_[0-9a-z]{9}[0-9a-f]{16}$/;
 
 type Result = Record<string, any>;
