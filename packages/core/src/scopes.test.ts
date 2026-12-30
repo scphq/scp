@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import { describe, expect, test } from "bun:test"
-import { RelayCore } from "./core"
+import { placementRefusal, RelayCore } from "./core"
 import { matches, parsePolicy, type PolicySubject, validSelector } from "./policy"
 import { LIMITS, RelayError, type ScopeActor } from "./protocol"
 import { expandRules, narrower } from "./scopes"
@@ -11,7 +11,7 @@ function bunSql(db: Database): Sql {
   return { all: <T>(query: string, ...params: SqlValue[]) => db.query(query).all(...params) as T[] }
 }
 
-function setup() {
+function setup(alive?: (pid: number) => boolean) {
   const clock = { now: 1_800_000_000_000 }
   const db = new Database(":memory:")
   const stats = { queries: 0 }
@@ -23,6 +23,7 @@ function setup() {
     },
   }
   const options = {
+    ...(alive ? { alive } : {}),
     now: () => clock.now,
     hash: (value: string) => new Bun.CryptoHasher("sha256").update(value).digest("hex"),
     transaction: <T>(fn: () => T): T => db.transaction(fn)(),
@@ -2755,7 +2756,68 @@ describe("children inherit their parent's limits", () => {
 describe("exact claims", () => {
   /** an exact CLI claim of `handle` from a shell whose ancestors are `lineage` (pids, nearest first) */
   const exact = (core: RelayCore, handle: string, lineage: number[], harness = "cli") =>
-    core.claim({ handle, harness, lineage: lineage.map(key), exact: true }).endpoint
+    core.claim({ handle, harness, lineage: lineage.map(key), exact: true }, { self: lineage.map(key) }).endpoint
+
+  test("placement refusals name only the shell's agent", () => {
+    const reason = "writer is placed in another tree or under another parent than this shell"
+    expect(placementRefusal("writer", { kind: "unknown" })).toBe(reason)
+    expect(placementRefusal("writer", { kind: "none" })).toBe(`${reason}, which runs under no agent`)
+    expect(placementRefusal("writer", { kind: "self" })).toBe(`${reason}, which runs under writer itself`)
+    expect(placementRefusal("writer", { kind: "inside", address: "local/reader" })).toBe(
+      `${reason}, which runs under local/reader inside writer's tree: give this job its own name`,
+    )
+    expect(placementRefusal("writer", { kind: "under", address: "local/reader" })).toBe(`${reason}, which runs under local/reader`)
+  })
+
+  test("an exact refusal without a transaction adapter omits the shell's place", () => {
+    const core = new RelayCore(bunSql(new Database(":memory:")), { hash: (value) => new Bun.CryptoHasher("sha256").update(value).digest("hex") })
+    core.migrate()
+    core.claim({ handle: "reader", process: key(1) })
+    exact(core, "writer", [2])
+    expect(() => exact(core, "writer", [3, 1])).toThrow(
+      expect.objectContaining({ code: "unauthorized", message: "writer is placed in another tree or under another parent than this shell" }),
+    )
+  })
+
+  test("a shell is told its own agent's name whatever its claim or the policy lets it reach", () => {
+    const { core, claim } = setup()
+    const reader = claim("reader", 1)
+    exact(core, "writer", [2])
+    const underReader = /which runs under local\/reader$/
+    const lineage = [3, 1].map(key)
+    expect(core.placeLineage(lineage)).toBe(reader.id)
+    for (const rules of [{ out: [] }, { groups: ["team"] }])
+      expect(() => core.claim({ handle: "writer", lineage, exact: true, ...rules }, { self: lineage })).toThrow(underReader)
+    for (const policy of [
+      { rules: [], defaults: { child_default: "none" } },
+      { rules: [{ match: "ep:reader", accept_from: [] }] },
+      { rules: [{ match: "kind:agent", send_to: ["machine:elsewhere"] }] },
+    ]) {
+      core.setPolicy(parsePolicy(policy))
+      expect(() => exact(core, "writer", [3, 1])).toThrow(underReader)
+    }
+  })
+
+  for (const cleanup of ["offline session", "exited harness"]) {
+    test(`an exact refusal uses the lineage order before clearing an ${cleanup}`, () => {
+      let alive = true
+      const { core, clock } = setup(() => alive)
+      const session = key(1)
+      const reader = { handle: "reader", process: key(1), session }
+      const { endpoint } = core.claim(reader)
+      core.claim(reader, { transient: true })
+      core.disconnect(endpoint.id)
+      core.claim({ handle: "other", process: key(1), lineage: [key(1)] })
+      exact(core, "writer", [2])
+      clock.now += (LIMITS.hookIdleS + 1) * 1000
+      alive = cleanup === "offline session"
+      const lineage = [key(3), key(1)]
+      const claim = { handle: "writer", exact: true, lineage, ...(alive ? { session } : {}) }
+      expect(core.placeLineage(lineage)).toBe(endpoint.id)
+      expect(() => core.claim(claim, { self: lineage })).toThrow(/which runs under local\/reader$/)
+      expect(core.placeLineage(lineage)).toBe(endpoint.id)
+    })
+  }
 
   test("an exact claim takes over an offline endpoint as before, and joins a CLI identity from its place, online or not", () => {
     const { core, claim, ids } = setup()

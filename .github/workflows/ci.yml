@@ -174,6 +174,63 @@ jobs:
       - working-directory: crates
         run: cargo build --locked --bin scp-relay
 
+  windows-ts:
+    name: Windows TypeScript suites
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "24"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build packages
+        run: bun run build:packages
+
+      - name: Test the CLI
+        working-directory: packages/cli
+        timeout-minutes: 18
+        continue-on-error: true
+        run: bun ../../scripts/windows-test-files.ts "$env:RUNNER_TEMP/windows-ts/cli"
+
+      - name: Test the broker
+        if: always()
+        working-directory: packages/broker
+        timeout-minutes: 5
+        continue-on-error: true
+        run: bun ../../scripts/windows-test-files.ts "$env:RUNNER_TEMP/windows-ts/broker"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-ts
+          path: ${{ runner.temp }}/windows-ts
+          if-no-files-found: error
+
+      - uses: dtolnay/rust-toolchain@5059963b1731bf1580991b5f3b1eecfb5da406c0 # 1.98.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates
+      - name: Check Windows crates
+        working-directory: crates
+        run: cargo check --locked --all-targets --all-features -p scp-relay-server -p scp-dev-core -p scp-objectives -p scp-relay-store
+
+      - name: Check CLI failures
+        if: always()
+        run: bun scripts/windows-known-failures.ts "$env:RUNNER_TEMP/windows-ts/cli" packages/cli/windows-known-failures.json --label cli
+
+      - name: Check broker failures
+        if: always()
+        run: bun scripts/windows-known-failures.ts "$env:RUNNER_TEMP/windows-ts/broker" packages/broker/windows-known-failures.json --label broker
+
   broker-conformance:
     name: Broker conformance
     runs-on: ubuntu-latest

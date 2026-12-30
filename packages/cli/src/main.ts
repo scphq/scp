@@ -85,6 +85,8 @@ import type { MountEngine } from "./setup"
 import type { UpValues } from "./up"
 import { exitFlushed, FAILED, note, parseSeconds, printTable, SELF, trackWrites } from "./term"
 import { safeCwd } from "./cwd"
+import { whichOnPath } from "./path-lookup"
+import { shimArgv } from "./win-shim"
 
 /** how long the built-in spawn waker may take to have its runner hold the worker's endpoint */
 const SPAWN_WAKE_TIMEOUT_S = 60
@@ -642,10 +644,13 @@ async function objWatch(client: RelayTransport, obj: ObjectivesClient, call: Obj
 async function objPrSync(obj: ObjectivesClient, space: string, once: boolean, interval: number, asJson: boolean, pageMax: number | undefined): Promise<number> {
   if ((await prSource(obj, space)) !== "gh")
     throw new RelayUsage(`${space} does not read pull requests: ${CLI_NAME} space set ${space} --pr-source gh turns it on`)
-  const gh = (await import("./setup")).whichOnPath("gh", process.env)
+  const gh = whichOnPath("gh", process.env)
   if (!gh) throw new RelayUsage("obj pr-sync reads pull requests with gh, which is not on PATH")
+  const command = shimArgv([gh], process.env)
+  if ("problem" in command) throw new RelayUsage(command.problem)
+  const [program, ...prefix] = command.argv
   const view = async (url: string): Promise<GhPr> => {
-    const run = spawnSync(gh, ["pr", "view", url, "--json", GH_PR_FIELDS], { encoding: "utf8", timeout: 30_000 })
+    const run = spawnSync(program!, [...prefix, "pr", "view", url, "--json", GH_PR_FIELDS], { encoding: "utf8", timeout: 30_000 })
     if (run.status !== 0) throw new Error((run.stderr || `gh exited ${run.status}`).trim().split("\n")[0])
     return JSON.parse(run.stdout) as GhPr
   }

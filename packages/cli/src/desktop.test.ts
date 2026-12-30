@@ -14,6 +14,7 @@ import {
   hookHarnessPid,
   type IdentityInput,
   parsePsCommTable,
+  PS_TIMEOUT_MS,
   relayIdentity,
 } from "./identity"
 import { threadClaims } from "./mcp"
@@ -185,19 +186,26 @@ test("codex markers take precedence over inherited Cowork markers", () => {
     expect(detectHarness({ ...coworkEnv, ...marker })).toBe("codex")
 })
 
-test("shell claims and process walks use the session's hosted label", () => {
-  for (const [env, provider, label, args] of [
-    [{ CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "claude-desktop" }, "claude-code", "claude-desktop", "claude"],
-    [{ CLAUDECODE: "1", ...coworkEnv }, "claude-code", "claude-cowork", "claude"],
-    [{ CODEX_THREAD_ID: "thread", CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "Codex Desktop" }, "codex", "codex-desktop", "codex app-server"],
-  ] as const) {
-    expect(claimHarness({}, env, undefined)).toBe(label)
-    expect(claimHarness({}, env, { keys: [], self: [], harness: provider })).toBe(label)
-    const walk = walkNow(env, 77, ps(args))
-    expect(walk.harness).toBe(label)
-    expect(claimHarness({}, env, walk)).toBe(label)
-    expect(harnessVariant(provider, env, 77, () => ps(args, "t3 serve"))).toBe("t3code")
-  }
-  expect(walkNow({}, 77, ps(bundle)).harness).toBe("codex-desktop")
-  expect(walkNow({}, 77, ps(bundle.replace("app-server", "exec"))).harness).toBe("codex")
-})
+// Three claims in each of three environments read the real process table for T3 Code.
+const shellClaimTimeout = 9 * PS_TIMEOUT_MS + 5000
+
+test(
+  "shell claims and process walks use the session's hosted label",
+  () => {
+    for (const [env, provider, label, args] of [
+      [{ CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "claude-desktop" }, "claude-code", "claude-desktop", "claude"],
+      [{ CLAUDECODE: "1", ...coworkEnv }, "claude-code", "claude-cowork", "claude"],
+      [{ CODEX_THREAD_ID: "thread", CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "Codex Desktop" }, "codex", "codex-desktop", "codex app-server"],
+    ] as const) {
+      expect(claimHarness({}, env, undefined)).toBe(label)
+      expect(claimHarness({}, env, { keys: [], self: [], harness: provider })).toBe(label)
+      const walk = walkNow(env, 77, ps(args))
+      expect(walk.harness).toBe(label)
+      expect(claimHarness({}, env, walk)).toBe(label)
+      expect(harnessVariant(provider, env, 77, () => ps(args, "t3 serve"))).toBe("t3code")
+    }
+    expect(walkNow({}, 77, ps(bundle)).harness).toBe("codex-desktop")
+    expect(walkNow({}, 77, ps(bundle.replace("app-server", "exec"))).harness).toBe("codex")
+  },
+  shellClaimTimeout,
+)

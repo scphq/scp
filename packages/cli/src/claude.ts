@@ -14,6 +14,7 @@ import { SELF } from "./term"
 import { safeCwd } from "./cwd"
 import type { ClaudeBgDeps } from "./claude-bg"
 import { spawnObjective } from "./obj-fleet"
+import { shimArgv } from "./win-shim"
 
 export const CHANNEL_FLAGS = ["--dangerously-load-development-channels", "server:scp"]
 
@@ -201,8 +202,10 @@ export const BACKGROUNDED = /backgrounded\s*\S\s*([0-9a-f]{8})/
  * and whether it exited successfully
  */
 function agentsListing(bin: string, args: string[], env: Env): Promise<{ ok: boolean; out: string }> {
+  const command = shimArgv([bin, "agents", ...args], env)
+  if ("problem" in command) throw new RelayUsage(command.problem)
   return new Promise((done) => {
-    const child = spawn(bin, ["agents", ...args], { env, stdio: ["ignore", "pipe", "ignore"] })
+    const child = spawn(command.argv[0]!, command.argv.slice(1), { env, stdio: ["ignore", "pipe", "ignore"] })
     let out = ""
     const timer = setTimeout(() => child.kill("SIGTERM"), 15_000)
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
@@ -377,7 +380,9 @@ async function runClaudeExit(
   stdout: "inherit" | "pipe" = "inherit",
   onOut?: (text: string) => void,
 ): Promise<Exit> {
-  const child = spawn(bin, args, { cwd, stdio: ["inherit", stdout, "inherit"], env })
+  const command = shimArgv([bin, ...args], env)
+  if ("problem" in command) throw new RelayUsage(command.problem)
+  const child = spawn(command.argv[0]!, command.argv.slice(1), { cwd, stdio: ["inherit", stdout, "inherit"], env })
   child.stdout?.on("data", (chunk: Buffer) => {
     process.stdout.write(chunk)
     onOut?.(chunk.toString("utf8"))

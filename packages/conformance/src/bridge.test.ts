@@ -156,6 +156,45 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     await check(two, one, "violet");
   }, 60000);
 
+  test("an agent that admits one machine by name is reached from that machine alone", async () => {
+    const one = machine("north");
+    const two = machine("south");
+    await one.start();
+    await two.start();
+    const send = (client: RelayClient, to: string) =>
+      client.request("send", { to, body: "hello" }).then(
+        () => "sent",
+        (error: { code: string }) => error.code,
+      );
+    const check = async (from: Machine, remote: Machine) => {
+      const guest = await remote.claim("guest");
+      await guest.request("rules_set", { in: [`machine:${from.name}`] });
+      const home = await remote.claim("home");
+      await home.request("rules_set", { in: [`machine:${remote.name}`] });
+      const caller = await from.claim("caller");
+      const neighbour = await remote.claim("neighbour");
+      const terminal = await RelayClient.connect(socketPath(from.env.SCP_DIR!));
+      try {
+        await terminal.hello({ human: true, tty: true });
+        const verdict = (handle: string) =>
+          terminal.request<{ allowed: boolean }>("why", { from: "caller", to: `acme/${remote.name}/${handle}` }).then(
+            (why) => why.allowed,
+            () => undefined,
+          );
+        await waitFor(async () => (await verdict("guest")) === true && (await verdict("home")) === false, `both rules on ${from.name}`);
+      } finally {
+        terminal.close();
+      }
+      expect(await send(caller, `acme/${remote.name}/guest`)).toBe("sent");
+      await waitFor(async () => (await guest.request<{ messages: unknown[] }>("inbox", {})).messages.length === 1, `the message on ${remote.name}`);
+      expect(await send(caller, `acme/${remote.name}/home`)).toBe("not_found");
+      expect(await send(neighbour, "home")).toBe("sent");
+      expect(await send(neighbour, "guest")).toBe("not_found");
+    };
+    await check(one, two);
+    await check(two, one);
+  }, 60000);
+
   test("cloud status shows a linked broker's link in one shape", async () => {
     const m = machine("laptop");
     await m.start();

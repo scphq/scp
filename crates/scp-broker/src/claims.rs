@@ -241,6 +241,23 @@ pub(crate) struct Placement {
     pub ignored: Option<&'static str>,
 }
 
+struct PlacementHint {
+    held: Row,
+    scope: Scope,
+    hooks_id: Option<String>,
+    harness_session: Option<String>,
+}
+
+#[derive(Default)]
+enum ShellPlace {
+    #[default]
+    Unknown,
+    None,
+    Itself,
+    Inside(String),
+    Under(String),
+}
+
 impl Core {
     pub async fn lineage_rows(
         &self,
@@ -382,6 +399,65 @@ impl Core {
             .is_some_and(|grant| text(grant, "name") == text(held, "handle"))
             && placement.parent.as_ref().and_then(|p| text(p, "id")) == text(held, "parent_ep"))
     }
+    /// Where the shell sits for this claim. An agent is named only when this shell's observer hello binds it, which tells the shell its name.
+    async fn shell_place(
+        &self,
+        hint: &PlacementHint,
+        self_keys: Option<&Value>,
+    ) -> Result<ShellPlace, RpcError> {
+        if self.policy.as_ref().is_some_and(|policy| {
+            policy.pointer("/defaults/verifyLineage") == Some(&Value::Bool(true))
+                || policy.pointer("/defaults/verify_lineage") == Some(&Value::Bool(true))
+        }) {
+            return Ok(ShellPlace::Unknown);
+        }
+        let held = &hint.held;
+        let hooks = match &hint.hooks_id {
+            Some(id) => Some(self.must_endpoint(id).await?),
+            None => None,
+        };
+        let place = self.placement(&hint.scope, None, hooks.as_ref()).await?;
+        if place.grant.is_some() || place.refused.is_some() || place.ignored.is_some() {
+            return Ok(ShellPlace::Unknown);
+        }
+        let bound = self
+            .place_lineage(self_keys, None, hint.harness_session.as_deref())
+            .await?;
+        if bound.as_deref() != place.parent.as_ref().and_then(|parent| text(parent, "id")) {
+            return Ok(ShellPlace::Unknown);
+        }
+        let Some(parent) = place.parent else {
+            return Ok(if text(held, "parent_ep").is_some() {
+                ShellPlace::None
+            } else {
+                ShellPlace::Unknown
+            });
+        };
+        if bound.as_deref() == text(held, "parent_ep") || !self.local_row(&parent) {
+            return Ok(ShellPlace::Unknown);
+        }
+        if bound.as_deref() == text(held, "id") {
+            return Ok(ShellPlace::Itself);
+        }
+        let above = self.ancestors(&parent).await?;
+        if let Some(root) = above.last()
+            && self
+                .endpoint(root)
+                .await?
+                .is_none_or(|row| text(&row, "parent_ep").is_some())
+        {
+            return Ok(ShellPlace::Unknown);
+        }
+        let inside = above
+            .iter()
+            .any(|ancestor| Some(ancestor.as_str()) == text(held, "id"));
+        Ok(if inside {
+            ShellPlace::Inside(address(&parent))
+        } else {
+            ShellPlace::Under(address(&parent))
+        })
+    }
+
     /// the claim's place: under the nearest lineage endpoint, or under a valid grant's endpoint at or below it; a stale grant refuses only a claim with no lineage
     pub(crate) async fn placement(
         &self,
@@ -1011,6 +1087,7 @@ impl Core {
         fields: &Fields,
         scope: &Scope,
         transient: bool,
+        hint: &mut Option<Box<PlacementHint>>,
     ) -> Result<Claimed, RpcError> {
         self.end_exited().await?;
         let ticketed = match &scope.ticket {
@@ -1100,6 +1177,16 @@ impl Core {
             .as_ref()
             .filter(|_| row.is_some())
             .unwrap_or(original);
+        let hooks_id = row
+            .as_ref()
+            .filter(|r| {
+                scope.exact
+                    && !transient
+                    && text(r, "token_hash").is_none()
+                    && text(r, "session") == fields.session.as_deref()
+            })
+            .and_then(|r| text(r, "id"))
+            .map(str::to_owned);
         let open = row
             .as_ref()
             .is_none_or(|r| presence(r, now_ms()) == "offline");
@@ -1428,22 +1515,30 @@ impl Core {
             Some(held) => self.rehomes(held, harness, fields, scope).await?,
             None => None,
         };
+        let refuse = |held: &Row| {
+            exact_refusal(held, &scope.handle, harness, || {
+                *hint = Some(Box::new(PlacementHint {
+                    held: held.clone(),
+                    scope: scope.clone(),
+                    hooks_id,
+                    harness_session: original.harness_session.clone(),
+                }));
+            })
+        };
         if rehome.is_some() {
-            row = held.clone();
+            row = held;
+        } else if let Some(held) = held {
+            return Err(refuse(&held));
         }
-        let row = match (row, &held) {
-            (Some(row), _) => row,
-            (None, Some(held)) => return Err(exact_refusal(held, &scope.handle, harness)),
-            (None, None) => {
-                return Err(RpcError::new(
-                    if exact {
-                        ErrorCode::Unauthorized
-                    } else {
-                        ErrorCode::InvalidParams
-                    },
-                    format!("no free handle for {}", scope.handle),
-                ));
-            }
+        let Some(row) = row else {
+            return Err(RpcError::new(
+                if exact {
+                    ErrorCode::Unauthorized
+                } else {
+                    ErrorCode::InvalidParams
+                },
+                format!("no free handle for {}", scope.handle),
+            ));
         };
         let id = text(&row, "id").ok_or_else(RpcError::internal)?;
         let admitted = proof.as_ref().is_some_and(|p| p.admits(&row));
@@ -1804,7 +1899,7 @@ impl Core {
             self.redeem(&self.must_endpoint(id).await?, scope, original, by_session)
                 .await?;
         }
-        if let (Some((parent, false)), Some(held)) = (&rehome, &held) {
+        if let Some((parent, false)) = &rehome {
             let me = self.must_endpoint(id).await?;
             let linked = if self.may_link_under(&me, parent).await? {
                 self.link_endpoint(&me, parent, "session").await
@@ -1815,7 +1910,7 @@ impl Core {
                 if crate::objectives::code_of(&error) == ErrorCode::Unavailable {
                     return Err(error);
                 }
-                return Err(exact_refusal(held, &scope.handle, harness));
+                return Err(refuse(&row));
             }
         }
         if scope.grant.is_some() {
@@ -2170,7 +2265,9 @@ impl Core {
             root: root_id.clone(),
             stop,
         });
-        let claimed = self.claim_row(harness, &fields, &scope, true).await?;
+        let claimed = self
+            .claim_row(harness, &fields, &scope, true, &mut None)
+            .await?;
         let endpoint = text(&claimed.row, "id")
             .ok_or_else(RpcError::internal)?
             .to_owned();
@@ -2257,6 +2354,7 @@ impl Core {
         transient: bool,
         self_keys: Option<&Value>,
         instance: Option<&str>,
+        hint: &mut Option<Box<PlacementHint>>,
     ) -> Result<Claimed, RpcError> {
         let subagent = subagent_of(claim.get("subagent"))?;
         let harness =
@@ -2410,7 +2508,9 @@ impl Core {
                 .ok_or_else(RpcError::internal)?
                 .into();
         }
-        let claimed = self.claim_row(&harness, &fields, &scope, transient).await?;
+        let claimed = self
+            .claim_row(&harness, &fields, &scope, transient, hint)
+            .await?;
         let row = &claimed.row;
         if alias
             .as_ref()
@@ -2528,7 +2628,6 @@ pub fn subagent_handle(root: &str, id: &str, kind: Option<&str>) -> String {
     format!("{}{tail}", head.trim_end_matches(['-', '.']))
 }
 
-/// why an exact claim of `handle`, which `held` holds, is refused
 /// whether a released `held` is kept from a claim of harness session `session` by the one its last tool surface stored: for a claim with
 /// neither a name nor a grant (`derived`), another one its hooks did not report as the claim's since; for an older surface's claim (`older`)
 /// from its harness instance, the claim's own
@@ -2555,7 +2654,23 @@ fn older_surface(fields: &Fields, scope: &Scope) -> bool {
         && scope.subagent.is_none()
         && scope.ticket.is_none()
 }
-fn exact_refusal(held: &Row, handle: &str, harness: &str) -> RpcError {
+fn placement_refusal(handle: &str, place: ShellPlace) -> String {
+    let reason =
+        format!("{handle} is placed in another tree or under another parent than this shell");
+    let shell = format!("{reason}, which runs under");
+    match place {
+        ShellPlace::Unknown => reason,
+        ShellPlace::None => format!("{shell} no agent"),
+        ShellPlace::Itself => format!("{shell} {handle} itself"),
+        ShellPlace::Inside(parent) => {
+            format!("{shell} {parent} inside {handle}'s tree: give this job its own name")
+        }
+        ShellPlace::Under(parent) => format!("{shell} {parent}"),
+    }
+}
+
+/// Why an exact claim of `handle`, which `held` holds, is refused.
+fn exact_refusal(held: &Row, handle: &str, harness: &str, on_placement: impl FnOnce()) -> RpcError {
     let seen = integer(held, "connections").unwrap_or(0) > 0
         || integer(held, "hook_seen").is_some_and(|seen| seen >= now_ms() - 1_800_000);
     let message = if (text(held, "session").is_some() || text(held, "process").is_some()) && seen {
@@ -2567,7 +2682,8 @@ fn exact_refusal(held: &Row, handle: &str, harness: &str) -> RpcError {
         let held = text(held, "harness").unwrap_or_default();
         format!("{handle} is a {held} endpoint: pass --harness {held}")
     } else {
-        format!("{handle} is placed in another tree or under another parent than this shell")
+        on_placement();
+        placement_refusal(handle, ShellPlace::Unknown)
     };
     RpcError::new(ErrorCode::Unauthorized, message)
 }
@@ -2734,8 +2850,10 @@ pub async fn hello_claim(
     let mut retry = false;
     let (claimed, merged) = loop {
         let mut retry_direct = false;
+        let mut hint = None;
         let attempt = crate::procs::checked_transaction(core.obj_directory(), retry, async {
-            let mut claimed = Box::pin(hello_transaction(core, params, transient)).await?;
+            let mut claimed =
+                Box::pin(hello_transaction(core, params, transient, &mut hint)).await?;
             let direct = claimed.proof.as_ref().is_some_and(|p| p.direct && p.skew());
             let merged = match claimed.proof.take() {
                 Some(proof) => {
@@ -2757,8 +2875,16 @@ pub async fn hello_claim(
             Ok(Some(claimed)) => break claimed,
             Ok(None) => {}
             Err(_) if retry_direct && !retry => {}
-            Err(error) => {
+            Err(mut error) => {
                 core.state.addresses = addresses;
+                // Rollback restores session ordering and any endpoint the claim tried to rehome.
+                if let Some(hint) = hint
+                    && crate::objectives::code_of(&error) == ErrorCode::Unauthorized
+                {
+                    let own = params.get("self").filter(|_| !transient);
+                    let place = core.shell_place(&hint, own).await.unwrap_or_default();
+                    error.message = placement_refusal(&hint.scope.handle, place);
+                }
                 if let Some((endpoint, detail)) = core.state.deferred.take() {
                     core.audit("scope_refused", endpoint.as_deref(), None, detail)
                         .await?;
@@ -3090,6 +3216,7 @@ async fn hello_transaction(
     core: &mut Core,
     params: &Map<String, Value>,
     transient: bool,
+    hint: &mut Option<Box<PlacementHint>>,
 ) -> Result<Claimed, RpcError> {
     if !transient {
         if let Some(resume) = params.get("resume").and_then(Value::as_str) {
@@ -3151,7 +3278,7 @@ async fn hello_transaction(
         let join = join
             .as_object()
             .ok_or_else(|| RpcError::invalid_params("join is {handle?, under?}"))?;
-        let mut claimed = core.claim_agent(claim, true, None, None).await?;
+        let mut claimed = core.claim_agent(claim, true, None, None, hint).await?;
         let row = &claimed.row;
         if let Some(handle) = join
             .get("handle")
@@ -3201,6 +3328,7 @@ async fn hello_transaction(
         transient,
         params.get("self"),
         params.get("instance").and_then(Value::as_str),
+        hint,
     )
     .await
 }
@@ -3264,10 +3392,11 @@ mod link_pending_tests {
 
 #[cfg(test)]
 mod exact_refusal_tests {
-    use super::exact_refusal;
+    use super::{ShellPlace, exact_refusal, hello_claim, placement_refusal};
     use crate::core::now_ms;
     use crate::store::{Row, SqlValue};
     use scp_core::protocol::ErrorCode;
+    use serde_json::json;
 
     fn row(texts: &[(&str, &str)], ints: &[(&str, i64)]) -> Row {
         texts
@@ -3281,8 +3410,81 @@ mod exact_refusal_tests {
     }
 
     fn refused(held: &Row, harness: &str) -> (ErrorCode, String) {
-        let error = exact_refusal(held, "lane", harness);
+        let error = exact_refusal(held, "lane", harness, || {});
         (error.data.map(|d| d.code).unwrap(), error.message)
+    }
+
+    #[test]
+    fn placement_refusals_name_only_the_shells_agent() {
+        let reason = "writer is placed in another tree or under another parent than this shell";
+        assert_eq!(placement_refusal("writer", ShellPlace::Unknown), reason);
+        assert_eq!(
+            placement_refusal("writer", ShellPlace::None),
+            format!("{reason}, which runs under no agent")
+        );
+        assert_eq!(
+            placement_refusal("writer", ShellPlace::Itself),
+            format!("{reason}, which runs under writer itself")
+        );
+        assert_eq!(
+            placement_refusal("writer", ShellPlace::Inside("local/reader".into())),
+            format!(
+                "{reason}, which runs under local/reader inside writer's tree: give this job its own name"
+            )
+        );
+        assert_eq!(
+            placement_refusal("writer", ShellPlace::Under("local/reader".into())),
+            format!("{reason}, which runs under local/reader")
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_refusal_uses_lineage_order_before_clearing_an_offline_session() {
+        let mut core = crate::endpoints::tests::fixture().await.unwrap();
+        core.store
+            .all(
+                "INSERT INTO endpoints
+                 (id, handle, kind, harness, created_at, depth, parent_ep, connections,
+                  process, session, token_hash) VALUES
+                 ('reader', 'reader', 'agent', 'cli', 1, 0, NULL, 0,
+                  'pid:1:root', 'pid:1:root', 'reader-token'),
+                 ('other', 'other', 'agent', 'cli', 2, 1, 'reader', 1,
+                  'pid:1:root', NULL, NULL),
+                 ('writer', 'writer', 'agent', 'cli', 3, 0, NULL, 1, NULL, NULL, NULL)",
+                &[],
+            )
+            .await
+            .unwrap();
+        let lineage = json!(["pid:3:shell", "pid:1:root"]);
+        let input = json!({
+            "self": lineage,
+            "claim": {
+                "handle": "writer", "exact": true, "session": "pid:1:root", "lineage": lineage
+            }
+        });
+        let conn = core.state.connect();
+        assert_eq!(
+            core.place_lineage(Some(&lineage), None, None)
+                .await
+                .unwrap(),
+            Some("reader".into())
+        );
+        let error = Box::pin(hello_claim(&mut core, conn, input.as_object().unwrap()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.data.unwrap().code, ErrorCode::Unauthorized);
+        assert_eq!(
+            error.message,
+            "writer is placed in another tree or under another parent than this shell, \
+             which runs under local/reader"
+        );
+        assert_eq!(
+            core.place_lineage(Some(&lineage), None, None)
+                .await
+                .unwrap(),
+            Some("reader".into())
+        );
+        let _ = std::fs::remove_dir_all(&core.paths.dir);
     }
 
     #[test]

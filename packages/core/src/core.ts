@@ -286,7 +286,11 @@ const HOT_INDEXES = [
   `CREATE INDEX IF NOT EXISTS endpoints_revive ON endpoints (wake_tried) WHERE hibernate IS NOT NULL AND revive IS NOT NULL AND wake_ticket IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS messages_expires ON messages (expires_at)`,
   `CREATE INDEX IF NOT EXISTS endpoints_harness_session ON endpoints (harness_session) WHERE harness_session IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS endpoints_other ON endpoints (kind) WHERE kind != 'agent'`,
 ]
+
+/** how far an agent's activity runs ahead of its last_seen before the {@link RelayCore.activeBy} index holds it: an agent in contact never writes there */
+const ACTIVE_LEAD_MS = 3_600_000
 
 export interface EndpointRow {
   /** the objectives item a spawn grant mapped this agent to, `{item, short_id, address}` as JSON */
@@ -603,6 +607,8 @@ export interface CoreOptions {
   endpointRetireS?: number
   /** overrides LIMITS.endpointRetireMax; `Infinity` retires every eligible row in one sweep */
   endpointRetireMax?: number
+  /** @internal broker only, include retired human and system proxies in both sweeps */
+  retireProxies?: boolean
   /** overrides LIMITS.historicAfterS; `Infinity` makes no agent historic */
   historicAfterS?: number
 }
@@ -756,6 +762,25 @@ interface Placement {
   ignored?: string
 }
 
+type ShellPlace = { kind: "unknown" } | { kind: "none" } | { kind: "self" } | { kind: "inside"; address: string } | { kind: "under"; address: string }
+
+export function placementRefusal(handle: string, place: ShellPlace): string {
+  const reason = `${handle} is placed in another tree or under another parent than this shell`
+  const shell = `${reason}, which runs under`
+  switch (place.kind) {
+    case "unknown":
+      return reason
+    case "none":
+      return `${shell} no agent`
+    case "self":
+      return `${shell} ${handle} itself`
+    case "inside":
+      return `${shell} ${place.address} inside ${handle}'s tree: give this job its own name`
+    case "under":
+      return `${shell} ${place.address}`
+  }
+}
+
 export interface SessionPresence {
   connections: number
   wakers: number
@@ -823,6 +848,7 @@ interface ClaimScope {
   /** a hook's claim that takes only what its session owns: no new row, none by handle search */
   joinOnly?: true
   lineage: string[]
+  self?: string[]
   /** the hash of the claim's grant, or of the grant bound to its lineage */
   grant: string | null
   rules: ScopeRules
@@ -930,6 +956,7 @@ export class RelayCore {
   protected readonly now: () => number
   protected readonly hash: (value: string) => string
   protected readonly tx: <T>(fn: () => T) => T
+  private readonly hasTransaction: boolean
   private readonly capEverySender: boolean
   readonly rates: Readonly<RateLimits>
   private readonly alive: (pid: number) => boolean
@@ -942,8 +969,7 @@ export class RelayCore {
   private readonly hostMachine: string | null
   private readonly namedMachine: string | null
   private readonly hostname: string | null
-  /** endpoint retention: the offline age and the rows one sweep retires */
-  private readonly retention: { afterS: number; max: number }
+  private readonly retention: { afterS: number; max: number; proxies: boolean }
   /** the idle time after which an agent is historic */
   protected readonly historicAfterS: number
   private policy: Policy | null = null
@@ -962,7 +988,10 @@ export class RelayCore {
   private readonly subagentTitles = new Map<string, string>()
   private readonly pendingMail = new Set<string[]>()
   private readonly mailWaits: CoreOptions["mailWaits"]
-  private readonly deferred = new WeakMap<RelayError, { endpoint: string | null; detail: Record<string, unknown>; once?: boolean }>()
+  private readonly deferred = new WeakMap<
+    RelayError,
+    { endpoint: string | null; detail: Record<string, unknown>; once?: boolean } | { placement: () => RelayError }
+  >()
   private readonly noise = new Map<string, number>()
 
   protected readonly sql: Sql
@@ -980,6 +1009,7 @@ export class RelayCore {
     this.mailWaits = options.mailWaits
     this.started = this.now()
     this.hash = options.hash
+    this.hasTransaction = options.transaction !== undefined
     const tx = options.transaction ?? ((fn) => fn())
     const failing = options.hostWriteFails
     this.tx = (fn) => {
@@ -1013,7 +1043,11 @@ export class RelayCore {
     this.hostMachine = options.machine ?? options.hostname ?? null
     this.namedMachine = options.machine ?? null
     this.hostname = options.hostname ?? null
-    this.retention = { afterS: options.endpointRetireS ?? LIMITS.endpointRetireS, max: options.endpointRetireMax ?? LIMITS.endpointRetireMax }
+    this.retention = {
+      afterS: options.endpointRetireS ?? LIMITS.endpointRetireS,
+      max: options.endpointRetireMax ?? LIMITS.endpointRetireMax,
+      proxies: options.retireProxies === true,
+    }
     this.historicAfterS = options.historicAfterS ?? LIMITS.historicAfterS
   }
 
@@ -1043,7 +1077,11 @@ export class RelayCore {
 
   /** creates or upgrades the schema in one transaction, so a cold start commits once */
   migrate(): void {
-    this.tx(() => this.migrateSchema())
+    this.tx(() => {
+      this.migrateSchema()
+      const { index, expr } = this.activeBy()
+      this.sql.all(`CREATE INDEX IF NOT EXISTS ${index} ON endpoints (${expr}) WHERE ${this.activeAhead()}`)
+    })
   }
 
   protected migrateSchema(): void {
@@ -1408,6 +1446,7 @@ export class RelayCore {
       ...(options.holders ? { holders: options.holders } : {}),
     }
     const self = lineageKeys(options.self)
+    if (scope.exact) scope.self = self
     const nearest = self.at(-1)
     if (nearest !== undefined && PROCESS_KEY.test(nearest) && self.every((key, i) => scope.lineage[i] === key)) scope.nearest = nearest
     return this.scopeTx(() => {
@@ -1976,9 +2015,11 @@ export class RelayCore {
     }
     const held = !row && scope.exact ? this.byHandle(wanted) : undefined
     const rehome = held ? this.rehomes(held, harness, scope, now) : undefined
+    const refusal =
+      held && !rehome?.placed ? this.exactRefusal(held, wanted, harness, now, () => this.shellPlace(held, scope, now, original.harness_session)) : undefined
     if (rehome) row = held
     if (!row) {
-      if (held) throw this.exactRefusal(held, wanted, harness, now)
+      if (refusal) throw refusal
       if (scope.exact) throw new RelayError("unauthorized", `${wanted} is reserved`)
       throw new RelayError("invalid_params", `no free handle for ${wanted}`)
     }
@@ -2100,7 +2141,7 @@ export class RelayCore {
         if (!this.mayLinkUnder(me, rehome.parent)) throw unreachable(this.address(rehome.parent))
         this.link(me, rehome.parent, { by: this.address(me), auth: "session" })
       } catch (error) {
-        if (error instanceof RelayError) throw this.exactRefusal(held!, wanted, harness, now)
+        if (error instanceof RelayError) throw refusal!
         throw error
       }
     }
@@ -2434,8 +2475,28 @@ export class RelayCore {
     return this.mayLinkUnder(held, parent) ? { parent, placed: false } : undefined
   }
 
+  /** where the shell sits for this claim; an agent is named only when this shell's observer hello binds it, which tells the shell its name */
+  private shellPlace(held: EndpointRow, scope: ClaimScope, now: number, harnessSession?: string | null): ShellPlace {
+    const unknown = { kind: "unknown" } as const
+    try {
+      if (this.defaults().verifyLineage === true) return unknown
+      const { parent, grant, refused, ignored } = this.placement(scope, now)
+      if (grant || refused || ignored) return unknown
+      if (this.placeLineage(scope.self, undefined, harnessSession) !== (parent?.id ?? null)) return unknown
+      if (!parent) return held.parent_ep === null ? unknown : { kind: "none" }
+      if (parent.id === held.parent_ep || !this.localRow(parent)) return unknown
+      if (parent.id === held.id) return { kind: "self" }
+      const above = this.ancestorsOf(parent)
+      const root = above.at(-1)
+      if (root && this.byId(root)?.parent_ep !== null) return unknown
+      return { kind: above.includes(held.id) ? "inside" : "under", address: this.address(parent) }
+    } catch {
+      return unknown
+    }
+  }
+
   /** why an exact claim of `handle`, which `held` holds, is refused */
-  protected exactRefusal(held: EndpointRow, handle: string, harness: string, now: number): RelayError {
+  protected exactRefusal(held: EndpointRow, handle: string, harness: string, now: number, place?: () => ShellPlace): RelayError {
     if ((held.session !== null || held.process !== null) && presenceOf(held, now) !== "offline") {
       return new RelayError(
         "unauthorized",
@@ -2443,7 +2504,9 @@ export class RelayCore {
       )
     }
     if (!harnessFits(held.harness, harness)) return new RelayError("unauthorized", `${handle} is a ${held.harness} endpoint: pass --harness ${held.harness}`)
-    return new RelayError("unauthorized", `${handle} is placed in another tree or under another parent than this shell`)
+    const error = new RelayError("unauthorized", placementRefusal(handle, { kind: "unknown" }))
+    if (place && this.hasTransaction) this.deferred.set(error, { placement: () => new RelayError("unauthorized", placementRefusal(handle, place())) })
+    return error
   }
 
   /**
@@ -3649,7 +3712,7 @@ export class RelayCore {
     const unverified = viewer?.kind === "human" && (search?.sender?.unverified ?? true)
     const splits = new Set<string>()
     const notes = diagnostics && live ? this.wakeNotes(live, viewer, unverified, splits) : undefined
-    const rows = filters.all ? this.listed() : this.recent(cutoff, filters.historic === true ? undefined : now - this.historicAfterS * 1000)
+    const rows = filters.all ? this.listed() : filters.historic === true ? this.recent(cutoff) : (this.active(now) ?? this.recent(cutoff))
     for (const row of rows) {
       if (!filters.all) {
         const recent = row.connections > 0 || row.kind === "human" || (row.last_seen ?? 0) >= cutoff
@@ -3902,7 +3965,7 @@ export class RelayCore {
     const now = this.now()
     const historic = options.all === true || options.historic === true
     const notes = live && this.wakeNotes(live, me, unverified)
-    return this.listed()
+    return ((historic ? null : this.active(now)) ?? this.listed())
       .filter((row) => row.id !== me.id && (historic || !this.historic(row, now)) && this.mayMessage(me, row, unverified))
       .map((row) => {
         const view = this.view(row)
@@ -6607,7 +6670,7 @@ export class RelayCore {
     this.objectives.sweepChats()
     const unreferenced = this.sql
       .all<{ id: string }>(
-        `SELECT id FROM endpoints WHERE kind = 'agent' AND connections = 0 AND COALESCE(last_seen, created_at) <= ? AND (hibernate IS NULL OR revive IS NULL)
+        `SELECT id FROM endpoints WHERE ${this.retentionKinds()} AND connections = 0 AND COALESCE(last_seen, created_at) <= ? AND (hibernate IS NULL OR revive IS NULL)
          AND id NOT IN (SELECT endpoint FROM deliveries) AND id NOT IN (SELECT from_ep FROM messages) AND id NOT IN (SELECT parent_ep FROM endpoints WHERE parent_ep IS NOT NULL)
          AND id NOT IN (SELECT spawner FROM spawn_via) AND NOT (${this.purgeKeeps()})`,
         now - LIMITS.handleBoundS * 1000,
@@ -6683,11 +6746,12 @@ export class RelayCore {
     }
   }
 
-  /**
-   * deletes, leaves first and at most `retire.max` a sweep, the local agent rows offline past `retire.afterS` that nothing references: a
-   * child (a subagent's or a worker's endpoint) never named or linked, or a `_gone_` row. Its deliveries, memberships, peek turns, activity
-   * and idempotency keys go with it; its audit rows stay. The number deleted
-   */
+  private retentionKinds(): string {
+    if (!this.retention.proxies || !this.hasRemote) return "kind = 'agent'"
+    return `(kind = 'agent' OR (kind IN ('human', 'system') AND remote IS NULL AND substr(handle, 1, ${GONE_PREFIX.length}) = '${GONE_PREFIX}'))`
+  }
+
+  /** deletes unreferenced children never named or linked and retired rows, leaves first, up to the retention cap. Audit rows stay. */
   private retireEndpoints(now: number): number {
     const { afterS, max } = this.retention
     if (afterS === Infinity || !(max > 0)) return 0
@@ -6699,7 +6763,7 @@ export class RelayCore {
     for (let pass = 0; pass < 8 && retired < max; pass++) {
       const ids: string[] = []
       for (const row of this.sql.all<EndpointRow>(
-        `SELECT * FROM endpoints WHERE kind = 'agent' AND connections = 0
+        `SELECT * FROM endpoints WHERE ${this.retentionKinds()} AND connections = 0
          AND ((parent_ep IS NOT NULL AND named IS NULL AND linked IS NULL) OR substr(handle, 1, ${GONE_PREFIX.length}) = '${GONE_PREFIX}')
          AND COALESCE(last_seen, created_at) <= ? AND COALESCE(hook_seen, 0) <= ? AND COALESCE(hook_ended, 0) <= ?
          AND hibernate IS NULL AND wake IS NULL AND wakers = 0 AND wake_ticket IS NULL AND hold_ref IS NULL
@@ -8650,6 +8714,8 @@ export class RelayCore {
       return this.tx(fn)
     } catch (error) {
       const row = error instanceof RelayError ? this.deferred.get(error) : undefined
+      // The rollback restores session ordering and any endpoint the claim tried to rehome.
+      if (row && "placement" in row) throw row.placement()
       if (row?.once && this.scopeDepth === 1) this.auditOnce("scope_refused", row.endpoint, row.detail)
       else if (row && this.scopeDepth === 1) this.audit("scope_refused", row.endpoint, null, row.detail)
       throw error
@@ -8779,33 +8845,69 @@ export class RelayCore {
     return rows
   }
 
+  /** the listed rows `list` may show with `historic` and without `all`: a superset of its filter */
+  private recent(cutoff: number): EndpointRow[] {
+    return this.listedWhere(
+      `(connections > 0 OR kind = 'human' OR COALESCE(last_seen, 0) >= ? OR wake IS NOT NULL OR hibernate IS NOT NULL OR substr(session, 1, 4) = 'sub:' OR ${this.recentAlso()})`,
+      cutoff,
+    )
+  }
+
   /**
-   * the listed rows `list` may show without `all`: a superset of its filter, so the rest of the table is never read; with `activeSince`, no
-   * agent whose activity ({@link activeAt}) is all before it, as a historic one is
+   * the listed rows that are not historic, a superset, or null when no agent ever is. Reads only those rows: every row of another kind
+   * (endpoints_other), which is never historic, and the agents whose activity is their last_seen within ACTIVE_LEAD_MS (endpoints_seen), further ahead of it
+   * ({@link activeBy}), or known in memory ({@link activeIds})
    */
-  private recent(cutoff: number, activeSince?: number): EndpointRow[] {
-    const active = activeSince === undefined || !Number.isFinite(activeSince) ? undefined : this.activeSql(activeSince)
+  private active(now: number): EndpointRow[] | null {
+    const since = now - this.historicAfterS * 1000
+    if (!Number.isFinite(since)) return null
+    const { index, expr } = this.activeBy()
+    return this.listedWhere(
+      `rowid IN (SELECT rowid FROM endpoints INDEXED BY endpoints_other WHERE kind != 'agent'
+       UNION ALL SELECT rowid FROM endpoints INDEXED BY endpoints_seen WHERE COALESCE(last_seen, created_at) >= ?
+       UNION ALL SELECT rowid FROM endpoints INDEXED BY ${index} WHERE ${this.activeAhead()} AND ${expr} >= ?
+       UNION ALL SELECT rowid FROM endpoints WHERE id IN (SELECT value FROM json_each(?)))`,
+      since - ACTIVE_LEAD_MS,
+      since,
+      JSON.stringify(this.activeIds(since)),
+    )
+  }
+
+  private listedWhere(condition: string, ...params: SqlValue[]): EndpointRow[] {
     const rows = this.sql
       .all<EndpointRow>(
-        `SELECT * FROM endpoints WHERE kind != 'system' AND substr(handle, 1, ${GONE_PREFIX.length}) != '${GONE_PREFIX}'
-         AND (connections > 0 OR kind = 'human' OR COALESCE(last_seen, 0) >= ? OR wake IS NOT NULL OR hibernate IS NOT NULL OR substr(session, 1, 4) = 'sub:' OR ${this.recentAlso()})
-         ${active ? `AND (kind != 'agent' OR ${active.sql})` : ""}
+        `SELECT * FROM endpoints WHERE kind != 'system' AND substr(handle, 1, ${GONE_PREFIX.length}) != '${GONE_PREFIX}' AND ${condition}
          ORDER BY kind DESC, handle`,
-        cutoff,
-        ...(active?.params ?? []),
+        ...params,
       )
       .filter((row) => this.listable(row))
-    const memo = this.passMemo
-    if (memo) for (const row of rows) memo.rows.set(row.id, row)
+    this.known(rows)
     return rows
+  }
+
+  /**
+   * {@link activeAt} in SQL, but for what only memory holds, and the index over it. A changed expression takes a new index name: a store
+   * keeps the index it built under the old one
+   */
+  protected activeBy(): { index: string; expr: string } {
+    return {
+      index: "endpoints_active",
+      expr: "MAX(created_at, COALESCE(last_seen, 0), COALESCE(hook_seen, 0), COALESCE(last_received_at, 0), COALESCE(mail_at, 0))",
+    }
+  }
+
+  /** the ids of rows active at or after `since` by what only memory holds */
+  protected activeIds(_since: number): string[] {
+    return []
+  }
+
+  private activeAhead(): string {
+    return `${this.activeBy().expr} > COALESCE(last_seen, created_at) + ${ACTIVE_LEAD_MS}`
   }
 
   /** an SQL condition that holds for every row whose {@link activeAt} is `since` or later: a superset, so a subclass's activity is never lost */
   protected activeSql(since: number): { sql: string; params: SqlValue[] } {
-    return {
-      sql: "MAX(created_at, COALESCE(last_seen, 0), COALESCE(hook_seen, 0), COALESCE(last_received_at, 0), COALESCE(mail_at, 0)) >= ?",
-      params: [since],
-    }
+    return { sql: `${this.activeBy().expr} >= ?`, params: [since] }
   }
 
   /**

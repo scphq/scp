@@ -14,6 +14,7 @@ import { relayIdentity } from "./identity"
 import { whichOnPath } from "./setup"
 import { WebSocketLink } from "./websocket"
 import { safeCwd } from "./cwd"
+import { shimArgv } from "./win-shim"
 
 type Env = Record<string, string | undefined>
 type Json = Record<string, unknown>
@@ -162,7 +163,9 @@ export function t3Token(env: Env, home: string, run: IssueRunner = issueRun): st
   if (given) return given
   const bin = env.SCP_T3_BIN || whichOnPath("t3", env)
   if (!bin) throw new RelayUsage(`${CLI_NAME} t3code: no token: set $SCP_T3_TOKEN, or put t3 on PATH (or set $SCP_T3_BIN) to issue one`)
-  const result = run(issueArgv(bin, home), env)
+  const command = shimArgv(issueArgv(bin, home), env)
+  if ("problem" in command) throw new RelayUsage(command.problem)
+  const result = run(command.argv, env)
   const token = result.stdout.trim().split("\n").at(-1)?.trim()
   if (result.status !== 0 || !token || /\s/.test(token))
     throw new RelayUsage(

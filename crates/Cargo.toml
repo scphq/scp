@@ -27,6 +27,7 @@ time = { version = "=0.3.41", features = ["formatting", "parsing"] }
 reqwest = { version = "=0.12.23", default-features = false, features = ["json"] }
 tokio-tungstenite = "=0.26.2"
 libc = "=0.2.191"
+rustix = { version = "=1.1.5", features = ["process", "std"] }
 toml = "=0.8.23"
 toml_edit = "=0.22.27"
 zip = { version = "=9.0.5", default-features = false, features = ["deflate"] }

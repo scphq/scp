@@ -1,4 +1,5 @@
 import { expect } from "bun:test";
+import { shortHostname } from "@scp-dev/broker";
 import { waitFor } from "../targets";
 import { type BrokerFixture, brokerSuite, test } from "./suite";
 import { refusal, type View, WireError } from "./wire";
@@ -149,8 +150,10 @@ brokerSuite("broker lineage", (start) => {
     expect(rows.rows.filter((r) => r.event === "claim_under_refused")).not.toHaveLength(0);
   });
 
-  const job = (broker: BrokerFixture, handle: string, harness: string, lineage: number[], under?: string) =>
-    broker.agent(handle, harness, { brief: true }, { exact: true, lineage: lineage.map(key), ...(under ? { under } : {}) });
+  const job = (broker: BrokerFixture, handle: string, harness: string, walk: number[], under?: string) => {
+    const lineage = walk.map(key);
+    return broker.agent(handle, harness, { brief: true, self: lineage }, { exact: true, lineage, ...(under ? { under } : {}) });
+  };
   const refused = async (promise: Promise<unknown>) => {
     try {
       await promise;
@@ -160,6 +163,272 @@ brokerSuite("broker lineage", (start) => {
     }
     return undefined;
   };
+
+  /** the address `whoami` answers a shell with these ancestors that names no agent */
+  const whoami = async (broker: BrokerFixture, walk: number[]) => {
+    const lineage = walk.map(key);
+    const shell = await broker.observer({ self: lineage, lineage });
+    return shell.hello.endpoint ? (await shell.request<View>("whoami")).address : undefined;
+  };
+
+  const reason = "writer is placed in another tree or under another parent than this shell";
+  const underReader = `${reason}, which runs under local/reader`;
+  const ignoredGrant = `krt_${"0".repeat(64)}`;
+
+  test("an exact claim from another tree names the agent the shell runs under", async () => {
+    const broker = await start();
+    await broker.agent("reader", "cli", {}, claim(1));
+    await job(broker, "writer", "cli", [2]);
+    expect(await refused(job(broker, "writer", "cli", [3, 1]))).toEqual(["unauthorized", underReader]);
+    const shell = await broker.agent("helper", "cli", {}, { lineage: [key(3), key(1)] });
+    expect(shell.hello.endpoint?.parent).toBe("local/reader");
+    const { endpoints } = await shell.request<{ endpoints: View[] }>("list");
+    expect(endpoints.map((e) => e.address)).toContain("local/reader");
+  });
+
+  test("after a placement refusal the shell can send as reader or as newly claimed children of reader", async () => {
+    const broker = await start();
+    const lead = await broker.agent("lead", "cli", {}, claim(4));
+    const reader = await broker.agent("reader", "cli", {}, { ...claim(1), lineage: [key(1), key(4)] });
+    await job(broker, "writer", "cli", [2]);
+    const lineage = [key(3), key(1)];
+    const shell = { self: lineage, brief: true };
+    const named = (handle: string) => broker.agent(handle, "cli", shell, { exact: true, lineage, cwd: broker.target.home, labels: { machine: "desk" } });
+    expect(await refused(named("writer"))).toEqual(["unauthorized", underReader]);
+
+    const observer = await broker.observer({ ...shell, lineage, cwd: broker.target.home });
+    expect(observer.hello.endpoint).toMatchObject({ id: reader.id, address: "local/reader", parent: "local/lead" });
+    await observer.request("send", { to: "lead", body: "as the current reader" });
+    const reporter = await named("reporter");
+    expect(reporter.hello.endpoint).toMatchObject({ address: "local/reporter", parent: "local/reader" });
+    await reporter.request("send", { to: "lead", body: "named by --as" });
+    const editor = await named("editor");
+    expect(editor.hello.endpoint).toMatchObject({ address: "local/editor", parent: "local/reader" });
+    await editor.request("send", { to: "lead", body: "named by SCP_NAME" });
+    expect(await lead.request("inbox")).toMatchObject({
+      messages: [{ from: { address: "local/reader" } }, { from: { address: "local/reporter" } }, { from: { address: "local/editor" } }],
+    });
+  });
+
+  test("an exact claim with an ignored grant omits the shell's placement", async () => {
+    const broker = await start();
+    await broker.agent("reader", "cli", {}, claim(1));
+    await job(broker, "writer", "cli", [2]);
+    const lineage = [key(3), key(1)];
+    expect(await refusal(broker.observer({ self: lineage, lineage, grant: ignoredGrant }))).toBe("unauthorized");
+    expect(await refused(broker.agent("writer", "cli", { self: lineage }, { exact: true, lineage, grant: ignoredGrant }))).toEqual(["unauthorized", reason]);
+  });
+
+  test("an exact claim whose harness walk stops short of its parent omits the shell's placement", async () => {
+    const broker = await start();
+    await broker.agent("reader", "cli", {}, claim(1));
+    await job(broker, "writer", "cli", [2]);
+    const lineage = [key(3), key(1)];
+    const self = [key(3)];
+    expect((await broker.observer({ self, lineage })).hello.endpoint).toBeNull();
+    expect(await refused(broker.agent("writer", "cli", { self }, { exact: true, lineage }))).toEqual(["unauthorized", reason]);
+  });
+
+  test("an exact claim whose harness session selects another endpoint omits the shell's placement", async () => {
+    const broker = await start();
+    const shared = key(process.pid);
+    const reader = await broker.agent("reader", "codex", {}, claim(process.pid));
+    const other = await broker.hook({ handle: "other", harness: "codex", process: shared, session: "codex:thread-b", lineage: [shared] });
+    await other.request("event", { kind: "tool", session_id: "thread-b" });
+    await job(broker, "writer", "cli", [2]);
+    const lineage = [key(3), shared];
+    const shell = { self: lineage, lineage };
+    expect((await broker.observer(shell)).hello.endpoint?.id).toBe(reader.id);
+    expect((await broker.observer({ ...shell, harness_session: "thread-a" })).hello.endpoint?.id).toBe(reader.id);
+    expect((await broker.observer({ ...shell, harness_session: "thread-b" })).hello.endpoint?.id).toBe(other.hello.endpoint!.id);
+    const named = (harness_session: string) => broker.agent("writer", "cli", { self: lineage }, { exact: true, lineage, harness_session });
+    expect(await refused(named("thread-a"))).toEqual(["unauthorized", underReader]);
+    expect(await refused(named("thread-b"))).toEqual(["unauthorized", reason]);
+  });
+
+  test("an exact claim without self cannot assume a terminal will bind the full lineage", async () => {
+    const broker = await start();
+    const reader = await broker.agent("reader", "cli", {}, claim(1));
+    await job(broker, "writer", "cli", [2]);
+    const lineage = [key(3), key(1)];
+    const terminal = await broker.wire();
+    expect((await terminal.hello({ human: true, tty: true, lineage })).endpoint?.id).toBe(reader.id);
+    expect((await broker.observer({ lineage })).hello.endpoint).toBeNull();
+    expect(await refused(broker.agent("writer", "cli", {}, { exact: true, lineage }))).toEqual(["unauthorized", reason]);
+  });
+
+  const offlineWriter = async (broker: BrokerFixture, writerClaim: Record<string, unknown> = claim(1)) => {
+    const writer = await broker.agent("writer", "cli", {}, writerClaim);
+    await writer.close();
+    const human = await broker.human();
+    await waitFor(
+      async () => (await human.request<{ endpoints: View[] }>("list", { all: true })).endpoints.find((e) => e.id === writer.id)?.presence === "offline",
+      "writer offline",
+    );
+    return writer;
+  };
+
+  test("an exact refusal identifies the claimed agent itself as the shell's parent", async () => {
+    const broker = await start();
+    await offlineWriter(broker);
+    const lineage = [key(2), key(1)];
+    const named = async (shell: Record<string, unknown>) =>
+      refused((await broker.wire()).hello({ ...shell, claim: { handle: "writer", harness: "cli", exact: true, process: key(2), lineage } }));
+    expect(await named({ self: lineage })).toEqual(["unauthorized", `${reason}, which runs under writer itself`]);
+    expect(await named({})).toEqual(["unauthorized", reason]);
+  });
+
+  test("an exact claim from below the claimed agent names the descendant", async () => {
+    const broker = await start();
+    await offlineWriter(broker);
+    await broker.agent("reader", "cli", {}, { ...claim(2), lineage: [key(2), key(1)] });
+    const inside = `${reason}, which runs under local/reader inside writer's tree: give this job its own name`;
+    expect(await refused(job(broker, "writer", "cli", [3, 2, 1]))).toEqual(["unauthorized", inside]);
+    const lineage = [key(3), key(2), key(1)];
+    const named = (handle: string) => broker.agent(handle, "cli", { self: lineage }, { exact: true, lineage, grant: ignoredGrant });
+    expect(await refused(named("writer"))).toEqual(["unauthorized", reason]);
+    expect((await named("reporter")).hello.endpoint?.parent).toBe("local/reader");
+  });
+
+  test("an exact claim from outside any agent never names the claimed agent's parent", async () => {
+    const broker = await start();
+    await broker.agent("lead", "cli", {}, claim(1));
+    await job(broker, "writer", "cli", [2, 1]);
+    expect(await refused(job(broker, "writer", "cli", [3]))).toEqual(["unauthorized", `${reason}, which runs under no agent`]);
+  });
+
+  test("an exact claim placed by grant leaves the shell's placement unknown", async () => {
+    const broker = await start();
+    const reader = await broker.agent("reader", "cli", {}, claim(1));
+    await job(broker, "writer", "cli", [2]);
+    const { token } = await reader.request<{ token: string }>("grant");
+    expect(await refused(broker.agent("writer", "cli", {}, { exact: true, grant: token }))).toEqual(["unauthorized", reason]);
+  });
+
+  test("an exact claim names the shell's own agent even when that agent's rules hide it from others", async () => {
+    const broker = await start();
+    const reader = await broker.agent("reader", "cli", {}, claim(1));
+    await reader.request("rules_set", { in: [] });
+    await job(broker, "writer", "cli", [2]);
+    expect(await whoami(broker, [3, 1])).toBe("local/reader");
+    expect(await refused(job(broker, "writer", "cli", [3, 1]))).toEqual(["unauthorized", underReader]);
+  });
+
+  test("an exact claim excludes the endpoint its session's hooks hold from the shell's placement", async () => {
+    const broker = await start();
+    await broker.agent("reader", "cli", {}, claim(1));
+    await job(broker, "writer", "cli", [2]);
+    const hook = await broker.hook({ handle: "helper", harness: "cli", ...claim(process.pid), lineage: [key(process.pid), key(1)] });
+    expect(hook.hello.endpoint?.parent).toBe("local/reader");
+    const shell = { exact: true, session: key(process.pid), process: key(3), lineage: [key(3), key(process.pid), key(1)] };
+    expect((await broker.observer({ self: shell.lineage, lineage: shell.lineage })).hello.endpoint?.id).toBe(hook.hello.endpoint!.id);
+    expect(await refused(broker.agent("writer", "cli", { self: shell.lineage }, shell))).toEqual(["unauthorized", reason]);
+  });
+
+  const ownMachine = `machine:${shortHostname()}`;
+  for (const out of [[], [ownMachine], ["machine:elsewhere"]]) {
+    test(`an exact claim that may reach ${out[0] === ownMachine ? "only its own machine" : (out[0] ?? "nobody")} still names the shell's own agent`, async () => {
+      const broker = await start();
+      await broker.agent("reader", "cli", {}, claim(1));
+      await job(broker, "writer", "cli", [2]);
+      const lineage = [key(3), key(1)];
+      expect(await refused(broker.agent("writer", "cli", { self: lineage }, { exact: true, lineage, out }))).toEqual(["unauthorized", underReader]);
+    });
+  }
+
+  for (const [name, policy] of [
+    ["child default none", { rules: [], defaults: { child_default: "none" } }],
+    ["parent accepting from nobody", { rules: [{ match: "ep:reader", accept_from: [] }] }],
+    ["agents sending only to their parent", { rules: [{ match: "kind:agent", send_to: ["tree:parent"] }] }],
+    ["agents sending only to their own machine", { rules: [{ match: "kind:agent", send_to: [ownMachine] }] }],
+  ] as const) {
+    test(`an exact claim names the shell's own agent whatever the policy, with ${name}`, async () => {
+      const broker = await start({ policy });
+      await broker.agent("reader", "cli", {}, claim(1));
+      await job(broker, "writer", "cli", [2]);
+      expect(await refused(job(broker, "writer", "cli", [3, 1]))).toEqual(["unauthorized", underReader]);
+    });
+  }
+
+  for (const [variant, reader, walk, sentence] of [
+    ["another agent", { ...claim(2) }, [3, 2], (own: string) => `which runs under ${own}`],
+    ["the claimed agent", undefined, [3, 1], (own: string) => `which runs under ${own.replace("local/", "")} itself`],
+    [
+      "an agent in its tree",
+      { ...claim(2), lineage: [key(2), key(1)] },
+      [3, 2, 1],
+      (own: string) => `which runs under ${own} inside writer's tree: give this job its own name`,
+    ],
+  ] as const) {
+    test(`an exact claim from a shell under ${variant} names the agent whoami answers there`, async () => {
+      const broker = await start();
+      await offlineWriter(broker);
+      if (reader) await broker.agent("reader", "cli", {}, reader);
+      const own = await whoami(broker, [...walk]);
+      expect(own).toBe(reader ? "local/reader" : "local/writer");
+      const self = walk.map(key);
+      expect(await refused(broker.agent("writer", "cli", { self }, { exact: true, process: self[0], lineage: self }))).toEqual([
+        "unauthorized",
+        `${reason}, ${sentence(own!)}`,
+      ]);
+    });
+  }
+
+  test("an exact claim from a shell whoami finds no agent for says it runs under no agent", async () => {
+    const broker = await start();
+    await broker.agent("reader", "cli", {}, claim(2));
+    await offlineWriter(broker, { ...claim(1), lineage: [key(1), key(2)] });
+    expect(await whoami(broker, [3])).toBeUndefined();
+    expect(await refused(job(broker, "writer", "cli", [3]))).toEqual(["unauthorized", `${reason}, which runs under no agent`]);
+  });
+
+  test("an exact claim never names an agent its harness session's own agent cannot list", async () => {
+    const broker = await start();
+    await offlineWriter(broker);
+    const shared = key(process.pid);
+    await broker.agent("reader", "codex", {}, { process: shared, session: shared, lineage: [shared, key(1)] });
+    const other = await broker.hook({ handle: "other", harness: "codex", process: shared, session: "codex:thread-b", lineage: [shared, key(1)] });
+    await other.request("event", { kind: "tool", session_id: "thread-b" });
+    expect(other.hello.endpoint?.parent).toBe("local/reader");
+    await (await broker.human()).request("rules_set", { endpoint: "other", out: [] });
+    const lineage = [key(3), shared, key(1)];
+    const shell = await broker.observer({ self: lineage, lineage, harness_session: "thread-b" });
+    expect(shell.hello.endpoint?.id).toBe(other.hello.endpoint!.id);
+    const { endpoints } = await shell.request<{ endpoints: View[] }>("list", { all: true });
+    expect(endpoints.map((e) => e.address)).not.toContain("local/reader");
+    const named = (harness_session: string) => broker.agent("writer", "cli", { self: lineage }, { exact: true, lineage, harness_session });
+    expect(await refused(named("thread-b"))).toEqual(["unauthorized", reason]);
+    expect(await refused(named("thread-a"))).toEqual([
+      "unauthorized",
+      `${reason}, which runs under local/reader inside writer's tree: give this job its own name`,
+    ]);
+  });
+
+  test("an exact hook claim from the same parent as a recently released job omits the parent", async () => {
+    const broker = await start();
+    await broker.agent("reader", "cli", {}, claim(1));
+    const writer = await offlineWriter(broker, { exact: true, lineage: [key(2), key(1)] });
+    expect(writer.hello.endpoint?.parent).toBe("local/reader");
+    const shell = { handle: "writer", harness: "cli", exact: true, process: key(3), lineage: [key(3), key(1)] };
+    expect(await refused(broker.hook(shell))).toEqual(["unauthorized", reason]);
+  });
+
+  test("a failed rehome link returns the bare placement refusal", async () => {
+    const broker = await start({ policy: { rules: [{ match: "ep:reader", accept_from: ["label:lane=docs"] }] } });
+    await broker.agent("reader", "cli");
+    const writer = await offlineWriter(broker, { exact: true, labels: { lane: "docs" } });
+    const shell = {
+      handle: "writer",
+      harness: "cli",
+      exact: true,
+      under: "local/reader",
+      process: key(3),
+      lineage: [key(3), key(2)],
+      labels: { lane: "test" },
+    };
+    expect(await refused(broker.hook(shell))).toEqual(["unauthorized", reason]);
+    expect((await broker.hook({ ...shell, labels: { lane: "docs" } })).hello.endpoint).toMatchObject({ id: writer.id, parent: "local/reader" });
+  });
 
   test("an exact claim with under re-homes a root only --as claims held where a new endpoint of the claim would sit, audited", async () => {
     const broker = await start();

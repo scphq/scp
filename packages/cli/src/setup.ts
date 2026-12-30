@@ -4,9 +4,7 @@ import { TOOLS } from "@scp-dev/mcp"
 import { parse } from "smol-toml"
 import { createHash } from "node:crypto"
 import {
-  accessSync,
   chmodSync,
-  constants,
   copyFileSync,
   existsSync,
   lstatSync,
@@ -22,7 +20,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { basename, delimiter, dirname, isAbsolute, join, resolve, win32 } from "node:path"
+import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import agyTools from "../../spec/schema/cli/agy-tools.json" with { type: "json" }
 import { RelayUsage } from "./common"
@@ -48,9 +46,13 @@ import { gitToplevel } from "./identity"
 import { type Mount, type NativeMode, mountMode, mountVars, mountWith, nativeAsked, nativeHook, nativeMode, nativeSwarm, pinMode } from "./native"
 import { kimiHooks, kimiHooksToml, kimiOurs } from "./kimi"
 import { launcher } from "./launcher"
+import { executable, pathCandidates, whichOnPath } from "./path-lookup"
+import { shimArgv } from "./win-shim"
 import { coworkSetup } from "./cowork"
 import { CLAUDE_DESKTOP_HELP, claudeDesktopSetup, parseClaudeDesktopArgs } from "./mcpb"
 import { type JoinMode, setJoinMode } from "./relay"
+
+export { pathCandidates, whichOnPath }
 
 type Env = Record<string, string | undefined>
 type Json = Record<string, unknown>
@@ -105,6 +107,7 @@ const KNOWN: Record<SetupHarness, string[]> = {
 export interface RunResult {
   code: number
   output: string
+  timedOut: boolean
 }
 
 export type Runner = (argv: string[], cwd?: string) => RunResult
@@ -134,6 +137,7 @@ export interface SetupDeps {
   now?: Date
   which?: (name: string) => string | undefined
   run?: Runner
+  verifyTimeoutMs?: number
   /** where T3 Code is installed (default {@link detectT3}) */
   t3?: () => string | undefined
 }
@@ -142,48 +146,34 @@ function home(env: Env): string {
   return env.HOME || homedir()
 }
 
-function executable(path: string): boolean {
+export function runCommand(argv: string[], env: Env, cwd?: string, timeout = VERIFY_TIMEOUT_MS): RunResult {
   try {
-    accessSync(path, constants.X_OK)
-    return statSync(path).isFile()
-  } catch {
-    return false
-  }
-}
-
-export function pathCandidates(name: string, platform: NodeJS.Platform): string[] {
-  return platform === "win32" && !win32.extname(name) ? [`${name}.exe`] : [name]
-}
-
-export function whichOnPath(name: string, env: Env): string | undefined {
-  const names = pathCandidates(name, process.platform)
-  for (const dir of (env.PATH ?? "").split(delimiter)) {
-    if (!dir) continue
-    for (const candidate of names) {
-      const path = join(dir, candidate)
-      if (executable(path)) return path
-    }
-  }
-  return undefined
-}
-
-function runCommand(argv: string[], env: Env, cwd?: string): RunResult {
-  try {
-    const result = spawnSync(argv[0]!, argv.slice(1), { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: VERIFY_TIMEOUT_MS })
+    const command = shimArgv(argv, env)
+    if ("problem" in command) return { code: 127, output: command.problem, timedOut: false }
+    const result = spawnSync(command.argv[0]!, command.argv.slice(1), {
+      cwd,
+      env,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout,
+    })
+    const timedOut = (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT"
     return {
-      code: result.status ?? ((result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" ? 124 : 127),
+      code: result.status ?? (timedOut ? 124 : 127),
       output: `${result.stdout ?? ""}${result.stderr ?? ""}${result.error ? message(result.error) : ""}`,
+      timedOut,
     }
   } catch (error) {
-    return { code: 127, output: error instanceof Error ? error.message : String(error) }
+    return { code: 127, output: error instanceof Error ? error.message : String(error), timedOut: false }
   }
 }
 
 /** the installed harnesses and the binary each one runs */
-export function detectHarnesses(env: Env, which: (name: string) => string | undefined): Map<SetupHarness, string> {
+export function detectHarnesses(env: Env, which: (name: string) => string | undefined, platform = process.platform): Map<SetupHarness, string> {
   const found = new Map<SetupHarness, string>()
   for (const harness of SETUP_HARNESSES) {
-    const path = which(harness) ?? KNOWN[harness].map((rel) => join(home(env), rel)).find(executable)
+    const path =
+      which(harness) ?? KNOWN[harness].flatMap((rel) => pathCandidates(join(home(env), rel), platform, env)).find((file) => executable(file, platform))
     if (path) found.set(harness, path)
   }
   return found
@@ -1658,6 +1648,19 @@ export function verifyMount(
       line: gone ? `removed (${command})` : listed ? `still listed by ${command}` : `unknown: ${command} exited ${result.code}: ${lastLine(result.output)}`,
     }
   }
+  if (!listed && result.timedOut) {
+    const file = mcpFile(harness, env)
+    let entry: Json | undefined
+    try {
+      entry = mountedEntry(harness, file)
+    } catch {}
+    const path = tilde(file, env)
+    const detail = entry && entryRight(harness, entry, want!) ? `written in ${path}, check it later with: ${command}` : `not in ${path}`
+    return {
+      ok: false,
+      line: `failed: ${command} did not answer within ${VERIFY_TIMEOUT_MS / 1000} s, so setup could not confirm the entry; ${SERVER} is ${detail}`,
+    }
+  }
   if (!listed)
     return { ok: false, line: `failed: ${command} does not list ${SERVER}${result.code ? ` (exit ${result.code}: ${lastLine(result.output)})` : ""}` }
   if (harness === "claude") {
@@ -1926,7 +1929,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   const scratch = mkdtempSync(join(tmpdir(), "scp-setup-"))
   const neutral = join(scratch, "relay-setup-check")
   mkdirSync(neutral)
-  const runNeutral = (argv: string[]) => run(argv, neutral)
+  const runNeutral = (argv: string[]) => (deps.run ? deps.run(argv, neutral) : runCommand(argv, env, neutral, deps.verifyTimeoutMs))
   let allow: string[] = []
   if (!deferred && wanted.includes("agy")) {
     try {

@@ -13,6 +13,7 @@ use crate::store::SqlValue;
 use crate::views::presence;
 
 const GONE_PREFIX: &str = "_gone_";
+const RETENTION_KINDS: &str = "(kind = 'agent' OR (kind IN ('human', 'system') AND remote IS NULL AND substr(handle, 1, 6) = '_gone_'))";
 const BROKER_WAKE_SQL: &str = "COALESCE(wake IN ('codex-queue'), 0)";
 
 fn s(value: &str) -> SqlValue {
@@ -241,7 +242,7 @@ impl Core {
             "AND id NOT IN (SELECT from_ep FROM judge_holds WHERE state IN ('held', 'releasing'))"
         };
         let query = format!(
-            "SELECT * FROM endpoints WHERE kind = 'agent' AND connections = 0
+            "SELECT * FROM endpoints WHERE {RETENTION_KINDS} AND connections = 0
              AND ((parent_ep IS NOT NULL AND named IS NULL AND linked IS NULL) OR substr(handle, 1, 6) = '_gone_')
              AND COALESCE(last_seen, created_at) <= ? AND COALESCE(hook_seen, 0) <= ? AND COALESCE(hook_ended, 0) <= ?
              AND hibernate IS NULL AND wake IS NULL AND wakers = 0 AND wake_ticket IS NULL AND hold_ref IS NULL
@@ -322,13 +323,17 @@ impl Core {
         Ok(retired)
     }
 
-    /// deletes agent rows unreferenced for the handle bound, releasing their items with the delete; their mail and children keep them
+    /// deletes agents and retired proxies unreferenced for the handle bound, releasing their items with the delete
     async fn prune_handle_bound(&mut self, now: i64) -> Result<(), RpcError> {
         let bound_ms = seconds(self, "handleBoundS", LIMITS.handle_bound_s) * 1000;
         let rows = self
             .store
             .all(
-                "SELECT id FROM endpoints WHERE kind = 'agent' AND connections = 0 AND COALESCE(last_seen, created_at) <= ? AND (hibernate IS NULL OR revive IS NULL) AND id NOT IN (SELECT endpoint FROM deliveries) AND id NOT IN (SELECT from_ep FROM messages) AND id NOT IN (SELECT parent_ep FROM endpoints WHERE parent_ep IS NOT NULL) AND id NOT IN (SELECT spawner FROM spawn_via)",
+                &format!(
+                    "SELECT id FROM endpoints WHERE {RETENTION_KINDS} AND connections = 0 AND COALESCE(last_seen, created_at) <= ? AND (hibernate IS NULL OR revive IS NULL)
+                     AND id NOT IN (SELECT endpoint FROM deliveries) AND id NOT IN (SELECT from_ep FROM messages) AND id NOT IN (SELECT parent_ep FROM endpoints WHERE parent_ep IS NOT NULL)
+                     AND id NOT IN (SELECT spawner FROM spawn_via)"
+                ),
                 &[SqlValue::Int(now - bound_ms)],
             )
             .await?;
@@ -457,9 +462,9 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            for start in (0..2100).step_by(50) {
+            for start in (0..2098).step_by(50) {
                 let parent = if start < 2000 { "'keep'" } else { "NULL" };
-                let rows = (start..start + 50)
+                let rows = (start..(start + 50).min(2098))
                     .map(|n| format!("('ep_{n}','worker{n}','agent',1,{parent})"))
                     .collect::<Vec<_>>()
                     .join(",");
@@ -468,6 +473,19 @@ mod tests {
                     .await
                     .unwrap();
             }
+            let old = now_ms() - 2 * 86_400_000;
+            core.store
+                .all(
+                    "INSERT INTO endpoints (id,handle,kind,created_at,hook_ended,remote) VALUES
+                     ('human','_gone_human','human',?,NULL,NULL),
+                     ('system','_gone_system','system',?,NULL,NULL),
+                     ('old_human','_gone_old_human','human',1,9000000000000,NULL),
+                     ('old_system','_gone_old_system','system',1,9000000000000,NULL),
+                     ('live','_gone_live','human',1,NULL,'lab/')",
+                    &[SqlValue::Int(old), SqlValue::Int(old)],
+                )
+                .await
+                .unwrap();
             core.store
                 .all(
                     "UPDATE obj_items SET agent = 'ep_2000' WHERE id = ?",
@@ -479,6 +497,10 @@ mod tests {
             Box::pin(core.sweep()).await.unwrap();
             let expected = if cfg!(feature = "turso") { 0 } else { 3 };
             assert_eq!(core.review_work(), (probes + expected, walks));
+            for id in ["human", "system", "old_human", "old_system"] {
+                assert!(core.by_id(id).await.unwrap().is_none());
+            }
+            assert!(core.by_id("live").await.unwrap().is_some());
             let agents = core
                 .store
                 .all("SELECT id FROM endpoints WHERE kind = 'agent'", &[])
@@ -597,7 +619,9 @@ mod review_sweep {
         execute(
             &core,
             "INSERT INTO endpoints (id,handle,kind,harness,created_at,depth) VALUES
-             ('ep_keep','keep','agent','cli',9000000000000,0)",
+             ('ep_keep','keep','agent','cli',9000000000000,0),
+             ('ep_human','_gone_ep_human','human','human',4,0),
+             ('ep_system','_gone_ep_system','system','relay',5,0)",
         )
         .await;
         for reviewer in ["ep_review", "ep_other", "ep_child"] {
@@ -785,6 +809,11 @@ mod review_sweep {
     async fn sweep_keeps_binding_release_and_post_delete_event_order() {
         for prune in [false, true] {
             let (mut core, held) = review_batch(prune).await;
+            for id in ["ep_human", "ep_system"] {
+                core.state
+                    .addresses
+                    .insert(id.into(), format!("local/_gone_{id}"));
+            }
             let id = held.as_str();
             let human = core.human_id().await.unwrap().unwrap();
             let conn = core.state.connect();
@@ -803,10 +832,14 @@ mod review_sweep {
             if prune {
                 Box::pin(core.prune_handle_bound(now_ms())).await.unwrap();
             } else {
-                assert_eq!(Box::pin(core.retire_endpoints(now_ms())).await.unwrap(), 3);
+                assert_eq!(Box::pin(core.retire_endpoints(now_ms())).await.unwrap(), 5);
             }
             assert_eq!(core.review_work(), (probes + 1, walks + 1));
             assert_eq!(revision(&core).await, initial + 1);
+            for id in ["ep_human", "ep_system"] {
+                assert!(core.by_id(id).await.unwrap().is_none());
+                assert!(!core.state.addresses.contains_key(id));
+            }
             for reviewer in ["ep_review", "ep_other", "ep_child"] {
                 assert!(core.by_id(reviewer).await.unwrap().is_none());
                 dismissed(&core, reviewer).await;

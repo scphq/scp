@@ -1,4 +1,5 @@
-import { afterEach, expect, setDefaultTimeout, test } from "bun:test"
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test"
+import * as childProcess from "node:child_process"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
@@ -21,7 +22,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { parse } from "smol-toml"
 import { CODEX_ACTION } from "./codex-hooks"
-import { codexHookStatus, codexHookTrust, codexTrustKey, codexTrustLines, installedCodexTrust, setupWithTrust } from "./codex-trust"
+import { codexHookStatus, codexHookTrust, codexTrustKey, codexTrustLines, installedCodexTrust, setupWithTrust, stderrLine } from "./codex-trust"
 
 const unchecked =
   "Codex hook trust not checked. `swarm hooks install --harness codex --scope user --write` installs or updates SCP's Codex hooks, then checks trust."
@@ -37,6 +38,9 @@ setDefaultTimeout(childTestTimeout)
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
+
+// Inside a TOML basic string, DEL must also be escaped.
+const tomlPath = (path: string) => JSON.stringify(path).slice(1, -1).replaceAll("\x7f", "\\u007f")
 
 function fixture(mode = "trusted", linked = false) {
   const deadline = performance.now() + childTestTimeout - reportingAndCleanupMs
@@ -77,6 +81,7 @@ function fixture(mode = "trusted", linked = false) {
       2,
     ),
   )
+  const keyPath = tomlPath(file)
   writeFileSync(
     config,
     `model = "omitted"
@@ -86,15 +91,15 @@ hooks = true
 enabled = true
 [mcp_servers.example]
 command = "omitted"
-[hooks.state."  ${file}:stop:1:1"]
+[hooks.state."  ${keyPath}:stop:1:1"]
 enabled = true
-[hooks.state."${file}:stop:1:1 "]
+[hooks.state."${keyPath}:stop:1:1 "]
 trusted_hash = "saved"
 trusted_content_hash = "omitted"
 extra = "omitted"
 [hooks.state."/other/hooks.json:stop:1:1"]
 enabled = false
-[hooks.state."${file}:user_prompt_submit:0:0"]
+[hooks.state."${keyPath}:user_prompt_submit:0:0"]
 trusted_hash = "prompt"
 `,
   )
@@ -128,6 +133,11 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
   switch(mode){
     case "versionless": break
     case "timeout": return setInterval(()=>{},1000)
+    case "stderr": {
+      const child = require("node:child_process").spawn("/bin/sleep", ["30"], {stdio:["ignore","ignore","inherit"]})
+      fs.writeFileSync(${JSON.stringify(join(root, "background"))}, String(child.pid))
+      break
+    }
     case "unsupported": return send({id:2,error:{code:-32601}})
     case "json": return console.log("{")
     case "oversize": return process.stdout.write("x".repeat(4194305))
@@ -169,7 +179,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
   const starts = () => calls().filter((item) => item.pid)
   const run = (argv: string[], cwd?: string) => {
     const start = performance.now()
-    const timeout = Math.max(1, Math.min(15_000, Math.ceil(deadline - start)))
+    const timeout = Math.max(1, Math.floor(deadline - start))
     const { error, status, signal, stdout, stderr } = spawnSync(argv[0]!, argv.slice(1), {
       env,
       cwd,
@@ -183,7 +193,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
     expect(error ?? status, `${argv.join(" ")}\n${elapsed} ms, status=${status}, signal=${signal}, error=${code}, stderr=${stderr}`).toBe(0)
     return { code: status!, output: stdout + stderr, stdout, stderr }
   }
-  return { root, home, file, bin, config, state, env, calls, starts, run, mode: "write" as const }
+  return { root, home, file, bin, config, state, env, calls, starts, run, deadline, mode: "write" as const }
 }
 
 function snapshot(dir: string) {
@@ -239,7 +249,7 @@ test("reports only skipped events once and separates disabled hooks from managed
     'Run `codex` interactively once and choose "Trust all and continue" at "Hooks need review" (or approve the swarm hooks in /hooks).',
   ])
   const g = fixture("disabled")
-  writeFileSync(g.config, `[features]\nhooks = true\n[hooks.state."${g.file}:user_prompt_submit:0:0"]\nenabled = false\n`)
+  writeFileSync(g.config, `[features]\nhooks = true\n[hooks.state."${tomlPath(g.file)}:user_prompt_submit:0:0"]\nenabled = false\n`)
   expect(await codexHookTrust(g)).toMatchObject({ disabled: false, hooks: [{ status: "managed" }, { status: "disabled" }] })
   expect(await codexTrustLines(g)).toEqual([`! Codex has disabled the swarm hooks for UserPromptSubmit in ${g.file}.`])
   expect(g.starts()[0].config).toContain("enabled = false")
@@ -336,7 +346,11 @@ test("a linked default home copies trusted state to the scratch link", async () 
 
 test("trust saved only for the resolved home does not trust the link", async () => {
   const f = fixture("state", true)
-  writeFileSync(f.config, readFileSync(f.config, "utf8").replaceAll(f.file, realpathSync(f.file)))
+  const resolved = tomlPath(realpathSync(f.file))
+  writeFileSync(
+    f.config,
+    readFileSync(f.config, "utf8").replaceAll(tomlPath(f.file), () => resolved),
+  )
   expect(await codexTrustLines(f)).toEqual(skipped(f.file))
   assertScratchState(f, "home")
 })
@@ -378,11 +392,11 @@ test("Codex can use the resolved state independently of the link state", async (
   f.env.CODEX_HOME = f.home
   writeFileSync(
     f.config,
-    `[hooks.state."${realpathSync(f.file)}:stop:1:1"]
+    `[hooks.state."${tomlPath(realpathSync(f.file))}:stop:1:1"]
 trusted_hash = "saved"
-[hooks.state."${f.file}:stop:1:1"]
+[hooks.state."${tomlPath(f.file)}:stop:1:1"]
 trusted_hash = "old"
-[hooks.state."${f.file}:user_prompt_submit:0:0"]
+[hooks.state."${tomlPath(f.file)}:user_prompt_submit:0:0"]
 trusted_hash = "prompt"
 `,
   )
@@ -403,10 +417,10 @@ test("no binary, invalid config, ambiguous paths and absent hooks never start a 
   expect(await codexTrustLines(f)).toEqual(["Cannot tell whether Codex trusts the swarm hooks (could not parse config.toml)."])
   expect(await codexTrustLines({ ...f, mode: "plan" })).toEqual([unchecked])
   for (const bad of ['enabled = "true"', "trusted_hash = false", 'trusted_hash = "saved"\ntrusted_content_hash = 42']) {
-    writeFileSync(f.config, `[hooks.state."${f.file}:stop:1:1"]\n${bad}\n`)
+    writeFileSync(f.config, `[hooks.state."${tomlPath(f.file)}:stop:1:1"]\n${bad}\n`)
     expect(await codexHookTrust(f)).toMatchObject({ reason: "invalid hooks.state in config.toml" })
   }
-  writeFileSync(f.config, `[hooks.state."${f.home}/./hooks.json:stop:1:1"]\nenabled = false`)
+  writeFileSync(f.config, `[hooks.state."${tomlPath(f.home)}/./hooks.json:stop:1:1"]\nenabled = false`)
   expect(await codexHookTrust(f)).toMatchObject({ reason: "ambiguous hooks.json path" })
   symlinkSync(f.home, join(f.root, "alias"))
   expect(await codexHookTrust({ ...f, file: join(f.root, "alias", "hooks.json") })).toMatchObject({ reason: "ambiguous hooks.json path" })
@@ -502,16 +516,82 @@ test("the setup plan distinguishes absent, unrelated and installed user hooks an
   expect(f.starts()).toHaveLength(0)
 })
 
+test("the deadline reports the pending request or the server exit, even with inherited pipes", async () => {
+  const pending = "started but did not answer initialize"
+  const cases = [
+    ["exec /bin/sleep 30", pending],
+    [`/bin/sleep 5.05; echo '{"id":1,"result":{}}'; exec /bin/sleep 30`, pending],
+    ["printf 'first\\nboom: bad thing\\n' >&2; /bin/sleep 30 & exit 3", "exited with code 3: boom: bad thing"],
+    [`echo '{"id":1,"result":{}}'; read -r msg; read -r msg; printf 'discard\\n%4096s' '' >&2; /bin/sleep 30 & kill -TERM $$`, "exited on signal SIGTERM"],
+    [
+      `printf '%262144s\\n\\033[31m \\t\\377\\177\\302\\201${"🙂".repeat(201)}\\033[0m\\n \\n' x >&2; /bin/sleep 30 & exit 3`,
+      `exited with code 3: �${"🙂".repeat(199)}...`,
+    ],
+  ] as const
+  await Promise.all(
+    cases.map(async ([script, phase]) => {
+      const f = fixture()
+      writeFileSync(f.bin, `#!/bin/sh\nread -r request\n${script}\n`)
+      expect(await codexTrustLines(f)).toEqual([`Cannot tell whether Codex trusts the swarm hooks (timed out after 5 s; codex app-server ${phase}).`])
+    }),
+  )
+})
+
+test("the deadline reads buffered stderr exactly once before its readable event", async () => {
+  const f = fixture()
+  writeFileSync(f.bin, "#!/bin/sh\nread -r request\nprintf last >&2; /bin/sleep 30 & exit 3\n")
+  const spawn = spyOn(childProcess, "spawn")
+  try {
+    const result = codexHookTrust(f)
+    const child = spawn.mock.results[0]!.value as childProcess.ChildProcessWithoutNullStreams
+    child.stderr.removeAllListeners("readable").on("readable", () => {})
+    expect(await result).toMatchObject({ reason: "timed out after 5 s; codex app-server exited with code 3: last" })
+  } finally {
+    spawn.mockRestore()
+  }
+})
+
+test("inherited stderr alone does not delay a server exit", async () => {
+  const f = fixture()
+  writeFileSync(f.bin, "#!/bin/sh\nread -r request\n/bin/sleep 30 >/dev/null & exit 3\n")
+  expect(await codexHookTrust(f)).toMatchObject({ reason: "Codex exited before replying" })
+})
+
+test("a successful probe kills a descendant holding only stderr", async () => {
+  const f = fixture("stderr")
+  expect(await codexHookTrust(f)).toMatchObject({ disabled: false, hooks: [{ status: "trusted" }, { status: "trusted" }] })
+  const pid = Number(readFileSync(join(f.root, "background"), "utf8"))
+  const until = Math.min(f.deadline, performance.now() + 5000)
+  for (;;) {
+    try {
+      process.kill(pid, 0)
+    } catch (error) {
+      expect(error).toMatchObject({ code: "ESRCH" })
+      return
+    }
+    expect(performance.now(), `background process ${pid} survived`).toBeLessThan(until)
+    await Bun.sleep(10)
+  }
+})
+
 test("deadline kills and reaps a stuck server and removes scratch", async () => {
   const f = fixture("timeout")
   const before = snapshot(f.home)
   const time = Date.now()
-  expect(await codexHookTrust(f)).toMatchObject({ reason: "timed out after 5 s" })
+  expect(await codexHookTrust(f)).toMatchObject({ reason: "timed out after 5 s; codex app-server answered initialize but not hooks/list" })
   expect(Date.now() - time).toBeLessThan(7000)
   const [start] = f.starts()
   expect(() => process.kill(start.pid, 0)).toThrow()
   expect(existsSync(start.env.HOME)).toBe(false)
   expect(snapshot(f.home)).toEqual(before)
+})
+
+test("the stderr excerpt removes format characters and line separators but keeps non-ASCII letters", () => {
+  expect(stderrLine(Buffer.from("ab\u202Ecd"))).toBe("abcd")
+  expect(stderrLine(Buffer.from("ab\u200Dcd"))).toBe("abcd")
+  expect(stderrLine(Buffer.from("ab\u2028cd"))).toBe("abcd")
+  expect(stderrLine(Buffer.from("ab\u2029cd"))).toBe("abcd")
+  expect(stderrLine(Buffer.from("Größe naïve 日本"))).toBe("Größe naïve 日本")
 })
 
 test("the Codex trust key matches Rust", () => {
@@ -750,7 +830,7 @@ test("setup plans never launch Codex, skipping undo, no-hooks and undetected Cod
   const f = fixture("mixed")
   writeFileSync(join(f.root, "swarm"), "#!/bin/sh\n", { mode: 0o700 })
   const lines: string[] = []
-  const deps = { env: f.env, cwd: f.root, out: (line: string) => lines.push(line), run: () => ({ code: 0, output: "swarm mcp swarm hook" }) }
+  const deps = { env: f.env, cwd: f.root, out: (line: string) => lines.push(line), run: () => ({ code: 0, output: "swarm mcp swarm hook", timedOut: false }) }
   const options = { harness: "codex" }
   await setupWithTrust(options, deps)
   expect(f.starts()).toHaveLength(0)
@@ -769,7 +849,7 @@ test("setup plans show cache age and up keeps the merge review but only warns on
   writeFileSync(f.bin, readFileSync(join(import.meta.dir, "../../../crates/scp-cli/tests/fixtures/codex-trust.sh")))
   writeFileSync(join(f.root, "mode"), "trusted-setup\n")
   writeFileSync(join(f.root, "swarm"), "#!/bin/sh\necho 'swarm mcp swarm hook'\n", { mode: 0o700 })
-  writeFileSync(f.config, `[mcp_servers.scp]\ncommand = "${f.root}/swarm"\nargs = ["mcp", "--harness", "codex"]\n`)
+  writeFileSync(f.config, `[mcp_servers.scp]\ncommand = "${tomlPath(f.root)}/swarm"\nargs = ["mcp", "--harness", "codex"]\n`)
   const run = async (now: Date, options = {}) => {
     const lines: string[] = []
     const code = await setupWithTrust({ harness: "codex", ...options }, { env: f.env, cwd: f.root, out: (line) => lines.push(line), now })

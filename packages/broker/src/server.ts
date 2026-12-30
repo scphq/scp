@@ -501,6 +501,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const sql: Sql = db
     const machine = options.machine ?? options.bridge?.machine
     core = new FederatedCore(sql, {
+      retireProxies: true,
       mailWaits: (id) => waiters.get(id)?.values(),
       ...compact({ user: options.user, machine, now: options.now }),
       hostname: shortHostname(),
