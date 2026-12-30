@@ -1,3 +1,4 @@
+import { codeLabel } from "./agent-code"
 import { CLI_NAME, type EndpointView, type Presence, RelayError, validHandle } from "./protocol"
 import { utf8Bytes } from "./utf8"
 
@@ -137,8 +138,8 @@ export function agentNotFoundMessage(address: string, candidates: readonly Agent
   const lines = [`no endpoint ${address.trim()} that you can reach (${CLI_NAME} peers lists who you may message)`]
   if (candidates.length) lines.push("Possible matches (titles are agent-written)")
   for (const { address, title } of candidates) {
-    const quoted = title === null ? "" : `  "${title.replace(/["\\]/g, "\\$&")}"`
-    lines.push(`  ${address}${quoted}`)
+    const shown = title === null ? codeLabel(address) : `"${title.replace(/["\\]/g, "\\$&")}"`
+    lines.push(`  ${address}${shown ? `  ${shown}` : ""}`)
   }
   return lines.join("\n")
 }

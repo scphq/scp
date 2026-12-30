@@ -1,3 +1,4 @@
+import { codeLabel } from "./agent-code"
 import type { AgentSearchResult } from "./agent-search"
 import {
   CLI_NAME,
@@ -574,6 +575,19 @@ export function delivered(messages: Envelope[]): string {
   return [PREAMBLE, ...messages.map((message) => `${shown(message)}${wrapMessage(message)}`)].join("\n\n")
 }
 
+/** an agent's title in a list line; the label of a code goes without the quotes that mark what an agent wrote */
+export function titleNote(e: Pick<EndpointView, "address" | "title">): string {
+  const shown = e.title ? quote(e.title) : codeLabel(e.address)
+  return shown ? `title ${shown}` : ""
+}
+
+/** the title line of relay_whoami: it still says when none is set */
+export function ownTitle(e: Pick<EndpointView, "address" | "title">): string {
+  if (e.title) return quote(e.title)
+  const label = codeLabel(e.address)
+  return label ? `none, shown as ${label}` : "none"
+}
+
 export const MISSING_HOOK = `no ${CLI_NAME} hook reported`
 
 export function hookNoteText(e: Pick<EndpointView, "hook_note">): string {
@@ -591,7 +605,7 @@ export function listLine(e: EndpointView, me?: EndpointView | null, home?: strin
     `${e.address}${me && e.id === me.id ? " (you)" : ""}`,
     e.harness ?? e.kind,
     presenceText(e),
-    e.title ? `title ${quote(e.title)}` : "",
+    titleNote(e),
     status,
     cwd ? quote(cwd) : "",
     e.runner ? `runner ${e.runner.name}` : "",

@@ -148,6 +148,25 @@ test("the graph data block names each node's machine and label, escapes markup a
   expect(g.edges[0]).toMatchObject({ kind: "message", count: 3 });
 });
 
+test("an untitled agent with a code shows its harness and code, in the table and in the graph data, where the title stays null", async () => {
+  const coded = [ep("claude-3fa9c2", "online"), { ...ep("codex-075ea1", "online"), title: "Index docs" }, ep("claude-facade", "online")];
+  const page = liveRegion({ machines: [], endpoints: coded, activity: [] }, "acme", 0).value;
+  expect([...page.matchAll(/<td class="small" title="([^"]*)">([^<]*)<\/td>/g)].map((m) => [m[1], m[2]])).toEqual([
+    ["Claude 3fa9c2", "Claude 3fa9c2"],
+    ["", ""],
+    ["Index docs", "Index docs"],
+  ]);
+  const graphPath = "../src/graph";
+  const { graphData }: { graphData(g: unknown): { value: string } } = await import(graphPath);
+  const block = graphData({ minutes: 15, machines: [], nodes: coded, edges: [] }).value;
+  const g = JSON.parse(/data-graph-data>([\s\S]*)<\/script>/.exec(block)![1]!);
+  expect(g.nodes.map((n: { title: string | null; code: string | null }) => [n.title, n.code])).toEqual([
+    [null, "Claude 3fa9c2"],
+    ["Index docs", null],
+    [null, null],
+  ]);
+});
+
 test("the fleet groups by orchestrator with only live agents, biggest first, and drops all-offline trees", () => {
   const trees = fleetTrees([
     ep("solo", "idle"),

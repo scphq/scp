@@ -167,5 +167,8 @@ describe("missed direct targets", () => {
     expect(agentNotFoundMessage(" index ", candidates)).toBe(
       first + '\nPossible matches (titles are agent-written)\n  local/indexer  "Build \\"a\\\\b\\""\n  team/desk/reindex',
     )
+    expect(agentNotFoundMessage("index", [{ address: "team/desk/codex-075ea1", title: null }])).toBe(
+      `${first}\nPossible matches (titles are agent-written)\n  team/desk/codex-075ea1  Codex 075ea1`,
+    )
   })
 })

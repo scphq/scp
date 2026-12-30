@@ -1,5 +1,6 @@
 //! The relay tools an MCP client sees, their argument checks, and the text their results read as.
 
+use crate::agent_code::title_note;
 use crate::client::SearchSurface;
 use crate::render::{
     PREAMBLE, clock, js_space, list_of, presence_text, reach_lines, strings, wrap_message,
@@ -694,7 +695,6 @@ pub fn list_line(e: &Value, me: Option<&Value>, home: Option<&str>) -> String {
     let attach = runner
         .and_then(|r| get(r, "attach"))
         .filter(|v| truthy(Some(v)));
-    let title = get(e, "title").filter(|v| truthy(Some(v)));
     let status = get(e, "status").filter(|v| truthy(Some(v)));
     let notes = crate::render::list_notes(e["hook_note"].as_str(), e["delivery_note"].as_str());
     [
@@ -705,7 +705,7 @@ pub fn list_line(e: &Value, me: Option<&Value>, home: Option<&str>) -> String {
         )),
         truthy(harness).then(|| js(harness)),
         Some(presence_text(e)),
-        title.map(|t| format!("title {}", quote(&js(Some(t))))),
+        title_note(e),
         status.map(status_line),
         cwd.filter(|c| !c.is_empty()).map(|c| quote(&c)),
         runner.map(|r| format!("runner {}", js(get(r, "name")))),

@@ -2,6 +2,7 @@ use std::collections::{BinaryHeap, HashSet};
 
 use scp_core::address::{LOCAL_USERS, valid_handle, valid_machine};
 use scp_core::protocol::{CLI_NAME, ErrorCode};
+use scp_mcp::agent_code::code_label;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -186,6 +187,9 @@ fn agent_not_found_message(address: &str, candidates: &[AgentCandidate]) -> Stri
             message.push_str("  \"");
             message.push_str(&title.replace('\\', "\\\\").replace('"', "\\\""));
             message.push('"');
+        } else if let Some(label) = code_label(&candidate.address) {
+            message.push_str("  ");
+            message.push_str(&label);
         }
     }
     message
@@ -486,6 +490,20 @@ mod tests {
                 {"address":"local/indexer","title":"Build \"a\\b\""},
                 {"address":"team/desk/reindex","title":null}
             ]})
+        );
+        let coded = agent_not_found(
+            "index",
+            &agent_candidates(&[agent("team/desk/codex-075ea1")], "codex"),
+        );
+        assert_eq!(
+            coded.message,
+            format!(
+                "{first}\nPossible matches (titles are agent-written)\n  team/desk/codex-075ea1  Codex 075ea1"
+            )
+        );
+        assert_eq!(
+            json!(coded)["data"]["candidates"],
+            json!([{"address":"team/desk/codex-075ea1","title":null}])
         );
     }
 
