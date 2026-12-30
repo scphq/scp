@@ -1,7 +1,7 @@
 //! The stdio MCP server: newline-delimited JSON-RPC 2.0 to the client, one broker connection behind it.
 
-pub use crate::client::Connect;
 use crate::agent_code::{own_title, title_note};
+pub use crate::client::Connect;
 use crate::client::{CallError, Client, RETIRED_CLOSE, SearchSurface, is_broker_read};
 use crate::identity::hello_with_process_key;
 use crate::inbox::{SessionInbox, send_to_session_inbox};

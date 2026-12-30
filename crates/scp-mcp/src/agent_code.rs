@@ -27,9 +27,7 @@ const HARNESS_WORDS: [(&str, &str); 17] = [
 /// six lowercase hex digits with a digit and a letter among them, so a folder named `facade` or `202612` is no code
 fn is_code(code: &str) -> bool {
     code.len() == 6
-        && code
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         && code.bytes().any(|b| b.is_ascii_digit())
         && code.bytes().any(|b| b.is_ascii_lowercase())
 }
@@ -91,7 +89,11 @@ mod tests {
         .unwrap();
         for case in fixture["labels"].as_array().unwrap() {
             let address = case["address"].as_str().unwrap();
-            assert_eq!(code_label(address).as_deref(), case["label"].as_str(), "{address}");
+            assert_eq!(
+                code_label(address).as_deref(),
+                case["label"].as_str(),
+                "{address}"
+            );
         }
         let words = fixture["words"].as_object().unwrap();
         assert_eq!(words.len(), HARNESS_WORDS.len());

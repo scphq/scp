@@ -146,10 +146,8 @@ fn whoami<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
             _ => "-",
         };
         let status = get(me, "status").filter(|s| truthy(Some(s)));
-        let mut fields: Vec<(&str, String)> = vec![
-            ("presence", presence_text(me)),
-            ("title", title_field(me)),
-        ];
+        let mut fields: Vec<(&str, String)> =
+            vec![("presence", presence_text(me)), ("title", title_field(me))];
         if kind != Some("human") {
             fields.push(("status", status.map_or("-".into(), |s| or(s, "state", "-"))));
             let note = status
