@@ -34,7 +34,14 @@ function views(e: Expected, a: Actual, seen: Set<string>): [unknown, unknown] {
     return [expected, { id: ID.test(r.id) && !seen.has(r.id) ? "new" : r.id, duplicate: r.duplicate, pending }];
   }
   if ("list" in e) {
-    const listed = e.list.map((x) => ({ id: x.id, thread: x.thread, kind: "request", from: `local/${x.asker}`, body: bodyOf(x.decision!), decision: x.decision }));
+    const listed = e.list.map((x) => ({
+      id: x.id,
+      thread: x.thread,
+      kind: "request",
+      from: `local/${x.asker}`,
+      body: bodyOf(x.decision!),
+      decision: x.decision,
+    }));
     const actual = (r.decisions as Result[]).map((x) => ({
       id: x.id,
       thread: x.thread,
@@ -45,10 +52,16 @@ function views(e: Expected, a: Actual, seen: Set<string>): [unknown, unknown] {
       seq: x.seq,
       choice: x.choice,
     }));
-    return [{ decisions: listed, next: e.next }, { decisions: actual, next: r.next }];
+    return [
+      { decisions: listed, next: e.next },
+      { decisions: actual, next: r.next },
+    ];
   }
   const reply = e.wait && { id: e.wait.reply.id, kind: "reply", choice: e.wait.choice, body: e.wait.text };
-  return [reply ? { reply } : { pending: true }, r.reply ? { reply: { id: r.reply.id, kind: r.reply.kind, choice: r.reply.choice, body: r.reply.body?.text } } : { pending: r.pending }];
+  return [
+    reply ? { reply } : { pending: true },
+    r.reply ? { reply: { id: r.reply.id, kind: r.reply.kind, choice: r.reply.choice, body: r.reply.body?.text } } : { pending: r.pending },
+  ];
 }
 
 const short = (_: string, v: unknown) => (typeof v === "string" && v.length > 60 ? `${v.slice(0, 40)}...(${v.length} units)` : v);

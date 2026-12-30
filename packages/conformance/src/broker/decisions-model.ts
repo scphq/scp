@@ -37,7 +37,7 @@ const BAD = /\u0000|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc
 const SECRET = /sk-ant-[A-Za-z0-9_-]{20,}|(?:kre|kwt|scp)_[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{30,}/;
 // section 7.9 control characters
 const CONTROL =
-  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f­؜᠎​‎‏‪-‮⁠-⁤⁦-⁯﻿￹-￻\u{e0000}-\u{e007f}]/gu;
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb\u{e0000}-\u{e007f}]/gu;
 // the spec does not define whitespace; the generator uses only these four
 const SPACE = /[ \t\n\r]+/g;
 
@@ -187,10 +187,10 @@ export function rng(seed: number) {
 type Rng = ReturnType<typeof rng>;
 
 // no ':', '=', '-', '_' or '/': free text can then form neither a credential nor an address
-const WORD = [..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?()'&<é中😀‍"];
+const WORD = [..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?()'&<é中😀\u200d"];
 const RUNS = [" ", "  ", "\t", "\n", " \r\n ", " \u0007 "];
 const BREAKS = [" ", "\n", "\n\n", "\t", "  "];
-const CONTROLS = ["\u0007", "\u007f", "\u009b", "­", "؜", "​", "‎", "‮", "⁠", "⁦", "￹", "\u{e0041}"];
+const CONTROLS = ["\u0007", "\u007f", "\u009b", "\u00ad", "\u061c", "\u200b", "\u200e", "\u202e", "\u2060", "\u2066", "\ufff9", "\u{e0041}"];
 const EDGES = [" ", "\n", "\t ", " \r\n"];
 const BADS = ["\u0000", "\ud800", "\udc00"];
 const KEYS = ["k0", "k1", "k2"];
@@ -379,7 +379,8 @@ function retry(r: Rng, prev: Send): Send {
   if (variant === 1) {
     const to = Array.isArray(p.to) && p.to.length === 1 ? p.to[0] : p.to;
     if (to === "local/") p.to = r.pick<unknown>(["local/", ["local/"]]);
-    else if (typeof to === "string" && (AGENTS as readonly string[]).includes(to.replace(/^local\//, ""))) p.to = address(r, to.replace(/^local\//, "") as Agent);
+    else if (typeof to === "string" && (AGENTS as readonly string[]).includes(to.replace(/^local\//, "")))
+      p.to = address(r, to.replace(/^local\//, "") as Agent);
   } else if (variant === 2) {
     if (isObject(p.decision) && typeof p.decision.title === "string") p.decision.title = ` ${p.decision.title}\n`;
     if (c.method === "ask") [c.method, p.kind] = ["send", "request"];
