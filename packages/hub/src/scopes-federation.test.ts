@@ -89,6 +89,33 @@ describe("scopes with other machines", () => {
     )
   })
 
+  test("a policy's machine selectors match another machine's agent and human; that agent has no relation to a local one", () => {
+    const { broker, hub, open, fromHub } = world()
+    const refusals = (rule: object, pairs: [string, string][]) => {
+      broker.setPolicy(parsePolicy({ rules: [rule] }))
+      return pairs.map(([from, to]) => broker.checkPolicy(from, to) !== null)
+    }
+    const out: [string, string][] = [
+      ["open", "desk/review"],
+      ["open", "desk/"],
+      ["open", "fenced"],
+    ]
+    const back = out.map(([from, to]): [string, string] => [to, from])
+    expect(refusals({ match: "ep:open", send_to: ["machine:desk"] }, out)).toEqual([false, false, true])
+    expect(refusals({ match: "ep:open", accept_from: ["machine:desk"] }, back)).toEqual([false, false, true])
+    expect(refusals({ match: "machine:desk", accept_from: [] }, out)).toEqual([true, true, false])
+    expect(refusals({ match: "machine:desk", send_to: [] }, back)).toEqual([true, true, false])
+    expect(refusals({ match: "machine:other", accept_from: [], send_to: [] }, [...out, ...back])).toEqual(Array(6).fill(false))
+    expect(refusals({ match: "ep:open", send_to: ["machine:other", "fleet:*", "tree:self"] }, out)).toEqual([true, true, false])
+    broker.setPolicy(null)
+    expect(broker.peers(open).find((peer) => peer.address.endsWith("/desk/review"))?.reason).toBe("on the relay (open)")
+    broker.admit(open, fromHub(hub.remoteEndpoint("desk", "review"), "laptop/open"))
+    const [got] = broker.inbox(open)
+    expect(got!.from.address).toEndWith("/desk/review")
+    expect(got!.from).not.toHaveProperty("rel")
+    expect(got).not.toHaveProperty("relation")
+  })
+
   test("a reply to another machine's message the endpoint got passes the scope where an unsolicited send is refused", () => {
     const { broker, hub, fenced, open, fromHub } = world()
     const review = hub.remoteEndpoint("desk", "review")

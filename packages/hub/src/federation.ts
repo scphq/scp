@@ -1477,13 +1477,9 @@ export class FederatedCore extends RelayCore {
   protected override subject(row: EndpointRow): PolicySubject {
     const remote = (row as FederatedRow).remote
     if (!remote) return super.subject(row)
-    return {
-      handle: "",
-      harness: row.harness,
-      kind: row.kind,
-      labels: JSON.parse(row.labels) as Record<string, string>,
-      ...(isForeign(remote) ? { account: foreignOf(remote) } : {}),
-    }
+    const subject = { handle: "", harness: row.harness, kind: row.kind, labels: JSON.parse(row.labels) as Record<string, string> }
+    if (isForeign(remote)) return { ...subject, account: foreignOf(remote) }
+    return row.kind === "system" ? subject : { ...subject, scope: this.scopeSubject(row) }
   }
 
   /** a stand-in for another account's sender is no endpoint of this relay: list, peers and snapshots leave it out */
@@ -1529,13 +1525,12 @@ export class FederatedCore extends RelayCore {
     if (!remote) return super.scopeNode(row)
     if (isForeign(remote))
       return { id: row.id, address: this.address(row), subject: this.subject(row), rules: {}, caps: { caps: [], allow: {} }, groups: [], policy: [] }
-    const subject = row.kind === "system" ? this.subject(row) : { ...this.subject(row), scope: this.scopeSubject(row) }
     const human = row.kind === "human" && handlePart(remote) === "" && this.isLocalUser(machinePart(remote))
     const caps = row.caps ? (JSON.parse(row.caps) as ScopeCaps) : { caps: [], allow: {} }
     return {
       id: row.id,
       address: this.address(row),
-      subject,
+      subject: this.subject(row),
       human,
       rules: row.rules ? (JSON.parse(row.rules) as ScopeRules) : {},
       caps: { caps: caps.caps, allow: caps.allow ?? {} },
