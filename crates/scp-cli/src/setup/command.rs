@@ -955,7 +955,10 @@ if [ -f "$HOME/.config/scp/config.json" ]; then echo saved >> "$HOME/calls"; fi
         assert!(fresh.contains("--handles folder --write"));
         let read =
             || serde_json::from_slice::<serde_json::Value>(&fs::read(&config).unwrap()).unwrap();
-        assert_eq!(read(), serde_json::json!({"join":"manual","handles":"code"}));
+        assert_eq!(
+            read(),
+            serde_json::json!({"join":"manual","handles":"code"})
+        );
         fs::write(&config, "{").unwrap();
         assert!(setup(&["--handles", "code", "--write"]).is_err());
         assert_eq!(fs::read_to_string(&config).unwrap(), "{");
