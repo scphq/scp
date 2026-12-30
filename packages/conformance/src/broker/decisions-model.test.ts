@@ -40,6 +40,7 @@ function views(e: Expected, a: Actual, seen: Set<string>): [unknown, unknown] {
       kind: "request",
       from: `local/${x.asker}`,
       body: bodyOf(x.decision!),
+      data_class: x.private ? "private" : "public",
       decision: x.decision,
     }));
     const actual = (r.decisions as Result[]).map((x) => ({
@@ -48,6 +49,7 @@ function views(e: Expected, a: Actual, seen: Set<string>): [unknown, unknown] {
       kind: x.kind,
       from: x.from?.address,
       body: x.body?.text,
+      data_class: x.data_class,
       decision: x.decision,
       seq: x.seq,
       choice: x.choice,

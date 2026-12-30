@@ -20,7 +20,7 @@ export type Decision = { type: string; title: string; context?: string | undefin
 export type Sent = { id: string; thread: string };
 export type Answer = { reply: Sent; choice?: string | undefined; text: string };
 /** a message an agent sent the human */
-export type Asked = Sent & { asker: Agent; decision?: Decision | undefined; answer?: Answer | undefined };
+export type Asked = Sent & { asker: Agent; decision?: Decision | undefined; private?: true | undefined; answer?: Answer | undefined };
 
 /** a refusal; a new message (`fresh`, its id and thread filled from the broker) or the stored one again; a listing; a wait */
 export type Expected =
@@ -151,7 +151,7 @@ export class Model {
       if (target.decision) answer = { text: p.body as string };
     } else if (sender === "human" || !only(to, "human")) throw new Error("the generator sends plain messages only from an agent to the human");
 
-    const hash = JSON.stringify([kind, [...to].sort(), p.body ?? null, cmd.reply ?? null, decision ?? null, p.choice ?? null]);
+    const hash = JSON.stringify([kind, [...to].sort(), p.body ?? null, cmd.reply ?? null, p.data_class ?? null, decision ?? null, p.choice ?? null]);
     const key = typeof p.client_id === "string" ? `${sender}\n${p.client_id}` : undefined;
     const kept = key === undefined ? undefined : this.keys.get(key);
     if (kept) return kept.hash === hash ? { sent: kept.sent, fresh: false, ask: cmd.method === "ask" } : fail("invalid_params");
@@ -159,7 +159,7 @@ export class Model {
 
     let sent: Sent;
     if (cmd.reply === undefined) {
-      const asked: Asked = { id: "", thread: "", asker: sender as Agent, decision };
+      const asked: Asked = { id: "", thread: "", asker: sender as Agent, decision, private: p.data_class === "private" || undefined };
       this.asked.push(asked);
       sent = asked;
     } else {
@@ -346,6 +346,7 @@ function ask(r: Rng, by: Agent): Send {
   const d = decision(r);
   const c: Send = { op: "send", by, method: r.chance(0.7) ? "ask" : "send", params: { to: r.pick<unknown>(["local/", ["local/"]]), decision: d } };
   if (c.method === "send") c.params.kind = "request";
+  if (r.chance(0.2)) c.params.data_class = "private";
   if (r.chance(0.3)) c.params.client_id = r.pick(KEYS);
   if (r.chance(0.35)) r.pick(ASK_FAULTS)(r, d, c);
   return c;
@@ -388,6 +389,7 @@ function retry(r: Rng, prev: Send): Send {
     if (p.kind === undefined) delete p.kind;
   } else if (variant === 3) {
     if (typeof p.choice === "string") p.choice = r.chance(0.5) ? "x0" : optionId(r);
+    else if (isObject(p.decision) && r.chance(0.3)) p.data_class = p.data_class === "private" ? undefined : "private";
     else if (isObject(p.decision)) p.decision.title = words(r);
     else p.body = words(r);
   }
