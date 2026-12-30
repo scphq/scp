@@ -202,9 +202,9 @@ impl BgRecord {
             handle: var("SCP_NAME")
                 .filter(|handle| !handle.is_empty())
                 .map(str::to_owned),
-            parented: ["SCP_GRANT", "SCP_UNDER"]
-                .iter()
-                .any(|key| var(key).is_some_and(|value| !value.is_empty())),
+            parented: var("SCP_UNDER").is_some_and(|under| !under.is_empty())
+                || (var("SCP_GRANT").is_some_and(|grant| !grant.is_empty())
+                    && var("SCP_ROOT") != Some("1")),
         })
     }
 }

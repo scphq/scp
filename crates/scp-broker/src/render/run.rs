@@ -56,6 +56,11 @@ pub trait Host: Send + Sync {
     async fn print(&self, text: &str) -> bool;
     fn stopping(&self) -> bool;
     fn allow_write(&self, path: &str) -> bool;
+    /// a permission prompt for the member whose tool surface holds harness session `session` of harness instance `process`, read
+    /// only: Some(allow) once its operator answers in time, else None
+    async fn permission(&self, process: String, session: String, fields: Json) -> Option<bool>;
+    /// the permission request of that session was not offered, `why`: the member's operator hears it, as it waits in the session
+    async fn withheld(&self, process: String, session: String, why: String);
 }
 
 /// a hook call's inputs, as the hook binary sent them
@@ -380,6 +385,132 @@ fn has(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+/// the Claude Code tools whose permission request the dock shows as one operation to run once; any other but an MCP tool's stays in
+/// Claude Code's own dialog
+const KNOWN_TOOLS: [&str; 11] = [
+    "Bash",
+    "Edit",
+    "MultiEdit",
+    "Write",
+    "NotebookEdit",
+    "WebFetch",
+    "WebSearch",
+    "Read",
+    "Glob",
+    "Grep",
+    "LS",
+];
+
+/// why a header field cannot be shown to the operator on one line, if it cannot: it must be a string of at most 256 bytes, with no
+/// control character and no two spaces in a row
+fn unplain(value: &Value) -> Option<&'static str> {
+    let Some(text) = value.as_str() else {
+        return Some("is not a string");
+    };
+    if text.len() > 256 {
+        Some("is over 256 bytes")
+    } else if text.chars().any(char::is_control) {
+        Some("holds a control character")
+    } else if text.contains("  ") {
+        Some("holds two spaces in a row")
+    } else {
+        None
+    }
+}
+
+/// `mcp__<server>__<tool>`, both names non-empty and free of whitespace and control characters, so none adds a line to the operation's
+/// header
+fn mcp_tool(name: &str) -> bool {
+    let clean =
+        |part: &str| !part.is_empty() && !part.chars().any(|c| c.is_whitespace() || c.is_control());
+    name.strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .is_some_and(|(server, tool)| clean(server) && clean(tool))
+}
+
+/// whether every number in `value` is an integer within ±(2^53 - 1), which every JSON reader reads the same
+fn exact_numbers(value: &Value) -> bool {
+    const MAX_SAFE: u64 = 9_007_199_254_740_991;
+    match value {
+        Value::Number(n) => {
+            n.as_u64().is_some_and(|n| n <= MAX_SAFE)
+                || n.as_i64().is_some_and(|n| n.unsigned_abs() <= MAX_SAFE)
+        }
+        Value::Array(items) => items.iter().all(exact_numbers),
+        Value::Object(fields) => fields.values().all(exact_numbers),
+        _ => true,
+    }
+}
+
+/// a Claude Code permission request (SPEC 8.11): the allow once or the deny of the operator that started the agent, else nothing,
+/// which leaves it to Claude Code's own dialog. Only a whole payload of a main session is escalated, and only to a member the
+/// session is already bound to: this hook claims nothing
+pub async fn permission_hook(
+    hook: &Hook,
+    harness_arg: Option<&str>,
+    host: &dyn Host,
+) -> Option<String> {
+    let (env, payload) = (&hook.env, &hook.payload);
+    let harness = normalize_harness(Some(&hook_harness(harness_arg, env)), "hook");
+    let tool = payload
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .filter(|t| (1..=256).contains(&t.chars().count()))
+        .filter(|t| !matches!(*t, "AskUserQuestion" | "ExitPlanMode" | "Monitor"))
+        .filter(|t| KNOWN_TOOLS.contains(t) || mcp_tool(t))?;
+    let input = payload.get("tool_input").filter(|input| {
+        input.is_object()
+            && exact_numbers(input)
+            && serde_json::to_vec(input).is_ok_and(|b| b.len() <= crate::prompts::INPUT_BYTES)
+    })?;
+    let text_of = |key: &str| payload.get(key).and_then(Value::as_str);
+    if !has(&hook.args, WHOLE)
+        || harness != "claude-code"
+        || env.get("SCP_TRANSPORT").map(String::as_str) == Some("cloud")
+        || payload.contains_key("agent_id")
+        || payload.contains_key("agentId")
+        || text_of("permission_mode") == Some("dontAsk")
+    {
+        return None;
+    }
+    let event = HookEvent {
+        cwd: text_of("cwd")
+            .filter(|c| c.starts_with('/'))
+            .map(String::from),
+        ..HookEvent::default()
+    };
+    let Speaker { claim, .. } = speaker(hook, &harness, &event, false)?;
+    if claim_field(&claim, "harness") != "claude-code" {
+        return None;
+    }
+    let process = claim.get("process").and_then(Value::as_str)?;
+    let session = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| crate::claims::harness_session(s))?;
+    let mut fields = Json::new();
+    fields.insert("tool_name".into(), json!(tool));
+    fields.insert("tool_input".into(), input.clone());
+    // a header field that is not plain could draw lines of its own, and one left out would hide where the operation runs: the prompt
+    // is not offered, and the operator hears that this request waits in the session
+    for key in ["cwd", "permission_mode"] {
+        let Some(value) = payload.get(key) else {
+            continue;
+        };
+        if let Some(why) = unplain(value) {
+            let why = format!("its {key} {why}");
+            host.withheld(process.to_owned(), session.to_owned(), why)
+                .await;
+            return None;
+        }
+        fields.insert(key.into(), value.clone());
+    }
+    let allow = host
+        .permission(process.to_owned(), session.to_owned(), fields)
+        .await?;
+    Some(permission_reply(allow))
+}
+
 /// posts a hook's activity and offers its context on one connection; only printed replies are confirmed
 pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, RpcError> {
     let (args, env, payload) = (&hook.args, &hook.env, &hook.payload);
@@ -404,6 +535,10 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     }
     if wake_s.is_finite() && wake_s > 0.0 {
         return wake_hook(harness_arg, wake_s, hook, host).await;
+    }
+    let named = as_string(field(payload, &["hook_event_name", "hookEventName"])).or(event_arg);
+    if event_name(named) == "permissionrequest" {
+        return Ok(permission_hook(hook, harness_arg, host).await);
     }
     let Some(event) = map_hook_payload(payload, event_arg) else {
         return Ok(None);

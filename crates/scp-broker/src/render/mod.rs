@@ -86,6 +86,11 @@ impl Live {
             client.close().await;
         }
     }
+
+    /// when a prompt of this hook would end: broker time caps the caller's origin, which a hook reports itself
+    fn prompt_ends(&self) -> i64 {
+        (self.origin as i64).min(now_ms()) + crate::prompts::wait_ms()
+    }
 }
 
 #[async_trait]
@@ -116,6 +121,50 @@ impl Host for Live {
 
     fn allow_write(&self, path: &str) -> bool {
         inside(path, &[&self.dir, &self.config_dir])
+    }
+
+    async fn permission(
+        &self,
+        process: String,
+        session: String,
+        fields: Map<String, Value>,
+    ) -> Option<bool> {
+        let ends = self.prompt_ends();
+        let context = self.context.clone();
+        let ask = crate::prompts::Ask {
+            process,
+            session,
+            fields,
+            ends,
+            live: Box::new(move || !context.closed()),
+        };
+        let core = self.context.core();
+        let (id, mut answer) = core.lock().await.state.open_prompt(ask)?;
+        self.deadline((ends - self.origin as i64) as f64 + run::PUSH_PRINT_MS);
+        let reason = loop {
+            tokio::select! {
+                answered = &mut answer => return answered.ok(),
+                _ = tokio::time::sleep(WATCH) => {
+                    if self.context.closed() {
+                        break "withdrawn";
+                    }
+                    if now_ms() >= ends {
+                        break "expired";
+                    }
+                }
+            }
+        };
+        core.lock().await.state.close_prompt(&id, reason);
+        None
+    }
+
+    async fn withheld(&self, process: String, session: String, why: String) {
+        let ends = self.prompt_ends();
+        let core = self.context.core();
+        core.lock()
+            .await
+            .state
+            .withhold(&process, &session, &why, ends);
     }
 }
 

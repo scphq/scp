@@ -41,6 +41,9 @@ impl Core {
         conn: ConnectionId,
         params: &Map<String, Value>,
     ) -> Result<Value, RpcError> {
+        if self.connection(conn)?.mode == crate::state::Mode::Operator {
+            return self.operator_grant(conn, params).await;
+        }
         self.need_terminal(conn).await?;
         let me = self.actor_row(conn).await?;
         let agent = text(&me, "kind") == Some("agent");
@@ -417,7 +420,7 @@ impl Core {
             return Ok(());
         };
         if by_session && self.unplaced(row).await? {
-            return self.place(row, scope, fields).await;
+            return self.place(row, scope, fields).await.map(drop);
         }
         self.spend(&grant, id, fields.cwd.as_deref()).await?;
         Box::pin(self.obj_map_in_tx(&grant, id)).await?;
@@ -538,6 +541,7 @@ impl Core {
         moved: &[i64],
     ) -> Result<(), RpcError> {
         let id = text(row, "id").ok_or_else(RpcError::internal)?;
+        self.state.retire(&[id], "incarnation");
         let now = now_ms();
         let groups: Vec<Value> = self
             .store

@@ -3,7 +3,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -52,11 +52,13 @@ pub struct Broker {
     idle: Duration,
     hook: Option<Arc<dyn HookHandler>>,
     task: Option<crate::tasks::Task>,
+    approvals: Arc<AtomicBool>,
 }
 
 impl Broker {
-    /// Serves the `hook` RPC through `handler` and advertises the "hook" capability.
+    /// Serves the `hook` RPC through `handler`, and operators and permission prompts, advertising "hook" and "approvals".
     pub fn with_hook(mut self, handler: Arc<dyn HookHandler>) -> Self {
+        self.approvals.store(true, Ordering::SeqCst);
         self.hook = Some(handler);
         self
     }
@@ -66,7 +68,7 @@ impl Broker {
         let lock = BrokerLock::acquire(&options.paths.lock).await?;
         let result = Self::initialize(options).await;
         match result {
-            Ok((listener, core, paths, idle, socket_inode, task)) => Ok(Self {
+            Ok((listener, core, paths, idle, socket_inode, task, approvals)) => Ok(Self {
                 listener,
                 core,
                 paths,
@@ -75,6 +77,7 @@ impl Broker {
                 socket_inode,
                 hook: None,
                 task,
+                approvals,
             }),
             Err(error) => {
                 lock.release().await;
@@ -92,6 +95,7 @@ impl Broker {
         Duration,
         u64,
         Option<crate::tasks::Task>,
+        Arc<AtomicBool>,
     )> {
         let store = options
             .engine
@@ -149,6 +153,7 @@ impl Broker {
         let inode = tokio::fs::symlink_metadata(&options.paths.socket)
             .await?
             .ino();
+        let approvals = core.approvals.clone();
         let core = Arc::new(Mutex::new(core));
         {
             let shared = core.clone();
@@ -157,7 +162,15 @@ impl Broker {
         if let Some(bridge) = bridge {
             bridge.spawn(core.clone());
         }
-        Ok((listener, core, options.paths, options.idle, inode, task))
+        Ok((
+            listener,
+            core,
+            options.paths,
+            options.idle,
+            inode,
+            task,
+            approvals,
+        ))
     }
 
     async fn owns_socket(&self) -> bool {
@@ -603,7 +616,7 @@ struct Output {
 }
 
 impl Output {
-    /// a fleet event for a watcher; one that would overrun the output cap gets a single `lagged` notice instead, and false
+    /// a fleet event for a watcher; false, sending nothing, when it would overrun the output cap
     fn send_event(&self, mut frame: Value) -> bool {
         if self.legacy.load(Ordering::SeqCst) {
             scp_core::address::legacy_addresses(&mut frame);
@@ -617,7 +630,13 @@ impl Output {
             self.send(frame);
             return true;
         }
-        let lagged = json!({"jsonrpc": "2.0", "method": "fleet", "params": {"at": frame["params"]["at"], "type": "lagged", "queued_bytes": queued}});
+        false
+    }
+
+    /// the single `lagged` notice a watcher gets in place of the event at `at` that would have overrun the output cap
+    fn lagged(&self, at: Value) {
+        let queued = self.queued.load(Ordering::Relaxed);
+        let lagged = json!({"jsonrpc": "2.0", "method": "fleet", "params": {"at": at, "type": "lagged", "queued_bytes": queued}});
         if let Ok(mut bytes) = serde_json::to_vec(&lagged) {
             bytes.push(b'\n');
             self.queued.fetch_add(bytes.len(), Ordering::Relaxed);
@@ -626,7 +645,6 @@ impl Output {
                 self.failed.notify_one();
             }
         }
-        false
     }
 
     fn send(&self, frame: Value) {
@@ -737,11 +755,16 @@ pub(crate) async fn serve_connection(
             _ = failed.notified() => break,
             _ = requests.join_next(), if !requests.is_empty() => {},
             Some(event) = fleet.recv() => {
+                let at = event["params"]["at"].clone();
                 if !output.send_event(event) {
                     let mut core = core.named("watch:lagged").await;
-                    if let Some(connection) = core.state.connections.get_mut(&conn) {
-                        connection.watching = false;
+                    let Some(connection) = core.state.connections.get_mut(&conn) else { break };
+                    connection.watching = false;
+                    // an operator that cannot keep up is closed, which withdraws its prompts; it gets no fleet notice
+                    if connection.mode == crate::state::Mode::Operator {
+                        break;
                     }
+                    output.lagged(at);
                     while fleet.try_recv().is_ok() {}
                 }
             }
@@ -1513,5 +1536,101 @@ mod tests {
         assert!(listed.is_ok(), "{listed:?}");
         assert_eq!(*order.lock().expect("order"), ["queued", "listing"]);
         tokio::fs::remove_dir_all(dir).await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_operator_is_closed_at_the_brokers_own_output_bound_whatever_the_kernel_buffers() {
+        use std::os::fd::AsRawFd;
+        let dir = std::env::temp_dir().join(format!("scp-slow-op-{:032x}", rand::random::<u128>()));
+        tokio::fs::create_dir(&dir).await.expect("directory");
+        let paths = Paths::new(dir.clone());
+        let store = Arc::new(SqliteStore::open(&paths.database).expect("store"));
+        let core = Core::new(store, Limits::default(), paths, dir.join("policy.json"))
+            .await
+            .expect("core");
+        core.approvals.store(true, Ordering::SeqCst);
+        let core = Arc::new(Mutex::new(core));
+        let (_stop, stopping) = watch::channel(false);
+        let (server, mut client) = UnixStream::pair().expect("socket pair");
+        // the kernel holds almost nothing, so what backs up is the broker's own queue
+        for fd in [server.as_raw_fd(), client.as_raw_fd()] {
+            let size: libc::c_int = 8192;
+            for option in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+                // SAFETY: a socket this test owns, and a c_int option value of its own size
+                unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        option,
+                        (&size as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+            }
+        }
+        let served = tokio::spawn(serve_connection(
+            server,
+            core.clone(),
+            stopping,
+            None,
+            false,
+        ));
+        let hello =
+            json!({"protocol": "scp/1", "operator": true, "capabilities": ["local_addresses"]});
+        let hello = call(&mut client, 1, "hello", hello).await;
+        assert!(hello.get("result").is_some(), "{hello}");
+        let (operator, events) = {
+            let core = core.lock().await;
+            let (conn, c) = core
+                .state
+                .connections
+                .iter()
+                .find(|(_, c)| c.mode == crate::state::Mode::Operator)
+                .expect("operator");
+            (*conn, c.events.clone().expect("events"))
+        };
+        let open = |core: &Core| core.state.connections.contains_key(&operator);
+        let prompt = json!({"jsonrpc": "2.0", "method": "prompt", "params": {"prompt": {"tool_input": {"command": "x".repeat(65_536)}}}});
+        let size = prompt.to_string().len() + 1;
+        let mut queued = 0;
+        // the client reads nothing: below the bound the broker keeps the connection
+        while queued + size < OUTBOUND_CAP - 1024 * 1024 {
+            events.send(prompt.clone()).expect("queued");
+            queued += size;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(open(&*core.lock().await), "closed below the bound");
+        while queued < OUTBOUND_CAP + 1024 * 1024 {
+            events.send(prompt.clone()).expect("queued");
+            queued += size;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while open(&*core.lock().await) {
+            assert!(
+                Instant::now() < deadline,
+                "an operator past the bound stays"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut read = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut read))
+            .await
+            .expect("the connection ends")
+            .expect("read");
+        // a flush cut short by the writer's own deadline may end in part of a frame
+        let lines: Vec<Value> = read
+            .split_inclusive(|b| *b == b'\n')
+            .filter(|line| line.ends_with(b"\n"))
+            .map(|line| serde_json::from_slice(line).expect("whole frames"))
+            .collect();
+        assert!(
+            lines.iter().all(|frame| frame["method"] == "prompt"),
+            "an operator gets no fleet notice"
+        );
+        tokio::time::timeout(Duration::from_secs(5), served)
+            .await
+            .expect("served")
+            .expect("task");
+        tokio::fs::remove_dir_all(dir).await.ok();
     }
 }

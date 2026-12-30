@@ -11,17 +11,24 @@ use scp_core::protocol::CLI_NAME;
 use scp_mcp::LocalFuture;
 use scp_mcp::client::CallError;
 
-/// the grant's environment as `KEY=value` lines, unquoted, in the order the broker wrote it
+/// the grant's environment as `KEY=value` lines, unquoted, in the order the broker wrote it, then an empty root mark when it has
+/// none, so `env $(...)` clears one the caller inherited: the mark is a start grant's own
 pub fn env_lines(env: Option<&Json>) -> Result<Vec<String>, Fail> {
     match env {
         None | Some(Json::Null) => Err(Fail::Call(CallError::Io(
             "Cannot convert undefined or null to object".into(),
         ))),
-        Some(env) => Ok(env
-            .entries()
-            .into_iter()
-            .map(|(key, value)| format!("{key}={}", text(Some(value))))
-            .collect()),
+        Some(env) => {
+            let mut lines: Vec<String> = env
+                .entries()
+                .into_iter()
+                .map(|(key, value)| format!("{key}={}", text(Some(value))))
+                .collect();
+            if env.get("SCP_ROOT").is_none() {
+                lines.push("SCP_ROOT=".into());
+            }
+            Ok(lines)
+        }
     }
 }
 
@@ -61,8 +68,14 @@ mod tests {
                 "2=1",
                 "SCP_NAME=kid",
                 "SCP_TITLE=a b\n$x \"q\" ünï",
-                "A=null"
+                "A=null",
+                "SCP_ROOT="
             ]
+        );
+        let start = Json::parse(br#"{"SCP_GRANT":"krt_s","SCP_ROOT":"1"}"#).unwrap();
+        assert_eq!(
+            env_lines(Some(&start)).unwrap(),
+            ["SCP_GRANT=krt_s", "SCP_ROOT=1"]
         );
         assert!(env_lines(None).is_err());
     }

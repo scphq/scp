@@ -13,7 +13,7 @@ const SPAWN_GRANT_TTL_S: i64 = 3600;
 const PRESETS: [&str; 4] = ["open", "tree", "parent", "none"];
 
 /// the spawner's own identity, which the harness it starts must not inherit
-const SPAWNER_IDENTITY: [&str; 22] = [
+const SPAWNER_IDENTITY: [&str; 23] = [
     "CLAUDE_BG_SOURCE",
     "CLAUDE_CODE_SESSION_KIND",
     "CLAUDE_CODE_IS_COWORK",
@@ -31,6 +31,7 @@ const SPAWNER_IDENTITY: [&str; 22] = [
     "SCP_SHIM_BINDING",
     "SCP_HARNESS_PID",
     "SCP_HARNESS_ORIGIN",
+    "SCP_ROOT",
     SPAWN_RUNNER,
     "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
     "SCP_AGY_CONVERSATION_FILE",

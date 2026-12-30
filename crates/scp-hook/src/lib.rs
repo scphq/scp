@@ -637,32 +637,58 @@ impl Rpc {
         bytes.push(b'\n');
         self.reader.get_mut().write_all(&bytes)
     }
-    fn response(&mut self, id: u64) -> io::Result<Value> {
+    /// one line, read whole before the deadline however many reads it takes, and refused once the deadline passed
+    fn line(&mut self) -> io::Result<Vec<u8>> {
+        const CAP: usize = 64 * 1024 * 1024;
+        let mut bytes = Vec::new();
         loop {
             let left = self.deadline.ends().saturating_sub(now());
             if left == 0 {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            let timeout = Some(Duration::from_millis(left));
-            // macOS rejects socket options after the peer closes even with a reply buffered.
-            if let Err(error) = self.reader.get_mut().set_read_timeout(timeout)
-                && error.raw_os_error() != Some(libc::EINVAL)
-            {
-                return Err(error);
+            if self.reader.buffer().is_empty() {
+                let timeout = Some(Duration::from_millis(left));
+                match self.reader.get_mut().set_read_timeout(timeout) {
+                    // macOS refuses a timeout on a socket its peer shut down, whose reads no longer block
+                    Err(error) if error.raw_os_error() != Some(libc::EINVAL) => return Err(error),
+                    _ => {}
+                }
             }
-            let mut bytes = Vec::new();
-            let size = (&mut self.reader)
-                .take(64 * 1024 * 1024 + 1)
-                .read_until(b'\n', &mut bytes)?;
-            if size == 0 || size > 64 * 1024 * 1024 || bytes.last() != Some(&b'\n') {
+            let buffer = match self.reader.fill_buf() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                read => read?,
+            };
+            if buffer.is_empty() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
+            let (taken, whole) = match buffer.iter().position(|b| *b == b'\n') {
+                Some(at) => (at + 1, true),
+                None => (buffer.len(), false),
+            };
+            bytes.extend_from_slice(&buffer[..taken]);
+            self.reader.consume(taken);
+            if bytes.len() > CAP {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if whole {
+                break;
+            }
+        }
+        if now() >= self.deadline.ends() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(bytes)
+    }
+    /// the result of request `id`; a `hook_deadline` moves the deadline only with `extend`, while the hook result is awaited
+    fn response(&mut self, id: u64, extend: bool) -> io::Result<Value> {
+        loop {
+            let bytes = self.line()?;
             if bytes.iter().all(|b| b.is_ascii_whitespace()) {
                 continue;
             }
             let frame: Value = serde_json::from_slice(&bytes)?;
             if frame["method"] == "hook_deadline" {
-                if let Some(ends) = frame["params"]["ends"].as_u64() {
+                if extend && let Some(ends) = frame["params"]["ends"].as_u64() {
                     self.deadline.move_to(ends);
                 }
             } else if frame["id"].as_u64() == Some(id) {
@@ -865,6 +891,12 @@ pub fn run(origin: u64, argv: &[String], caller: Caller) -> io::Result<()> {
     if subagent_skip(args, &raw) {
         return Ok(());
     }
+    let payload: Value = serde_json::from_slice(&raw).unwrap_or(json!({}));
+    if event_of(args, &payload) == "permissionrequest" {
+        let result = permission_rpc(origin, caller, args, &raw, payload, &env, &deadline);
+        deadline.print(None);
+        return result;
+    }
     if env.get("SCP_ENGINE").is_some_and(|s| s == "ts") {
         let result = fallback(origin, launcher, args, raw, &env, &deadline, caller);
         deadline.print(None);
@@ -889,6 +921,12 @@ pub fn session_start(args: &[String], payload: &Value, env: &HashMap<String, Str
     {
         return false;
     }
+    event_of(args, payload) == "sessionstart"
+}
+
+/// the event a hook runs for, as the broker's renderer reads it: the payload's name, else the second positional word; its ASCII
+/// letters, lowercase
+fn event_of(args: &[String], payload: &Value) -> String {
     let positional: Vec<_> = args
         .iter()
         .enumerate()
@@ -922,7 +960,17 @@ pub fn session_start(args: &[String], payload: &Value, env: &HashMap<String, Str
         .chars()
         .filter(|c| c.is_ascii_alphabetic())
         .collect::<String>()
-        .eq_ignore_ascii_case("sessionstart")
+        .to_ascii_lowercase()
+}
+
+/// the hook frame of a permission request: its payload never shrunk and `--whole` added to its args, or None when that line would
+/// be over the limit, as then no request is sent (SPEC 8.10)
+fn whole_frame(mut params: Value) -> Option<Value> {
+    if let Some(args) = params["args"].as_array_mut() {
+        args.push(json!("--whole"));
+    }
+    let frame = json!({"jsonrpc":"2.0","id":2,"method":"hook","params":params});
+    (encoded_len(&frame) <= LINE_LIMIT).then_some(frame)
 }
 
 fn run_rpc(
@@ -952,7 +1000,7 @@ fn run_rpc(
         deadline: deadline.clone(),
     };
     rpc.send(&json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":"scp/1","capabilities":["local_addresses"],"observe":true}}))?;
-    let hello = rpc.response(1)?;
+    let hello = rpc.response(1, false)?;
     if !hello["capabilities"]
         .as_array()
         .is_some_and(|a| a.iter().any(|c| c == "hook"))
@@ -960,6 +1008,21 @@ fn run_rpc(
         drop(rpc);
         return fallback(origin, launcher, args, raw, env, deadline, caller);
     }
+    let params = hook_params(origin, args, payload, env, deadline, ppid, procs)?;
+    rpc.send(&hook_frame(params))?;
+    deliver(rpc, deadline)
+}
+
+/// the `hook` params of this run
+fn hook_params(
+    origin: u64,
+    args: &[String],
+    payload: Value,
+    env: &HashMap<String, String>,
+    deadline: &Deadline,
+    ppid: i32,
+    procs: Vec<process::Proc>,
+) -> io::Result<Value> {
     let names: Vec<String> = serde_json::from_str(include_str!(
         "../../../packages/spec/schema/broker/hook-env.json"
     ))?;
@@ -971,8 +1034,67 @@ fn run_rpc(
     {
         params["cwd"] = json!(cwd);
     }
-    rpc.send(&hook_frame(params))?;
-    let result = rpc.response(2)?;
+    Ok(params)
+}
+
+/// the connect and hello budget of a permission request: a broker that does not answer at once gets no request
+const PERMISSION_REACH_MS: u64 = 500;
+
+/// a Claude Code permission request (SPEC 8.11): sent whole, only to a broker that serves approvals and answers at once, and never
+/// to the CLI, which would print nothing for it; anything else prints nothing and leaves Claude Code's own dialog to decide
+fn permission_rpc(
+    origin: u64,
+    caller: Caller,
+    args: &[String],
+    raw: &[u8],
+    payload: Value,
+    env: &HashMap<String, String>,
+    deadline: &Deadline,
+) -> io::Result<()> {
+    if raw.len() as u64 >= STDIN_CAP
+        || !payload.is_object()
+        || env.get("SCP_TRANSPORT").is_some_and(|s| s == "cloud")
+        || env.get("SCP_ENGINE").is_some_and(|s| s == "ts")
+    {
+        return Ok(());
+    }
+    let reach = Deadline::new(now() + PERMISSION_REACH_MS, false);
+    let path = socket_path(&relay_dir(env), unsafe { libc::getuid() });
+    let Ok(stream) = timed_connect(&path, reach.ends()) else {
+        return Ok(());
+    };
+    let mut rpc = Rpc {
+        reader: BufReader::new(stream),
+        deadline: reach,
+    };
+    rpc.send(&json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"protocol":"scp/1","capabilities":["local_addresses"],"observe":true}}))?;
+    let hello = rpc.response(1, false)?;
+    if !reached(&hello, &rpc.deadline) {
+        return Ok(());
+    }
+    rpc.deadline = deadline.clone();
+    let procs = process::collect(caller.ppid, env);
+    let params = hook_params(origin, args, payload, env, deadline, caller.ppid, procs)?;
+    let Some(frame) = whole_frame(params) else {
+        return Ok(());
+    };
+    rpc.send(&frame)?;
+    deliver(rpc, deadline)
+}
+
+/// whether a broker that serves hooks and approvals answered `hello` within `reach`: decoded and checked before it ran out
+fn reached(hello: &Value, reach: &Deadline) -> bool {
+    let serves = |name: &str| {
+        hello["capabilities"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c == name))
+    };
+    serves("hook") && serves("approvals") && now() < reach.ends()
+}
+
+/// prints the `hook` result and confirms what was printed
+fn deliver(mut rpc: Rpc, deadline: &Deadline) -> io::Result<()> {
+    let result = rpc.response(2, true)?;
     if let Some(stderr) = result["stderr"].as_str().filter(|s| !s.is_empty()) {
         let _ = writeln!(io::stderr(), "{}", stderr.lines().next().unwrap_or(""));
     }
@@ -986,7 +1108,7 @@ fn run_rpc(
         rpc.send(
             &json!({"jsonrpc":"2.0","id":3,"method":"hook_commit","params":{"commit":commit}}),
         )?;
-        rpc.response(3)?;
+        rpc.response(3, false)?;
     }
     Ok(())
 }
@@ -994,6 +1116,195 @@ fn run_rpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn params(payload: Value) -> Value {
+        json!({"args": ["claude", "PermissionRequest"], "payload": payload, "env": {}, "origin": 1, "ends": 2, "ppid": 3, "procs": []})
+    }
+
+    /// an RPC with `ms` left, whose broker side `script` writes
+    fn scripted(ms: u64, script: impl FnOnce(UnixStream) + Send + 'static) -> Rpc {
+        let (client, broker) = UnixStream::pair().unwrap();
+        std::thread::spawn(move || script(broker));
+        Rpc {
+            reader: BufReader::new(client),
+            deadline: Deadline::new(now() + ms, false),
+        }
+    }
+
+    fn frame(value: Value) -> Vec<u8> {
+        format!("{value}\n").into_bytes()
+    }
+
+    #[test]
+    fn a_hello_counts_against_one_deadline_and_only_the_hook_result_may_move_it() {
+        let hello = frame(
+            json!({"jsonrpc": "2.0", "id": 1, "result": {"capabilities": ["hook", "approvals"]}}),
+        );
+        let dribbled = hello.clone();
+        let mut rpc = scripted(300, move |mut broker| {
+            for byte in dribbled {
+                std::thread::sleep(Duration::from_millis(15));
+                let _ = broker.write_all(&[byte]);
+            }
+        });
+        let started = now();
+        assert!(
+            rpc.response(1, false).is_err(),
+            "a hello in parts past the budget"
+        );
+        assert!(
+            now() - started < 1_000,
+            "given up at the deadline, not per read"
+        );
+
+        let moved = frame(
+            json!({"jsonrpc": "2.0", "method": "hook_deadline", "params": {"ends": now() + 60_000}}),
+        );
+        let late = hello.clone();
+        let mut rpc = scripted(300, move |mut broker| {
+            let _ = broker.write_all(&moved);
+            std::thread::sleep(Duration::from_millis(600));
+            let _ = broker.write_all(&late);
+        });
+        let ends = rpc.deadline.ends();
+        assert!(
+            rpc.response(1, false).is_err(),
+            "no extension before the hello"
+        );
+        assert_eq!(rpc.deadline.ends(), ends);
+
+        let moved = frame(
+            json!({"jsonrpc": "2.0", "method": "hook_deadline", "params": {"ends": now() + 60_000}}),
+        );
+        let result = frame(json!({"jsonrpc": "2.0", "id": 2, "result": {"stdout": ""}}));
+        let mut rpc = scripted(300, move |mut broker| {
+            let _ = broker.write_all(&moved);
+            std::thread::sleep(Duration::from_millis(600));
+            let _ = broker.write_all(&result);
+        });
+        assert!(
+            rpc.response(2, true).is_ok(),
+            "the hook result may take the time it asks for"
+        );
+    }
+
+    #[test]
+    fn a_hello_counts_only_when_it_was_checked_within_the_reach() {
+        let hello = json!({"capabilities": ["hook", "approvals"]});
+        assert!(reached(&hello, &Deadline::new(now() + 1_000, false)));
+        assert!(
+            !reached(&hello, &Deadline::new(now(), false)),
+            "checked once the reach ran out"
+        );
+        let hook_only = json!({"capabilities": ["hook"]});
+        assert!(!reached(&hook_only, &Deadline::new(now() + 1_000, false)));
+    }
+
+    extern "C" fn nothing(_: libc::c_int) {}
+
+    #[test]
+    fn a_read_a_signal_interrupts_is_tried_again() {
+        // a handler without SA_RESTART, so that the signal interrupts the blocked receive
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+            libc::sigaction(libc::SIGUSR2, &action, std::ptr::null_mut());
+        }
+        let line = frame(json!({"jsonrpc": "2.0", "id": 1, "result": {"capabilities": ["hook"]}}));
+        let mut rpc = scripted(2_000, move |mut broker| {
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = broker.write_all(&line);
+        });
+        let reader = unsafe { libc::pthread_self() } as usize;
+        let interrupt = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            unsafe { libc::pthread_kill(reader as libc::pthread_t, libc::SIGUSR2) };
+        });
+        assert!(
+            rpc.response(1, false).is_ok(),
+            "the interrupted read went on"
+        );
+        interrupt.join().unwrap();
+    }
+
+    /// a request whose line is `size` bytes, newline included
+    fn sized(size: usize) -> Value {
+        let line = |fill: usize| {
+            let payload = json!({"hook_event_name": "PermissionRequest", "tool_input": {"command": "x".repeat(fill)}});
+            encoded_len(&whole_frame(params(payload)).unwrap_or(json!({}))).max(1)
+        };
+        let fill = size - (line(10) - 10);
+        let payload = json!({"hook_event_name": "PermissionRequest", "tool_input": {"command": "x".repeat(fill)}});
+        params(payload)
+    }
+
+    #[test]
+    fn a_permission_request_goes_whole_or_not_at_all() {
+        let frame = whole_frame(sized(LINE_LIMIT)).unwrap();
+        assert_eq!(encoded_len(&frame), LINE_LIMIT);
+        assert_eq!(
+            frame["params"]["args"],
+            json!(["claude", "PermissionRequest", "--whole"])
+        );
+        assert_eq!(frame["params"]["payload"], sized(LINE_LIMIT)["payload"]);
+        assert!(
+            whole_frame(sized(LINE_LIMIT + 1)).is_none(),
+            "one byte over"
+        );
+        let items: Vec<Value> = (0..65).map(|i| json!(i)).collect();
+        let wide = whole_frame(params(json!({"tool_input": {"edits": items}}))).unwrap();
+        assert_eq!(
+            wide["params"]["payload"]["tool_input"]["edits"]
+                .as_array()
+                .unwrap()
+                .len(),
+            65
+        );
+        let mut deep = params(json!({"tool_input": {}}));
+        deep["procs"] = json!([{"pid": 1, "ppid": 0, "start": null, "args": "y".repeat(LINE_LIMIT), "comm": "z"}]);
+        assert!(
+            whole_frame(deep).is_none(),
+            "the frame, not only the payload, is measured"
+        );
+        let mut big = params(json!({"tool_input": {}}));
+        big["env"] = json!({"HOME": "h".repeat(LINE_LIMIT)});
+        assert!(whole_frame(big).is_none());
+        let shrunk = hook_frame(sized(LINE_LIMIT + 1));
+        assert!(
+            shrunk["params"]["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a != "--whole"),
+            "other events still shrink"
+        );
+    }
+
+    #[test]
+    fn the_event_is_read_as_the_renderer_reads_it() {
+        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            event_of(
+                &args(&["claude"]),
+                &json!({"hook_event_name": " PermissionRequest "})
+            ),
+            "permissionrequest"
+        );
+        assert_eq!(
+            event_of(
+                &args(&["claude", "--no-inject", "PermissionRequest"]),
+                &json!({})
+            ),
+            "permissionrequest"
+        );
+        assert_eq!(
+            event_of(
+                &args(&["claude", "Stop"]),
+                &json!({"hookEventName": "SessionStart"})
+            ),
+            "sessionstart"
+        );
+    }
 
     #[test]
     fn connect_budget_and_cutoff_share_one_clock_reading() {
@@ -1016,7 +1327,7 @@ mod tests {
         writeln!(broker, "{reply}").unwrap();
         drop(broker);
 
-        assert_eq!(rpc.response(2).unwrap()["stdout"], "started");
+        assert_eq!(rpc.response(2, false).unwrap()["stdout"], "started");
     }
 
     #[test]

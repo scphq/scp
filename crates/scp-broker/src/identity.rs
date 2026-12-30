@@ -77,13 +77,16 @@ impl Core {
                 "only a local agent endpoint can be renamed",
             ));
         }
-        self.rename_row(
-            &target,
-            params.get("handle").unwrap_or(&Value::Null),
-            human,
-            params.get("take_over") == Some(&Value::Bool(true)),
-        )
-        .await?;
+        let renamed = self
+            .rename_row(
+                &target,
+                params.get("handle").unwrap_or(&Value::Null),
+                human,
+                params.get("take_over") == Some(&Value::Bool(true)),
+            )
+            .await;
+        self.state.settle(renamed.is_ok());
+        renamed?;
         let id = text(&target, "id").ok_or_else(RpcError::internal)?;
         if let Some(was) = text(&target, "handle") {
             self.bridge_renamed(id, was);
@@ -412,9 +415,13 @@ impl Core {
             .await?;
         Ok(())
     }
+    /// an outermost call, which settles the retirements it queued by its own outcome: never run it inside another directory
+    /// transaction, whose takeovers go through `take_over_in_tx` and settle with it
     pub async fn take_over(&self, row: &Row, held: &Row, by: &str) -> Result<String, RpcError> {
         let tx = self.obj_directory();
-        tx.run(self.take_over_in_tx(row, held, by)).await
+        let taken = tx.run(self.take_over_in_tx(row, held, by)).await;
+        self.state.settle(taken.is_ok());
+        taken
     }
 
     async fn take_over_in_tx(&self, row: &Row, held: &Row, by: &str) -> Result<String, RpcError> {
@@ -428,6 +435,7 @@ impl Core {
         }
         Box::pin(self.obj_before_binding(retired)).await?;
         Box::pin(self.obj_before_binding(id)).await?;
+        self.state.retire(&[id, retired], "takeover");
         if text(row, "parent_ep").is_none() && text(row, "parent_addr").is_none() {
             let parent = match text(held, "parent_ep") {
                 Some(parent) => self.by_id(parent).await?,
@@ -1109,7 +1117,9 @@ impl Core {
             if params.get("dry_run") != Some(&Value::Bool(true))
                 && (!live || params.get("live") == Some(&Value::Bool(true)))
             {
-                if let Err(error) = self.retake(&row, &held, true).await {
+                let retaken = self.retake(&row, &held, true).await;
+                self.state.settle(retaken.is_ok());
+                if let Err(error) = retaken {
                     if crate::objectives::code_of(&error) == ErrorCode::Unavailable {
                         return Err(error);
                     }

@@ -20,6 +20,7 @@ pub mod paths;
 pub mod peek;
 pub mod policy;
 pub mod procs;
+pub mod prompts;
 pub mod proto;
 pub mod render;
 mod reports;
