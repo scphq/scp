@@ -2,7 +2,9 @@
  * A reference model of SPEC 7.14 decisions, derived from the spec text alone, and a seeded generator of command
  * sequences over three agents and the human (two connections of one endpoint). The generator leaves out what the
  * spec does not settle: an empty required text, a missing member, whitespace other than space, tab, CR and LF, the
- * cleaning of a choice's note, and a reply without a choice from an agent that cannot name the decision.
+ * cleaning of a choice's note, a reply without a choice from an agent that cannot name the decision, a credential
+ * that only cleaning joins, an explicit `data_class: "public"`, and the order of two faults in one send, so each faulty
+ * send carries one.
  */
 
 export const AGENTS = ["a", "b", "c"] as const;
