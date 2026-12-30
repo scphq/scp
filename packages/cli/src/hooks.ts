@@ -55,7 +55,7 @@ import {
   type PsCommTable,
   readPsTable,
   initialClaim,
-  lookupClaim,
+  resolveCodeClaim,
   sessionKey,
   joinsOnly,
   unclaimedSpare,
@@ -708,9 +708,8 @@ function hookArgs(args: string[]): string[] {
 }
 
 function hookClaim(claim: ReturnType<typeof initialClaim>, options: HookOptions) {
-  const budget = (options.remaining?.() ?? HOOK_DEADLINE_MS) - INJECT_MIN_MS
   const connect = () => options.connect(false, { budgetMs: 0, env: options.env })
-  return lookupClaim(claim, claim.harness_session ? undefined : connect, budget)
+  return resolveCodeClaim(claim, claim.harness_session ? undefined : connect, options.remaining?.() ?? HOOK_DEADLINE_MS).catch(() => undefined)
 }
 
 /** Posts activity and offers context on one transient connection. Only printed replies are confirmed. */
@@ -732,8 +731,9 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   } catch {
     payload = {}
   }
-  if (harnessArg === "agy") recordAgyConversation(payload, options.env, options.allowWrite)
-  if (harnessArg === "kimi") recordKimiSession(payload, options.env, options.allowWrite)
+  const recordSession = harnessArg === "agy" ? recordAgyConversation : harnessArg === "kimi" ? recordKimiSession : undefined
+  const deferRecord = recordSession && options.env.SCP_TRANSPORT !== "cloud" && codeHandles(options.env)
+  if (!deferRecord) recordSession?.(payload, options.env, options.allowWrite)
   if (Number.isFinite(wakeS) && wakeS > 0) return wakeHook(harnessArg, payload, wakeS, options)
   const event = mapHookPayload(payload, eventArg)
   if (!event || options.env.SCP_TRANSPORT === "cloud") return
@@ -764,7 +764,7 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   }
   const harnessArgs = () => (options.psTable ?? psTable)()?.get(pid)?.args
   if (hookFormat(harness, harness) === "claude-code" && unclaimedSpare(options.env, harnessArgs)) return
-  const codes = codeHandles(options.env)
+  const codes = deferRecord ?? codeHandles(options.env)
   const identify = (as: string | undefined) =>
     initialClaim({
       codes,
@@ -802,16 +802,14 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   const counts = stop || (format === "opencode" && event.kind === "prompt")
   if (sub && !SUBAGENT_HARNESSES.has(format)) return
   const client = await options.connect(event.kind === "session_start", { ...hookRetry(options), env: options.env })
-  if (claim.handle === undefined) claim = await hookClaim(claim, options)
-  if (sub) {
-    try {
-      return await subagentHook(client, claim, format, sub, event, takes, options)
-    } finally {
-      client.close()
-    }
-  }
-  const inject = takes && !event.agent && (stop || injectsAt(format, event.kind)) && (options.remaining?.() ?? Number.POSITIVE_INFINITY) >= INJECT_MIN_MS
   try {
+    if (claim.handle === undefined) {
+      const resolved = await hookClaim(claim, options)
+      if (!resolved) return
+      claim = resolved
+    }
+    if (sub) return await subagentHook(client, claim, format, sub, event, takes, options)
+    const inject = takes && !event.agent && (stop || injectsAt(format, event.kind)) && (options.remaining?.() ?? Number.POSITIVE_INFINITY) >= INJECT_MIN_MS
     const binding = client.hello({ transient: true, claim })
     // A strict older broker may need a second hello before it can accept events.
     if (claim.process_key !== undefined && !(await binding.catch(() => undefined))) return
@@ -860,6 +858,7 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
     const offer = () => client.request<Injected>("inject", params)
     const injected = !inject ? undefined : format === "kimi" && prompted ? prompted.then(offer, offer) : offer()
     const [result, hello] = await Promise.allSettled([injected, ...posted])
+    if (deferRecord && hello?.status === "fulfilled" && (hello.value as HelloResult).endpoint) recordSession(payload, options.env, options.allowWrite)
     const ended = async () => {
       if (stop && hello?.status === "fulfilled") await queueWake(client, claim, format, (hello.value as HelloResult).endpoint, options.env)
     }
@@ -988,7 +987,11 @@ async function wakeHook(harnessArg: string | undefined, payload: Json, waitS: nu
   }
   const client = await options.connect(false, { ...hookRetry(options), env: options.env })
   try {
-    if (claim.handle === undefined) claim = await hookClaim(claim, options)
+    if (claim.handle === undefined) {
+      const resolved = await hookClaim(claim, options)
+      if (!resolved) return
+      claim = resolved
+    }
     const hello = await client.hello({ transient: true, claim }).catch((error: unknown) => {
       if ("join_only" in claim && error instanceof RelayError && error.code === "not_found") return undefined
       throw error

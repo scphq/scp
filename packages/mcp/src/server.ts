@@ -322,9 +322,12 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
     if (bound?.handle !== undefined) return bound
     if (name) return { ...claim, handle: name }
     settling ??= options.lookupClaim(claim)
-    bound = await settling
-    settling = undefined
-    return bound
+    try {
+      bound = await settling
+      return bound
+    } finally {
+      settling = undefined
+    }
   }
 
   /**

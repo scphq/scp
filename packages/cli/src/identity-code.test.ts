@@ -1,15 +1,15 @@
 import { afterEach, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { join } from "node:path"
 import { PassThrough, Readable } from "node:stream"
-import { type Hello, RelayClient, socketPath, writeSessionMarker } from "@scp-dev/broker"
+import { CONNECT_BUDGET_MS, type Hello, RelayClient, socketPath, writeSessionMarker } from "@scp-dev/broker"
 import { runRelayMcp } from "@scp-dev/mcp"
 import { backgroundHandle, backgroundLine, namePrompt } from "./claude"
 import { readState, startOutcome } from "./claude-bg"
 import { waitingLine } from "./codex"
-import { NO_INJECT, runHook, WAKE } from "./hooks"
-import { type IdentityInput, relayIdentity, writeMuseLaunch } from "./identity"
+import { HOOK_DEADLINE_MS, NO_INJECT, runHook, WAKE } from "./hooks"
+import { codeLookup, type IdentityInput, initialClaim, relayIdentity, writeMuseLaunch } from "./identity"
 import { shimClaims } from "./mcp"
 import { setSetupConfig } from "./relay"
 import { spawnName } from "./remote-spawn"
@@ -37,14 +37,18 @@ function identity(env: Record<string, string>, harness = "claude-code"): Identit
   return { env, harness, fallbackHarness: "hook", cwd, harnessPid: () => 123, startOf: () => "fixture", psTable: () => new Map() }
 }
 
-type Reply = "found" | "empty" | "refused" | "wrong" | "timeout" | "reconnect"
+type Reply = "found" | "empty" | "refused" | "wrong" | "mismatch" | "closed" | "malformed" | "address" | "invalid" | "unknown" | "other" | "reconnect" | number
 type Frame = { connection: number; method: string; params: Hello & { from?: string } }
 
-async function stub(dir: string, reply: Reply = "found", address = "local/claude-3fa9c2", parent: string | null = null) {
+async function stub(dir: string, reply: Reply | Reply[] = "found", address = "local/claude-3fa9c2", parent: string | null = null) {
   const frames: Frame[] = []
+  const rows = new Set(["kept"])
+  let claimDelay = 0
+  let observations = 0
   let connections = 0
   const path = socketPath(dir)
   const server = createServer((socket) => {
+    socket.on("error", () => {})
     const connection = ++connections
     let bytes = ""
     socket.on("data", (chunk) => {
@@ -53,15 +57,29 @@ async function stub(dir: string, reply: Reply = "found", address = "local/claude
         const { method, params, id } = JSON.parse(bytes.slice(0, end))
         bytes = bytes.slice(end + 1)
         frames.push({ connection, method, params })
-        if (params.observe && reply === "timeout") continue
-        const endpoint = params.observe
-          ? reply === "empty"
+        const observe = params.observe && params.self
+        const answer = observe && Array.isArray(reply) ? reply[observations++] : reply
+        if (params.claim) rows.add(params.claim.handle)
+        if (observe && answer === "closed") return socket.end()
+        if (observe && answer === "invalid") return socket.end("not json\n")
+        const endpoint = observe
+          ? answer === "empty"
             ? null
-            : { address: "team/desk/kept", harness: reply === "wrong" ? "muse" : "claude-code" }
-          : { address, parent, harness: params.claim?.harness }
+            : { address: "team/desk/kept", harness: answer === "wrong" ? "muse" : "claude-code" }
+          : { address, parent, harness: params.claim?.harness, title: null }
         const result = method === "inject" ? { offered: [] } : method === "whoami" ? { address, labels: {} } : { endpoint, capabilities: [] }
-        const response = params.observe && reply === "refused" ? { error: { code: -32602, message: "unsupported" } } : { result }
-        socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...response })}\n`)
+        const send = (body: object) => socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...body })}\n`)
+        const delay = params.claim ? claimDelay : observe && typeof answer === "number" ? answer : 0
+        if (delay) {
+          const timer = setTimeout(() => send({ result }), delay)
+          socket.on("close", () => clearTimeout(timer))
+        } else if (observe && answer === "malformed") send({ result: { capabilities: [] } })
+        else if (observe && answer === "address") send({ result: { endpoint: { ...endpoint, address: ["local", "/", "kept"] }, capabilities: [] } })
+        else if (observe && answer === "mismatch") send({ result: { endpoint: { ...endpoint, harness_session: "other" }, capabilities: [] } })
+        else if (observe && answer === "refused") send({ error: { code: -32602, message: "unsupported", data: { code: "invalid_params" } } })
+        else if (observe && (answer === "unknown" || answer === "other"))
+          send({ error: { code: -32601, message: answer === "unknown" ? "no method hello" : "no method list", data: { code: "method_not_found" } } })
+        else send({ result })
         if (reply === "reconnect" && method === "status") socket.end()
       }
     })
@@ -69,7 +87,14 @@ async function stub(dir: string, reply: Reply = "found", address = "local/claude
   await new Promise<void>((ready, fail) => server.once("error", fail).listen(path, ready))
   cleanups.push(() => server.close())
   const connect = () => RelayClient.connect(path)
-  return { frames, connect }
+  return {
+    frames,
+    connect,
+    rows,
+    delayClaim: (ms: number) => {
+      claimDelay = ms
+    },
+  }
 }
 
 async function start(input: IdentityInput, reply?: Reply, meta?: object) {
@@ -92,7 +117,7 @@ async function start(input: IdentityInput, reply?: Reply, meta?: object) {
 }
 
 async function hook(env: Record<string, string>, payload: object, address?: string, parent?: string, harness = "claude") {
-  const { frames, connect } = await stub(env.SCP_DIR!, "found", address, parent)
+  const { frames, connect } = await stub(env.SCP_DIR!, harness === "claude" ? "found" : "empty", address, parent)
   await runHook([harness, NO_INJECT], { ...identity(env), env, stdin: Readable.from([JSON.stringify(payload)]), connect })
   return frames
 }
@@ -122,13 +147,92 @@ for (const mode of [undefined, "folder", "code"] as const) {
   }
 }
 
-for (const reply of ["empty", "wrong", "refused", "timeout"] as const) {
-  test(`an observation that is ${reply} still makes a derived claim`, async () => {
-    const frames = await start(identity(home("code")), reply)
-    expect(methods(frames)).toEqual(["hello", "hello", "status"])
-    expect(claim(frames)).toMatchObject({ handle: expect.stringMatching(code), derived: true })
-  })
+test("only an empty observation or an unknown hello permits a new handle", async () => {
+  const env = home("code")
+  const resolve = codeLookup(env.SCP_DIR)
+  const initial = initialClaim({ ...identity(env), codes: true, harnessSession: "mine" })
+  await expect(resolve(initial)).rejects.toThrow()
+  const failures = ["wrong", "mismatch", "closed", "invalid", "malformed", "address", "refused", "other"] as const
+  await stub(env.SCP_DIR, [...failures, "empty", "unknown"])
+  for (const _ of failures) await expect(resolve(initial)).rejects.toThrow()
+  for (let i = 0; i < 2; i++) expect(await resolve(initial)).toMatchObject({ handle: expect.stringMatching(code), derived: true })
+})
+
+function expectKept({ frames, rows }: Awaited<ReturnType<typeof stub>>) {
+  expect(frames.flatMap((f) => (f.params.claim ? [f.params.claim.handle] : []))).toEqual(["kept"])
+  expect([...rows]).toEqual(["kept"])
 }
+
+async function command(env: Record<string, string>, script: string) {
+  const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
+    cwd: import.meta.dir,
+    env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+  const [exit, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
+  return { exit, stdout, stderr }
+}
+
+async function mcpRetry(failure: Reply, delay: number) {
+  const env = home("code")
+  const broker = await stub(env.SCP_DIR, [failure, delay], "local/kept")
+  const input = new PassThrough()
+  const bindings: (string | undefined)[] = []
+  const errors: string[] = []
+  const server = runRelayMcp({
+    ...shimClaims(identity(env), env.SCP_DIR),
+    connect: broker.connect,
+    input,
+    heartbeatMs: 50,
+    output: () => {},
+    bound: (claim) => bindings.push(claim.handle),
+    log: (line) => errors.push(line),
+  })
+  try {
+    const end = Date.now() + (typeof failure === "number" ? CONNECT_BUDGET_MS : 0) + 3000
+    while (!bindings.length && Date.now() < end) await Bun.sleep(10)
+    expect(errors).toHaveLength(1)
+    if (typeof failure === "number") expect(errors[0]).toContain("did not answer in time")
+    expect(bindings).toEqual(["kept"])
+    expect(broker.frames.filter((f) => f.params.observe)).toHaveLength(2)
+    expectKept(broker)
+  } finally {
+    input.end()
+    await server
+  }
+}
+
+async function joinRetry(failure: Reply, delay: number) {
+  const env = { ...home("code"), SCP_HARNESS: "codex" }
+  writeFileSync(join(env.PATH, "ps"), `#!/bin/sh\necho "${process.pid} 1 Wed Jan 1 00:00:00 2025 claude"\n`, { mode: 0o700 })
+  const broker = await stub(env.SCP_DIR, [failure, delay], "local/kept")
+  const run = () => command(env, 'import { joinCommand } from "./join"; await joinCommand({ harness: "claude" }, [], process.cwd(), console.log)')
+  const first = await run()
+  expect(first.exit).not.toBe(0)
+  if (typeof failure === "number") expect(first.stderr).toContain("did not answer in time")
+  expect(claim(broker.frames)).toBeUndefined()
+  const next = await run()
+  expect([next.exit, next.stderr]).toEqual([0, ""])
+  expect(next.stdout).toContain("joined as local/kept")
+  expect(broker.frames.filter((f) => f.params.observe)).toHaveLength(2)
+  expectKept(broker)
+}
+
+test("MCP and join retry a closed observation and wait for a 300 ms reply", async () => {
+  await Promise.all([mcpRetry("closed", 300), joinRetry("closed", 300)])
+})
+
+test(
+  "MCP and join retry after the claim connection budget expires",
+  async () => {
+    const began = Date.now()
+    await Promise.all([mcpRetry(CONNECT_BUDGET_MS + 1000, 0), joinRetry(CONNECT_BUDGET_MS + 1000, 0)])
+    expect(Date.now() - began).toBeGreaterThanOrEqual(CONNECT_BUDGET_MS - 10)
+  },
+  CONNECT_BUDGET_MS + 5000,
+)
 
 test("a reconnect without a token reuses the settled claim", async () => {
   const env = home("code")
@@ -155,12 +259,83 @@ test("a reconnect without a token reuses the settled claim", async () => {
   }
 })
 
-test("a hook keeps time to claim when its deadline is close", async () => {
+for (const delay of [300, 1000]) {
+  test(`a hook retries a failed observation and keeps the handle and nudge after ${delay} ms`, async () => {
+    const env = home("code")
+    const broker = await stub(env.SCP_DIR, ["refused", delay], "local/kept")
+    const run = () => runHook(["claude", "SessionStart", NO_INJECT], { ...identity(env), env, stdin: Readable.from(["{}"]), connect: broker.connect })
+    expect(await run()).toBeUndefined()
+    expect(claim(broker.frames)).toBeUndefined()
+    expect(await run()).toContain("relay_set_title")
+    expectKept(broker)
+  })
+}
+
+function hookProcess(env: Record<string, string>) {
+  return command(
+    env,
+    'import { relayHookCommand } from "./hooks"; process.exitCode = await relayHookCommand(["claude", "SessionStart", "--no-inject"], () => { throw Error() })',
+  )
+}
+
+test("a slow claim shares the hook deadline with the observation", async () => {
+  const env = { ...home("code"), CLAUDE_PID: "123", SCP_HOOK_DEADLINE_MS: "1500" }
+  const broker = await stub(env.SCP_DIR, ["refused", 700], "local/kept")
+  expect(await hookProcess(env)).toEqual({ exit: 0, stdout: "", stderr: "" })
+  expect(claim(broker.frames)).toBeUndefined()
+  broker.delayClaim(1300)
+  const began = Date.now()
+  expect(await hookProcess(env)).toEqual({ exit: 0, stdout: "", stderr: "" })
+  expect(Date.now() - began).toBeLessThan(1950)
+  expectKept(broker)
+})
+
+test(
+  "a hook uses its remaining time, exits silently at its deadline and observes again next time",
+  async () => {
+    const env = { ...home("code"), CLAUDE_PID: "123" }
+    const broker = await stub(env.SCP_DIR, [400, HOOK_DEADLINE_MS + 1000, "found"], "local/kept")
+    const reply = await runHook(["claude", "SessionStart", NO_INJECT], {
+      ...identity(env),
+      env,
+      stdin: Readable.from(["{}"]),
+      connect: broker.connect,
+      remaining: () => 100,
+    })
+    expect(reply).toBeUndefined()
+    expect(methods(broker.frames)).toEqual(["hello"])
+    const run = () => hookProcess(env)
+    const began = Date.now()
+    expect(await run()).toEqual({ exit: 0, stdout: "", stderr: "" })
+    const elapsed = Date.now() - began
+    expect(elapsed).toBeGreaterThanOrEqual(HOOK_DEADLINE_MS - 50)
+    expect(elapsed).toBeLessThan(HOOK_DEADLINE_MS + 500)
+    expect(claim(broker.frames)).toBeUndefined()
+    const next = await run()
+    expect(next.exit).toBe(0)
+    expect(next.stdout).toContain("relay_set_title")
+    expect(broker.frames.filter((f) => f.params.self)).toHaveLength(3)
+    expectKept(broker)
+  },
+  HOOK_DEADLINE_MS + 3000,
+)
+
+test("a failed hook observation leaves no resume marker", async () => {
   const env = home("code")
-  const { frames, connect } = await stub(env.SCP_DIR, "timeout")
-  await runHook(["claude", "SessionStart", NO_INJECT], { ...identity(env), env, stdin: Readable.from(["{}"]), connect, remaining: () => 100 })
-  expect(methods(frames)).toEqual(["hello", "event", "status"])
-  expect(claim(frames)?.handle).toMatch(code)
+  const marker = join(env.SCP_DIR, "session")
+  const broker = await stub(env.SCP_DIR, ["refused", "empty"])
+  const run = () =>
+    runHook(["kimi", "SessionStart", NO_INJECT], {
+      ...identity(env),
+      env: { ...env, SCP_KIMI_SESSION_FILE: marker },
+      stdin: Readable.from(['{"session_id":"fixture"}']),
+      connect: broker.connect,
+    })
+  await run()
+  expect(existsSync(marker)).toBeFalse()
+  expect(claim(broker.frames)).toBeUndefined()
+  await run()
+  expect(existsSync(marker)).toBeTrue()
 })
 
 test("a wake hook observes before claiming without a session id", async () => {

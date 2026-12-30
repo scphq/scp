@@ -7,8 +7,8 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:pa
 import { connectWithin } from "./common"
 import { codeHandles } from "./relay"
 import type { Claim } from "@scp-dev/core"
-import { connectBroker, privateDir, readOwnedFile, relayDir, type RelayClient, shortHostname } from "@scp-dev/broker"
-import { drawHandle, GENERIC_HARNESSES, LIMITS, validHandle, validHarness } from "@scp-dev/core"
+import { CONNECT_BUDGET_MS, connectBroker, privateDir, readOwnedFile, relayDir, type RelayClient, shortHostname } from "@scp-dev/broker"
+import { drawHandle, GENERIC_HARNESSES, LIMITS, RelayError, validHandle, validHarness } from "@scp-dev/core"
 
 /**
  * The fleet-agent convention the MCP shim and the hooks share: a harness session's shim and hooks
@@ -893,28 +893,44 @@ export function relayIdentity(input: IdentityInput) {
   return { ...claim, handle: claim.handle ?? drawHandle(claim.harness) }
 }
 
-const LOOKUP_MS = 200
+type Observation = { kind: "found"; handle: string } | { kind: "none" } | { kind: "unanswered"; error: unknown }
 
-/** A hook may already hold this session under a different name. Only an unnamed code claim needs a handle. */
-export async function lookupClaim<T extends Claim>(claim: T, connect?: () => Promise<RelayClient>, budget = LOOKUP_MS): Promise<T> {
+/** A hook may already hold this session under a different name. */
+export async function lookupClaim(claim: Claim, connect: () => Promise<RelayClient>, budget: number): Promise<Observation> {
   const { process, harness, harness_session } = claim
-  if (claim.handle !== undefined || !claim.derived || !harness) return claim
-  if (connect && process && !claim.grant && !claim.ticket) {
-    try {
-      const endpoint = await connectWithin(Math.min(LOOKUP_MS, budget), connect, async (observer) => {
-        const hello = await observer.hello({ observe: true, self: [process], ...(harness_session ? { harness_session } : {}) })
-        observer.close()
-        return hello.endpoint
-      })
-      if (endpoint?.harness === harness) {
-        const handle = endpoint.address.slice(endpoint.address.lastIndexOf("/") + 1)
-        if (validHandle(handle)) return { ...claim, handle }
-      }
-    } catch {}
+  try {
+    if (!process) throw new Error("the claim has no process to observe")
+    const hello = await connectWithin(budget, connect, async (observer) => {
+      const result = await observer.hello({ observe: true, self: [process], ...(harness_session ? { harness_session } : {}) })
+      observer.close()
+      return result
+    })
+    const { endpoint } = hello
+    if (!Array.isArray(hello.capabilities)) throw new Error("invalid observation reply")
+    if (endpoint === null) return { kind: "none" }
+    if (!endpoint || typeof endpoint.address !== "string") throw new Error("invalid observed endpoint")
+    if (endpoint.harness !== harness || ("harness_session" in endpoint && endpoint.harness_session != null && endpoint.harness_session !== harness_session))
+      throw new Error("the observed endpoint does not match the claim")
+    const slash = endpoint.address.lastIndexOf("/")
+    const handle = endpoint.address.slice(slash + 1)
+    if (slash < 1 || !validHandle(handle)) throw new Error("invalid observed address")
+    return { kind: "found", handle }
+  } catch (error) {
+    if (error instanceof RelayError && error.code === "method_not_found" && error.message === "no method hello") return { kind: "none" }
+    return { kind: "unanswered", error }
   }
-  return { ...claim, handle: drawHandle(harness) }
+}
+
+export async function resolveCodeClaim<T extends Claim>(claim: T, connect: (() => Promise<RelayClient>) | undefined, budget: number): Promise<T> {
+  if (claim.handle !== undefined || !claim.derived || !claim.harness) return claim
+  if (connect && !claim.grant && !claim.ticket) {
+    const answer = await lookupClaim(claim, connect, budget)
+    if (answer.kind === "unanswered") throw answer.error
+    if (answer.kind === "found") return { ...claim, handle: answer.handle }
+  }
+  return { ...claim, handle: drawHandle(claim.harness) }
 }
 
 export function codeLookup(dir: string) {
-  return (claim: Claim) => lookupClaim(claim, () => connectBroker(dir, undefined, 0))
+  return (claim: Claim) => resolveCodeClaim(claim, () => connectBroker(dir, undefined, 0), CONNECT_BUDGET_MS)
 }
