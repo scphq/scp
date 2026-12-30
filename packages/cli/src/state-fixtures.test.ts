@@ -27,7 +27,7 @@ import { codexLockPath, codexOwner, codexThread } from "./codex-queue"
 import { parseHoldRef, refProblem } from "./hold"
 import { claudeVersion, claudeVersionFile, stopContinues } from "./hooks"
 import { readMuseLaunch, readShimBinding, writeMuseLaunch, writeShimBinding } from "./identity"
-import { activeRelay, joinMode, readCredentials, relayCredential, saveCredential, setJoinMode } from "./relay"
+import { activeRelay, codeHandles, joinMode, readCredentials, relayCredential, saveCredential, setJoinMode } from "./relay"
 import { cloudFilePath, cloudMain, readCloudFile } from "./remote"
 import { readRunners, runnersPath } from "./remote-spawn"
 import { membership } from "./session"
@@ -663,6 +663,7 @@ describe("config", () => {
     for (const f of good("config")) {
       const env = place(f.text)
       const want = expected[f.name]!
+      expect(codeHandles(env)).toBe(f.name === "full.json")
       expect(joinMode(env)).toBe(want.join as "auto" | "manual")
       expect(bgConfig(env)).toEqual(want.bg as ReturnType<typeof bgConfig>)
       expect(historicAfterS(env)).toBe(want.historic)
@@ -674,6 +675,7 @@ describe("config", () => {
   test("a file that is not an object leaves the defaults, and the relay selection refuses it", () => {
     for (const f of bad("config")) {
       const env = place(f.text)
+      expect(codeHandles(env)).toBe(false)
       expect(joinMode(env)).toBe("auto")
       expect(bgConfig(env)).toEqual(defaults as ReturnType<typeof bgConfig>)
       expect(() => activeRelay(env)).toThrow()

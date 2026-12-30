@@ -4,7 +4,8 @@ use super::codex_hooks;
 use super::codex_trust::{self, Mode};
 use super::cowork::cowork_setup;
 use super::desktop::{claude_desktop_setup, parse_claude_desktop_args};
-use super::files::{exists, fs_error, make_temp_dir, read_json, read_text, rewritable_text};
+use super::files::{fs_error, make_temp_dir, read_json, read_text};
+use super::handles::{apply_settings, policy_dir};
 use super::harness::{
     SETUP_HARNESSES, VERIFY_TIMEOUT, agy_rules, agy_settings_file, detect_harnesses, detect_t3,
     manifest_file, read_manifest, run_command, run_command_with_timeout, setup_mount, setup_skip,
@@ -17,9 +18,7 @@ use super::plan::{
     plan_unmount, plugin_dir,
 };
 use super::verify::{agy_allow, cache_claude_version, verify_mount, verify_muse_plugin};
-use crate::account::relay::{config_file, read_object, write_private_json};
 use crate::args::{Opt, Options, parse_flags};
-use crate::fleet::json::Json;
 use crate::launch::launcher;
 use crate::spawn::argv::{executable, native_asked, native_mode, native_swarm, which_on_path};
 use crate::term::{err, out as print};
@@ -49,6 +48,8 @@ pub struct SetupOptions {
     pub bin: Option<String>,
     pub harness: Option<String>,
     pub join: Option<String>,
+    pub handles: Option<String>,
+    pub policy_dir: Option<String>,
 }
 
 pub fn io(message: impl Into<String>) -> Fail {
@@ -88,6 +89,7 @@ fn parse_setup_args(args: &[String]) -> Result<Option<SetupOptions>, Fail> {
         ("engine", true),
         ("harness", true),
         ("join", true),
+        ("handles", true),
     ]);
     let parsed = parse_flags(args, &options).map_err(usage)?;
     if parsed.on("help") {
@@ -100,6 +102,10 @@ fn parse_setup_args(args: &[String]) -> Result<Option<SetupOptions>, Fail> {
     let join = parsed.text("join");
     if join.is_some_and(|j| j != "auto" && j != "manual") {
         return Err(usage("--join takes auto or manual"));
+    }
+    let handles = parsed.text("handles");
+    if handles.is_some_and(|h| h != "code" && h != "folder") {
+        return Err(usage("--handles takes code or folder"));
     }
     if parsed.on("hooks") && parsed.on("no-hooks") {
         return Err(usage(
@@ -117,6 +123,8 @@ fn parse_setup_args(args: &[String]) -> Result<Option<SetupOptions>, Fail> {
         bin: parsed.text("bin").map(str::to_owned),
         harness: parsed.text("harness").map(str::to_owned),
         join: join.map(str::to_owned),
+        handles: handles.map(str::to_owned),
+        policy_dir: None,
     }))
 }
 
@@ -151,17 +159,6 @@ fn native_hook(env: &Env) -> Option<String> {
         Some(HOOK_VERSION_MAX_BYTES),
     )?;
     (printed == format!("scp-hook {}\n", crate::VERSION)).then_some(bin)
-}
-
-/// saves how hooked sessions join the relay, the other keys of the config kept
-fn set_join_mode(env: &Env, mode: &str) -> Result<(), Fail> {
-    let path = config_file(env, "config.json")?;
-    if exists(&path) {
-        rewritable_text(&path).map_err(|error| usage(format!("{path}: {error}")))?;
-    }
-    let mut config = read_object(&path)?.unwrap_or(Json::Obj(Vec::new()));
-    config.set("join", Json::str(mode));
-    write_private_json(&path, &config)
 }
 
 pub(super) fn now_s() -> i64 {
@@ -229,6 +226,7 @@ fn relay_setup_with_timeout(
             || options.no_hooks
             || options.block_stop
             || options.join.is_some()
+            || options.handles.is_some()
         {
             return Err(usage("--cowork takes only --bin and optionally --write"));
         }
@@ -253,6 +251,9 @@ fn relay_setup_with_timeout(
     }
     if options.join.is_some() && options.undo {
         return Err(usage("--join sets how sessions join: not with --undo"));
+    }
+    if options.handles.is_some() && options.undo {
+        return Err(usage("--handles sets how sessions are named: not with --undo"));
     }
     let added = read_manifest(&env).map_err(|error| {
         usage(format!(
@@ -308,10 +309,25 @@ fn relay_setup_with_timeout(
     ));
     let mut hooks = !options.no_hooks;
     let mut unresolved = 0_usize;
+    if options.write && !options.undo && !options.from_up {
+        apply_settings(
+            &env,
+            options.join.as_deref(),
+            options.handles.as_deref(),
+            false,
+            options.policy_dir.as_deref(),
+            &out,
+        )?;
+    }
+    if let Some(handles) = &options.handles {
+        let suffix = if options.write {
+            ""
+        } else {
+            ", saved with --write"
+        };
+        out(&format!("handles: {handles}{suffix}"));
+    }
     if let Some(mode) = &options.join {
-        if options.write {
-            set_join_mode(&env, mode)?;
-        }
         let how = if mode == "manual" {
             format!(" (a session stays off the relay until it runs {CLI_NAME} join <name>)")
         } else {
@@ -792,7 +808,10 @@ pub fn setup(call: &Call, words: &[String]) -> Done {
         };
     }
     match parse_setup_args(words)? {
-        Some(options) => relay_setup(&options, env, &safe_cwd()),
+        Some(mut options) => {
+            options.policy_dir = Some(policy_dir());
+            relay_setup(&options, env, &safe_cwd())
+        }
         None => help::show_text(help::SETUP),
     }
 }
@@ -800,6 +819,7 @@ pub fn setup(call: &Call, words: &[String]) -> Done {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet::json::Json;
     use crate::setup::harness::RunResult;
     use crate::support::write_executable;
 
@@ -820,6 +840,73 @@ mod tests {
             ("SCP_NATIVE".into(), "0".into()),
         ]);
         (Root(home.into()), env)
+    }
+
+    #[test]
+    fn setup_handles_dry_run_write_and_rerun() {
+        use std::cell::RefCell;
+        use std::fs;
+
+        let (root, env) = setup_home();
+        write_executable(
+            root.0.join("swarm"),
+            "#!/bin/sh\necho 'swarm mcp swarm hook'\n",
+            0o700,
+        );
+        let config = root.0.join(".config/scp/config.json");
+        let setup = |args: &[&str]| {
+            let args = args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+            let mut options = parse_setup_args(&args)?.unwrap();
+            options.harness = Some("claude".into());
+            options.no_hooks = true;
+            options.engine = Some("ts".into());
+            let lines = RefCell::new(Vec::new());
+            let code = relay_setup_with_output(
+                &options,
+                env.clone(),
+                root.0.to_str().unwrap(),
+                now_s(),
+                &|line| lines.borrow_mut().push(line.to_owned()),
+                &|_| {},
+            )?;
+            assert_eq!(code, 0);
+            Ok::<_, Fail>(lines.into_inner().join("\n"))
+        };
+        assert_eq!(
+            setup(&["--handles", "random"]),
+            Err(usage("--handles takes code or folder"))
+        );
+        assert!(setup(&["--handles", "code", "--undo"]).is_err());
+        let plan = setup(&["--handles", "code"]).unwrap();
+        assert!(plan.contains("handles: code, saved with --write"));
+        assert!(!config.exists());
+        let fresh = setup(&["--join", "auto", "--write"]).unwrap();
+        assert!(fresh.contains("--handles folder --write"));
+        let read = || {
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&config).unwrap()).unwrap()
+        };
+        assert_eq!(read(), serde_json::json!({"join":"auto","handles":"code"}));
+        fs::write(&config, "{").unwrap();
+        assert!(setup(&["--handles", "code", "--write"]).is_err());
+        assert_eq!(fs::read_to_string(&config).unwrap(), "{");
+        fs::write(&config, r#"{"other":{"keep":true}}"#).unwrap();
+        let old = setup(&["--write"]).unwrap();
+        assert!(!old.contains("--handles"));
+        assert_eq!(
+            fs::read_to_string(&config).unwrap(),
+            r#"{"other":{"keep":true}}"#
+        );
+        setup(&["--handles", "folder", "--join", "manual", "--write"]).unwrap();
+        assert_eq!(
+            read(),
+            serde_json::json!({"other":{"keep":true},"join":"manual","handles":"folder"})
+        );
+        for mode in ["code", "folder", "invalid"] {
+            let text = format!(r#"{{"handles":"{mode}"}}"#);
+            fs::write(&config, &text).unwrap();
+            assert_eq!(setup(&["--write"]).unwrap(), old);
+            assert_eq!(fs::read_to_string(&config).unwrap(), text);
+        }
     }
 
     #[test]

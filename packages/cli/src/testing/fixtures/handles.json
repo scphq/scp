@@ -1,0 +1,38 @@
+{
+  "config": [
+    { "text": "{\"handles\":\"code\"}", "mode": "code" },
+    { "text": "{\"join\":\"manual\",\"handles\":\"code\"}", "mode": "code" },
+    { "text": "{\"handles\":\"folder\"}", "mode": "folder" },
+    { "text": "{\"join\":\"auto\"}", "mode": "folder" },
+    { "text": "{\"handles\":\"Code\"}", "mode": "folder" },
+    { "text": "{\"handles\":\"code \"}", "mode": "folder" },
+    { "text": "{\"handles\":\"unknown\"}", "mode": "folder" },
+    { "text": "{\"handles\":true}", "mode": "folder" },
+    { "text": "{\"handles\":42}", "mode": "folder" },
+    { "text": "{\"handles\":null}", "mode": "folder" },
+    { "text": "{\"handles\":[\"code\"]}", "mode": "folder" },
+    { "text": "[{\"handles\":\"code\"}]", "mode": "folder" },
+    { "text": "null", "mode": "folder" },
+    { "text": "{\"handles\":\"code\"", "mode": "folder" },
+    { "text": "", "mode": "folder" }
+  ],
+  "fresh": [
+    { "found": [], "token": false, "mode": "code" },
+    { "found": [], "token": false, "ci": "", "mode": "code" },
+    { "found": [], "token": false, "ci": "0", "mode": "code" },
+    { "found": [], "token": false, "ci": "false", "mode": "code" },
+    { "found": [], "token": false, "ci": "1", "mode": "folder" },
+    { "found": [], "token": false, "ci": "true", "mode": "folder" },
+    { "found": [], "token": false, "ci": "False", "mode": "folder" },
+    { "found": [], "token": false, "ci": " ", "mode": "folder" },
+    { "found": [], "token": true, "mode": "folder" },
+    { "found": [], "token": true, "ci": "0", "mode": "folder" },
+    { "found": ["config.json"], "token": false, "mode": "existing" },
+    { "found": ["relay.db"], "token": true, "ci": "1", "mode": "existing" },
+    { "found": ["setup.json"], "token": false, "mode": "existing" },
+    { "found": ["claude-version"], "token": false, "mode": "existing" },
+    { "found": ["policy.json"], "token": false, "mode": "existing" },
+    { "found": ["wakers.json"], "token": false, "mode": "existing" },
+    { "found": ["runners.json"], "token": false, "mode": "existing" }
+  ]
+}

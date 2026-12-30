@@ -61,6 +61,14 @@ pub fn write_session_marker(dir: &str, session: &str, marker: &SessionMarker) ->
 
 /// how hooked sessions join: manual only when the config says so; auto when unset or unreadable
 pub fn manual_join(env: &Env) -> bool {
+    config_is(env, "join", "manual")
+}
+
+pub fn code_handles(env: &Env) -> bool {
+    config_is(env, "handles", "code")
+}
+
+fn config_is(env: &Env, key: &str, expected: &str) -> bool {
     let nonempty = |key: &str| env.get(key).filter(|v| !v.is_empty());
     let base = match (nonempty("XDG_CONFIG_HOME"), nonempty("HOME")) {
         (Some(config), _) => config.clone(),
@@ -71,14 +79,7 @@ pub fn manual_join(env: &Env) -> bool {
         return false;
     };
     serde_json::from_str::<Value>(&text)
-        .ok()
-        .and_then(|config| {
-            config
-                .get("join")
-                .and_then(Value::as_str)
-                .map(|mode| mode == "manual")
-        })
-        .unwrap_or(false)
+        .is_ok_and(|config| config.get(key).and_then(Value::as_str) == Some(expected))
 }
 
 /// whether a harness session is on the relay now: off it after a leave, or in manual join mode before a join; else the handle it joined
@@ -106,6 +107,39 @@ pub fn membership(env: &Env, session: &str, dir: Option<&str>) -> Membership {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn only_a_readable_owned_config_can_select_code_handles() {
+        let root = std::env::temp_dir().join(format!("scp-mcp-handles-{}", std::process::id()));
+        let path = root.join("scp/config.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let env = Env::from([("XDG_CONFIG_HOME".into(), root.to_str().unwrap().into())]);
+        assert!(!code_handles(&Env::new()));
+        assert!(!code_handles(&env));
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../packages/cli/src/testing/fixtures/handles.json"
+        ))
+        .unwrap();
+        for case in fixture["config"].as_array().unwrap() {
+            fs::write(&path, case["text"].as_str().unwrap()).unwrap();
+            assert_eq!(code_handles(&env), case["mode"] == "code", "{case}");
+        }
+        fs::write(&path, r#"{"handles":"code"}"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        if fs::read(&path).is_err() {
+            assert!(!code_handles(&env));
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(!code_handles(&env));
+        fs::remove_dir(&path).unwrap();
+        let target = root.join("target");
+        fs::write(&target, r#"{"handles":"code"}"#).unwrap();
+        std::os::unix::fs::symlink(target, path).unwrap();
+        assert!(!code_handles(&env));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn markers_and_join_mode() {

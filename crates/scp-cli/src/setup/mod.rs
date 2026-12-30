@@ -6,6 +6,7 @@ pub mod command;
 pub mod cowork;
 pub mod desktop;
 pub mod files;
+pub(crate) mod handles;
 pub mod harness;
 pub mod hook_cmd;
 pub mod hooks_install;

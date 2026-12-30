@@ -50,7 +50,9 @@ import { executable, pathCandidates, whichOnPath } from "./path-lookup"
 import { shimArgv } from "./win-shim"
 import { coworkSetup } from "./cowork"
 import { CLAUDE_DESKTOP_HELP, claudeDesktopSetup, parseClaudeDesktopArgs } from "./mcpb"
-import { type JoinMode, setJoinMode } from "./relay"
+import { policyPath } from "@scp-dev/broker"
+import { applySettings } from "./handles"
+import type { HandleMode, JoinMode } from "./relay"
 
 export { pathCandidates, whichOnPath }
 
@@ -65,7 +67,7 @@ const SERVER = "scp"
 const HOOKED = new Set<SetupHarness>(["claude", "codex", "opencode", "agy", "muse", "kimi"])
 const VERIFY_TIMEOUT_MS = 60_000
 
-export const SETUP_HELP = `${CLI_NAME} setup [--cowork] [--write] [--no-hooks] [--block-stop-on-unread] [--join auto|manual] [--undo] [--bin PATH] [--harness H] [--engine auto|ts|native]
+export const SETUP_HELP = `${CLI_NAME} setup [--cowork] [--write] [--no-hooks] [--block-stop-on-unread] [--join auto|manual] [--handles code|folder] [--undo] [--bin PATH] [--harness H] [--engine auto|ts|native]
   mounts the relay MCP shim in every installed harness (claude, codex, opencode, grok, muse, agy, kimi) at user scope, running
   the ${CLI_NAME} PATH finds (by that path) or --bin, and installs the relay hooks at user scope (Muse's as a plugin). Prints
   the plan; --write applies it (each file backed up next to itself as <file>.bak-<time>, its mode kept), then checks
@@ -80,6 +82,8 @@ export const SETUP_HELP = `${CLI_NAME} setup [--cowork] [--write] [--no-hooks] [
   --no-hooks mounts the MCP shim only.
   --join auto (the default) puts every hooked session on the relay when it starts; --join manual keeps a session off it
   until it runs ${CLI_NAME} join <name> (or calls relay_join); saved in ~/.config/scp/config.json with --write.
+  --handles code gives new sessions short names like claude-3fa9c2. Use --handles folder for names like claude-fern.
+  Save the choice with --write. Existing names stay the same.
   --engine auto uses a matching native hook client when installed; ts forces Node, native requires it.
   SCP_ENGINE sets the default engine; SCP_HOOK_BIN overrides the native binary path.
   Every mount runs the native swarm's mcp directly (no node stays resident) when one matching this CLI is installed or
@@ -125,6 +129,7 @@ export interface SetupOptions {
   harness?: string
   /** how hooked sessions join the relay, saved in the config */
   join?: JoinMode
+  handles?: HandleMode
 }
 
 export interface SetupDeps {
@@ -137,6 +142,7 @@ export interface SetupDeps {
   now?: Date
   which?: (name: string) => string | undefined
   run?: Runner
+  policyDir?: string
   verifyTimeoutMs?: number
   /** where T3 Code is installed (default {@link detectT3}) */
   t3?: () => string | undefined
@@ -1713,6 +1719,15 @@ export function verifyMusePlugin(cli: string, dir: string, run: (argv: string[])
   }
 }
 
+export function setupSettings(
+  env: Env,
+  options: Pick<SetupOptions, "join" | "handles"> & { token?: boolean },
+  out: (line: string) => void,
+  policyDir?: string,
+): void {
+  applySettings(env, options, [manifestFile(env), claudeVersionFile(env)], policyDir, out)
+}
+
 /** `swarm setup`: the plan, and with `write` its application and a check per harness */
 export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   const env = deps.env
@@ -1722,7 +1737,14 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   if (engine === "native" && !native && !options.undo && options.hooks !== false && !options.cowork)
     throw new RelayUsage("Native hook client missing, not executable, or version differs from CLI; install the matching native package or set SCP_HOOK_BIN")
   if (options.cowork) {
-    if (options.undo || options.harness !== undefined || options.hooks !== undefined || options.blockStop || options.join !== undefined)
+    if (
+      options.undo ||
+      options.harness !== undefined ||
+      options.hooks !== undefined ||
+      options.blockStop ||
+      options.join !== undefined ||
+      options.handles !== undefined
+    )
       throw new RelayUsage("--cowork takes only --bin and optionally --write")
     return coworkSetup(options, { env, out: deps.out, version: deps.version ?? "0.0.0", which: deps.which ?? ((name) => whichOnPath(name, env)) })
   }
@@ -1735,6 +1757,7 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   }
   if (options.blockStop && (options.hooks === false || options.undo)) throw new RelayUsage(`${BLOCK_STOP} goes with the hooks: not with --no-hooks or --undo`)
   if (options.join !== undefined && options.undo) throw new RelayUsage("--join sets how sessions join: not with --undo")
+  if (options.handles !== undefined && options.undo) throw new RelayUsage("--handles sets how sessions are named: not with --undo")
   let added: Added[]
   try {
     added = readManifest(env)
@@ -1758,8 +1781,9 @@ export function relaySetup(options: SetupOptions, deps: SetupDeps): number {
   out(`${CLI_NAME} setup${options.undo ? " --undo" : ""}: ${action}`)
   let hooks = options.hooks !== false
   let unresolved = 0
+  if (options.write && !options.undo && !options.fromUp) setupSettings(env, options, out, deps.policyDir)
+  if (options.handles) out(`handles: ${options.handles}${options.write ? "" : ", saved with --write"}`)
   if (options.join !== undefined) {
-    if (options.write) setJoinMode(env, options.join)
     out(
       `join: ${options.join}${options.join === "manual" ? ` (a session stays off the relay until it runs ${CLI_NAME} join <name>)` : " (every hooked session joins when it starts)"}${options.write ? "" : ", saved with --write"}`,
     )
@@ -2013,6 +2037,7 @@ export function parseSetupArgs(args: string[]): SetupOptions | "help" {
     engine: { type: "string" },
     harness: { type: "string" },
     join: { type: "string" },
+    handles: { type: "string" },
     help: { type: "boolean", short: "h" },
   } as const
   let parsed: ReturnType<typeof parseArgs<{ options: typeof options }>>
@@ -2026,16 +2051,18 @@ export function parseSetupArgs(args: string[]): SetupOptions | "help" {
   } catch (error) {
     throw new RelayUsage(message(error))
   }
-  const { help, hooks, "no-hooks": noHooks, "block-stop-on-unread": blockStop, join: joins, engine, ...rest } = parsed.values
+  const { help, hooks, "no-hooks": noHooks, "block-stop-on-unread": blockStop, join: joins, handles, engine, ...rest } = parsed.values
   if (help) return "help"
   if (engine !== undefined && engine !== "auto" && engine !== "ts" && engine !== "native") throw new RelayUsage("--engine takes auto, ts or native")
   if (joins !== undefined && joins !== "auto" && joins !== "manual") throw new RelayUsage("--join takes auto or manual")
+  if (handles !== undefined && handles !== "code" && handles !== "folder") throw new RelayUsage("--handles takes code or folder")
   if (hooks && noHooks) throw new RelayUsage("--hooks and --no-hooks contradict each other; the hooks are installed unless --no-hooks")
   return {
     ...rest,
     ...(engine ? { engine } : {}),
     ...(noHooks ? { hooks: false } : {}),
     ...(blockStop ? { blockStop } : {}),
+    ...(handles !== undefined ? { handles } : {}),
     ...(joins !== undefined ? { join: joins as JoinMode } : {}),
   }
 }
@@ -2055,5 +2082,5 @@ export async function relaySetupCommand(args: string[], cwd: string, out: (line:
     out(SETUP_HELP)
     return 0
   }
-  return (await import("./codex-trust")).setupWithTrust(options, { env: process.env, cwd, out, version })
+  return (await import("./codex-trust")).setupWithTrust(options, { env: process.env, cwd, out, version, policyDir: dirname(policyPath()) })
 }

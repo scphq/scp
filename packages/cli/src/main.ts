@@ -366,9 +366,10 @@ agent sessions:
                                                  In print mode (kimi -p), Kimi drops a denied stop. Messages arrive with the next prompt.
                                                  Kimi stops never wait for running workers. The hook cannot tell the modes apart
                                                  and a wait would hang kimi -p.
-  ${CLI_NAME} setup [--cowork] [--write] [--no-hooks] [--block-stop-on-unread] [--undo] [--bin PATH] [--engine auto|ts|native]
+  ${CLI_NAME} setup [--cowork] [--write] [--no-hooks] [--block-stop-on-unread] [--join auto|manual] [--handles code|folder] [--undo] [--bin PATH] [--engine auto|ts|native]
                                                  mounts the shim and installs the hooks (--no-hooks: the shim only) in every installed
                                                  harness at user scope; prints the plan, --write applies it, --undo removes what it added
+  ${CLI_NAME} setup --handles code|folder --write   gives new sessions short names like claude-3fa9c2 or folder names like claude-fern
   ${CLI_NAME} setup --cowork [--bin PATH]            builds the Cowork plugin zip in SCP state, ready to upload in Claude
   ${CLI_NAME} setup claude-desktop [--out FILE] [--open] [--bin PATH]
                                                  builds scp.mcpb, the Claude desktop chat extension (pull only: relay_inbox), and
