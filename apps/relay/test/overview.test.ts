@@ -164,6 +164,20 @@ test("an untitled agent with a code shows its harness and code, in the table and
     ["Claude 3fa9c2", "Claude 3fa9c2"],
     ["", '<span class="mini">no status yet</span>'],
   ]);
+  const busy = [
+    { ...ep("claude-3fa9c2", "online"), status: { state: "working" as const, note: "on the parser" } },
+    { ...ep("claude-4b8e01", "online"), status: { state: "blocked" as const, note: null } },
+    ep("claude-5c7d92", "online"),
+    ep("claude-6d1f03", "online"),
+  ];
+  const stops = [{ id: 1, kind: "stop", endpoint: "acme/box/claude-5c7d92", ts: "2026-01-01T00:00:00.000Z", summary: "Parser done" }];
+  const told = overviewRegion({ machines: [], endpoints: busy, activity: stops }, null, { devices: 0, tokens: 0, holds: null }, "acme", 0).value;
+  expect([...told.matchAll(/<p class="now-what small" title="([^"]*)">(.*?)<\/p>/g)].map((m) => [m[1], m[2]])).toEqual([
+    ["on the parser", '<span class="role">working</span> on the parser'],
+    ["", '<span class="role">blocked</span>'],
+    ["Parser done", '<span class="mini">tl;dr</span> Parser done'],
+    ["Claude 6d1f03", "Claude 6d1f03"],
+  ]);
   const graphPath = "../src/graph";
   const { graphData }: { graphData(g: unknown): { value: string } } = await import(graphPath);
   const block = graphData({ minutes: 15, machines: [], nodes: coded, edges: [] }).value;

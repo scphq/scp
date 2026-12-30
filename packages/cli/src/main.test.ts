@@ -676,10 +676,10 @@ describe("swarm", () => {
       const folder = await RelayClient.connect(fleet.socket)
       await folder.hello({ claim: { handle: "claude-facade", harness: "claude-code" } })
       const as = ["--as", "codex-075ea1"]
-      await run(...as, "set-status", "working")
+      await run(...as, "set-status", "blocked")
       expect(await run(...as, "whoami")).toMatch(/^title +- \(shown as Codex 075ea1\)$/m)
       expect(JSON.parse(await run(...as, "whoami", "--json"))).toMatchObject({ address: "local/codex-075ea1", title: null })
-      expect(await run(...as, "status")).toMatch(/^you: local\/codex-075ea1 \(agent, \S+\) \S+ Codex 075ea1, status working$/m)
+      expect(await run(...as, "status")).toMatch(/^you: local\/codex-075ea1 \(agent, \S+\) \S+ Codex 075ea1, status blocked$/m)
       for (const list of [["list"], ["list", "--tree"]]) {
         const text = await run(...as, ...list, "--roots")
         expect(cells(text, "local/claude-3fa9c2")).toContain("Claude 3fa9c2")
