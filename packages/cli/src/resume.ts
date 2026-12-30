@@ -10,7 +10,8 @@ import { attribute, attributed, validateUnder, ROOT_HELP } from "./attribute"
 import { RelayUsage, startDaemon } from "./common"
 import { AGY_CONVERSATION, AGY_HOOK_SET } from "./hooks"
 import { kimiHooks } from "./kimi"
-import { relayIdentity } from "./identity"
+import { codeHandles } from "./relay"
+import { codeLookup, initialClaim } from "./identity"
 import { hooksTarget } from "./install"
 import { whichOnPath } from "./setup"
 import { agyNote, messagingAllow } from "./spawn"
@@ -287,8 +288,9 @@ export async function resumeCommand(
   const attribution = await attribute(harness, { ...parsed, resume }, env, cwd, err)
   const launch = attribution ? resumeLaunch(harness, args, attributed(env, attribution)) : parsed
   const runEnv: Env = { ...launch.env, SCP_HARNESS_PID: String(process.pid) }
-  const claim = relayIdentity({ harness, fallbackHarness: harness, cwd, env: runEnv, harnessPid: () => process.pid })
-  if (!validHandle(claim.handle)) throw new RelayUsage(`${JSON.stringify(claim.handle)} is not a valid agent handle`)
+  const codes = codeHandles(runEnv)
+  const claim = initialClaim({ codes, harness, fallbackHarness: harness, cwd, env: runEnv, harnessPid: () => process.pid })
+  if (claim.handle !== undefined && !validHandle(claim.handle)) throw new RelayUsage(`${JSON.stringify(claim.handle)} is not a valid agent handle`)
   const reported = REPORTED[harness]
   const dir = reported ? mkdtempSync(join(privateDir(join(relayDir(runEnv), harness)), "resume-")) : undefined
   const file = dir === undefined ? undefined : join(dir, "conversation")
@@ -350,6 +352,7 @@ export async function resumeCommand(
   const channel = runRelayMcp({
     connect: () => connectBroker(broker, () => startDaemon(broker)),
     claim,
+    ...(codes ? { lookupClaim: codeLookup(broker) } : {}),
     channels: true,
     wake: `${harness}-resume`,
     input,

@@ -4,13 +4,15 @@ import { capture } from "./term"
 import { safeCwd } from "./cwd"
 import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path"
+import { connectWithin } from "./common"
+import { codeHandles } from "./relay"
 import type { Claim } from "@scp-dev/core"
-import { privateDir, readOwnedFile, relayDir, shortHostname } from "@scp-dev/broker"
-import { GENERIC_HARNESSES, LIMITS, validHandle, validHarness } from "@scp-dev/core"
+import { connectBroker, privateDir, readOwnedFile, relayDir, type RelayClient, shortHostname } from "@scp-dev/broker"
+import { drawHandle, GENERIC_HARNESSES, LIMITS, validHandle, validHarness } from "@scp-dev/core"
 
 /**
  * The fleet-agent convention the MCP shim and the hooks share: a harness session's shim and hooks
- * compute the same handle, harness and session key, so they land on one endpoint.
+ * compute the same harness and session key, so they land on one endpoint.
  */
 
 type Env = Record<string, string | undefined>
@@ -824,7 +826,7 @@ export function unclaimedSpare(env: Env, args: () => string | undefined, exists:
  * the claim a shim or hook makes for this harness session; a muse process a launcher left a session and launcher for claims as $SCP_SESSION
  * and $SCP_HARNESS_PID would. A codex thread an app server hosts beside others (the desktop app, an IDE's) claims by its thread, `codex:<id>`
  */
-export function relayIdentity(input: IdentityInput): Claim & { handle: string; harness: string; session: string; process: string; cwd: string } {
+export function initialClaim(input: IdentityInput & { codes: boolean }): Claim & { harness: string; session: string; process: string; cwd: string } {
   const resolved = resolveHarness(input.harness, input.env, input.fallbackHarness)
   const pid = input.harnessPid(resolved)
   const detected = (GENERIC_HARNESSES.has(resolved) && input.inferHarness?.(pid)) || resolved
@@ -839,7 +841,7 @@ export function relayIdentity(input: IdentityInput): Claim & { handle: string; h
   const own = processKey(pid, input.startOf)
   const launched = harness === "muse" && !input.env.SCP_NAME && !input.env.SCP_GRANT ? readMuseLaunch(own, input.env, input.stateDir) : undefined
   const given = input.as ?? input.env.SCP_NAME ?? launched?.name
-  const handle = given ?? (harness === "claude-cowork" ? coworkHandle(input.env) : deriveHandle(harness, cwd))
+  const handle = given ?? (input.codes ? undefined : harness === "claude-cowork" ? coworkHandle(input.env) : deriveHandle(harness, cwd))
   const grant = input.env.SCP_GRANT || launched?.grant
   const under = input.env.SCP_UNDER || launched?.under
   const harnessProcess = launched?.launcher ?? own
@@ -868,7 +870,7 @@ export function relayIdentity(input: IdentityInput): Claim & { handle: string; h
     !input.env.SCP_SHIM_BINDING &&
     (harness === "codex-desktop" || appServer(ps()?.get(pid)?.args))
   return {
-    handle,
+    ...(handle !== undefined ? { handle } : {}),
     harness,
     cwd,
     session: threaded ? `${CODEX_THREAD_KEY}${harnessSession}` : sessionKey(env, harnessProcess),
@@ -883,4 +885,36 @@ export function relayIdentity(input: IdentityInput): Claim & { handle: string; h
     ...(harnessSession ? { harness_session: harnessSession } : {}),
     ...(origin ? { harness_origin: origin, ...(backgroundHandoff(input.env, dispatch) ? { harness_handoff: true } : {}) } : {}),
   }
+}
+
+/** An immediate claim, without a broker connection to check for a previous handle. */
+export function relayIdentity(input: IdentityInput) {
+  const claim = initialClaim({ ...input, codes: codeHandles(input.env) })
+  return { ...claim, handle: claim.handle ?? drawHandle(claim.harness) }
+}
+
+const LOOKUP_MS = 200
+
+/** A hook may already hold this session under a different name. Only an unnamed code claim needs a handle. */
+export async function lookupClaim<T extends Claim>(claim: T, connect?: () => Promise<RelayClient>, budget = LOOKUP_MS): Promise<T> {
+  const { process, harness, harness_session } = claim
+  if (claim.handle !== undefined || !claim.derived || !harness) return claim
+  if (connect && process && !claim.grant && !claim.ticket) {
+    try {
+      const endpoint = await connectWithin(Math.min(LOOKUP_MS, budget), connect, async (observer) => {
+        const hello = await observer.hello({ observe: true, self: [process], ...(harness_session ? { harness_session } : {}) })
+        observer.close()
+        return hello.endpoint
+      })
+      if (endpoint?.harness === harness) {
+        const handle = endpoint.address.slice(endpoint.address.lastIndexOf("/") + 1)
+        if (validHandle(handle)) return { ...claim, handle }
+      }
+    } catch {}
+  }
+  return { ...claim, handle: drawHandle(harness) }
+}
+
+export function codeLookup(dir: string) {
+  return (claim: Claim) => lookupClaim(claim, () => connectBroker(dir, undefined, 0))
 }

@@ -13,8 +13,9 @@ import { parse } from "smol-toml"
 import { attribute, attributed, validateUnder, optionsBefore, ROOT_HELP } from "./attribute"
 import { codexOwner, codexThread, heldThreadText } from "./codex-queue"
 import { RelayUsage, startDaemon } from "./common"
-import { CODEX_VALUED, readPsTable, relayIdentity } from "./identity"
+import { CODEX_VALUED, readPsTable, initialClaim } from "./identity"
 import { codexMount, codexOverrides, toml } from "./spawn"
+import { codeHandles } from "./relay"
 import { SELF } from "./term"
 import { WebSocketLink } from "./websocket"
 import { safeCwd } from "./cwd"
@@ -353,6 +354,11 @@ function appServerPid(pid: number): number {
   return pid
 }
 
+export function waitingLine(harness: "codex" | "muse", id: string, handle: string | undefined, codes: boolean, address?: string): string {
+  const name = codes ? address : handle
+  return `${CLI_NAME} ${harness}: ${name ? `${name} ` : ""}waiting for messages (${harness === "codex" ? "thread" : "session"} ${id})`
+}
+
 /** bind the channel only after the mounted shim has claimed its harness process */
 export async function connectCodexChannel(
   connect: () => Promise<RelayClient>,
@@ -510,7 +516,8 @@ export async function codexCommand(args: string[]): Promise<number> {
     if (stopping) return 0
     waker = new CodexWaker(socket, threadId)
     const pid = appServerPid(server.pid!)
-    const claim = relayIdentity({ harness: "codex", fallbackHarness: "codex", cwd, env: launch.env, harnessPid: () => pid })
+    const codes = codeHandles(launch.env)
+    const claim = initialClaim({ codes, harness: "codex", fallbackHarness: "codex", cwd, env: launch.env, harnessPid: () => pid })
     const broker = relayDir(launch.env)
     let lines = ""
     channel = runRelayMcp({
@@ -552,7 +559,7 @@ export async function codexCommand(args: string[]): Promise<number> {
     )
     input.write(`${JSON.stringify({ method: "notifications/initialized" })}\n`)
     if (launch.headless) {
-      process.stderr.write(`${CLI_NAME} codex: ${launch.name ?? claim.handle} waiting for messages (thread ${threadId})\n`)
+      process.stderr.write(`${waitingLine("codex", threadId!, launch.name ?? claim.handle, codes)}\n`)
     } else {
       tui = spawn(program!, [...prefix, "--remote", `unix://${path}`, ...launch.codexArgs], { env: launch.env, stdio: "inherit" })
       tui.once("error", (error) => {

@@ -143,8 +143,8 @@ export function viaStarted(o: {
 }
 
 /** `--name`, else the default worker name, as a valid handle */
-function spawnName(values: Values, command: string[]): string {
-  const name = typeof values.name === "string" ? withoutLocal(values.name) : workerName(command)
+export function spawnName(values: Values, command: string[], env: Env = process.env): string {
+  const name = typeof values.name === "string" ? withoutLocal(values.name) : workerName(command, undefined, env)
   if (!validHandle(name)) throw new RelayUsage(`--name ${JSON.stringify(name)} is not a valid agent handle: lowercase letters, digits, . _ -`)
   return name
 }

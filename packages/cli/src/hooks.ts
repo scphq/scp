@@ -4,6 +4,7 @@ import { homedir } from "node:os"
 import { basename, join } from "node:path"
 import {
   CLI_NAME,
+  codeLabel,
   type ActivityKind,
   type Claim,
   type EndpointView,
@@ -53,12 +54,14 @@ import {
   psStart,
   type PsCommTable,
   readPsTable,
-  relayIdentity,
+  initialClaim,
+  lookupClaim,
   sessionKey,
   joinsOnly,
   unclaimedSpare,
 } from "./identity"
 import { safeCwd } from "./cwd"
+import { codeHandles } from "./relay"
 import { membership } from "./session"
 
 export { SUBAGENT }
@@ -704,6 +707,12 @@ function hookArgs(args: string[]): string[] {
   )
 }
 
+function hookClaim(claim: ReturnType<typeof initialClaim>, options: HookOptions) {
+  const budget = (options.remaining?.() ?? HOOK_DEADLINE_MS) - INJECT_MIN_MS
+  const connect = () => options.connect(false, { budgetMs: 0, env: options.env })
+  return lookupClaim(claim, claim.harness_session ? undefined : connect, budget)
+}
+
 /** Posts activity and offers context on one transient connection. Only printed replies are confirmed. */
 export async function runHook(args: string[], options: HookOptions): Promise<string | undefined> {
   if (args.includes("--cowork-only") && !coworkLive(options.env)) return
@@ -755,8 +764,10 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   }
   const harnessArgs = () => (options.psTable ?? psTable)()?.get(pid)?.args
   if (hookFormat(harness, harness) === "claude-code" && unclaimedSpare(options.env, harnessArgs)) return
+  const codes = codeHandles(options.env)
   const identify = (as: string | undefined) =>
-    relayIdentity({
+    initialClaim({
+      codes,
       ...(as ? { as } : {}),
       ...(harnessSession ? { harnessSession } : {}),
       harness,
@@ -778,7 +789,7 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   const joined = claim.session.startsWith(CODEX_THREAD_KEY) ? membership(options.env, claim.session, options.stateDir) : keyed
   if ("dark" in joined) return
   if (joined !== keyed) claim = identify(joined.handle)
-  if (!validHandle(claim.handle)) return
+  if (claim.handle !== undefined && !validHandle(claim.handle)) return
   const format = hookFormat(claim.harness, harness)
   if (joinsOnly(options.env, format, harnessArgs)) claim = { ...claim, join_only: true }
   const transcript = "transcript_path" in payload ? payload.transcript_path : payload.transcriptPath
@@ -791,6 +802,7 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   const counts = stop || (format === "opencode" && event.kind === "prompt")
   if (sub && !SUBAGENT_HARNESSES.has(format)) return
   const client = await options.connect(event.kind === "session_start", { ...hookRetry(options), env: options.env })
+  if (claim.handle === undefined) claim = await hookClaim(claim, options)
   if (sub) {
     try {
       return await subagentHook(client, claim, format, sub, event, takes, options)
@@ -832,7 +844,12 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
     const turn = peekTurn(event, named, payload)
     if (turn) posted.push(client.request("peek_turn", turn))
     const title = inferredTitle(format, event, named, payload)
-    if (title) posted.push(client.request("title_infer", title))
+    if (title) {
+      const infer = () => client.request("title_infer", title)
+      if (codes && !claim.grant && !claim.under) {
+        posted.push(binding.then(({ endpoint }) => (endpoint && !endpoint.parent && codeLabel(endpoint.address) ? undefined : infer())))
+      } else posted.push(infer())
+    }
     const launched = launchedSubagent(format, event, payload)
     if (launched) posted.push(client.request("subagent_title", launched))
     const params: InjectParams = {
@@ -942,7 +959,9 @@ async function wakeHook(harnessArg: string | undefined, payload: Json, waitS: nu
   if ("dark" in joined) return
   const harnessSession = asString(field(payload, "session_id", "sessionId"))
   const psTable = options.psTable ?? readPsTable
-  const identity = relayIdentity({
+  const codes = codeHandles(options.env)
+  const identity = initialClaim({
+    codes,
     ...(joined.handle ? { as: joined.handle } : {}),
     ...(harnessSession ? { harnessSession } : {}),
     harness,
@@ -960,8 +979,8 @@ async function wakeHook(harnessArg: string | undefined, payload: Json, waitS: nu
     ...(options.readProcessKey ? { readProcessKey: options.readProcessKey } : {}),
     psTable,
   })
-  const claim = joinsOnly(options.env, hookFormat(identity.harness, harness), () => psTable()?.get(pid)?.args) ? { ...identity, join_only: true } : identity
-  if (!validHandle(claim.handle)) return
+  let claim = joinsOnly(options.env, hookFormat(identity.harness, harness), () => psTable()?.get(pid)?.args) ? { ...identity, join_only: true } : identity
+  if (claim.handle !== undefined && !validHandle(claim.handle)) return
   const waitMs = Math.min(waitS, LIMITS.waitMaxS) * 1000
   if (options.deadline) {
     const now = (options.now ?? Date.now)()
@@ -969,6 +988,7 @@ async function wakeHook(harnessArg: string | undefined, payload: Json, waitS: nu
   }
   const client = await options.connect(false, { ...hookRetry(options), env: options.env })
   try {
+    if (claim.handle === undefined) claim = await hookClaim(claim, options)
     const hello = await client.hello({ transient: true, claim }).catch((error: unknown) => {
       if ("join_only" in claim && error instanceof RelayError && error.code === "not_found") return undefined
       throw error
@@ -1020,7 +1040,7 @@ export function subagentIntro(address: string): string {
 /** Claims a child endpoint for tool (and Codex prompt) events and resumes it when needed; a stop or session end only marks an existing child done. */
 async function subagentHook(
   client: RelayClient,
-  claim: ReturnType<typeof relayIdentity>,
+  claim: ReturnType<typeof initialClaim>,
   format: string,
   sub: { id: string; type?: string },
   event: HookEvent,

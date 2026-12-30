@@ -7,6 +7,7 @@ import { spawnDetached } from "./spawn"
 import { mcpInstall } from "./install"
 import {
   appServer,
+  codeLookup,
   CODEX_THREAD,
   harnessAt,
   harnessPid,
@@ -16,9 +17,10 @@ import {
   psParent,
   readPsTable,
   SHELL_PS_TIMEOUT_MS,
-  relayIdentity,
+  initialClaim,
   writeShimBinding,
 } from "./identity"
+import { codeHandles } from "./relay"
 import { membership } from "./session"
 import { safeCwd } from "./cwd"
 
@@ -44,16 +46,15 @@ export async function relayMcpCommand(values: Values, positionals: string[]): Pr
   if (positionals.length) throw new RelayUsage(`${CLI_NAME} mcp takes no arguments (did you mean ${CLI_NAME} mcp install?)`)
   if (values.human) throw new RelayUsage("the relay MCP shim is always an agent: --human is not available to it")
   if (await coworkMcpGuard(values, { env: process.env, input: process.stdin, output: (line) => void process.stdout.write(line) })) return 0
-  const input = shimIdentityInput(values)
-  const claim = { ...relayIdentity(input), ...wakeTicket(process.env) }
-  if (!validHandle(claim.handle)) throw new RelayUsage(`${JSON.stringify(claim.handle)} is not a valid agent handle (me, user and relay are reserved)`)
   const dir = relayDir(process.env)
-  const threadClaim = threadClaims(input, claim)
-  let unbind = threadClaim ? () => {} : writeShimBinding(claim, process.env)
+  const shim = shimClaims(shimIdentityInput(values), dir)
+  const { claim, threadClaim, lookupClaim } = shim
+  let unbind = () => {}
   const bound = (next: Claim) => {
     unbind()
     unbind = writeShimBinding({ process: next.process ?? "", handle: next.handle ?? "", harness: next.harness ?? "" }, process.env)
   }
+  if (!threadClaim && !lookupClaim) bound(claim)
   const clear = () => unbind()
   process.on("exit", clear)
   const parent = process.ppid
@@ -65,9 +66,8 @@ export async function relayMcpCommand(values: Values, positionals: string[]): Pr
   try {
     await runRelayMcp({
       connect: () => connectBroker(dir, () => startDaemon(dir)),
-      claim,
-      membership: (session) => membership(process.env, session),
-      ...(threadClaim ? { threadClaim, deferClaim: true, bound } : {}),
+      ...shim,
+      ...(threadClaim || lookupClaim ? { bound } : {}),
       input: process.stdin,
       output: (line) => void process.stdout.write(line),
       env: process.env,
@@ -83,6 +83,21 @@ export async function relayMcpCommand(values: Values, positionals: string[]): Pr
     unbind()
   }
   return 0
+}
+
+export function shimClaims(identity: IdentityInput, dir: string) {
+  const codes = codeHandles(identity.env)
+  const input = { ...identity, codes }
+  const claim = { ...initialClaim(input), ...wakeTicket(input.env) }
+  if (claim.handle !== undefined && !validHandle(claim.handle))
+    throw new RelayUsage(`${JSON.stringify(claim.handle)} is not a valid agent handle (me, user and relay are reserved)`)
+  const threadClaim = threadClaims(input, claim, codes)
+  return {
+    claim,
+    membership: (session: string) => membership(input.env, session, dir),
+    ...(threadClaim ? { threadClaim, deferClaim: true } : {}),
+    ...(codes ? { lookupClaim: codeLookup(dir) } : {}),
+  }
 }
 
 /** the identity input of the shim for this process: its flags, its cwd and environment, and a process table read once it succeeds */
@@ -129,14 +144,18 @@ export function callThread(meta: Record<string, unknown>): string | undefined {
  * for a codex shim an app server starts per thread (no thread or launcher identity in its environment, no --as): the claim for the thread
  * a tool call names, as that thread's hooks make it; undefined for any other shim
  */
-export function threadClaims(input: IdentityInput, claim: { harness: string }): ((meta: Record<string, unknown>) => Claim | undefined) | undefined {
+export function threadClaims(
+  input: IdentityInput,
+  claim: { harness: string },
+  codes = codeHandles(input.env),
+): ((meta: Record<string, unknown>) => Claim | undefined) | undefined {
   if (input.as !== undefined || (claim.harness !== "codex" && claim.harness !== "codex-desktop") || NAMED.some((key) => input.env[key])) return undefined
   if (!appServer((input.psTable ?? readPsTable)()?.get(input.harnessPid(claim.harness))?.args)) return undefined
   const claims = new Map<string, Claim>()
   return (meta) => {
     const id = callThread(meta)
     if (!id) return undefined
-    const found = claims.get(id) ?? relayIdentity({ ...input, harnessSession: id })
+    const found = claims.get(id) ?? { ...initialClaim({ ...input, codes, harnessSession: id }), ...(codes ? wakeTicket(input.env) : {}) }
     claims.set(id, found)
     return found
   }

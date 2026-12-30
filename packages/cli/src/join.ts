@@ -1,7 +1,19 @@
 import { CLI_NAME } from "@scp-dev/core"
 import { readProcessKey, readSessionMarker, relayDir } from "@scp-dev/broker"
 import { connectShell, localHandle, PS_UNREAD, RelayUsage, walkNow } from "./common"
-import { CODEX_THREAD_KEY, codexShell, harnessAt, readPsTable, relayIdentity, sessionKey, SHELL_PS_TIMEOUT_MS, hookFormat, joinsOnly } from "./identity"
+import { codeHandles } from "./relay"
+import {
+  codeLookup,
+  CODEX_THREAD_KEY,
+  codexShell,
+  harnessAt,
+  readPsTable,
+  initialClaim,
+  sessionKey,
+  SHELL_PS_TIMEOUT_MS,
+  hookFormat,
+  joinsOnly,
+} from "./identity"
 
 type Values = { harness?: unknown; json?: unknown; under?: unknown }
 
@@ -26,8 +38,10 @@ export async function joinCommand(values: Values, positionals: string[], cwd: st
     throw new RelayUsage(`${CLI_NAME} join runs in an agent session's shell: no harness process runs this shell`)
   }
   const dir = relayDir()
+  const codes = codeHandles(process.env)
   const identify = (known: string | undefined) =>
-    relayIdentity({
+    initialClaim({
+      codes,
       ...(known ? { as: known } : {}),
       ...(typeof values.harness === "string" ? { harness: values.harness } : {}),
       fallbackHarness: "cli",
@@ -42,11 +56,12 @@ export async function joinCommand(values: Values, positionals: string[], cwd: st
     })
   const keyed = identify(readSessionMarker(dir, sessionKey(process.env, key!))?.handle)
   const identified = keyed.session.startsWith(CODEX_THREAD_KEY) ? identify(readSessionMarker(dir, keyed.session)?.handle) : keyed
-  const claim = joinsOnly(process.env, hookFormat(identified.harness, identified.harness), () => table?.get(Number(match[1]))?.args)
+  const initial = joinsOnly(process.env, hookFormat(identified.harness, identified.harness), () => table?.get(Number(match[1]))?.args)
     ? { ...identified, join_only: true }
     : identified
   const client = await connectShell(dir, tool, codex)
   try {
+    const claim = initial.handle !== undefined ? initial : handle ? { ...initial, handle } : await codeLookup(dir)(initial)
     const hello = await client.hello({ transient: true, claim, join: { ...(handle ? { handle } : {}), ...(under ? { under } : {}) } })
     const view = hello.endpoint!
     if (values.json === true) out(JSON.stringify(view, null, 2))

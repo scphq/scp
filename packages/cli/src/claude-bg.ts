@@ -1388,7 +1388,7 @@ export type StartOutcome = { died: string } | { endpoint?: AgentFacts; asked: bo
  * confirm window, and the endpoint is the one a connection holds for its session, else one its session's claims made. A session `claude agents
  * --json --all` does not list, or a failed listing, is not watched. A death is recorded as `failed` in its state file
  */
-export async function startOutcome(id: string, handle: string, env: Env, deps: ClaudeBgDeps = {}): Promise<StartOutcome> {
+export async function startOutcome(id: string, handle: string | undefined, env: Env, deps: ClaudeBgDeps = {}): Promise<StartOutcome> {
   const windowMs = confirmWindowMs(env)
   const claude = claudeOf(env, deps)
   if (windowMs === 0 || !claude) return { asked: false }
@@ -1399,7 +1399,13 @@ export async function startOutcome(id: string, handle: string, env: Env, deps: C
   const failed = (entry: ClaudeEntry, reason: string): StartOutcome => {
     if (typeof entry.sessionId === "string" && typeof entry.cwd === "string")
       try {
-        writeState(env, id, { sessionId: entry.sessionId, cwd: entry.cwd, ...(entry.name ? { name: entry.name } : {}), handle, failed: { at: now(), reason } })
+        writeState(env, id, {
+          sessionId: entry.sessionId,
+          cwd: entry.cwd,
+          ...(entry.name ? { name: entry.name } : {}),
+          ...(handle !== undefined ? { handle } : {}),
+          failed: { at: now(), reason },
+        })
       } catch {}
     return { died: reason }
   }

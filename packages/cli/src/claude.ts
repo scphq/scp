@@ -8,11 +8,11 @@ import { type AttributeDeps, attribute, attributed, validateUnder, underText, ty
 import { CHANNELS_ENV, CLAUDE_SESSION_ENV, RelayUsage } from "./common"
 import { deriveHandle } from "./identity"
 import { goneCommand, mcpMount, mcpWords, mountVars, pinMode } from "./native"
-import { joinMode } from "./relay"
+import { codeHandles, joinMode } from "./relay"
 import { entryArgv, mcpFile, mountedEntry, whichOnPath } from "./setup"
 import { SELF } from "./term"
 import { safeCwd } from "./cwd"
-import type { ClaudeBgDeps } from "./claude-bg"
+import type { AgentFacts, ClaudeBgDeps } from "./claude-bg"
 import { spawnObjective } from "./obj-fleet"
 import { shimArgv } from "./win-shim"
 
@@ -141,9 +141,10 @@ function externalMcp(args: string[]): boolean {
   return args.some((arg) => arg === "--mcp-config" || arg.startsWith("--mcp-config="))
 }
 
-/** without --name, the line that asks the session to name itself, unless it does not join at start or the arguments set a system prompt */
+/** the network line for an unnamed session that joins at start without a custom system prompt */
 export function namePrompt(name: string | undefined, args: string[], env: Env, cwd: string): string[] {
   if (name !== undefined || joinMode(env) === "manual" || args.some((arg) => /^--(append-)?system-prompt/.test(arg))) return []
+  if (codeHandles(env)) return ["--append-system-prompt", "You are on the SCP network."]
   const handle = env.SCP_NAME || deriveHandle("claude-code", cwd)
   return [
     "--append-system-prompt",
@@ -286,6 +287,10 @@ async function runClaudeExit(
   }
 }
 
+export function backgroundHandle(env: Env, cwd: string, handle?: string): string | undefined {
+  return codeHandles(env) ? undefined : (handle ?? deriveHandle("claude-code", cwd))
+}
+
 /** `swarm claude --bg`: claude in the background with an scp mount that claims the name and the caller's grant, since the session's env is the daemon's */
 async function backgroundCommand(
   name: string | undefined,
@@ -333,7 +338,7 @@ async function backgroundCommand(
     unlinkSync(join(dir, `${id}.json`))
   } catch {}
   symlinkSync(basename(file), join(dir, `${id}.json`))
-  const claimed = handle ?? deriveHandle("claude-code", cwd)
+  const claimed = backgroundHandle(env, cwd, handle)
   const started = await bg.startOutcome(id, claimed, env)
   if ("died" in started) {
     err(`${CLI_NAME} claude: background session ${id} died as it started: ${started.died}${ended ? `; claude --bg ${ended}` : ""}${bg.memoryHint(env)}`)
@@ -345,16 +350,30 @@ async function backgroundCommand(
     err(`${CLI_NAME} claude: background session ${id} is ${shown.address} on SCP, not local/${handle}: its claim of local/${handle} was refused`)
     return 1
   }
-  if (!held && started.asked) {
-    out(
-      `${CLI_NAME} claude: background session ${id} is not on SCP yet: it claims local/${claimed}${underText(attribution)} once its scp server connects${shown ? `, and its hooks show it as ${shown.address}` : ""}. ${CLI_NAME} claude attach ${id} opens it`,
-    )
-    return code
+  out(backgroundLine(id, claimed, started.asked, shown, attribution))
+  return code
+}
+
+export function backgroundLine(
+  id: string,
+  claimed: string | undefined,
+  asked: boolean,
+  shown?: Pick<AgentFacts, "address" | "connections" | "parent">,
+  attribution?: Attribution,
+): string {
+  const session = `${CLI_NAME} claude: background session ${id}`
+  const attach = `${CLI_NAME} claude attach ${id} opens it`
+  const held = shown !== undefined && shown.connections > 0
+  if (!held && claimed === undefined) {
+    const status = shown ? ` shows as ${shown.address} in its hooks` : asked ? " is not on SCP yet" : " started"
+    return `${session}${status}. ${attach}`
+  }
+  if (!held && asked) {
+    return `${session} is not on SCP yet: it claims local/${claimed}${underText(attribution)} once its scp server connects${shown ? `, and its hooks show it as ${shown.address}` : ""}. ${attach}`
   }
   const address = held ? shown.address : `local/${claimed}`
   const under = held ? (shown.parent ? ` under ${shown.parent}` : "") : underText(attribution)
-  out(`${CLI_NAME} claude: background session ${id} is ${address} on SCP${under}; messages wake it through its inbox. ${CLI_NAME} claude attach ${id} opens it`)
-  return code
+  return `${session} is ${address} on SCP${under}; messages wake it through its inbox. ${attach}`
 }
 
 /** `swarm claude attach <id|name> [--name N]`: `claude attach`, renaming the session's endpoint first */
