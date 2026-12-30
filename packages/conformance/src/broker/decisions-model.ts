@@ -197,12 +197,12 @@ const KEYS = ["k0", "k1", "k2"];
 const CREDENTIAL = `sk-ant-${"x".repeat(30)}`;
 
 /**
- * a text whose cleaned length is 1 to `max` UTF-16 code units, or over `max` with `over`. Near the limit only removable
- * characters are added, so the cleaned length stays where it was built.
+ * a text whose cleaned length is 1 to `max` UTF-16 code units, or with `over` `max + 1`, of which a surrogate pair keeps it
+ * within `max` code points. Near the limit only removable characters are added, so the cleaned length stays where it was built.
  */
 function text(r: Rng, max: number, multiline = false, over = false): string {
   const exact = over || r.chance(0.1);
-  const units = over ? max + r.int(1, 3) : exact ? r.int(max - 2, max) : r.int(1, Math.min(max, 24));
+  const units = over ? max - 1 : exact ? r.int(max - 2, max) : r.int(1, Math.min(max, 24));
   const parts: string[] = [];
   for (let n = 0; n < units; ) {
     const c = r.pick(WORD);
@@ -211,6 +211,7 @@ function text(r: Rng, max: number, multiline = false, over = false): string {
     n += c.length;
   }
   if (!exact) for (let i = 1; i < parts.length - 1; i++) if (r.chance(0.2)) parts[i] = r.pick(multiline ? BREAKS : RUNS);
+  if (over) parts.splice(r.int(0, parts.length), 0, "😀");
   if (r.chance(0.3)) parts.splice(r.int(0, parts.length), 0, r.pick(CONTROLS));
   if (r.chance(0.3)) parts.unshift(r.pick(EDGES));
   if (r.chance(0.3)) parts.push(r.pick(EDGES));
@@ -348,7 +349,7 @@ function ask(r: Rng, by: Agent): Send {
   if (c.method === "send") c.params.kind = "request";
   if (r.chance(0.2)) c.params.data_class = "private";
   if (r.chance(0.3)) c.params.client_id = r.pick(KEYS);
-  if (r.chance(0.35)) r.pick(ASK_FAULTS)(r, d, c);
+  if (r.chance(0.5)) r.pick(ASK_FAULTS)(r, d, c);
   return c;
 }
 
