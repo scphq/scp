@@ -174,6 +174,20 @@ describe("remote MCP", () => {
     expect((await call("relay_whoami", {}, a)).content[0].text).not.toBe((await call("relay_whoami", {}, b)).content[0].text)
   })
 
+  test("an untitled agent with a code handle reads as harness and code, a titled one by its title", async () => {
+    const { request, call, agent } = setup()
+    const rpc = await agent({ handle: "claude-3fa9c2", harness: "claude-code" })
+    const session = (await request("initialize")).headers["mcp-session-id"]!
+    await call("relay_join", { name: "claude-3fa9c2" }, session)
+    const line = async (tool: string, start: string) => (await call(tool, {}, session)).content[0].text.split("\n").find((l: string) => l.startsWith(start))
+    expect(await line("relay_peers", "account/desk/")).toStartWith("account/desk/claude-3fa9c2  agent  online  title Claude 3fa9c2  ")
+    expect(await line("relay_whoami", "title:")).toBe("title: none, shown as Claude 3fa9c2")
+    await rpc("title", { text: "index work" })
+    await call("relay_set_title", { title: "remote work" }, session)
+    expect(await line("relay_peers", "account/desk/")).toStartWith('account/desk/claude-3fa9c2  agent  online  title "index work"  ')
+    expect(await line("relay_whoami", "title:")).toBe('title: "remote work"')
+  })
+
   test("scope and cross-account refusals stay tool errors", async () => {
     const { call, agent, hub } = setup()
     await agent({ in: [] })
