@@ -3,6 +3,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 use tokio::sync::OwnedMutexGuard;
 
+use crate::bridge::link::ForwardMode;
 use crate::core::{Core, SharedCore, integer, now_ms, text, timestamp};
 use crate::objectives::{ProviderAsk, ReleaseRegistration};
 use crate::proto::RpcError;
@@ -350,12 +351,9 @@ impl Core {
             });
         if remote
             && let Some(bridge) = self.bridge()
-            && matches!(
-                bridge.forward_mode(),
-                crate::bridge::link::ForwardMode::Down
-            )
-            && self.forwarded(from, &sent).await?.is_none()
-            && self.outbox_kept(from, &client_id).await?.is_none()
+            && (bridge.forward_mode() == ForwardMode::Down
+                || self.account_unknown(&super::recipients(&sent)))
+            && self.forward_answered(from, &sent).await?.is_none()
         {
             return Err(bridge.unavailable());
         }

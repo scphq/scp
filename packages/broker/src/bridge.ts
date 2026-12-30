@@ -1406,10 +1406,26 @@ export function startBridge(options: BridgeOptions): Bridge {
     if (params.data_class === "private") throw new RelayError("data_class_refused", "a private message stays in this account")
   }
 
+  /** what an earlier forward under the same client_id was answered */
+  function answered(from: string, params: SendParams): SendResult | null {
+    const earlier = core.forwarded(from, params)
+    if (earlier) return earlier
+    const kept = typeof params.client_id === "string" ? outbox?.find(from, params.client_id) : null
+    return kept ? keptResult(kept) : null
+  }
+
   async function forward(from: string, params: SendParams, origin: { tty?: boolean } = {}, beforeSend?: BeforeForward): Promise<SendResult> {
     const sender = core.addressOf(from)
     const targets = Array.isArray(params.to) ? params.to : [params.to]
-    if (targets.some((to) => core.foreignAccount(to) !== null)) crossAccount(params, targets)
+    if (targets.some((to) => core.foreignAccount(to) !== null)) {
+      // Until the first hello "another account" may be this one, and neither the judge nor the policy saw it as local.
+      if (!account) {
+        const earlier = answered(from, params)
+        if (earlier) return earlier
+        throw unavailable()
+      }
+      crossAccount(params, targets)
+    }
     for (const to of targets) {
       SendTargetMiss.check(to, () => core.scopeCheck(from, to, typeof params.reply_to === "string" ? params.reply_to : undefined))
       const refusal = core.checkPolicy(sender, String(to))
@@ -1424,10 +1440,8 @@ export function startBridge(options: BridgeOptions): Bridge {
     }
     const secret = findSecret(params.body) ?? (params.attachments ?? []).map((a) => findSecret(String(a?.path))).find(Boolean) ?? null
     if (secret) throw new RelayError("secret_refused", `the message looks like it carries a credential (${secret}); send a reference instead`)
-    const earlier = core.forwarded(from, params)
+    const earlier = answered(from, params)
     if (earlier) return earlier
-    const kept = typeof params.client_id === "string" ? outbox?.find(from, params.client_id) : null
-    if (kept) return keptResult(kept)
     const handle = handleOf(from)
     if (handle === null)
       throw new RelayError("policy_refused", `${sender} is not mirrored to the hub (the bridge's mirror selectors), so it can't message other machines`)

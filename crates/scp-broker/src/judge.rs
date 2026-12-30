@@ -87,7 +87,8 @@ fn held_result(id: &str, params: &Map<String, Value>) -> Value {
 }
 
 impl Core {
-    /// a send to another account is judged by the hub; enforce mode audits that it skipped the local judge
+    /// a send to another account is judged by the hub; enforce mode audits that it skipped the local
+    /// judge, unless the account is unknown: that send is refused
     async fn judge_foreign(
         &self,
         endpoint: &str,
@@ -102,6 +103,7 @@ impl Core {
             .policy
             .as_ref()
             .is_some_and(|p| p["mode"] == "enforce")
+            && !self.account_unknown(addresses)
         {
             let detail = json!({"side":"local","boundary":"other account","prompt_version":PROMPT_VERSION,"categories":[],"sha256":hash(body),"verdict":"skipped","reason":"other_account_judged_by_hub","to":addresses});
             self.audit("judge_skipped", Some(endpoint), None, detail)

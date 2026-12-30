@@ -35,12 +35,17 @@ export interface FakeHubServer {
   rollout(status: RolloutStatus | null): void
   /** every socket of the account gets the rollout notice and 4012, as before a planned restart */
   drain(account: string, notice?: Partial<RolloutNotice>): void
+  /** while true, an update is under way: every new socket gets the rollout notice and 4012 before its hello; open sockets stay */
+  turnAway(on: boolean): void
   /** when each socket upgrade happened, in ms */
   upgrades: number[]
   stop(): Promise<void>
 }
 
 type Data = { account: string; grant: HubGrant; socket?: HubSocket }
+
+/** the update a hub that turns sockets away names; a bridge reads its status every second */
+const TURNED_AWAY: RolloutNotice = { id: "update-1", wait_s: 300, poll_s: 1, jitter_s: 0 }
 
 interface Account {
   hub: RelayHub
@@ -65,6 +70,7 @@ export function startFakeHubServer(options: {
   const grantLifetimeMs = options.grantLifetimeMs ?? 30 * 86_400_000
   const accounts = new Map<string, Account>()
   let rollout: RolloutStatus | null = null
+  let turning = false
   const upgrades: number[] = []
 
   function linkOf(name: string): CrossAccountLink {
@@ -150,6 +156,10 @@ export function startFakeHubServer(options: {
     },
     websocket: {
       open(ws) {
+        if (turning) {
+          ws.send(JSON.stringify({ jsonrpc: "2.0", method: "rollout", params: TURNED_AWAY }))
+          return ws.close(4012, "updating")
+        }
         const state = account(ws.data.account)
         const socket: HubSocket = {
           conn: RelayHub.connection(ws.data.grant),
@@ -161,7 +171,8 @@ export function startFakeHubServer(options: {
       },
       async message(ws, message) {
         const state = account(ws.data.account)
-        const socket = ws.data.socket!
+        const socket = ws.data.socket
+        if (!socket) return
         const text = typeof message === "string" ? message : new TextDecoder().decode(message)
         const machine = socket.conn.machine
         if (machine && state.traps.size) {
@@ -198,7 +209,11 @@ export function startFakeHubServer(options: {
       rollout = status
     },
     drain(name, notice) {
-      account(name).hub.drain(notice)
+      account(name).hub.drain(turning ? { ...TURNED_AWAY, ...notice } : notice)
+    },
+    turnAway(on) {
+      turning = on
+      rollout = { ...TURNED_AWAY, state: on ? "updating" : "done" }
     },
     upgrades,
     async stop() {
