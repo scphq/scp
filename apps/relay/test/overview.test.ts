@@ -156,6 +156,14 @@ test("an untitled agent with a code shows its harness and code, in the table and
     ["", ""],
     ["Index docs", "Index docs"],
   ]);
+  const dashboardPath = "../src/dashboard";
+  const { overviewRegion }: { overviewRegion(...args: unknown[]): { value: string } } = await import(dashboardPath);
+  const now = overviewRegion({ machines: [], endpoints: coded, activity: [] }, null, { devices: 0, tokens: 0, holds: null }, "acme", 0).value;
+  expect([...now.matchAll(/<p class="now-what small" title="([^"]*)">(.*?)<\/p>/g)].map((m) => [m[1], m[2]])).toEqual([
+    ["Index docs", "Index docs"],
+    ["Claude 3fa9c2", "Claude 3fa9c2"],
+    ["", '<span class="mini">no status yet</span>'],
+  ]);
   const graphPath = "../src/graph";
   const { graphData }: { graphData(g: unknown): { value: string } } = await import(graphPath);
   const block = graphData({ minutes: 15, machines: [], nodes: coded, edges: [] }).value;

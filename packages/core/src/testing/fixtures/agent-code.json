@@ -50,6 +50,8 @@
     { "address": "local/constructor-3fa9c2", "label": null },
     { "address": "local/", "label": null },
     { "address": "claude-3fa9c2/", "label": null },
-    { "address": "", "label": null }
+    { "address": "", "label": null },
+    { "address": null, "label": null },
+    { "label": null }
   ]
 }

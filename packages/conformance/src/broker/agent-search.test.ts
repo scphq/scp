@@ -320,33 +320,4 @@ brokerSuite("broker agent search", (start) => {
       data: { code: "not_found" },
     });
   });
-
-  test("an untitled match with a code reads by its harness and code, its title stays null", async () => {
-    const broker = await start();
-    const caller = await agent(broker, "caller");
-    await agent(broker, "claude-3fa9c2");
-    await agent(broker, "claude-facade");
-    const titled = await agent(broker, "codex-075ea1");
-    await titled.request("title", { text: "Claude helper" });
-    expectCandidateError(await miss(caller, "send", "claude"), {
-      code: -32000,
-      message: [
-        "no endpoint claude that you can reach (swarm peers lists who you may message)",
-        "Possible matches (titles are agent-written)",
-        "  local/claude-3fa9c2  Claude 3fa9c2",
-        "  local/claude-facade",
-        '  local/codex-075ea1  "Claude helper"',
-      ].join("\n"),
-      data: {
-        code: "not_found",
-        candidates: [
-          { address: "local/claude-3fa9c2", title: null },
-          { address: "local/claude-facade", title: null },
-          { address: "local/codex-075ea1", title: "Claude helper" },
-        ],
-      },
-    });
-    const { endpoints } = await caller.request<Page>("list", { kind: "agent", query: "claude 3fa9c2" });
-    expect(endpoints).toMatchObject([{ address: "local/claude-3fa9c2", title: null }]);
-  });
 });

@@ -23,13 +23,13 @@ const HARNESS_WORDS: ReadonlyMap<string, string> = new Map([
 const CODED = /^(.+)-((?=[a-f]*[0-9])(?=[0-9]*[a-f])[0-9a-f]{6}(?:-(?:[2-9]|[1-9][0-9]{1,2}))?)$/
 
 /** "Claude 3fa9c2" for `local/claude-3fa9c2`; null when the handle is not a known harness and a code */
-export function codeLabel(address: string): string | null {
-  const [, short, code] = CODED.exec(address.slice(address.lastIndexOf("/") + 1)) ?? []
+export function codeLabel(address: string | null | undefined): string | null {
+  const [, short, code] = CODED.exec(address?.slice(address.lastIndexOf("/") + 1) ?? "") ?? []
   const words = short && HARNESS_WORDS.get(short)
   return words ? `${words} ${code}` : null
 }
 
 /** the title of an agent as a reader sees it: its own, else the label of its code. For display only, never stored or sent as a title */
-export function shownTitle(e: { address: string; title?: string | null }): string | null {
+export function shownTitle(e: { address?: string | null; title?: string | null }): string | null {
   return e.title || codeLabel(e.address)
 }

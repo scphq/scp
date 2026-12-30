@@ -88,12 +88,7 @@ mod tests {
         ))
         .unwrap();
         for case in fixture["labels"].as_array().unwrap() {
-            let address = case["address"].as_str().unwrap();
-            assert_eq!(
-                code_label(address).as_deref(),
-                case["label"].as_str(),
-                "{address}"
-            );
+            assert_eq!(label_of(case).as_deref(), case["label"].as_str(), "{case}");
         }
         let words = fixture["words"].as_object().unwrap();
         assert_eq!(words.len(), HARNESS_WORDS.len());

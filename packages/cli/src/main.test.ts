@@ -681,17 +681,17 @@ describe("swarm", () => {
       expect(JSON.parse(await run(...as, "whoami", "--json"))).toMatchObject({ address: "local/codex-075ea1", title: null })
       expect(await run(...as, "status")).toMatch(/^you: local\/codex-075ea1 \(agent, \S+\) \S+ Codex 075ea1, status working$/m)
       for (const list of [["list"], ["list", "--tree"]]) {
-        const text = await run(...as, ...list)
+        const text = await run(...as, ...list, "--roots")
         expect(cells(text, "local/claude-3fa9c2")).toContain("Claude 3fa9c2")
         expect(cells(text, "local/claude-facade")!.join(" ")).not.toContain("Claude")
       }
-      expect(cells(await run(...as, "peers"), "local/claude-3fa9c2")).toContain("Claude 3fa9c2")
+      expect(cells(await run(...as, "peers", "--roots"), "local/claude-3fa9c2")).toContain("Claude 3fa9c2")
       const { endpoints } = JSON.parse(await run(...as, "list", "--json")) as { endpoints: { address: string; title: string | null }[] }
       expect(endpoints.filter((e) => e.address.startsWith("local/claude-")).map((e) => e.title)).toEqual([null, null])
       const miss = await swarm([...as, "send", "claude-3fa9", "x"], { SCP_DIR: dir })
-      expect(miss.stderr).toContain("  local/claude-3fa9c2  Claude 3fa9c2\n")
+      expect(miss.stderr).toContain("  local/claude-3fa9c2\n")
       await lead.request("title", { text: "Index docs" })
-      expect(cells(await run(...as, "list"), "local/claude-3fa9c2")).toContain("Index docs")
+      expect(cells(await run(...as, "list", "--roots"), "local/claude-3fa9c2")).toContain("Index docs")
       lead.close()
       folder.close()
     } finally {

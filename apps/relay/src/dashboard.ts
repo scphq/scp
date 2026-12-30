@@ -95,8 +95,9 @@ function nowList(o: Overview, now: number, handle: string): Html {
       shown.length
         ? html`<ul class="now-list">${shown.map(({ e, g }) => {
             const wake = wakeOf(e);
+            const label = g ? null : codeLabel(e.address);
             return html`<li><div class="now-who">${hicon(e.harness)}<span class="mono">${handleOf(e.address)}</span><span class="mini">${splitAddress(e.address).machine}</span><span class="push mini"><span class="dot ${e.presence}${wake ? " wake" : ""}" aria-hidden="true"></span>${e.presence}</span></div>
-              <p class="now-what small" title="${g?.text ?? ""}">${g ? html`${g.lead}${g.lead && g.text ? " " : ""}${g.text}` : (codeLabel(e.address) ?? html`<span class="mini">no status yet</span>`)}</p></li>`;
+              <p class="now-what small" title="${g?.text ?? label ?? ""}">${g ? html`${g.lead}${g.lead && g.text ? " " : ""}${g.text}` : (label ?? html`<span class="mini">no status yet</span>`)}</p></li>`;
           })}</ul>${rows.length > NOW_MAX ? html`<p class="mini more-line">and ${rows.length - NOW_MAX} more on the <a class="mini-link" href="/orgs/${handle}/sessions">Sessions</a> tab</p>` : ""}`
         : html`<p class="empty">No agent is online or idle right now.</p>`
     }
