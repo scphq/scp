@@ -1428,7 +1428,7 @@ async fn observation_and_claim_share_the_original_hook_deadline() {
 }
 
 #[tokio::test]
-async fn failed_observations_leave_no_claim_or_resume_marker() {
+async fn manual_join_and_failed_observations_still_record_resume_ids() {
     let root = Scratch::new();
     for (harness, key, field) in [
         ("kimi", "SCP_KIMI_SESSION_FILE", "session_id"),
@@ -1441,6 +1441,13 @@ async fn failed_observations_leave_no_claim_or_resume_marker() {
         hook.env.insert(key.into(), path.clone());
         hook.payload.insert(field.into(), json!("fixture"));
         host.writable = Some(path);
+        let config = root.0.join(".config/scp/config.json");
+        std::fs::write(&config, r#"{"handles":"code","join":"manual"}"#).unwrap();
+        assert_eq!(run_hook(&hook, &host).await.unwrap(), None);
+        assert!(methods(&host).is_empty());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "fixture");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::write(config, r#"{"handles":"code"}"#).unwrap();
         for reply in [
             Err(RpcError::invalid_params("refused")),
             Ok(json!({"capabilities":[]})),
@@ -1448,7 +1455,7 @@ async fn failed_observations_leave_no_claim_or_resume_marker() {
         ] {
             Arc::get_mut(&mut host.client).unwrap().observe = reply;
             assert_eq!(run_hook(&hook, &host).await.unwrap(), None);
-            assert!(!marker.exists());
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "fixture");
             assert_eq!(methods(&host), ["hello"]);
             lock(&host.client.calls).clear();
         }

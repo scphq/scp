@@ -931,5 +931,5 @@ export async function resolveCodeClaim<T extends Claim>(claim: T, connect: (() =
 }
 
 export function codeLookup(dir: string) {
-  return (claim: Claim) => resolveCodeClaim(claim, () => connectBroker(dir, undefined, 0), CONNECT_BUDGET_MS)
+  return (claim: Claim) => resolveCodeClaim(claim, () => connectBroker(dir, undefined, CONNECT_BUDGET_MS), CONNECT_BUDGET_MS)
 }

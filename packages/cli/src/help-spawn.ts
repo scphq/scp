@@ -5,7 +5,7 @@ export const SPAWN_HELP = `${CLI_NAME} spawn [flags] [--] <harness cmd...>: run 
   e.g. ${CLI_NAME} spawn --name rev codex exec "review src/judge.ts, end with your findings"
        ${CLI_NAME} spawn claude -p "list the open TODOs in packages/cli"
 
-  --name N              its address (default <harness>-<5 random characters>)
+  --name N              its address (default <harness>-<short random suffix>)
   --title T             its title until it sets its own (default the prompt's first line)
   --no-push             your stop does not wait on it; its messages and handback still reach you after your tool
                         calls or with another worker's push

@@ -444,14 +444,10 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     let positional = hook_args(args);
     let (harness_arg, event_arg) = (positional.first().copied(), positional.get(1).copied());
     let codes = code_handles(env);
-    let defer_record = codes && env.get("SCP_TRANSPORT").map(String::as_str) != Some("cloud");
-    let record = || match harness_arg {
+    match harness_arg {
         Some("agy") => record_agy_conversation(payload, env, &|path| host.allow_write(path)),
         Some("kimi") => record_kimi_session(payload, env, &|path| host.allow_write(path)),
         _ => {}
-    };
-    if !defer_record {
-        record();
     }
     if wake_s.is_finite() && wake_s > 0.0 {
         return wake_hook(harness_arg, wake_s, hook, host, codes).await;
@@ -511,9 +507,6 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
         return Ok(None);
     }
     let endpoint = hello.as_ref().ok().and_then(|h| h.get("endpoint"));
-    if defer_record && truthy(endpoint) {
-        record();
-    }
     let session = if event.agent.is_some() {
         None
     } else {

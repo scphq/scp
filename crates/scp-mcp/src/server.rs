@@ -407,10 +407,17 @@ impl Shim {
             Membership::Dark(why) => Err(CallError::relay("unavailable", why)),
             Membership::Joined(Some(handle)) if !handle.is_empty() => {
                 let mut claim = bound;
-                claim.insert("handle".into(), Value::String(handle));
+                self.set_joined_handle(&mut claim, handle);
                 Ok(claim)
             }
             Membership::Joined(_) => Ok(bound),
+        }
+    }
+
+    fn set_joined_handle(&self, claim: &mut Claim, handle: String) {
+        claim.insert("handle".into(), Value::String(handle));
+        if self.options.observer.is_some() {
+            claim.remove("derived");
         }
     }
 
@@ -428,9 +435,7 @@ impl Shim {
             return;
         }
         *self.bound.borrow_mut() = Some(claim.clone());
-        if self.options.observer.is_none()
-            && let Some(bound) = &self.options.bound
-        {
+        if let Some(bound) = &self.options.bound {
             bound(&claim);
         }
     }
@@ -533,6 +538,14 @@ impl Shim {
             Err(error) => return Err(error),
         }
         spend();
+        if self.options.observer.is_some()
+            && plain.get("derived") == Some(&Value::Bool(true))
+            && !plain.contains_key("grant")
+        {
+            plain.remove("handle");
+            *self.bound.borrow_mut() = Some(plain.clone());
+            self.settle(&mut plain, None).await?;
+        }
         hello(plain).await
     }
 
@@ -1203,7 +1216,7 @@ impl Shim {
                         membership(&nullish_or_empty(current.get("session")))
                     && !handle.is_empty()
                 {
-                    claim.insert("handle".into(), Value::String(handle));
+                    self.set_joined_handle(&mut claim, handle);
                 }
                 let next = (self.options.connect)().await?;
                 if let Err(error) = self.settle(&mut claim, name.as_deref()).await {
@@ -2594,7 +2607,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unanswered_observations_retry_and_only_a_claim_binds_the_actual_address() {
+    async fn a_refused_ticket_observes_before_a_plain_claim_and_retries_on_failure() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for picked in [false, true] {
+                    let calls = Rc::new(RefCell::new(Vec::new()));
+                    let seen = calls.clone();
+                    let connect = broker(Rc::new(move |_, method, params| {
+                        if method == "hello" {
+                            seen.borrow_mut().push(params.clone());
+                            if params["claim"]["ticket"] == "spent" {
+                                return Err(("unauthorized", "spent"));
+                            }
+                            if params["observe"] == true && seen.borrow().len() == 2 {
+                                return Err(("EOF", "closed"));
+                            }
+                        }
+                        Ok(json!({
+                            "capabilities":[], "endpoint":{"address":"local/kept","harness":"claude-code"}
+                        }))
+                    }));
+                    let mut opts = options(connect.clone(), pending_claim());
+                    opts.observer = Some(connect);
+                    opts.claim.insert("ticket".into(), json!("spent"));
+                    if picked {
+                        opts.claim.remove("derived");
+                        opts.claim.insert("handle".into(), json!("picked"));
+                    }
+                    let shim = new_shim(opts, Rc::new(|_| {}));
+                    if !picked {
+                        assert!(shim.ensure().await.is_err());
+                        let plain = shim.session_claim().unwrap();
+                        assert!(!plain.contains_key("ticket"));
+                        assert!(!plain.contains_key("handle"));
+                    }
+                    shim.ensure().await.unwrap().close();
+                    let calls = calls.borrow();
+                    assert_eq!(calls[0]["claim"]["ticket"], "spent");
+                    if picked {
+                        assert_eq!(calls.len(), 2);
+                        assert_eq!(calls[1]["claim"]["handle"], "picked");
+                    } else {
+                        assert_eq!(calls.len(), 4);
+                        assert_eq!(calls[1]["observe"], true);
+                        assert_eq!(calls[2]["observe"], true);
+                        assert_eq!(calls[3]["claim"]["handle"], "kept");
+                    }
+                    assert!(calls.last().unwrap()["claim"].get("ticket").is_none());
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn unanswered_observations_retry_before_replacing_the_initial_binding() {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (claim, mut first) = Wire::pair();
@@ -2608,7 +2674,7 @@ mod tests {
                 let bound = Rc::new(RefCell::new(Vec::new()));
                 let bindings = bound.clone();
                 opts.bound = Some(Rc::new(move |c| {
-                    bindings.borrow_mut().push(c["handle"].clone())
+                    bindings.borrow_mut().push(c.get("handle").cloned())
                 }));
                 let shim = new_shim(opts, Rc::new(|_| {}));
                 shim.bind(pending_claim());
@@ -2630,7 +2696,7 @@ mod tests {
                     }));
                         let request = second.next("hello").await;
                         assert_eq!(request["params"]["claim"]["handle"], "kept");
-                        assert!(bound.borrow().is_empty());
+                        assert_eq!(*bound.borrow(), vec![None]);
                         second.reply(&request, hello.clone());
                         second.answer("status", json!({})).await;
                     });
@@ -2641,7 +2707,7 @@ mod tests {
                     third.reply(&request, hello.clone());
                 });
                 result.unwrap().close();
-                assert_eq!(*bound.borrow(), vec![json!("actual")]);
+                assert_eq!(*bound.borrow(), vec![None, Some(json!("actual"))]);
             })
             .await;
     }

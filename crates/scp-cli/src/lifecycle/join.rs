@@ -254,7 +254,9 @@ mod tests {
             async {
                 let line = requests.recv().await.unwrap();
                 let frame: Value = serde_json::from_slice(&line).unwrap();
-                assert_eq!(frame["params"]["claim"]["handle"], "picked");
+                let handle = frame["params"]["claim"]["handle"].as_str().unwrap();
+                assert!(scp_mcp::agent_code::code_label(handle).is_some());
+                assert_eq!(frame["params"]["claim"]["derived"], true);
                 assert_eq!(frame["params"]["join"]["handle"], "picked");
                 feed.message(json!({"id":frame["id"],"result":{}}).to_string().as_bytes());
             }

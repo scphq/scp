@@ -91,7 +91,7 @@ export const TOOLS = [
         harness: { type: "string", enum: ["claude", "codex"], description: "instead of command: claude -p <task> or codex exec <task>" },
         task: { type: "string", description: "with harness: the worker's task" },
         model: { type: "string", description: "with harness: its --model" },
-        name: { type: "string", description: "its address (default <harness>-<5 random characters>)" },
+        name: { type: "string", description: "its address (default <harness>-<short random suffix>)" },
         title: { type: "string", maxLength: 64, description: "its title until it sets its own (default the task's first line)" },
         no_push: { type: "boolean", description: "your stop does not wait on it; its messages and handback still reach you after your tool calls" },
         handback_bytes: { type: "integer", minimum: 1, maximum: LIMITS.handbackBytes, description: "hand back only the last N bytes of its final output" },

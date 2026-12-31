@@ -240,8 +240,8 @@ fn external_mcp(args: &[String]) -> bool {
 }
 
 fn background_handle(env: &Env, cwd: &str, name: Option<&str>) -> Option<String> {
-    (!code_handles(env))
-        .then(|| name.map_or_else(|| derive_handle("claude-code", cwd), str::to_owned))
+    name.map(str::to_owned)
+        .or_else(|| (!code_handles(env)).then(|| derive_handle("claude-code", cwd)))
 }
 
 fn background_line(
@@ -292,7 +292,7 @@ pub fn name_prompt(name: Option<&str>, args: &[String], env: &Env, cwd: &str) ->
     if name.is_some() || manual_join(env) || prompted {
         return Vec::new();
     }
-    if code_handles(env) {
+    if set(env, "SCP_NAME").is_none() && code_handles(env) {
         return vec![
             "--append-system-prompt".into(),
             "You are on the SCP network.".into(),
@@ -1065,7 +1065,10 @@ mod tests {
             if mode == "code" {
                 assert_eq!(prompt[1], "You are on the SCP network.");
                 assert_eq!(claimed, None);
-                assert_eq!(background_handle(&env, cwd, Some("picked")), None);
+                assert_eq!(
+                    background_handle(&env, cwd, Some("picked")).as_deref(),
+                    Some("picked")
+                );
                 assert_eq!(
                     hooks,
                     "swarm claude: background session id shows as local/actual in its hooks. swarm claude attach id opens it\n"

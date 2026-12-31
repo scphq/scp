@@ -1039,7 +1039,7 @@ pub fn code_observer(dir: &str) -> Connect {
     let dir = std::path::PathBuf::from(dir);
     Rc::new(move || {
         let dir = dir.clone();
-        Box::pin(async move { connect_within(&dir, None, 0).await })
+        Box::pin(async move { connect_within(&dir, None, CONNECT_BUDGET_MS).await })
     })
 }
 
@@ -1052,7 +1052,9 @@ async fn lookup(claim: &Claim, connect: &Connect) -> Observation {
     };
     match tokio::time::timeout(budget, request).await {
         Ok(reply) => observation(claim, reply),
-        Err(_) => Observation::Unanswered(CallError::Io("the relay observation timed out".into())),
+        Err(_) => Observation::Unanswered(CallError::Io(
+            "the relay broker did not answer in time".into(),
+        )),
     }
 }
 
@@ -1064,9 +1066,7 @@ pub async fn resolve_code_claim(
     if claim.contains_key("handle") || claim.get("derived") != Some(&Value::Bool(true)) {
         return Ok(());
     }
-    let answer = if let Some(name) = name {
-        Observation::Found(name.into())
-    } else if claim.contains_key("grant") || claim.contains_key("ticket") {
+    let answer = if name.is_some() || claim.contains_key("grant") || claim.contains_key("ticket") {
         Observation::None
     } else {
         lookup(claim, connect).await
@@ -1431,6 +1431,24 @@ mod tests {
             Some(ticket)
         );
         assert_eq!(wake_ticket(&env(&[("SCP_WAKE_TICKET", "kwt_x")])), None);
+    }
+
+    #[tokio::test]
+    async fn the_observer_retries_a_live_broker_whose_socket_appears_late() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = std::env::temp_dir().join(format!("scp-observe-{}", std::process::id()));
+                private_dir(dir.to_str().unwrap()).unwrap();
+                fs::write(dir.join("broker.lock"), std::process::id().to_string()).unwrap();
+                let connect = code_observer(dir.to_str().unwrap());
+                let (client, _listener) = tokio::join!(connect(), async {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    std::os::unix::net::UnixListener::bind(crate::client::socket_path(&dir)).unwrap()
+                });
+                client.unwrap().close();
+                fs::remove_dir_all(dir).unwrap();
+            })
+            .await;
     }
 
     #[test]

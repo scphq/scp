@@ -144,7 +144,7 @@ function externalMcp(args: string[]): boolean {
 /** the network line for an unnamed session that joins at start without a custom system prompt */
 export function namePrompt(name: string | undefined, args: string[], env: Env, cwd: string): string[] {
   if (name !== undefined || joinMode(env) === "manual" || args.some((arg) => /^--(append-)?system-prompt/.test(arg))) return []
-  if (codeHandles(env)) return ["--append-system-prompt", "You are on the SCP network."]
+  if (!env.SCP_NAME && codeHandles(env)) return ["--append-system-prompt", "You are on the SCP network."]
   const handle = env.SCP_NAME || deriveHandle("claude-code", cwd)
   return [
     "--append-system-prompt",
@@ -288,7 +288,7 @@ async function runClaudeExit(
 }
 
 export function backgroundHandle(env: Env, cwd: string, handle?: string): string | undefined {
-  return codeHandles(env) ? undefined : (handle ?? deriveHandle("claude-code", cwd))
+  return handle ?? (codeHandles(env) ? undefined : deriveHandle("claude-code", cwd))
 }
 
 /** `swarm claude --bg`: claude in the background with an scp mount that claims the name and the caller's grant, since the session's env is the daemon's */

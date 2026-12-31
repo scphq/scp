@@ -776,11 +776,11 @@ async fn serve(values: Values, env: Env) -> i32 {
     }
     let dir = relay_dir(&env);
     let thread_claim = thread_claims(&input, &claim, codes);
-    let binding = Rc::new(RefCell::new(if codes || thread_claim.is_some() {
-        Binding::default()
-    } else {
-        write_shim_binding(&shim_binding(&claim), &env)
-    }));
+    let binding = Rc::new(RefCell::new(initial_binding(
+        &claim,
+        &env,
+        thread_claim.is_some(),
+    )));
     let bound_env = env.clone();
     let rebinding = binding.clone();
     let bound: Rc<dyn Fn(&Claim)> = Rc::new(move |next| {
@@ -864,10 +864,22 @@ async fn serve(values: Values, env: Env) -> i32 {
     0
 }
 
+fn initial_binding(claim: &Claim, env: &Env, deferred: bool) -> Binding {
+    if deferred {
+        Binding::default()
+    } else {
+        write_shim_binding(&shim_binding(claim), env)
+    }
+}
+
 fn shim_binding(claim: &Claim) -> ShimBinding {
     ShimBinding {
         process: field(claim, "process").into(),
-        handle: field(claim, "handle").into(),
+        handle: claim
+            .get("handle")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| field(claim, "harness"))
+            .into(),
         harness: field(claim, "harness").into(),
     }
 }
@@ -878,6 +890,28 @@ mod tests {
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn a_manual_shim_publishes_the_process_before_its_first_claim() {
+        let dir = std::env::temp_dir().join(format!("scp-shim-manual-{}", std::process::id()));
+        let env = Env::from([
+            ("SCP_DIR".into(), dir.to_str().unwrap().into()),
+            ("SCP_SHIM_BINDING".into(), "ab12".into()),
+        ]);
+        let mut claim = Claim::new();
+        claim.insert("harness".into(), Value::from("codex"));
+        claim.insert("process".into(), Value::from("pid:123:start"));
+        for name in ["codex", "picked"] {
+            let mut binding = initial_binding(&claim, &env, false);
+            let held = crate::identity::read_shim_binding(&env, 77, None).unwrap();
+            assert_eq!(held.process, "pid:123:start");
+            assert_eq!(held.handle, name);
+            assert_eq!(claim.contains_key("handle"), name == "picked");
+            binding.remove();
+            claim.insert("handle".into(), Value::from("picked"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

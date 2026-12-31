@@ -708,8 +708,9 @@ function hookArgs(args: string[]): string[] {
 }
 
 function hookClaim(claim: ReturnType<typeof initialClaim>, options: HookOptions) {
-  const connect = () => options.connect(false, { budgetMs: 0, env: options.env })
-  return resolveCodeClaim(claim, claim.harness_session ? undefined : connect, options.remaining?.() ?? HOOK_DEADLINE_MS).catch(() => undefined)
+  const budgetMs = options.remaining?.() ?? HOOK_DEADLINE_MS
+  const connect = () => options.connect(false, { budgetMs, env: options.env })
+  return resolveCodeClaim(claim, claim.harness_session ? undefined : connect, budgetMs).catch(() => undefined)
 }
 
 /** Posts activity and offers context on one transient connection. Only printed replies are confirmed. */
@@ -732,8 +733,7 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
     payload = {}
   }
   const recordSession = harnessArg === "agy" ? recordAgyConversation : harnessArg === "kimi" ? recordKimiSession : undefined
-  const deferRecord = recordSession && options.env.SCP_TRANSPORT !== "cloud" && codeHandles(options.env)
-  if (!deferRecord) recordSession?.(payload, options.env, options.allowWrite)
+  recordSession?.(payload, options.env, options.allowWrite)
   if (Number.isFinite(wakeS) && wakeS > 0) return wakeHook(harnessArg, payload, wakeS, options)
   const event = mapHookPayload(payload, eventArg)
   if (!event || options.env.SCP_TRANSPORT === "cloud") return
@@ -764,7 +764,7 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   }
   const harnessArgs = () => (options.psTable ?? psTable)()?.get(pid)?.args
   if (hookFormat(harness, harness) === "claude-code" && unclaimedSpare(options.env, harnessArgs)) return
-  const codes = deferRecord ?? codeHandles(options.env)
+  const codes = codeHandles(options.env)
   const identify = (as: string | undefined) =>
     initialClaim({
       codes,
@@ -858,7 +858,6 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
     const offer = () => client.request<Injected>("inject", params)
     const injected = !inject ? undefined : format === "kimi" && prompted ? prompted.then(offer, offer) : offer()
     const [result, hello] = await Promise.allSettled([injected, ...posted])
-    if (deferRecord && hello?.status === "fulfilled" && (hello.value as HelloResult).endpoint) recordSession(payload, options.env, options.allowWrite)
     const ended = async () => {
       if (stop && hello?.status === "fulfilled") await queueWake(client, claim, format, (hello.value as HelloResult).endpoint, options.env)
     }

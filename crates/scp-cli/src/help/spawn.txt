@@ -3,7 +3,7 @@ swarm spawn [flags] [--] <harness cmd...>: run a worker agent under you with a r
   e.g. swarm spawn --name rev codex exec "review src/judge.ts, end with your findings"
        swarm spawn claude -p "list the open TODOs in packages/cli"
 
-  --name N              its address (default <harness>-<5 random characters>)
+  --name N              its address (default <harness>-<short random suffix>)
   --title T             its title until it sets its own (default the prompt's first line)
   --no-push             your stop does not wait on it; its messages and handback still reach you after your tool
                         calls or with another worker's push

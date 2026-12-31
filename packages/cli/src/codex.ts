@@ -355,7 +355,7 @@ function appServerPid(pid: number): number {
 }
 
 export function waitingLine(harness: "codex" | "muse", id: string, handle: string | undefined, codes: boolean, address?: string): string {
-  const name = codes ? address : handle
+  const name = codes ? (address ?? handle) : handle
   return `${CLI_NAME} ${harness}: ${name ? `${name} ` : ""}waiting for messages (${harness === "codex" ? "thread" : "session"} ${id})`
 }
 

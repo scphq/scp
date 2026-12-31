@@ -49,13 +49,7 @@ export async function relayMcpCommand(values: Values, positionals: string[]): Pr
   const dir = relayDir(process.env)
   const shim = shimClaims(shimIdentityInput(values), dir)
   const { claim, threadClaim, lookupClaim } = shim
-  let unbind = () => {}
-  const bound = (next: Claim) => {
-    unbind()
-    unbind = writeShimBinding({ process: next.process ?? "", handle: next.handle ?? "", harness: next.harness ?? "" }, process.env)
-  }
-  if (!threadClaim && !lookupClaim) bound(claim)
-  const clear = () => unbind()
+  const { bound, clear } = shimBinding(shim, process.env)
   process.on("exit", clear)
   const parent = process.ppid
   const orphaned = setInterval(() => {
@@ -80,9 +74,20 @@ export async function relayMcpCommand(values: Values, positionals: string[]): Pr
   } finally {
     clearInterval(orphaned)
     process.off("exit", clear)
-    unbind()
+    clear()
   }
   return 0
+}
+
+export function shimBinding({ claim, threadClaim }: ReturnType<typeof shimClaims>, env: IdentityInput["env"]) {
+  let clear = () => {}
+  const bound = (next: Claim) => {
+    clear()
+    const harness = next.harness ?? ""
+    clear = writeShimBinding({ process: next.process ?? "", handle: next.handle ?? harness, harness }, env)
+  }
+  if (!threadClaim) bound(claim)
+  return { bound, clear: () => clear() }
 }
 
 export function shimClaims(identity: IdentityInput, dir: string) {

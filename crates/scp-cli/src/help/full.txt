@@ -121,7 +121,7 @@ scopes (selectors are comma-separated, e.g. tree:parent,tree:children,group:team
                                                  --fg (the default at a human's terminal) runs the harness in the foreground
                                                  instead, passing on its output and exit code; a script that needs the exit code
                                                  passes --fg.
-                                                 Without --name the worker is <harness>-<5 random characters>, without --title
+                                                 Without --name the worker is <harness>-<short random suffix>, without --title
                                                  its title is the prompt's first line, and without --scope, --rules, --in, --out
                                                  or --allow its scope is parent.
                                                  The grant is bound to this process, so the harness's MCP server claims it

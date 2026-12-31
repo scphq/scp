@@ -341,7 +341,11 @@ pub fn waiting_line(
     codes: bool,
     address: Option<&str>,
 ) -> String {
-    let name = if codes { address } else { Some(handle) };
+    let name = if codes {
+        address.or_else(|| (!handle.is_empty()).then_some(handle))
+    } else {
+        Some(handle)
+    };
     let prefix = name.map(|n| format!("{n} ")).unwrap_or_default();
     let kind = if harness == "codex" {
         "thread"
@@ -590,13 +594,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn headless_code_lines_only_use_observed_addresses() {
+    fn headless_lines_show_picked_names_and_observed_addresses() {
         for codes in [false, true] {
-            let codex = if codes { "" } else { "cx " };
             let muse = if codes { "local/actual" } else { "mu" };
             assert_eq!(
                 waiting_line("codex", "id", "cx", codes, None),
-                format!("swarm codex: {codex}waiting for messages (thread id)")
+                "swarm codex: cx waiting for messages (thread id)"
             );
             assert_eq!(
                 waiting_line("muse", "id", "mu", codes, Some("local/actual")),
@@ -604,7 +607,7 @@ mod tests {
             );
         }
         assert_eq!(
-            waiting_line("muse", "id", "mu", true, None),
+            waiting_line("muse", "id", "", true, None),
             "swarm muse: waiting for messages (session id)"
         );
     }

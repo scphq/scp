@@ -1,5 +1,5 @@
 import { afterAll, afterEach, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { join } from "node:path"
 import { PassThrough, Readable } from "node:stream"
@@ -9,8 +9,8 @@ import { backgroundHandle, backgroundLine, namePrompt } from "./claude"
 import { readState, startOutcome } from "./claude-bg"
 import { waitingLine } from "./codex"
 import { HOOK_DEADLINE_MS, NO_INJECT, runHook, WAKE } from "./hooks"
-import { codeLookup, type IdentityInput, initialClaim, relayIdentity, writeMuseLaunch } from "./identity"
-import { shimClaims } from "./mcp"
+import { codeLookup, type IdentityInput, initialClaim, readShimBinding, relayIdentity, writeMuseLaunch } from "./identity"
+import { shimBinding, shimClaims } from "./mcp"
 import { setSetupConfig } from "./relay"
 import { spawnName } from "./remote-spawn"
 import { workerName } from "./spawn"
@@ -26,6 +26,7 @@ afterAll(() => rmSync(root, { recursive: true, force: true }))
 const cwd = join(root, "fern")
 mkdirSync(join(cwd, ".git"), { recursive: true })
 const thread = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
+const spent = `kwt_${"b".repeat(64)}`
 const code = /^claude-(?=[a-f]*[0-9])(?=[0-9]*[a-f])[a-f0-9]{6}$/
 
 function home(mode?: "folder" | "code") {
@@ -74,6 +75,11 @@ async function stub(dir: string, reply: Reply | Reply[] = "found", address?: str
         frames.push({ connection, method, params })
         const observe = params.observe && params.self
         const answer = observe && Array.isArray(reply) ? reply[observations++] : reply
+        const send = (body: object) => socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...body })}\n`)
+        if (params.claim?.ticket === spent) {
+          send({ error: { code: -32000, message: "spent", data: { code: "unauthorized" } } })
+          continue
+        }
         if (params.claim) {
           rows.add(params.claim.handle)
           address ??= `local/${params.claim.handle}`
@@ -86,7 +92,6 @@ async function stub(dir: string, reply: Reply | Reply[] = "found", address?: str
             : { address: "team/desk/kept", harness: typeof answer === "object" && "harness" in answer ? answer.harness : "claude-code" }
           : { address, parent, harness: params.claim?.harness, title: null }
         const result = method === "inject" ? { offered: [] } : method === "whoami" ? { address, labels: {} } : { endpoint, capabilities: [] }
-        const send = (body: object) => socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...body })}\n`)
         const delay = params.claim ? claimDelay : observe && typeof answer === "number" ? answer : 0
         if (delay) {
           const timer = setTimeout(() => send({ result }), delay)
@@ -232,7 +237,8 @@ async function joinFixture(reply: Reply | Reply[]) {
   const env = { ...home("code"), SCP_HARNESS: "codex" }
   writeFileSync(join(env.PATH, "ps"), `#!/bin/sh\necho "${process.pid} 1 Wed Jan 1 00:00:00 2025 claude"\n`, { mode: 0o700 })
   const broker = await stub(env.SCP_DIR, reply)
-  const run = () => command(env, 'import { joinCommand } from "./join"; await joinCommand({ harness: "claude" }, [], process.cwd(), console.log)')
+  const run = (...names: string[]) =>
+    command(env, `import { joinCommand } from "./join"; await joinCommand({ harness: "claude" }, ${JSON.stringify(names)}, process.cwd(), console.log)`)
   return { broker, run }
 }
 
@@ -245,6 +251,25 @@ for (const harness of ["claude-code", "mcp", "hook", "cli", "shell", null]) {
     expectKept(broker)
   })
 }
+
+test("a picked join name goes only in join.handle", async () => {
+  const { broker, run } = await joinFixture("empty")
+  const result = await run("lead")
+  expect([result.exit, result.stderr]).toEqual([0, ""])
+  expect(methods(broker.frames)).toEqual(["hello"])
+  expect(broker.frames[0]?.params).toMatchObject({ claim: { derived: true, handle: expect.stringMatching(code) }, join: { handle: "lead" } })
+})
+
+test("relay_join sends the picked name only in join.handle", async () => {
+  const env = home("code")
+  setSetupConfig(env, "manual", "code")
+  const { frames, connect } = await stub(env.SCP_DIR)
+  const input = new PassThrough()
+  const server = runRelayMcp({ ...shimClaims(identity(env), env.SCP_DIR), connect, input, output: () => {} })
+  input.end('{"id":1,"method":"initialize","params":{}}\n{"id":2,"method":"tools/call","params":{"name":"relay_join","arguments":{"name":"lead"}}}\n')
+  await server
+  expect(frames[0]?.params).toMatchObject({ claim: { derived: true, handle: expect.stringMatching(code) }, join: { handle: "lead" } })
+})
 
 test("join leaves another harness on its handle and draws its own code", async () => {
   const { broker, run } = await joinFixture({ harness: "muse" })
@@ -282,6 +307,54 @@ test(
   },
   CONNECT_BUDGET_MS + 5000,
 )
+
+test("the observer retries a live broker whose socket appears late", async () => {
+  const env = home("code")
+  writeFileSync(join(env.SCP_DIR, "broker.lock"), String(process.pid))
+  const initial = initialClaim({ ...identity(env), codes: true })
+  const [result] = await Promise.all([codeLookup(env.SCP_DIR)(initial), Bun.sleep(60).then(() => stub(env.SCP_DIR))])
+  expect(result.handle).toBe("kept")
+})
+
+test("the hook observer connects with only the remaining time", async () => {
+  const env = home("code")
+  const { connect } = await stub(env.SCP_DIR)
+  const budgets: (number | undefined)[] = []
+  await runHook(["claude", "SessionStart", NO_INJECT], {
+    ...identity(env),
+    env,
+    stdin: Readable.from(["{}"]),
+    remaining: () => 487,
+    connect: (_, retry) => {
+      budgets.push(retry?.budgetMs)
+      return connect()
+    },
+  })
+  expect(budgets).toHaveLength(2)
+  expect(budgets[1]).toBe(487)
+})
+
+test("a refused wake ticket observes before a plain claim and retries a failed observation", async () => {
+  const env = { ...home("code"), SCP_WAKE_TICKET: spent }
+  const { frames, connect } = await stub(env.SCP_DIR, ["closed", "found"])
+  const input = new PassThrough()
+  const server = runRelayMcp({ ...shimClaims(identity(env), env.SCP_DIR), connect, input, output: () => {}, heartbeatMs: 25 })
+  try {
+    const end = Date.now() + 1500
+    while (!frames.some((f) => f.method === "status") && Date.now() < end) await Bun.sleep(5)
+    expect(frames.slice(0, 4).map((f) => f.params.observe ?? f.params.claim?.handle)).toEqual([expect.stringMatching(code), true, true, "kept"])
+    expect(frames[0]?.params.claim?.ticket).toBe(env.SCP_WAKE_TICKET)
+    expect(frames[3]?.params.claim?.ticket).toBeUndefined()
+  } finally {
+    input.end()
+    await server
+  }
+  const direct = await start(identity({ ...home("code"), SCP_WAKE_TICKET: spent }))
+  expect(direct.map((f) => f.params.observe ?? f.params.claim?.handle ?? f.method)).toEqual([expect.stringMatching(code), true, "kept", "status"])
+  const named = await start(identity({ ...home("code"), SCP_WAKE_TICKET: spent, SCP_NAME: "picked" }))
+  expect(methods(named)).toEqual(["hello", "hello", "status"])
+  expect(named[1]?.params.claim?.handle).toBe("picked")
+})
 
 test("a reconnect without a token reuses the settled claim", async () => {
   const env = home("code")
@@ -369,7 +442,7 @@ test(
   HOOK_DEADLINE_MS + 3000,
 )
 
-test("a failed hook observation leaves no resume marker", async () => {
+test("a hook records the resume id even when the observation fails", async () => {
   const env = home("code")
   const marker = join(env.SCP_DIR, "session")
   const broker = await stub(env.SCP_DIR, ["refused", "empty"])
@@ -381,10 +454,59 @@ test("a failed hook observation leaves no resume marker", async () => {
       connect: broker.connect,
     })
   await run()
-  expect(existsSync(marker)).toBeFalse()
+  expect(readFileSync(marker, "utf8")).toBe("fixture")
   expect(claim(broker.frames)).toBeUndefined()
   await run()
   expect(existsSync(marker)).toBeTrue()
+})
+
+test("manual join records launcher resume ids before skipping the claim", async () => {
+  for (const [harness, file, field] of [
+    ["kimi", "SCP_KIMI_SESSION_FILE", "session_id"],
+    ["agy", "SCP_AGY_CONVERSATION_FILE", "conversationId"],
+  ] as const) {
+    const env = home("code")
+    setSetupConfig(env, "manual", "code")
+    const marker = join(env.SCP_DIR, "session")
+    await runHook([harness, "SessionStart", NO_INJECT], {
+      ...identity(env),
+      env: { ...env, [file]: marker },
+      stdin: Readable.from([JSON.stringify({ [field]: "fixture" })]),
+      connect: async () => {
+        throw Error("unexpected connection")
+      },
+    })
+    expect(readFileSync(marker, "utf8")).toBe("fixture")
+  }
+})
+
+test("a manual shim publishes its process before claiming and replaces the binding after hello", async () => {
+  for (const name of [undefined, "picked"]) {
+    const env = { ...home("code"), SCP_SHIM_BINDING: "ab12", ...(name ? { SCP_NAME: name } : {}) }
+    setSetupConfig(env, "manual", "code")
+    const shim = shimClaims(identity(env, "codex"), env.SCP_DIR)
+    const binding = shimBinding(shim, env)
+    cleanups.push(binding.clear)
+    const read = () => readShimBinding(env, 77, undefined)
+    expect(read()).toEqual({ process: key, harness: "codex", handle: name ?? "codex" })
+    expect(shim.claim.handle).toBe(name)
+    const { frames, connect } = await stub(env.SCP_DIR, "empty", "local/actual")
+    const input = new PassThrough()
+    const server = runRelayMcp({ ...shim, connect, input, output: () => {}, bound: binding.bound })
+    try {
+      expect(shim.membership(key)).toHaveProperty("dark")
+      writeSessionMarker(env.SCP_DIR, key, { joined: true, handle: "joined" })
+      input.write('{"id":1,"method":"initialize","params":{}}\n{"id":2,"method":"tools/call","params":{"name":"relay_whoami"}}\n')
+      const end = Date.now() + 1500
+      while (read()?.handle !== "actual" && Date.now() < end) await Bun.sleep(5)
+      expect(read()?.handle).toBe("actual")
+      expect(claim(frames)?.handle).toBe("joined")
+      expect(claim(frames)?.derived).toBeUndefined()
+    } finally {
+      input.end()
+      await server
+    }
+  }
 })
 
 test("a wake hook observes before claiming without a session id", async () => {
@@ -479,6 +601,7 @@ for (const mode of ["code", "folder"] as const) {
         : "You are on the SCP network as claude-fern. Pick a short descriptive name for yourself with `swarm name <name>` when you know what you're working on.",
     ])
     expect(namePrompt("picked", [], env, cwd)).toEqual([])
+    expect(namePrompt(undefined, [], { ...env, SCP_NAME: "picked" }, cwd)[1]).toContain("on the SCP network as picked.")
     const shown = { address: "local/actual", connections: 1, parent: "local/lead" }
     expect(backgroundLine("id", claimed, true, shown)).toBe(
       "swarm claude: background session id is local/actual on SCP under local/lead; messages wake it through its inbox. swarm claude attach id opens it",
@@ -488,7 +611,7 @@ for (const mode of ["code", "folder"] as const) {
     if (mode === "code") {
       expect(hooks).not.toContain("local/claude-fern")
       expect(backgroundLine("id", claimed, true)).not.toContain("local/")
-      expect(backgroundLine("id", backgroundHandle(env, cwd, "picked"), false)).not.toContain("local/")
+      expect(backgroundLine("id", backgroundHandle(env, cwd, "picked"), false)).toContain("local/picked")
     } else {
       expect(hooks).toBe(
         "swarm claude: background session id is not on SCP yet: it claims local/claude-fern once its scp server connects, and its hooks show it as local/actual. swarm claude attach id opens it",
@@ -513,12 +636,18 @@ for (const mode of ["code", "folder"] as const) {
     expect(state).toMatchObject({ sessionId: thread, cwd, failed: { at: 1 } })
     if (mode === "code") expect(state).not.toHaveProperty("handle")
     else expect(state?.handle).toBe("claude-fern")
+    await startOutcome(id, backgroundHandle(env, cwd, "picked"), env, {
+      exec: async () => ({ code: 0, out: JSON.stringify([entry]) }),
+      now: () => 1,
+    })
+    expect(readState(env, id)?.handle).toBe("picked")
   })
 
   test(`${mode} headless Codex and Muse waiting lines`, () => {
     const codes = mode === "code"
-    expect(waitingLine("codex", "id", "cx", codes)).toBe(`swarm codex: ${codes ? "" : "cx "}waiting for messages (thread id)`)
+    expect(waitingLine("codex", "id", "cx", codes)).toBe("swarm codex: cx waiting for messages (thread id)")
+    expect(waitingLine("codex", "id", undefined, codes)).toBe("swarm codex: waiting for messages (thread id)")
     expect(waitingLine("muse", "id", "mu", codes, "local/actual")).toBe(`swarm muse: ${codes ? "local/actual" : "mu"} waiting for messages (session id)`)
-    expect(waitingLine("muse", "id", "mu", codes)).toBe(`swarm muse: ${codes ? "" : "mu "}waiting for messages (session id)`)
+    expect(waitingLine("muse", "id", "mu", codes)).toBe("swarm muse: mu waiting for messages (session id)")
   })
 }

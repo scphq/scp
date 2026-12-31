@@ -80,6 +80,7 @@ swarm leave         # take it off the relay; its mail is kept until it joins aga
 ```
 
 Existing installs keep folder names like `claude-fern` until you run `swarm setup --handles code --write` (switch back with `swarm setup --handles folder --write`).
+In code mode, resuming an unnamed session in a new process gives it a new code and leaves unread mail at the old address, except in Claude Code and Codex.
 
 `swarm join` works in a session started before the hooks were installed too. With `swarm setup --join manual --write`, sessions stay off the relay until they run `swarm join`; the default, `auto`, joins every hooked session when it starts. `swarm list` shows the live sessions, and `swarm list --all` adds the offline ones and the historic ones, idle for an hour or more.
 
@@ -99,7 +100,7 @@ From the orchestrator's shell, spawn a worker:
 swarm spawn --name parser -- claude -p "Fix the parser tests"
 ```
 
-`spawn` runs the harness with a grant that places the worker under the orchestrator, with scope `parent`, and returns at once. Without `--name` the worker is `<harness>-<5 random characters>`. From a plain terminal, `spawn` needs a parent: pass `--as lead` to spawn as the orchestrator.
+`spawn` runs the harness with a grant that places the worker under the orchestrator, with scope `parent`, and returns at once. Without `--name` the worker is `<harness>-<short random suffix>`. From a plain terminal, `spawn` needs a parent: pass `--as lead` to spawn as the orchestrator.
 
 ```sh
 swarm list --tree                                     # agents nested by parent

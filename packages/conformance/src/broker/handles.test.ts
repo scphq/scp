@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -63,8 +63,8 @@ async function setup(start: Start, mode: Mode, folder: string) {
       await terminate(old);
     }
   }
-  function mcp(dir = target.dir, idless = false) {
-    const child = Bun.spawn([...command, "mcp", "--harness", "claude"], {
+  function mcp(dir = target.dir, idless = false, harness = "claude") {
+    const child = Bun.spawn([...command, "mcp", "--harness", harness], {
       cwd,
       env: { ...env, SCP_DIR: dir, ...(!idless && { CLAUDE_CODE_SESSION_ID: session }) },
       stdin: "pipe",
@@ -100,9 +100,9 @@ async function setup(start: Start, mode: Mode, folder: string) {
       );
     }
     const ready = request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "1" } });
-    async function call(name: string): Promise<string> {
+    async function call(name: string, args = {}): Promise<string> {
       await ready;
-      const result = await request("tools/call", { name, arguments: {} });
+      const result = await request("tools/call", { name, arguments: args });
       return result.content[0].text;
     }
     return {
@@ -116,6 +116,20 @@ async function setup(start: Start, mode: Mode, folder: string) {
         return match[1]!;
       },
     };
+  }
+  async function manualCodex() {
+    writeFileSync(join(target.home, config), JSON.stringify({ handles: mode, join: "manual" }));
+    Object.assign(env, { SCP_HARNESS: "codex", SCP_SHIM_BINDING: "ab12" });
+    const shim = mcp(target.dir, true, "codex");
+    await shim.ready;
+    const binding = () => JSON.parse(readFileSync(join(target.dir, "bindings/key-ab12.json"), "utf8"));
+    expect(binding()).toMatchObject({ process: harnessKey(), harness: "codex" });
+    async function joinShell(...args: string[]) {
+      const child = Bun.spawn([...command, "join", ...args, "--json"], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const [exit, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+      return { exit, stdout, stderr };
+    }
+    return { shim, binding, joinShell };
   }
   async function proxy(options: ProxyOptions) {
     const relay = await intercept(broker, options);
@@ -135,6 +149,7 @@ async function setup(start: Start, mode: Mode, folder: string) {
     begin,
     ended,
     mcp,
+    manualCodex,
     proxy,
     async close() {
       for (const stop of cleanup.reverse()) await stop();
@@ -228,6 +243,54 @@ brokerSuite("broker handle selection", (start) => {
       }
     });
   }
+
+  for (const mode of ["folder", "code"] as const) {
+    check(
+      `${mode}: joining by name cannot take an offline endpoint or its mail`,
+      async (s) => {
+        const old = "pid:999999:old";
+        const lead = await s.broker.hook({ handle: "lead", harness: "codex", process: old, session: old });
+        const id = lead.hello.endpoint!.id;
+        await s.human.request("send", { to: "lead", body: mail });
+        await lead.request("event", { kind: "session_end" });
+        await lead.close();
+        await waitFor(async () => (await s.one()).presence === "offline", "lead offline");
+        const { shim, joinShell } = await s.manualCodex();
+        const refused = await joinShell("lead");
+        const reason = "lead is held by an offline endpoint";
+        expect(refused.exit).not.toBe(0);
+        expect(refused.stderr).toContain(reason);
+        await expect(shim.call("relay_join", { name: "lead" })).rejects.toThrow(reason);
+        expect(await s.one()).toMatchObject({ id, address: "local/lead", presence: "offline" });
+        const owner = await s.broker.agent("lead", "codex", {}, { process: old, session: old });
+        expect(owner.id).toBe(id);
+        expect(await owner.request("inbox")).toMatchObject({ messages: [{ body: { text: mail } }] });
+      },
+      mode,
+    );
+  }
+
+  check("manual code mode publishes the shim before swarm join and replaces its binding", async (s) => {
+    const { shim, binding, joinShell } = await s.manualCodex();
+    expect(binding().handle).toBe("codex");
+    expect(await s.agents()).toEqual([]);
+    const joined = await joinShell("worker");
+    expect([joined.exit, joined.stderr]).toEqual([0, ""]);
+    expect(JSON.parse(joined.stdout).address).toBe("local/worker");
+    expect(await shim.address()).toBe("local/worker");
+    expect(binding().handle).toBe("worker");
+    expect(await s.one()).toMatchObject({ address: "local/worker" });
+  });
+
+  check("swarm join without a name draws one code and keeps it", async (s) => {
+    const { shim, joinShell } = await s.manualCodex();
+    const joined = await joinShell();
+    expect([joined.exit, joined.stderr]).toEqual([0, ""]);
+    const { address, id } = JSON.parse(joined.stdout);
+    expect(address).toMatch(/^local\/codex-(?=[a-f]*[0-9])(?=[0-9]*[a-f])[a-f0-9]{6}$/);
+    expect(await shim.address()).toBe(address);
+    expect(await s.one()).toMatchObject({ id, address });
+  });
 
   for (const mode of ["code", "folder", "unset"] as const) {
     for (const first of ["hook", "MCP"]) {
@@ -407,9 +470,16 @@ brokerSuite("broker handle selection", (start) => {
   for (const delay of [300, 1000, 4500]) {
     check(`idless hook: ${delay} ms broker delay shares the start deadline`, async (s) => {
       const key = harnessKey();
-      const seed = await s.broker.agent("claude-3fa9c2", "claude-code", {}, { session: key, process: key, derived: true });
-      const { id, address } = seed;
+      // Ending the session clears its session key. Only the process lookup can recover the handle.
+      const seed = await s.broker.hook({ handle: "claude-3fa9c2", session: key, process: key, derived: true });
+      const { id, address } = seed.hello.endpoint!;
       await seed.request("status", { state: "waiting" });
+      await seed.request("event", { kind: "session_end" });
+      await seed.close();
+      await waitFor(async () => (await s.one()).presence === "offline", "seed offline");
+      const observed = await s.broker.observer({ self: [key] });
+      expect(observed.hello.endpoint?.id).toBe(id);
+      await observed.close();
       const relay = await s.proxy({ delay, fallback: !s.native, delayHello: s.native });
       const options = { dir: relay.dir, idless: true };
       const { stdout, elapsed } = await s.hook("SessionStart", options);
@@ -419,7 +489,7 @@ brokerSuite("broker handle selection", (start) => {
         expect(elapsed).toBeGreaterThanOrEqual(3450);
         expect(stdout).toBe("");
         expect(relay.claims).toHaveLength(0);
-        expect(await s.one()).toMatchObject({ id, address, status: { state: "waiting" } });
+        expect(await s.one()).toMatchObject({ id, address, presence: "offline" });
         await s.begin(options);
       } else {
         expect(elapsed).toBeGreaterThanOrEqual(delay - 10);
@@ -444,7 +514,7 @@ brokerSuite("broker handle selection", (start) => {
       await shim.ready;
       if (delay === Infinity) {
         await waitFor(() => shim.stderr().includes("could not reach the relay broker yet"), "failed initial claim", CONNECT_BUDGET_MS + 3000);
-        expect(shim.stderr()).toMatch(/did not answer in time|observation timed out/);
+        expect(shim.stderr()).toContain("the relay broker did not answer in time");
         expect(performance.now() - began).toBeGreaterThanOrEqual(CONNECT_BUDGET_MS - 50);
         expect(relay.claims).toHaveLength(0);
         expect(await s.one()).toMatchObject({ id, address });
