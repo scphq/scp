@@ -13,7 +13,7 @@ import { parse } from "smol-toml"
 import { attribute, attributed, validateUnder, optionsBefore, ROOT_HELP } from "./attribute"
 import { codexOwner, codexThread, heldThreadText } from "./codex-queue"
 import { RelayUsage, startDaemon } from "./common"
-import { CODEX_VALUED, readPsTable, initialClaim } from "./identity"
+import { CODEX_VALUED, readPsTable, drawsCode, initialIdentity } from "./identity"
 import { codexMount, codexOverrides, toml } from "./spawn"
 import { codeHandles } from "./relay"
 import { SELF } from "./term"
@@ -355,7 +355,7 @@ function appServerPid(pid: number): number {
 }
 
 export function waitingLine(harness: "codex" | "muse", id: string, handle: string | undefined, codes: boolean, address?: string): string {
-  const name = codes ? (address ?? handle) : handle
+  const name = codes && drawsCode(harness) ? (address ?? handle) : handle
   return `${CLI_NAME} ${harness}: ${name ? `${name} ` : ""}waiting for messages (${harness === "codex" ? "thread" : "session"} ${id})`
 }
 
@@ -516,8 +516,14 @@ export async function codexCommand(args: string[]): Promise<number> {
     if (stopping) return 0
     waker = new CodexWaker(socket, threadId)
     const pid = appServerPid(server.pid!)
-    const codes = codeHandles(launch.env)
-    const claim = initialClaim({ codes, harness: "codex", fallbackHarness: "codex", cwd, env: launch.env, harnessPid: () => pid })
+    const { claim, codes } = initialIdentity({
+      codes: codeHandles(launch.env),
+      harness: "codex",
+      fallbackHarness: "codex",
+      cwd,
+      env: launch.env,
+      harnessPid: () => pid,
+    })
     const broker = relayDir(launch.env)
     let lines = ""
     channel = runRelayMcp({

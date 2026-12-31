@@ -374,7 +374,7 @@ const namesHarness = (words: string[]): boolean =>
   words.some((word) => !word.startsWith("-") && word.split("/").some((part) => HARNESSES.has(part.toLowerCase().replace(/\..*$/, ""))))
 
 /** harness ids by the program or package name a harness process runs as */
-const HARNESS_IDS = new Map([
+export const HARNESS_IDS: ReadonlyMap<string, string> = new Map([
   ["claude", "claude-code"],
   ["claude-code", "claude-code"],
   ["codex", "codex"],
@@ -822,11 +822,30 @@ export function unclaimedSpare(env: Env, args: () => string | undefined, exists:
   return socket !== undefined && exists(socket)
 }
 
+function sessionSource(harness: string) {
+  switch (hookFormat(harness, harness)) {
+    case "claude-code":
+      return { keys: ["CLAUDE_CODE_SESSION_ID"], pattern: HARNESS_SESSION }
+    case "codex":
+      return { keys: ["CODEX_THREAD_ID", "SCP_CODEX_THREAD"], pattern: CODEX_THREAD }
+  }
+}
+
+export function drawsCode(harness: string): boolean {
+  return sessionSource(normalizeHarness(harness, "mcp")) !== undefined
+}
+
+type InitialClaim = Claim & { harness: string; session: string; process: string; cwd: string }
+
+export function initialClaim(input: IdentityInput & { codes: boolean }): InitialClaim {
+  return initialIdentity(input).claim
+}
+
 /**
  * the claim a shim or hook makes for this harness session; a muse process a launcher left a session and launcher for claims as $SCP_SESSION
  * and $SCP_HARNESS_PID would. A codex thread an app server hosts beside others (the desktop app, an IDE's) claims by its thread, `codex:<id>`
  */
-export function initialClaim(input: IdentityInput & { codes: boolean }): Claim & { harness: string; session: string; process: string; cwd: string } {
+export function initialIdentity(input: IdentityInput & { codes: boolean }): { claim: InitialClaim; codes: boolean } {
   const resolved = resolveHarness(input.harness, input.env, input.fallbackHarness)
   const pid = input.harnessPid(resolved)
   const detected = (GENERIC_HARNESSES.has(resolved) && input.inferHarness?.(pid)) || resolved
@@ -841,7 +860,8 @@ export function initialClaim(input: IdentityInput & { codes: boolean }): Claim &
   const own = processKey(pid, input.startOf)
   const launched = harness === "muse" && !input.env.SCP_NAME && !input.env.SCP_GRANT ? readMuseLaunch(own, input.env, input.stateDir) : undefined
   const given = input.as ?? input.env.SCP_NAME ?? launched?.name
-  const handle = given ?? (input.codes ? undefined : harness === "claude-cowork" ? coworkHandle(input.env) : deriveHandle(harness, cwd))
+  const codes = input.codes && drawsCode(provider)
+  const handle = given ?? (codes ? undefined : harness === "claude-cowork" ? coworkHandle(input.env) : deriveHandle(harness, cwd))
   const grant = input.env.SCP_GRANT || launched?.grant
   const under = input.env.SCP_UNDER || launched?.under
   const harnessProcess = launched?.launcher ?? own
@@ -850,12 +870,8 @@ export function initialClaim(input: IdentityInput & { codes: boolean }): Claim &
   const hint =
     harness === "claude-code" && input.env.SCP_TRANSPORT !== "cloud" && BINDING_PROCESS.test(harnessProcess) ? input.readProcessKey?.(claimed) : undefined
   const keys = input.lineageOf ? input.lineageOf(claimed) : lineage(claimed, ps() ?? new Map())
-  const harnessSession =
-    provider === "claude-code"
-      ? [input.harnessSession, input.env.CLAUDE_CODE_SESSION_ID].find((id) => id !== undefined && HARNESS_SESSION.test(id))
-      : provider === "codex"
-        ? [input.harnessSession, input.env.CODEX_THREAD_ID, input.env.SCP_CODEX_THREAD].find((id) => id !== undefined && CODEX_THREAD.test(id))
-        : undefined
+  const source = sessionSource(provider)
+  const harnessSession = source && [input.harnessSession, ...source.keys.map((key) => input.env[key])].find((id) => id !== undefined && source.pattern.test(id))
   const resumed = input.harnessOrigin !== undefined && HARNESS_SESSION.test(input.harnessOrigin) ? input.harnessOrigin : undefined
   const args = provider === "claude-code" ? ps()?.get(pid)?.args : undefined
   const background = harnessSession !== undefined && (backgroundSpare(args) || forkOrigin(args) !== undefined)
@@ -869,7 +885,7 @@ export function initialClaim(input: IdentityInput & { codes: boolean }): Claim &
     !input.env.SCP_SESSION &&
     !input.env.SCP_SHIM_BINDING &&
     (harness === "codex-desktop" || appServer(ps()?.get(pid)?.args))
-  return {
+  const claim: InitialClaim = {
     ...(handle !== undefined ? { handle } : {}),
     harness,
     cwd,
@@ -885,6 +901,7 @@ export function initialClaim(input: IdentityInput & { codes: boolean }): Claim &
     ...(harnessSession ? { harness_session: harnessSession } : {}),
     ...(origin ? { harness_origin: origin, ...(backgroundHandoff(input.env, dispatch) ? { harness_handoff: true } : {}) } : {}),
   }
+  return { claim, codes }
 }
 
 /** An immediate claim, without a broker connection to check for a previous handle. */

@@ -977,8 +977,7 @@ async fn serve(run: &Rc<Run>, session: &Session<'_>) -> Done {
         .as_ref()
         .map_or(0, |child| i64::from(child.pid()));
     let pid = app_server_pid(pid);
-    let codes = scp_mcp::membership::code_handles(&launch.env);
-    let claim = launcher_claim("codex", cwd, &launch.env, pid, codes);
+    let (claim, codes) = launcher_claim("codex", cwd, &launch.env, pid);
     let broker = relay_dir(&launch.env);
     let connect = broker_connect(&broker, router_env);
     let ended = Rc::new(Cell::new(false));

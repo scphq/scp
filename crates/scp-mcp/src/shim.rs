@@ -2,7 +2,7 @@
 
 use crate::identity::{
     Binding, IdentityInput, ShimBinding, code_observer, cowork_live, field, initial_claim,
-    relay_dir, relay_identity, safe_cwd, wake_ticket, write_shim_binding,
+    initial_identity, relay_dir, relay_identity, safe_cwd, wake_ticket, write_shim_binding,
 };
 use crate::ps::{
     Env, PsCommTable, SHELL_PS_TIMEOUT_MS, Table, app_server, harness_at, harness_pid, js_integer,
@@ -762,7 +762,7 @@ async fn serve(values: Values, env: Env) -> i32 {
     let parentage = Parentage::of(&env);
     let input = identity_input(&values, &env, parentage);
     let codes = crate::membership::code_handles(&env);
-    let mut claim = initial_claim(&input, codes);
+    let (mut claim, codes) = initial_identity(&input, codes);
     crate::identity::attach_process_key(&mut claim, &env);
     if let Some(ticket) = wake_ticket(&env) {
         claim.insert("ticket".into(), Value::String(ticket));

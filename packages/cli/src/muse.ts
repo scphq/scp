@@ -9,7 +9,7 @@ import { codeHandles } from "./relay"
 import { connectCodexChannel, waitingLine } from "./codex"
 import { attribute, attributed, validateUnder, ROOT_HELP } from "./attribute"
 import { RelayUsage, startDaemon } from "./common"
-import { processKey, initialClaim, writeMuseLaunch } from "./identity"
+import { processKey, initialIdentity, writeMuseLaunch } from "./identity"
 import { mcpFile, mountedEntry } from "./setup"
 import { MUSE_MODE, MUSE_MODES_ALLOWED, museModes } from "./spawn"
 import { safeCwd } from "./cwd"
@@ -387,8 +387,7 @@ export async function museCommand(args: string[]): Promise<number> {
     ])
     if (stopping) return 0
     if (!started || died) throw failure()
-    const codes = codeHandles(env)
-    const claim = initialClaim({ codes, harness: "muse", fallbackHarness: "muse", cwd, env, harnessPid: () => server.pid! })
+    const { claim, codes } = initialIdentity({ codes: codeHandles(env), harness: "muse", fallbackHarness: "muse", cwd, env, harnessPid: () => server.pid! })
     const deadline = Date.now() + BIND_TIMEOUT_MS
     const bind = (until: () => boolean) =>
       connectCodexChannel(

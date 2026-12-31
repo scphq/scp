@@ -3,7 +3,7 @@
 use crate::fleet::json::Json;
 use crate::open::{errno_words, start_broker};
 use scp_mcp::client::{CallError, Client, Start, connect_or_start};
-use scp_mcp::identity::{IdentityInput, initial_claim};
+use scp_mcp::identity::{IdentityInput, draws_code, initial_identity};
 use scp_mcp::ps::Env;
 use scp_mcp::server::{Connect, Options, run};
 use scp_mcp::tools::{MCP_PROTOCOLS, js_trim, truthy};
@@ -315,7 +315,7 @@ impl Server {
 }
 
 /// the claim a launcher makes for the session in harness process `pid`
-pub fn launcher_claim(harness: &str, cwd: &str, env: &Env, pid: i64, codes: bool) -> Claim {
+pub fn launcher_claim(harness: &str, cwd: &str, env: &Env, pid: i64) -> (Claim, bool) {
     let input = IdentityInput {
         state_dir: None,
         as_: None,
@@ -331,7 +331,7 @@ pub fn launcher_claim(harness: &str, cwd: &str, env: &Env, pid: i64, codes: bool
         t3_hosted: None,
         ps_table: None,
     };
-    initial_claim(&input, codes)
+    initial_identity(&input, scp_mcp::membership::code_handles(env))
 }
 
 pub fn waiting_line(
@@ -341,7 +341,7 @@ pub fn waiting_line(
     codes: bool,
     address: Option<&str>,
 ) -> String {
-    let name = if codes {
+    let name = if codes && draws_code(harness) {
         address.or_else(|| (!handle.is_empty()).then_some(handle))
     } else {
         Some(handle)
@@ -594,21 +594,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn headless_lines_show_picked_names_and_observed_addresses() {
+    fn headless_lines_keep_picked_names_and_the_muse_folder() {
         for codes in [false, true] {
-            let muse = if codes { "local/actual" } else { "mu" };
             assert_eq!(
                 waiting_line("codex", "id", "cx", codes, None),
                 "swarm codex: cx waiting for messages (thread id)"
             );
             assert_eq!(
                 waiting_line("muse", "id", "mu", codes, Some("local/actual")),
-                format!("swarm muse: {muse} waiting for messages (session id)")
+                "swarm muse: mu waiting for messages (session id)"
             );
         }
         assert_eq!(
-            waiting_line("muse", "id", "", true, None),
-            "swarm muse: waiting for messages (session id)"
+            waiting_line("codex", "id", "", true, None),
+            "swarm codex: waiting for messages (thread id)"
         );
     }
 

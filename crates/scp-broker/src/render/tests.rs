@@ -1428,7 +1428,22 @@ async fn observation_and_claim_share_the_original_hook_deadline() {
 }
 
 #[tokio::test]
-async fn manual_join_and_failed_observations_still_record_resume_ids() {
+async fn an_idless_claude_hook_skips_its_claim_after_an_unanswered_observation() {
+    let root = Scratch::new();
+    for reply in [
+        Err(RpcError::invalid_params("refused")),
+        Ok(json!({"capabilities":[]})),
+        Ok(json!({"endpoint":null})),
+    ] {
+        let (hook, mut host) = start_hook(&root, Some("code"));
+        Arc::get_mut(&mut host.client).unwrap().observe = reply;
+        assert_eq!(run_hook(&hook, &host).await.unwrap(), None);
+        assert_eq!(methods(&host), ["hello"]);
+    }
+}
+
+#[tokio::test]
+async fn kimi_and_agy_record_resume_ids_and_use_folder_claims_without_observation() {
     let root = Scratch::new();
     for (harness, key, field) in [
         ("kimi", "SCP_KIMI_SESSION_FILE", "session_id"),
@@ -1448,27 +1463,16 @@ async fn manual_join_and_failed_observations_still_record_resume_ids() {
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "fixture");
         std::fs::remove_file(&marker).unwrap();
         std::fs::write(config, r#"{"handles":"code"}"#).unwrap();
-        for reply in [
-            Err(RpcError::invalid_params("refused")),
-            Ok(json!({"capabilities":[]})),
-            Ok(json!({"endpoint":null})),
-        ] {
-            Arc::get_mut(&mut host.client).unwrap().observe = reply;
-            assert_eq!(run_hook(&hook, &host).await.unwrap(), None);
-            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "fixture");
-            assert_eq!(methods(&host), ["hello"]);
-            lock(&host.client.calls).clear();
-        }
-        Arc::get_mut(&mut host.client).unwrap().observe =
-            Ok(json!({"capabilities":[],"endpoint":null}));
         run_hook(&hook, &host).await.unwrap();
         assert_eq!(std::fs::read_to_string(marker).unwrap(), "fixture");
-        assert_eq!(methods(&host), ["hello", "hello", "event", "status"]);
+        assert_eq!(methods(&host), ["hello", "event", "status"]);
+        let calls = lock(&host.client.calls);
+        assert_eq!(calls[0].1["claim"]["handle"], format!("{harness}-fern"));
     }
 }
 
 #[tokio::test]
-async fn wake_observes_using_the_hooks_forwarded_config() {
+async fn opencode_wake_claims_the_folder_without_observation() {
     let root = Scratch::new();
     let (mut hook, host) = start_hook(&root, Some("code"));
     let config = format!("{}/.config", hook.env["HOME"]);
@@ -1477,20 +1481,16 @@ async fn wake_observes_using_the_hooks_forwarded_config() {
     hook.args = args(&["opencode", WAKE, "1"]);
     hook.payload.clear();
     run_hook(&hook, &host).await.unwrap();
-    assert_eq!(methods(&host), ["hello", "hello", "wake", "inject"]);
+    assert_eq!(methods(&host), ["hello", "wake", "inject"]);
     let calls = lock(&host.client.calls);
-    assert_eq!(calls[0].1["observe"], true);
-    assert!(
-        calls[1].1["claim"]["handle"]
-            .as_str()
-            .unwrap()
-            .starts_with("opencode-")
-    );
+    assert_eq!(calls[0].1["claim"]["handle"], "opencode-fern");
 }
 
 #[tokio::test]
 async fn prompt_and_summary_inference_use_the_claimed_address_and_parent() {
     let root = Scratch::new();
+    let transcript = root.0.join("fixture.jsonl");
+    std::fs::write(&transcript, r#"{"type":"summary","summary":"Fix tests"}"#).unwrap();
     for mode in ["code", "folder"] {
         for (from, payload) in [
             (
@@ -1502,18 +1502,24 @@ async fn prompt_and_summary_inference_use_the_claimed_address_and_parent() {
                 json!({"hook_event_name":"Stop","session_title":"Fix tests"}),
             ),
         ] {
-            for case in ["root", "folder", "parent", "SCP_UNDER", "SCP_GRANT"] {
+            for case in ["kimi", "root", "folder", "parent", "SCP_UNDER", "SCP_GRANT"] {
                 let (mut hook, mut host) = start_hook(&root, Some(mode));
-                hook.args = args(&["kimi", NO_INJECT]);
+                let harness = if case == "kimi" { "kimi" } else { "claude" };
+                hook.args = args(&[harness, NO_INJECT]);
                 hook.payload = obj(payload.clone());
+                hook.payload.insert("session_id".into(), json!("fixture"));
+                hook.payload
+                    .insert("transcript_path".into(), json!(transcript));
                 hook.env.insert("SCP_NAME".into(), "picked".into());
                 if case.starts_with("SCP_") {
                     hook.env.insert(case.into(), "worker".into());
                 }
                 let address = if case == "folder" {
-                    "local/kimi-fern"
-                } else {
+                    "local/claude-fern"
+                } else if case == "kimi" {
                     "local/kimi-3fa9c2-2"
+                } else {
+                    "local/claude-3fa9c2-2"
                 };
                 let parent = (case == "parent").then_some("local/lead");
                 Arc::get_mut(&mut host.client).unwrap().hello =

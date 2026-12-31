@@ -4,16 +4,21 @@ import { createServer } from "node:net"
 import { join } from "node:path"
 import { PassThrough, Readable } from "node:stream"
 import { CONNECT_BUDGET_MS, type Hello, RelayClient, socketPath, writeSessionMarker } from "@scp-dev/broker"
+import { GENERIC_HARNESSES } from "@scp-dev/core"
 import { runRelayMcp } from "@scp-dev/mcp"
+import labels from "../../core/src/testing/fixtures/agent-code.json"
 import { backgroundHandle, backgroundLine, namePrompt } from "./claude"
 import { readState, startOutcome } from "./claude-bg"
 import { waitingLine } from "./codex"
 import { HOOK_DEADLINE_MS, NO_INJECT, runHook, WAKE } from "./hooks"
-import { codeLookup, type IdentityInput, initialClaim, readShimBinding, relayIdentity, writeMuseLaunch } from "./identity"
+import { codeLookup, drawsCode, HARNESS_IDS, type IdentityInput, initialClaim, readShimBinding, relayIdentity, writeMuseLaunch } from "./identity"
 import { shimBinding, shimClaims } from "./mcp"
+import { CHAT_HARNESS } from "./mcpb"
 import { setSetupConfig } from "./relay"
 import { spawnName } from "./remote-spawn"
+import { SETUP_HARNESSES } from "./setup"
 import { workerName } from "./spawn"
+import drawsFixture from "./testing/fixtures/draws-code.json"
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -147,6 +152,50 @@ async function hook(env: Record<string, string>, payload: object, address?: stri
 const methods = (frames: Frame[]) => frames.map((f) => f.method)
 const claim = (frames: Frame[]) => frames.find((f) => f.params.claim)?.params.claim
 
+test("the code fixture covers known harnesses and every label", () => {
+  for (const word of [
+    ...HARNESS_IDS.keys(),
+    ...HARNESS_IDS.values(),
+    ...GENERIC_HARNESSES,
+    ...SETUP_HARNESSES,
+    ...Object.keys(labels.words),
+    CHAT_HARNESS,
+    "claude-cowork",
+  ]) {
+    expect(drawsFixture).toHaveProperty(word)
+  }
+})
+
+test("only providers whose claims can carry a session id draw, even when the id is absent", () => {
+  const env = home("code")
+  for (const [harness, draws] of Object.entries(drawsFixture)) {
+    const input = identity(env, harness)
+    expect(drawsCode(harness)).toBe(draws)
+    const claim = initialClaim({ ...input, codes: true, harnessSession: thread })
+    expect(claim.harness_session).toBe(draws ? thread : undefined)
+    const shim = shimClaims(input, env.SCP_DIR)
+    expect(Boolean(shim.lookupClaim)).toBe(draws)
+    if (draws) expect(shim.claim.handle).toBeUndefined()
+    else expect(shim.claim).toEqual(initialClaim({ ...input, codes: false }))
+  }
+  const hosted = shimClaims({ ...identity(env, "codex"), t3Hosted: () => true }, env.SCP_DIR)
+  expect(hosted.claim.harness).toBe("t3code")
+  expect(hosted.claim.handle).toBeUndefined()
+  expect(hosted.lookupClaim).toBeDefined()
+})
+
+for (const harness of ["kimi", "grok"]) {
+  test(`${harness} uses folder requests in code mode, including after a refused ticket`, async () => {
+    for (const extra of [{}, { SCP_WAKE_TICKET: spent }]) {
+      const run = (mode: "folder" | "code") => start(identity({ ...home(mode), ...extra }, harness), "empty")
+      const frames = await run("code")
+      const requests = (frames: Frame[]) => frames.map(({ params: { instance, ...params }, ...frame }) => ({ ...frame, params, instance: !!instance }))
+      expect(requests(frames)).toEqual(requests(await run("folder")))
+      expect(claim(frames)?.handle).toBe(`${harness}-fern`)
+    }
+  })
+}
+
 for (const mode of [undefined, "folder", "code"] as const) {
   test(`${mode ?? "unset"} MCP startup request count and order`, async () => {
     const frames = await start(identity({ ...home(mode), CLAUDE_CODE_SESSION_ID: "session" }))
@@ -233,12 +282,15 @@ async function mcpRetry(failure: Reply, delay: number) {
   }
 }
 
-async function joinFixture(reply: Reply | Reply[]) {
+async function joinFixture(reply: Reply | Reply[], harness = "claude") {
   const env = { ...home("code"), SCP_HARNESS: "codex" }
   writeFileSync(join(env.PATH, "ps"), `#!/bin/sh\necho "${process.pid} 1 Wed Jan 1 00:00:00 2025 claude"\n`, { mode: 0o700 })
   const broker = await stub(env.SCP_DIR, reply)
   const run = (...names: string[]) =>
-    command(env, `import { joinCommand } from "./join"; await joinCommand({ harness: "claude" }, ${JSON.stringify(names)}, process.cwd(), console.log)`)
+    command(
+      env,
+      `import { joinCommand } from "./join"; await joinCommand({ harness: ${JSON.stringify(harness)} }, ${JSON.stringify(names)}, ${JSON.stringify(cwd)}, console.log)`,
+    )
   return { broker, run }
 }
 
@@ -251,6 +303,15 @@ for (const harness of ["claude-code", "mcp", "hook", "cli", "shell", null]) {
     expectKept(broker)
   })
 }
+
+test("Kimi joins on its folder claim with or without a picked name", async () => {
+  for (const names of [[], ["lead"]]) {
+    const { broker, run } = await joinFixture("refused", "kimi")
+    expect((await run(...names)).exit).toBe(0)
+    expect(methods(broker.frames)).toEqual(["hello"])
+    expect(broker.frames[0]?.params).toMatchObject({ claim: { derived: true, handle: "kimi-fern" }, join: names.length ? { handle: "lead" } : {} })
+  }
+})
 
 test("a picked join name goes only in join.handle", async () => {
   const { broker, run } = await joinFixture("empty")
@@ -442,10 +503,10 @@ test(
   HOOK_DEADLINE_MS + 3000,
 )
 
-test("a hook records the resume id even when the observation fails", async () => {
+test("Kimi records its resume id and claims the folder without observation", async () => {
   const env = home("code")
   const marker = join(env.SCP_DIR, "session")
-  const broker = await stub(env.SCP_DIR, ["refused", "empty"])
+  const broker = await stub(env.SCP_DIR, "refused")
   const run = () =>
     runHook(["kimi", "SessionStart", NO_INJECT], {
       ...identity(env),
@@ -455,7 +516,8 @@ test("a hook records the resume id even when the observation fails", async () =>
     })
   await run()
   expect(readFileSync(marker, "utf8")).toBe("fixture")
-  expect(claim(broker.frames)).toBeUndefined()
+  expect(methods(broker.frames)).toEqual(["hello", "event", "status"])
+  expect(claim(broker.frames)?.handle).toBe("kimi-fern")
   await run()
   expect(existsSync(marker)).toBeTrue()
 })
@@ -509,12 +571,12 @@ test("a manual shim publishes its process before claiming and replaces the bindi
   }
 })
 
-test("a wake hook observes before claiming without a session id", async () => {
+test("an OpenCode wake hook claims its folder without observation", async () => {
   const env = home("code")
   const { frames, connect } = await stub(env.SCP_DIR, "empty")
   await runHook(["opencode", WAKE, "1"], { ...identity(env), env, stdin: Readable.from(["{}"]), connect })
-  expect(methods(frames)).toEqual(["hello", "hello", "wake", "inject"])
-  expect(claim(frames)?.handle).toMatch(/^opencode-[0-9a-f]{6}$/)
+  expect(methods(frames)).toEqual(["hello", "wake", "inject"])
+  expect(claim(frames)?.handle).toBe("opencode-fern")
 })
 
 test("a grant, ticket, --as, SCP_NAME, marker or launch name bypasses observation", async () => {
@@ -549,14 +611,17 @@ test("a deferred Codex shim observes with the tool call's thread id", async () =
 for (const mode of ["code", "folder"] as const) {
   for (const from of ["prompt", "summary"]) {
     test(`${mode} ${from} inference follows the broker handle and parent`, async () => {
+      const transcript = join(root, "fixture.jsonl")
+      writeFileSync(transcript, '{"type":"summary","summary":"Fix tests"}')
       const payload = from === "prompt" ? { hook_event_name: "UserPromptSubmit", prompt: "Fix tests" } : { hook_event_name: "Stop", session_title: "Fix tests" }
-      const infer = async (address: string, parent?: string, extra = {}) => {
-        const frames = await hook({ ...home(mode), ...extra }, payload, address, parent, "kimi")
+      const infer = async (address: string, parent?: string, extra = {}, harness = "claude") => {
+        const frames = await hook({ ...home(mode), ...extra }, { ...payload, session_id: "fixture", transcript_path: transcript }, address, parent, harness)
         return frames.filter((frame) => frame.method === "title_infer").map((frame) => frame.params.from)
       }
-      const address = "local/kimi-3fa9c2-2"
+      const address = "local/claude-3fa9c2-2"
+      expect(await infer("local/kimi-3fa9c2-2", undefined, {}, "kimi")).toEqual([from])
       expect(await infer(address)).toEqual(mode === "code" ? [] : [from])
-      expect(await infer("local/kimi-fern")).toEqual([from])
+      expect(await infer("local/claude-fern")).toEqual([from])
       expect(await infer(address, "local/parent")).toEqual([from])
       expect(await infer(address, undefined, { SCP_GRANT: "krt_grant" })).toEqual([from])
       expect(await infer(address, undefined, { SCP_UNDER: "local/parent" })).toEqual([from])
@@ -564,7 +629,7 @@ for (const mode of ["code", "folder"] as const) {
   }
 }
 
-test("code identity draws new Cowork and launcher handles without changing supplied names", () => {
+test("code identity draws for Cowork and keeps other launcher folders and supplied names", () => {
   const env = home("code")
   for (const [harness, prefix] of [
     ["claude-cowork", "cowork"],
@@ -574,7 +639,8 @@ test("code identity draws new Cowork and launcher handles without changing suppl
     ["t3code", "t3code"],
   ] as const) {
     const input = identity(env, harness)
-    expect(relayIdentity(input)).toMatchObject({ handle: expect.stringMatching(new RegExp(`^${prefix}-[0-9a-f]{6}$`)), derived: true })
+    const handle = harness === "claude-cowork" ? expect.stringMatching(/^cowork-[0-9a-f]{6}$/) : `${prefix}-fern`
+    expect(relayIdentity(input)).toMatchObject({ handle, derived: true })
     expect(relayIdentity({ ...input, as: "picked" }).handle).toBe("picked")
   }
 })
@@ -586,6 +652,9 @@ for (const mode of ["code", "folder"] as const) {
     const shape = mode === "code" ? code : /^claude-[a-z0-9]{5}$/
     expect(workerName(argv, undefined, env)).toMatch(shape)
     expect(spawnName({}, argv, env)).toMatch(shape)
+    const kimi = mode === "code" ? /^kimi-(?=[a-f]*[0-9])(?=[0-9]*[a-f])[a-f0-9]{6}$/ : /^kimi-[a-z0-9]{5}$/
+    expect(workerName(["kimi"], undefined, env)).toMatch(kimi)
+    expect(spawnName({}, ["kimi"], env)).toMatch(kimi)
     expect(spawnName({}, ["claude-code"], env)).toStartWith("claude-code-")
     expect(spawnName({ name: "local/picked" }, argv, env)).toBe("picked")
     expect(workerName(["a".repeat(90)], undefined, env)).toHaveLength(63)
@@ -647,7 +716,7 @@ for (const mode of ["code", "folder"] as const) {
     const codes = mode === "code"
     expect(waitingLine("codex", "id", "cx", codes)).toBe("swarm codex: cx waiting for messages (thread id)")
     expect(waitingLine("codex", "id", undefined, codes)).toBe("swarm codex: waiting for messages (thread id)")
-    expect(waitingLine("muse", "id", "mu", codes, "local/actual")).toBe(`swarm muse: ${codes ? "local/actual" : "mu"} waiting for messages (session id)`)
+    expect(waitingLine("muse", "id", "mu", codes, "local/actual")).toBe("swarm muse: mu waiting for messages (session id)")
     expect(waitingLine("muse", "id", "mu", codes)).toBe("swarm muse: mu waiting for messages (session id)")
   })
 }

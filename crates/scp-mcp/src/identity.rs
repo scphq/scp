@@ -764,8 +764,36 @@ pub fn relay_identity(input: &IdentityInput) -> Claim {
     claim
 }
 
+struct SessionSource {
+    keys: &'static [&'static str],
+    valid: fn(&str) -> bool,
+}
+
+fn session_source(harness: &str) -> Option<SessionSource> {
+    match hook_format(harness, harness) {
+        "claude-code" => Some(SessionSource {
+            keys: &["CLAUDE_CODE_SESSION_ID"],
+            valid: session_shaped,
+        }),
+        "codex" => Some(SessionSource {
+            keys: &["CODEX_THREAD_ID", "SCP_CODEX_THREAD"],
+            valid: codex_thread,
+        }),
+        _ => None,
+    }
+}
+
+pub fn draws_code(harness: &str) -> bool {
+    session_source(&normalize_harness(Some(harness), "mcp")).is_some()
+}
+
 /// A missing handle waits for the broker connection in code mode.
 pub fn initial_claim(input: &IdentityInput, codes: bool) -> Claim {
+    initial_identity(input, codes).0
+}
+
+/// Decide before the hosted harness label replaces the provider.
+pub fn initial_identity(input: &IdentityInput, codes: bool) -> (Claim, bool) {
     let env = &input.env;
     let resolved = resolve_harness(input.harness.as_deref(), env, &input.fallback_harness);
     let pid = (input.harness_pid)(&resolved);
@@ -779,7 +807,8 @@ pub fn initial_claim(input: &IdentityInput, codes: bool) -> Claim {
         None
     };
     let detected = inferred.unwrap_or_else(|| resolved.clone());
-    let provider = hook_format(&detected, &detected).to_string();
+    let provider = hook_format(&detected, &detected);
+    let codes = codes && draws_code(provider);
     let table: OnceCell<Table> = OnceCell::new();
     let ps = || -> Table {
         table
@@ -853,32 +882,14 @@ pub fn initial_claim(input: &IdentityInput, codes: bool) -> Claim {
         Some(lineage_of) => lineage_of(claimed),
         None => ps().map(|t| lineage(claimed, &t)).unwrap_or_default(),
     };
-    let pick = |candidates: [Option<&str>; 3], ok: fn(&str) -> bool| {
-        candidates
-            .into_iter()
-            .flatten()
-            .find(|id| ok(id))
-            .map(String::from)
-    };
-    let harness_session = match provider.as_str() {
-        "claude-code" => pick(
-            [
-                input.harness_session.as_deref(),
-                env.get("CLAUDE_CODE_SESSION_ID").map(String::as_str),
-                None,
-            ],
-            session_shaped,
-        ),
-        "codex" => pick(
-            [
-                input.harness_session.as_deref(),
-                env.get("CODEX_THREAD_ID").map(String::as_str),
-                env.get("SCP_CODEX_THREAD").map(String::as_str),
-            ],
-            codex_thread,
-        ),
-        _ => None,
-    };
+    let harness_session = session_source(provider).and_then(|source| {
+        input
+            .harness_session
+            .iter()
+            .chain(source.keys.iter().filter_map(|key| env.get(*key)))
+            .find(|id| (source.valid)(id))
+            .cloned()
+    });
     let args_of = |at: i64| ps().and_then(|t| t.get(&at).map(|e| e.args.clone()));
     let claude_args = if provider == "claude-code" {
         args_of(pid)
@@ -960,7 +971,7 @@ pub fn initial_claim(input: &IdentityInput, codes: bool) -> Claim {
         }
     }
     mark_derived(&mut claim, derived);
-    claim
+    (claim, codes)
 }
 
 /// A failed observation must never stand in for an empty one.
@@ -1498,7 +1509,36 @@ mod tests {
     }
 
     #[test]
-    fn code_identity_keeps_given_names_and_defers_every_derived_handle() {
+    fn only_providers_with_session_ids_draw_even_when_the_id_is_missing() {
+        let cases: std::collections::HashMap<String, bool> = serde_json::from_str(include_str!(
+            "../../../packages/cli/src/testing/fixtures/draws-code.json"
+        ))
+        .unwrap();
+        let mut i = input(Env::new(), "/fern");
+        for (harness, draws) in cases {
+            assert_eq!(draws_code(&harness), draws, "{harness}");
+            i.harness = Some(harness);
+            i.harness_session = None;
+            let (claim, codes) = initial_identity(&i, true);
+            assert_eq!(codes, draws);
+            assert_eq!(claim.contains_key("handle"), !draws);
+            if !draws {
+                assert_eq!(claim, initial_claim(&i, false));
+            }
+            i.harness_session = Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".into());
+            let with_id = initial_claim(&i, true);
+            assert_eq!(with_id.contains_key("harness_session"), draws);
+        }
+        i.harness = Some("codex".into());
+        i.t3_hosted = Some(Rc::new(|_| true));
+        let (hosted, codes) = initial_identity(&i, true);
+        assert!(codes);
+        assert_eq!(hosted["harness"], "t3code");
+        assert!(!hosted.contains_key("handle"));
+    }
+
+    #[test]
+    fn code_identity_defers_cowork_and_keeps_launcher_folders_and_given_names() {
         let root = std::env::temp_dir().join(format!("scp-codes-{}", std::process::id()));
         fs::create_dir_all(root.join("scp")).unwrap();
         fs::create_dir_all(root.join("launch")).unwrap();
@@ -1507,9 +1547,15 @@ mod tests {
         let mut i = input(env(&[("XDG_CONFIG_HOME", dir), ("SCP_DIR", dir)]), "/fern");
         for harness in ["claude-cowork", "agy", "grok", "kimi", "t3code"] {
             i.harness = Some(harness.into());
-            assert!(!initial_claim(&i, true).contains_key("handle"));
+            let initial = initial_claim(&i, true);
             let immediate = relay_identity(&i);
-            assert!(crate::agent_code::code_label(field(&immediate, "handle")).is_some());
+            if harness == "claude-cowork" {
+                assert!(!initial.contains_key("handle"));
+                assert!(crate::agent_code::code_label(field(&immediate, "handle")).is_some());
+            } else {
+                assert_eq!(initial["handle"], format!("{harness}-fern"));
+                assert_eq!(immediate, initial);
+            }
             i.as_ = Some("picked".into());
             assert_eq!(initial_claim(&i, true)["handle"], "picked");
             i.as_ = None;

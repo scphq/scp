@@ -194,7 +194,7 @@ pub fn join(call: &Call) -> Done {
     let local = tokio::task::LocalSet::new();
     let view = local.block_on(&runtime, async {
         let client = connect_shell(&dir, call.env, &tool, codex).await?;
-        let observer = codes.then(|| code_observer(&dir));
+        let observer = (!claim.contains_key("handle")).then(|| code_observer(&dir));
         let reply = join_hello(&client, claim, joining, observer).await;
         client.close();
         let result = result_of(&reply?)?;

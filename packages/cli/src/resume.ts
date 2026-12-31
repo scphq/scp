@@ -11,7 +11,7 @@ import { RelayUsage, startDaemon } from "./common"
 import { AGY_CONVERSATION, AGY_HOOK_SET } from "./hooks"
 import { kimiHooks } from "./kimi"
 import { codeHandles } from "./relay"
-import { codeLookup, initialClaim } from "./identity"
+import { codeLookup, initialIdentity } from "./identity"
 import { hooksTarget } from "./install"
 import { whichOnPath } from "./setup"
 import { agyNote, messagingAllow } from "./spawn"
@@ -288,8 +288,7 @@ export async function resumeCommand(
   const attribution = await attribute(harness, { ...parsed, resume }, env, cwd, err)
   const launch = attribution ? resumeLaunch(harness, args, attributed(env, attribution)) : parsed
   const runEnv: Env = { ...launch.env, SCP_HARNESS_PID: String(process.pid) }
-  const codes = codeHandles(runEnv)
-  const claim = initialClaim({ codes, harness, fallbackHarness: harness, cwd, env: runEnv, harnessPid: () => process.pid })
+  const { claim, codes } = initialIdentity({ codes: codeHandles(runEnv), harness, fallbackHarness: harness, cwd, env: runEnv, harnessPid: () => process.pid })
   if (claim.handle !== undefined && !validHandle(claim.handle)) throw new RelayUsage(`${JSON.stringify(claim.handle)} is not a valid agent handle`)
   const reported = REPORTED[harness]
   const dir = reported ? mkdtempSync(join(privateDir(join(relayDir(runEnv), harness)), "resume-")) : undefined

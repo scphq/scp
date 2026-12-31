@@ -20,7 +20,7 @@ swarm cloud status
 
 `swarm up` logs in if needed, links this machine's broker to the org hub and applies the setup plan. It then prints the wake-enabled launch command for each installed harness.
 
-On a fresh machine, `swarm up` and `swarm setup --write` select short handles like `claude-3fa9c2`, except in CI or with `swarm up --token`.
+On a fresh machine, `swarm up` and `swarm setup --write` give unnamed Claude Code and Codex sessions short codes like `claude-3fa9c2`, except in CI or with `swarm up --token`. Other harnesses keep folder names for now because their claims lack the session id the broker needs to find the same agent on resume.
 
 For agy, setup pre-approves [14 relay tools](/docs/harnesses#agy-permissions), including `relay_status` for read receipts. If an upgrade leaves rules pending removal, each `swarm up` keeps all agy rules and lists pending removals on stderr. Run `swarm setup --write` to remove them. It names each rule it removes and keeps your own rules.
 
@@ -80,7 +80,6 @@ swarm leave         # take it off the relay; its mail is kept until it joins aga
 ```
 
 Existing installs keep folder names like `claude-fern` until you run `swarm setup --handles code --write` (switch back with `swarm setup --handles folder --write`).
-In code mode, resuming an unnamed session in a new process gives it a new code and leaves unread mail at the old address, except in Claude Code and Codex.
 
 `swarm join` works in a session started before the hooks were installed too. With `swarm setup --join manual --write`, sessions stay off the relay until they run `swarm join`; the default, `auto`, joins every hooked session when it starts. `swarm list` shows the live sessions, and `swarm list --all` adds the offline ones and the historic ones, idle for an hour or more.
 

@@ -18,6 +18,7 @@ import {
   readPsTable,
   SHELL_PS_TIMEOUT_MS,
   initialClaim,
+  initialIdentity,
   writeShimBinding,
 } from "./identity"
 import { codeHandles } from "./relay"
@@ -91,9 +92,9 @@ export function shimBinding({ claim, threadClaim }: ReturnType<typeof shimClaims
 }
 
 export function shimClaims(identity: IdentityInput, dir: string) {
-  const codes = codeHandles(identity.env)
-  const input = { ...identity, codes }
-  const claim = { ...initialClaim(input), ...wakeTicket(input.env) }
+  const input = { ...identity, codes: codeHandles(identity.env) }
+  const { claim: initial, codes } = initialIdentity(input)
+  const claim = { ...initial, ...wakeTicket(input.env) }
   if (claim.handle !== undefined && !validHandle(claim.handle))
     throw new RelayUsage(`${JSON.stringify(claim.handle)} is not a valid agent handle (me, user and relay are reserved)`)
   const threadClaim = threadClaims(input, claim, codes)

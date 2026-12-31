@@ -23,7 +23,7 @@ use crate::{Call, Done, Fail, route, term, usage};
 use scp_core::address::valid_handle;
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::client::CallError;
-use scp_mcp::identity::{derive_handle, safe_cwd};
+use scp_mcp::identity::{derive_handle, draws_code, safe_cwd};
 use scp_mcp::membership::{code_handles, manual_join};
 use scp_mcp::ps::{Env, basename, join};
 use std::io::{Read, Write};
@@ -240,8 +240,10 @@ fn external_mcp(args: &[String]) -> bool {
 }
 
 fn background_handle(env: &Env, cwd: &str, name: Option<&str>) -> Option<String> {
-    name.map(str::to_owned)
-        .or_else(|| (!code_handles(env)).then(|| derive_handle("claude-code", cwd)))
+    name.map(str::to_owned).or_else(|| {
+        (!draws_code("claude-code") || !code_handles(env))
+            .then(|| derive_handle("claude-code", cwd))
+    })
 }
 
 fn background_line(
@@ -292,7 +294,7 @@ pub fn name_prompt(name: Option<&str>, args: &[String], env: &Env, cwd: &str) ->
     if name.is_some() || manual_join(env) || prompted {
         return Vec::new();
     }
-    if set(env, "SCP_NAME").is_none() && code_handles(env) {
+    if set(env, "SCP_NAME").is_none() && draws_code("claude-code") && code_handles(env) {
         return vec![
             "--append-system-prompt".into(),
             "You are on the SCP network.".into(),

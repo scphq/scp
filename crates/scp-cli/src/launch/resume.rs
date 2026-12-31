@@ -568,8 +568,7 @@ async fn launch(
     let mut run_env = launch.env.clone();
     let pid = std::process::id();
     run_env.insert("SCP_HARNESS_PID".into(), pid.to_string());
-    let codes = scp_mcp::membership::code_handles(&run_env);
-    let claim = launcher_claim(word, cwd, &run_env, i64::from(pid), codes);
+    let (claim, codes) = launcher_claim(word, cwd, &run_env, i64::from(pid));
     let handle = field(&claim, "handle").to_owned();
     if claim.contains_key("handle") && !valid_handle(&handle) {
         return Err(usage(format!(

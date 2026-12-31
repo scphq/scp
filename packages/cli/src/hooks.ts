@@ -55,6 +55,7 @@ import {
   type PsCommTable,
   readPsTable,
   initialClaim,
+  initialIdentity,
   resolveCodeClaim,
   sessionKey,
   joinsOnly,
@@ -764,10 +765,10 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   }
   const harnessArgs = () => (options.psTable ?? psTable)()?.get(pid)?.args
   if (hookFormat(harness, harness) === "claude-code" && unclaimedSpare(options.env, harnessArgs)) return
-  const codes = codeHandles(options.env)
+  const configured = codeHandles(options.env)
   const identify = (as: string | undefined) =>
-    initialClaim({
-      codes,
+    initialIdentity({
+      codes: configured,
       ...(as ? { as } : {}),
       ...(harnessSession ? { harnessSession } : {}),
       harness,
@@ -785,10 +786,10 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
       ...(!sub && options.readProcessKey ? { readProcessKey: options.readProcessKey } : {}),
       psTable: options.psTable ?? psTable,
     })
-  let claim = identify("dark" in keyed ? undefined : keyed.handle)
+  let { claim, codes } = identify("dark" in keyed ? undefined : keyed.handle)
   const joined = claim.session.startsWith(CODEX_THREAD_KEY) ? membership(options.env, claim.session, options.stateDir) : keyed
   if ("dark" in joined) return
-  if (joined !== keyed) claim = identify(joined.handle)
+  if (joined !== keyed) claim = identify(joined.handle).claim
   if (claim.handle !== undefined && !validHandle(claim.handle)) return
   const format = hookFormat(claim.harness, harness)
   if (joinsOnly(options.env, format, harnessArgs)) claim = { ...claim, join_only: true }

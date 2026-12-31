@@ -7,7 +7,7 @@ import { CONNECT_BUDGET_MS } from "@scp-dev/broker";
 import { command as runCommand, terminate, waitFor } from "../targets";
 import { harnessKey } from "./hook";
 import { type BrokerFixture, brokerSuite, type Start, test } from "./suite";
-import { cli, socketPath } from "./target";
+import { cli, nativeBrokerTarget, socketPath } from "./target";
 import type { View } from "./wire";
 
 const session = "11111111-2222-4333-8444-555555555555";
@@ -245,6 +245,33 @@ brokerSuite("broker handle selection", (start) => {
   }
 
   for (const mode of ["folder", "code"] as const) {
+    for (const harness of ["kimi", "grok"]) {
+      check(
+        `${mode}: ${harness} resumes in a new process with its folder name and unread mail`,
+        async (s) => {
+          const old = "pid:999999:old";
+          const handle = `${harness}-fern`;
+          const first = await s.broker.hook({ harness, handle, derived: true, cwd: s.cwd, process: old, session: old });
+          const { id, address } = first.hello.endpoint!;
+          await first.request("event", { kind: "session_start", session_id: session });
+          await s.human.request("send", { to: address, body: mail });
+          await first.request("event", { kind: "session_end" });
+          await first.close();
+          await waitFor(async () => (await s.one()).presence === "offline", "old session offline");
+          const relay = await s.proxy({});
+          const shim = s.mcp(relay.dir, true, harness);
+          expect(await shim.address()).toBe(`local/${handle}`);
+          expect(relay.observations).toEqual([]);
+          expect(relay.claims).toHaveLength(1);
+          expect(relay.claims[0]).toMatchObject({ harness, handle, derived: true, process: harnessKey() });
+          expect(relay.claims[0]?.harness_session).toBeUndefined();
+          expect(await s.one()).toMatchObject({ id, address });
+          expect(await shim.call("relay_inbox")).toContain(mail);
+        },
+        mode,
+      );
+    }
+
     check(
       `${mode}: joining by name cannot take an offline endpoint or its mail`,
       async (s) => {
@@ -257,7 +284,7 @@ brokerSuite("broker handle selection", (start) => {
         await waitFor(async () => (await s.one()).presence === "offline", "lead offline");
         const { shim, joinShell } = await s.manualCodex();
         const refused = await joinShell("lead");
-        const reason = "lead is held by an offline endpoint";
+        const reason = nativeBrokerTarget(s.broker.target.name) ? "handle is held by another endpoint" : "lead is held by an offline endpoint";
         expect(refused.exit).not.toBe(0);
         expect(refused.stderr).toContain(reason);
         await expect(shim.call("relay_join", { name: "lead" })).rejects.toThrow(reason);

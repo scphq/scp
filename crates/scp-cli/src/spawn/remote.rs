@@ -619,19 +619,22 @@ mod tests {
             )
             .unwrap();
             let mut values = Parsed::default();
-            let local = spawn_defaults(&values, &command, || name_suffix(&env));
-            let remote = spawn_name(&values, &command, &env).unwrap();
-            for name in [local.text("name").unwrap(), remote.as_str()] {
-                let suffix = name.strip_prefix("claude-").unwrap();
-                if mode == "code" {
-                    assert!(scp_mcp::agent_code::code_label(name).is_some());
-                } else {
-                    assert_eq!(suffix.len(), 5);
-                    assert!(
-                        suffix
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                    );
+            for harness in ["claude", "kimi"] {
+                let argv = ["env".into(), "A=1".into(), format!("/bin/{harness}")];
+                let local = spawn_defaults(&values, &argv, || name_suffix(&env));
+                let remote = spawn_name(&values, &argv, &env).unwrap();
+                for name in [local.text("name").unwrap(), remote.as_str()] {
+                    let suffix = name.strip_prefix(&format!("{harness}-")).unwrap();
+                    if mode == "code" {
+                        assert!(scp_mcp::agent_code::code_label(name).is_some());
+                    } else {
+                        assert_eq!(suffix.len(), 5);
+                        assert!(
+                            suffix
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                        );
+                    }
                 }
             }
             assert_eq!(

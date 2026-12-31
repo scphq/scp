@@ -12,7 +12,7 @@ use scp_mcp::agent_code::code_label;
 use scp_mcp::client::CallError;
 use scp_mcp::identity::{
     CODEX_THREAD_KEY, IdentityInput, Observation, cowork_live, detect_harness,
-    field as claim_field, hook_format, initial_claim, joins_only, normalize_harness, observation,
+    field as claim_field, hook_format, initial_identity, joins_only, normalize_harness, observation,
     observe_fields, session_key,
 };
 use scp_mcp::membership::{code_handles, membership};
@@ -219,7 +219,12 @@ struct Who<'a> {
 }
 
 impl Who<'_> {
-    fn identify(&self, as_: Option<String>, harness_session: Option<String>, cwd: &str) -> Claim {
+    fn identify(
+        &self,
+        as_: Option<String>,
+        harness_session: Option<String>,
+        cwd: &str,
+    ) -> (Claim, bool) {
         let started = self.started.clone();
         let table = self.procs.table.clone();
         let infer = self.procs.table.clone();
@@ -242,7 +247,7 @@ impl Who<'_> {
             t3_hosted: None,
             ps_table: Some(Rc::new(move || Some(table.clone()))),
         };
-        initial_claim(&input, self.codes)
+        initial_identity(&input, self.codes)
     }
 
     fn joined(&self) -> Membership {
@@ -265,6 +270,7 @@ fn handle_of(membership: &Membership) -> Option<String> {
 /// who a regular hook speaks for, or None when it stays silent
 struct Speaker {
     claim: Claim,
+    codes: bool,
     format: String,
 }
 
@@ -298,14 +304,14 @@ fn speaker(
         return None;
     }
     let cwd = event.cwd.clone().unwrap_or_else(|| hook.cwd.clone());
-    let mut claim = who.identify(handle_of(&keyed), harness_session.clone(), &cwd);
+    let (mut claim, codes) = who.identify(handle_of(&keyed), harness_session.clone(), &cwd);
     let session = claim_field(&claim, "session").to_string();
     if session.starts_with(CODEX_THREAD_KEY) {
         let joined = membership(&hook.env, &session, Some(&hook.state_dir));
         if let Membership::Dark(_) = joined {
             return None;
         }
-        claim = who.identify(handle_of(&joined), harness_session, &cwd);
+        claim = who.identify(handle_of(&joined), harness_session, &cwd).0;
     } else if let Membership::Dark(_) = keyed {
         return None;
     }
@@ -325,10 +331,14 @@ fn speaker(
     if transcript.is_some_and(Value::is_null) && format == "codex" && app_server(args.as_deref()) {
         return None;
     }
-    Some(Speaker { claim, format })
+    Some(Speaker {
+        claim,
+        codes,
+        format,
+    })
 }
 
-fn wake_speaker(hook: &Hook, harness: &str, codes: bool) -> Option<(Claim, String)> {
+fn wake_speaker(hook: &Hook, harness: &str, codes: bool) -> Option<Speaker> {
     let procs = Procs::new(&hook.procs);
     let pid = procs.harness_pid(hook, harness);
     let who = Who {
@@ -348,7 +358,7 @@ fn wake_speaker(hook: &Hook, harness: &str, codes: bool) -> Option<(Claim, Strin
     let cwd = as_string(payload.get("cwd"))
         .map(String::from)
         .unwrap_or_else(|| hook.cwd.clone());
-    let mut claim = who.identify(handle_of(&joined), harness_session, &cwd);
+    let (mut claim, codes) = who.identify(handle_of(&joined), harness_session, &cwd);
     if claim.contains_key("handle") && !valid_handle(claim_field(&claim, "handle")) {
         return None;
     }
@@ -356,7 +366,11 @@ fn wake_speaker(hook: &Hook, harness: &str, codes: bool) -> Option<(Claim, Strin
     if joins_only(&hook.env, &format, procs.args_of(pid).as_deref()) {
         claim.insert("join_only".into(), Value::Bool(true));
     }
-    Some((claim, format))
+    Some(Speaker {
+        claim,
+        codes,
+        format,
+    })
 }
 
 fn expired(host: &dyn Host) -> bool {
@@ -473,7 +487,12 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     if event.kind == "session_end" {
         host.deadline(SESSION_END_DEADLINE_MS);
     }
-    let Some(Speaker { mut claim, format }) = speaker(hook, &harness, &event, child, codes) else {
+    let Some(Speaker {
+        mut claim,
+        codes,
+        format,
+    }) = speaker(hook, &harness, &event, child, codes)
+    else {
         return Ok(None);
     };
     let named =
@@ -840,7 +859,12 @@ async fn wake_hook(
         return Ok(None);
     }
     let harness = normalize_harness(Some(&hook_harness(harness_arg, env)), "hook");
-    let Some((mut claim, format)) = wake_speaker(hook, &harness, codes) else {
+    let Some(Speaker {
+        mut claim,
+        codes,
+        format,
+    }) = wake_speaker(hook, &harness, codes)
+    else {
         return Ok(None);
     };
     let wait_ms = wait_s.min(LIMITS.wait_max_s as f64) * 1000.0;

@@ -11,7 +11,7 @@ import { MCP_PROTOCOLS, runRelayMcp } from "@scp-dev/mcp"
 import { attribute, attributed, validateUnder, ROOT_HELP } from "./attribute"
 import { RelayUsage, startDaemon } from "./common"
 import { codeHandles } from "./relay"
-import { codeLookup, initialClaim } from "./identity"
+import { codeLookup, initialIdentity } from "./identity"
 import { whichOnPath } from "./setup"
 import { WebSocketLink } from "./websocket"
 import { safeCwd } from "./cwd"
@@ -441,8 +441,14 @@ export async function t3codeCommand(
         finish(1)
       }
     })
-    const codes = codeHandles(launch.env)
-    const claim = initialClaim({ codes, harness: "t3code", fallbackHarness: "t3code", cwd, env: launch.env, harnessPid: () => process.pid })
+    const { claim, codes } = initialIdentity({
+      codes: codeHandles(launch.env),
+      harness: "t3code",
+      fallbackHarness: "t3code",
+      cwd,
+      env: launch.env,
+      harnessPid: () => process.pid,
+    })
     if (claim.handle !== undefined && !validHandle(claim.handle)) throw new RelayUsage(`${JSON.stringify(claim.handle)} is not a valid agent handle`)
     const broker = relayDir(launch.env)
     let joined!: (result: Json) => void

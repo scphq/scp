@@ -6,7 +6,7 @@ import { privateDir, relayDir } from "@scp-dev/broker"
 import { CLI_NAME, validHandle } from "@scp-dev/core"
 import { type AttributeDeps, attribute, attributed, validateUnder, underText, type Attribution } from "./attribute"
 import { CHANNELS_ENV, CLAUDE_SESSION_ENV, RelayUsage } from "./common"
-import { deriveHandle } from "./identity"
+import { deriveHandle, drawsCode } from "./identity"
 import { goneCommand, mcpMount, mcpWords, mountVars, pinMode } from "./native"
 import { codeHandles, joinMode } from "./relay"
 import { entryArgv, mcpFile, mountedEntry, whichOnPath } from "./setup"
@@ -144,7 +144,7 @@ function externalMcp(args: string[]): boolean {
 /** the network line for an unnamed session that joins at start without a custom system prompt */
 export function namePrompt(name: string | undefined, args: string[], env: Env, cwd: string): string[] {
   if (name !== undefined || joinMode(env) === "manual" || args.some((arg) => /^--(append-)?system-prompt/.test(arg))) return []
-  if (!env.SCP_NAME && codeHandles(env)) return ["--append-system-prompt", "You are on the SCP network."]
+  if (!env.SCP_NAME && drawsCode("claude-code") && codeHandles(env)) return ["--append-system-prompt", "You are on the SCP network."]
   const handle = env.SCP_NAME || deriveHandle("claude-code", cwd)
   return [
     "--append-system-prompt",
@@ -288,7 +288,7 @@ async function runClaudeExit(
 }
 
 export function backgroundHandle(env: Env, cwd: string, handle?: string): string | undefined {
-  return handle ?? (codeHandles(env) ? undefined : deriveHandle("claude-code", cwd))
+  return handle ?? (drawsCode("claude-code") && codeHandles(env) ? undefined : deriveHandle("claude-code", cwd))
 }
 
 /** `swarm claude --bg`: claude in the background with an scp mount that claims the name and the caller's grant, since the session's env is the daemon's */

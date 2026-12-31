@@ -636,8 +636,7 @@ impl Run<'_> {
             Some(session) if !session.is_empty() && !self.server.died() => session,
             _ => return Err(self.failure().await),
         };
-        let codes = scp_mcp::membership::code_handles(self.env);
-        let claim = launcher_claim("muse", self.cwd, self.env, i64::from(pid), codes);
+        let (claim, codes) = launcher_claim("muse", self.cwd, self.env, i64::from(pid));
         let ended = Rc::new(Cell::new(false));
         let connect = broker_connect(self.broker, self.router_env);
         let deadline = Instant::now() + BIND_TIMEOUT;
