@@ -281,6 +281,9 @@ impl Core {
             sent.insert("ttl_s".into(), json!(ttl));
             sent.remove("wait_s");
             sent.remove("attachments");
+            // decisions stay on one broker, even in a forward queued before they existed
+            sent.remove("decision");
+            sent.remove("choice");
             let tty = integer(&row, "tty").map(|t| t == 1);
             let mut request = json!({"from": handle, "params": sent, "hop_floor": integer(&row, "hop").unwrap_or(0)});
             if let Some(tty) = tty {

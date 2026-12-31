@@ -4,6 +4,7 @@
       "mcp(scp/relay_send)",
       "mcp(scp/relay_ask)",
       "mcp(scp/relay_ask_wait)",
+      "mcp(scp/relay_decide)",
       "mcp(scp/relay_reply)",
       "mcp(scp/relay_inbox)",
       "mcp(scp/relay_list)",

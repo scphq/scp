@@ -139,6 +139,7 @@ pub(crate) fn is_broker_read(method: &str, params: &Value) -> bool {
 const READS: &[&str] = &[
     "agents",
     "cloud_status",
+    "decisions",
     "hold_show",
     "holds",
     "list",
@@ -956,6 +957,15 @@ mod tests {
         assert!(!client.closed());
         client.close();
         assert!(client.closed());
+    }
+
+    #[test]
+    fn a_lost_answer_replays_reads_on_any_endpoint() {
+        let lost = CallError::Io("lost answer".into());
+        for method in ["list", "peers", "decisions", "obj_get"] {
+            assert!(is_broker_read(method, &json!({})), "{method}");
+            assert_eq!(lost.check_replay(method, &json!({}), false), Ok(()));
+        }
     }
 
     #[test]

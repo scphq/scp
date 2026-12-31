@@ -418,3 +418,108 @@ async fn judged_reply_reaches_a_requester_outside_the_replier_scope() {
     assert!(reply.is_ok(), "{reply:?}");
     test.close().await;
 }
+
+struct Answers(std::sync::Mutex<Vec<Result<String, scp_core::judge::provider::ProviderError>>>);
+
+#[async_trait::async_trait]
+impl scp_core::judge::provider::JudgeClient for Answers {
+    async fn judge(&self, _: &str) -> Result<String, scp_core::judge::provider::ProviderError> {
+        self.0.lock().expect("answers").remove(0)
+    }
+}
+
+#[tokio::test]
+async fn a_decision_the_model_would_redact_or_a_failed_judgement_would_hold_is_refused() {
+    let mut test = TestCore::new().await;
+    tokio::fs::write(
+        &test.core.policy_file,
+        json!({"rules":[],"judge":{"mode":"enforce","fail":"closed","boundaries":[{}]}})
+            .to_string(),
+    )
+    .await
+    .expect("policy");
+    test.core.load_policy().await.expect("load policy");
+    let redact = json!({"verdict":"redact","categories":["pii"],"reason":"a name","redactions":[{"quote":"Ada","kind":"name"}]});
+    test.core
+        .judge
+        .set_client(std::sync::Arc::new(Answers(std::sync::Mutex::new(vec![
+            Ok(redact.to_string()),
+            Err(scp_core::judge::provider::ProviderError::Outage),
+        ]))));
+    for title in ["Ask Ada", "Pick one"] {
+        let mut send = params(
+            json!({"to":"local/","kind":"request","decision":{"title":title,"options":[{"id":"x","label":"X"}]}}),
+        );
+        let decided = test
+            .core
+            .decided("sender", &mut send)
+            .await
+            .expect("decided");
+        let refused = test
+            .core
+            .judged_send("sender", &send, decided.onto(Origin::default()))
+            .await
+            .expect_err("refused");
+        assert_eq!(refused.data.expect("data").code, ErrorCode::JudgeRefused);
+    }
+    let held = test
+        .store
+        .all("SELECT COUNT(*) AS n FROM judge_holds", &[])
+        .await
+        .expect("holds");
+    assert_eq!(held[0]["n"], SqlValue::Int(0));
+    test.close().await;
+}
+
+#[tokio::test]
+async fn a_hold_never_stores_a_decision_or_choice_and_one_kept_from_before_decisions_releases_without_them()
+ {
+    let mut test = TestCore::new().await;
+    enable(&mut test).await;
+    let raw = json!({"decision": {"title": "Pick", "options": [{"id": "x", "label": "X"}]}, "choice": "x"});
+    let held = hold(&mut test, raw).await;
+    let id = held["held"]["hold_id"]
+        .as_str()
+        .expect("hold id")
+        .to_owned();
+    let kept = test
+        .store
+        .all(
+            "SELECT json_type(params, '$.decision') AS d, json_type(params, '$.choice') AS c FROM judge_holds WHERE id = ?",
+            &[SqlValue::Text(id.clone())],
+        )
+        .await
+        .expect("hold");
+    assert_eq!(
+        (&kept[0]["d"], &kept[0]["c"]),
+        (&SqlValue::Null, &SqlValue::Null)
+    );
+    test.store
+        .all(
+            "UPDATE judge_holds SET params = json_set(params, '$.decision', json(?), '$.choice', 'x')",
+            &[SqlValue::Text(
+                json!({"title":"Pick","options":[{"id":"x","label":"X"}]}).to_string(),
+            )],
+        )
+        .await
+        .expect("legacy members");
+    let human = reviewer(&mut test, true).await;
+    let released = test
+        .core
+        .review_hold(human, "hold_release", &params(json!({"id":id})))
+        .await
+        .expect("release");
+    let stored = test
+        .store
+        .all(
+            "SELECT decision, choice FROM messages WHERE id = ?",
+            &[SqlValue::Text(
+                released["id"].as_str().expect("id").to_owned(),
+            )],
+        )
+        .await
+        .expect("message");
+    assert_eq!(stored[0]["decision"], SqlValue::Null);
+    assert_eq!(stored[0]["choice"], SqlValue::Null);
+    test.close().await;
+}

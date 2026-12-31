@@ -464,6 +464,15 @@ pub fn wrap_message(m: &Value) -> String {
     let kind = s(&m["kind"]);
     let id = s(&m["id"]);
     attrs.push(("kind", kind.clone()));
+    if m["decision"].is_object() {
+        attrs.push((
+            "decision",
+            m["decision"]["type"].as_str().unwrap_or("choice").into(),
+        ));
+    }
+    if let Some(choice) = m["choice"].as_str() {
+        attrs.push(("choice", choice.into()));
+    }
     attrs.push(("class", s(&m["data_class"])));
     attrs.push(("id", id.clone()));
     attrs.push(("short", id[id.len().saturating_sub(6)..].to_owned()));
@@ -1745,6 +1754,18 @@ mod tests {
         assert!(wrapped.ends_with(
             "[from your worker local/w1: reply required: the sender waits for your relay_reply]"
         ));
+    }
+
+    #[test]
+    fn budgets_size_a_decision_and_a_choice_as_the_renderer_shows_them() {
+        let decision = json!({"id":"msg_abcdef123456","thread":"thr_1","kind":"request","data_class":"public","seq":7,"attachments":[],"from":{"address":"local/a","auth":"local-uid","claims":{"harness":"claude-code"}},"body":{"text":"Pick"},"decision":{"title":"Pick","options":[]}});
+        let choice = json!({"id":"msg_abcdef123456","thread":"thr_1","kind":"reply","reply_to":"msg_x","choice":"a","data_class":"public","seq":7,"attachments":[],"from":{"address":"local/","auth":"local-uid","claims":{"harness":"human"}},"body":{"text":"[a] A"}});
+        for message in [decision, choice] {
+            assert_eq!(
+                wrap_message(&message),
+                scp_mcp::render::wrap_message(&message)
+            );
+        }
     }
 
     #[test]

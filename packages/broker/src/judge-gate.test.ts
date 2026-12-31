@@ -2,8 +2,8 @@ import { Database } from "bun:sqlite"
 import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { type AdoptResult, type AuditRow, type Envelope, FakeJudgeClient, RelayError, type SendResult } from "@scp-dev/core"
+import { dirname, join } from "node:path"
+import { type AdoptResult, type AuditRow, type Envelope, FakeJudgeClient, RelayError, type SendParams, type SendResult } from "@scp-dev/core"
 import { RelayClient } from "./client"
 import { type Broker, type BrokerOptions, startBroker } from "./server"
 
@@ -67,6 +67,45 @@ async function judgeLog(c: { client: RelayClient }): Promise<AuditRow[]> {
 }
 
 describe("judge gate", () => {
+  test("a decision the model would redact, or one a failed judgement would hold under fail closed, is refused and never held", async () => {
+    const { broker, fake } = await setup({ mode: "enforce", fail: "closed", model: MODEL, boundaries: [{}] }, [
+      answer({ verdict: "redact", categories: ["pii"], reason: "a name", redactions: [{ quote: "Ada", kind: "name" }] }),
+      new Error("provider down"),
+    ])
+    const a = await agent(broker, "a")
+    const me = await human(broker)
+    for (const title of ["Ask Ada", "Pick one"]) {
+      const asked = a.client.request("ask", { to: "local/", decision: { title, options: [{ id: "x", label: "X" }] }, wait_s: 0 })
+      expect((await failure(asked)).code).toBe("judge_refused")
+    }
+    expect(fake.calls).toBe(2)
+    expect(broker.judge.holds()).toEqual([])
+    expect(await inbox(me)).toEqual([])
+  })
+
+  test("a hold kept from before decisions releases without the decision and choice members it carried", async () => {
+    const { broker, policyPath } = await setup({ mode: "enforce", model: MODEL, boundaries: [{}] }, [
+      answer({ verdict: "hold", categories: ["private"], reason: "review" }),
+    ])
+    const a = await agent(broker, "a")
+    const b = await agent(broker, "b")
+    const held = await a.client.request<SendResult>("send", { to: "b", body: "held for review" })
+    const db = new Database(join(dirname(policyPath), "state", "relay.db"))
+    db.query(`UPDATE judge_holds SET params = json_set(params, '$.decision', json(?), '$.choice', 'x')`).run(
+      JSON.stringify({ title: "Pick", options: [{ id: "x", label: "X" }] }),
+    )
+    db.close()
+    const handed: SendParams[] = []
+    const sent = await broker.judge.release(held.held!.hold_id, { by: "owner" }, async (from, params, origin) => {
+      handed.push(params)
+      return broker.core.send(from, params, origin)
+    })
+    expect(handed).toEqual([{ to: "b", body: "held for review", client_id: expect.any(String) }])
+    const [message] = await inbox(b)
+    expect(message).toMatchObject({ id: sent.id, body: { text: "held for review" } })
+    expect(message).not.toHaveProperty("decision")
+  })
+
   test("an adopt request passes through judging and a held request keeps its trusted marker on release", async () => {
     const { broker, fake } = await setup({ mode: "enforce", model: MODEL, boundaries: [{}] }, [
       answer({ verdict: "hold", categories: ["private"], reason: "review" }),

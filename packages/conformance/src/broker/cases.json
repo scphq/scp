@@ -6,5 +6,13 @@
     "describe": "broker identity",
     "name": "leave from the claiming connection shows the endpoint offline and keeps its mail",
     "reason": "identity.test.ts:65-66 marks this todo because the claiming socket keeps the endpoint online after leave (SPEC 6.12)."
+  },
+  {
+    "kind": "exclude",
+    "engines": ["ts", "ts-node", "ts-native", "rust", "rust-turso"],
+    "file": "packages/conformance/src/broker/human-address.test.ts",
+    "describe": "broker human address",
+    "name": "an envelope's to is the recipient's rendered address, not the me/ or bare form the sender wrote",
+    "reason": "human-address.test.ts:24-25 marks this todo because both brokers copy the address as the sender wrote it into the envelope's to (SPEC 6.3, 7.2)."
   }
 ]
