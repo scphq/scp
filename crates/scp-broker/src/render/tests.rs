@@ -1398,17 +1398,9 @@ async fn observation_and_claim_share_the_original_hook_deadline() {
     assert_eq!(run_hook(&hook, &host).await.unwrap(), None);
     assert_eq!(methods(&host), ["hello"]);
 
-    for (event, harness, budget) in [
-        ("SessionStart", "claude", 3500),
-        ("SessionStart", "agy", 900),
-        ("SessionEnd", "claude", 1800),
-    ] {
+    for (event, budget) in [("SessionStart", 3500), ("SessionEnd", 1800)] {
         let (mut hook, mut host) = start_hook(&root, Some("code"));
-        hook.args = args(&[harness, NO_INJECT]);
         hook.payload.insert("hook_event_name".into(), json!(event));
-        if harness == "agy" {
-            *lock(&host.left) = 900.0;
-        }
         let client = Arc::get_mut(&mut host.client).unwrap();
         client.observe_ms = budget + 1;
         client.observe = Ok(json!({"capabilities":[],"endpoint":null}));

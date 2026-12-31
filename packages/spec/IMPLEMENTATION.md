@@ -127,7 +127,7 @@ The `handles` setting in `config.json` controls how unnamed sessions get their h
 
 For a new Claude Code default, clients check for swarm's `SessionStart` command in `$CLAUDE_CONFIG_DIR/settings.json` (default `~/.claude/settings.json`) and `.claude/settings.json` and `.claude/settings.local.json` at the Git root or working directory. Unreadable or invalid files contribute nothing. A readable file with `disableAllHooks: true` overrides all three. A running hook needs no settings check.
 
-Run `swarm setup --handles code --write` to switch or `swarm setup --handles folder --write` to switch back. Switching to `code` never renames an existing row. After a switch back to `folder`, a resumed Claude Code session takes its folder name if its hook claims before its MCP server. If the MCP server claims first, the session keeps its code. Either way, it keeps the same row and its mail. After a rename, sending to the old code fails with `not_found`, which can list the new name.
+Run `swarm setup --handles code --write` to switch or `swarm setup --handles folder --write` to switch back. Switching itself renames nothing. After a switch back to `folder`, a resumed Claude Code session normally takes its folder name again, with a suffix if the name is taken, when its hook claims before its MCP server. It keeps its mail. Mail sent to the old code after that fails with `not_found`, which can list the new name.
 
 When Claude Code or Codex hooks report the harness session id, a resumed session normally keeps its name (SPEC section 6.4). Without hooks, an incoming session id cannot reclaim a row with unread mail and no stored id by folder name alone, in either mode.
 

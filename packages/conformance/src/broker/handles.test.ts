@@ -184,8 +184,17 @@ async function setup(start: Start, mode: Mode, folder: string) {
     await shim.ready;
     const binding = () => JSON.parse(readFileSync(join(target.dir, "bindings/key-ab12.json"), "utf8"));
     expect(binding()).toMatchObject({ process: harnessKey(), harness: "codex" });
+    const bin = join(target.home, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "ps"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
     async function joinShell(...args: string[]) {
-      const child = Bun.spawn([...command, "join", ...args, "--json"], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const child = Bun.spawn([...command, "join", ...args, "--json"], {
+        cwd,
+        env: { ...env, PATH: `${bin}:${env.PATH}` },
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
       const [exit, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
       return { exit, stdout, stderr };
     }
