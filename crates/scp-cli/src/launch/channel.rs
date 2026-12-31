@@ -343,7 +343,11 @@ pub fn waiting_line(
 ) -> String {
     let name = if codes { address } else { Some(handle) };
     let prefix = name.map(|n| format!("{n} ")).unwrap_or_default();
-    let kind = if harness == "codex" { "thread" } else { "session" };
+    let kind = if harness == "codex" {
+        "thread"
+    } else {
+        "session"
+    };
     format!(
         "{} {harness}: {prefix}waiting for messages ({kind} {id})",
         scp_core::protocol::CLI_NAME

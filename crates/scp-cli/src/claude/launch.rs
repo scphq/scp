@@ -240,7 +240,8 @@ fn external_mcp(args: &[String]) -> bool {
 }
 
 fn background_handle(env: &Env, cwd: &str, name: Option<&str>) -> Option<String> {
-    (!code_handles(env)).then(|| name.map_or_else(|| derive_handle("claude-code", cwd), str::to_owned))
+    (!code_handles(env))
+        .then(|| name.map_or_else(|| derive_handle("claude-code", cwd), str::to_owned))
 }
 
 fn background_line(
@@ -255,7 +256,11 @@ fn background_line(
     let (address, under) = match (shown.filter(|a| a.connections > 0.0), claimed) {
         (Some(agent), _) => (
             agent.address.clone(),
-            agent.parent.as_ref().map(|p| format!(" under {p}")).unwrap_or_default(),
+            agent
+                .parent
+                .as_ref()
+                .map(|p| format!(" under {p}"))
+                .unwrap_or_default(),
         ),
         (None, None) => {
             let status = match shown {
@@ -1061,13 +1066,22 @@ mod tests {
                 assert_eq!(prompt[1], "You are on the SCP network.");
                 assert_eq!(claimed, None);
                 assert_eq!(background_handle(&env, cwd, Some("picked")), None);
-                assert_eq!(hooks, "swarm claude: background session id shows as local/actual in its hooks. swarm claude attach id opens it\n");
+                assert_eq!(
+                    hooks,
+                    "swarm claude: background session id shows as local/actual in its hooks. swarm claude attach id opens it\n"
+                );
                 assert!(!line(None, true).contains("local/"));
                 assert!(!line(None, false).contains("local/"));
             } else {
                 assert!(prompt[1].starts_with("You are on the SCP network as claude-fern. Pick "));
-                assert_eq!(hooks, "swarm claude: background session id is not on SCP yet: it claims local/claude-fern once its scp server connects, and its hooks show it as local/actual. swarm claude attach id opens it\n");
-                assert_eq!(line(None, false), "swarm claude: background session id is local/claude-fern on SCP; messages wake it through its inbox. swarm claude attach id opens it\n");
+                assert_eq!(
+                    hooks,
+                    "swarm claude: background session id is not on SCP yet: it claims local/claude-fern once its scp server connects, and its hooks show it as local/actual. swarm claude attach id opens it\n"
+                );
+                assert_eq!(
+                    line(None, false),
+                    "swarm claude: background session id is local/claude-fern on SCP; messages wake it through its inbox. swarm claude attach id opens it\n"
+                );
             }
         }
         std::fs::remove_dir_all(root).unwrap();

@@ -613,7 +613,11 @@ mod tests {
         let env = Env::from([("XDG_CONFIG_HOME".into(), root.to_str().unwrap().into())]);
         let command = ["env", "A=1", "/bin/claude"].map(String::from);
         for mode in ["folder", "code"] {
-            std::fs::write(root.join("scp/config.json"), json!({"handles":mode}).to_string()).unwrap();
+            std::fs::write(
+                root.join("scp/config.json"),
+                json!({"handles":mode}).to_string(),
+            )
+            .unwrap();
             let mut values = Parsed::default();
             let local = spawn_defaults(&values, &command, || name_suffix(&env));
             let remote = spawn_name(&values, &command, &env).unwrap();
@@ -623,12 +627,25 @@ mod tests {
                     assert!(scp_mcp::agent_code::code_label(name).is_some());
                 } else {
                     assert_eq!(suffix.len(), 5);
-                    assert!(suffix.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
+                    assert!(
+                        suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    );
                 }
             }
-            assert_eq!(spawn_name(&values, &["a".repeat(90)], &env).unwrap().len(), 63);
-            assert!(spawn_name(&values, &["claude-code".into()], &env).unwrap().starts_with("claude-code-"));
-            values.values.push(("name".into(), Val::Text("local/picked".into())));
+            assert_eq!(
+                spawn_name(&values, &["a".repeat(90)], &env).unwrap().len(),
+                63
+            );
+            assert!(
+                spawn_name(&values, &["claude-code".into()], &env)
+                    .unwrap()
+                    .starts_with("claude-code-")
+            );
+            values
+                .values
+                .push(("name".into(), Val::Text("local/picked".into())));
             assert_eq!(spawn_name(&values, &command, &env).unwrap(), "picked");
         }
         std::fs::remove_dir_all(root).unwrap();

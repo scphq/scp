@@ -11,8 +11,9 @@ use scp_mcp::Membership;
 use scp_mcp::agent_code::code_label;
 use scp_mcp::client::CallError;
 use scp_mcp::identity::{
-    CODEX_THREAD_KEY, IdentityInput, Observation, cowork_live, detect_harness, field as claim_field,
-    hook_format, initial_claim, joins_only, normalize_harness, observation, observe_fields, session_key,
+    CODEX_THREAD_KEY, IdentityInput, Observation, cowork_live, detect_harness,
+    field as claim_field, hook_format, initial_claim, joins_only, normalize_harness, observation,
+    observe_fields, session_key,
 };
 use scp_mcp::membership::{code_handles, membership};
 use scp_mcp::ps::{Parent, PsCommTable, PsEntry, app_server, harness_at, harness_pid, process_key};
@@ -476,8 +477,7 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     if event.kind == "session_end" {
         host.deadline(SESSION_END_DEADLINE_MS);
     }
-    let Some(Speaker { mut claim, format }) = speaker(hook, &harness, &event, child, codes)
-    else {
+    let Some(Speaker { mut claim, format }) = speaker(hook, &harness, &event, child, codes) else {
         return Ok(None);
     };
     let named =

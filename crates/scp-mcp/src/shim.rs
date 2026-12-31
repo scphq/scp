@@ -1,8 +1,8 @@
 //! `swarm mcp`: the stdio MCP shim for this harness session.
 
 use crate::identity::{
-    Binding, IdentityInput, ShimBinding, code_observer, cowork_live, field, initial_claim, relay_dir,
-    relay_identity, safe_cwd, wake_ticket, write_shim_binding,
+    Binding, IdentityInput, ShimBinding, code_observer, cowork_live, field, initial_claim,
+    relay_dir, relay_identity, safe_cwd, wake_ticket, write_shim_binding,
 };
 use crate::ps::{
     Env, PsCommTable, SHELL_PS_TIMEOUT_MS, Table, app_server, harness_at, harness_pid, js_integer,

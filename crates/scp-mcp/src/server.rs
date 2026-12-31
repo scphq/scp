@@ -2531,12 +2531,19 @@ mod tests {
     async fn startup_observes_only_unnamed_code_claims_on_a_second_connection() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                for mode in ["unset", "folder", "code", "other", "named", "marker", "grant", "ticket"] {
+                for mode in [
+                    "unset", "folder", "code", "other", "named", "marker", "grant", "ticket",
+                ] {
                     let calls = Rc::new(RefCell::new(Vec::new()));
                     let seen = calls.clone();
                     let connect = broker(Rc::new(move |at, method, params| {
-                        seen.borrow_mut().push((at, method.to_owned(), params.clone()));
-                        let harness = if mode == "other" { "grok" } else { "claude-code" };
+                        seen.borrow_mut()
+                            .push((at, method.to_owned(), params.clone()));
+                        let harness = if mode == "other" {
+                            "grok"
+                        } else {
+                            "claude-code"
+                        };
                         Ok(json!({
                             "capabilities":[], "endpoint":{"address":"local/kept","harness":harness}
                         }))
@@ -2551,7 +2558,8 @@ mod tests {
                                 opts.claim.insert("handle".into(), json!("picked"));
                             }
                             "marker" => {
-                                opts.membership = Some(Rc::new(|_| Membership::Joined(Some("picked".into()))));
+                                opts.membership =
+                                    Some(Rc::new(|_| Membership::Joined(Some("picked".into()))));
                             }
                             "grant" | "ticket" => {
                                 opts.claim.insert(mode.into(), json!("given"));
@@ -2599,7 +2607,9 @@ mod tests {
                 opts.defer_claim = true;
                 let bound = Rc::new(RefCell::new(Vec::new()));
                 let bindings = bound.clone();
-                opts.bound = Some(Rc::new(move |c| bindings.borrow_mut().push(c["handle"].clone())));
+                opts.bound = Some(Rc::new(move |c| {
+                    bindings.borrow_mut().push(c["handle"].clone())
+                }));
                 let shim = new_shim(opts, Rc::new(|_| {}));
                 shim.bind(pending_claim());
                 let (result, ()) = tokio::join!(shim.ensure(), async {
@@ -2610,19 +2620,20 @@ mod tests {
                 assert!(first.requests.try_recv().is_err());
                 assert!(!shim.session_claim().unwrap().contains_key("handle"));
                 let hello = json!({"endpoint":{"address":"local/actual"}});
-                let (result, ()) = tokio::join!(shim.ensure(), async {
-                    let observe = late.next("hello").await;
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    assert!(second.requests.try_recv().is_err());
-                    late.reply(&observe, json!({
+                let (result, ()) =
+                    tokio::join!(shim.ensure(), async {
+                        let observe = late.next("hello").await;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        assert!(second.requests.try_recv().is_err());
+                        late.reply(&observe, json!({
                         "capabilities":[], "endpoint":{"address":"local/kept","harness":"hook"}
                     }));
-                    let request = second.next("hello").await;
-                    assert_eq!(request["params"]["claim"]["handle"], "kept");
-                    assert!(bound.borrow().is_empty());
-                    second.reply(&request, hello.clone());
-                    second.answer("status", json!({})).await;
-                });
+                        let request = second.next("hello").await;
+                        assert_eq!(request["params"]["claim"]["handle"], "kept");
+                        assert!(bound.borrow().is_empty());
+                        second.reply(&request, hello.clone());
+                        second.answer("status", json!({})).await;
+                    });
                 result.unwrap().close();
                 let (result, ()) = tokio::join!(shim.ensure(), async {
                     let request = third.next("hello").await;

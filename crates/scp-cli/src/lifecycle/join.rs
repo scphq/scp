@@ -10,8 +10,8 @@ use scp_core::protocol::CLI_NAME;
 use scp_mcp::Claim;
 use scp_mcp::client::{CallError, Client, Connect, relay_dir};
 use scp_mcp::identity::{
-    CODEX_THREAD_KEY, IdentityInput, code_observer, codex_shell, hello_with_process_key, hook_format,
-    initial_claim, joins_only, resolve_code_claim, safe_cwd, session_key,
+    CODEX_THREAD_KEY, IdentityInput, code_observer, codex_shell, hello_with_process_key,
+    hook_format, initial_claim, joins_only, resolve_code_claim, safe_cwd, session_key,
 };
 use scp_mcp::membership::read_session_marker;
 use scp_mcp::ps::{Env, SHELL_PS_TIMEOUT_MS, Table, harness_at, read_ps_table};
@@ -286,13 +286,19 @@ mod tests {
             );
             assert!(result.is_err());
             if failure == "timeout" {
-                assert!(began.elapsed() >= Duration::from_millis(scp_mcp::client::CONNECT_BUDGET_MS));
+                assert!(
+                    began.elapsed() >= Duration::from_millis(scp_mcp::client::CONNECT_BUDGET_MS)
+                );
             }
             assert!(requests.try_recv().is_err());
         }
         let refused: Connect = Rc::new(|| Box::pin(async { Err(CallError::Io("refused".into())) }));
         let (client, mut requests, _) = Client::framed();
-        assert!(join_hello(&client, pending(), Map::new(), Some(refused)).await.is_err());
+        assert!(
+            join_hello(&client, pending(), Map::new(), Some(refused))
+                .await
+                .is_err()
+        );
         assert!(requests.try_recv().is_err());
         assert_eq!(observed_join(json!("claude-code"), 300).await, "kept");
     }

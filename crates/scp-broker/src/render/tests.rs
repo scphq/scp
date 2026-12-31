@@ -719,7 +719,11 @@ impl Rpc for Fake {
     async fn hello(&self, params: Map<String, Value>) -> Result<Value, RpcError> {
         let observing = params.get("observe") == Some(&Value::Bool(true));
         lock(&self.calls).push(("hello".into(), params));
-        let delay = if observing { self.observe_ms } else { self.claim_ms };
+        let delay = if observing {
+            self.observe_ms
+        } else {
+            self.claim_ms
+        };
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
@@ -776,15 +780,21 @@ impl Host for FakeHost {
         *lock(&self.left) = ms;
     }
     fn remaining(&self) -> f64 {
-        *lock(&self.left) - self.began.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
+        *lock(&self.left)
+            - self
+                .began
+                .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
     }
     async fn print(&self, text: &str) -> bool {
         lock(&self.printed).push(text.into());
         self.prints
     }
     fn stopping(&self) -> bool {
-        self.stopping || self.began.zip(self.disconnect_ms)
-            .is_some_and(|(began, ms)| began.elapsed() >= Duration::from_millis(ms))
+        self.stopping
+            || self
+                .began
+                .zip(self.disconnect_ms)
+                .is_some_and(|(began, ms)| began.elapsed() >= Duration::from_millis(ms))
     }
     fn allow_write(&self, path: &str) -> bool {
         self.writable.as_deref() == Some(path)
@@ -1285,7 +1295,11 @@ fn start_hook(root: &Scratch, mode: Option<&str>) -> (Hook, FakeHost) {
     std::fs::create_dir_all(&config).unwrap();
     std::fs::create_dir_all(root.0.join("fern/.git")).unwrap();
     if let Some(mode) = mode {
-        std::fs::write(config.join("config.json"), json!({"handles":mode}).to_string()).unwrap();
+        std::fs::write(
+            config.join("config.json"),
+            json!({"handles":mode}).to_string(),
+        )
+        .unwrap();
     }
     let hook = Hook {
         args: args(&["claude", NO_INJECT]),
@@ -1324,7 +1338,10 @@ fn start_hook(root: &Scratch, mode: Option<&str>) -> (Hook, FakeHost) {
 }
 
 fn methods(host: &FakeHost) -> Vec<String> {
-    lock(&host.client.calls).iter().map(|(m, _)| m.clone()).collect()
+    lock(&host.client.calls)
+        .iter()
+        .map(|(m, _)| m.clone())
+        .collect()
 }
 
 #[tokio::test]
@@ -1352,7 +1369,9 @@ async fn only_idless_code_hooks_observe_before_session_start() {
                 assert_eq!(calls[0].1["observe"], true);
                 assert_eq!(claim["handle"], "kept");
             } else if mode == Some("code") {
-                assert!(scp_mcp::agent_code::code_label(claim["handle"].as_str().unwrap()).is_some());
+                assert!(
+                    scp_mcp::agent_code::code_label(claim["handle"].as_str().unwrap()).is_some()
+                );
             } else {
                 assert_eq!(claim["handle"], "claude-fern");
             }
@@ -1433,7 +1452,8 @@ async fn failed_observations_leave_no_claim_or_resume_marker() {
             assert_eq!(methods(&host), ["hello"]);
             lock(&host.client.calls).clear();
         }
-        Arc::get_mut(&mut host.client).unwrap().observe = Ok(json!({"capabilities":[],"endpoint":null}));
+        Arc::get_mut(&mut host.client).unwrap().observe =
+            Ok(json!({"capabilities":[],"endpoint":null}));
         run_hook(&hook, &host).await.unwrap();
         assert_eq!(std::fs::read_to_string(marker).unwrap(), "fixture");
         assert_eq!(methods(&host), ["hello", "hello", "event", "status"]);
@@ -1453,7 +1473,12 @@ async fn wake_observes_using_the_hooks_forwarded_config() {
     assert_eq!(methods(&host), ["hello", "hello", "wake", "inject"]);
     let calls = lock(&host.client.calls);
     assert_eq!(calls[0].1["observe"], true);
-    assert!(calls[1].1["claim"]["handle"].as_str().unwrap().starts_with("opencode-"));
+    assert!(
+        calls[1].1["claim"]["handle"]
+            .as_str()
+            .unwrap()
+            .starts_with("opencode-")
+    );
 }
 
 #[tokio::test]
@@ -1461,8 +1486,14 @@ async fn prompt_and_summary_inference_use_the_claimed_address_and_parent() {
     let root = Scratch::new();
     for mode in ["code", "folder"] {
         for (from, payload) in [
-            ("prompt", json!({"hook_event_name":"UserPromptSubmit","prompt":"Fix tests"})),
-            ("summary", json!({"hook_event_name":"Stop","session_title":"Fix tests"})),
+            (
+                "prompt",
+                json!({"hook_event_name":"UserPromptSubmit","prompt":"Fix tests"}),
+            ),
+            (
+                "summary",
+                json!({"hook_event_name":"Stop","session_title":"Fix tests"}),
+            ),
         ] {
             for case in ["root", "folder", "parent", "SCP_UNDER", "SCP_GRANT"] {
                 let (mut hook, mut host) = start_hook(&root, Some(mode));
@@ -1472,15 +1503,21 @@ async fn prompt_and_summary_inference_use_the_claimed_address_and_parent() {
                 if case.starts_with("SCP_") {
                     hook.env.insert(case.into(), "worker".into());
                 }
-                let address = if case == "folder" { "local/kimi-fern" } else { "local/kimi-3fa9c2-2" };
+                let address = if case == "folder" {
+                    "local/kimi-fern"
+                } else {
+                    "local/kimi-3fa9c2-2"
+                };
                 let parent = (case == "parent").then_some("local/lead");
                 Arc::get_mut(&mut host.client).unwrap().hello =
                     json!({"endpoint":{"address":address,"parent":parent}});
                 run_hook(&hook, &host).await.unwrap();
                 let calls = lock(&host.client.calls);
                 let inferred = calls.iter().find(|(method, _)| method == "title_infer");
-                assert_eq!(inferred.map(|(_, p)| p["from"].as_str().unwrap()),
-                    (mode != "code" || case != "root").then_some(from));
+                assert_eq!(
+                    inferred.map(|(_, p)| p["from"].as_str().unwrap()),
+                    (mode != "code" || case != "root").then_some(from)
+                );
             }
         }
     }
