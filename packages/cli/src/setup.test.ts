@@ -40,6 +40,7 @@ import {
 } from "./setup"
 
 const SERVER = "scp"
+const CODE_NOTICE = "Claude Code sessions with swarm hooks and workers started with swarm spawn get short names"
 const RULES = agyRules().length
 
 interface Fixture {
@@ -446,7 +447,7 @@ describe("relay setup", () => {
       expect(text).not.toContain("kimi: configured")
       expect(existsSync(home)).toBe(false)
       expect(snapshot(f.home)).toEqual(options.write ? withCodeHandles(f, before) : before)
-      if (!options.write) expect(text).not.toContain("New sessions get short names")
+      if (!options.write) expect(text).not.toContain(CODE_NOTICE)
     }
     mkdirSync(home)
     f.env.KIMI_CODE_HOME = ""
@@ -668,7 +669,7 @@ describe("relay setup", () => {
       "  skipped, no Kimi Code home at ~/.kimi-code: if this `kimi` is Kimi Code, run it once and rerun setup (the Python kimi-cli is not supported).",
     ])
     expect(existsSync(dirname(f.files.kimi))).toBe(false)
-    expect(text).toContain("New sessions get short names")
+    expect(text).toContain(CODE_NOTICE)
     expect(snapshot(f.home)).toEqual(withCodeHandles(f, before))
   })
 
@@ -850,7 +851,7 @@ describe("relay setup", () => {
       const result = setup(f, options, run)
       expect(result.code).toBe(options.write ? 1 : 0)
       expect(result.text).toContain("has no `swarm mcp`")
-      expect(result.text).not.toContain("New sessions get short names")
+      expect(result.text).not.toContain(CODE_NOTICE)
       expect(result.text).not.toContain("handles: code")
       expect(result.text).not.toContain("join: manual")
       expect(snapshot(f.home)).toEqual(before)

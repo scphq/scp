@@ -39,8 +39,8 @@ import {
   musePlugin,
   opencodePlugin,
   readSettingsText,
-  shellQuote,
 } from "./hooks"
+import { launcherPrefixes } from "./hook-settings"
 import { goneClientLine, goneClients, hooksTarget } from "./install"
 import { gitToplevel } from "./identity"
 import { type Mount, type NativeMode, mountMode, mountVars, mountWith, nativeAsked, nativeHook, nativeMode, nativeSwarm, pinMode } from "./native"
@@ -54,7 +54,7 @@ import { policyPath } from "@scp-dev/broker"
 import { applyFreshHandles, initialHandles } from "./handles"
 import { type HandleMode, type JoinMode, setSetupConfig } from "./relay"
 
-export { pathCandidates, whichOnPath }
+export { launcherPrefixes, pathCandidates, whichOnPath }
 
 type Env = Record<string, string | undefined>
 type Json = Record<string, unknown>
@@ -84,9 +84,12 @@ export const SETUP_HELP = `${CLI_NAME} setup [--cowork] [--write] [--no-hooks] [
   until it runs ${CLI_NAME} join <name> (or calls relay_join); saved in ~/.config/scp/config.json with --write.
   --handles code gives short codes to Claude Code sessions and workers started with ${CLI_NAME} spawn.
   Codex and other harnesses keep folder names for now because the broker cannot yet reclaim their resumed sessions
-  by session ID in every setup. Claude Code keeps its folder name unless swarm's hooks are installed in its settings.
+  by session ID in every setup. Claude Code gets a code like claude-3fa9c2 when swarm's hooks are in its settings.
+  Otherwise it normally keeps the folder name.
   Both ${CLI_NAME} up and ${CLI_NAME} setup --write install hooks. Only setup accepts --no-hooks.
-  Use --handles folder for names like claude-fern. Save the choice with --write. Stored names stay the same.
+  Use --handles folder for names like claude-fern. Save the choice with --write.
+  Switching to code leaves existing names alone. After a switch back to folder, a resumed session can take its
+  folder name and keep its mail. A send to the old code then fails with not_found, which can list the new name.
   --engine auto uses a matching native hook client when installed; ts forces Node, native requires it.
   SCP_ENGINE sets the default engine; SCP_HOOK_BIN overrides the native binary path.
   Every mount runs the native swarm's mcp directly (no node stays resident) when one matching this CLI is installed or
@@ -1144,10 +1147,6 @@ export function planAgyRules(plan: Plan, ctx: Pick<Ctx, "env" | "now" | "added">
     manifest: (list) => manifest(list),
   })
 }
-
-/** the command starts of hooks of ours a launch may have written, with and without its native client */
-export const launcherPrefixes = (launch: HookLaunch): string[] =>
-  launch.launcher ? [launch.launcher, ...(launch.native ? [[launch.native, ...launch.launcher]] : [])].map((words) => words.map(shellQuote).join(" ")) : []
 
 export function hookContent(kind: Hooked, existing: string | undefined, blockStop: boolean, launch: HookLaunch): string {
   const options = { blockStop, ...launch }

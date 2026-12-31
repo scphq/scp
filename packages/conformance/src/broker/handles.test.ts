@@ -537,6 +537,29 @@ brokerSuite("broker handle selection", (start) => {
     "fern-62",
   );
 
+  test("resume: switching back to folder keeps mail in either claim order", async () => {
+    for (const first of ["hook", "MCP"]) {
+      const s = await setup(start, "code", "fern");
+      try {
+        const { id, address } = await s.ended();
+        expect(address).toMatch(code);
+        writeFileSync(join(s.broker.target.home, config), JSON.stringify({ handles: "folder" }));
+        if (first === "hook") await s.begin();
+        const relay = await s.proxy({});
+        const shim = s.mcp(relay.dir);
+        const expected = first === "hook" ? "local/claude-fern" : address;
+        expect(await shim.address()).toBe(expected);
+        expect(relay.observations).toEqual([]);
+        expect(relay.claims[0]).toMatchObject({ process: harnessKey(), handle: "claude-fern", derived: true });
+        if (first === "MCP") await s.begin();
+        expect(await s.one()).toMatchObject({ id, address: expected });
+        expect(await shim.call("relay_inbox")).toContain(mail);
+      } finally {
+        await s.close();
+      }
+    }
+  });
+
   check("hooks alone keep one code through SessionEnd", async (s) => {
     await s.begin();
     const { id, address } = await s.one();

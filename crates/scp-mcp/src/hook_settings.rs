@@ -214,14 +214,32 @@ pub fn has_handler<'a, T: 'a>(
     false
 }
 
-fn claude_start(handler: &Value) -> bool {
+/// `word` as one POSIX shell word
+pub fn shell_quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/=@:+-".contains(c));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+fn claude_start(handler: &Value, prefixes: &[String]) -> bool {
     let Some(command) = handler["command"].as_str() else {
         return false;
     };
-    if handler["type"] != "command" || !our_command(command, &[]) {
+    if handler["type"] != "command" || !our_command(command, prefixes) {
         return false;
     }
     let plain = strip_guard(command);
+    let plain = prefixes
+        .iter()
+        .find_map(|prefix| plain.strip_prefix(prefix.as_str()))
+        .filter(|rest| rest.starts_with(" hook "))
+        .unwrap_or(&plain);
     let mut words = plain.split(js_space).filter(|s| !s.is_empty());
     words.any(|word| word == "hook")
         && words.next() == Some("claude")
@@ -230,6 +248,18 @@ fn claude_start(handler: &Value) -> bool {
 
 pub fn claude_hooks_installed(env: &Env, cwd: &str) -> bool {
     let project = git_toplevel(cwd).unwrap_or_else(|| cwd.to_owned());
+    let launcher = crate::spawn::named_launcher(env).unwrap_or_else(|| {
+        std::env::args_os()
+            .take(1)
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect()
+    });
+    let prefix = launcher
+        .iter()
+        .map(|word| shell_quote(word))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prefixes = [prefix];
     let mut found = false;
     for scope in ["user", "project", "local"] {
         let file = claude_settings(env, &project, scope);
@@ -253,7 +283,7 @@ pub fn claude_hooks_installed(env: &Env, cwd: &str) -> bool {
                     .map(Vec::as_slice)
                     .unwrap_or_default()
             },
-            |handler| Ok(claude_start(handler)),
+            |handler| Ok(claude_start(handler, &prefixes)),
         );
     }
     found
@@ -278,6 +308,9 @@ mod tests {
             let custom = case["custom"] == true;
             let user = home.join(if custom { "custom" } else { ".claude" });
             let mut env = Env::from([("HOME".into(), home.to_str().unwrap().into())]);
+            if case["launcher"].is_array() {
+                env.insert(crate::spawn::CLI_ARGV.into(), case["launcher"].to_string());
+            }
             if custom {
                 env.insert("CLAUDE_CONFIG_DIR".into(), user.to_str().unwrap().into());
             }

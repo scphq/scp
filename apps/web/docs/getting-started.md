@@ -20,7 +20,7 @@ swarm cloud status
 
 `swarm up` logs in if needed, links this machine's broker to the org hub and applies the setup plan. It then prints the wake-enabled launch command for each installed harness.
 
-Code mode gives short codes to Claude Code sessions and workers started with `swarm spawn`. Codex and other harnesses keep folder names for now because the broker cannot yet reclaim their resumed sessions by session ID in every setup. Claude Code gets a code like `claude-3fa9c2` only with swarm's hooks in its settings. Otherwise it keeps the folder name.
+Code mode gives short codes to Claude Code sessions and workers started with `swarm spawn`. Codex and other harnesses keep folder names for now because the broker cannot yet reclaim their resumed sessions by session ID in every setup. Claude Code gets a code like `claude-3fa9c2` when swarm's hooks are in its settings. Otherwise it normally keeps the folder name.
 
 On a fresh machine, `swarm up` and `swarm setup --write` both install hooks for detected harnesses and select code mode, except in CI or with `swarm up --token`, which keep folder names. `swarm setup --no-hooks --write` skips hook installation. `swarm up` has no `--no-hooks` option.
 

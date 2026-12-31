@@ -63,10 +63,10 @@ import {
 } from "./identity"
 import { safeCwd } from "./cwd"
 import { codeHandles } from "./relay"
-import { ours } from "./hook-settings"
+import { ours, shellQuote } from "./hook-settings"
 import { membership } from "./session"
 
-export { hasOurHooks, ours } from "./hook-settings"
+export { hasOurHooks, ours, shellQuote } from "./hook-settings"
 
 export { SUBAGENT }
 
@@ -1349,11 +1349,6 @@ export function hookEntries(
     SubagentStop: [{ hooks: [background, ...subagent.map((handler) => ({ ...handler, async: true as const }))] }],
     SessionEnd: [{ hooks: [{ type: "command", command, timeout: 2 }] }],
   }
-}
-
-/** `word` as one POSIX shell word */
-export function shellQuote(word: string): string {
-  return /^[A-Za-z0-9._/=@:+-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
 }
 
 export function readSettingsText(file: string): string {

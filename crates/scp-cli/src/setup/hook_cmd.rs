@@ -5,6 +5,7 @@ use crate::fleet::json::Json;
 use crate::fleet::view::text;
 use scp_core::protocol::CLI_NAME;
 pub(super) use scp_mcp::hook_settings::our_command;
+pub use scp_mcp::hook_settings::shell_quote;
 
 pub use crate::fleet::mounts::{hook_client, shell_words};
 
@@ -59,19 +60,6 @@ pub struct HookOptions {
     pub push_wait: Option<u32>,
     pub cowork: bool,
     pub launch: HookLaunch,
-}
-
-/// `word` as one POSIX shell word
-pub fn shell_quote(word: &str) -> String {
-    let plain = !word.is_empty()
-        && word
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._/=@:+-".contains(c));
-    if plain {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    }
 }
 
 /// the shell command that runs `swarm <words>` as `launch` says

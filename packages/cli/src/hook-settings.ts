@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { CLI_NAME } from "@scp-dev/core"
+import type { HookLaunch } from "./hooks"
 import type { Env } from "./relay"
 
 type Json = Record<string, unknown>
@@ -52,19 +53,43 @@ export function claudeSettings(env: Env, project: string) {
   }
 }
 
-function claudeStart(handler: Json): boolean {
+/** `word` as one POSIX shell word */
+export function shellQuote(word: string): string {
+  return /^[A-Za-z0-9._/=@:+-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
+}
+
+/** the command starts of hooks of ours a launch may have written, with and without its native client */
+export const launcherPrefixes = (launch: HookLaunch): string[] =>
+  launch.launcher ? [launch.launcher, ...(launch.native ? [[launch.native, ...launch.launcher]] : [])].map((words) => words.map(shellQuote).join(" ")) : []
+
+function claimPrefixes(env: Env): string[] {
+  const script = process.argv[1]
+  const prefixes = script ? [process.argv0, process.execPath].flatMap((node) => launcherPrefixes({ launcher: [node, script] })) : []
+  if (env.SCP_CLI_ARGV) {
+    try {
+      const launcher: unknown = JSON.parse(env.SCP_CLI_ARGV)
+      if (Array.isArray(launcher) && launcher[0] && launcher.every((word) => typeof word === "string")) prefixes.push(...launcherPrefixes({ launcher }))
+    } catch {}
+  }
+  return prefixes
+}
+
+function claudeStart(handler: Json, prefixes: readonly string[]): boolean {
   const { type, command } = handler
-  if (type !== "command" || typeof command !== "string" || !ours(handler, [])) return false
-  const words = command.replace(GUARDED, "").split(/\s+/)
+  if (type !== "command" || typeof command !== "string" || !ours(handler, prefixes)) return false
+  const plain = command.replace(GUARDED, "")
+  const launcher = prefixes.find((prefix) => plain.startsWith(`${prefix} hook `))
+  const words = plain.slice(launcher?.length ?? 0).split(/\s+/)
   return words[words.indexOf("hook") + 1] === "claude" && !words.includes("--cowork-only")
 }
 
 export function claudeHooksInstalled(env: Env, project: string): boolean {
+  const prefixes = claimPrefixes(env)
   let found = false
   for (const file of Object.values(claudeSettings(env, project))) {
     const { hooks, disableAllHooks } = settings(file, true)
     if (disableAllHooks === true) return false
-    found ||= hasHandler((hooks as Json | undefined)?.SessionStart, claudeStart)
+    found ||= hasHandler((hooks as Json | undefined)?.SessionStart, (handler) => claudeStart(handler, prefixes))
   }
   return found
 }

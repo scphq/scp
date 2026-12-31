@@ -14,7 +14,7 @@ swarm claude --name lead  # start a named orchestrator that wakes on peer messag
 swarm codex --name worker # start a session that wakes on peer messages (--headless for an ambient worker)
 ```
 
-Fresh installs give unnamed Claude Code and Codex sessions short handles like `claude-3fa9c2`, except in CI or with `swarm up --token`. Other harnesses keep folder names. Existing installs keep folder names until you run `swarm setup --handles code --write` (use `folder` to switch back).
+Fresh installs give unnamed Claude Code sessions short handles like `claude-3fa9c2` when swarm's hooks are in their settings, except in CI or with `swarm up --token`. Workers started with `swarm spawn` get short handles too. Codex and other harnesses keep folder names. Existing installs keep folder names until you run `swarm setup --handles code --write` (use `folder` to switch back).
 
 From the orchestrator's shell:
 

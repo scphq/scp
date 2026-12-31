@@ -15,9 +15,12 @@ swarm setup [--cowork] [--write] [--no-hooks] [--block-stop-on-unread] [--join a
   until it runs swarm join <name> (or calls relay_join); saved in ~/.config/scp/config.json with --write.
   --handles code gives short codes to Claude Code sessions and workers started with swarm spawn.
   Codex and other harnesses keep folder names for now because the broker cannot yet reclaim their resumed sessions
-  by session ID in every setup. Claude Code keeps its folder name unless swarm's hooks are installed in its settings.
+  by session ID in every setup. Claude Code gets a code like claude-3fa9c2 when swarm's hooks are in its settings.
+  Otherwise it normally keeps the folder name.
   Both swarm up and swarm setup --write install hooks. Only setup accepts --no-hooks.
-  Use --handles folder for names like claude-fern. Save the choice with --write. Stored names stay the same.
+  Use --handles folder for names like claude-fern. Save the choice with --write.
+  Switching to code leaves existing names alone. After a switch back to folder, a resumed session can take its
+  folder name and keep its mail. A send to the old code then fails with not_found, which can list the new name.
   --engine auto uses a matching native hook client when installed; ts forces Node, native requires it.
   SCP_ENGINE sets the default engine; SCP_HOOK_BIN overrides the native binary path.
   Every mount runs the native swarm's mcp directly (no node stays resident) when one matching this CLI is installed or

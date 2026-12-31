@@ -10,7 +10,7 @@ import labels from "../../core/src/testing/fixtures/agent-code.json"
 import { backgroundHandle, backgroundLine, namePrompt } from "./claude"
 import { readState, startOutcome } from "./claude-bg"
 import { waitingLine } from "./codex"
-import { HOOK_DEADLINE_MS, NO_INJECT, runHook, WAKE } from "./hooks"
+import { HOOK_DEADLINE_MS, hookEntries, NO_INJECT, runHook, WAKE } from "./hooks"
 import { codeLookup, drawsCode, HARNESS_IDS, type IdentityInput, initialClaim, readShimBinding, relayIdentity, writeMuseLaunch } from "./identity"
 import { shimBinding, shimClaims } from "./mcp"
 import { CHAT_HARNESS } from "./mcpb"
@@ -176,6 +176,7 @@ for (const item of settingsFixture) {
     const env = home("code", false)
     const project = join(env.HOME, "fern")
     const user = join(env.HOME, "custom" in item ? "custom" : ".claude")
+    if ("launcher" in item) Object.assign(env, { SCP_CLI_ARGV: JSON.stringify(item.launcher) })
     if ("custom" in item) Object.assign(env, { CLAUDE_CONFIG_DIR: user })
     mkdirSync(user)
     mkdirSync(join(project, ".git"), { recursive: true })
@@ -198,6 +199,13 @@ for (const item of settingsFixture) {
     expect(relayIdentity(input).handle).toEqual(expected)
   })
 }
+
+test("a direct mount recognizes its own launcher without SCP_CLI_ARGV", () => {
+  const env = home("code")
+  const hooks = hookEntries("claude", { launcher: [process.execPath, process.argv[1]!] })
+  writeFileSync(join(env.HOME, ".claude/settings.json"), JSON.stringify({ hooks }))
+  expect(relayIdentity(identity(env)).handle).toMatch(code)
+})
 
 test("a hookless client keeps an unseen hook's handle even without an id", async () => {
   const frames = await start(identity(home("code", false)), "found")

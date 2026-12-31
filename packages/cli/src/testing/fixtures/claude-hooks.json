@@ -285,5 +285,92 @@
       }
     },
     "draw": false
+  },
+  {
+    "name": "launcher with spaces",
+    "launcher": [
+      "/bin/node",
+      "/opt/unusual path/cli.js"
+    ],
+    "user": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "[ -x /bin/scp-hook ] && exec /bin/scp-hook /bin/node '/opt/unusual path/cli.js' hook claude || exec /bin/node '/opt/unusual path/cli.js' hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": true
+  },
+  {
+    "name": "Windows node launcher",
+    "launcher": [
+      "C:\\Program Files\\nodejs\\node.exe",
+      "C:\\My Tools\\cli.js"
+    ],
+    "user": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "'C:\\Program Files\\nodejs\\node.exe' 'C:\\My Tools\\cli.js' hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": true
+  },
+  {
+    "name": "Windows native launcher",
+    "launcher": [
+      "C:\\My hook tools\\swarm.exe"
+    ],
+    "user": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "'C:\\My hook tools\\swarm.exe' hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": true
+  },
+  {
+    "name": "foreign Windows command",
+    "launcher": [
+      "C:\\Program Files\\nodejs\\node.exe",
+      "C:\\My Tools\\cli.js"
+    ],
+    "user": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "'C:\\Program Files\\nodejs\\node.exe' 'C:\\Other Tools\\cli.js' hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": false
   }
 ]

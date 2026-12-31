@@ -371,9 +371,10 @@ agent sessions:
                                                  harness at user scope; prints the plan, --write applies it, --undo removes what it added
   ${CLI_NAME} setup --handles code|folder --write   code gives short codes to Claude Code sessions and workers started with ${CLI_NAME} spawn.
                                                  Codex and other harnesses keep folder names for now because the broker cannot yet
-                                                 reclaim their resumed sessions by session ID in every setup. Claude Code keeps its
-                                                 folder name without swarm's hooks in its settings. ${CLI_NAME} up and ${CLI_NAME} setup --write
-                                                 install hooks. Only setup accepts --no-hooks.
+                                                 reclaim their resumed sessions by session ID in every setup. Claude Code gets a code
+                                                 like claude-3fa9c2 when swarm's hooks are in its settings. Otherwise it normally
+                                                 keeps the folder name. ${CLI_NAME} up and ${CLI_NAME} setup --write install hooks.
+                                                 Only setup accepts --no-hooks.
   ${CLI_NAME} setup --cowork [--bin PATH]            builds the Cowork plugin zip in SCP state, ready to upload in Claude
   ${CLI_NAME} setup claude-desktop [--out FILE] [--open] [--bin PATH]
                                                  builds scp.mcpb, the Claude desktop chat extension (pull only: relay_inbox), and
