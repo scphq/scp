@@ -1,5 +1,5 @@
-import { afterEach, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { afterAll, afterEach, expect, test } from "bun:test"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
 import { join } from "node:path"
 import { PassThrough, Readable } from "node:stream"
@@ -21,7 +21,10 @@ afterEach(() => {
 })
 
 const key = "pid:123:fixture"
-const cwd = "/work/fern"
+const root = mkdtempSync("/tmp/scp-work-")
+afterAll(() => rmSync(root, { recursive: true, force: true }))
+const cwd = join(root, "fern")
+mkdirSync(join(cwd, ".git"), { recursive: true })
 const thread = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
 const code = /^claude-(?=[a-f]*[0-9])(?=[0-9]*[a-f])[a-f0-9]{6}$/
 
