@@ -37,10 +37,22 @@ function identity(env: Record<string, string>, harness = "claude-code"): Identit
   return { env, harness, fallbackHarness: "hook", cwd, harnessPid: () => 123, startOf: () => "fixture", psTable: () => new Map() }
 }
 
-type Reply = "found" | "empty" | "refused" | "wrong" | "mismatch" | "closed" | "malformed" | "address" | "invalid" | "unknown" | "other" | "reconnect" | number
+type Reply =
+  | "found"
+  | "empty"
+  | "refused"
+  | "closed"
+  | "malformed"
+  | "address"
+  | "invalid"
+  | "unknown"
+  | "other"
+  | "reconnect"
+  | number
+  | { harness: string | null }
 type Frame = { connection: number; method: string; params: Hello & { from?: string } }
 
-async function stub(dir: string, reply: Reply | Reply[] = "found", address = "local/claude-3fa9c2", parent: string | null = null) {
+async function stub(dir: string, reply: Reply | Reply[] = "found", address?: string, parent: string | null = null) {
   const frames: Frame[] = []
   const rows = new Set(["kept"])
   let claimDelay = 0
@@ -59,13 +71,16 @@ async function stub(dir: string, reply: Reply | Reply[] = "found", address = "lo
         frames.push({ connection, method, params })
         const observe = params.observe && params.self
         const answer = observe && Array.isArray(reply) ? reply[observations++] : reply
-        if (params.claim) rows.add(params.claim.handle)
+        if (params.claim) {
+          rows.add(params.claim.handle)
+          address ??= `local/${params.claim.handle}`
+        }
         if (observe && answer === "closed") return socket.end()
         if (observe && answer === "invalid") return socket.end("not json\n")
         const endpoint = observe
           ? answer === "empty"
             ? null
-            : { address: "team/desk/kept", harness: answer === "wrong" ? "muse" : "claude-code" }
+            : { address: "team/desk/kept", harness: typeof answer === "object" && "harness" in answer ? answer.harness : "claude-code" }
           : { address, parent, harness: params.claim?.harness, title: null }
         const result = method === "inject" ? { offered: [] } : method === "whoami" ? { address, labels: {} } : { endpoint, capabilities: [] }
         const send = (body: object) => socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...body })}\n`)
@@ -74,8 +89,7 @@ async function stub(dir: string, reply: Reply | Reply[] = "found", address = "lo
           const timer = setTimeout(() => send({ result }), delay)
           socket.on("close", () => clearTimeout(timer))
         } else if (observe && answer === "malformed") send({ result: { capabilities: [] } })
-        else if (observe && answer === "address") send({ result: { endpoint: { ...endpoint, address: ["local", "/", "kept"] }, capabilities: [] } })
-        else if (observe && answer === "mismatch") send({ result: { endpoint: { ...endpoint, harness_session: "other" }, capabilities: [] } })
+        else if (observe && answer === "address") send({ result: { endpoint: { harness: "muse", address: ["local", "/", "kept"] }, capabilities: [] } })
         else if (observe && answer === "refused") send({ error: { code: -32602, message: "unsupported", data: { code: "invalid_params" } } })
         else if (observe && (answer === "unknown" || answer === "other"))
           send({ error: { code: -32601, message: answer === "unknown" ? "no method hello" : "no method list", data: { code: "method_not_found" } } })
@@ -147,12 +161,19 @@ for (const mode of [undefined, "folder", "code"] as const) {
   }
 }
 
-test("only an empty observation or an unknown hello permits a new handle", async () => {
+test("MCP joins with its own code when another harness holds the process key", async () => {
+  const frames = await start(identity(home("code")), { harness: "muse" })
+  expect(methods(frames)).toEqual(["hello", "hello", "status"])
+  expect(frames[0]?.params.self).toEqual([key])
+  expect(claim(frames)).toMatchObject({ process: key, harness: "claude-code", handle: expect.stringMatching(code), derived: true })
+})
+
+test("failed observations do not draw, but an empty observation or unknown hello does", async () => {
   const env = home("code")
   const resolve = codeLookup(env.SCP_DIR)
   const initial = initialClaim({ ...identity(env), codes: true, harnessSession: "mine" })
   await expect(resolve(initial)).rejects.toThrow()
-  const failures = ["wrong", "mismatch", "closed", "invalid", "malformed", "address", "refused", "other"] as const
+  const failures = [{ harness: "bad name" }, "closed", "invalid", "malformed", "address", "refused", "other"] as const
   await stub(env.SCP_DIR, [...failures, "empty", "unknown"])
   for (const _ of failures) await expect(resolve(initial)).rejects.toThrow()
   for (let i = 0; i < 2; i++) expect(await resolve(initial)).toMatchObject({ handle: expect.stringMatching(code), derived: true })
@@ -204,11 +225,36 @@ async function mcpRetry(failure: Reply, delay: number) {
   }
 }
 
-async function joinRetry(failure: Reply, delay: number) {
+async function joinFixture(reply: Reply | Reply[]) {
   const env = { ...home("code"), SCP_HARNESS: "codex" }
   writeFileSync(join(env.PATH, "ps"), `#!/bin/sh\necho "${process.pid} 1 Wed Jan 1 00:00:00 2025 claude"\n`, { mode: 0o700 })
-  const broker = await stub(env.SCP_DIR, [failure, delay], "local/kept")
+  const broker = await stub(env.SCP_DIR, reply)
   const run = () => command(env, 'import { joinCommand } from "./join"; await joinCommand({ harness: "claude" }, [], process.cwd(), console.log)')
+  return { broker, run }
+}
+
+for (const harness of ["claude-code", "mcp", "hook", "cli", "shell", null]) {
+  test(`join keeps the handle of a ${harness} row on the same process`, async () => {
+    const { broker, run } = await joinFixture({ harness })
+    const result = await run()
+    expect([result.exit, result.stderr]).toEqual([0, ""])
+    expect(result.stdout).toContain("joined as local/kept")
+    expectKept(broker)
+  })
+}
+
+test("join leaves another harness on its handle and draws its own code", async () => {
+  const { broker, run } = await joinFixture({ harness: "muse" })
+  const result = await run()
+  expect([result.exit, result.stderr]).toEqual([0, ""])
+  const handle = claim(broker.frames)?.handle ?? ""
+  expect(handle).toMatch(code)
+  expect(result.stdout).toContain(`joined as local/${handle}`)
+  expect([...broker.rows]).toEqual(["kept", handle])
+})
+
+async function joinRetry(failure: Reply, delay: number) {
+  const { broker, run } = await joinFixture([failure, delay])
   const first = await run()
   expect(first.exit).not.toBe(0)
   if (typeof failure === "number") expect(first.stderr).toContain("did not answer in time")
@@ -236,7 +282,7 @@ test(
 
 test("a reconnect without a token reuses the settled claim", async () => {
   const env = home("code")
-  const { frames, connect } = await stub(env.SCP_DIR, "reconnect")
+  const { frames, connect } = await stub(env.SCP_DIR, "reconnect", "local/claude-3fa9c2")
   const input = new PassThrough()
   const bindings: (string | undefined)[] = []
   const server = runRelayMcp({

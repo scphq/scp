@@ -8,7 +8,7 @@ import { connectWithin } from "./common"
 import { codeHandles } from "./relay"
 import type { Claim } from "@scp-dev/core"
 import { CONNECT_BUDGET_MS, connectBroker, privateDir, readOwnedFile, relayDir, type RelayClient, shortHostname } from "@scp-dev/broker"
-import { drawHandle, GENERIC_HARNESSES, LIMITS, RelayError, validHandle, validHarness } from "@scp-dev/core"
+import { drawHandle, GENERIC_HARNESSES, harnessFits, LIMITS, RelayError, validHandle, validHarness } from "@scp-dev/core"
 
 /**
  * The fleet-agent convention the MCP shim and the hooks share: a harness session's shim and hooks
@@ -909,12 +909,11 @@ export async function lookupClaim(claim: Claim, connect: () => Promise<RelayClie
     if (!Array.isArray(hello.capabilities)) throw new Error("invalid observation reply")
     if (endpoint === null) return { kind: "none" }
     if (!endpoint || typeof endpoint.address !== "string") throw new Error("invalid observed endpoint")
-    if (endpoint.harness !== harness || ("harness_session" in endpoint && endpoint.harness_session != null && endpoint.harness_session !== harness_session))
-      throw new Error("the observed endpoint does not match the claim")
+    if (endpoint.harness !== null && (typeof endpoint.harness !== "string" || !validHarness(endpoint.harness))) throw new Error("invalid observed harness")
     const slash = endpoint.address.lastIndexOf("/")
     const handle = endpoint.address.slice(slash + 1)
     if (slash < 1 || !validHandle(handle)) throw new Error("invalid observed address")
-    return { kind: "found", handle }
+    return harnessFits(endpoint.harness, harness ?? "cli") ? { kind: "found", handle } : { kind: "none" }
   } catch (error) {
     if (error instanceof RelayError && error.code === "method_not_found" && error.message === "no method hello") return { kind: "none" }
     return { kind: "unanswered", error }
