@@ -1054,7 +1054,7 @@ pub fn code_observer(dir: &str) -> Connect {
     })
 }
 
-async fn lookup(claim: &Claim, connect: &Connect) -> Observation {
+pub(crate) async fn lookup_claim(claim: &Claim, connect: &Connect) -> Observation {
     let budget = Duration::from_millis(CONNECT_BUDGET_MS);
     let request = async {
         let fields = observe_fields(claim)?;
@@ -1080,7 +1080,7 @@ pub async fn resolve_code_claim(
     let answer = if name.is_some() || claim.contains_key("grant") || claim.contains_key("ticket") {
         Observation::None
     } else {
-        lookup(claim, connect).await
+        lookup_claim(claim, connect).await
     };
     answer.apply(claim)
 }

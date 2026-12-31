@@ -125,7 +125,7 @@ The `handles` setting in `config.json` controls how unnamed sessions get their h
 
 `swarm up` and `swarm setup --write` check for an earlier `config.json`, `relay.db`, `setup.json`, `claude-version`, `policy.json`, `wakers.json` or `runners.json`. If they find any, they leave the setting alone, so existing installs keep folder names. On a fresh machine they save `code` unless you use `swarm up --token` or run either command in CI. In those cases they keep folder names and print how to switch. An empty `CI`, `0` or `false` counts as unset.
 
-Run `swarm setup --handles code --write` to switch or `swarm setup --handles folder --write` to switch back. Switching leaves stored handles intact. Claude Code and Codex claims carry a harness session id, so a resumed session normally keeps its name (SPEC section 6.4).
+Run `swarm setup --handles code --write` to switch or `swarm setup --handles folder --write` to switch back. Switching leaves stored handles intact. When Claude Code or Codex hooks report the harness session id, a resumed session normally keeps its name (SPEC section 6.4). Without working hooks, resuming in a new process can give the session a new code.
 
 In code mode, the `swarm claude` prompt and the headless Codex waiting line omit the address for unnamed sessions. Other launchers keep their folder names, including `swarm t3code`. Claude Code and Codex sessions hosted by T3 Code can still draw codes.
 
@@ -135,7 +135,7 @@ In either mode, if a hook runs out of time after sending its claim, the broker m
 
 **Known limits for Claude Code and Codex in code mode**
 
-- At a new start or on resume, a hook can claim the row between the MCP server's look-up and its claim. An unnamed launch with a grant skips the look-up, so the same thing can happen whenever the hook claims first. If the hook's row is unnamed, the MCP server's first claim can change its handle once. The endpoint keeps its id and mail sent before the change. Later sends to the old address fail.
+- At a new start or on resume, a hook can claim the row between the MCP server's look-up and its claim. An unnamed first launch with a grant skips the look-up, so the same thing can happen whenever the hook claims first. After a refused wake ticket, the MCP server looks up the session even with a grant. If the hook's row is unnamed, the MCP server's first claim can change its handle once. The endpoint keeps its id and mail sent before the change. Later sends to the old address fail with `not_found`. Clients offering `agent_search` see up to three closest reachable matches. The new name appears only if it ranks among them. The broker counts distinct matching tokens and breaks ties by presence, address and id.
 - For a session-start hook without a harness session id, a slow broker may answer the look-up within the hook's budget but leave too little time for the claim. With one fewer request, the hook might have finished in folder mode. It exits 0 on timeout without a start reminder. The MCP server's instructions carry the same text.
 - TypeScript brokers before CLI 0.12.0 ignore the session id in the look-up. With several Codex threads in one process, a thread may get another thread's handle and join as `<handle>-2`.
 - A running 2.2.4 broker renders hooks itself, so a session started by a hook keeps a folder name until the broker is restarted with `swarm daemon restart`. With a 0.11.3 broker, the new hook runs in the client and draws a code.

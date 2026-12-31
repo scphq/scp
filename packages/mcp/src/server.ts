@@ -98,8 +98,8 @@ export interface RelayMcpOptions {
   connect: () => Promise<RelayClient>
   /** the agent endpoint this shim claims: never the human inbox */
   claim: Claim
-  /** settle a derived handle once, with the claim connection open */
-  lookupClaim?: (claim: Claim) => Promise<Claim>
+  /** settle a derived handle with the claim connection open. After a ticket refusal, observe even with a grant, including on retries. */
+  lookupClaim?: (claim: Claim, ticketRefused?: boolean) => Promise<Claim>
   /** MCP requests, newline-delimited JSON-RPC */
   input: AsyncIterable<Uint8Array | string> | ReadableStream<Uint8Array>
   /** one JSON-RPC line, newline included */
@@ -322,13 +322,14 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
     options.bound?.(claim)
   }
 
+  let ticketRefused = false
   // A concurrent relay_join and startup share the first observation.
   let settling: Promise<Claim> | undefined
   async function firstClaim(claim: Claim, name?: string): Promise<Claim> {
     if (claim.handle !== undefined || !options.lookupClaim) return claim
     if (bound?.handle !== undefined) return bound
     if (name) return { ...claim, handle: drawHandle(claim.harness ?? "cli") }
-    settling ??= options.lookupClaim(claim)
+    settling ??= options.lookupClaim(claim, ticketRefused)
     try {
       bound = await settling
       return bound
@@ -360,7 +361,8 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
       log(`${CLI_NAME} mcp: the wake ticket was refused (${error.message}); claiming without it`)
     }
     spend()
-    if (options.lookupClaim && plain.derived && !plain.grant) {
+    if (options.lookupClaim && plain.derived) {
+      ticketRefused = true
       delete plain.handle
       bound = plain
       return next.hello({ claim: await firstClaim(plain), ...cwd })

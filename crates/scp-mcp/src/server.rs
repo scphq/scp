@@ -3,7 +3,7 @@
 use crate::agent_code::{own_title, title_note};
 pub use crate::client::Connect;
 use crate::client::{CallError, Client, RETIRED_CLOSE, SearchSurface, is_broker_read};
-use crate::identity::{hello_with_process_key, resolve_code_claim};
+use crate::identity::{hello_with_process_key, lookup_claim, resolve_code_claim};
 use crate::inbox::{SessionInbox, send_to_session_inbox};
 use crate::render::{
     INSTRUCTIONS, PREAMBLE, delivery_text, list_of, pending_receipt, reach_lines,
@@ -359,6 +359,7 @@ struct Shim {
     wake: RefCell<Option<Wake>>,
     bound: RefCell<Option<Claim>>,
     settling: tokio::sync::Mutex<()>,
+    ticket_refused: Cell<bool>,
     rebound: Cell<bool>,
     in_flight: watch::Sender<usize>,
     /// this server's own id, which its hellos carry so a newer server of the session supersedes it; none for an exact claim, which names
@@ -455,7 +456,11 @@ impl Shim {
             *claim = bound.clone();
             return Ok(());
         }
-        resolve_code_claim(claim, observer, name).await?;
+        if self.ticket_refused.get() && name.is_none() {
+            lookup_claim(claim, observer).await.apply(claim)?;
+        } else {
+            resolve_code_claim(claim, observer, name).await?;
+        }
         if name.is_none() {
             *self.bound.borrow_mut() = Some(claim.clone());
         }
@@ -538,10 +543,8 @@ impl Shim {
             Err(error) => return Err(error),
         }
         spend();
-        if self.options.observer.is_some()
-            && plain.get("derived") == Some(&Value::Bool(true))
-            && !plain.contains_key("grant")
-        {
+        if self.options.observer.is_some() && plain.get("derived") == Some(&Value::Bool(true)) {
+            self.ticket_refused.set(true);
             plain.remove("handle");
             *self.bound.borrow_mut() = Some(plain.clone());
             self.settle(&mut plain, None).await?;
@@ -1981,6 +1984,7 @@ fn new_shim(options: Options, output: Rc<dyn Fn(&str)>) -> Rc<Shim> {
         wake: RefCell::new(None),
         bound: RefCell::new(bound),
         settling: tokio::sync::Mutex::new(()),
+        ticket_refused: Cell::new(false),
         rebound: Cell::new(false),
         in_flight: watch::Sender::new(0),
         instance,
@@ -2610,7 +2614,9 @@ mod tests {
     async fn a_refused_ticket_observes_before_a_plain_claim_and_retries_on_failure() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                for picked in [false, true] {
+                for mode in ["picked", "plain", "grant-found", "grant-empty"] {
+                    let picked = mode == "picked";
+                    let granted = matches!(mode, "grant-found" | "grant-empty");
                     let calls = Rc::new(RefCell::new(Vec::new()));
                     let seen = calls.clone();
                     let connect = broker(Rc::new(move |_, method, params| {
@@ -2619,8 +2625,13 @@ mod tests {
                             if params["claim"]["ticket"] == "spent" {
                                 return Err(("unauthorized", "spent"));
                             }
-                            if params["observe"] == true && seen.borrow().len() == 2 {
-                                return Err(("EOF", "closed"));
+                            if params["observe"] == true {
+                                if seen.borrow().len() == 2 {
+                                    return Err(("EOF", "closed"));
+                                }
+                                if mode == "grant-empty" {
+                                    return Ok(json!({"capabilities":[], "endpoint":null}));
+                                }
                             }
                         }
                         Ok(json!({
@@ -2630,6 +2641,9 @@ mod tests {
                     let mut opts = options(connect.clone(), pending_claim());
                     opts.observer = Some(connect);
                     opts.claim.insert("ticket".into(), json!("spent"));
+                    if granted {
+                        opts.claim.insert("grant".into(), json!("given"));
+                    }
                     if picked {
                         opts.claim.remove("derived");
                         opts.claim.insert("handle".into(), json!("picked"));
@@ -2651,7 +2665,17 @@ mod tests {
                         assert_eq!(calls.len(), 4);
                         assert_eq!(calls[1]["observe"], true);
                         assert_eq!(calls[2]["observe"], true);
-                        assert_eq!(calls[3]["claim"]["handle"], "kept");
+                        assert_eq!(calls[2]["self"], json!(["pid:7:start"]));
+                        assert_eq!(calls[2]["harness_session"], "session");
+                        if granted {
+                            assert_eq!(calls[3]["claim"]["grant"], "given");
+                        }
+                        let handle = calls[3]["claim"]["handle"].as_str().unwrap();
+                        if mode == "grant-empty" {
+                            assert!(crate::agent_code::code_label(handle).is_some());
+                        } else {
+                            assert_eq!(handle, "kept");
+                        }
                     }
                     assert!(calls.last().unwrap()["claim"].get("ticket").is_none());
                 }

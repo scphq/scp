@@ -122,11 +122,11 @@ pub(super) fn apply_fresh_handles(env: &Env, fresh: Fresh, out: &dyn Fn(&str)) -
         Fresh::Code => {
             set_setup_config(env, None, Some("code"))?;
             out(&format!(
-                "New sessions get short names like claude-3fa9c2. To use folder names, run `{CLI_NAME} setup --handles folder --write`."
+                "New sessions get short names like claude-3fa9c2 in Claude Code and Codex. Other harnesses keep folder names. To use folder names for all, run `{CLI_NAME} setup --handles folder --write`."
             ));
         }
         Fresh::Folder => out(&format!(
-            "To give new sessions short names like claude-3fa9c2, run `{CLI_NAME} setup --handles code --write`."
+            "To give new Claude Code and Codex sessions short names like claude-3fa9c2, run `{CLI_NAME} setup --handles code --write`. Other harnesses keep folder names."
         )),
         Fresh::Existing => {}
     }

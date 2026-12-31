@@ -40,6 +40,12 @@ export function initialHandles(env: Env, token: boolean, evidence: string[], pol
 export function applyFreshHandles(env: Env, fresh: Fresh, out: (line: string) => void): void {
   if (fresh === "code") {
     setSetupConfig(env, undefined, "code")
-    out(`New sessions get short names like claude-3fa9c2. To use folder names, run \`${CLI_NAME} setup --handles folder --write\`.`)
-  } else if (fresh === "folder") out(`To give new sessions short names like claude-3fa9c2, run \`${CLI_NAME} setup --handles code --write\`.`)
+    out(
+      `New sessions get short names like claude-3fa9c2 in Claude Code and Codex. Other harnesses keep folder names. To use folder names for all, run \`${CLI_NAME} setup --handles folder --write\`.`,
+    )
+  } else if (fresh === "folder") {
+    out(
+      `To give new Claude Code and Codex sessions short names like claude-3fa9c2, run \`${CLI_NAME} setup --handles code --write\`. Other harnesses keep folder names.`,
+    )
+  }
 }

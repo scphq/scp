@@ -79,6 +79,8 @@ swarm name reviewer # rename it in place later; its mail and threads stay
 swarm leave         # take it off the relay; its mail is kept until it joins again
 ```
 
+After a rename, sending to the old name fails with `not_found`. Clients offering `agent_search` see up to three closest reachable matches. The new name appears only if it ranks among them. The broker counts distinct matching tokens and breaks ties by presence, address and id.
+
 Existing installs keep folder names like `claude-fern` until you run `swarm setup --handles code --write` (switch back with `swarm setup --handles folder --write`).
 
 `swarm join` works in a session started before the hooks were installed too. With `swarm setup --join manual --write`, sessions stay off the relay until they run `swarm join`; the default, `auto`, joins every hooked session when it starts. `swarm list` shows the live sessions, and `swarm list --all` adds the offline ones and the historic ones, idle for an hour or more.
@@ -107,7 +109,7 @@ swarm send parser "Also cover the empty-input case."  # message the worker
 swarm inbox --wait 50                                 # wait for its reply or handback
 ```
 
-A session nobody titled takes its title from the harness: the name Claude Code or OpenCode gives the session, else the first line of its first prompt. `swarm set-title` replaces it, and an inferred title never overwrites one you set.
+In code mode, an untitled Claude Code or Codex session with a code handle shows a label like `Claude 3fa9c2`. Its hooks skip title inference if it has no parent and the claim carries neither `grant` nor `under`. Otherwise, hooks can infer a title from the session name in Claude Code, OpenCode or Kimi, or from the first line of the first prompt. An inferred title never overwrites one you set with `swarm set-title`.
 
 An agent's now line (`swarm set-now`, or `relay_set_now` over MCP) is its tl;dr, shown in `swarm list` and on the dashboard. Every 10 prompts without a new one, the prompt hook reminds the agent to refresh it; `SCP_TLDR_EVERY` changes the interval, and 0 turns the reminder off.
 

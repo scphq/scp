@@ -395,21 +395,33 @@ test("the hook observer connects with only the remaining time", async () => {
   expect(budgets[1]).toBe(487)
 })
 
-test("a refused wake ticket observes before a plain claim and retries a failed observation", async () => {
-  const env = { ...home("code"), SCP_WAKE_TICKET: spent }
-  const { frames, connect } = await stub(env.SCP_DIR, ["closed", "found"])
-  const input = new PassThrough()
-  const server = runRelayMcp({ ...shimClaims(identity(env), env.SCP_DIR), connect, input, output: () => {}, heartbeatMs: 25 })
-  try {
-    const end = Date.now() + 1500
-    while (!frames.some((f) => f.method === "status") && Date.now() < end) await Bun.sleep(5)
-    expect(frames.slice(0, 4).map((f) => f.params.observe ?? f.params.claim?.handle)).toEqual([expect.stringMatching(code), true, true, "kept"])
-    expect(frames[0]?.params.claim?.ticket).toBe(env.SCP_WAKE_TICKET)
-    expect(frames[3]?.params.claim?.ticket).toBeUndefined()
-  } finally {
-    input.end()
-    await server
-  }
+for (const [grant, answer] of [
+  [undefined, "found"],
+  ["krt_grant", "found"],
+  ["krt_grant", "empty"],
+] as const) {
+  test(`a refused wake ticket retries observation before claiming ${grant ? "with" : "without"} a grant (${answer})`, async () => {
+    const env = { ...home("code"), SCP_WAKE_TICKET: spent, ...(grant ? { SCP_GRANT: grant } : {}), CLAUDE_CODE_SESSION_ID: "session" }
+    const { frames, connect } = await stub(env.SCP_DIR, ["closed", answer])
+    const input = new PassThrough()
+    const server = runRelayMcp({ ...shimClaims(identity(env), env.SCP_DIR), connect, input, output: () => {}, heartbeatMs: 25 })
+    try {
+      const end = Date.now() + 1500
+      while (!frames.some((f) => f.method === "status") && Date.now() < end) await Bun.sleep(5)
+      const handle = answer === "found" ? "kept" : expect.stringMatching(code)
+      expect(frames.slice(0, 4).map((f) => f.params.observe ?? f.params.claim?.handle)).toEqual([expect.stringMatching(code), true, true, handle])
+      expect(frames[0]?.params.claim?.ticket).toBe(spent)
+      expect(frames[2]?.params).toMatchObject({ self: [key], harness_session: "session" })
+      expect(frames[3]?.params.claim?.ticket).toBeUndefined()
+      expect(frames[3]?.params.claim?.grant).toBe(grant)
+    } finally {
+      input.end()
+      await server
+    }
+  })
+}
+
+test("a refused wake ticket observes only for an unnamed claim", async () => {
   const direct = await start(identity({ ...home("code"), SCP_WAKE_TICKET: spent }))
   expect(direct.map((f) => f.params.observe ?? f.params.claim?.handle ?? f.method)).toEqual([expect.stringMatching(code), true, "kept", "status"])
   const named = await start(identity({ ...home("code"), SCP_WAKE_TICKET: spent, SCP_NAME: "picked" }))

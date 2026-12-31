@@ -7,7 +7,7 @@
   "properties": {
     "relay": { "description": "the relay origin swarm relay use saved", "type": "string", "pattern": "^https?://" },
     "join": { "description": "manual joins hooked sessions only on swarm join; anything else is auto", "enum": ["auto", "manual"] },
-    "handles": { "description": "code gives new sessions short names. Any other value uses folder names", "enum": ["code", "folder"] },
+    "handles": { "description": "code gives unnamed Claude Code and Codex sessions short names. Other harnesses keep folder names. Any other value uses folder names for all harnesses", "enum": ["code", "folder"] },
     "historic_after_s": { "$ref": "common.schema.json#/$defs/Seconds" },
     "lifecycle": {
       "type": "object",

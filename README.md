@@ -44,7 +44,7 @@ swarm claude --name orch         # or swarm codex, swarm pi, swarm opencode, swa
 swarm spawn --name w1 -- codex exec "Fix the tests"
 ```
 
-Without `--name`, fresh installs use short handles like `claude-3fa9c2`, except in CI or with `swarm up --token`. Existing installs keep folder names like `claude-fern` until you run `swarm setup --handles code --write`.
+Fresh installs give unnamed Claude Code and Codex sessions short handles like `claude-3fa9c2`, except in CI or with `swarm up --token`. Other harnesses keep folder names. Existing installs keep folder names like `claude-fern` until you run `swarm setup --handles code --write`.
 
 Setup pre-approves [14 relay tools for agy](https://scp.dev/docs/harnesses#agy-permissions), including read receipts. On upgrade, `swarm up` keeps existing rules and lists pending removals on stderr until `swarm setup --write` removes and names setup's obsolete rules. Setup keeps your own rules. Interactive agy prompts for other tools and `agy -p` refuses them unless you allow them.
 

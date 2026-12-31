@@ -937,9 +937,14 @@ export async function lookupClaim(claim: Claim, connect: () => Promise<RelayClie
   }
 }
 
-export async function resolveCodeClaim<T extends Claim>(claim: T, connect: (() => Promise<RelayClient>) | undefined, budget: number): Promise<T> {
+export async function resolveCodeClaim<T extends Claim>(
+  claim: T,
+  connect: (() => Promise<RelayClient>) | undefined,
+  budget: number,
+  ticketRefused = false,
+): Promise<T> {
   if (claim.handle !== undefined || !claim.derived || !claim.harness) return claim
-  if (connect && !claim.grant && !claim.ticket) {
+  if (connect && !claim.ticket && (!claim.grant || ticketRefused)) {
     const answer = await lookupClaim(claim, connect, budget)
     if (answer.kind === "unanswered") throw answer.error
     if (answer.kind === "found") return { ...claim, handle: answer.handle }
@@ -948,5 +953,6 @@ export async function resolveCodeClaim<T extends Claim>(claim: T, connect: (() =
 }
 
 export function codeLookup(dir: string) {
-  return (claim: Claim) => resolveCodeClaim(claim, () => connectBroker(dir, undefined, CONNECT_BUDGET_MS), CONNECT_BUDGET_MS)
+  return (claim: Claim, ticketRefused = false) =>
+    resolveCodeClaim(claim, () => connectBroker(dir, undefined, CONNECT_BUDGET_MS), CONNECT_BUDGET_MS, ticketRefused)
 }
