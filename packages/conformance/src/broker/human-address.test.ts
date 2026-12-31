@@ -1,4 +1,4 @@
-import { expect } from "bun:test";
+import { test as bunTest, expect } from "bun:test";
 import { startFakeHubServer } from "@scp-dev/broker/testing";
 import { waitFor } from "../targets";
 import { Wire } from "../wire";
@@ -22,7 +22,7 @@ brokerSuite("broker human address", (start) => {
   });
 
   // Both brokers copy the address as the sender wrote it into the envelope's to (SPEC 6.3 and 7.2).
-  test.todo("an envelope's to is the recipient's rendered address, not the me/ or bare form the sender wrote", async () => {
+  bunTest.todo("an envelope's to is the recipient's rendered address, not the me/ or bare form the sender wrote", async () => {
     const broker = await start();
     const human = await broker.human();
     const sender = await broker.agent("sender");
