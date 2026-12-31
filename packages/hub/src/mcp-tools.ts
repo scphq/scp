@@ -18,6 +18,7 @@ import {
   heldText,
   shownRows,
   listLine,
+  ownTitle,
   quote,
   reachLines,
   receiptLines,
@@ -29,6 +30,7 @@ import {
   statusLine,
   str,
   text,
+  titleNote,
 } from "@scp-dev/core"
 export type McpCall = <T>(method: string, params?: Record<string, unknown>) => Promise<T>
 function wait(args: Record<string, unknown>, fallback: number): number {
@@ -50,7 +52,7 @@ export async function remoteTool(name: string, args: Record<string, unknown>, ca
         [
           `address: ${view.address}`,
           `harness: ${view.harness ?? "unknown"}`,
-          `title: ${view.title ? quote(view.title) : "none"}`,
+          `title: ${ownTitle(view)}`,
           `labels: ${labels.length ? labels.join(",") : "none"}`,
           ...peek,
         ].join("\n"),
@@ -177,9 +179,7 @@ export async function remoteTool(name: string, args: Record<string, unknown>, ca
       const { peers: listed } = await call<{ peers: PeerView[] }>("peers", { all, historic: true })
       const { shown: peers, notes: hidden } = shownRows(listed, { all, historic: bool(args, "historic") === true, human: true })
       const line = (p: PeerView) =>
-        [p.address, p.kind, p.presence, p.title ? `title ${quote(p.title)}` : "", p.status ? statusLine(p.status) : "", p.reason, p.peekable ? "peekable" : ""]
-          .filter(Boolean)
-          .join("  ")
+        [p.address, p.kind, p.presence, titleNote(p), p.status ? statusLine(p.status) : "", p.reason, p.peekable ? "peekable" : ""].filter(Boolean).join("  ")
       return text([...(peers.length ? peers.map(line) : ["nobody you may message"]), ...hidden].join("\n"))
     }
   }

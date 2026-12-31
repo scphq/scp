@@ -7,6 +7,7 @@ use crate::term::out;
 use crate::{Call, Done, Run, Verb, usage};
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::LocalFuture;
+use scp_mcp::agent_code::code_label;
 use scp_mcp::render::presence_text;
 use scp_mcp::tools::{get, js, truthy};
 use serde_json::{Map, Value};
@@ -45,6 +46,12 @@ fn or(value: &Value, key: &str, fallback: &str) -> String {
         None | Some(Value::Null) => fallback.into(),
         some => js(some),
     }
+}
+
+/// the title in `swarm whoami`: it still says when none is set
+fn title_field(me: &Value) -> String {
+    let label = code_label(&field(me, "address")).map(|label| format!("- (shown as {label})"));
+    or(me, "title", label.as_deref().unwrap_or("-"))
 }
 
 /// text an agent wrote, in double quotes so it reads as theirs
@@ -139,10 +146,8 @@ fn whoami<'a>(call: &'a Call<'a>, opened: &'a Opened) -> LocalFuture<'a, Done> {
             _ => "-",
         };
         let status = get(me, "status").filter(|s| truthy(Some(s)));
-        let mut fields: Vec<(&str, String)> = vec![
-            ("presence", presence_text(me)),
-            ("title", or(me, "title", "-")),
-        ];
+        let mut fields: Vec<(&str, String)> =
+            vec![("presence", presence_text(me)), ("title", title_field(me))];
         if kind != Some("human") {
             fields.push(("status", status.map_or("-".into(), |s| or(s, "state", "-"))));
             let note = status

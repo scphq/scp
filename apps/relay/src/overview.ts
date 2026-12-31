@@ -1,4 +1,4 @@
-import { type ActivityRow, type EndpointView, GONE_PREFIX, type TopicBoardRow } from "@scp-dev/core";
+import { type ActivityRow, type EndpointView, GONE_PREFIX, shownTitle, type TopicBoardRow } from "@scp-dev/core";
 import type { MachineRow } from "@scp-dev/hub";
 import type { Overview } from "./hub/routes";
 import { Html, html } from "./html";
@@ -218,13 +218,14 @@ function endpointRow({ e, depth, anc, kids }: Row, shut: Set<string>, now: numbe
   const status = e.status ? (e.status.note ? `${e.status.state}: ${e.status.note}` : e.status.state) : "none";
   const seen = e.presence === "online" ? "now" : ago(e.last_seen, now);
   const state = presence(e);
+  const title = shownTitle(e) ?? "";
   const caret = kids
     ? html`<button class="caret" type="button" data-tree="${e.address}" aria-expanded="${String(!shut.has(e.address))}" aria-label="${kids} under ${handle}">${CARET}</button>`
     : html`<span class="caret" aria-hidden="true"></span>`;
   const tip = [handle, e.harness ?? "unknown harness", parent ? `sub of ${parent}` : ""].filter(Boolean).join(", ");
   return html`<tr${depth ? html` class="sub d${Math.min(depth, 4)}" data-anc="${anc.join(" ")}"${anc.some((a) => shut.has(a)) ? " hidden" : ""}` : ""}>
     <td class="agent" title="${tip}">${caret}${hicon(e.harness)}<span class="mono">${handle}</span>${machine !== host ? html` <span class="tag" title="runs on ${machine}">${machine}</span>` : ""}${parent && !depth ? html` <span class="mini">sub of ${parent}</span>` : ""}</td>
-    <td class="small" title="${e.title ?? ""}">${e.title ?? ""}</td>
+    <td class="small" title="${title}">${title}</td>
     <td title="${state.tip}">${state.cell}</td>
     <td title="${status}">${e.status ? html`<span class="role">${e.status.state}</span>${e.status.note ? html` <span class="small">${e.status.note}</span>` : ""}` : html`<span class="mini">none</span>`}</td>
     <td title="${tags.map(([k, v]) => `${k}=${v}`).join(", ")}">${tags.map(([k, v]) => html`<span class="tag">${k}=${v}</span>`)}</td>

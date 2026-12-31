@@ -1,5 +1,6 @@
 //! The SCP MCP server over stdio: `swarm mcp`.
 
+pub mod agent_code;
 pub mod client;
 pub mod identity;
 pub mod inbox;

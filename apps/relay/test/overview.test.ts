@@ -148,6 +148,47 @@ test("the graph data block names each node's machine and label, escapes markup a
   expect(g.edges[0]).toMatchObject({ kind: "message", count: 3 });
 });
 
+test("an untitled agent with a code shows its harness and code, in the table and in the graph data, where the title stays null", async () => {
+  const coded = [ep("claude-3fa9c2", "online"), { ...ep("codex-075ea1", "online"), title: "Index docs" }, ep("claude-facade", "online")];
+  const page = liveRegion({ machines: [], endpoints: coded, activity: [] }, "acme", 0).value;
+  expect([...page.matchAll(/<td class="small" title="([^"]*)">([^<]*)<\/td>/g)].map((m) => [m[1], m[2]])).toEqual([
+    ["Claude 3fa9c2", "Claude 3fa9c2"],
+    ["", ""],
+    ["Index docs", "Index docs"],
+  ]);
+  const dashboardPath = "../src/dashboard";
+  const { overviewRegion }: { overviewRegion(...args: unknown[]): { value: string } } = await import(dashboardPath);
+  const now = overviewRegion({ machines: [], endpoints: coded, activity: [] }, null, { devices: 0, tokens: 0, holds: null }, "acme", 0).value;
+  expect([...now.matchAll(/<p class="now-what small" title="([^"]*)">(.*?)<\/p>/g)].map((m) => [m[1], m[2]])).toEqual([
+    ["Index docs", "Index docs"],
+    ["Claude 3fa9c2", "Claude 3fa9c2"],
+    ["", '<span class="mini">no status yet</span>'],
+  ]);
+  const busy = [
+    { ...ep("claude-3fa9c2", "online"), status: { state: "working" as const, note: "on the parser" } },
+    { ...ep("claude-4b8e01", "online"), status: { state: "blocked" as const, note: null } },
+    ep("claude-5c7d92", "online"),
+    ep("claude-6d1f03", "online"),
+  ];
+  const stops = [{ id: 1, kind: "stop", endpoint: "acme/box/claude-5c7d92", ts: "2026-01-01T00:00:00.000Z", summary: "Parser done" }];
+  const told = overviewRegion({ machines: [], endpoints: busy, activity: stops }, null, { devices: 0, tokens: 0, holds: null }, "acme", 0).value;
+  expect([...told.matchAll(/<p class="now-what small" title="([^"]*)">(.*?)<\/p>/g)].map((m) => [m[1], m[2]])).toEqual([
+    ["on the parser", '<span class="role">working</span> on the parser'],
+    ["", '<span class="role">blocked</span>'],
+    ["Parser done", '<span class="mini">tl;dr</span> Parser done'],
+    ["Claude 6d1f03", "Claude 6d1f03"],
+  ]);
+  const graphPath = "../src/graph";
+  const { graphData }: { graphData(g: unknown): { value: string } } = await import(graphPath);
+  const block = graphData({ minutes: 15, machines: [], nodes: coded, edges: [] }).value;
+  const g = JSON.parse(/data-graph-data>([\s\S]*)<\/script>/.exec(block)![1]!);
+  expect(g.nodes.map((n: { title: string | null; code: string | null }) => [n.title, n.code])).toEqual([
+    [null, "Claude 3fa9c2"],
+    ["Index docs", null],
+    [null, null],
+  ]);
+});
+
 test("the fleet groups by orchestrator with only live agents, biggest first, and drops all-offline trees", () => {
   const trees = fleetTrees([
     ep("solo", "idle"),

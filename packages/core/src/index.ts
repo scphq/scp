@@ -32,6 +32,7 @@ export {
 } from "./core"
 export * from "./protocol"
 export * from "./agent-search"
+export { codeLabel, shownTitle } from "./agent-code"
 export { checkBrokerReplay, isBrokerRead } from "./broker-replay"
 export * from "./rollout"
 export {
