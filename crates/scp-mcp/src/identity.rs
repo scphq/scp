@@ -825,7 +825,12 @@ pub fn initial_identity(input: &IdentityInput, codes: bool) -> (Claim, bool) {
         .as_ref()
         .map(|h| h.as_ref() as &dyn Fn(i64) -> bool);
     let harness = harness_variant(&detected, env, pid, &ps, hosted);
-    let codes = codes && draws_code(if harness == T3CODE { &detected } else { &harness });
+    let codes = codes
+        && draws_code(if harness == T3CODE {
+            &detected
+        } else {
+            &harness
+        });
     let cwd = if input.cwd.starts_with('/') {
         input.cwd.clone()
     } else {

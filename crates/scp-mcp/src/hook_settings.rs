@@ -247,7 +247,12 @@ pub fn claude_hooks_installed(env: &Env, cwd: &str) -> bool {
                 .as_array()
                 .into_iter()
                 .flatten(),
-            |group| group["hooks"].as_array().map(Vec::as_slice).unwrap_or_default(),
+            |group| {
+                group["hooks"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+            },
             |handler| Ok(claude_start(handler)),
         );
     }

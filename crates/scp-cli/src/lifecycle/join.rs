@@ -257,9 +257,13 @@ mod tests {
                 let frame: Value = serde_json::from_slice(&line).unwrap();
                 assert_eq!(frame["params"]["observe"], true);
                 assert!(requests.try_recv().is_err());
-                observed.message(json!({
-                    "id":frame["id"], "result":{"capabilities":[],"endpoint":null}
-                }).to_string().as_bytes());
+                observed.message(
+                    json!({
+                        "id":frame["id"], "result":{"capabilities":[],"endpoint":null}
+                    })
+                    .to_string()
+                    .as_bytes(),
+                );
                 let line = requests.recv().await.unwrap();
                 let frame: Value = serde_json::from_slice(&line).unwrap();
                 assert_eq!(frame["params"]["claim"]["handle"], "claude-fern");
