@@ -196,6 +196,11 @@ impl Core {
                 .chain(["me".to_owned(), "local".to_owned()])
                 .collect(),
             machine: self.federation.machine.clone(),
+            scope_machine: self
+                .federation
+                .machine
+                .clone()
+                .unwrap_or_else(|| self.hostname.clone()),
         };
         Ok(self.endpoints.world(self.store.as_ref(), tables).await?)
     }

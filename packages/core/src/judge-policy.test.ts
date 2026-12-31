@@ -104,6 +104,22 @@ describe("judgeBoundary", () => {
     const human: PolicySubject = { handle: "", harness: null, kind: "human", labels: {} }
     expect(judgeBoundary(across, qa, human)).toBeNull()
   })
+
+  test("another machine's agent crosses a boundary that names its machine and one across trees", () => {
+    const remote: PolicySubject = {
+      ...qa,
+      handle: "",
+      scope: { ...qa.scope!, id: "r", tree: "r", ancestors: [], rootHandle: "", machine: "lab", local: false },
+    }
+    for (const [from, to] of [
+      [qa, remote],
+      [remote, qa],
+    ] as const)
+      expect(judgeBoundary(parseJudgePolicy({ boundaries: [{ across: "tree" }] }), from, to)).toBe("* to * (across trees)")
+    expect(judgeBoundary(parseJudgePolicy({ boundaries: [{ to: "machine:lab" }] }), qa, remote)).toBe("* to machine:lab")
+    expect(judgeBoundary(parseJudgePolicy({ boundaries: [{ from: "machine:lab" }] }), remote, qa)).toBe("machine:lab to *")
+    expect(judgeBoundary(parseJudgePolicy({ boundaries: [{ to: "machine:lab" }] }), remote, qa)).toBeNull()
+  })
 })
 
 describe("policy", () => {

@@ -1,5 +1,6 @@
 //! The stdio MCP server: newline-delimited JSON-RPC 2.0 to the client, one broker connection behind it.
 
+use crate::agent_code::{own_title, title_note};
 pub use crate::client::Connect;
 use crate::client::{CallError, Client, RETIRED_CLOSE, SearchSurface, is_broker_read};
 use crate::identity::hello_with_process_key;
@@ -820,14 +821,10 @@ impl Shim {
                             .collect()
                     })
                     .unwrap_or_default();
-                let title = get(&view, "title").filter(|t| truthy(Some(t)));
                 let mut lines = vec![
                     format!("address: {}", js(get(&view, "address"))),
                     format!("harness: {}", nullish_or(get(&view, "harness"), "unknown")),
-                    format!(
-                        "title: {}",
-                        title.map_or("none".into(), |t| quote(&js(Some(t))))
-                    ),
+                    format!("title: {}", own_title(&view)),
                     format!(
                         "labels: {}",
                         if labels.is_empty() {
@@ -1899,9 +1896,6 @@ pub fn peer_presence_text(presence: String, note: Option<&str>, wake_on: Option<
 }
 
 fn peer_line(p: &Value) -> String {
-    let title = get(p, "title")
-        .filter(|t| truthy(Some(t)))
-        .map(|t| format!("title {}", quote(&js(Some(t)))));
     let status = get(p, "status")
         .filter(|s| truthy(Some(s)))
         .map(status_line);
@@ -1916,7 +1910,7 @@ fn peer_line(p: &Value) -> String {
                 get(p, "wake_on").and_then(Value::as_str),
             )
         }),
-        title,
+        title_note(p),
         status,
         shown("reason"),
         truthy(get(p, "peekable")).then(|| "peekable".to_string()),

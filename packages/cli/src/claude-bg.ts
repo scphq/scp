@@ -24,6 +24,7 @@ import { whichOnPath } from "./setup"
 import { claudeTranscripts } from "./spawn"
 import { note, parseSeconds, printTable, SELF } from "./term"
 import { safeCwd } from "./cwd"
+import { shimArgv } from "./win-shim"
 
 type Env = Record<string, string | undefined>
 
@@ -646,9 +647,11 @@ export type Exec = (bin: string, args: string[], options: { timeoutMs: number; e
 /** runs `bin` with `args`, never through a shell */
 const execRun: Exec = (bin, args, options) =>
   new Promise((done) => {
+    const command = shimArgv([bin, ...args], options.env)
+    if ("problem" in command) return done({ code: null, out: command.problem })
     execFile(
-      bin,
-      args,
+      command.argv[0]!,
+      command.argv.slice(1),
       { timeout: options.timeoutMs, maxBuffer: 4 << 20, encoding: "utf8", env: options.env, ...(options.cwd ? { cwd: options.cwd } : {}) },
       (error, stdout, stderr) => done({ code: error ? (typeof error.code === "number" ? error.code : null) : 0, out: `${stdout ?? ""}${stderr ?? ""}` }),
     )

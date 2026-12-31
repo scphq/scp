@@ -37,6 +37,12 @@
   },
   {
     "type": "index",
+    "name": "endpoints_active",
+    "tbl_name": "endpoints",
+    "sql": "CREATE INDEX endpoints_active ON endpoints (MAX(created_at, COALESCE(last_seen, 0), COALESCE(hook_seen, 0), COALESCE(last_received_at, 0), COALESCE(mail_at, 0))) WHERE MAX(created_at, COALESCE(last_seen, 0), COALESCE(hook_seen, 0), COALESCE(last_received_at, 0), COALESCE(mail_at, 0)) > COALESCE(last_seen, created_at) + 3600000"
+  },
+  {
+    "type": "index",
     "name": "endpoints_harness_session",
     "tbl_name": "endpoints",
     "sql": "CREATE INDEX endpoints_harness_session ON endpoints (harness_session) WHERE harness_session IS NOT NULL"
@@ -46,6 +52,12 @@
     "name": "endpoints_hooked",
     "tbl_name": "endpoints",
     "sql": "CREATE INDEX endpoints_hooked ON endpoints (process) WHERE hook_seen IS NOT NULL AND process IS NOT NULL"
+  },
+  {
+    "type": "index",
+    "name": "endpoints_other",
+    "tbl_name": "endpoints",
+    "sql": "CREATE INDEX endpoints_other ON endpoints (kind) WHERE kind != 'agent'"
   },
   {
     "type": "index",

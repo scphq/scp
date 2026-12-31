@@ -87,6 +87,8 @@ export interface JudgeGateOptions {
   limits?: Partial<JudgeLimits> | undefined
   /** a hold expired or lost its objectives recipient */
   expired?: ((id: string) => void) | undefined
+  /** whether a configured hub link has not named this account yet, so an address of "another" account may be this one: such a send is refused, not judged elsewhere */
+  accountUnknown?(): boolean
   /** Stores an ask's compatibility record in the same transaction as the hold. */
   holdAsk?: (id: string, tag: ObjTag, insert: () => void) => void
 }
@@ -239,7 +241,7 @@ export class JudgeGate {
       return deliver(from, params, origin)
     const targets = Array.isArray(params.to) ? params.to : [params.to]
     if (targets.some((to) => this.o.core.foreignAccount(to) !== null)) {
-      if (policy.mode === "enforce") {
+      if (policy.mode === "enforce" && !this.o.accountUnknown?.()) {
         this.o.core.auditJudge("judge_skipped", from, null, {
           side: "local",
           boundary: "other account",

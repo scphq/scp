@@ -1,5 +1,11 @@
 # @scp-dev/spec
 
+## 0.13.3
+
+### Patch Changes
+
+- fed3b2e: keep contact sender IDs stable across bridge reconnects and clean up retired human and system proxies under the same retention rules as retired agents.
+
 ## 0.13.2
 
 ### Patch Changes

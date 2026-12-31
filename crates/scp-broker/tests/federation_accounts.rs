@@ -7,6 +7,7 @@ use scp_broker::{
     store::sqlite::SqliteStore,
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 async fn fixture(policy: Option<Value>) -> (Core, std::path::PathBuf) {
@@ -33,6 +34,9 @@ async fn fixture(policy: Option<Value>) -> (Core, std::path::PathBuf) {
         BridgeConfig::new("ws://127.0.0.1:9", "laptop", Some("token".into())),
         &mut core,
     );
+    // the hub's hello named the account: without it every address of another account is `unavailable`
+    core.federation.account = Some("team".into());
+    core.federation.aliases = HashSet::from(["team".into()]);
     (core, dir)
 }
 

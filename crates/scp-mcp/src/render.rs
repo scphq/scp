@@ -1,5 +1,6 @@
 //! How relay data reads to a model: the preamble, wrapped messages and peeks, delivery and receipt lines.
 
+use crate::agent_code::code_label;
 use crate::tools::{get, js, truthy};
 use scp_core::protocol::CLI_NAME;
 use serde_json::Value;
@@ -677,10 +678,18 @@ pub fn wrap_peek(result: &Value) -> String {
     if let Some(attach) = present(get(result, "runner").and_then(|r| get(r, "attach"))) {
         lines.push(format!("attach: {}", escape_body(&js(Some(attach)))));
     }
-    if let Some(title) = present(get(result, "title")) {
-        lines.push(format!("[title: {}]", escape_body(&js(Some(title)))));
+    let unread = present(get(result, "unread"));
+    let title = match present(get(result, "title")) {
+        Some(title) => Some(js(Some(title))),
+        None if lines.is_empty() && unread.is_none() => None,
+        None => get(result, "endpoint")
+            .and_then(Value::as_str)
+            .and_then(code_label),
+    };
+    if let Some(title) = title {
+        lines.push(format!("[title: {}]", escape_body(&title)));
     }
-    if let Some(unread) = present(get(result, "unread")) {
+    if let Some(unread) = unread {
         lines.push(format!("[unread: {}]", js(Some(unread))));
     }
     if lines.is_empty() {
@@ -836,6 +845,33 @@ mod tests {
         assert_eq!(
             wrap_peek(&peek),
             "<relay-peek of=\"local/a\" source=\"hook\" turns=\"1\" at=\"t\">\n[user] x\n[tools: Edit x2, Read]\n</relay-peek>"
+        );
+    }
+
+    #[test]
+    fn a_peek_names_an_untitled_agent_by_its_label_unless_there_is_nothing_to_show() {
+        let lines = |extra: Value| {
+            let mut peek = json!({ "endpoint": "local/claude-3fa9c2", "source": "digest", "at": "t", "turns": [], "recent_tools": [], "status": null, "title": null, "unread": 0 });
+            for (key, value) in extra.as_object().unwrap() {
+                peek[key] = value.clone();
+            }
+            let text = wrap_peek(&peek);
+            let lines: Vec<String> = text.lines().map(String::from).collect();
+            lines[1..lines.len() - 1].join("|")
+        };
+        assert_eq!(lines(json!({})), "[nothing to show]");
+        assert_eq!(
+            lines(json!({ "unread": 2 })),
+            "[title: Claude 3fa9c2]|[unread: 2]"
+        );
+        assert_eq!(
+            lines(json!({ "recent_tools": ["Edit"] })),
+            "[tools since: Edit]|[title: Claude 3fa9c2]"
+        );
+        assert_eq!(lines(json!({ "title": "Docs" })), "[title: Docs]");
+        assert_eq!(
+            lines(json!({ "endpoint": "local/a", "unread": 2 })),
+            "[unread: 2]"
         );
     }
 }

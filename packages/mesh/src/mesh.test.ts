@@ -318,6 +318,31 @@ describe("mesh brokers", () => {
     expect(fake.calls).toBe(2)
   })
 
+  for (const [title, boundary, judged] of [
+    ["naming their machine gates", { from: "machine:a" }, true],
+    ["across trees gates", { across: "tree" }, true],
+    ["naming a third machine leaves", { from: "machine:c" }, false],
+  ] as const)
+    test(`a judge boundary ${title} messages from another machine`, async () => {
+      const account = accountKey()
+      const root = mkdtempSync(join(tmpdir(), "mesh-judge-"))
+      cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+      const policyPath = join(root, "policy.json")
+      writeFileSync(policyPath, JSON.stringify({ rules: [], judge: { mode: "enforce", model: MODEL, boundaries: [boundary] } }))
+      const fake = new FakeJudgeClient([answer({ verdict: "refuse", categories: ["private"], reason: "internal only" })])
+      const b = await machine(account, "b", {}, {}, { policyPath, env: { JUDGE_TEST_KEY: "k-test" }, judgeClient: () => fake })
+      const a = await machine(account, "a", { peers: [b.addr!], listen: null })
+      const impl = await agent(a.broker, "impl")
+      const review = await agent(b.broker, "review")
+      await waitFor(() => listed(impl, "team/b/review"), "remote review")
+      await waitFor(() => listed(review, "team/a/impl"), "remote sender")
+      const sent = impl.request("send", { to: "b/review", body: "internal note" })
+      if (judged) expect(await code(sent)).toBe("judge_refused")
+      else await sent
+      expect((await review.request<Inbox>("inbox")).messages).toHaveLength(judged ? 0 : 1)
+      expect(fake.calls).toBe(judged ? 1 : 0)
+    })
+
   test("the receiving broker enforces rules, hop limits, routing and policy for raw peers", async () => {
     const account = accountKey()
     const b = await machine(account, "b")

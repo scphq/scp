@@ -156,6 +156,72 @@ describe.each(targetNames)("%s hub bridge lifecycle", (name) => {
     await check(two, one, "violet");
   }, 60000);
 
+  test("an agent that admits one machine by name is reached from that machine alone", async () => {
+    const one = machine("north");
+    const two = machine("south");
+    await one.start();
+    await two.start();
+    const send = (client: RelayClient, to: string) =>
+      client.request("send", { to, body: "hello" }).then(
+        () => "sent",
+        (error: { code: string }) => error.code,
+      );
+    const check = async (from: Machine, remote: Machine) => {
+      const guest = await remote.claim("guest");
+      await guest.request("rules_set", { in: [`machine:${from.name}`] });
+      const home = await remote.claim("home");
+      await home.request("rules_set", { in: [`machine:${remote.name}`] });
+      const caller = await from.claim("caller");
+      const neighbour = await remote.claim("neighbour");
+      const terminal = await RelayClient.connect(socketPath(from.env.SCP_DIR!));
+      try {
+        await terminal.hello({ human: true, tty: true });
+        const verdict = (handle: string) =>
+          terminal.request<{ allowed: boolean }>("why", { from: "caller", to: `acme/${remote.name}/${handle}` }).then(
+            (why) => why.allowed,
+            () => undefined,
+          );
+        await waitFor(async () => (await verdict("guest")) === true && (await verdict("home")) === false, `both rules on ${from.name}`);
+      } finally {
+        terminal.close();
+      }
+      expect(await send(caller, `acme/${remote.name}/guest`)).toBe("sent");
+      await waitFor(async () => (await guest.request<{ messages: unknown[] }>("inbox", {})).messages.length === 1, `the message on ${remote.name}`);
+      expect(await send(caller, `acme/${remote.name}/home`)).toBe("not_found");
+      expect(await send(neighbour, "home")).toBe("sent");
+      expect(await send(neighbour, "guest")).toBe("not_found");
+    };
+    await check(one, two);
+    await check(two, one);
+  }, 60000);
+
+  test("a policy that names one other machine lets its agents message that machine alone", async () => {
+    const [one, two, three] = [machine("ash"), machine("birch"), machine("cedar")];
+    for (const m of [one, two, three]) await m.start();
+    const caller = await one.claim("caller");
+    await one.claim("neighbour");
+    const guests = [await two.claim("guest"), await three.claim("guest")];
+    const others = ["/birch/guest", "/cedar/guest", "/neighbour"];
+    const seen = async () => {
+      const { endpoints } = await caller.request<{ endpoints: View[] }>("list", {});
+      return others.filter((name) => endpoints.some((e) => e.address.endsWith(name)));
+    };
+    await waitFor(async () => (await seen()).length === others.length, "every agent on ash");
+    writeFileSync(join(one.env.XDG_CONFIG_HOME!, "scp", "policy.json"), JSON.stringify({ rules: [{ match: "ep:caller", send_to: ["machine:birch"] }] }));
+    const send = (to: string) =>
+      caller.request("send", { to, body: "hello" }).then(
+        () => "sent",
+        (error: { code: string }) => error.code,
+      );
+    expect(await send("acme/birch/guest")).toBe("sent");
+    expect(await send("acme/cedar/guest")).toBe("policy_refused");
+    expect(await send("neighbour")).toBe("policy_refused");
+    expect(await seen()).toEqual(["/birch/guest"]);
+    const mail = (client: RelayClient) => client.request<{ messages: unknown[] }>("inbox", {}).then((inbox) => inbox.messages.length);
+    await waitFor(async () => (await mail(guests[0]!)) === 1, "the message on birch");
+    expect(await mail(guests[1]!)).toBe(0);
+  }, 60000);
+
   test("cloud status shows a linked broker's link in one shape", async () => {
     const m = machine("laptop");
     await m.start();

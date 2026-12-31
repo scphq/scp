@@ -14,6 +14,7 @@ import {
   agentSearchText,
   type AskResult,
   type AuditRow,
+  codeLabel,
   deliveryText,
   type EndpointView,
   type Envelope,
@@ -36,6 +37,7 @@ import {
   type ScopeView,
   type SendResult,
   shortId,
+  shownTitle,
   SPAWN_PROVIDER,
   stripControl,
   type ThreadMessage,
@@ -85,6 +87,8 @@ import type { MountEngine } from "./setup"
 import type { UpValues } from "./up"
 import { exitFlushed, FAILED, note, parseSeconds, printTable, SELF, trackWrites } from "./term"
 import { safeCwd } from "./cwd"
+import { whichOnPath } from "./path-lookup"
+import { shimArgv } from "./win-shim"
 
 /** how long the built-in spawn waker may take to have its runner hold the worker's endpoint */
 const SPAWN_WAKE_TIMEOUT_S = 60
@@ -642,10 +646,13 @@ async function objWatch(client: RelayTransport, obj: ObjectivesClient, call: Obj
 async function objPrSync(obj: ObjectivesClient, space: string, once: boolean, interval: number, asJson: boolean, pageMax: number | undefined): Promise<number> {
   if ((await prSource(obj, space)) !== "gh")
     throw new RelayUsage(`${space} does not read pull requests: ${CLI_NAME} space set ${space} --pr-source gh turns it on`)
-  const gh = (await import("./setup")).whichOnPath("gh", process.env)
+  const gh = whichOnPath("gh", process.env)
   if (!gh) throw new RelayUsage("obj pr-sync reads pull requests with gh, which is not on PATH")
+  const command = shimArgv([gh], process.env)
+  if ("problem" in command) throw new RelayUsage(command.problem)
+  const [program, ...prefix] = command.argv
   const view = async (url: string): Promise<GhPr> => {
-    const run = spawnSync(gh, ["pr", "view", url, "--json", GH_PR_FIELDS], { encoding: "utf8", timeout: 30_000 })
+    const run = spawnSync(program!, [...prefix, "pr", "view", url, "--json", GH_PR_FIELDS], { encoding: "utf8", timeout: 30_000 })
     if (run.status !== 0) throw new Error((run.stderr || `gh exited ${run.status}`).trim().split("\n")[0])
     return JSON.parse(run.stdout) as GhPr
   }
@@ -769,7 +776,7 @@ function endpointColumns(endpoints: EndpointView[], me: EndpointView | null | un
   const row = (e: EndpointView, indent = "") => [
     `${indent}${addressCell(e, me)}`,
     ...(layout === "flat" ? [e.harness ?? e.kind] : []),
-    e.title ?? "",
+    shownTitle(e) ?? "",
     listedPresence(e),
     wakeText(e),
     e.status ? statusText(e.status) : e.kind === "human" ? "" : "-",
@@ -1076,9 +1083,10 @@ export async function runVerb(
       else {
         out(`${me.address} (${me.kind}${me.harness ? `, ${me.harness}` : ""})`)
         const how = bound === "as" ? "--as" : bound === "lineage" ? "this shell's harness process" : bound === "human" ? "human inbox" : "-"
+        const label = codeLabel(me.address)
         const fields: [string, string][] = [
           ["presence", presenceText(me)],
-          ["title", me.title ?? "-"],
+          ["title", me.title ?? (label ? `- (shown as ${label})` : "-")],
           ...(me.kind === "human"
             ? []
             : ([
@@ -1242,7 +1250,7 @@ export async function runVerb(
               p.address,
               p.kind,
               peerPresenceText(p),
-              p.title ?? "",
+              shownTitle(p) ?? "",
               p.status ? statusText(p.status) : p.kind === "human" ? "" : "-",
               p.reason,
               ...(peek ? [p.peekable ?? ""] : []),
@@ -1906,7 +1914,7 @@ export function printTree(endpoints: EndpointView[], me?: EndpointView | null): 
     rows.push([
       `${"  ".repeat(depth)}${addressCell(e, me)}`,
       e.kind === "human" ? "" : (e.scope ?? "open"),
-      e.title ?? "",
+      shownTitle(e) ?? "",
       listedPresence(e),
       wakeText(e),
       e.status ? statusText(e.status) : e.kind === "human" ? "" : "-",
@@ -1929,10 +1937,12 @@ const STATES = ["working", "waiting", "blocked", "done"] as const
  * `all`. Whether it showed an agent's own words
  */
 export function printSummary(snapshot: Snapshot, me: EndpointView | null, all: boolean, hookAdvice: string): boolean {
-  if (me)
+  if (me) {
+    const title = me.title ? quoted(me.title) : codeLabel(me.address)
     out(
-      `you: ${me.address} (${me.kind}${me.harness ? `, ${me.harness}` : ""}) ${presenceText(me)}${me.title ? ` ${quoted(me.title)}` : ""}${me.kind === "human" ? "" : `, status ${me.status ? statusText(me.status) : "-"}`}`,
+      `you: ${me.address} (${me.kind}${me.harness ? `, ${me.harness}` : ""}) ${presenceText(me)}${title ? ` ${title}` : ""}${me.kind === "human" ? "" : `, status ${me.status ? statusText(me.status) : "-"}`}`,
     )
+  }
   const hooks = snapshot.broker?.hooks
   if (hooks) {
     const late = Number(hooks.late ?? 0)

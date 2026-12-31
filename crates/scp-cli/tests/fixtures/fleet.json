@@ -727,6 +727,111 @@
         "local/b",
         "local/z"
       ]
+    },
+    {
+      "fleet": [
+        {
+          "id": "ep_local/claude-3fa9c2",
+          "address": "local/claude-3fa9c2",
+          "kind": "agent",
+          "harness": "claude-code",
+          "cwd": null,
+          "labels": {},
+          "title": null,
+          "presence": "online",
+          "status": {
+            "state": "working",
+            "note": ""
+          },
+          "parent": null,
+          "wake": null
+        },
+        {
+          "id": "ep_local/codex-075ea1-2",
+          "address": "local/codex-075ea1-2",
+          "kind": "agent",
+          "harness": "codex",
+          "cwd": null,
+          "labels": {},
+          "title": null,
+          "presence": "online",
+          "status": null,
+          "parent": "local/claude-3fa9c2",
+          "wake": null
+        },
+        {
+          "id": "ep_local/codex-81bd20",
+          "address": "local/codex-81bd20",
+          "kind": "agent",
+          "harness": "codex",
+          "cwd": null,
+          "labels": {},
+          "title": "Index docs",
+          "presence": "online",
+          "status": null,
+          "parent": "local/claude-3fa9c2",
+          "wake": null
+        },
+        {
+          "id": "ep_local/claude-facade",
+          "address": "local/claude-facade",
+          "kind": "agent",
+          "harness": "claude-code",
+          "cwd": null,
+          "labels": {},
+          "title": null,
+          "presence": "online",
+          "status": null,
+          "parent": null,
+          "wake": null
+        }
+      ],
+      "me": {
+        "id": "ep_local/claude-3fa9c2",
+        "address": "local/claude-3fa9c2",
+        "kind": "agent",
+        "harness": "claude-code",
+        "cwd": null,
+        "labels": {},
+        "title": null,
+        "presence": "online",
+        "status": {
+          "state": "working",
+          "note": ""
+        },
+        "parent": null,
+        "wake": null
+      },
+      "endpoints": [
+        "ADDRESS                        TITLE           PRESENCE  WAKE  STATUS   LABELS  CWD",
+        "laptop",
+        "  claude-code",
+        "    local/claude-3fa9c2 (you)  Claude 3fa9c2   online    turn  working",
+        "    local/claude-facade                        online    turn  -",
+        "  codex",
+        "    local/codex-075ea1-2       Codex 075ea1-2  online    turn  -",
+        "    local/codex-81bd20         Index docs      online    turn  -"
+      ],
+      "tree": [
+        "ADDRESS                    SCOPE  TITLE           PRESENCE  WAKE  STATUS   LABELS  CWD",
+        "local/claude-3fa9c2 (you)  open   Claude 3fa9c2   online    turn  working",
+        "  local/codex-075ea1-2     open   Codex 075ea1-2  online    turn  -",
+        "  local/codex-81bd20       open   Index docs      online    turn  -",
+        "local/claude-facade        open                   online    turn  -"
+      ],
+      "unlisted": {
+        "shown": [
+          "local/claude-3fa9c2",
+          "local/codex-075ea1-2",
+          "local/codex-81bd20",
+          "local/claude-facade"
+        ],
+        "hidden": 0,
+        "historic": 0
+      },
+      "unspawned": [
+        "local/claude-facade"
+      ]
     }
   ],
   "find": [
@@ -1609,6 +1714,93 @@
         "",
         "waiting or blocked:",
         "  local/a waiting: \"review\""
+      ],
+      "quotes": true
+    },
+    {
+      "snapshot": {
+        "endpoints": [
+          {
+            "id": "ep_local/claude-3fa9c2",
+            "address": "local/claude-3fa9c2",
+            "kind": "agent",
+            "harness": "claude-code",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": {
+              "state": "working",
+              "note": ""
+            },
+            "parent": null,
+            "wake": null
+          },
+          {
+            "id": "ep_local/codex-075ea1-2",
+            "address": "local/codex-075ea1-2",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": "local/claude-3fa9c2",
+            "wake": null
+          },
+          {
+            "id": "ep_local/codex-81bd20",
+            "address": "local/codex-81bd20",
+            "kind": "agent",
+            "harness": "codex",
+            "cwd": null,
+            "labels": {},
+            "title": "Index docs",
+            "presence": "online",
+            "status": null,
+            "parent": "local/claude-3fa9c2",
+            "wake": null
+          },
+          {
+            "id": "ep_local/claude-facade",
+            "address": "local/claude-facade",
+            "kind": "agent",
+            "harness": "claude-code",
+            "cwd": null,
+            "labels": {},
+            "title": null,
+            "presence": "online",
+            "status": null,
+            "parent": null,
+            "wake": null
+          }
+        ],
+        "activity": []
+      },
+      "me": {
+        "id": "ep_local/claude-3fa9c2",
+        "address": "local/claude-3fa9c2",
+        "kind": "agent",
+        "harness": "claude-code",
+        "cwd": null,
+        "labels": {},
+        "title": null,
+        "presence": "online",
+        "status": {
+          "state": "working",
+          "note": ""
+        },
+        "parent": null,
+        "wake": null
+      },
+      "all": false,
+      "lines": [
+        "you: local/claude-3fa9c2 (agent, claude-code) online Claude 3fa9c2, status working",
+        "",
+        "agents: 4 online, 0 idle, 0 offline",
+        "  claude-code: 1 working, 1 no status",
+        "  codex: 2 no status"
       ],
       "quotes": true
     },

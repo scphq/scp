@@ -501,6 +501,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     const sql: Sql = db
     const machine = options.machine ?? options.bridge?.machine
     core = new FederatedCore(sql, {
+      retireProxies: true,
       mailWaits: (id) => waiters.get(id)?.values(),
       ...compact({ user: options.user, machine, now: options.now }),
       hostname: shortHostname(),
@@ -591,6 +592,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
           insert()
           core.objState(`hold:${id}`, JSON.stringify(tag))
         }),
+      accountUnknown: () => bridge?.status().account === null,
       expired: (id) => {
         objHoldRefused(id).catch((error) => log(`relay broker: an expired hold's chat turn was not taken back: ${(error as Error).message}`))
       },

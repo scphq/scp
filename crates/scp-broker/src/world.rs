@@ -116,6 +116,8 @@ pub struct Tables {
     pub binds: HashMap<String, String>,
     pub local_users: HashSet<String>,
     pub machine: Option<String>,
+    /// what `machine:` matches for this broker's own agents
+    pub scope_machine: String,
 }
 
 /// What a world derives from its rows and tables, each part on first use: the listed order and every endpoint's subject and scope node.
@@ -138,6 +140,7 @@ pub struct World {
     shown: Option<HashSet<String>>,
     local_users: HashSet<String>,
     machine: Option<String>,
+    scope_machine: String,
 }
 
 pub fn json_of(row: &Row, key: &str) -> Value {
@@ -252,6 +255,7 @@ impl World {
             shown: None,
             local_users: tables.local_users,
             machine: tables.machine,
+            scope_machine: tables.scope_machine,
         }
     }
 
@@ -468,7 +472,7 @@ impl World {
                 .and_then(|r| text(r, "handle"))
                 .unwrap_or_default()
                 .to_owned(),
-            machine: None,
+            machine: Some(self.scope_machine.clone()),
             local: true,
             root: None,
         });
@@ -1134,6 +1138,7 @@ mod tests {
                 binds: HashMap::new(),
                 local_users: HashSet::new(),
                 machine: None,
+                scope_machine: "laptop".into(),
             },
         )
     }
@@ -1172,5 +1177,18 @@ mod tests {
         assert_eq!(w.node_of("c").map(|n| n.policy.len()), Some(2));
         assert!(!w.may_message("c", "x", false, false));
         assert!(w.may_message("c", "r", false, false));
+    }
+
+    #[test]
+    fn machine_selectors_match_local_agents_by_this_machine_name() {
+        for (machine, reaches) in [("laptop", true), ("desk", false), ("local", false)] {
+            let policy = json!({"rules":[{"match":"handle:a","scope":[format!("machine:{machine}")]}],"groups":[{"name":"here","members":[format!("machine:{machine}")]}]});
+            let w = world(
+                vec![agent("a", None, None), agent("b", None, None)],
+                Some(policy),
+            );
+            assert_eq!(w.may_message("a", "b", false, false), reaches, "{machine}");
+            assert_eq!(w.groups_of("b").len(), usize::from(reaches), "{machine}");
+        }
     }
 }

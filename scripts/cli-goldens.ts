@@ -245,6 +245,12 @@ const FLEET = [
   agent("local/loop-b", { parent: "local/loop-a" }),
 ];
 const ME = FLEET[2];
+const CODED = [
+  agent("local/claude-3fa9c2", { harness: "claude-code", status: { state: "working", note: "" } }),
+  agent("local/codex-075ea1-2", { parent: "local/claude-3fa9c2" }),
+  agent("local/codex-81bd20", { parent: "local/claude-3fa9c2", title: "Index docs" }),
+  agent("local/claude-facade", { harness: "claude-code" }),
+];
 const HOOKS = [
   agent("local/z", { hook_note: "no_hook_reported" }),
   agent("local/a", { presence: "idle", hook_note: "no_hook_reported", status: { state: "waiting", note: "review" } }),
@@ -301,6 +307,7 @@ async function fleetGoldens(): Promise<string> {
       { fleet: FLEET.slice(0, 3), me: human },
       { fleet: [human], me: null },
       { fleet: HOOKS, me: null },
+      { fleet: CODED, me: CODED[0] },
     ].map(({ fleet, me }) => {
       const { shown, hidden, historic } = unlisted(fleet as never[], false);
       return {
@@ -365,6 +372,7 @@ async function fleetGoldens(): Promise<string> {
       { snapshot: { endpoints: FLEET, activity: [] }, me: ME, all: true },
       { snapshot: { endpoints: [human], activity: [] }, me: human, all: false },
       { snapshot: { endpoints: HOOKS, activity: [] }, me: null, all: false },
+      { snapshot: { endpoints: CODED, activity: [] }, me: CODED[0], all: false },
       { snapshot: { endpoints: HOOKS, activity: [], broker: { hooks: { late: 3, abandoned: 1 } } }, me: null, all: false },
       { snapshot: { endpoints: FLEET, activity: [] }, me: { ...ME, title: 'say "hi"', harness: null }, all: false },
       { snapshot: { endpoints: [], activity: [], broker: { hooks: { late: 3, abandoned: 1 } } }, me: null, all: false },

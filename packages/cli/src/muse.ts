@@ -12,6 +12,8 @@ import { processKey, relayIdentity, writeMuseLaunch } from "./identity"
 import { mcpFile, mountedEntry } from "./setup"
 import { MUSE_MODE, MUSE_MODES_ALLOWED, museModes } from "./spawn"
 import { safeCwd } from "./cwd"
+import { defaultProgram } from "./path-lookup"
+import { shimArgv } from "./win-shim"
 
 type Env = Record<string, string | undefined>
 type Json = Record<string, unknown>
@@ -305,8 +307,11 @@ export async function museCommand(args: string[]): Promise<number> {
   const broker = museBroker(launch.env)
   if (relayDir(launch.env) !== broker) log(`${CLI_NAME} muse: Muse starts its shim and hooks without SCP_DIR or XDG_STATE_HOME, so this session uses ${broker}`)
   const env: Env = { ...launch.env, SCP_DIR: broker }
-  const bin = env.SCP_MUSE_BIN || "muse"
-  const server = spawn(bin, ["serve", ...launch.serveArgs], { env: launch.env, stdio: ["pipe", "pipe", "pipe"] })
+  const bin = env.SCP_MUSE_BIN || defaultProgram("muse", env)
+  if (!bin) throw new RelayUsage("muse is not on PATH")
+  const command = shimArgv([bin, "serve", ...launch.serveArgs], env)
+  if ("problem" in command) throw new RelayUsage(command.problem)
+  const server = spawn(command.argv[0]!, command.argv.slice(1), { env: launch.env, stdio: ["pipe", "pipe", "pipe"] })
   let stderr = Buffer.alloc(0)
   server.stderr!.on("data", (data: Buffer) => {
     stderr = Buffer.concat([stderr, data]).subarray(-8192)

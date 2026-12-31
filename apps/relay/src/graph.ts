@@ -1,3 +1,4 @@
+import { codeLabel } from "@scp-dev/core";
 import type { User } from "./env";
 import { memberCaller } from "./obj";
 import { hubEvents, hubGraph } from "./hub/routes";
@@ -45,6 +46,7 @@ export function graphData(g: IdentifiedGraph | null): Html {
       icon: n.kind === "human" ? "human" : harnessIcon(n.harness),
       harness: n.harness,
       title: n.title,
+      code: n.title ? null : codeLabel(n.address),
       presence: n.presence,
       status: n.status,
       wake: n.wake && n.wake !== "none" ? n.wake : null,
@@ -892,7 +894,7 @@ function showTip(g) {
   const kv = document.createElement("dl");
   kv.className = "t-kv";
   for (const [k, v] of rows) { const dt = document.createElement("dt"); dt.textContent = k; const dd = document.createElement("dd"); dd.textContent = v; kv.append(dt, dd); }
-  tip.replaceChildren(head, div("t-addr", n.address), ...(n.title ? [div("t-row", n.title)] : []), kv);
+  tip.replaceChildren(head, div("t-addr", n.address), ...(n.title || n.code ? [div("t-row", n.title || n.code)] : []), kv);
   tip.hidden = false;
   const c = canvas.getBoundingClientRect(), r = g.getBoundingClientRect();
   let left = r.right - c.left + 10;

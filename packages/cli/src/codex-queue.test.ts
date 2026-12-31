@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Readable } from "node:stream"
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { RelayClient, startBroker } from "@scp-dev/broker"
 import { deadPid } from "@scp-dev/broker/testing"
 import { codexLaunch } from "./codex"
@@ -137,7 +137,7 @@ describe("codex lock owners", () => {
   })
 })
 
-async function wakeSetup() {
+async function wakeSetup(platform: NodeJS.Platform = "darwin") {
   const root = temp()
   const broker = await startBroker({ dir: join(root, "state"), policyPath: join(root, "policy.json"), idleMs: 0 })
   cleanups.push(() => broker.stop())
@@ -152,7 +152,7 @@ async function wakeSetup() {
     const printed: string[] = []
     const code = await codexWakeCommand(
       { ...env, SCP_WAKE_TICKET: job!.ticket! },
-      { ...deps, platform: "darwin", stdin: Readable.from([JSON.stringify({ endpoint: "local/lane", ref })]), stdout: (text) => printed.push(text) },
+      { ...deps, platform, stdin: Readable.from([JSON.stringify({ endpoint: "local/lane", ref })]), stdout: (text) => printed.push(text) },
     )
     broker.core.wakeResult(lane.id, {
       ok: code === 0,
@@ -167,6 +167,24 @@ async function wakeSetup() {
 }
 
 describe("codex-wake", () => {
+  test("reports why a Windows shim was refused and leaves the message unread", async () => {
+    const { broker, lane, peer, env, wake } = await wakeSetup("win32")
+    const bin = join(temp(), "codex.cmd")
+    writeFileSync(bin, "@echo hello\r\n")
+    env.SCP_CODEX_BIN = bin
+    broker.core.send(peer.id, { to: "lane", body: "hi" })
+    const { run, calls } = fakeRun()
+    const write = spyOn(process.stderr, "write").mockImplementation(() => true)
+    try {
+      expect((await wake({ run })).code).toBe(1)
+      expect(write).toHaveBeenCalledWith(expect.stringContaining(`codex queue failed: ${bin} is a Windows batch file`))
+    } finally {
+      write.mockRestore()
+    }
+    expect(calls).toEqual([])
+    expect(broker.core.hasUnread(lane.id)).toBe(true)
+  })
+
   test("queues the framed messages with argv kept verbatim, confirms them read and opens the thread nobody holds", async () => {
     const { broker, lane, peer, wake } = await wakeSetup()
     const body = `$(touch /tmp/pwned); \`id\` | rm -rf ~ && echo "x" > /etc/y; --message=evil\nnext line`

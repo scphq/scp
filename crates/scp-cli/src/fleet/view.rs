@@ -2,6 +2,7 @@
 
 use super::json::Json;
 pub use crate::setup::codex_trust::HookAdvice;
+use scp_mcp::agent_code::code_label;
 use scp_mcp::render::{MISSING_HOOK, clock, js_space, list_notes, presence_text};
 use scp_mcp::tools::js_num;
 use serde_json::Value;
@@ -168,6 +169,15 @@ pub fn truthy(value: Option<&Json>) -> bool {
 }
 
 /// `value ?? fallback` in a template string
+/// the title of an agent as a reader sees it: its own, else the label of its code
+fn shown_title(e: &Json) -> String {
+    let title = e.get("title");
+    if truthy(title) {
+        return text(title);
+    }
+    code_label(&text(e.get("address"))).unwrap_or_default()
+}
+
 fn or(value: Option<&Json>, fallback: &str) -> String {
     match value {
         None | Some(Json::Null) => fallback.into(),
@@ -342,7 +352,7 @@ fn endpoint_table(list: &[&Json], me: &Value, home: &str, layout: Layout<'_>) ->
     let row = |e: &Json, indent: &str| {
         let mut cells = vec![
             format!("{indent}{}", address_cell(e, me)),
-            or(e.get("title"), ""),
+            shown_title(e),
             listed_presence(e),
             wake_text(e),
             status_cell(e),
@@ -490,7 +500,7 @@ pub fn tree(list: &[&Json], me: &Value, home: &str) -> Vec<String> {
             } else {
                 or(e.get("scope"), "open")
             },
-            or(e.get("title"), ""),
+            shown_title(e),
             listed_presence(e),
             wake_text(e),
             status_cell(e),
@@ -538,7 +548,7 @@ pub fn peers(shown: &[&Json]) -> Vec<String> {
             text(p.get("address")),
             text(p.get("kind")),
             peer_presence(p),
-            or(p.get("title"), ""),
+            shown_title(p),
             status_cell(p),
             text(p.get("reason")),
         ];
@@ -649,7 +659,9 @@ pub fn you_line(me: &Value) -> Option<String> {
     let title = if truthy(title) {
         format!(" {}", quoted(&text(title)))
     } else {
-        String::new()
+        code_label(&text(me.get("address")))
+            .map(|label| format!(" {label}"))
+            .unwrap_or_default()
     };
     let status = if is(me.get("kind"), "human") {
         String::new()

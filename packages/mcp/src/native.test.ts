@@ -361,6 +361,23 @@ for (const broker of brokers) {
         }
       })
 
+      test("an untitled agent with a code reads by its harness and code, and whoami still says it has no title", async () => {
+        const a = open({ claim: agent("claude-3fa9c2") })
+        const b = open({ claim: agent("codex-075ea1-2") })
+        try {
+          for (const s of [a, b]) await s.request("initialize", { protocolVersion: "2025-06-18" })
+          expect(textOf(await a.call("relay_whoami"))).toContain("\ntitle: none, shown as Claude 3fa9c2\n")
+          await b.call("relay_whoami")
+          expect(textOf(await a.call("relay_list"))).toMatch(/^local\/codex-075ea1-2 {2}claude-code {2}online {2}title Codex 075ea1-2/m)
+          expect(textOf(await a.call("relay_peers"))).toMatch(/^local\/codex-075ea1-2 {2}agent {2}online {2}title Codex 075ea1-2 {2}/m)
+          expect(textOf(await a.call("relay_set_title", { title: "Index docs" }))).toBe('local/claude-3fa9c2: title "Index docs"')
+          expect(textOf(await a.call("relay_whoami"))).toContain('\ntitle: "Index docs"\n')
+          expect(textOf(await a.call("relay_set_title", { title: "" }))).toBe("local/claude-3fa9c2: title cleared")
+        } finally {
+          await Promise.all([a.close(), b.close()])
+        }
+      })
+
       test("relay_rules show and relay_peers", async () => {
         const a = open({ claim: agent("w-rules-a") })
         const b = open({ claim: agent("w-rules-b") })

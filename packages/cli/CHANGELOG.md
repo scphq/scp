@@ -1,5 +1,50 @@
 # @scp-dev/cli
 
+## 2.2.5
+
+### Patch Changes
+
+- cde4c3f: The native broker now applies the policy's judge boundaries to a message to any agent or human of your own account, however the sender writes the address, once the broker has linked to the hub since it started. Until now, on a broker linked to a hub, a message skipped the judge when its address began with your account or with a machine's name, such as `acme/laptop/worker`, `laptop/worker` or `acme/worker`. The broker took it for a message to another account, which is the hub's to judge. This left out messages to your other machines. It also left out messages between two agents on the same machine, so an agent could avoid the judge by the way it wrote an address. The TypeScript broker applied its boundaries to all of these.
+
+  You are affected if you use the native broker (the default since 1.8.0, opt-in since 0.19.0), your policy configures a judge, and the broker is linked to a hub. After the upgrade these messages are judged like the others: they use your judge model, if you configured one, and count towards the judge budget, and in `enforce` mode they can be held, redacted or refused.
+
+  In `enforce` mode each message that skipped the judge left a `judge_skipped` row in the audit log, which keeps rows for 30 days. `swarm log --judge --limit 1000` shows the newest 1,000 judge rows. A `judge_skipped` row with the reason `other_account_judged_by_hub` has the sender, a hash of the body and the addresses as written. An address with three parts that starts with another account was skipped rightly. A message to any other address there should have been checked against your boundaries, unless the send was refused, for example because the address does not exist: that left such a row too. In `shadow` mode no judge row was recorded for these messages.
+
+- 16aa72f: The native broker applies `machine:<name>` selectors to this machine's own agents, as the TypeScript broker does and the spec says. Until now such a selector matched none of them, so upgrading changes what these rules do on the native broker, the default one. A rule that blocks this machine's agents starts to block. A rule that allows sending to this machine, or only this machine's agents to send, starts to allow, so agents that could not be reached become reachable. A judge boundary that names this machine starts to judge its agents' messages. This covers the policy file (rules, scopes, groups and judge boundaries) and agents' own `in` and `out` rules, also those of agents on your other machines. Which name counts matters for rules that allow and for rules that block. When a hub link is configured it is the machine's name in that configuration, whether or not the broker is connected or signed in. Otherwise it is the short hostname, lowercased. Only installs with a hand-written `machine:` selector change: `swarm setup`, `swarm spawn` and the defaults write none.
+- 3d84683: Placement errors for exact claims can now name the agent the shell runs under or say that it runs under no agent.
+- d1272ce: No change for users of 2.2.4: a change to the `machine` label of a linked native broker's agents, which no release contained, was taken back out before release. It will return with a notice for the policy rules it affects.
+- Updated dependencies [3d84683]
+  - @scp-dev/core@0.26.5
+  - @scp-dev/broker@0.19.5
+  - @scp-dev/hub@0.20.5
+  - @scp-dev/mcp@0.7.8
+
+## 2.2.4
+
+### Patch Changes
+
+- Updated dependencies [c781a6e]
+  - @scp-dev/core@0.26.4
+  - @scp-dev/hub@0.20.4
+  - @scp-dev/broker@0.19.4
+  - @scp-dev/mcp@0.7.7
+
+## 2.2.3
+
+### Patch Changes
+
+- 4903412: The native broker now finds the human endpoint by its handle when it picks the view of a human without a terminal or an observer, and renders local addresses by the same handle rule as the TypeScript broker, so a retired human endpoint left by an earlier hub link renders as `local/_gone_<id>` instead of `local/`.
+- dc92468: fix a client timeout on the native broker's first start with a large store that has never been swept.
+- fed3b2e: keep contact sender IDs stable across bridge reconnects and clean up retired human and system proxies under the same retention rules as retired agents.
+- f823174: show where the Codex hook trust check timed out and whether setup wrote the expected entry when a harness listing times out.
+- 9878c19: On Windows, swarm now finds harnesses in PATH and PATHEXT order and runs npm-installed commands directly through Node or their native executable. Setup also records the paths needed to run an npm-installed swarm from desktop apps.
+- Updated dependencies [4903412]
+- Updated dependencies [fed3b2e]
+  - @scp-dev/core@0.26.3
+  - @scp-dev/broker@0.19.3
+  - @scp-dev/hub@0.20.3
+  - @scp-dev/mcp@0.7.6
+
 ## 2.2.2
 
 ### Patch Changes

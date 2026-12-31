@@ -22,11 +22,13 @@ import {
   recipients,
   seenText,
   peekTurns,
+  ownTitle,
   quote,
   delivered,
   ToolInputError,
   TOOLS,
   listLine,
+  titleNote,
   askText,
   decideText,
   objLines,
@@ -490,7 +492,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
           [
             `address: ${view.address}`,
             `harness: ${view.harness ?? "unknown"}`,
-            `title: ${view.title ? quote(view.title) : "none"}`,
+            `title: ${ownTitle(view)}`,
             `labels: ${labels.length ? labels.join(",") : "none"}`,
             ...peek,
             ...(view.link_pending
@@ -801,15 +803,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
         const { peers: listed } = await call<{ peers: PeerView[] }>("peers", { all, historic: true })
         const { shown: peers, notes: hidden } = shownRows(listed, { all, historic, human: true })
         const line = (p: PeerView) =>
-          [
-            p.address,
-            p.kind,
-            peerPresenceText(p),
-            p.title ? `title ${quote(p.title)}` : "",
-            p.status ? statusLine(p.status) : "",
-            p.reason,
-            p.peekable ? "peekable" : "",
-          ]
+          [p.address, p.kind, peerPresenceText(p), titleNote(p), p.status ? statusLine(p.status) : "", p.reason, p.peekable ? "peekable" : ""]
             .filter(Boolean)
             .join("  ")
         return text([...(peers.length ? peers.map(line) : ["nobody you may message"]), ...hidden].join("\n"))

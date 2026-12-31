@@ -1442,11 +1442,22 @@ export class FederatedCore extends RelayCore {
   /** another machine's rows are active by what it mirrors, and any row by activity seen here in memory */
   protected override activeSql(since: number): { sql: string; params: SqlValue[] } {
     const base = super.activeSql(since)
-    const seen = [...this.observed].flatMap(([id, at]) => (at >= since ? [id] : []))
+    const seen = this.activeIds(since)
     return {
       sql: `(remote IS NOT NULL OR ${base.sql}${seen.length ? ` OR id IN (SELECT value FROM json_each(?))` : ""})`,
       params: [...base.params, ...(seen.length ? [JSON.stringify(seen)] : [])],
     }
+  }
+
+  protected override activeBy(): { index: string; expr: string } {
+    return {
+      index: "endpoints_active_mirrored",
+      expr: `CASE WHEN remote IS NULL OR token_hash IS NOT NULL THEN ${super.activeBy().expr} ELSE COALESCE(mirrored_active, last_seen, created_at) END`,
+    }
+  }
+
+  protected override activeIds(since: number): string[] {
+    return [...this.observed].flatMap(([id, at]) => (at >= since ? [id] : []))
   }
 
   protected override recentAlso(): string {
@@ -1466,13 +1477,9 @@ export class FederatedCore extends RelayCore {
   protected override subject(row: EndpointRow): PolicySubject {
     const remote = (row as FederatedRow).remote
     if (!remote) return super.subject(row)
-    return {
-      handle: "",
-      harness: row.harness,
-      kind: row.kind,
-      labels: JSON.parse(row.labels) as Record<string, string>,
-      ...(isForeign(remote) ? { account: foreignOf(remote) } : {}),
-    }
+    const subject = { handle: "", harness: row.harness, kind: row.kind, labels: JSON.parse(row.labels) as Record<string, string> }
+    if (isForeign(remote)) return { ...subject, account: foreignOf(remote) }
+    return row.kind === "system" ? subject : { ...subject, scope: this.scopeSubject(row) }
   }
 
   /** a stand-in for another account's sender is no endpoint of this relay: list, peers and snapshots leave it out */
@@ -1518,13 +1525,12 @@ export class FederatedCore extends RelayCore {
     if (!remote) return super.scopeNode(row)
     if (isForeign(remote))
       return { id: row.id, address: this.address(row), subject: this.subject(row), rules: {}, caps: { caps: [], allow: {} }, groups: [], policy: [] }
-    const subject = row.kind === "system" ? this.subject(row) : { ...this.subject(row), scope: this.scopeSubject(row) }
     const human = row.kind === "human" && handlePart(remote) === "" && this.isLocalUser(machinePart(remote))
     const caps = row.caps ? (JSON.parse(row.caps) as ScopeCaps) : { caps: [], allow: {} }
     return {
       id: row.id,
       address: this.address(row),
-      subject,
+      subject: this.subject(row),
       human,
       rules: row.rules ? (JSON.parse(row.rules) as ScopeRules) : {},
       caps: { caps: caps.caps, allow: caps.allow ?? {} },
