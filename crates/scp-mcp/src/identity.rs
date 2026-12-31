@@ -1454,7 +1454,8 @@ mod tests {
                 let connect = code_observer(dir.to_str().unwrap());
                 let (client, _listener) = tokio::join!(connect(), async {
                     tokio::time::sleep(Duration::from_millis(60)).await;
-                    std::os::unix::net::UnixListener::bind(crate::client::socket_path(&dir)).unwrap()
+                    std::os::unix::net::UnixListener::bind(crate::client::socket_path(&dir))
+                        .unwrap()
                 });
                 client.unwrap().close();
                 fs::remove_dir_all(dir).unwrap();

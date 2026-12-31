@@ -12,8 +12,8 @@ use scp_mcp::agent_code::code_label;
 use scp_mcp::client::CallError;
 use scp_mcp::identity::{
     CODEX_THREAD_KEY, IdentityInput, Observation, cowork_live, detect_harness,
-    field as claim_field, hook_format, initial_identity, joins_only, normalize_harness, observation,
-    observe_fields, session_key,
+    field as claim_field, hook_format, initial_identity, joins_only, normalize_harness,
+    observation, observe_fields, session_key,
 };
 use scp_mcp::membership::{code_handles, membership};
 use scp_mcp::ps::{Parent, PsCommTable, PsEntry, app_server, harness_at, harness_pid, process_key};
