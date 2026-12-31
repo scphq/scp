@@ -3,7 +3,7 @@
 
 use super::bg_cmd::backgrounded;
 use super::bg_io::LAUNCHER_IDENTITY;
-use super::bg_state::{bg_dir, private_dir};
+use super::bg_state::{Agent, bg_dir, private_dir};
 use super::start::{
     CRITICAL_MEMORY_PCT, StartOutcome, memory_free_pct, memory_hint, signal_name, start_outcome,
 };
@@ -24,7 +24,7 @@ use scp_core::address::valid_handle;
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::client::CallError;
 use scp_mcp::identity::{derive_handle, safe_cwd};
-use scp_mcp::membership::manual_join;
+use scp_mcp::membership::{code_handles, manual_join};
 use scp_mcp::ps::{Env, basename, join};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -239,13 +239,59 @@ fn external_mcp(args: &[String]) -> bool {
         .any(|arg| arg == "--mcp-config" || arg.starts_with("--mcp-config="))
 }
 
-/// without --name, the line that asks the session to name itself, unless it does not join at start or the arguments set a system prompt
+fn background_handle(env: &Env, cwd: &str, name: Option<&str>) -> Option<String> {
+    (!code_handles(env)).then(|| name.map_or_else(|| derive_handle("claude-code", cwd), str::to_owned))
+}
+
+fn background_line(
+    id: &str,
+    claimed: Option<&str>,
+    asked: bool,
+    shown: Option<&Agent>,
+    attribution: Option<&Attribution>,
+) -> String {
+    let session = format!("{CLI_NAME} claude: background session {id}");
+    let attach = format!("{CLI_NAME} claude attach {id} opens it\n");
+    let (address, under) = match (shown.filter(|a| a.connections > 0.0), claimed) {
+        (Some(agent), _) => (
+            agent.address.clone(),
+            agent.parent.as_ref().map(|p| format!(" under {p}")).unwrap_or_default(),
+        ),
+        (None, None) => {
+            let status = match shown {
+                Some(agent) => format!("shows as {} in its hooks", agent.address),
+                None if asked => "is not on SCP yet".into(),
+                None => "started".into(),
+            };
+            return format!("{session} {status}. {attach}");
+        }
+        (None, Some(handle)) if asked => {
+            let hooks = shown
+                .map(|agent| format!(", and its hooks show it as {}", agent.address))
+                .unwrap_or_default();
+            let under = under_text(attribution);
+            return format!(
+                "{session} is not on SCP yet: it claims local/{handle}{under} once its scp server connects{hooks}. {attach}"
+            );
+        }
+        (None, Some(handle)) => (format!("local/{handle}"), under_text(attribution)),
+    };
+    format!("{session} is {address} on SCP{under}; messages wake it through its inbox. {attach}")
+}
+
+/// the network line for an unnamed session joining at start without a custom prompt
 pub fn name_prompt(name: Option<&str>, args: &[String], env: &Env, cwd: &str) -> Vec<String> {
     let prompted = args
         .iter()
         .any(|arg| arg.starts_with("--system-prompt") || arg.starts_with("--append-system-prompt"));
     if name.is_some() || manual_join(env) || prompted {
         return Vec::new();
+    }
+    if code_handles(env) {
+        return vec![
+            "--append-system-prompt".into(),
+            "You are on the SCP network.".into(),
+        ];
     }
     let handle =
         set(env, "SCP_NAME").map_or_else(|| derive_handle("claude-code", cwd), str::to_owned);
@@ -707,9 +753,8 @@ impl Launch<'_> {
             });
             Fail::Call(CallError::Io(words.unwrap_or_else(|| error.to_string())))
         })?;
-        let named = handle.clone();
-        let claimed = handle.unwrap_or_else(|| derive_handle("claude-code", &self.cwd));
-        let (shown, asked) = match block_on(start_outcome(id, &claimed, env))? {
+        let claimed = background_handle(env, &self.cwd, handle.as_deref());
+        let (shown, asked) = match block_on(start_outcome(id, claimed.as_deref(), env))? {
             StartOutcome::Died(died) => {
                 drop(tee);
                 term::err(&format!(
@@ -724,7 +769,7 @@ impl Launch<'_> {
             StartOutcome::Started { endpoint, asked } => (endpoint, asked),
         };
         let held = shown.as_ref().filter(|agent| agent.connections > 0.0);
-        if let (Some(agent), Some(named)) = (held, &named)
+        if let (Some(agent), Some(named)) = (held, &handle)
             && &agent.handle != named
         {
             drop(tee);
@@ -734,29 +779,7 @@ impl Launch<'_> {
             ));
             return Ok(1);
         }
-        let line = match held {
-            Some(agent) => format!(
-                "{CLI_NAME} claude: background session {id} is {} on SCP{}; messages wake it through its inbox. {CLI_NAME} claude attach {id} opens it\n",
-                agent.address,
-                agent
-                    .parent
-                    .as_deref()
-                    .map(|parent| format!(" under {parent}"))
-                    .unwrap_or_default()
-            ),
-            None if asked => format!(
-                "{CLI_NAME} claude: background session {id} is not on SCP yet: it claims local/{claimed}{} once its scp server connects{}. {CLI_NAME} claude attach {id} opens it\n",
-                under_text(attribution),
-                shown
-                    .as_ref()
-                    .map(|agent| format!(", and its hooks show it as {}", agent.address))
-                    .unwrap_or_default()
-            ),
-            None => format!(
-                "{CLI_NAME} claude: background session {id} is local/{claimed} on SCP{}; messages wake it through its inbox. {CLI_NAME} claude attach {id} opens it\n",
-                under_text(attribution)
-            ),
-        };
+        let line = background_line(id, claimed.as_deref(), asked, shown.as_deref(), attribution);
         match &tee {
             Some(tee) => tee.send(line.into_bytes()),
             None => term::print(&line),
@@ -1002,6 +1025,52 @@ mod tests {
 
     fn w(list: &[&str]) -> Vec<String> {
         words(list)
+    }
+
+    #[test]
+    fn code_prompts_and_background_lines_do_not_predict_an_address() {
+        let root = std::env::temp_dir().join(format!("scp-claude-code-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("scp")).unwrap();
+        let env = Env::from([("XDG_CONFIG_HOME".into(), root.to_str().unwrap().into())]);
+        let cwd = root.join("fern");
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        let cwd = cwd.to_str().unwrap();
+        for mode in ["code", "folder"] {
+            std::fs::write(
+                root.join("scp/config.json"),
+                serde_json::json!({"handles":mode}).to_string(),
+            )
+            .unwrap();
+            let prompt = name_prompt(None, &[], &env, cwd);
+            assert_eq!(prompt[0], "--append-system-prompt");
+            assert!(name_prompt(Some("picked"), &[], &env, cwd).is_empty());
+            let claimed = background_handle(&env, cwd, None);
+            let line = |shown, asked| background_line("id", claimed.as_deref(), asked, shown, None);
+            let mut agent = Agent::new(&Json::object(vec![
+                ("address", Json::str("local/actual")),
+                ("parent", Json::str("local/lead")),
+                ("connections", Json::Num(1.0)),
+            ]));
+            assert_eq!(
+                background_line("id", claimed.as_deref(), true, Some(&agent), None),
+                "swarm claude: background session id is local/actual on SCP under local/lead; messages wake it through its inbox. swarm claude attach id opens it\n"
+            );
+            agent.connections = 0.0;
+            let hooks = line(Some(&agent), true);
+            if mode == "code" {
+                assert_eq!(prompt[1], "You are on the SCP network.");
+                assert_eq!(claimed, None);
+                assert_eq!(background_handle(&env, cwd, Some("picked")), None);
+                assert_eq!(hooks, "swarm claude: background session id shows as local/actual in its hooks. swarm claude attach id opens it\n");
+                assert!(!line(None, true).contains("local/"));
+                assert!(!line(None, false).contains("local/"));
+            } else {
+                assert!(prompt[1].starts_with("You are on the SCP network as claude-fern. Pick "));
+                assert_eq!(hooks, "swarm claude: background session id is not on SCP yet: it claims local/claude-fern once its scp server connects, and its hooks show it as local/actual. swarm claude attach id opens it\n");
+                assert_eq!(line(None, false), "swarm claude: background session id is local/claude-fern on SCP; messages wake it through its inbox. swarm claude attach id opens it\n");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

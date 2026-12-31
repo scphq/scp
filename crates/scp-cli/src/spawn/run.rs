@@ -362,7 +362,7 @@ impl Spawn<'_> {
             )));
         }
         let client = self.local(opened)?;
-        let values = spawn_defaults(&values, self.command, name_suffix);
+        let values = spawn_defaults(&values, self.command, || name_suffix(self.env));
         let params = match spawn_params(&values, bound.as_deref(), prompt.as_deref()) {
             Ok(mut params) => {
                 if let Some(objective) = objective {

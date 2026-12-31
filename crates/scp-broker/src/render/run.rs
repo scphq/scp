@@ -8,11 +8,13 @@ use async_trait::async_trait;
 use scp_core::address::valid_handle;
 use scp_core::protocol::{ErrorCode, LIMITS};
 use scp_mcp::Membership;
+use scp_mcp::agent_code::code_label;
+use scp_mcp::client::CallError;
 use scp_mcp::identity::{
-    CODEX_THREAD_KEY, IdentityInput, cowork_live, detect_harness, field as claim_field,
-    hook_format, joins_only, normalize_harness, relay_identity, session_key,
+    CODEX_THREAD_KEY, IdentityInput, Observation, cowork_live, detect_harness, field as claim_field,
+    hook_format, initial_claim, joins_only, normalize_harness, observation, observe_fields, session_key,
 };
-use scp_mcp::membership::membership;
+use scp_mcp::membership::{code_handles, membership};
 use scp_mcp::ps::{Parent, PsCommTable, PsEntry, app_server, harness_at, harness_pid, process_key};
 use scp_mcp::tools::{js, truthy};
 use serde_json::{Map, Value, json};
@@ -208,6 +210,7 @@ impl Procs {
 
 struct Who<'a> {
     hook: &'a Hook,
+    codes: bool,
     procs: &'a Procs,
     harness: &'a str,
     pid: i64,
@@ -221,7 +224,7 @@ impl Who<'_> {
         let infer = self.procs.table.clone();
         let env = self.hook.env.clone();
         let pid = self.pid;
-        relay_identity(&IdentityInput {
+        let input = IdentityInput {
             state_dir: Some(self.hook.state_dir.clone()),
             as_,
             harness: Some(self.harness.into()),
@@ -237,7 +240,8 @@ impl Who<'_> {
             harness_session,
             t3_hosted: None,
             ps_table: Some(Rc::new(move || Some(table.clone()))),
-        })
+        };
+        initial_claim(&input, self.codes)
     }
 
     fn joined(&self) -> Membership {
@@ -263,11 +267,18 @@ struct Speaker {
     format: String,
 }
 
-fn speaker(hook: &Hook, harness: &str, event: &HookEvent, child: bool) -> Option<Speaker> {
+fn speaker(
+    hook: &Hook,
+    harness: &str,
+    event: &HookEvent,
+    child: bool,
+    codes: bool,
+) -> Option<Speaker> {
     let procs = Procs::new(&hook.procs);
     let pid = procs.harness_pid(hook, harness);
     let who = Who {
         hook,
+        codes,
         procs: &procs,
         harness,
         pid,
@@ -297,7 +308,7 @@ fn speaker(hook: &Hook, harness: &str, event: &HookEvent, child: bool) -> Option
     } else if let Membership::Dark(_) = keyed {
         return None;
     }
-    if !valid_handle(claim_field(&claim, "handle")) {
+    if claim.contains_key("handle") && !valid_handle(claim_field(&claim, "handle")) {
         return None;
     }
     let format = hook_format(claim_field(&claim, "harness"), harness).to_string();
@@ -316,11 +327,12 @@ fn speaker(hook: &Hook, harness: &str, event: &HookEvent, child: bool) -> Option
     Some(Speaker { claim, format })
 }
 
-fn wake_speaker(hook: &Hook, harness: &str) -> Option<(Claim, String)> {
+fn wake_speaker(hook: &Hook, harness: &str, codes: bool) -> Option<(Claim, String)> {
     let procs = Procs::new(&hook.procs);
     let pid = procs.harness_pid(hook, harness);
     let who = Who {
         hook,
+        codes,
         procs: &procs,
         harness,
         pid,
@@ -336,7 +348,7 @@ fn wake_speaker(hook: &Hook, harness: &str) -> Option<(Claim, String)> {
         .map(String::from)
         .unwrap_or_else(|| hook.cwd.clone());
     let mut claim = who.identify(handle_of(&joined), harness_session, &cwd);
-    if !valid_handle(claim_field(&claim, "handle")) {
+    if claim.contains_key("handle") && !valid_handle(claim_field(&claim, "handle")) {
         return None;
     }
     let format = hook_format(claim_field(&claim, "harness"), harness).to_string();
@@ -344,6 +356,40 @@ fn wake_speaker(hook: &Hook, harness: &str) -> Option<(Claim, String)> {
         claim.insert("join_only".into(), Value::Bool(true));
     }
     Some((claim, format))
+}
+
+fn expired(host: &dyn Host) -> bool {
+    host.stopping() || host.remaining() <= 0.0
+}
+
+/// A second in-process session observes while the claim connection stays open.
+async fn settle_hook(claim: &mut Claim, host: &dyn Host) -> bool {
+    if claim.contains_key("handle") {
+        return true;
+    }
+    if expired(host) {
+        return false;
+    }
+    let answer = if claim.contains_key("harness_session")
+        || claim.contains_key("grant")
+        || claim.contains_key("ticket")
+    {
+        Observation::None
+    } else {
+        let Ok(fields) = observe_fields(claim) else {
+            return false;
+        };
+        let observer = host.connect().await;
+        if expired(host) {
+            return false;
+        }
+        let reply = observer.hello(fields).await.map_err(|error| {
+            let code = error.data.map_or("", |data| data.code.as_str());
+            CallError::relay(code, error.message)
+        });
+        observation(claim, reply)
+    };
+    !expired(host) && answer.apply(claim).is_ok()
 }
 
 /// unread messages recounted before printing, so concurrent hooks do not point at messages already shown
@@ -396,14 +442,18 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     };
     let positional = hook_args(args);
     let (harness_arg, event_arg) = (positional.first().copied(), positional.get(1).copied());
-    if harness_arg == Some("agy") {
-        record_agy_conversation(payload, env, &|path| host.allow_write(path));
-    }
-    if harness_arg == Some("kimi") {
-        record_kimi_session(payload, env, &|path| host.allow_write(path));
+    let codes = code_handles(env);
+    let defer_record = codes && env.get("SCP_TRANSPORT").map(String::as_str) != Some("cloud");
+    let record = || match harness_arg {
+        Some("agy") => record_agy_conversation(payload, env, &|path| host.allow_write(path)),
+        Some("kimi") => record_kimi_session(payload, env, &|path| host.allow_write(path)),
+        _ => {}
+    };
+    if !defer_record {
+        record();
     }
     if wake_s.is_finite() && wake_s > 0.0 {
-        return wake_hook(harness_arg, wake_s, hook, host).await;
+        return wake_hook(harness_arg, wake_s, hook, host, codes).await;
     }
     let Some(event) = map_hook_payload(payload, event_arg) else {
         return Ok(None);
@@ -426,7 +476,8 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     if event.kind == "session_end" {
         host.deadline(SESSION_END_DEADLINE_MS);
     }
-    let Some(Speaker { claim, format }) = speaker(hook, &harness, &event, child) else {
+    let Some(Speaker { mut claim, format }) = speaker(hook, &harness, &event, child, codes)
+    else {
         return Ok(None);
     };
     let named =
@@ -443,6 +494,9 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     }
     let client = host.connect().await;
     let client = client.as_ref();
+    if !settle_hook(&mut claim, host).await {
+        return Ok(None);
+    }
     if let Some(sub) = sub {
         return subagent_hook(client, &claim, &format, &sub, &event, takes, host).await;
     }
@@ -453,6 +507,13 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     let hello = client
         .hello(map(json!({"transient": true, "claim": claim})))
         .await;
+    if codes && expired(host) {
+        return Ok(None);
+    }
+    let endpoint = hello.as_ref().ok().and_then(|h| h.get("endpoint"));
+    if defer_record && truthy(endpoint) {
+        record();
+    }
     let session = if event.agent.is_some() {
         None
     } else {
@@ -504,7 +565,13 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
             .request("peek_turn", map(json!({"role": role, "text": text})))
             .await;
     }
-    if let Some((text, from)) = inferred_title(&format, &event, &named, payload) {
+    let coded_root = codes
+        && !claim.contains_key("grant")
+        && !claim.contains_key("under")
+        && endpoint.is_some_and(|e| {
+            !truthy(e.get("parent")) && e["address"].as_str().and_then(code_label).is_some()
+        });
+    if !coded_root && let Some((text, from)) = inferred_title(&format, &event, &named, payload) {
         let _ = client
             .request("title_infer", map(json!({"text": text, "from": from})))
             .await;
@@ -536,7 +603,6 @@ pub async fn run_hook(hook: &Hook, host: &dyn Host) -> Result<Option<String>, Rp
     } else {
         None
     };
-    let endpoint = hello.as_ref().ok().and_then(|h| h.get("endpoint"));
     let end = async || {
         if stop && hello.is_ok() {
             queue_wake(client, &claim, &format, endpoint, env).await;
@@ -763,6 +829,7 @@ async fn wake_hook(
     wait_s: f64,
     hook: &Hook,
     host: &dyn Host,
+    codes: bool,
 ) -> Result<Option<String>, RpcError> {
     let (env, payload) = (&hook.env, &hook.payload);
     if env.get("SCP_TRANSPORT").map(String::as_str) == Some("cloud")
@@ -780,18 +847,22 @@ async fn wake_hook(
         return Ok(None);
     }
     let harness = normalize_harness(Some(&hook_harness(harness_arg, env)), "hook");
-    let Some((claim, format)) = wake_speaker(hook, &harness) else {
+    let Some((mut claim, format)) = wake_speaker(hook, &harness, codes) else {
         return Ok(None);
     };
     let wait_ms = wait_s.min(LIMITS.wait_max_s as f64) * 1000.0;
     host.deadline(now() - hook.began + wait_ms + PUSH_PRINT_MS + HOOK_AFTER_CONNECT_MS);
     let client = host.connect().await;
     let client = client.as_ref();
+    if !settle_hook(&mut claim, host).await {
+        return Ok(None);
+    }
     let joins = claim.contains_key("join_only");
     match client
         .hello(map(json!({"transient": true, "claim": claim})))
         .await
     {
+        Ok(_) if codes && expired(host) => return Ok(None),
         Ok(_) => {}
         Err(error) if joins && not_found(&error) => return Ok(None),
         Err(error) => return Err(error),

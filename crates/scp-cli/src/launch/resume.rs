@@ -568,9 +568,10 @@ async fn launch(
     let mut run_env = launch.env.clone();
     let pid = std::process::id();
     run_env.insert("SCP_HARNESS_PID".into(), pid.to_string());
-    let claim = launcher_claim(word, cwd, &run_env, i64::from(pid));
+    let codes = scp_mcp::membership::code_handles(&run_env);
+    let claim = launcher_claim(word, cwd, &run_env, i64::from(pid), codes);
     let handle = field(&claim, "handle").to_owned();
-    if !valid_handle(&handle) {
+    if claim.contains_key("handle") && !valid_handle(&handle) {
         return Err(usage(format!(
             "{} is not a valid agent handle",
             js_string(&handle)
@@ -616,6 +617,7 @@ async fn launch(
     let channel = Channel::start(
         ChannelSetup {
             connect: broker_connect(&broker, call.env),
+            observer: codes.then(|| scp_mcp::identity::code_observer(&broker)),
             claim,
             wake: match harness {
                 Harness::Agy => "agy-resume",

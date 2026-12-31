@@ -1,14 +1,15 @@
-//! The claim a harness session's shim makes: the shim and the hooks compute the same handle, harness and session key, so they land on
-//! one endpoint.
+//! Claims shared by a harness session's shim and hooks.
 
 use crate::Claim;
-use crate::client::CallError;
+use crate::agent_code::draw_handle;
+use crate::client::{CONNECT_BUDGET_MS, CallError, Connect, connect_within};
+use crate::membership::code_handles;
 use crate::ps::{
     Env, PS_TIMEOUT_MS, PsCommTable, T3CODE, Table, app_server, basename, codex_desktop, dirname,
     inferring, join, js_trim, lineage, process_key, ps_start, read_ps_table, resolve, t3_hosted,
 };
 use scp_core::address::valid_handle;
-use scp_core::protocol::{CLI_NAME, ErrorCode, GENERIC_HARNESSES, valid_harness};
+use scp_core::protocol::{CLI_NAME, ErrorCode, GENERIC_HARNESSES, harness_fits, valid_harness};
 use serde_json::{Map, Value};
 use std::cell::OnceCell;
 use std::collections::HashSet;
@@ -16,6 +17,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::rc::Rc;
+use std::time::Duration;
 
 fn truthy<'a>(env: &'a Env, key: &str) -> Option<&'a str> {
     env.get(key).map(String::as_str).filter(|v| !v.is_empty())
@@ -415,25 +417,29 @@ pub fn git_toplevel(cwd: &str) -> Option<String> {
     }
 }
 
-/// a valid handle from free text: lowercased, invalid characters to `-`, trimmed, reserved names suffixed `-agent`
-pub fn to_handle(raw: &str) -> String {
+pub(crate) fn handle_prefix(raw: &str, limit: usize) -> String {
     let handle = dash_runs(raw, &|c| {
         c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c)
     });
     let handle =
         handle.trim_start_matches(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()));
-    let handle: String = handle.chars().take(63).collect();
-    let mut handle = handle.trim_end_matches(['-', '.']).to_string();
-    if handle.is_empty() {
-        handle = "agent".into();
+    let handle: String = handle.chars().take(limit).collect();
+    match handle.trim_end_matches(['-', '.']) {
+        "" => "agent".into(),
+        prefix => prefix.into(),
     }
+}
+
+/// a valid handle from free text, reserved names suffixed with '-agent'
+pub fn to_handle(raw: &str) -> String {
+    let mut handle = handle_prefix(raw, 63);
     if !valid_handle(&handle) {
         handle = format!("{}-agent", handle.chars().take(56).collect::<String>());
     }
     handle
 }
 
-fn short_name(harness: &str) -> &str {
+pub(crate) fn short_name(harness: &str) -> &str {
     if harness == "claude-code" {
         "claude"
     } else {
@@ -748,8 +754,18 @@ pub fn background_spare(args: Option<&str>) -> bool {
     })
 }
 
-/// the claim a shim or hook makes for this harness session
+/// An immediate identity when there is no connection to observe.
 pub fn relay_identity(input: &IdentityInput) -> Claim {
+    let mut claim = initial_claim(input, code_handles(&input.env));
+    if !claim.contains_key("handle") {
+        let handle = draw_handle(field(&claim, "harness"));
+        claim.insert("handle".into(), Value::String(handle));
+    }
+    claim
+}
+
+/// A missing handle waits for the broker connection in code mode.
+pub fn initial_claim(input: &IdentityInput, codes: bool) -> Claim {
     let env = &input.env;
     let resolved = resolve_harness(input.harness.as_deref(), env, &input.fallback_harness);
     let pid = (input.harness_pid)(&resolved);
@@ -801,12 +817,14 @@ pub fn relay_identity(input: &IdentityInput) -> Claim {
         .or_else(|| env.get("SCP_NAME").cloned())
         .or_else(|| launched.as_ref().and_then(|l| l.name.clone()));
     let derived = named.is_none();
-    let handle = named.unwrap_or_else(|| {
-        if harness == "claude-cowork" {
-            cowork_handle(env)
-        } else {
-            derive_handle(&harness, &cwd)
-        }
+    let handle = named.or_else(|| {
+        (!codes).then(|| {
+            if harness == "claude-cowork" {
+                cowork_handle(env)
+            } else {
+                derive_handle(&harness, &cwd)
+            }
+        })
     });
     let grant = truthy(env, "SCP_GRANT")
         .map(String::from)
@@ -894,7 +912,9 @@ pub fn relay_identity(input: &IdentityInput) -> Claim {
 
     let mut claim = Map::new();
     let text = |s: &str| Value::String(s.into());
-    claim.insert("handle".into(), text(&handle));
+    if let Some(handle) = handle {
+        claim.insert("handle".into(), Value::String(handle));
+    }
     claim.insert("harness".into(), text(&harness));
     claim.insert("cwd".into(), text(&cwd));
     let session = match (&harness_session, threaded) {
@@ -943,7 +963,118 @@ pub fn relay_identity(input: &IdentityInput) -> Claim {
     claim
 }
 
-/// a handle from the harness and cwd default rather than a name given: `derived: true`, else no key
+/// A failed observation must never stand in for an empty one.
+pub enum Observation {
+    Found(String),
+    None,
+    Unanswered(CallError),
+}
+
+impl Observation {
+    pub fn apply(self, claim: &mut Claim) -> Result<(), CallError> {
+        let handle = match self {
+            Self::Found(handle) => handle,
+            Self::None => draw_handle(field(claim, "harness")),
+            Self::Unanswered(error) => return Err(error),
+        };
+        claim.insert("handle".into(), Value::String(handle));
+        Ok(())
+    }
+}
+
+pub fn observe_fields(claim: &Claim) -> Result<Map<String, Value>, CallError> {
+    let process = field(claim, "process");
+    if process.is_empty() {
+        return Err(CallError::Io("the claim has no process to observe".into()));
+    }
+    let mut fields = Map::new();
+    fields.insert("observe".into(), Value::Bool(true));
+    fields.insert("self".into(), Value::Array(vec![Value::from(process)]));
+    let session = field(claim, "harness_session");
+    if !session.is_empty() {
+        fields.insert("harness_session".into(), Value::from(session));
+    }
+    Ok(fields)
+}
+
+pub fn observation(claim: &Claim, reply: Result<Value, CallError>) -> Observation {
+    let hello = match reply {
+        Ok(hello) => hello,
+        Err(CallError::Relay { code, message, .. })
+            if code == "method_not_found" && message == "no method hello" =>
+        {
+            return Observation::None;
+        }
+        Err(error) => return Observation::Unanswered(error),
+    };
+    let invalid = || Observation::Unanswered(CallError::Io("invalid observation reply".into()));
+    if !hello["capabilities"].is_array() {
+        return invalid();
+    }
+    let endpoint = match hello.get("endpoint") {
+        Some(Value::Null) => return Observation::None,
+        Some(endpoint) => endpoint,
+        None => return invalid(),
+    };
+    let harness = match endpoint.get("harness") {
+        Some(Value::Null) => None,
+        Some(Value::String(name)) if valid_harness(name) => Some(name.as_str()),
+        _ => return invalid(),
+    };
+    let Some((_, handle)) = endpoint["address"]
+        .as_str()
+        .and_then(|address| address.rsplit_once('/'))
+        .filter(|(prefix, handle)| !prefix.is_empty() && valid_handle(handle))
+    else {
+        return invalid();
+    };
+    if harness_fits(harness, field(claim, "harness")) {
+        Observation::Found(handle.into())
+    } else {
+        Observation::None
+    }
+}
+
+pub fn code_observer(dir: &str) -> Connect {
+    let dir = std::path::PathBuf::from(dir);
+    Rc::new(move || {
+        let dir = dir.clone();
+        Box::pin(async move { connect_within(&dir, None, 0).await })
+    })
+}
+
+async fn lookup(claim: &Claim, connect: &Connect) -> Observation {
+    let budget = Duration::from_millis(CONNECT_BUDGET_MS);
+    let request = async {
+        let fields = observe_fields(claim)?;
+        let client = connect().await?;
+        client.hello(fields).await
+    };
+    match tokio::time::timeout(budget, request).await {
+        Ok(reply) => observation(claim, reply),
+        Err(_) => Observation::Unanswered(CallError::Io("the relay observation timed out".into())),
+    }
+}
+
+pub async fn resolve_code_claim(
+    claim: &mut Claim,
+    connect: &Connect,
+    name: Option<&str>,
+) -> Result<(), CallError> {
+    if claim.contains_key("handle") || claim.get("derived") != Some(&Value::Bool(true)) {
+        return Ok(());
+    }
+    let answer = if let Some(name) = name {
+        Observation::Found(name.into())
+    } else if claim.contains_key("grant") || claim.contains_key("ticket") {
+        Observation::None
+    } else {
+        lookup(claim, connect).await
+    };
+    answer.apply(claim)
+}
+
+/// a generated handle: `derived: true`, else no key
 fn mark_derived(claim: &mut Claim, derived: bool) {
     if derived {
         claim.insert("derived".into(), Value::Bool(true));
@@ -1300,6 +1431,108 @@ mod tests {
             Some(ticket)
         );
         assert_eq!(wake_ticket(&env(&[("SCP_WAKE_TICKET", "kwt_x")])), None);
+    }
+
+    #[test]
+    fn only_a_definite_observation_can_supply_a_handle() {
+        use serde_json::json;
+        let claim = initial_claim(&input(env(&[("CLAUDECODE", "1")]), "/fern"), true);
+        assert!(!claim.contains_key("handle"));
+        assert_eq!(claim["derived"], true);
+        for reply in [
+            Ok(json!(null)),
+            Ok(json!({"endpoint":null})),
+            Ok(json!({"capabilities":[]})),
+            Ok(json!({"capabilities":[],"endpoint":{"address":"local/kept"}})),
+            Ok(json!({"capabilities":[],"endpoint":{"address":"local/kept","harness":"bad name"}})),
+            Ok(json!({"capabilities":[],"endpoint":{"address":"kept","harness":"mcp"}})),
+            Ok(json!({"capabilities":[],"endpoint":{"address":"local/me","harness":"mcp"}})),
+            Err(CallError::relay("unauthorized", "no method hello")),
+            Err(CallError::relay("method_not_found", "other")),
+            Err(CallError::Io("closed".into())),
+        ] {
+            let mut pending = claim.clone();
+            assert!(observation(&claim, reply).apply(&mut pending).is_err());
+            assert_eq!(pending, claim);
+        }
+        for reply in [
+            Ok(json!({"capabilities":[],"endpoint":null})),
+            Err(CallError::relay("method_not_found", "no method hello")),
+            Ok(json!({"capabilities":[],"endpoint":{"address":"local/kept","harness":"grok"}})),
+        ] {
+            let mut pending = claim.clone();
+            observation(&claim, reply).apply(&mut pending).unwrap();
+            assert!(crate::agent_code::code_label(field(&pending, "handle")).is_some());
+        }
+    }
+
+    #[test]
+    fn different_codex_hosts_are_distinct_harnesses() {
+        let mut i = input(Env::new(), "/fern");
+        i.harness = Some("codex".into());
+        let claim = initial_claim(&i, true);
+        for harness in ["codex-desktop", "t3code"] {
+            let reply = serde_json::json!({
+                "capabilities":[], "endpoint":{"harness":harness,"address":"local/kept"}
+            });
+            assert!(matches!(observation(&claim, Ok(reply)), Observation::None));
+        }
+    }
+
+    #[test]
+    fn code_identity_keeps_given_names_and_defers_every_derived_handle() {
+        let root = std::env::temp_dir().join(format!("scp-codes-{}", std::process::id()));
+        fs::create_dir_all(root.join("scp")).unwrap();
+        fs::create_dir_all(root.join("launch")).unwrap();
+        fs::write(root.join("scp/config.json"), r#"{"handles":"code"}"#).unwrap();
+        let dir = root.to_str().unwrap();
+        let mut i = input(env(&[("XDG_CONFIG_HOME", dir), ("SCP_DIR", dir)]), "/fern");
+        for harness in ["claude-cowork", "agy", "grok", "kimi", "t3code"] {
+            i.harness = Some(harness.into());
+            assert!(!initial_claim(&i, true).contains_key("handle"));
+            let immediate = relay_identity(&i);
+            assert!(crate::agent_code::code_label(field(&immediate, "handle")).is_some());
+            i.as_ = Some("picked".into());
+            assert_eq!(initial_claim(&i, true)["handle"], "picked");
+            i.as_ = None;
+        }
+        i.harness = Some("muse".into());
+        let process = initial_claim(&i, true)["process"].clone();
+        fs::write(
+            root.join("launch/muse-4242.json"),
+            serde_json::json!({"process":process,"name":"launched"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(initial_claim(&i, true)["handle"], "launched");
+        i.env.insert("SCP_NAME".into(), "named".into());
+        assert_eq!(initial_claim(&i, true)["handle"], "named");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deferred_codex_claim_observes_the_tools_thread() {
+        use crate::ps::PsEntry;
+        let mut i = input(Env::new(), "/fern");
+        i.harness = Some("codex".into());
+        i.ps_table = Some(Rc::new(|| {
+            let entry = PsEntry {
+                ppid: 1,
+                start: "fixture".into(),
+                args: "codex app-server".into(),
+            };
+            Some(Rc::new(PsCommTable::from([(4242, entry)])))
+        }));
+        let claim = initial_claim(&i, true);
+        let threads = crate::shim::thread_claims(&i, &claim, true).unwrap();
+        let id = "0199a1b2-c3d4-7e8f-9a0b-1c2d3e4f5a6b";
+        let mut meta = Map::new();
+        meta.insert("threadId".into(), Value::from(id));
+        let thread = threads(&meta).unwrap();
+        assert!(!thread.contains_key("handle"));
+        assert_eq!(thread["session"], format!("codex:{id}"));
+        let fields = observe_fields(&thread).unwrap();
+        assert_eq!(fields["harness_session"], id);
+        assert_eq!(fields["self"][0], claim["process"]);
     }
 
     #[test]

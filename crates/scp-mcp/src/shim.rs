@@ -1,8 +1,8 @@
 //! `swarm mcp`: the stdio MCP shim for this harness session.
 
 use crate::identity::{
-    Binding, IdentityInput, ShimBinding, cowork_live, field, relay_dir, relay_identity, safe_cwd,
-    wake_ticket, write_shim_binding,
+    Binding, IdentityInput, ShimBinding, code_observer, cowork_live, field, initial_claim, relay_dir,
+    relay_identity, safe_cwd, wake_ticket, write_shim_binding,
 };
 use crate::ps::{
     Env, PsCommTable, SHELL_PS_TIMEOUT_MS, Table, app_server, harness_at, harness_pid, js_integer,
@@ -340,7 +340,7 @@ const NAMED: [&str; 6] = [
 pub type ThreadClaim = Rc<dyn Fn(&Map<String, Value>) -> Option<Claim>>;
 
 /// for a codex shim an app server starts per thread: the claim for the thread a tool call names; None for any other shim
-pub fn thread_claims(input: &IdentityInput, claim: &Claim) -> Option<ThreadClaim> {
+pub fn thread_claims(input: &IdentityInput, claim: &Claim, codes: bool) -> Option<ThreadClaim> {
     let harness = field(claim, "harness");
     if input.as_.is_some()
         || (harness != "codex" && harness != "codex-desktop")
@@ -370,7 +370,11 @@ pub fn thread_claims(input: &IdentityInput, claim: &Claim) -> Option<ThreadClaim
         let found = claims.borrow().get(&id).cloned().unwrap_or_else(|| {
             let mut threaded = input.clone();
             threaded.harness_session = Some(id.clone());
-            relay_identity(&threaded)
+            let mut claim = initial_claim(&threaded, codes);
+            if codes && let Some(ticket) = wake_ticket(&threaded.env) {
+                claim.insert("ticket".into(), Value::String(ticket));
+            }
+            claim
         });
         claims.borrow_mut().insert(id, found.clone());
         Some(found)
@@ -757,21 +761,22 @@ async fn serve(values: Values, env: Env) -> i32 {
     }
     let parentage = Parentage::of(&env);
     let input = identity_input(&values, &env, parentage);
-    let mut claim = relay_identity(&input);
+    let codes = crate::membership::code_handles(&env);
+    let mut claim = initial_claim(&input, codes);
     crate::identity::attach_process_key(&mut claim, &env);
     if let Some(ticket) = wake_ticket(&env) {
         claim.insert("ticket".into(), Value::String(ticket));
     }
     let handle = field(&claim, "handle").to_string();
-    if !valid_handle(&handle) {
+    if claim.contains_key("handle") && !valid_handle(&handle) {
         return usage(&format!(
             "{} is not a valid agent handle (me, user and relay are reserved)",
             serde_json::to_string(&handle).unwrap_or_default()
         ));
     }
     let dir = relay_dir(&env);
-    let thread_claim = thread_claims(&input, &claim);
-    let binding = Rc::new(RefCell::new(if thread_claim.is_some() {
+    let thread_claim = thread_claims(&input, &claim, codes);
+    let binding = Rc::new(RefCell::new(if codes || thread_claim.is_some() {
         Binding::default()
     } else {
         write_shim_binding(&shim_binding(&claim), &env)
@@ -830,12 +835,13 @@ async fn serve(values: Values, env: Env) -> i32 {
             let start = start.clone();
             Box::pin(async move { crate::client::connect_broker(&dir, Some(start)).await })
         }),
+        observer: codes.then(|| code_observer(&dir)),
         claim: claim.clone(),
         membership: Some(Rc::new(move |session: &str| -> Membership {
             crate::membership::membership(&member_env, session, None)
         })),
         defer_claim: thread_claim.is_some(),
-        bound: thread_claim.is_some().then_some(bound),
+        bound: (codes || thread_claim.is_some()).then_some(bound),
         thread_claim,
         env: env.clone(),
         channels: values.channels,

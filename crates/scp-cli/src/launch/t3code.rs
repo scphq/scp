@@ -866,9 +866,10 @@ async fn serve(
         .await
         .map_err(|error| Fail::Call(CallError::Io(error)))?;
     let pid = i64::from(std::process::id());
-    let claim = launcher_claim("t3code", cwd, &launch.env, pid);
+    let codes = scp_mcp::membership::code_handles(&launch.env);
+    let claim = launcher_claim("t3code", cwd, &launch.env, pid, codes);
     let handle = field(&claim, "handle").to_owned();
-    if !valid_handle(&handle) {
+    if claim.contains_key("handle") && !valid_handle(&handle) {
         return Err(usage(format!(
             "{} is not a valid agent handle",
             js_string(&handle)
@@ -881,6 +882,7 @@ async fn serve(
     let channel = Rc::new(Channel::start(
         ChannelSetup {
             connect: broker_connect(&broker, router_env),
+            observer: codes.then(|| scp_mcp::identity::code_observer(&broker)),
             claim,
             wake: "t3code",
             env: launch.env.clone(),

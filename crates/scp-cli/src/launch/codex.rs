@@ -977,7 +977,8 @@ async fn serve(run: &Rc<Run>, session: &Session<'_>) -> Done {
         .as_ref()
         .map_or(0, |child| i64::from(child.pid()));
     let pid = app_server_pid(pid);
-    let claim = launcher_claim("codex", cwd, &launch.env, pid);
+    let codes = scp_mcp::membership::code_handles(&launch.env);
+    let claim = launcher_claim("codex", cwd, &launch.env, pid, codes);
     let broker = relay_dir(&launch.env);
     let connect = broker_connect(&broker, router_env);
     let ended = Rc::new(Cell::new(false));
@@ -995,6 +996,7 @@ async fn serve(run: &Rc<Run>, session: &Session<'_>) -> Done {
     let pushing = waker.clone();
     let opened_channel = Rc::new(Channel::start(
         ChannelSetup {
+            observer: None,
             connect: bind,
             claim: claim.clone(),
             wake: "codex-app-server",
@@ -1016,8 +1018,8 @@ async fn serve(run: &Rc<Run>, session: &Session<'_>) -> Done {
     if launch.headless {
         let handle = launch.name.as_deref().unwrap_or(field(&claim, "handle"));
         let thread = thread_id.as_deref().unwrap_or("undefined");
-        run.output.err(&format!(
-            "{CLI_NAME} codex: {handle} waiting for messages (thread {thread})"
+        run.output.err(&super::channel::waiting_line(
+            "codex", thread, handle, codes, None,
         ));
     } else {
         start_tui(run, launch, path, bin);

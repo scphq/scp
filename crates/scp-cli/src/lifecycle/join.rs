@@ -8,10 +8,10 @@ use crate::term::out;
 use crate::{Call, Done, Fail, route, usage};
 use scp_core::protocol::CLI_NAME;
 use scp_mcp::Claim;
-use scp_mcp::client::relay_dir;
+use scp_mcp::client::{CallError, Client, Connect, relay_dir};
 use scp_mcp::identity::{
-    CODEX_THREAD_KEY, IdentityInput, codex_shell, hello_with_process_key, hook_format, joins_only,
-    relay_identity, safe_cwd, session_key,
+    CODEX_THREAD_KEY, IdentityInput, code_observer, codex_shell, hello_with_process_key, hook_format,
+    initial_claim, joins_only, resolve_code_claim, safe_cwd, session_key,
 };
 use scp_mcp::membership::read_session_marker;
 use scp_mcp::ps::{Env, SHELL_PS_TIMEOUT_MS, Table, harness_at, read_ps_table};
@@ -57,7 +57,13 @@ struct Session {
     table: Table,
 }
 
-fn identify(session: &Session, known: Option<String>, call: &Call, cwd: &str) -> Claim {
+fn identify(
+    session: &Session,
+    known: Option<String>,
+    call: &Call,
+    cwd: &str,
+    codes: bool,
+) -> Claim {
     let mut env: Env = call.env.clone();
     env.remove("SCP_HARNESS_ORIGIN");
     let at = session
@@ -69,7 +75,7 @@ fn identify(session: &Session, known: Option<String>, call: &Call, cwd: &str) ->
     let (pid, start) = (session.pid, session.start.clone());
     let (table, infer_table) = (session.table.clone(), session.table.clone());
     let infer_env = env.clone();
-    relay_identity(&IdentityInput {
+    let input = IdentityInput {
         state_dir: None,
         as_: known.filter(|k| !k.is_empty()),
         harness: call.parsed.text("harness").map(str::to_owned),
@@ -85,7 +91,25 @@ fn identify(session: &Session, known: Option<String>, call: &Call, cwd: &str) ->
         harness_session: None,
         t3_hosted: None,
         ps_table: Some(Rc::new(move || table.clone())),
-    })
+    };
+    initial_claim(&input, codes)
+}
+
+async fn join_hello(
+    client: &Client,
+    mut claim: Claim,
+    joining: Map<String, Value>,
+    observer: Option<Connect>,
+) -> Result<Vec<u8>, CallError> {
+    if let Some(observer) = observer {
+        let name = joining.get("handle").and_then(Value::as_str);
+        resolve_code_claim(&mut claim, &observer, name).await?;
+    }
+    let mut hello = Map::new();
+    hello.insert("transient".into(), Value::Bool(true));
+    hello.insert("claim".into(), Value::Object(claim));
+    hello.insert("join".into(), Value::Object(joining));
+    hello_with_process_key(hello, |fields| client.hello_line(fields)).await
 }
 
 pub fn join(call: &Call) -> Done {
@@ -125,11 +149,13 @@ pub fn join(call: &Call) -> Done {
         table,
     };
     let cwd = safe_cwd();
+    let codes = scp_mcp::membership::code_handles(call.env);
     let keyed = identify(
         &session,
         marked(&session_key(call.env, &session.key)),
         call,
         &cwd,
+        codes,
     );
     let keyed_session = keyed
         .get("session")
@@ -137,7 +163,7 @@ pub fn join(call: &Call) -> Done {
         .unwrap_or_default()
         .to_owned();
     let mut claim = if keyed_session.starts_with(CODEX_THREAD_KEY) {
-        identify(&session, marked(&keyed_session), call, &cwd)
+        identify(&session, marked(&keyed_session), call, &cwd, codes)
     } else {
         keyed
     };
@@ -161,10 +187,6 @@ pub fn join(call: &Call) -> Done {
     if let Some(under) = under.filter(|u| !u.is_empty()) {
         joining.insert("under".into(), Value::from(under));
     }
-    let mut hello = Map::new();
-    hello.insert("transient".into(), Value::Bool(true));
-    hello.insert("claim".into(), Value::Object(claim));
-    hello.insert("join".into(), Value::Object(joining));
     if let Ok(exe) = std::env::current_exe() {
         scp_mcp::spawn::set_native_daemon(exe);
     }
@@ -172,7 +194,8 @@ pub fn join(call: &Call) -> Done {
     let local = tokio::task::LocalSet::new();
     let view = local.block_on(&runtime, async {
         let client = connect_shell(&dir, call.env, &tool, codex).await?;
-        let reply = hello_with_process_key(hello, |fields| client.hello_line(fields)).await;
+        let observer = codes.then(|| code_observer(&dir));
+        let reply = join_hello(&client, claim, joining, observer).await;
         client.close();
         let result = result_of(&reply?)?;
         Ok::<Json, Fail>(result.get("endpoint").cloned().unwrap_or(Json::Null))
@@ -200,6 +223,119 @@ pub fn join(call: &Call) -> Done {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    fn pending() -> Claim {
+        json!({"process":"pid:42:start","derived":true,"harness":"claude-code"})
+            .as_object()
+            .unwrap()
+            .clone()
+    }
+
+    fn once(client: Client) -> Connect {
+        let client = RefCell::new(Some(client));
+        Rc::new(move || {
+            let client = client.borrow_mut().take().unwrap();
+            Box::pin(async move { Ok(client) })
+        })
+    }
+
+    #[tokio::test]
+    async fn an_explicit_join_name_bypasses_the_observer() {
+        let (client, mut requests, feed) = Client::framed();
+        let observer: Connect = Rc::new(|| panic!("unexpected observation"));
+        let mut joining = Map::new();
+        joining.insert("handle".into(), json!("picked"));
+        let (result, ()) = tokio::join!(
+            join_hello(&client, pending(), joining, Some(observer)),
+            async {
+                let line = requests.recv().await.unwrap();
+                let frame: Value = serde_json::from_slice(&line).unwrap();
+                assert_eq!(frame["params"]["claim"]["handle"], "picked");
+                assert_eq!(frame["params"]["join"]["handle"], "picked");
+                feed.message(json!({"id":frame["id"],"result":{}}).to_string().as_bytes());
+            }
+        );
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn joining_retries_a_failed_observation_without_sending_a_claim() {
+        for failure in ["refused", "closed", "malformed", "timeout"] {
+            let (client, mut requests, _feed) = Client::framed();
+            let (observer, mut observations, feed) = Client::framed();
+            let began = tokio::time::Instant::now();
+            let (result, ()) = tokio::join!(
+                join_hello(&client, pending(), Map::new(), Some(once(observer))),
+                async {
+                    let line = observations.recv().await.unwrap();
+                    let frame: Value = serde_json::from_slice(&line).unwrap();
+                    let id = &frame["id"];
+                    match failure {
+                        "closed" => feed.fail("closed"),
+                        "refused" => feed.message(json!({
+                            "id":id, "error":{"message":"refused","data":{"code":"unauthorized"}}
+                        }).to_string().as_bytes()),
+                        "malformed" => feed.message(json!({"id":id,"result":{}}).to_string().as_bytes()),
+                        _ => {}
+                    }
+                }
+            );
+            assert!(result.is_err());
+            if failure == "timeout" {
+                assert!(began.elapsed() >= Duration::from_millis(scp_mcp::client::CONNECT_BUDGET_MS));
+            }
+            assert!(requests.try_recv().is_err());
+        }
+        let refused: Connect = Rc::new(|| Box::pin(async { Err(CallError::Io("refused".into())) }));
+        let (client, mut requests, _) = Client::framed();
+        assert!(join_hello(&client, pending(), Map::new(), Some(refused)).await.is_err());
+        assert!(requests.try_recv().is_err());
+        assert_eq!(observed_join(json!("claude-code"), 300).await, "kept");
+    }
+
+    async fn observed_join(harness: Value, delay: u64) -> String {
+        let (client, mut requests, feed) = Client::framed();
+        let (observer, mut observations, observed) = Client::framed();
+        let (result, handle) = tokio::join!(
+            join_hello(&client, pending(), Map::new(), Some(once(observer))),
+            async {
+                let line = observations.recv().await.unwrap();
+                let frame: Value = serde_json::from_slice(&line).unwrap();
+                assert_eq!(frame["params"]["self"], json!(["pid:42:start"]));
+                assert_eq!(frame["params"]["observe"], true);
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                assert!(requests.try_recv().is_err());
+                observed.message(json!({
+                    "id":frame["id"],
+                    "result":{"capabilities":[],"endpoint":{"harness":harness,"address":"local/kept"}}
+                }).to_string().as_bytes());
+                let line = requests.recv().await.unwrap();
+                let frame: Value = serde_json::from_slice(&line).unwrap();
+                assert_eq!(frame["params"]["transient"], true);
+                assert_eq!(frame["params"]["join"], json!({}));
+                let handle = frame["params"]["claim"]["handle"].as_str().unwrap();
+                feed.message(json!({"id":frame["id"],"result":{}}).to_string().as_bytes());
+                handle.to_owned()
+            }
+        );
+        result.unwrap();
+        handle
+    }
+
+    #[tokio::test]
+    async fn joining_keeps_compatible_rows_and_draws_for_other_harnesses() {
+        for held in ["claude-code", "mcp", "cli", "hook", "shell"] {
+            assert_eq!(observed_join(json!(held), 0).await, "kept");
+        }
+        assert_eq!(observed_join(Value::Null, 0).await, "kept");
+        let drawn = observed_join(json!("muse"), 0).await;
+        assert!(drawn.starts_with("claude-"));
+        assert!(scp_mcp::agent_code::code_label(&drawn).is_some());
+    }
 
     #[test]
     fn the_tool_names_the_handle_and_parent_given() {

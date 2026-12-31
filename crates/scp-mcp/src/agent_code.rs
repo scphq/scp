@@ -1,4 +1,4 @@
-//! The label of an agent that has a generated code for a handle and no title.
+//! Generated handles and their labels for untitled agents.
 
 use crate::tools::quote;
 use serde_json::Value;
@@ -30,6 +30,25 @@ fn is_code(code: &str) -> bool {
         && code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         && code.bytes().any(|b| b.is_ascii_digit())
         && code.bytes().any(|b| b.is_ascii_lowercase())
+}
+
+/// 24 random bits, rejecting codes that look like words or numbers.
+pub fn draw_code() -> String {
+    loop {
+        let code = hex::encode(rand::random::<[u8; 3]>());
+        if is_code(&code) {
+            return code;
+        }
+    }
+}
+
+pub fn draw_handle(harness: &str) -> String {
+    let short = match harness {
+        "claude-cowork" => "cowork",
+        _ => crate::identity::short_name(harness),
+    };
+    let prefix = crate::identity::handle_prefix(short, 56);
+    format!("{prefix}-{}", draw_code())
 }
 
 /// the `<n>` of the `-<n>` a broker adds to a taken handle, 2 to 999
@@ -80,6 +99,28 @@ pub fn own_title(e: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn draws_valid_handles_with_a_mixed_hex_code() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../packages/core/src/testing/fixtures/draw-handle.json"
+        ))
+        .unwrap();
+        for case in cases {
+            let mut handles = std::collections::HashSet::new();
+            for _ in 0..16 {
+                let handle = draw_handle(case["harness"].as_str().unwrap());
+                assert!(scp_core::address::valid_handle(&handle));
+                let (prefix, code) = handle.rsplit_once('-').unwrap();
+                assert_eq!(case["prefix"], prefix);
+                assert!(is_code(code));
+                handles.insert(handle);
+            }
+            assert!(handles.len() > 1);
+        }
+        assert!(!is_code("facade"));
+        assert!(!is_code("123456"));
+    }
 
     #[test]
     fn a_handle_of_a_known_harness_and_a_code_has_a_label() {
