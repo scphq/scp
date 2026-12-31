@@ -21,6 +21,17 @@ brokerSuite("broker human address", (start) => {
     expect(await human.request("inbox")).toMatchObject({ messages: [{ id: sent.id, to: "local/", body: { text: "human mail" } }] });
   });
 
+  // Both brokers copy the address as the sender wrote it into the envelope's to (SPEC 6.3 and 7.2).
+  test.todo("an envelope's to is the recipient's rendered address, not the me/ or bare form the sender wrote", async () => {
+    const broker = await start();
+    const human = await broker.human();
+    const sender = await broker.agent("sender");
+    const sent = await sender.request<{ id: string }>("send", { to: "me/", body: "alias mail" });
+    expect(await human.request("inbox")).toMatchObject({ messages: [{ id: sent.id, to: "local/" }] });
+    const back = await human.request<{ id: string }>("send", { to: "sender", body: "bare handle" });
+    expect(await sender.request("inbox")).toMatchObject({ messages: [{ id: back.id, to: "local/sender" }] });
+  });
+
   test("humans without a terminal and observers keep the local human's view after machines are released", async () => {
     const hub = startFakeHubServer({ tokens: { t: { tokenId: "tok", user: "team" } } });
     try {
