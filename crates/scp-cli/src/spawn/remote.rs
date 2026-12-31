@@ -619,7 +619,7 @@ mod tests {
             )
             .unwrap();
             let mut values = Parsed::default();
-            for harness in ["claude", "kimi"] {
+            for harness in ["claude", "codex", "kimi"] {
                 let argv = ["env".into(), "A=1".into(), format!("/bin/{harness}")];
                 let local = spawn_defaults(&values, &argv, || name_suffix(&env));
                 let remote = spawn_name(&values, &argv, &env).unwrap();

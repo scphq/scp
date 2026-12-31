@@ -351,7 +351,7 @@ export async function resumeCommand(
   const channel = runRelayMcp({
     connect: () => connectBroker(broker, () => startDaemon(broker)),
     claim,
-    ...(codes ? { lookupClaim: codeLookup(broker) } : {}),
+    ...(codes ? { lookupClaim: codeLookup(broker, runEnv) } : {}),
     channels: true,
     wake: `${harness}-resume`,
     input,

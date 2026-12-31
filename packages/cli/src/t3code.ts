@@ -459,7 +459,7 @@ export async function t3codeCommand(
     channel = runRelayMcp({
       connect: () => connectBroker(broker, () => startDaemon(broker)),
       claim,
-      ...(codes ? { lookupClaim: codeLookup(broker) } : {}),
+      ...(codes ? { lookupClaim: codeLookup(broker, launch.env) } : {}),
       channels: true,
       wake: "t3code",
       input,

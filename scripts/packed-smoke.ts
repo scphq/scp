@@ -163,6 +163,9 @@ function checkHandles(project: string, ci: boolean) {
   };
   const swarm = (...args: string[]) => execute(cwd, env, join(bin, "swarm"), args);
   swarm("setup", "--write");
+  swarm("hooks", "install", "--harness", "claude", "--scope", "user", "--write");
+  const hooks = JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8")).hooks;
+  if (!hooks.SessionStart[0].hooks[0].command.includes(" hook claude")) throw new Error("no installed SessionStart hook");
   const file = join(home, ".config", "scp", "config.json");
   const handles = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).handles : undefined;
   if (handles !== (ci ? undefined : "code")) throw new Error(`unexpected handles setting: ${handles}`);

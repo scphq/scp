@@ -5,6 +5,7 @@ import { safeCwd } from "./cwd"
 import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path"
 import { connectWithin } from "./common"
+import { claudeHooksInstalled } from "./hook-settings"
 import { codeHandles } from "./relay"
 import type { Claim } from "@scp-dev/core"
 import { CONNECT_BUDGET_MS, connectBroker, privateDir, readOwnedFile, relayDir, type RelayClient, shortHostname } from "@scp-dev/broker"
@@ -832,7 +833,8 @@ function sessionSource(harness: string) {
 }
 
 export function drawsCode(harness: string): boolean {
-  return sessionSource(normalizeHarness(harness, "mcp")) !== undefined
+  const name = normalizeHarness(harness, "mcp")
+  return name === "claude-code" || name === "claude-desktop"
 }
 
 type InitialClaim = Claim & { harness: string; session: string; process: string; cwd: string }
@@ -860,7 +862,7 @@ export function initialIdentity(input: IdentityInput & { codes: boolean }): { cl
   const own = processKey(pid, input.startOf)
   const launched = harness === "muse" && !input.env.SCP_NAME && !input.env.SCP_GRANT ? readMuseLaunch(own, input.env, input.stateDir) : undefined
   const given = input.as ?? input.env.SCP_NAME ?? launched?.name
-  const codes = input.codes && drawsCode(provider)
+  const codes = input.codes && drawsCode(harness === T3CODE ? detected : harness)
   const handle = given ?? (codes ? undefined : harness === "claude-cowork" ? coworkHandle(input.env) : deriveHandle(harness, cwd))
   const grant = input.env.SCP_GRANT || launched?.grant
   const under = input.env.SCP_UNDER || launched?.under
@@ -907,7 +909,11 @@ export function initialIdentity(input: IdentityInput & { codes: boolean }): { cl
 /** An immediate claim, without a broker connection to check for a previous handle. */
 export function relayIdentity(input: IdentityInput) {
   const claim = initialClaim({ ...input, codes: codeHandles(input.env) })
-  return { ...claim, handle: claim.handle ?? drawHandle(claim.harness) }
+  return { ...claim, handle: claim.handle ?? clientHandle(claim.harness, claim.cwd, input.env) }
+}
+
+function clientHandle(harness: string, cwd: string, env: Env): string {
+  return claudeHooksInstalled(env, gitToplevel(cwd) ?? cwd) ? drawHandle(harness) : deriveHandle(harness, cwd)
 }
 
 type Observation = { kind: "found"; handle: string } | { kind: "none" } | { kind: "unanswered"; error: unknown }
@@ -937,22 +943,16 @@ export async function lookupClaim(claim: Claim, connect: () => Promise<RelayClie
   }
 }
 
-export async function resolveCodeClaim<T extends Claim>(
-  claim: T,
-  connect: (() => Promise<RelayClient>) | undefined,
-  budget: number,
-  ticketRefused = false,
-): Promise<T> {
+export async function resolveCodeClaim<T extends Claim>(claim: T, connect: (() => Promise<RelayClient>) | undefined, budget: number, env?: Env): Promise<T> {
   if (claim.handle !== undefined || !claim.derived || !claim.harness) return claim
-  if (connect && !claim.ticket && (!claim.grant || ticketRefused)) {
+  if (connect) {
     const answer = await lookupClaim(claim, connect, budget)
     if (answer.kind === "unanswered") throw answer.error
     if (answer.kind === "found") return { ...claim, handle: answer.handle }
   }
-  return { ...claim, handle: drawHandle(claim.harness) }
+  return { ...claim, handle: env ? clientHandle(claim.harness, claim.cwd ?? safeCwd(), env) : drawHandle(claim.harness) }
 }
 
-export function codeLookup(dir: string) {
-  return (claim: Claim, ticketRefused = false) =>
-    resolveCodeClaim(claim, () => connectBroker(dir, undefined, CONNECT_BUDGET_MS), CONNECT_BUDGET_MS, ticketRefused)
+export function codeLookup(dir: string, env: Env) {
+  return (claim: Claim) => resolveCodeClaim(claim, () => connectBroker(dir, undefined, CONNECT_BUDGET_MS), CONNECT_BUDGET_MS, env)
 }

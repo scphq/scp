@@ -15,6 +15,9 @@ pub(super) enum Fresh {
     Folder,
 }
 
+// Code mode covers Claude Code sessions with swarm hooks and workers started with swarm spawn.
+// Codex and other harnesses keep folder names because resume by session id is unavailable in some setups.
+// swarm up and swarm setup --write install hooks. Only setup accepts --no-hooks.
 fn fresh_handles(found: &[String], token: bool, ci: Option<&str>) -> Fresh {
     if !found.is_empty() {
         return Fresh::Existing;
@@ -122,11 +125,11 @@ pub(super) fn apply_fresh_handles(env: &Env, fresh: Fresh, out: &dyn Fn(&str)) -
         Fresh::Code => {
             set_setup_config(env, None, Some("code"))?;
             out(&format!(
-                "New sessions get short names like claude-3fa9c2 in Claude Code and Codex. Other harnesses keep folder names. To use folder names for all, run `{CLI_NAME} setup --handles folder --write`."
+                "Claude Code sessions with {CLI_NAME} hooks and workers started with {CLI_NAME} spawn get short names like claude-3fa9c2. Other sessions keep folder names. To use folder names for all, run `{CLI_NAME} setup --handles folder --write`."
             ));
         }
         Fresh::Folder => out(&format!(
-            "To give new Claude Code and Codex sessions short names like claude-3fa9c2, run `{CLI_NAME} setup --handles code --write`. Other harnesses keep folder names."
+            "To give Claude Code sessions with {CLI_NAME} hooks and workers started with {CLI_NAME} spawn short names like claude-3fa9c2, run `{CLI_NAME} setup --handles code --write`. Other sessions keep folder names."
         )),
         Fresh::Existing => {}
     }

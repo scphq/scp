@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { createConnection, createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import settings from "../../../cli/src/testing/fixtures/claude-hooks.json";
 import { CONNECT_BUDGET_MS } from "@scp-dev/broker";
 import { command as runCommand, terminate, waitFor } from "../targets";
 import { harnessKey } from "./hook";
@@ -22,6 +23,9 @@ async function setup(start: Start, mode: Mode, folder: string) {
   const human = await broker.human();
   const cwd = join(target.home, folder);
   mkdirSync(join(cwd, ".git"), { recursive: true });
+  const settingsFile = join(target.home, ".claude/settings.json");
+  mkdirSync(join(target.home, ".claude"), { recursive: true });
+  writeFileSync(settingsFile, JSON.stringify(settings.find((item) => item.name === "user")!.user));
   const native = target.name === "ts-native";
   const command = native ? [target.env.SCP_SWARM_BIN!] : target.name === "ts-node" ? target.command().slice(0, 2) : [process.execPath, "--no-env-file", cli];
   const env = Object.fromEntries(Object.entries(target.env).filter(([k]) => !/^(CLAUDE|CODEX_|OPENCODE|ANTIGRAVITY_|KIMI_|MUSE_|GROK_)/.test(k)));
@@ -32,9 +36,9 @@ async function setup(start: Start, mode: Mode, folder: string) {
     expect(rows).toHaveLength(1);
     return rows[0]!;
   }
-  async function hook(event = "SessionStart", options: { pid?: number; idless?: boolean; dir?: string } = {}) {
+  async function hook(event = "SessionStart", options: { pid?: number; idless?: boolean; dir?: string; harness?: string } = {}) {
     const began = performance.now();
-    const child = Bun.spawn([...command, "hook", "claude", "--no-inject"], {
+    const child = Bun.spawn([...command, "hook", options.harness ?? "claude", "--no-inject"], {
       cwd,
       env: { ...env, SCP_DIR: options.dir ?? target.dir, CLAUDE_PID: String(options.pid ?? process.pid) },
       stdin: new Blob([JSON.stringify({ hook_event_name: event, ...(!options.idless && { session_id: session }) })]),
@@ -63,10 +67,41 @@ async function setup(start: Start, mode: Mode, folder: string) {
       await terminate(old);
     }
   }
-  function mcp(dir = target.dir, idless = false, harness = "claude") {
-    const child = Bun.spawn([...command, "mcp", "--harness", harness], {
+  // The old harness owns both children and exits before this test process resumes the session.
+  function mcp(dir = target.dir, idless = false, harness = "claude", old?: "hook" | "MCP" | "alone") {
+    const args = [...command, "mcp", "--harness", harness];
+    const parent = String.raw`
+      import { spawn, spawnSync } from "node:child_process";
+      import { createInterface } from "node:readline";
+      import { once } from "node:events";
+      const {command:[bin,...args], harness, session, old} = JSON.parse(process.env.FIXTURE);
+      function hook(event) {
+        const result = spawnSync(bin, [...args, "hook", harness, "--no-inject"], {
+          input: JSON.stringify({hook_event_name:event,session_id:session}), encoding:"utf8"
+        });
+        if (result.status || (event === "SessionStart" && !result.stdout.includes("relay_set_title"))) throw Error(result.stderr || "no nudge");
+      }
+      if (old === "hook") hook("SessionStart");
+      const mcp = spawn(bin, [...args,"mcp","--harness",harness], {stdio:["pipe","inherit","inherit"]});
+      const exited = once(mcp, "exit");
+      for await (const line of createInterface({input:process.stdin})) {
+        const {id,method} = JSON.parse(line);
+        if (method === "SessionStart" || method === "SessionEnd") {
+          hook(method);
+          console.log(JSON.stringify({id,result:{}}));
+        } else mcp.stdin.write(line+"\n");
+      }
+      mcp.stdin.end();
+      if ((await exited)[0] !== 0) throw Error("old MCP failed");
+    `;
+    const child = Bun.spawn(old ? [process.execPath, "--no-env-file", "-e", parent] : args, {
       cwd,
-      env: { ...env, SCP_DIR: dir, ...(!idless && { CLAUDE_CODE_SESSION_ID: session }) },
+      env: {
+        ...env,
+        SCP_DIR: dir,
+        ...(!idless && { CLAUDE_CODE_SESSION_ID: session }),
+        ...(old && { FIXTURE: JSON.stringify({ command, harness, session, old }) }),
+      },
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -107,6 +142,11 @@ async function setup(start: Start, mode: Mode, folder: string) {
     }
     return {
       ready,
+      oldHook: (event: "SessionStart" | "SessionEnd") => request(event, {}),
+      async finish() {
+        child.stdin.end();
+        expect(await child.exited, err).toBe(0);
+      },
       stderr: () => err,
       call,
       async address() {
@@ -116,6 +156,26 @@ async function setup(start: Start, mode: Mode, folder: string) {
         return match[1]!;
       },
     };
+  }
+  async function previous(harness: "claude" | "codex", first: "hook" | "MCP" | "alone", idless = harness === "codex") {
+    const relay = await proxy({});
+    const old = mcp(relay.dir, idless, harness, first);
+    const address = await old.address();
+    const row = await one();
+    expect(row.address).toBe(address);
+    expect(relay.claims[0]?.process).toMatch(/^pid:/);
+    expect(relay.claims[0]?.process).not.toBe(harnessKey());
+    expect(relay.observations).toHaveLength(harness === "claude" && mode === "code" ? 1 : 0);
+    if (first === "MCP") await old.oldHook("SessionStart");
+    const { agents } = await human.request<{ agents: { id: string; harness_session: string | null }[] }>("agents");
+    expect(agents.find((agent) => agent.id === row.id)?.harness_session).toBe(first === "alone" ? null : session);
+    expect(await one()).toMatchObject({ id: row.id, address });
+    await human.request("send", { to: address, body: mail });
+    if (first !== "alone") await old.oldHook("SessionEnd");
+    await old.finish();
+    await waitFor(async () => (await one()).presence === "offline", "old MCP offline");
+    expect(await one()).toMatchObject({ id: row.id, address });
+    return row;
   }
   async function manualCodex() {
     writeFileSync(join(target.home, config), JSON.stringify({ handles: mode, join: "manual" }));
@@ -150,6 +210,8 @@ async function setup(start: Start, mode: Mode, folder: string) {
     ended,
     mcp,
     manualCodex,
+    previous,
+    withoutHooks: () => rmSync(settingsFile),
     proxy,
     async close() {
       for (const stop of cleanup.reverse()) await stop();
@@ -297,27 +359,126 @@ brokerSuite("broker handle selection", (start) => {
     );
   }
 
-  check("manual code mode publishes the shim before swarm join and replaces its binding", async (s) => {
+  check("manual Codex publishes the folder binding before swarm join", async (s) => {
     const { shim, binding, joinShell } = await s.manualCodex();
-    expect(binding().handle).toBe("codex");
+    expect(binding().handle).toBe("codex-fern");
     expect(await s.agents()).toEqual([]);
     const joined = await joinShell("worker");
     expect([joined.exit, joined.stderr]).toEqual([0, ""]);
     expect(JSON.parse(joined.stdout).address).toBe("local/worker");
     expect(await shim.address()).toBe("local/worker");
-    expect(binding().handle).toBe("worker");
+    expect(binding().handle).toBe("codex-fern");
     expect(await s.one()).toMatchObject({ address: "local/worker" });
   });
 
-  check("swarm join without a name draws one code and keeps it", async (s) => {
+  check("swarm join without a name keeps the Codex folder", async (s) => {
     const { shim, joinShell } = await s.manualCodex();
     const joined = await joinShell();
     expect([joined.exit, joined.stderr]).toEqual([0, ""]);
     const { address, id } = JSON.parse(joined.stdout);
-    expect(address).toMatch(/^local\/codex-(?=[a-f]*[0-9])(?=[0-9]*[a-f])[a-f0-9]{6}$/);
+    expect(address).toBe("local/codex-fern");
     expect(await shim.address()).toBe(address);
     expect(await s.one()).toMatchObject({ id, address });
   });
+
+  for (const first of ["hook", "MCP", "alone"] as const) {
+    check(`Codex: ${first} first resumes with its folder and mail`, async (s) => {
+      const { id, address } = await s.previous("codex", first);
+      expect(address).toBe("local/codex-fern");
+      if (first === "hook") await s.begin({ harness: "codex" });
+      const relay = await s.proxy({});
+      const shim = s.mcp(relay.dir, true, "codex");
+      expect(await shim.address()).toBe(address);
+      if (first === "MCP") await s.begin({ harness: "codex" });
+      expect(relay.observations).toEqual([]);
+      expect(relay.claims[0]).toMatchObject({ process: harnessKey(), handle: "codex-fern", derived: true });
+      expect(await s.one()).toMatchObject({ id, address });
+      expect(await shim.call("relay_inbox")).toContain(mail);
+    });
+  }
+
+  for (const mode of ["unset", "folder", "code"] as const) {
+    for (const idless of [true, false]) {
+      check(
+        `${mode}: hookless Claude resumes ${idless ? "without" : "with"} an id and unread mail`,
+        async (s) => {
+          s.withoutHooks();
+          const { id, address } = await s.previous("claude", "alone", idless);
+          expect(address).toBe("local/claude-fern");
+          const relay = await s.proxy({});
+          const shim = s.mcp(relay.dir, idless);
+          expect(await shim.address()).toBe(idless ? address : "local/claude-fern-2");
+          expect(relay.observations).toEqual(mode === "code" ? [null] : []);
+          expect(relay.claims[0]).toMatchObject({ handle: "claude-fern", derived: true, process: harnessKey() });
+          if (idless) {
+            expect(await s.one()).toMatchObject({ id, address });
+            expect(await shim.call("relay_inbox")).toContain(mail);
+          } else {
+            expect(await shim.call("relay_inbox")).not.toContain(mail);
+            const owner = await s.broker.agent("claude-fern");
+            expect(owner.id).toBe(id);
+            expect(await owner.request("inbox")).toMatchObject({ messages: [{ body: { text: mail } }] });
+          }
+        },
+        mode,
+      );
+    }
+  }
+
+  for (const first of ["hook", "MCP"] as const) {
+    for (const resume of ["hook", "MCP"]) {
+      check(`unseen hooks: ${first} first then ${resume} first on resume`, async (s) => {
+        s.withoutHooks();
+        const { id, address } = await s.previous("claude", first);
+        expect(address).toMatch(first === "hook" ? code : /^local\/claude-fern$/);
+        if (resume === "hook") await s.begin();
+        const relay = await s.proxy({});
+        const shim = s.mcp(relay.dir);
+        expect(await shim.address()).toBe(address);
+        expect(relay.observations.map((row) => row?.id ?? null)).toEqual([resume === "hook" ? id : null]);
+        if (resume === "MCP") await s.begin();
+        expect(await s.one()).toMatchObject({ id, address });
+        expect(await shim.call("relay_inbox")).toContain(mail);
+      });
+    }
+  }
+
+  check("an idless client keeps an unseen hook's code", async (s) => {
+    s.withoutHooks();
+    await s.begin();
+    const { id, address } = await s.one();
+    expect(address).toMatch(code);
+    const relay = await s.proxy({});
+    expect(await s.mcp(relay.dir, true).address()).toBe(address);
+    expect(relay.observations.map((row) => row?.id)).toEqual([id]);
+    expect(relay.claims.map((c) => c.handle)).toEqual([address.slice(6)]);
+    expect(await s.one()).toMatchObject({ id, address });
+  });
+
+  for (const mode of ["code", "folder"] as const) {
+    check(
+      `${mode}: a spawned Codex worker keeps its name through hook and MCP`,
+      async (s) => {
+        const name = mode === "code" ? "codex-3fa9c2" : "codex-x7k2p";
+        const lead = await s.broker.agent("lead");
+        const { token } = await lead.request<{ token: string }>("grant", { name, scope: "parent" });
+        Object.assign(s.env, { SCP_NAME: name, SCP_GRANT: token });
+        await s.begin({ harness: "codex" });
+        const worker = async () => {
+          const rows = (await s.agents()).filter((row) => row.id !== lead.id);
+          expect(rows).toHaveLength(1);
+          return rows[0]!;
+        };
+        const { id, address } = await worker();
+        expect(address).toBe(`local/${name}`);
+        const relay = await s.proxy({});
+        expect(await s.mcp(relay.dir, true, "codex").address()).toBe(address);
+        expect(relay.observations).toEqual([]);
+        expect(await worker()).toMatchObject({ id, address, parent: lead.address });
+      },
+      mode,
+    );
+  }
 
   for (const mode of ["code", "folder", "unset"] as const) {
     for (const first of ["hook", "MCP"]) {
@@ -419,7 +580,7 @@ brokerSuite("broker handle selection", (start) => {
     });
   }
 
-  check("Codex app-server threads get distinct codes and a resumed thread keeps its own", async (s) => {
+  check("Codex app-server threads request the folder and retain their suffixes", async (s) => {
     const relay = await s.proxy({});
     const threads = [session, "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b", session];
     const bin = join(s.cwd, "codex");
@@ -462,11 +623,10 @@ brokerSuite("broker handle selection", (start) => {
     );
     expect(relay.claims.map((c) => c.session)).toEqual(threads.map((id) => `codex:${id}`));
     expect(new Set(relay.claims.map((c) => c.process)).size).toBe(1);
-    const names = relay.claims.map((c) => `local/${c.handle}`);
+    expect(relay.observations).toEqual([]);
+    expect(relay.claims.map((c) => c.handle)).toEqual(threads.map(() => "codex-fern"));
+    const names = ["local/codex-fern", "local/codex-fern-2", "local/codex-fern"];
     expect(out.trim().split("\n")).toEqual(names.map((name) => `address: ${name}`));
-    expect(names[2]).toBe(names[0]);
-    expect(names[1]).not.toBe(names[0]);
-    for (const address of names) expect(address).toMatch(/^local\/codex-(?=[a-f]*[0-9])(?=[0-9]*[a-f])[a-f0-9]{6}$/);
     expect((await s.agents()).map((a) => a.address).sort()).toEqual(names.slice(0, 2).sort());
   });
 

@@ -42,13 +42,7 @@ pub fn hooks_target(harness: &str, scope: &str, env: &Env, cwd: &str) -> String 
     let project = git_toplevel(cwd).unwrap_or_else(|| cwd.to_owned());
     let user = scope == "user";
     match harness {
-        "claude" if scope == "local" => join(&[&project, ".claude", "settings.local.json"]),
-        "claude" if user => join(&[
-            &var(env, "CLAUDE_CONFIG_DIR")
-                .map_or_else(|| join(&[&home(env), ".claude"]), str::to_owned),
-            "settings.json",
-        ]),
-        "claude" => join(&[&project, ".claude", "settings.json"]),
+        "claude" => scp_mcp::hook_settings::claude_settings(env, &project, scope),
         "codex" if user => join(&[
             &var(env, "CODEX_HOME").map_or_else(|| join(&[&home(env), ".codex"]), str::to_owned),
             "hooks.json",

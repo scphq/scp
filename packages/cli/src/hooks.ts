@@ -63,7 +63,10 @@ import {
 } from "./identity"
 import { safeCwd } from "./cwd"
 import { codeHandles } from "./relay"
+import { ours } from "./hook-settings"
 import { membership } from "./session"
+
+export { hasOurHooks, ours } from "./hook-settings"
 
 export { SUBAGENT }
 
@@ -711,7 +714,7 @@ function hookArgs(args: string[]): string[] {
 function hookClaim(claim: ReturnType<typeof initialClaim>, options: HookOptions) {
   const budgetMs = options.remaining?.() ?? HOOK_DEADLINE_MS
   const connect = () => options.connect(false, { budgetMs, env: options.env })
-  return resolveCodeClaim(claim, claim.harness_session ? undefined : connect, budgetMs).catch(() => undefined)
+  return resolveCodeClaim(claim, claim.harness_session || claim.grant || claim.ticket ? undefined : connect, budgetMs).catch(() => undefined)
 }
 
 /** Posts activity and offers context on one transient connection. Only printed replies are confirmed. */
@@ -1348,24 +1351,9 @@ export function hookEntries(
   }
 }
 
-/** the launcher is the first command word, never an argument or a later shell command */
-const WORD = String.raw`[^\s'";|&<>\x60$\\]*`
-const QUOTED = String.raw`(?:[^']|'\\'')*`
-const wordEnding = (ending: string) => `(?:${WORD}/${ending}|${ending}|'${QUOTED}/${ending}'|'${ending}')`
-const GUARDED = new RegExp(`^\\[ -x (${WORD}|'${QUOTED}') \\] && exec \\1 `)
-const OURS = new RegExp(
-  `^(?:${wordEnding("scp-hook")}\\s+)?(?:${wordEnding(CLI_NAME)}\\s+hook(?:\\s|$)|${wordEnding("node")}\\s+(?:${WORD}/(?:@scp-dev|packages)/cli/dist/cli\\.js|'${QUOTED}/(?:@scp-dev|packages)/cli/dist/cli\\.js')\\s+hook\\s+[a-z][a-z0-9-]*(?:\\s|$))`,
-)
-
 /** `word` as one POSIX shell word */
 export function shellQuote(word: string): string {
   return /^[A-Za-z0-9._/=@:+-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
-}
-export const ours = (handler: unknown, prefixes: readonly string[]) => {
-  if (typeof handler !== "object" || handler === null) return false
-  const full = String((handler as Json).command ?? "")
-  const command = full.replace(GUARDED, "")
-  return OURS.test(command) || prefixes.some((prefix) => command.startsWith(`${prefix} hook `))
 }
 
 export function readSettingsText(file: string): string {
@@ -1381,23 +1369,6 @@ export function checkSurrogates(text: string) {
   // Skip escaped backslashes and complete pairs, including in keys shadowed by later keys.
   for (const [unit] of text.matchAll(/\\\\|\\ud[89ab][\da-f]{2}\\ud[c-f][\da-f]{2}|\\ud[89a-f][\da-f]{2}/gi))
     if (unit.length === 6) throw new Error("it has a lone surrogate escape, which rewriting it here would change")
-}
-
-/** whether a Claude Code or Codex settings file already runs our hooks; false when it is missing or unreadable */
-export function hasOurHooks(file: string, prefixes: readonly string[] = []): boolean {
-  try {
-    const hooks = (JSON.parse(readFileSync(file, "utf8")) as Json).hooks
-    if (typeof hooks !== "object" || hooks === null) return false
-    return Object.values(hooks).some(
-      (groups) =>
-        Array.isArray(groups) &&
-        groups.some(
-          (group: unknown) => Array.isArray((group as Json | null)?.hooks) && ((group as Json).hooks as unknown[]).some((handler) => ours(handler, prefixes)),
-        ),
-    )
-  } catch {
-    return false
-  }
 }
 
 /** `settings` with our hooks in place: other keys and other hooks kept, any earlier entries of ours replaced */

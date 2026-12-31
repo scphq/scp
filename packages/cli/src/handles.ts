@@ -6,6 +6,9 @@ import { configDir, type Env, type HandleMode, setSetupConfig } from "./relay"
 
 type Fresh = "existing" | HandleMode
 
+// Code mode covers Claude Code sessions with swarm hooks and workers started with swarm spawn.
+// Codex and other harnesses keep folder names because resume by session id is unavailable in some setups.
+// swarm up and swarm setup --write install hooks. Only setup accepts --no-hooks.
 export function freshHandles({ found, token, ci }: { found: string[]; token: boolean; ci: string | undefined }): Fresh {
   if (found.length) return "existing"
   return token || (ci && ci !== "0" && ci !== "false") ? "folder" : "code"
@@ -41,11 +44,11 @@ export function applyFreshHandles(env: Env, fresh: Fresh, out: (line: string) =>
   if (fresh === "code") {
     setSetupConfig(env, undefined, "code")
     out(
-      `New sessions get short names like claude-3fa9c2 in Claude Code and Codex. Other harnesses keep folder names. To use folder names for all, run \`${CLI_NAME} setup --handles folder --write\`.`,
+      `Claude Code sessions with ${CLI_NAME} hooks and workers started with ${CLI_NAME} spawn get short names like claude-3fa9c2. Other sessions keep folder names. To use folder names for all, run \`${CLI_NAME} setup --handles folder --write\`.`,
     )
   } else if (fresh === "folder") {
     out(
-      `To give new Claude Code and Codex sessions short names like claude-3fa9c2, run \`${CLI_NAME} setup --handles code --write\`. Other harnesses keep folder names.`,
+      `To give Claude Code sessions with ${CLI_NAME} hooks and workers started with ${CLI_NAME} spawn short names like claude-3fa9c2, run \`${CLI_NAME} setup --handles code --write\`. Other sessions keep folder names.`,
     )
   }
 }

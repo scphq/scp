@@ -102,7 +102,7 @@ export function shimClaims(identity: IdentityInput, dir: string) {
     claim,
     membership: (session: string) => membership(input.env, session, dir),
     ...(threadClaim ? { threadClaim, deferClaim: true } : {}),
-    ...(codes ? { lookupClaim: codeLookup(dir) } : {}),
+    ...(codes ? { lookupClaim: codeLookup(dir, input.env) } : {}),
   }
 }
 

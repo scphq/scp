@@ -758,7 +758,7 @@ pub fn background_spare(args: Option<&str>) -> bool {
 pub fn relay_identity(input: &IdentityInput) -> Claim {
     let mut claim = initial_claim(input, code_handles(&input.env));
     if !claim.contains_key("handle") {
-        let handle = draw_handle(field(&claim, "harness"));
+        let handle = client_handle(&claim, &input.env);
         claim.insert("handle".into(), Value::String(handle));
     }
     claim
@@ -784,7 +784,10 @@ fn session_source(harness: &str) -> Option<SessionSource> {
 }
 
 pub fn draws_code(harness: &str) -> bool {
-    session_source(&normalize_harness(Some(harness), "mcp")).is_some()
+    matches!(
+        normalize_harness(Some(harness), "mcp").as_str(),
+        "claude-code" | "claude-desktop"
+    )
 }
 
 /// A missing handle waits for the broker connection in code mode.
@@ -792,7 +795,7 @@ pub fn initial_claim(input: &IdentityInput, codes: bool) -> Claim {
     initial_identity(input, codes).0
 }
 
-/// Decide before the hosted harness label replaces the provider.
+/// A T3 Code session follows its provider.
 pub fn initial_identity(input: &IdentityInput, codes: bool) -> (Claim, bool) {
     let env = &input.env;
     let resolved = resolve_harness(input.harness.as_deref(), env, &input.fallback_harness);
@@ -808,7 +811,6 @@ pub fn initial_identity(input: &IdentityInput, codes: bool) -> (Claim, bool) {
     };
     let detected = inferred.unwrap_or_else(|| resolved.clone());
     let provider = hook_format(&detected, &detected);
-    let codes = codes && draws_code(provider);
     let table: OnceCell<Table> = OnceCell::new();
     let ps = || -> Table {
         table
@@ -823,6 +825,7 @@ pub fn initial_identity(input: &IdentityInput, codes: bool) -> (Claim, bool) {
         .as_ref()
         .map(|h| h.as_ref() as &dyn Fn(i64) -> bool);
     let harness = harness_variant(&detected, env, pid, &ps, hosted);
+    let codes = codes && draws_code(if harness == T3CODE { &detected } else { &harness });
     let cwd = if input.cwd.starts_with('/') {
         input.cwd.clone()
     } else {
@@ -983,9 +986,17 @@ pub enum Observation {
 
 impl Observation {
     pub fn apply(self, claim: &mut Claim) -> Result<(), CallError> {
+        self.apply_with(claim, |claim| draw_handle(field(claim, "harness")))
+    }
+
+    fn apply_with(
+        self,
+        claim: &mut Claim,
+        default: impl FnOnce(&Claim) -> String,
+    ) -> Result<(), CallError> {
         let handle = match self {
             Self::Found(handle) => handle,
-            Self::None => draw_handle(field(claim, "harness")),
+            Self::None => default(claim),
             Self::Unanswered(error) => return Err(error),
         };
         claim.insert("handle".into(), Value::String(handle));
@@ -1054,7 +1065,7 @@ pub fn code_observer(dir: &str) -> Connect {
     })
 }
 
-pub(crate) async fn lookup_claim(claim: &Claim, connect: &Connect) -> Observation {
+async fn lookup_claim(claim: &Claim, connect: &Connect) -> Observation {
     let budget = Duration::from_millis(CONNECT_BUDGET_MS);
     let request = async {
         let fields = observe_fields(claim)?;
@@ -1069,20 +1080,26 @@ pub(crate) async fn lookup_claim(claim: &Claim, connect: &Connect) -> Observatio
     }
 }
 
+fn client_handle(claim: &Claim, env: &Env) -> String {
+    let harness = field(claim, "harness");
+    let cwd = field(claim, "cwd");
+    if crate::hook_settings::claude_hooks_installed(env, cwd) {
+        draw_handle(harness)
+    } else {
+        derive_handle(harness, cwd)
+    }
+}
+
 pub async fn resolve_code_claim(
     claim: &mut Claim,
     connect: &Connect,
-    name: Option<&str>,
+    env: &Env,
 ) -> Result<(), CallError> {
     if claim.contains_key("handle") || claim.get("derived") != Some(&Value::Bool(true)) {
         return Ok(());
     }
-    let answer = if name.is_some() || claim.contains_key("grant") || claim.contains_key("ticket") {
-        Observation::None
-    } else {
-        lookup_claim(claim, connect).await
-    };
-    answer.apply(claim)
+    let answer = lookup_claim(claim, connect).await;
+    answer.apply_with(claim, |claim| client_handle(claim, env))
 }
 
 /// a generated handle: `derived: true`, else no key
@@ -1510,7 +1527,7 @@ mod tests {
     }
 
     #[test]
-    fn only_providers_with_session_ids_draw_even_when_the_id_is_missing() {
+    fn only_claude_code_draws_independently_of_session_ids() {
         let cases: std::collections::HashMap<String, bool> = serde_json::from_str(include_str!(
             "../../../packages/cli/src/testing/fixtures/draws-code.json"
         ))
@@ -1528,10 +1545,18 @@ mod tests {
             }
             i.harness_session = Some("0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".into());
             let with_id = initial_claim(&i, true);
-            assert_eq!(with_id.contains_key("harness_session"), draws);
+            let carries_id = matches!(
+                field(&claim, "harness"),
+                "codex" | "codex-desktop" | "claude-cowork"
+            ) || draws;
+            assert_eq!(with_id.contains_key("harness_session"), carries_id);
         }
         i.harness = Some("codex".into());
         i.t3_hosted = Some(Rc::new(|_| true));
+        let (hosted, codes) = initial_identity(&i, true);
+        assert!(!codes);
+        assert_eq!(hosted["handle"], "t3code-fern");
+        i.harness = Some("claude".into());
         let (hosted, codes) = initial_identity(&i, true);
         assert!(codes);
         assert_eq!(hosted["harness"], "t3code");
@@ -1539,7 +1564,7 @@ mod tests {
     }
 
     #[test]
-    fn code_identity_defers_cowork_and_keeps_launcher_folders_and_given_names() {
+    fn code_identity_keeps_cowork_and_launcher_folders_and_given_names() {
         let root = std::env::temp_dir().join(format!("scp-codes-{}", std::process::id()));
         fs::create_dir_all(root.join("scp")).unwrap();
         fs::create_dir_all(root.join("launch")).unwrap();
@@ -1551,12 +1576,11 @@ mod tests {
             let initial = initial_claim(&i, true);
             let immediate = relay_identity(&i);
             if harness == "claude-cowork" {
-                assert!(!initial.contains_key("handle"));
-                assert!(crate::agent_code::code_label(field(&immediate, "handle")).is_some());
+                assert_eq!(initial["handle"], "cowork-session");
             } else {
                 assert_eq!(initial["handle"], format!("{harness}-fern"));
-                assert_eq!(immediate, initial);
             }
+            assert_eq!(immediate, initial);
             i.as_ = Some("picked".into());
             assert_eq!(initial_claim(&i, true)["handle"], "picked");
             i.as_ = None;
@@ -1575,7 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_codex_claim_observes_the_tools_thread() {
+    fn deferred_codex_claim_uses_the_folder_and_the_tools_thread() {
         use crate::ps::PsEntry;
         let mut i = input(Env::new(), "/fern");
         i.harness = Some("codex".into());
@@ -1593,11 +1617,10 @@ mod tests {
         let mut meta = Map::new();
         meta.insert("threadId".into(), Value::from(id));
         let thread = threads(&meta).unwrap();
-        assert!(!thread.contains_key("handle"));
+        assert_eq!(thread["handle"], "codex-fern");
         assert_eq!(thread["session"], format!("codex:{id}"));
-        let fields = observe_fields(&thread).unwrap();
-        assert_eq!(fields["harness_session"], id);
-        assert_eq!(fields["self"][0], claim["process"]);
+        assert_eq!(thread["harness_session"], id);
+        assert_eq!(thread["process"], claim["process"]);
     }
 
     #[test]

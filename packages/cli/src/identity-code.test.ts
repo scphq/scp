@@ -18,6 +18,7 @@ import { setSetupConfig } from "./relay"
 import { spawnName } from "./remote-spawn"
 import { SETUP_HARNESSES } from "./setup"
 import { workerName } from "./spawn"
+import settingsFixture from "./testing/fixtures/claude-hooks.json"
 import drawsFixture from "./testing/fixtures/draws-code.json"
 
 const cleanups: (() => void)[] = []
@@ -34,10 +35,14 @@ const thread = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"
 const spent = `kwt_${"b".repeat(64)}`
 const code = /^claude-(?=[a-f]*[0-9])(?=[0-9]*[a-f])[a-f0-9]{6}$/
 
-function home(mode?: "folder" | "code") {
+function home(mode?: "folder" | "code", hooks = true) {
   const dir = mkdtempSync("/tmp/scp-code-")
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
   const env = { HOME: dir, SCP_DIR: dir, PATH: dir }
+  if (hooks) {
+    mkdirSync(join(dir, ".claude"))
+    writeFileSync(join(dir, ".claude/settings.json"), JSON.stringify(settingsFixture.find((item) => item.name === "user")!.user))
+  }
   if (mode) setSetupConfig(env, undefined, mode)
   return env
 }
@@ -166,13 +171,46 @@ test("the code fixture covers known harnesses and every label", () => {
   }
 })
 
-test("only providers whose claims can carry a session id draw, even when the id is absent", () => {
+for (const item of settingsFixture) {
+  test(`Claude Code settings: ${item.name}`, async () => {
+    const env = home("code", false)
+    const project = join(env.HOME, "fern")
+    const user = join(env.HOME, "custom" in item ? "custom" : ".claude")
+    if ("custom" in item) Object.assign(env, { CLAUDE_CONFIG_DIR: user })
+    mkdirSync(user)
+    mkdirSync(join(project, ".git"), { recursive: true })
+    mkdirSync(join(project, ".claude"))
+    mkdirSync(join(project, "nested"))
+    for (const [file, value] of [
+      [join(user, "settings.json"), item.user],
+      [join(project, ".claude/settings.json"), item.project],
+      [join(project, ".claude/settings.local.json"), item.local],
+    ] as const) {
+      if (value === "directory") mkdirSync(file)
+      else if (value) writeFileSync(file, value === "broken" ? "{" : JSON.stringify(value))
+    }
+    const input = { ...identity(env), cwd: join(project, "nested") }
+    const frames = await start(input, "empty")
+    expect(methods(frames)).toEqual(["hello", "hello", "status"])
+    expect(frames[0]?.params.observe).toBe(true)
+    const expected = item.draw ? expect.stringMatching(code) : "claude-fern"
+    expect(claim(frames)?.handle).toEqual(expected)
+    expect(relayIdentity(input).handle).toEqual(expected)
+  })
+}
+
+test("a hookless client keeps an unseen hook's handle even without an id", async () => {
+  const frames = await start(identity(home("code", false)), "found")
+  expect(frames.map((f) => f.params.observe ?? f.params.claim?.handle ?? f.method)).toEqual([true, "kept", "status"])
+})
+
+test("only Claude Code draws and session ids are independent of naming", () => {
   const env = home("code")
   for (const [harness, draws] of Object.entries(drawsFixture)) {
     const input = identity(env, harness)
     expect(drawsCode(harness)).toBe(draws)
     const claim = initialClaim({ ...input, codes: true, harnessSession: thread })
-    expect(claim.harness_session).toBe(draws ? thread : undefined)
+    expect(claim.harness_session).toBe(draws || ["codex", "codex-desktop", "claude-cowork"].includes(harness) ? thread : undefined)
     const shim = shimClaims(input, env.SCP_DIR)
     expect(Boolean(shim.lookupClaim)).toBe(draws)
     if (draws) expect(shim.claim.handle).toBeUndefined()
@@ -180,11 +218,14 @@ test("only providers whose claims can carry a session id draw, even when the id 
   }
   const hosted = shimClaims({ ...identity(env, "codex"), t3Hosted: () => true }, env.SCP_DIR)
   expect(hosted.claim.harness).toBe("t3code")
-  expect(hosted.claim.handle).toBeUndefined()
-  expect(hosted.lookupClaim).toBeDefined()
+  expect(hosted.claim.handle).toBe("t3code-fern")
+  expect(hosted.lookupClaim).toBeUndefined()
+  const claude = shimClaims({ ...identity(env), t3Hosted: () => true }, env.SCP_DIR)
+  expect(claude.claim.harness).toBe("t3code")
+  expect(claude.lookupClaim).toBeDefined()
 })
 
-for (const harness of ["kimi", "grok"]) {
+for (const harness of ["codex", "kimi", "grok"]) {
   test(`${harness} uses folder requests in code mode, including after a refused ticket`, async () => {
     for (const extra of [{}, { SCP_WAKE_TICKET: spent }]) {
       const run = (mode: "folder" | "code") => start(identity({ ...home(mode), ...extra }, harness), "empty")
@@ -227,7 +268,7 @@ test("MCP joins with its own code when another harness holds the process key", a
 
 test("failed observations do not draw, but an empty observation or unknown hello does", async () => {
   const env = home("code")
-  const resolve = codeLookup(env.SCP_DIR)
+  const resolve = codeLookup(env.SCP_DIR, env)
   const initial = initialClaim({ ...identity(env), codes: true, harnessSession: "mine" })
   await expect(resolve(initial)).rejects.toThrow()
   const failures = [{ harness: "bad name" }, "closed", "invalid", "malformed", "address", "refused", "other"] as const
@@ -282,8 +323,8 @@ async function mcpRetry(failure: Reply, delay: number) {
   }
 }
 
-async function joinFixture(reply: Reply | Reply[], harness = "claude") {
-  const env = { ...home("code"), SCP_HARNESS: "codex" }
+async function joinFixture(reply: Reply | Reply[], harness = "claude", hooks = true) {
+  const env = { ...home("code", hooks), SCP_HARNESS: "codex" }
   writeFileSync(join(env.PATH, "ps"), `#!/bin/sh\necho "${process.pid} 1 Wed Jan 1 00:00:00 2025 claude"\n`, { mode: 0o700 })
   const broker = await stub(env.SCP_DIR, reply)
   const run = (...names: string[]) =>
@@ -313,12 +354,23 @@ test("Kimi joins on its folder claim with or without a picked name", async () =>
   }
 })
 
+for (const hooks of [false, true]) {
+  test(`Claude join observes before choosing a default with hooks ${hooks ? "installed" : "missing"}`, async () => {
+    const { broker, run } = await joinFixture("empty", "claude", hooks)
+    expect((await run()).exit).toBe(0)
+    expect(methods(broker.frames)).toEqual(["hello", "hello"])
+    expect(broker.frames[0]?.params.observe).toBe(true)
+    expect(claim(broker.frames)?.handle).toEqual(hooks ? expect.stringMatching(code) : "claude-fern")
+  })
+}
+
 test("a picked join name goes only in join.handle", async () => {
   const { broker, run } = await joinFixture("empty")
   const result = await run("lead")
   expect([result.exit, result.stderr]).toEqual([0, ""])
-  expect(methods(broker.frames)).toEqual(["hello"])
-  expect(broker.frames[0]?.params).toMatchObject({ claim: { derived: true, handle: expect.stringMatching(code) }, join: { handle: "lead" } })
+  expect(methods(broker.frames)).toEqual(["hello", "hello"])
+  expect(broker.frames[0]?.params.observe).toBe(true)
+  expect(broker.frames[1]?.params).toMatchObject({ claim: { derived: true, handle: expect.stringMatching(code) }, join: { handle: "lead" } })
 })
 
 test("relay_join sends the picked name only in join.handle", async () => {
@@ -329,7 +381,8 @@ test("relay_join sends the picked name only in join.handle", async () => {
   const server = runRelayMcp({ ...shimClaims(identity(env), env.SCP_DIR), connect, input, output: () => {} })
   input.end('{"id":1,"method":"initialize","params":{}}\n{"id":2,"method":"tools/call","params":{"name":"relay_join","arguments":{"name":"lead"}}}\n')
   await server
-  expect(frames[0]?.params).toMatchObject({ claim: { derived: true, handle: expect.stringMatching(code) }, join: { handle: "lead" } })
+  expect(frames[0]?.params.observe).toBe(true)
+  expect(frames[1]?.params).toMatchObject({ claim: { derived: true, handle: "kept" }, join: { handle: "lead" } })
 })
 
 test("join leaves another harness on its handle and draws its own code", async () => {
@@ -373,7 +426,7 @@ test("the observer retries a live broker whose socket appears late", async () =>
   const env = home("code")
   writeFileSync(join(env.SCP_DIR, "broker.lock"), String(process.pid))
   const initial = initialClaim({ ...identity(env), codes: true })
-  const [result] = await Promise.all([codeLookup(env.SCP_DIR)(initial), Bun.sleep(60).then(() => stub(env.SCP_DIR))])
+  const [result] = await Promise.all([codeLookup(env.SCP_DIR, env)(initial), Bun.sleep(60).then(() => stub(env.SCP_DIR))])
   expect(result.handle).toBe("kept")
 })
 
@@ -402,18 +455,18 @@ for (const [grant, answer] of [
 ] as const) {
   test(`a refused wake ticket retries observation before claiming ${grant ? "with" : "without"} a grant (${answer})`, async () => {
     const env = { ...home("code"), SCP_WAKE_TICKET: spent, ...(grant ? { SCP_GRANT: grant } : {}), CLAUDE_CODE_SESSION_ID: "session" }
-    const { frames, connect } = await stub(env.SCP_DIR, ["closed", answer])
+    const { frames, connect } = await stub(env.SCP_DIR, ["empty", "closed", answer])
     const input = new PassThrough()
     const server = runRelayMcp({ ...shimClaims(identity(env), env.SCP_DIR), connect, input, output: () => {}, heartbeatMs: 25 })
     try {
       const end = Date.now() + 1500
       while (!frames.some((f) => f.method === "status") && Date.now() < end) await Bun.sleep(5)
       const handle = answer === "found" ? "kept" : expect.stringMatching(code)
-      expect(frames.slice(0, 4).map((f) => f.params.observe ?? f.params.claim?.handle)).toEqual([expect.stringMatching(code), true, true, handle])
-      expect(frames[0]?.params.claim?.ticket).toBe(spent)
+      expect(frames.slice(0, 5).map((f) => f.params.observe ?? f.params.claim?.handle)).toEqual([true, expect.stringMatching(code), true, true, handle])
+      expect(frames[1]?.params.claim?.ticket).toBe(spent)
       expect(frames[2]?.params).toMatchObject({ self: [key], harness_session: "session" })
-      expect(frames[3]?.params.claim?.ticket).toBeUndefined()
-      expect(frames[3]?.params.claim?.grant).toBe(grant)
+      expect(frames[4]?.params.claim?.ticket).toBeUndefined()
+      expect(frames[4]?.params.claim?.grant).toBe(grant)
     } finally {
       input.end()
       await server
@@ -423,7 +476,7 @@ for (const [grant, answer] of [
 
 test("a refused wake ticket observes only for an unnamed claim", async () => {
   const direct = await start(identity({ ...home("code"), SCP_WAKE_TICKET: spent }))
-  expect(direct.map((f) => f.params.observe ?? f.params.claim?.handle ?? f.method)).toEqual([expect.stringMatching(code), true, "kept", "status"])
+  expect(direct.map((f) => f.params.observe ?? f.params.claim?.handle ?? f.method)).toEqual([true, "kept", true, "kept", "status"])
   const named = await start(identity({ ...home("code"), SCP_WAKE_TICKET: spent, SCP_NAME: "picked" }))
   expect(methods(named)).toEqual(["hello", "hello", "status"])
   expect(named[1]?.params.claim?.handle).toBe("picked")
@@ -558,11 +611,11 @@ test("a manual shim publishes its process before claiming and replaces the bindi
   for (const name of [undefined, "picked"]) {
     const env = { ...home("code"), SCP_SHIM_BINDING: "ab12", ...(name ? { SCP_NAME: name } : {}) }
     setSetupConfig(env, "manual", "code")
-    const shim = shimClaims(identity(env, "codex"), env.SCP_DIR)
+    const shim = shimClaims({ ...identity(env), t3Hosted: () => true }, env.SCP_DIR)
     const binding = shimBinding(shim, env)
     cleanups.push(binding.clear)
     const read = () => readShimBinding(env, 77, undefined)
-    expect(read()).toEqual({ process: key, harness: "codex", handle: name ?? "codex" })
+    expect(read()).toEqual({ process: key, harness: "t3code", handle: name ?? "t3code" })
     expect(shim.claim.handle).toBe(name)
     const { frames, connect } = await stub(env.SCP_DIR, "empty", "local/actual")
     const input = new PassThrough()
@@ -591,11 +644,11 @@ test("an OpenCode wake hook claims its folder without observation", async () => 
   expect(claim(frames)?.handle).toBe("opencode-fern")
 })
 
-test("a grant, ticket, --as, SCP_NAME, marker or launch name bypasses observation", async () => {
+test("only a supplied handle bypasses observation, even with a grant or ticket", async () => {
   for (const env of [{ SCP_GRANT: "krt_grant" }, { SCP_WAKE_TICKET: `kwt_${"a".repeat(64)}` }, { SCP_NAME: "named" }]) {
     const frames = await start(identity({ ...home("code"), ...env }))
-    expect(methods(frames)).toEqual(["hello", "status"])
-    if (env.SCP_NAME) expect(claim(frames)?.handle).toBe("named")
+    expect(methods(frames)).toEqual(env.SCP_NAME ? ["hello", "status"] : ["hello", "hello", "status"])
+    expect(claim(frames)?.handle).toBe(env.SCP_NAME ?? "kept")
   }
   const named = await start({ ...identity(home("code")), as: "picked" })
   expect(methods(named)).toEqual(["hello", "status"])
@@ -612,12 +665,12 @@ test("a grant, ticket, --as, SCP_NAME, marker or launch name bypasses observatio
   expect(claim(launched)?.handle).toBe("launched")
 })
 
-test("a deferred Codex shim observes with the tool call's thread id", async () => {
+test("a deferred Codex shim claims its folder with the tool call's thread id", async () => {
   const input = identity(home("code"), "codex")
   input.psTable = () => new Map([[123, { ppid: 1, start: "fixture", args: "codex app-server" }]])
   const frames = await start(input, "empty", { threadId: thread })
-  expect(frames[0]?.params).toMatchObject({ observe: true, self: [key], harness_session: thread })
-  expect(claim(frames)).toMatchObject({ harness_session: thread, session: `codex:${thread}`, handle: expect.stringMatching(/^codex-[0-9a-f]{6}$/) })
+  expect(frames.some((f) => f.params.observe)).toBe(false)
+  expect(claim(frames)).toMatchObject({ harness_session: thread, session: `codex:${thread}`, handle: "codex-fern" })
 })
 
 for (const mode of ["code", "folder"] as const) {
@@ -641,7 +694,7 @@ for (const mode of ["code", "folder"] as const) {
   }
 }
 
-test("code identity draws for Cowork and keeps other launcher folders and supplied names", () => {
+test("code identity keeps Cowork and other launcher folders and supplied names", () => {
   const env = home("code")
   for (const [harness, prefix] of [
     ["claude-cowork", "cowork"],
@@ -651,7 +704,7 @@ test("code identity draws for Cowork and keeps other launcher folders and suppli
     ["t3code", "t3code"],
   ] as const) {
     const input = identity(env, harness)
-    const handle = harness === "claude-cowork" ? expect.stringMatching(/^cowork-[0-9a-f]{6}$/) : `${prefix}-fern`
+    const handle = harness === "claude-cowork" ? "cowork-session" : `${prefix}-fern`
     expect(relayIdentity(input)).toMatchObject({ handle, derived: true })
     expect(relayIdentity({ ...input, as: "picked" }).handle).toBe("picked")
   }
@@ -664,6 +717,9 @@ for (const mode of ["code", "folder"] as const) {
     const shape = mode === "code" ? code : /^claude-[a-z0-9]{5}$/
     expect(workerName(argv, undefined, env)).toMatch(shape)
     expect(spawnName({}, argv, env)).toMatch(shape)
+    const codex = mode === "code" ? /^codex-(?=[a-f]*[0-9])(?=[0-9]*[a-f])[a-f0-9]{6}$/ : /^codex-[a-z0-9]{5}$/
+    expect(workerName(["codex"], undefined, env)).toMatch(codex)
+    expect(spawnName({}, ["codex"], env)).toMatch(codex)
     const kimi = mode === "code" ? /^kimi-(?=[a-f]*[0-9])(?=[0-9]*[a-f])[a-f0-9]{6}$/ : /^kimi-[a-z0-9]{5}$/
     expect(workerName(["kimi"], undefined, env)).toMatch(kimi)
     expect(spawnName({}, ["kimi"], env)).toMatch(kimi)
@@ -726,7 +782,7 @@ for (const mode of ["code", "folder"] as const) {
 
   test(`${mode} headless Codex and Muse waiting lines`, () => {
     const codes = mode === "code"
-    expect(waitingLine("codex", "id", "cx", codes)).toBe("swarm codex: cx waiting for messages (thread id)")
+    expect(waitingLine("codex", "id", "cx", codes, "local/actual")).toBe("swarm codex: cx waiting for messages (thread id)")
     expect(waitingLine("codex", "id", undefined, codes)).toBe("swarm codex: waiting for messages (thread id)")
     expect(waitingLine("muse", "id", "mu", codes, "local/actual")).toBe("swarm muse: mu waiting for messages (session id)")
     expect(waitingLine("muse", "id", "mu", codes)).toBe("swarm muse: mu waiting for messages (session id)")

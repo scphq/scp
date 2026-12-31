@@ -100,10 +100,10 @@ async fn join_hello(
     mut claim: Claim,
     joining: Map<String, Value>,
     observer: Option<Connect>,
+    env: &Env,
 ) -> Result<Vec<u8>, CallError> {
     if let Some(observer) = observer {
-        let name = joining.get("handle").and_then(Value::as_str);
-        resolve_code_claim(&mut claim, &observer, name).await?;
+        resolve_code_claim(&mut claim, &observer, env).await?;
     }
     let mut hello = Map::new();
     hello.insert("transient".into(), Value::Bool(true));
@@ -195,7 +195,7 @@ pub fn join(call: &Call) -> Done {
     let view = local.block_on(&runtime, async {
         let client = connect_shell(&dir, call.env, &tool, codex).await?;
         let observer = (!claim.contains_key("handle")).then(|| code_observer(&dir));
-        let reply = join_hello(&client, claim, joining, observer).await;
+        let reply = join_hello(&client, claim, joining, observer, call.env).await;
         client.close();
         let result = result_of(&reply?)?;
         Ok::<Json, Fail>(result.get("endpoint").cloned().unwrap_or(Json::Null))
@@ -229,7 +229,7 @@ mod tests {
     use std::time::Duration;
 
     fn pending() -> Claim {
-        json!({"process":"pid:42:start","derived":true,"harness":"claude-code"})
+        json!({"process":"pid:42:start","derived":true,"harness":"claude-code","cwd":"/fern"})
             .as_object()
             .unwrap()
             .clone()
@@ -244,18 +244,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_explicit_join_name_bypasses_the_observer() {
+    async fn joining_with_a_name_observes_before_sending_the_name_in_join() {
         let (client, mut requests, feed) = Client::framed();
-        let observer: Connect = Rc::new(|| panic!("unexpected observation"));
+        let (observer, mut observations, observed) = Client::framed();
+        let env = Env::from([("HOME".into(), "/missing".into())]);
         let mut joining = Map::new();
         joining.insert("handle".into(), json!("picked"));
         let (result, ()) = tokio::join!(
-            join_hello(&client, pending(), joining, Some(observer)),
+            join_hello(&client, pending(), joining, Some(once(observer)), &env),
             async {
+                let line = observations.recv().await.unwrap();
+                let frame: Value = serde_json::from_slice(&line).unwrap();
+                assert_eq!(frame["params"]["observe"], true);
+                assert!(requests.try_recv().is_err());
+                observed.message(json!({
+                    "id":frame["id"], "result":{"capabilities":[],"endpoint":null}
+                }).to_string().as_bytes());
                 let line = requests.recv().await.unwrap();
                 let frame: Value = serde_json::from_slice(&line).unwrap();
-                let handle = frame["params"]["claim"]["handle"].as_str().unwrap();
-                assert!(scp_mcp::agent_code::code_label(handle).is_some());
+                assert_eq!(frame["params"]["claim"]["handle"], "claude-fern");
                 assert_eq!(frame["params"]["claim"]["derived"], true);
                 assert_eq!(frame["params"]["join"]["handle"], "picked");
                 feed.message(json!({"id":frame["id"],"result":{}}).to_string().as_bytes());
@@ -266,12 +273,13 @@ mod tests {
 
     #[tokio::test]
     async fn joining_retries_a_failed_observation_without_sending_a_claim() {
+        let env = Env::new();
         for failure in ["refused", "closed", "malformed", "timeout"] {
             let (client, mut requests, _feed) = Client::framed();
             let (observer, mut observations, feed) = Client::framed();
             let began = tokio::time::Instant::now();
             let (result, ()) = tokio::join!(
-                join_hello(&client, pending(), Map::new(), Some(once(observer))),
+                join_hello(&client, pending(), Map::new(), Some(once(observer)), &env),
                 async {
                     let line = observations.recv().await.unwrap();
                     let frame: Value = serde_json::from_slice(&line).unwrap();
@@ -297,7 +305,7 @@ mod tests {
         let refused: Connect = Rc::new(|| Box::pin(async { Err(CallError::Io("refused".into())) }));
         let (client, mut requests, _) = Client::framed();
         assert!(
-            join_hello(&client, pending(), Map::new(), Some(refused))
+            join_hello(&client, pending(), Map::new(), Some(refused), &env)
                 .await
                 .is_err()
         );
@@ -308,8 +316,9 @@ mod tests {
     async fn observed_join(harness: Value, delay: u64) -> String {
         let (client, mut requests, feed) = Client::framed();
         let (observer, mut observations, observed) = Client::framed();
+        let env = Env::from([("HOME".into(), "/missing".into())]);
         let (result, handle) = tokio::join!(
-            join_hello(&client, pending(), Map::new(), Some(once(observer))),
+            join_hello(&client, pending(), Map::new(), Some(once(observer)), &env),
             async {
                 let line = observations.recv().await.unwrap();
                 let frame: Value = serde_json::from_slice(&line).unwrap();
@@ -335,14 +344,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn joining_keeps_compatible_rows_and_draws_for_other_harnesses() {
+    async fn hookless_join_keeps_compatible_rows_and_otherwise_uses_the_folder() {
         for held in ["claude-code", "mcp", "cli", "hook", "shell"] {
             assert_eq!(observed_join(json!(held), 0).await, "kept");
         }
         assert_eq!(observed_join(Value::Null, 0).await, "kept");
-        let drawn = observed_join(json!("muse"), 0).await;
-        assert!(drawn.starts_with("claude-"));
-        assert!(scp_mcp::agent_code::code_label(&drawn).is_some());
+        assert_eq!(observed_join(json!("muse"), 0).await, "claude-fern");
     }
 
     #[test]

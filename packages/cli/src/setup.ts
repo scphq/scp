@@ -82,8 +82,10 @@ export const SETUP_HELP = `${CLI_NAME} setup [--cowork] [--write] [--no-hooks] [
   --no-hooks mounts the MCP shim only.
   --join auto (the default) puts every hooked session on the relay when it starts; --join manual keeps a session off it
   until it runs ${CLI_NAME} join <name> (or calls relay_join); saved in ~/.config/scp/config.json with --write.
-  --handles code gives Claude Code and Codex sessions short codes like claude-3fa9c2.
-  Other harnesses keep folder names for now. Their claims lack the session id the broker needs to find the agent on resume.
+  --handles code gives short codes to Claude Code sessions and workers started with ${CLI_NAME} spawn.
+  Codex and other harnesses keep folder names for now because the broker cannot yet reclaim their resumed sessions
+  by session ID in every setup. Claude Code keeps its folder name unless swarm's hooks are installed in its settings.
+  Both ${CLI_NAME} up and ${CLI_NAME} setup --write install hooks. Only setup accepts --no-hooks.
   Use --handles folder for names like claude-fern. Save the choice with --write. Stored names stay the same.
   --engine auto uses a matching native hook client when installed; ts forces Node, native requires it.
   SCP_ENGINE sets the default engine; SCP_HOOK_BIN overrides the native binary path.

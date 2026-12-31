@@ -7,7 +7,7 @@
   "properties": {
     "relay": { "description": "the relay origin swarm relay use saved", "type": "string", "pattern": "^https?://" },
     "join": { "description": "manual joins hooked sessions only on swarm join; anything else is auto", "enum": ["auto", "manual"] },
-    "handles": { "description": "code gives unnamed Claude Code and Codex sessions short names. Other harnesses keep folder names. Any other value uses folder names for all harnesses", "enum": ["code", "folder"] },
+    "handles": { "description": "Code mode gives short codes to Claude Code sessions and workers started with swarm spawn. Codex and other harnesses keep folder names for now because the broker cannot yet reclaim their resumed sessions by session ID in every setup. Claude Code gets a code like claude-3fa9c2 only with swarm's hooks in its settings. Otherwise it keeps the folder name. Both swarm up and swarm setup --write install hooks. Only setup accepts --no-hooks. Other values select folder mode.", "enum": ["code", "folder"] },
     "historic_after_s": { "$ref": "common.schema.json#/$defs/Seconds" },
     "lifecycle": {
       "type": "object",

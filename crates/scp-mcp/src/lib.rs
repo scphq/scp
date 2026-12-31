@@ -2,6 +2,7 @@
 
 pub mod agent_code;
 pub mod client;
+pub mod hook_settings;
 pub mod identity;
 pub mod inbox;
 pub mod membership;

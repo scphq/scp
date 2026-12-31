@@ -3,7 +3,7 @@
 use crate::agent_code::{own_title, title_note};
 pub use crate::client::Connect;
 use crate::client::{CallError, Client, RETIRED_CLOSE, SearchSurface, is_broker_read};
-use crate::identity::{hello_with_process_key, lookup_claim, resolve_code_claim};
+use crate::identity::{hello_with_process_key, resolve_code_claim};
 use crate::inbox::{SessionInbox, send_to_session_inbox};
 use crate::render::{
     INSTRUCTIONS, PREAMBLE, delivery_text, list_of, pending_receipt, reach_lines,
@@ -359,7 +359,6 @@ struct Shim {
     wake: RefCell<Option<Wake>>,
     bound: RefCell<Option<Claim>>,
     settling: tokio::sync::Mutex<()>,
-    ticket_refused: Cell<bool>,
     rebound: Cell<bool>,
     in_flight: watch::Sender<usize>,
     /// this server's own id, which its hellos carry so a newer server of the session supersedes it; none for an exact claim, which names
@@ -442,7 +441,7 @@ impl Shim {
     }
 
     /// Startup and relay_join can race for the first observation.
-    async fn settle(&self, claim: &mut Claim, name: Option<&str>) -> Result<(), CallError> {
+    async fn settle(&self, claim: &mut Claim) -> Result<(), CallError> {
         let Some(observer) = &self.options.observer else {
             return Ok(());
         };
@@ -456,14 +455,8 @@ impl Shim {
             *claim = bound.clone();
             return Ok(());
         }
-        if self.ticket_refused.get() && name.is_none() {
-            lookup_claim(claim, observer).await.apply(claim)?;
-        } else {
-            resolve_code_claim(claim, observer, name).await?;
-        }
-        if name.is_none() {
-            *self.bound.borrow_mut() = Some(claim.clone());
-        }
+        resolve_code_claim(claim, observer, &self.options.env).await?;
+        *self.bound.borrow_mut() = Some(claim.clone());
         Ok(())
     }
 
@@ -544,10 +537,9 @@ impl Shim {
         }
         spend();
         if self.options.observer.is_some() && plain.get("derived") == Some(&Value::Bool(true)) {
-            self.ticket_refused.set(true);
             plain.remove("handle");
             *self.bound.borrow_mut() = Some(plain.clone());
-            self.settle(&mut plain, None).await?;
+            self.settle(&mut plain).await?;
         }
         hello(plain).await
     }
@@ -609,7 +601,7 @@ impl Shim {
             let hello = match hello {
                 Some(hello) => hello,
                 None => {
-                    self.settle(&mut claim, None).await?;
+                    self.settle(&mut claim).await?;
                     self.claim_hello(&next, &claim).await?
                 }
             };
@@ -1222,7 +1214,7 @@ impl Shim {
                     self.set_joined_handle(&mut claim, handle);
                 }
                 let next = (self.options.connect)().await?;
-                if let Err(error) = self.settle(&mut claim, name.as_deref()).await {
+                if let Err(error) = self.settle(&mut claim).await {
                     next.close();
                     return Err(error.into());
                 }
@@ -1984,7 +1976,6 @@ fn new_shim(options: Options, output: Rc<dyn Fn(&str)>) -> Rc<Shim> {
         wake: RefCell::new(None),
         bound: RefCell::new(bound),
         settling: tokio::sync::Mutex::new(()),
-        ticket_refused: Cell::new(false),
         rebound: Cell::new(false),
         in_flight: watch::Sender::new(0),
         instance,
@@ -2537,11 +2528,24 @@ mod tests {
     fn pending_claim() -> Claim {
         json!({
             "harness":"claude-code", "derived":true, "process":"pid:7:start",
-            "session":"pid:7:start", "harness_session":"session"
+            "session":"pid:7:start", "harness_session":"session", "cwd":"/fern"
         })
         .as_object()
         .unwrap()
         .clone()
+    }
+
+    fn with_hooks(opts: &mut Options, name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("scp-mcp-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"swarm hook claude"}]}]}}"#,
+        )
+        .unwrap();
+        opts.env
+            .insert("CLAUDE_CONFIG_DIR".into(), root.to_str().unwrap().into());
+        root
     }
 
     #[tokio::test]
@@ -2550,13 +2554,14 @@ mod tests {
             .run_until(async {
                 for mode in [
                     "unset", "folder", "code", "other", "named", "marker", "grant", "ticket",
+                    "missing", "unseen",
                 ] {
                     let calls = Rc::new(RefCell::new(Vec::new()));
                     let seen = calls.clone();
                     let connect = broker(Rc::new(move |at, method, params| {
                         seen.borrow_mut()
                             .push((at, method.to_owned(), params.clone()));
-                        let harness = if mode == "other" {
+                        let harness = if matches!(mode, "other" | "missing") {
                             "grok"
                         } else {
                             "claude-code"
@@ -2566,6 +2571,11 @@ mod tests {
                         }))
                     }));
                     let mut opts = options(connect.clone(), pending_claim());
+                    let root = with_hooks(&mut opts, "startup");
+                    if matches!(mode, "missing" | "unseen") {
+                        std::fs::remove_file(root.join("settings.json")).unwrap();
+                        opts.claim.remove("harness_session");
+                    }
                     if matches!(mode, "folder" | "unset") {
                         opts.claim.insert("handle".into(), json!("claude-fern"));
                     } else {
@@ -2587,21 +2597,26 @@ mod tests {
                     let shim = new_shim(opts, Rc::new(|_| {}));
                     shim.ensure().await.unwrap().close();
                     let calls = calls.borrow();
-                    let observe = matches!(mode, "code" | "other");
+                    std::fs::remove_dir_all(root).unwrap();
+                    let observe = !matches!(mode, "folder" | "unset" | "named" | "marker");
                     let order: Vec<_> = calls.iter().map(|(i, m, _)| (*i, m.as_str())).collect();
                     if observe {
                         assert_eq!(order, [(1, "hello"), (0, "hello"), (0, "status")]);
                         assert_eq!(calls[0].2["observe"], true);
                         assert_eq!(calls[0].2["self"], json!(["pid:7:start"]));
-                        assert_eq!(calls[0].2["harness_session"], "session");
+                        if matches!(mode, "missing" | "unseen") {
+                            assert!(calls[0].2.get("harness_session").is_none());
+                        } else {
+                            assert_eq!(calls[0].2["harness_session"], "session");
+                        }
                     } else {
                         assert_eq!(order, [(0, "hello"), (0, "status")]);
                     }
                     let claim = &calls[observe as usize].2["claim"];
                     let handle = claim["handle"].as_str().unwrap();
                     match mode {
-                        "folder" | "unset" => assert_eq!(handle, "claude-fern"),
-                        "code" => assert_eq!(handle, "kept"),
+                        "folder" | "unset" | "missing" => assert_eq!(handle, "claude-fern"),
+                        "code" | "unseen" | "grant" | "ticket" => assert_eq!(handle, "kept"),
                         "named" | "marker" => assert_eq!(handle, "picked"),
                         _ => assert!(crate::agent_code::code_label(handle).is_some()),
                     }
@@ -2626,7 +2641,7 @@ mod tests {
                                 return Err(("unauthorized", "spent"));
                             }
                             if params["observe"] == true {
-                                if seen.borrow().len() == 2 {
+                                if seen.borrow().len() == 3 {
                                     return Err(("EOF", "closed"));
                                 }
                                 if mode == "grant-empty" {
@@ -2640,6 +2655,7 @@ mod tests {
                     }));
                     let mut opts = options(connect.clone(), pending_claim());
                     opts.observer = Some(connect);
+                    let root = with_hooks(&mut opts, "ticket");
                     opts.claim.insert("ticket".into(), json!("spent"));
                     if granted {
                         opts.claim.insert("grant".into(), json!("given"));
@@ -2657,20 +2673,23 @@ mod tests {
                     }
                     shim.ensure().await.unwrap().close();
                     let calls = calls.borrow();
-                    assert_eq!(calls[0]["claim"]["ticket"], "spent");
+                    std::fs::remove_dir_all(root).unwrap();
                     if picked {
+                        assert_eq!(calls[0]["claim"]["ticket"], "spent");
                         assert_eq!(calls.len(), 2);
                         assert_eq!(calls[1]["claim"]["handle"], "picked");
                     } else {
-                        assert_eq!(calls.len(), 4);
-                        assert_eq!(calls[1]["observe"], true);
+                        assert_eq!(calls.len(), 5);
+                        assert_eq!(calls[0]["observe"], true);
+                        assert_eq!(calls[1]["claim"]["ticket"], "spent");
                         assert_eq!(calls[2]["observe"], true);
-                        assert_eq!(calls[2]["self"], json!(["pid:7:start"]));
-                        assert_eq!(calls[2]["harness_session"], "session");
+                        assert_eq!(calls[3]["observe"], true);
+                        assert_eq!(calls[3]["self"], json!(["pid:7:start"]));
+                        assert_eq!(calls[3]["harness_session"], "session");
                         if granted {
-                            assert_eq!(calls[3]["claim"]["grant"], "given");
+                            assert_eq!(calls[4]["claim"]["grant"], "given");
                         }
-                        let handle = calls[3]["claim"]["handle"].as_str().unwrap();
+                        let handle = calls[4]["claim"]["handle"].as_str().unwrap();
                         if mode == "grant-empty" {
                             assert!(crate::agent_code::code_label(handle).is_some());
                         } else {

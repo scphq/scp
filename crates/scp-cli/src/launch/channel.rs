@@ -597,7 +597,7 @@ mod tests {
     fn headless_lines_keep_picked_names_and_the_muse_folder() {
         for codes in [false, true] {
             assert_eq!(
-                waiting_line("codex", "id", "cx", codes, None),
+                waiting_line("codex", "id", "cx", codes, Some("local/actual")),
                 "swarm codex: cx waiting for messages (thread id)"
             );
             assert_eq!(
@@ -606,8 +606,8 @@ mod tests {
             );
         }
         assert_eq!(
-            waiting_line("codex", "id", "", true, None),
-            "swarm codex: waiting for messages (thread id)"
+            waiting_line("codex", "id", "codex-fern", true, Some("local/actual")),
+            "swarm codex: codex-fern waiting for messages (thread id)"
         );
     }
 

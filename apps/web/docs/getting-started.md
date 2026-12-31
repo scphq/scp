@@ -20,7 +20,9 @@ swarm cloud status
 
 `swarm up` logs in if needed, links this machine's broker to the org hub and applies the setup plan. It then prints the wake-enabled launch command for each installed harness.
 
-On a fresh machine, `swarm up` and `swarm setup --write` give unnamed Claude Code and Codex sessions short codes like `claude-3fa9c2`, except in CI or with `swarm up --token`. Other harnesses keep folder names for now because their claims lack the session id the broker needs to find the same agent on resume.
+Code mode gives short codes to Claude Code sessions and workers started with `swarm spawn`. Codex and other harnesses keep folder names for now because the broker cannot yet reclaim their resumed sessions by session ID in every setup. Claude Code gets a code like `claude-3fa9c2` only with swarm's hooks in its settings. Otherwise it keeps the folder name.
+
+On a fresh machine, `swarm up` and `swarm setup --write` both install hooks for detected harnesses and select code mode, except in CI or with `swarm up --token`, which keep folder names. `swarm setup --no-hooks --write` skips hook installation. `swarm up` has no `--no-hooks` option.
 
 For agy, setup pre-approves [14 relay tools](/docs/harnesses#agy-permissions), including `relay_status` for read receipts. If an upgrade leaves rules pending removal, each `swarm up` keeps all agy rules and lists pending removals on stderr. Run `swarm setup --write` to remove them. It names each rule it removes and keeps your own rules.
 
@@ -109,7 +111,7 @@ swarm send parser "Also cover the empty-input case."  # message the worker
 swarm inbox --wait 50                                 # wait for its reply or handback
 ```
 
-In code mode, an untitled Claude Code or Codex session with a code handle shows a label like `Claude 3fa9c2`. Its hooks skip title inference if it has no parent and the claim carries neither `grant` nor `under`. Otherwise, hooks can infer a title from the session name in Claude Code, OpenCode or Kimi, or from the first line of the first prompt. An inferred title never overwrites one you set with `swarm set-title`.
+In code mode, an untitled Claude Code session with a code handle shows a label like `Claude 3fa9c2`. Its hooks skip title inference if it has no parent and the claim carries neither `grant` nor `under`. Otherwise, hooks can infer a title from the session name in Claude Code, OpenCode or Kimi, or from the first line of the first prompt. An inferred title never overwrites one you set with `swarm set-title`.
 
 An agent's now line (`swarm set-now`, or `relay_set_now` over MCP) is its tl;dr, shown in `swarm list` and on the dashboard. Every 10 prompts without a new one, the prompt hook reminds the agent to refresh it; `SCP_TLDR_EVERY` changes the interval, and 0 turns the reminder off.
 

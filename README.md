@@ -44,7 +44,9 @@ swarm claude --name orch         # or swarm codex, swarm pi, swarm opencode, swa
 swarm spawn --name w1 -- codex exec "Fix the tests"
 ```
 
-Fresh installs give unnamed Claude Code and Codex sessions short handles like `claude-3fa9c2`, except in CI or with `swarm up --token`. Other harnesses keep folder names. Existing installs keep folder names like `claude-fern` until you run `swarm setup --handles code --write`.
+Code mode gives short codes to Claude Code sessions and workers started with `swarm spawn`. Codex and other harnesses keep folder names for now because the broker cannot yet reclaim their resumed sessions by session ID in every setup. Claude Code gets a code like `claude-3fa9c2` only with swarm's hooks in its settings. Otherwise it keeps the folder name.
+
+On a fresh machine, `swarm up` and `swarm setup --write` both install hooks for detected harnesses and select code mode, except in CI or with `swarm up --token`, which keep folder names. `swarm setup --no-hooks --write` skips hook installation. `swarm up` has no `--no-hooks` option. Existing installs keep folder names like `claude-fern` until you run `swarm setup --handles code --write`.
 
 Setup pre-approves [14 relay tools for agy](https://scp.dev/docs/harnesses#agy-permissions), including read receipts. On upgrade, `swarm up` keeps existing rules and lists pending removals on stderr until `swarm setup --write` removes and names setup's obsolete rules. Setup keeps your own rules. Interactive agy prompts for other tools and `agy -p` refuses them unless you allow them.
 

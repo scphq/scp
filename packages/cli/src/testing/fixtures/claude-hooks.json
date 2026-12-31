@@ -1,0 +1,289 @@
+[
+  {
+    "name": "missing",
+    "draw": false
+  },
+  {
+    "name": "user",
+    "user": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "swarm hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": true
+  },
+  {
+    "name": "custom config directory",
+    "custom": true,
+    "user": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "'/opt/my tools/swarm' hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": true
+  },
+  {
+    "name": "project",
+    "project": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "/bin/node /app/node_modules/@scp-dev/cli/dist/cli.js hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": true
+  },
+  {
+    "name": "local",
+    "local": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "[ -x /bin/scp-hook ] && exec /bin/scp-hook swarm hook claude || exec swarm hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": true
+  },
+  {
+    "name": "disabled user",
+    "user": {
+      "disableAllHooks": true
+    },
+    "project": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "swarm hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": false
+  },
+  {
+    "name": "disabled project",
+    "project": {
+      "disableAllHooks": true
+    },
+    "user": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "swarm hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": false
+  },
+  {
+    "name": "disabled local",
+    "user": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "swarm hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "local": {
+      "disableAllHooks": true
+    },
+    "draw": false
+  },
+  {
+    "name": "other event",
+    "user": {
+      "hooks": {
+        "SessionEnd": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "swarm hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": false
+  },
+  {
+    "name": "not swarm",
+    "user": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "echo swarm hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": false
+  },
+  {
+    "name": "wrong provider",
+    "user": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "swarm hook codex"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": false
+  },
+  {
+    "name": "plugin only",
+    "user": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "swarm hook claude --cowork-only"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": false
+  },
+  {
+    "name": "not command",
+    "user": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "prompt",
+                "command": "swarm hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": false
+  },
+  {
+    "name": "broken",
+    "user": "broken",
+    "local": "directory",
+    "draw": false
+  },
+  {
+    "name": "broken alongside valid",
+    "project": "broken",
+    "local": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "swarm hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": true
+  },
+  {
+    "name": "bad structure",
+    "project": {
+      "hooks": {
+        "SessionStart": [
+          null,
+          {
+            "hooks": {}
+          }
+        ]
+      }
+    },
+    "draw": false
+  },
+  {
+    "name": "unrelated later command",
+    "user": {
+      "hooks": {
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "swarm hook codex && swarm hook claude"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "draw": false
+  }
+]

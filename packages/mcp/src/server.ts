@@ -3,7 +3,6 @@ import {
   type AgentSearchResult,
   agentSearchText,
   agentSearchUnavailable,
-  drawHandle,
   text,
   statusLine,
   str,
@@ -99,7 +98,7 @@ export interface RelayMcpOptions {
   /** the agent endpoint this shim claims: never the human inbox */
   claim: Claim
   /** settle a derived handle with the claim connection open. After a ticket refusal, observe even with a grant, including on retries. */
-  lookupClaim?: (claim: Claim, ticketRefused?: boolean) => Promise<Claim>
+  lookupClaim?: (claim: Claim) => Promise<Claim>
   /** MCP requests, newline-delimited JSON-RPC */
   input: AsyncIterable<Uint8Array | string> | ReadableStream<Uint8Array>
   /** one JSON-RPC line, newline included */
@@ -322,14 +321,12 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
     options.bound?.(claim)
   }
 
-  let ticketRefused = false
   // A concurrent relay_join and startup share the first observation.
   let settling: Promise<Claim> | undefined
-  async function firstClaim(claim: Claim, name?: string): Promise<Claim> {
+  async function firstClaim(claim: Claim): Promise<Claim> {
     if (claim.handle !== undefined || !options.lookupClaim) return claim
     if (bound?.handle !== undefined) return bound
-    if (name) return { ...claim, handle: drawHandle(claim.harness ?? "cli") }
-    settling ??= options.lookupClaim(claim, ticketRefused)
+    settling ??= options.lookupClaim(claim)
     try {
       bound = await settling
       return bound
@@ -362,7 +359,6 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
     }
     spend()
     if (options.lookupClaim && plain.derived) {
-      ticketRefused = true
       delete plain.handle
       bound = plain
       return next.hello({ claim: await firstClaim(plain), ...cwd })
@@ -681,7 +677,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
         let claim = "handle" in joined && joined.handle ? withJoinedHandle(current, joined.handle) : current
         const next = await options.connect()
         try {
-          if (options.lookupClaim && claim.handle === undefined) claim = await firstClaim(claim, name)
+          if (options.lookupClaim && claim.handle === undefined) claim = await firstClaim(claim)
           const hello = await next.hello({ transient: true, claim, join: { ...(name ? { handle: name } : {}), ...(under ? { under } : {}) } })
           me = hello.endpoint
         } finally {

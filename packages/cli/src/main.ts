@@ -369,14 +369,18 @@ agent sessions:
   ${CLI_NAME} setup [--cowork] [--write] [--no-hooks] [--block-stop-on-unread] [--join auto|manual] [--handles code|folder] [--undo] [--bin PATH] [--engine auto|ts|native]
                                                  mounts the shim and installs the hooks (--no-hooks: the shim only) in every installed
                                                  harness at user scope; prints the plan, --write applies it, --undo removes what it added
-  ${CLI_NAME} setup --handles code|folder --write   selects short codes or folder names for Claude Code and Codex sessions
+  ${CLI_NAME} setup --handles code|folder --write   code gives short codes to Claude Code sessions and workers started with ${CLI_NAME} spawn.
+                                                 Codex and other harnesses keep folder names for now because the broker cannot yet
+                                                 reclaim their resumed sessions by session ID in every setup. Claude Code keeps its
+                                                 folder name without swarm's hooks in its settings. ${CLI_NAME} up and ${CLI_NAME} setup --write
+                                                 install hooks. Only setup accepts --no-hooks.
   ${CLI_NAME} setup --cowork [--bin PATH]            builds the Cowork plugin zip in SCP state, ready to upload in Claude
   ${CLI_NAME} setup claude-desktop [--out FILE] [--open] [--bin PATH]
                                                  builds scp.mcpb, the Claude desktop chat extension (pull only: relay_inbox), and
                                                  says how to install it; --open opens it
   ${CLI_NAME} hook <harness> [event]             what those hooks run: one event from the hook JSON on stdin; prints only the reply
   A session's shim and hooks share one endpoint, keyed by $SCP_SESSION, else the harness process's pid and start time.
-  Without --as or $SCP_NAME the handle is <harness>-<worktree>; labels gain machine=<short hostname>.
+  Without --as or $SCP_NAME the folder handle is <harness>-<worktree>; labels gain machine=<short hostname>.
   A Claude Code subagent's hooks give it a child endpoint, <session handle>-<short type>-<first 4 of its id>, whose messages
   reach it after its tools; its shell is the session's, so it acts as that child with --as.
   Grok runs the Claude Code hooks, labelled grok; Muse takes them as a plugin; Codex runs new hooks after /hooks review.

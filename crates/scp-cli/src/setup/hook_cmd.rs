@@ -4,7 +4,7 @@ use crate::args::js_string;
 use crate::fleet::json::Json;
 use crate::fleet::view::text;
 use scp_core::protocol::CLI_NAME;
-use scp_mcp::render::js_space;
+pub(super) use scp_mcp::hook_settings::our_command;
 
 pub use crate::fleet::mounts::{hook_client, shell_words};
 
@@ -370,175 +370,6 @@ pub fn opencode_plugin(block_stop: bool, launch: &HookLaunch) -> String {
     head + &OPENCODE_BODY.replace("@@LAUNCH@@", &call)
 }
 
-/// a word of a hook command's launcher: no space, quote or shell operator
-fn word_char(c: char) -> bool {
-    !(js_space(c)
-        || matches!(
-            c,
-            '\'' | '"' | ';' | '|' | '&' | '<' | '>' | '`' | '$' | '\\'
-        ))
-}
-
-/// the end of `lit` when `s` has it at `at`
-fn lit(s: &[char], at: usize, lit: &str) -> Option<usize> {
-    let mut end = at;
-    for c in lit.chars() {
-        if s.get(end) != Some(&c) {
-            return None;
-        }
-        end += 1;
-    }
-    Some(end)
-}
-
-fn word_end(s: &[char], at: usize) -> usize {
-    s[at.min(s.len())..]
-        .iter()
-        .position(|c| !word_char(*c))
-        .map_or(s.len(), |n| at + n)
-}
-
-/// every place `(?:[^']|'\\'')*` from `at` can end, shortest first
-fn quoted_ends(s: &[char], at: usize) -> Vec<usize> {
-    let mut ends = vec![at];
-    let mut end = at;
-    while end < s.len() {
-        end = if s[end] != '\'' {
-            end + 1
-        } else if let Some(next) = lit(s, end, "'\\''") {
-            next
-        } else {
-            break;
-        };
-        ends.push(end);
-    }
-    ends
-}
-
-/// every place `\s+` from `at` can end
-fn spaces(s: &[char], at: usize) -> Vec<usize> {
-    let mut ends = Vec::new();
-    let mut end = at;
-    while end < s.len() && js_space(s[end]) {
-        end += 1;
-        ends.push(end);
-    }
-    ends
-}
-
-/// every place a launcher word ending in `ending` can end: bare or with a path, plain or single-quoted
-fn word_ending(s: &[char], at: usize, ending: &str) -> Vec<usize> {
-    let slashed = format!("/{ending}");
-    let mut ends: Vec<usize> = (at..=word_end(s, at))
-        .filter_map(|p| lit(s, p, &slashed))
-        .collect();
-    ends.extend(lit(s, at, ending));
-    if s.get(at) == Some(&'\'') {
-        let quoted = format!("/{ending}'");
-        ends.extend(
-            quoted_ends(s, at + 1)
-                .into_iter()
-                .filter_map(|p| lit(s, p, &quoted)),
-        );
-    }
-    ends.extend(lit(s, at, &format!("'{ending}'")));
-    ends
-}
-
-const CLI_SCRIPTS: [&str; 2] = ["/@scp-dev/cli/dist/cli.js", "/packages/cli/dist/cli.js"];
-
-/// every place the CLI's script path, plain or single-quoted, can end
-fn script_ends(s: &[char], at: usize) -> Vec<usize> {
-    let mut ends: Vec<usize> = (at..=word_end(s, at))
-        .flat_map(|p| CLI_SCRIPTS.iter().filter_map(move |tail| lit(s, p, tail)))
-        .collect();
-    if s.get(at) == Some(&'\'') {
-        for p in quoted_ends(s, at + 1) {
-            for tail in CLI_SCRIPTS {
-                ends.extend(lit(s, p, &format!("{tail}'")));
-            }
-        }
-    }
-    ends
-}
-
-fn word_break(s: &[char], at: usize) -> bool {
-    at == s.len() || js_space(s[at])
-}
-
-/// whether a command (its guard removed) starts this CLI's hook: the launcher is the first command word, never an argument or a later
-/// shell command
-fn runs_our_hook(command: &str) -> bool {
-    let s: Vec<char> = command.chars().collect();
-    let s = s.as_slice();
-    let mut starts = vec![0];
-    for end in word_ending(s, 0, "scp-hook") {
-        starts.extend(spaces(s, end));
-    }
-    starts.iter().any(|&start| {
-        let swarm = word_ending(s, start, CLI_NAME).into_iter().any(|end| {
-            spaces(s, end)
-                .into_iter()
-                .any(|at| lit(s, at, "hook").is_some_and(|h| word_break(s, h)))
-        });
-        swarm
-            || word_ending(s, start, "node").into_iter().any(|end| {
-                spaces(s, end).into_iter().any(|at| {
-                    script_ends(s, at).into_iter().any(|script| {
-                        spaces(s, script).into_iter().any(|at| {
-                            lit(s, at, "hook").is_some_and(|h| {
-                                spaces(s, h).into_iter().any(|at| {
-                                    s.get(at).is_some_and(char::is_ascii_lowercase) && {
-                                        let end = s[at + 1..]
-                                            .iter()
-                                            .position(|c| {
-                                                !(c.is_ascii_lowercase()
-                                                    || c.is_ascii_digit()
-                                                    || *c == '-')
-                                            })
-                                            .map_or(s.len(), |n| at + 1 + n);
-                                        word_break(s, end)
-                                    }
-                                })
-                            })
-                        })
-                    })
-                })
-            })
-    })
-}
-
-/// `command` without a leading native guard `[ -x N ] && exec N `
-fn strip_guard(command: &str) -> String {
-    let s: Vec<char> = command.chars().collect();
-    let Some(at) = lit(&s, 0, "[ -x ") else {
-        return command.to_owned();
-    };
-    let mut ends: Vec<usize> = (at..=word_end(&s, at)).rev().collect();
-    if s.get(at) == Some(&'\'') {
-        ends.extend(
-            quoted_ends(&s, at + 1)
-                .into_iter()
-                .rev()
-                .filter(|p| s.get(*p) == Some(&'\''))
-                .map(|p| p + 1),
-        );
-    }
-    for end in ends {
-        let native = &s[at..end];
-        let Some(after) = lit(&s, end, " ] && exec ") else {
-            continue;
-        };
-        if s.len() > after + native.len()
-            && s[after..after + native.len()] == *native
-            && s[after + native.len()] == ' '
-        {
-            return s[after + native.len() + 1..].iter().collect();
-        }
-    }
-    command.to_owned()
-}
-
 /// `String(value)` on a parsed JSON value: an object with its own `toString` key has no string form, and throws
 pub(super) fn js_to_string(value: &Json) -> Result<String, String> {
     match value {
@@ -569,14 +400,6 @@ pub fn ours(handler: &Json, prefixes: &[String]) -> Result<bool, String> {
     Ok(our_command(&full, prefixes))
 }
 
-pub(super) fn our_command(full: &str, prefixes: &[String]) -> bool {
-    let command = strip_guard(full);
-    runs_our_hook(&command)
-        || prefixes
-            .iter()
-            .any(|prefix| command.starts_with(&format!("{prefix} hook ")))
-}
-
 /// whether a Claude Code or Codex settings file already runs our hooks; false when it is missing or unreadable
 pub fn has_our_hooks(file: &str, prefixes: &[String]) -> bool {
     let Ok(bytes) = std::fs::read(file) else {
@@ -590,23 +413,11 @@ pub fn has_our_hooks(file: &str, prefixes: &[String]) -> bool {
         Some(hooks @ Json::Obj(_)) => hooks.entries().into_iter().map(|(_, v)| v).collect(),
         _ => return false,
     };
-    let handlers = groups
-        .iter()
-        .filter(|groups| matches!(groups, Json::Arr(_)))
-        .flat_map(|groups| groups.items())
-        .filter_map(|group| match group.get("hooks") {
-            Some(Json::Arr(handlers)) => Some(handlers),
-            _ => None,
-        })
-        .flatten();
-    for handler in handlers {
-        match ours(handler, prefixes) {
-            Ok(true) => return true,
-            Ok(false) => {}
-            Err(_) => return false,
-        }
-    }
-    false
+    scp_mcp::hook_settings::has_handler(
+        groups.into_iter().flat_map(Json::items),
+        |group| group.get("hooks").map(Json::items).unwrap_or_default(),
+        |handler| ours(handler, prefixes),
+    )
 }
 
 /// `value` spread into an array literal as JavaScript does, or the TypeError it throws

@@ -1,4 +1,4 @@
-import { CLI_NAME, drawHandle } from "@scp-dev/core"
+import { CLI_NAME } from "@scp-dev/core"
 import { readProcessKey, readSessionMarker, relayDir } from "@scp-dev/broker"
 import { connectShell, localHandle, PS_UNREAD, RelayUsage, walkNow } from "./common"
 import { codeHandles } from "./relay"
@@ -61,7 +61,7 @@ export async function joinCommand(values: Values, positionals: string[], cwd: st
     : identified
   const client = await connectShell(dir, tool, codex)
   try {
-    const claim = initial.handle !== undefined ? initial : handle ? { ...initial, handle: drawHandle(initial.harness) } : await codeLookup(dir)(initial)
+    const claim = initial.handle !== undefined ? initial : await codeLookup(dir, process.env)(initial)
     const hello = await client.hello({ transient: true, claim, join: { ...(handle ? { handle } : {}), ...(under ? { under } : {}) } })
     const view = hello.endpoint!
     if (values.json === true) out(JSON.stringify(view, null, 2))
