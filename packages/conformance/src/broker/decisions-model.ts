@@ -2,21 +2,24 @@
  * A reference model of SPEC 7.14 decisions, derived from the spec text alone, a seeded generator of command sequences over
  * three agents and the human (two connections of one endpoint), and the view of each answer the test compares whole.
  *
- * Not settled by the spec, so never generated, and where the model would have to choose it throws instead:
- * - the code for a required text (title, label, ref) that cleans to nothing: 7.14 asks for 1 to N characters but names
- *   `too_large` only for a text over its length; likewise a decision missing `title` or `options`;
+ * Not settled by the spec, so never generated; where the model would have to choose, it throws instead:
  * - what counts as whitespace in 7.14's cleaning. VT, FF, U+001C to U+001F, NEL and U+FEFF are 7.9 control characters and
- *   whitespace by some definitions, so in a one-line member, where whitespace becomes one space before controls go, they
- *   either become a space or vanish. The generator puts them only in `context` and notes, and other whitespace (NBSP and
- *   the like) nowhere;
- * - a reply without a choice to a decision from an agent that cannot name it: 7.14 refuses any reply to a decision not from
- *   its human `invalid_params` at check 3a, 7.3 check 12 refuses an unnamed `reply_to` `not_found`;
- * - whether credentials are scanned before or after cleaning, so no credential is split by a removable character;
- * - the order of two faults inside check 3a, so each faulty send carries one.
+ *   whitespace by some definitions; in a one-line member, where whitespace becomes one space before controls go, they
+ *   either become a space or vanish. Both brokers make U+FEFF a space. The generator puts them only in `context` and
+ *   notes, and other whitespace (NBSP and the like) nowhere;
+ * - a reply without a choice to a decision from an agent that cannot name it: 7.14, and 7.3 placing check 3a before check
+ *   12, point to `invalid_params`, while check 12 refuses an unnamed `reply_to` `not_found`; both brokers answer `not_found`;
+ * - whether credentials are scanned before or after cleaning, so no credential is split by a removable character; both
+ *   brokers scan the cleaned text;
+ * - the order of two faults with different codes inside check 3a, so each faulty send carries one.
+ *
+ * Implied but not stated: a decision missing `title` or `options`, or with a title, label or ref that cleans to nothing, is
+ * not well formed, and `invalid_params` is the only code of check 3a that fits; 7.14 names no code for it.
  *
  * Settled by 7.14 but not covered: expiry and purge, closing with the asker's incarnation, takeover and merge, answering
  * after the sweep removed the delivery, the `publish` refusal, stored values that count as none, the judge, scope and
- * policy, receipts, a hub ignoring both members, and the mixed version rules.
+ * policy, receipts, a hub ignoring both members, and the mixed version rules. Not compared: hop, presence fields of a
+ * fresh delivery, and the time an id encodes beyond a minute of the test's clock.
  */
 
 export const AGENTS = ["a", "b", "c"] as const;
@@ -27,13 +30,18 @@ export type Who = Agent | (typeof HUMANS)[number];
 export type Ref = number | string;
 export type Params = Record<string, unknown>;
 export type Send = { op: "send"; by: Who; method: "ask" | "send"; params: Params; reply?: Ref };
-export type Cmd = Send | { op: "list"; by: Who; params: Params; after?: Ref | undefined } | { op: "wait"; by: Who; ref: number } | { op: "inbox"; ref: number };
+export type Cmd =
+  | Send
+  | { op: "list"; by: Who; params: Params; after?: Ref | undefined }
+  | { op: "wait"; by: Who; ref: number }
+  | { op: "inbox"; ref: number; limit?: number }
+  | { op: "ack"; ref: number };
 
 export type Option = { id: string; label: string; effect?: string | undefined; recommended?: true | undefined };
 export type Decision = { type: string; title: string; context?: string | undefined; options: Option[]; refs?: string[] | undefined };
 /** a stored message; its id, thread and deliveries are filled from the broker's first answer */
 export type Sent = { id: string; thread: string; deliveries?: unknown };
-export type Answer = { reply: Sent; choice?: string | undefined; text: string };
+export type Answer = { reply: Sent; choice?: string | undefined; text: string; dataClass: string; mime: string };
 /** a message an agent sent the human; `seq` is the human's delivery */
 export type Asked = Sent & {
   asker: Agent;
@@ -45,6 +53,7 @@ export type Asked = Sent & {
   ttl: number;
   requireReply?: true | undefined;
   seq?: number | undefined;
+  acked?: true | undefined;
   answer?: Answer | undefined;
 };
 
@@ -54,7 +63,8 @@ export type Expected =
   | { sent: Sent; fresh: boolean; ask: boolean; to: string; thread?: string | undefined; asked?: Asked | undefined }
   | { list: Asked[]; next: string | null }
   | { wait: Asked }
-  | { inbox: Asked };
+  | { inbox: Asked }
+  | { acked: number };
 
 /** a well-formed id (section 7.2) no broker issues: its time part is the epoch */
 export const UNKNOWN = `msg_${"0".repeat(25)}`;
@@ -83,11 +93,13 @@ const CLASSES = [
 const CONTROL = new RegExp(`[${CLASSES.flat().join("")}]`, "gu");
 // whitespace by some definition; 7.14 does not say which
 const MAYBE_SPACE = ["\u000b", "\u000c", ...range(0x1c, 0x1f), "\u0085", "\ufeff"];
+const MAYBE = new RegExp(`[${MAYBE_SPACE.join("")}]`, "u");
 const SPACE = /[ \t\n\r]+/g;
 
 const multi = (s: string) => s.replace(CONTROL, "").replace(/^[ \t\n\r]+|[ \t\n\r]+$/g, "");
 /** a one-line member: whitespace runs become one space first, then control characters go and the ends are trimmed */
-const line = (s: string) => multi(s.replace(SPACE, " "));
+const line = (s: string) =>
+  MAYBE.test(s) ? gap("whether VT, FF, U+001C to U+001F, NEL and U+FEFF are whitespace in a one-line member") : multi(s.replace(SPACE, " "));
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const absent = (v: unknown) => v === undefined || v === null;
 const isHuman = (who: Who) => who === "human" || who === "human2";
@@ -102,36 +114,42 @@ function badText(v: unknown): boolean {
 }
 const strings = (v: unknown): string[] =>
   typeof v === "string" ? [v] : Array.isArray(v) ? v.flatMap(strings) : isObject(v) ? Object.values(v).flatMap(strings) : [];
-/** a one-line required text, cleaned */
-const required = (s: string) => line(s) || gap("the code for a required text that cleans to nothing");
 
-/** the stored form of a decision, or the code its first fault is refused with */
+/** the stored form of a decision, or the code check 3a refuses it with */
 export function store(d: unknown): Decision | string {
-  if (!isObject(d) || Object.keys(d).some((k) => !["type", "title", "context", "options", "refs"].includes(k))) return "invalid_params";
-  if (absent(d.title) || absent(d.options)) gap("a decision missing a required member");
-  if (!absent(d.type) && (typeof d.type !== "string" || !TYPE.test(d.type))) return "invalid_params";
-  if (typeof d.title !== "string") return "invalid_params";
-  const title = required(d.title);
-  if (title.length > 200) return "too_large";
-  if (!absent(d.context) && typeof d.context !== "string") return "invalid_params";
-  const context = typeof d.context === "string" ? multi(d.context) : "";
-  if (context.length > 4096) return "too_large";
-  if (!Array.isArray(d.options) || d.options.length < 1 || d.options.length > 16) return "invalid_params";
+  if (!isObject(d)) return "invalid_params";
+  const codes = new Set<string>();
+  // a missing member or a required text that cleans to nothing is not well formed: invalid_params, check 3a
+  const member = (v: unknown, max: number, clean: (s: string) => string, needed: boolean) => {
+    if (typeof v !== "string") {
+      if (needed || !absent(v)) codes.add("invalid_params");
+      return "";
+    }
+    const text = clean(v);
+    if (needed && !text) codes.add("invalid_params");
+    if (text.length > max) codes.add("too_large");
+    return text;
+  };
+  if (Object.keys(d).some((k) => !["type", "title", "context", "options", "refs"].includes(k))) codes.add("invalid_params");
+  if (!absent(d.type) && (typeof d.type !== "string" || !TYPE.test(d.type))) codes.add("invalid_params");
+  const title = member(d.title, 200, line, true);
+  const context = member(d.context, 4096, multi, false);
+  if (!Array.isArray(d.options) || d.options.length < 1 || d.options.length > 16) codes.add("invalid_params");
   const options: Option[] = [];
-  for (const o of d.options as unknown[]) {
-    if (!isObject(o) || Object.keys(o).some((k) => !["id", "label", "effect", "recommended"].includes(k))) return "invalid_params";
-    if (typeof o.id !== "string" || !OPTION_ID.test(o.id) || options.some((x) => x.id === o.id)) return "invalid_params";
-    if (typeof o.label !== "string" || (!absent(o.effect) && typeof o.effect !== "string")) return "invalid_params";
-    if (!absent(o.recommended) && typeof o.recommended !== "boolean") return "invalid_params";
-    const label = required(o.label);
-    const effect = typeof o.effect === "string" ? line(o.effect) : "";
-    if (label.length > 200 || effect.length > 280) return "too_large";
-    options.push({ id: o.id, label, effect: effect || undefined, recommended: o.recommended === true || undefined });
+  for (const o of Array.isArray(d.options) ? (d.options as unknown[]) : []) {
+    if (!isObject(o) || Object.keys(o).some((k) => !["id", "label", "effect", "recommended"].includes(k))) codes.add("invalid_params");
+    if (!isObject(o)) continue;
+    if (typeof o.id !== "string" || !OPTION_ID.test(o.id) || options.some((x) => x.id === o.id)) codes.add("invalid_params");
+    if (!absent(o.recommended) && typeof o.recommended !== "boolean") codes.add("invalid_params");
+    const label = member(o.label, 200, line, true);
+    const effect = member(o.effect, 280, line, false);
+    options.push({ id: o.id as string, label, effect: effect || undefined, recommended: o.recommended === true || undefined });
   }
-  if (options.filter((o) => o.recommended).length > 1) return "invalid_params";
-  if (!absent(d.refs) && (!Array.isArray(d.refs) || d.refs.length > 8 || d.refs.some((r) => typeof r !== "string"))) return "invalid_params";
-  const refs = ((d.refs ?? []) as string[]).map(required);
-  if (refs.some((r) => r.length > 512)) return "too_large";
+  if (options.filter((o) => o.recommended).length > 1) codes.add("invalid_params");
+  if (!absent(d.refs) && (!Array.isArray(d.refs) || d.refs.length > 8)) codes.add("invalid_params");
+  const refs = (Array.isArray(d.refs) ? (d.refs as unknown[]) : []).map((r) => member(r, 512, line, true));
+  if (codes.size > 1) gap("the order of two faults with different codes inside check 3a");
+  if (codes.size) return [...codes][0]!;
   return { type: (d.type as string | null | undefined) ?? "choice", title, context: context || undefined, options, refs: refs.length ? refs : undefined };
 }
 
@@ -144,15 +162,24 @@ export function bodyOf(d: Decision): string {
     .join("\n\n");
 }
 
-/** section 6.3: `me/` is `local/`, a bare handle is a local agent */
+/** the human's rendered address (section 6.3); no handle can equal it */
+export const HUMAN = "local/";
+const agent = (handle: string) => `local/${handle}`;
+/** section 6.3: each recipient as its rendered address; `me/` is `local/`, a bare handle a local agent */
 const recipients = (to: unknown) =>
-  (Array.isArray(to) ? to : [to]).map((t) => (typeof t !== "string" ? "?" : t === "local/" || t === "me/" ? "human" : t.replace(/^(local|me)\//, "")));
+  (Array.isArray(to) ? to : [to]).map((t) => (typeof t !== "string" ? "?" : t.startsWith("me/") ? agent(t.slice(3)) : t.includes("/") ? t : agent(t)));
 const only = (to: string[], who: string) => to.length === 1 && to[0] === who;
 const fail = (error: string, message?: string): Expected => ({ error, message });
 
 export class Model {
   readonly asked: Asked[] = [];
   private keys = new Map<string, { hash: string; sent: Sent; asked?: Asked | undefined }>();
+  /** section 7.5: who sent or received in each message's thread, read once the broker has named the thread */
+  private members: { sent: Sent; who: string }[] = [];
+
+  private member(thread: string, who: string) {
+    return this.members.some((m) => m.sent.thread === thread && m.who === who);
+  }
 
   id(ref: Ref) {
     return typeof ref === "number" ? this.asked[ref]!.id : ref;
@@ -161,6 +188,13 @@ export class Model {
   step(cmd: Cmd): Expected {
     if (cmd.op === "send") return this.send(cmd);
     if (cmd.op === "inbox") return { inbox: this.asked[cmd.ref]! };
+    // section 7.11: acknowledging a decision is not answering it
+    if (cmd.op === "ack") {
+      const asked = this.asked[cmd.ref]!;
+      const acked = asked.acked ? 0 : 1;
+      asked.acked = true;
+      return { acked };
+    }
     // section 7.12
     if (cmd.op === "wait") {
       const asked = this.asked[cmd.ref]!;
@@ -176,40 +210,46 @@ export class Model {
 
   private send(cmd: Send): Expected {
     const p = cmd.params;
-    const sender = isHuman(cmd.by) ? "human" : (cmd.by as Agent);
+    const from = isHuman(cmd.by) ? HUMAN : agent(cmd.by);
     const kind = cmd.method === "ask" ? "request" : ((p.kind as string | undefined) ?? "message");
     const to = recipients(p.to);
     const parent = cmd.reply === undefined ? undefined : this.id(cmd.reply);
     const target = parent === undefined ? undefined : this.asked.find((a) => a.id === parent);
-    const named = !!target && (sender === "human" || sender === target.asker);
+    const asker = target && agent(target.asker);
+    const named = !!target && this.member(target.thread, from);
     // section 7.3 check 3a, as section 7.14 states it
-    if (("decision" in p || "choice" in p) && badText(p)) return fail("invalid_params");
+    const codes = new Set<string>();
+    if (("decision" in p || "choice" in p) && badText(p)) codes.add("invalid_params");
     let decision: Decision | undefined;
     let body = p.body as string | undefined;
     let choice: string | undefined;
     if ("decision" in p) {
-      if (sender === "human" || kind !== "request" || "choice" in p || "body" in p || !only(to, "human")) return fail("invalid_params");
+      if (from === HUMAN || kind !== "request" || "choice" in p || "body" in p || !only(to, HUMAN)) codes.add("invalid_params");
       const stored = store(p.decision);
-      if (typeof stored === "string") return fail(stored);
-      if (strings(p.decision).some((s) => SECRET.test(s))) return fail("secret_refused");
-      decision = stored;
-      body = bodyOf(stored);
+      if (typeof stored === "string") codes.add(stored);
+      else [decision, body] = [stored, bodyOf(stored)];
+      if (strings(p.decision).some((s) => SECRET.test(s))) codes.add("secret_refused");
     } else if ("choice" in p) {
-      if (typeof p.choice !== "string" || !OPTION_ID.test(p.choice) || ("body" in p && typeof p.body !== "string")) return fail("invalid_params");
-      if (kind !== "reply" || parent === undefined) return fail("invalid_params");
-      if (!named) return fail("not_found");
-      const option = target.decision?.options.find((o) => o.id === p.choice);
-      if (!option || sender !== "human" || !only(to, target.asker)) return fail("invalid_params");
-      if (SECRET.test(p.choice) || SECRET.test(body ?? "")) return fail("secret_refused");
-      choice = option.id;
-      body = `[${option.id}] ${option.label}${body ? `\n\n${body}` : ""}`;
-    } else {
-      // section 7.6: a reply is a send with kind reply
-      if (kind === "reply" && target?.decision) {
-        if (!named) gap("a reply without a choice to a decision from an agent that cannot name it");
-        if (sender !== "human" || !only(to, target.asker)) return fail("invalid_params");
+      if (typeof p.choice !== "string" || !OPTION_ID.test(p.choice) || ("body" in p && typeof p.body !== "string")) codes.add("invalid_params");
+      else if (kind !== "reply" || parent === undefined) codes.add("invalid_params");
+      // a message the sender cannot name is not_found, before what it would answer
+      else if (!named) codes.add("not_found");
+      else {
+        const option = target.decision?.options.find((o) => o.id === p.choice);
+        if (!option || from !== HUMAN || !only(to, asker!)) codes.add("invalid_params");
+        else [choice, body] = [option.id, `[${option.id}] ${option.label}${body ? `\n\n${body}` : ""}`];
       }
-      if (sender === "human" ? parent === undefined : !only(to, "human")) throw new Error("the generator sends only between an agent and the human");
+      if ([p.choice, p.body].some((s) => typeof s === "string" && SECRET.test(s))) codes.add("secret_refused");
+    } else if (kind === "reply" && target?.decision) {
+      // section 7.6: a reply is a send with kind reply
+      if (!named) gap("a reply without a choice to a decision from an agent that cannot name it");
+      if (from !== HUMAN || !only(to, asker!)) codes.add("invalid_params");
+    }
+    if (codes.size > 1) gap("the order of two faults with different codes inside check 3a");
+    if (codes.size) return fail([...codes][0]!);
+    if (!("decision" in p) && !("choice" in p)) {
+      if (from === HUMAN ? parent === undefined : !only(to, HUMAN)) throw new Error("the generator sends only between an agent and the human");
+      // section 7.3 check 10
       if (SECRET.test(body ?? "")) return fail("secret_refused");
     }
     // section 7.3 check 12
@@ -229,25 +269,25 @@ export class Model {
       decision ?? null,
       choice ?? null,
     ]);
-    const key = typeof p.client_id === "string" ? `${sender}\n${p.client_id}` : undefined;
+    const key = typeof p.client_id === "string" ? `${from}\n${p.client_id}` : undefined;
     const kept = key === undefined ? undefined : this.keys.get(key);
-    const delivered = to[0] === "human" ? "local/" : `local/${to[0]}`;
+    const delivered = to[0]!;
     if (kept) {
       if (kept.hash !== hash) return fail("invalid_params");
       return { sent: kept.sent, fresh: false, ask: cmd.method === "ask", to: delivered, thread: kept.sent.thread, asked: kept.asked };
     }
     // section 7.14, Answers, at check 22; section 7.12 returns the first reply
-    const answers = sender === "human" && kind === "reply" && !!target && only(to, target.asker);
+    const answers = from === HUMAN && kind === "reply" && !!target && only(to, asker!);
     if (answers && target.decision && target.answer) return fail("invalid_params", "this decision is already answered");
 
     // section 7.5
     const thread = target?.thread ?? (p.thread as string | undefined);
     const sent: Sent = { id: "", thread: thread ?? "" };
     let asked: Asked | undefined;
-    if (sender !== "human") {
+    if (from !== HUMAN) {
       asked = {
         ...sent,
-        asker: sender,
+        asker: cmd.by as Agent,
         kind,
         replyTo: parent,
         decision,
@@ -257,13 +297,19 @@ export class Model {
         requireReply: p.require_reply === true || undefined,
       };
       this.asked.push(asked);
-    } else if (answers && !target.answer) target.answer = { reply: sent, choice, text: body ?? "" };
+    } else if (answers && !target.answer) {
+      const [dataClass, mime] = [(p.data_class as string | undefined) ?? "public", (p.mime as string | undefined) ?? "text/markdown"];
+      target.answer = { reply: sent, choice, text: body ?? "", dataClass, mime };
+    }
+    // section 7.3: a send acknowledges the sender's own delivery of its parent
+    if (from === HUMAN && target) target.acked = true;
+    for (const who of [from, ...to]) this.members.push({ sent: asked ?? sent, who });
     if (key) this.keys.set(key, { hash, sent: asked ?? sent, asked });
     return { sent: asked ?? sent, fresh: true, ask: cmd.method === "ask", to: delivered, thread, asked };
   }
 }
 
-/** markers for a valid id and a new thread no broker has issued before; no wire value equals them */
+/** markers for a valid id and a new thread no broker has issued before; the test wraps every other wire value, so none equals them */
 export const NEW_ID = { new: "id" };
 export const NEW_THREAD = { new: "thread" };
 
@@ -274,11 +320,12 @@ export function envelope(a: Asked, seq?: number) {
     thread: a.thread,
     reply_to: a.replyTo ?? null,
     kind: a.kind,
-    from: `local/${a.asker}`,
-    to: "local/",
+    from: { address: agent(a.asker), endpoint: agent(a.asker) },
+    to: HUMAN,
     body: { text: a.decision ? bodyOf(a.decision) : undefined, mime: a.mime },
     data_class: a.dataClass,
     ttl: a.ttl,
+    created: true,
     require_reply: a.requireReply,
     decision: a.decision,
     choice: undefined,
@@ -294,10 +341,12 @@ const replied = (a: Asked) =>
           thread: a.thread,
           reply_to: a.id,
           kind: "reply",
-          from: "local/",
-          to: `local/${a.asker}`,
+          from: { address: HUMAN, endpoint: HUMAN },
+          to: agent(a.asker),
+          data_class: a.answer.dataClass,
           choice: a.answer.choice,
-          body: a.answer.text,
+          body: { text: a.answer.text, mime: a.answer.mime },
+          decision: undefined,
         },
       }
     : { pending: true };
@@ -307,12 +356,14 @@ export function want(e: Expected): unknown {
   // section 5.5
   if ("error" in e) return { error: e.error, rpc: e.error === "invalid_params" ? -32602 : -32000, message: e.message };
   if ("sent" in e) {
-    const wait = e.ask ? (e.fresh ? { pending: true } : replied(e.asked!)) : {};
-    if (e.fresh) return { id: NEW_ID, thread: e.thread ?? NEW_THREAD, deliveries: [e.to], ...wait };
+    const wait = e.ask ? (e.fresh || !e.asked ? { pending: true } : replied(e.asked)) : {};
+    if (e.fresh) return { id: NEW_ID, thread: e.thread ?? NEW_THREAD, deliveries: [{ address: e.to, endpoint: e.to }], ...wait };
     return { id: e.sent.id, thread: e.sent.thread, deliveries: e.sent.deliveries, duplicate: true, ...wait };
   }
   if ("list" in e) return { decisions: e.list.map((a) => envelope(a)), next: e.next };
-  if ("inbox" in e) return { messages: [envelope(e.inbox, e.inbox.seq)] };
+  // section 7.11: `next` is the last sequence returned
+  if ("inbox" in e) return { messages: [envelope(e.inbox, e.inbox.seq)], next: e.inbox.seq };
+  if ("acked" in e) return { acked: e.acked };
   return replied(e.wait);
 }
 
@@ -335,8 +386,24 @@ type Rng = ReturnType<typeof rng>;
 const WORD = [..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?()'&<é中😀\u200d"];
 const RUNS = [" ", "  ", "\t", "\n", " \r\n ", " \u0007 "];
 const BREAKS = [" ", "\n", "\n\n", "\t", "  "];
-// U+0000 is refused, so never planted
-const PLANTED = CLASSES.map((c) => c.filter((x) => x !== "\u0000"));
+// section 7.9 again, kept apart from CLASSES so a class missing there is still planted; U+0000 is refused, so never
+const PLANTED = [
+  [...range(0x01, 0x08), "\u000b", "\u000c", ...range(0x0e, 0x1f)],
+  range(0x7f, 0x9f),
+  ["\u00ad"],
+  ["\u061c"],
+  ["\u180e"],
+  ["\u200b"],
+  ["\u200e", "\u200f"],
+  range(0x202a, 0x202e),
+  range(0x2066, 0x2069),
+  ["\u2060"],
+  range(0x2061, 0x2064),
+  range(0x206a, 0x206f),
+  ["\ufeff"],
+  range(0xfff9, 0xfffb),
+  ["\u{e0001}", ...range(0xe0020, 0xe007f)],
+];
 const ONE_LINE = PLANTED.map((c) => c.filter((x) => !MAYBE_SPACE.includes(x))).filter((c) => c.length);
 const control = (r: Rng, multiline: boolean) => r.pick(r.pick(multiline ? PLANTED : ONE_LINE));
 const EDGES = [" ", "\n", "\t ", " \r\n"];
@@ -344,8 +411,8 @@ const BADS = ["\u0000", "\ud800", "\udc00"];
 const CREDENTIAL = `sk-ant-${"x".repeat(30)}`;
 // shortcut: the me/ and bare forms of section 6.3 go only where no envelope is read, since both brokers copy the form into
 // the envelope's to (the todo in human-address.test.ts); send them everywhere once that passes
-const HUMAN = ["local/", ["local/"]];
-const ALIASED = [...HUMAN, "me/"];
+const TO_HUMAN = ["local/", ["local/"]];
+const ALIASED = [...TO_HUMAN, "me/"];
 const aliased = (r: Rng, agent: Agent) => r.pick<unknown>([`local/${agent}`, agent, `me/${agent}`]);
 
 /**
@@ -466,9 +533,9 @@ const ASK_FAULTS: ((r: Rng, d: D, c: Send) => void)[] = [
   (r, d) => {
     const bad = r.pick(BADS);
     const field = r.pick(["title", "context", "label", "ref"]);
-    if (field === "title") d.title += bad;
+    if (field === "title") d.title = `${words(r)}${bad}`;
     else if (field === "context") d.context = `${words(r)}${bad}`;
-    else if (field === "label") r.pick(d.options as D[]).label += bad;
+    else if (field === "label") r.pick(d.options as D[]).label = `${words(r)}${bad}`;
     else d.refs = [`${words(r)}${bad}`];
   },
   // a key of the send itself, which no other rule refuses
@@ -483,7 +550,19 @@ const ASK_FAULTS: ((r: Rng, d: D, c: Send) => void)[] = [
   },
   (_, d) => (d.type = `scp_${"a".repeat(20)}`),
   (r, d) => (r.pick(d.options as D[]).id = `kre_${"a".repeat(20)}`),
-  (r, _, c) => (c.params.to = r.pick(["local/b", "b", "me/b", "local/nobody", ["local/", "b"], ["local/", "local/"], ["local/", "me/"]])),
+  (r, _, c) =>
+    (c.params.to = r.pick([
+      "local/b",
+      "b",
+      "me/b",
+      "local/nobody",
+      "human",
+      "local/human",
+      "me/human",
+      ["local/", "b"],
+      ["local/", "local/"],
+      ["local/", "me/"],
+    ])),
   (_, __, c) => (c.params.body = "and a body"),
   (_, __, c) => (c.params.choice = "x"),
   (r, _, c) => {
@@ -492,6 +571,14 @@ const ASK_FAULTS: ((r: Rng, d: D, c: Send) => void)[] = [
     else delete c.params.kind;
   },
   (r, _, c) => (c.by = r.pick(HUMANS)),
+  (r, d) => delete d[r.pick(["title", "options"])],
+  (r, d) => {
+    const blank = r.pick([" ", "\t \n", "\u200b", "\u0007 "]);
+    const field = r.pick(["title", "label", "ref"]);
+    if (field === "title") d.title = blank;
+    else if (field === "label") r.pick(d.options as D[]).label = blank;
+    else d.refs = [blank];
+  },
 ];
 
 /** each puts exactly one fault in a valid reply to a decision */
@@ -531,7 +618,7 @@ type Key = () => string;
 
 function ask(r: Rng, by: Agent, m: Model, key: Key): Send {
   const d = decision(r);
-  const c: Send = { op: "send", by, method: r.chance(0.7) ? "ask" : "send", params: { to: r.pick(HUMAN), decision: d } };
+  const c: Send = { op: "send", by, method: r.chance(0.7) ? "ask" : "send", params: { to: r.pick(TO_HUMAN), decision: d } };
   if (c.method === "send") c.params.kind = "request";
   extras(r, c, m);
   if (r.chance(0.3)) c.params.client_id = key();
@@ -569,7 +656,7 @@ function reply(r: Rng, m: Model, key: Key): Send {
     c.params.kind = r.pick(["message", "request"]);
     c.params.body = words(r);
     // no envelope of it is read, so it may name the asker by any form
-    c.params.to = aliased(r, target.asker);
+    c.params.to = aliased(r, r.chance(0.3) ? other(r, target.asker) : target.asker);
   } else if (target && !target.decision && r.chance(0.3)) c.params.choice = optionId(r);
   return c;
 }
@@ -587,11 +674,11 @@ function retry(r: Rng, prev: Send, m: Model): Send {
     if (p[k] === undefined) p[k] = v;
     else delete p[k];
   };
-  const variant = r.int(0, 3);
+  const variant = strings(p).some((x) => SECRET.test(x)) ? r.int(0, 2) : r.int(0, 3);
   if (variant === 1) {
     const to = Array.isArray(p.to) && p.to.length === 1 ? p.to[0] : p.to;
     const agent = typeof to === "string" ? to.replace(/^(local|me)\//, "") : "";
-    if (to === "local/" || to === "me/") p.to = r.pick(d ? HUMAN : ALIASED);
+    if (to === "local/" || to === "me/") p.to = r.pick(d ? TO_HUMAN : ALIASED);
     else if ((AGENTS as readonly string[]).includes(agent)) p.to = address(r, agent as Agent);
   } else if (variant === 2) {
     const same: (() => unknown)[] = [];
@@ -712,6 +799,10 @@ export function* edges(m: Model): Plan {
   yield { op: "send", by: "b", method: "ask", params: { to: "local/", decision: { title: "case", options: [{ id: "A1", label: "Upper" }] } } };
   yield { op: "send", by: "human", method: "send", reply: 0, params: { to: "local/a", kind: "reply", body: `use ${CREDENTIAL}` } };
   yield { op: "send", by: "c", method: "ask", params: { to: "local/", decision: { title: "long id", options: [{ id: "a".repeat(33), label: "Long" }] } } };
+  yield { op: "send", by: "a", method: "ask", params: { to: "local/", decision: pick("long type", { type: "a".repeat(33) }) } };
+  yield { op: "send", by: "b", method: "ask", params: { to: "local/", decision: { title: "extra", options: [{ id: "go", label: "Go", extra: true }] } } };
+  // an agent may hold the handle human; it is not the human (section 6.2)
+  for (const to of ["human", "local/human", "me/human"]) yield { op: "send", by: "c", method: "ask", params: { to, decision: pick("not the human") } };
   yield { op: "send", by: "a", method: "ask", params: { to: "local/", decision: pick("token", { refs: [`ghp_${"a".repeat(36)}`] }) } };
   // whitespace by some definitions, removed in a multi-line member all the same
   yield* thenInbox(m, {
@@ -720,8 +811,20 @@ export function* edges(m: Model): Plan {
     method: "ask",
     params: { to: "local/", decision: pick("spaces", { context: "a\u000bb\u000cc\u0085d\ufeffe\u001cf" }) },
   });
+  yield* thenInbox(m, {
+    op: "send",
+    by: "c",
+    method: "ask",
+    params: { to: "local/", decision: pick(`a${ONE_LINE.flat().join("")}b`, { context: `c${PLANTED.flat().join("")}d` }) },
+  });
+  for (const token of [CREDENTIAL, ...["kre", "kwt", "scp"].map((p) => `${p}_${"a".repeat(16)}`), ...[..."pousr"].map((k) => `gh${k}_${"a".repeat(30)}`)])
+    yield { op: "send", by: "a", method: "ask", params: { to: "local/", decision: pick(`use ${token}`) } };
+  // section 7.5: the parent's thread, whatever thread is asked for
+  yield { op: "send", by: "a", method: "send", reply: 0, params: { to: "local/", body: "threaded", thread: "topic-a-7" } };
   const request = m.asked.length;
   yield { op: "send", by: "b", method: "ask", params: { to: "local/", body: "a question" } };
+  // section 7.12: a reply delivered to someone else is not the asker's reply
+  yield { op: "send", by: "human", method: "send", reply: request, params: { to: "local/c", kind: "reply", body: "elsewhere" } };
   yield { op: "send", by: "human", method: "send", reply: request, params: { to: "local/b", kind: "reply", body: "first" } };
   yield { op: "send", by: "human2", method: "send", reply: request, params: { to: "local/b", kind: "reply", body: "second" } };
   yield { op: "wait", by: "b", ref: request };
@@ -743,6 +846,8 @@ function* keyed(m: Model): Plan {
   for (const more of same) yield ask(more);
   yield { ...ask({ kind: "request" }), method: "send" };
   yield ask({}, { title: " keyed\n" });
+  // none of the retries above added a delivery
+  yield { op: "inbox", ref: asked, limit: 100 };
   for (const more of [{ data_class: "private" }, { ttl_s: 3600 }, { mime: "text/plain" }, { require_reply: true }, { thread: "topic-a-9" }]) yield ask(more);
   yield ask({}, { type: "plan" });
   yield ask({}, { options: [{ id: "go", label: "Went" }] });
@@ -777,6 +882,10 @@ function* keyed(m: Model): Plan {
   });
   yield answer();
   yield answer();
+  yield { ...answer(), params: { to: "local/c", kind: "reply", body: "[go] Go", client_id: "ka" } };
+  yield { op: "send", by: "human", method: "send", params: { to: "local/c", kind: "reply", choice: "go" } };
+  yield { op: "send", by: "human", method: "send", reply: two, params: { to: "local/b", kind: "message", body: "for you too" } };
+  yield { op: "send", by: "b", method: "send", reply: two, params: { to: "local/c", kind: "reply", body: "my answer" } };
   yield answer({ body: "" });
   yield answer({ choice: "stop" });
   yield answer({ body: "a note" });
@@ -785,4 +894,9 @@ function* keyed(m: Model): Plan {
   yield toB;
   yield { ...toB, params: { ...toB.params, to: "local/c" } };
   yield { op: "wait", by: "a", ref: asked };
+  const open = m.asked.filter((x) => x.decision && !x.answer).sort((x, y) => (x.id < y.id ? -1 : 1));
+  const oldest = m.asked.indexOf(open[0]!);
+  yield { op: "ack", ref: oldest };
+  yield { op: "ack", ref: oldest };
+  yield { op: "list", by: "human", params: { limit: 1 } };
 }

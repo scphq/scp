@@ -1,4 +1,4 @@
-import { AGENTS, type Cmd, type Expected, Model, NEW_ID, NEW_THREAD, type Plan, edges, sequence, want, type Who } from "./decisions-model";
+import { AGENTS, type Cmd, type Expected, HUMAN, Model, NEW_ID, NEW_THREAD, type Plan, edges, sequence, want, type Who } from "./decisions-model";
 import { type BrokerFixture, brokerSuite, test } from "./suite";
 import { type BrokerWire, WireError } from "./wire";
 
@@ -11,11 +11,13 @@ const THREAD = /^thr_/;
 
 type Result = Record<string, any>;
 type Actual = { ok: Result } | { code: string | undefined; rpc: number | undefined; message: string };
-type Seen = { ids: Set<string>; threads: Set<string> };
+/** the ids and threads seen so far, and each endpoint id by the address it is the endpoint of */
+type Seen = { ids: Set<string>; threads: Set<string>; names: Map<string, string> };
 
 async function run(wires: Record<Who, BrokerWire>, m: Model, cmd: Cmd): Promise<Actual> {
   try {
-    if (cmd.op === "inbox") return { ok: await wires.human.request("inbox", { after: m.asked[cmd.ref]!.seq! - 1, limit: 1 }) };
+    if (cmd.op === "inbox") return { ok: await wires.human.request("inbox", { after: m.asked[cmd.ref]!.seq! - 1, limit: cmd.limit ?? 1 }) };
+    if (cmd.op === "ack") return { ok: await wires.human.request("ack", { seqs: [m.asked[cmd.ref]!.seq!] }) };
     const wire = wires[cmd.by];
     if (cmd.op === "list") return { ok: await wire.request("decisions", { ...cmd.params, ...(cmd.after !== undefined && { after: m.id(cmd.after) }) }) };
     if (cmd.op === "wait") return { ok: await wire.request("ask_wait", { id: m.id(cmd.ref), wait_s: 0 }) };
@@ -27,48 +29,63 @@ async function run(wires: Record<Who, BrokerWire>, m: Model, cmd: Cmd): Promise<
   }
 }
 
-const envelopeOf = (x: Result) => ({
-  id: x.id,
-  thread: x.thread,
-  reply_to: x.reply_to,
-  kind: x.kind,
-  from: x.from?.address,
-  to: x.to,
-  body: { text: x.body?.text, mime: x.body?.mime },
-  data_class: x.data_class,
-  ttl: (Date.parse(x.expires_at) - Date.parse(x.created_at)) / 1000,
-  require_reply: x.require_reply,
-  decision: x.decision,
-  choice: x.choice,
-  seq: x.seq,
-});
-const replyOf = (x: Result) => ({
-  id: x.id,
-  thread: x.thread,
-  reply_to: x.reply_to,
-  kind: x.kind,
-  from: x.from?.address,
-  to: x.to,
-  choice: x.choice,
-  body: x.body?.text,
-});
-const stored = (deliveries: Result[] | undefined) => deliveries?.map(({ endpoint, address, seq }) => ({ endpoint, address, seq }));
+/** section 7.2: the time an id encodes, in milliseconds */
+const created = (id: unknown) => (typeof id === "string" && ID.test(id) ? Number.parseInt(id.slice(4, 13), 36) : Number.NaN);
 
-/** the broker's answer in the shape of {@link want}, read only from the fields sections 7.2, 7.3, 7.12 and 7.14 define */
+/** the broker's answer in the shape of {@link want}, read only from the fields sections 7.2, 7.3, 7.11, 7.12 and 7.14 define */
 function got(e: Expected, a: Actual, seen: Seen): unknown {
   if (!("ok" in a)) return { error: a.code, rpc: a.rpc, message: "error" in e && e.message ? a.message : undefined };
   const r = a.ok;
   if ("error" in e) return { ok: r };
+  const name = (endpoint: unknown) => (typeof endpoint === "string" && seen.names.get(endpoint)) || endpoint;
+  const from = (x: Result) => ({ address: x.from?.address, endpoint: name(x.from?.endpoint) });
+  const envelope = (x: Result) => ({
+    id: x.id,
+    thread: x.thread,
+    reply_to: x.reply_to,
+    kind: x.kind,
+    from: from(x),
+    to: x.to,
+    body: { text: x.body?.text, mime: x.body?.mime },
+    data_class: x.data_class,
+    ttl: (Date.parse(x.expires_at) - Date.parse(x.created_at)) / 1000,
+    created: created(x.id) === Date.parse(x.created_at),
+    require_reply: x.require_reply,
+    decision: x.decision,
+    choice: x.choice,
+    seq: x.seq,
+  });
+  const reply = (x: Result) => ({
+    id: x.id,
+    thread: x.thread,
+    reply_to: x.reply_to,
+    kind: x.kind,
+    from: from(x),
+    to: x.to,
+    data_class: x.data_class,
+    choice: x.choice,
+    body: { text: x.body?.text, mime: x.body?.mime },
+    decision: x.decision,
+  });
+  // section 7.12 answers with the first outcome only, and a connected human has not ended
+  const wait = {
+    reply: r.reply && reply(r.reply),
+    pending: r.pending || undefined,
+    expired: r.expired || undefined,
+    ended: r.ended?.length ? r.ended : undefined,
+  };
   if ("sent" in e) {
-    const wait = { pending: r.pending || undefined, expired: r.expired, reply: r.reply && replyOf(r.reply) };
-    if (!e.fresh) return { id: r.id, thread: r.thread, deliveries: stored(r.deliveries), duplicate: r.duplicate || undefined, ...wait };
-    const id = ID.test(r.id) && !seen.ids.has(r.id) ? NEW_ID : r.id;
-    const thread = THREAD.test(r.thread) && !seen.threads.has(r.thread) ? NEW_THREAD : r.thread;
-    return { id, thread, deliveries: r.deliveries?.map((d: Result) => d.address), duplicate: r.duplicate || undefined, ...wait };
+    if (!e.fresh) return { id: r.id, thread: r.thread, deliveries: r.deliveries, duplicate: r.duplicate || undefined, ...wait };
+    const fresh = ID.test(r.id) && !seen.ids.has(r.id) && Math.abs(created(r.id) - Date.now()) < 60_000;
+    const id = fresh ? NEW_ID : typeof r.id === "string" ? r.id : { wire: r.id };
+    const thread = typeof r.thread !== "string" ? { wire: r.thread } : THREAD.test(r.thread) && !seen.threads.has(r.thread) ? NEW_THREAD : r.thread;
+    const deliveries = r.deliveries?.map((d: Result) => ({ address: d.address, endpoint: name(d.endpoint) }));
+    return { id, thread, deliveries, duplicate: r.duplicate || undefined, ...wait };
   }
-  if ("list" in e) return { decisions: (r.decisions as Result[]).map(envelopeOf), next: r.next };
-  if ("inbox" in e) return { messages: (r.messages as Result[]).map(envelopeOf) };
-  return r.reply ? { reply: replyOf(r.reply) } : { pending: r.pending, expired: r.expired };
+  if ("list" in e) return { decisions: (r.decisions as Result[]).map(envelope), next: r.next };
+  if ("inbox" in e) return { messages: (r.messages as Result[]).map(envelope), next: r.next };
+  if ("acked" in e) return { acked: r.acked };
+  return wait;
 }
 
 const short = (_: string, v: unknown) => (typeof v === "string" && v.length > 60 ? `${v.slice(0, 40)}...(${v.length} units)` : v);
@@ -85,12 +102,18 @@ function report(label: string, log: string[], model: string, broker: string) {
 
 /** one plan on a fresh broker; a mismatch report, or undefined when every answer agrees with the model */
 async function play(broker: BrokerFixture, label: string, plan: (m: Model) => Plan): Promise<string | undefined> {
-  const wires: Partial<Record<Who, BrokerWire>> = { human: await broker.human(), human2: await broker.human() };
-  for (const agent of AGENTS) wires[agent] = await broker.agent(agent);
+  const human = await broker.human();
+  const wires: Partial<Record<Who, BrokerWire>> = { human, human2: await broker.human() };
+  const names = new Map([[human.hello.endpoint!.id, HUMAN]]);
+  for (const agent of AGENTS) {
+    const wire = await broker.agent(agent);
+    wires[agent] = wire;
+    names.set(wire.id, `local/${agent}`);
+  }
   const m = new Model();
   const steps = plan(m);
   const log: string[] = [];
-  const seen: Seen = { ids: new Set(), threads: new Set() };
+  const seen: Seen = { ids: new Set(), threads: new Set(), names };
   for (let next = steps.next(); !next.done; ) {
     const cmd = next.value;
     const expected = m.step(cmd);
@@ -100,7 +123,7 @@ async function play(broker: BrokerFixture, label: string, plan: (m: Model) => Pl
     if (model !== answer) return report(label, log, model, answer);
     if ("sent" in expected && expected.fresh && "ok" in actual) {
       const r = actual.ok;
-      Object.assign(expected.sent, { id: r.id, thread: r.thread, deliveries: stored(r.deliveries) });
+      Object.assign(expected.sent, { id: r.id, thread: r.thread, deliveries: structuredClone(r.deliveries) });
       if (expected.asked) expected.asked.seq = r.deliveries[0].seq;
       seen.ids.add(r.id);
       seen.threads.add(r.thread);
