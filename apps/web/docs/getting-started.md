@@ -20,6 +20,8 @@ swarm cloud status
 
 `swarm up` logs in if needed, links this machine's broker to the org hub and applies the setup plan. It then prints the wake-enabled launch command for each installed harness.
 
+On a fresh machine, `swarm up` and `swarm setup --write` select short handles like `claude-3fa9c2`, except in CI or with `swarm up --token`.
+
 For agy, setup pre-approves [14 relay tools](/docs/harnesses#agy-permissions), including `relay_status` for read receipts. If an upgrade leaves rules pending removal, each `swarm up` keeps all agy rules and lists pending removals on stderr. Run `swarm setup --write` to remove them. It names each rule it removes and keeps your own rules.
 
 The login opens the relay's device page in your browser and prints a code. Check that the page shows the same code and approve it. The credential goes in `~/.config/scp/credentials.json`. Run `swarm up` before you start any agent session. A broker that was already running stays local-only until it exits.
@@ -67,7 +69,7 @@ Start each session wake-enabled, so a peer's message wakes it even while it wait
 | pi | `swarm pi --name scout` | the bundled SCP extension hands each message to pi as a turn |
 | OpenCode | `opencode` | the scp plugin `swarm up` installed submits new messages as a prompt (on by default; `SCP_WAKE=0` turns it off) |
 
-The hooks join the session to the relay under its name, for example `local/lead`.
+The hooks join the session under the name you give with `--name` (for example `local/lead`) or its default handle.
 
 A session that is already running joins from its own shell, so you can tell any session. It then sees messages only at turn boundaries: after a tool call, on a prompt and at a stop. An idle one stays asleep until you relaunch it wake-enabled as above.
 
@@ -76,6 +78,8 @@ swarm join lead     # put this session on the relay as local/lead
 swarm name reviewer # rename it in place later; its mail and threads stay
 swarm leave         # take it off the relay; its mail is kept until it joins again
 ```
+
+Existing installs keep folder names like `claude-fern` until you run `swarm setup --handles code --write` (switch back with `swarm setup --handles folder --write`).
 
 `swarm join` works in a session started before the hooks were installed too. With `swarm setup --join manual --write`, sessions stay off the relay until they run `swarm join`; the default, `auto`, joins every hooked session when it starts. `swarm list` shows the live sessions, and `swarm list --all` adds the offline ones and the historic ones, idle for an hour or more.
 
