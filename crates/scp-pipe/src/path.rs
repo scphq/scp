@@ -46,9 +46,112 @@ pub(crate) fn valid_component(part: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Entry {
+    pub disk: bool,
+    pub device: bool,
+    pub reparse: bool,
+    pub directory: bool,
+    pub pending: bool,
+    pub links: u32,
+}
+
+impl Entry {
+    pub(crate) fn check(self, directory: bool) -> Result<(), &'static str> {
+        if self.reparse {
+            return Err("reparse point");
+        }
+        if !self.disk || self.device || self.directory != directory {
+            return Err("wrong object type");
+        }
+        if self.pending {
+            return Err("pending deletion");
+        }
+        if !directory && self.links != 1 {
+            return Err("expected one file link");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opened_entries() {
+        let file = Entry {
+            disk: true,
+            device: false,
+            reparse: false,
+            directory: false,
+            pending: false,
+            links: 1,
+        };
+        let dir = Entry {
+            directory: true,
+            links: 0,
+            ..file
+        };
+        for (entry, directory, result) in [
+            (file, false, Ok(())),
+            (dir, true, Ok(())),
+            (dir, false, Err("wrong object type")),
+            (file, true, Err("wrong object type")),
+            (
+                Entry {
+                    disk: false,
+                    ..file
+                },
+                false,
+                Err("wrong object type"),
+            ),
+            (
+                Entry {
+                    device: true,
+                    ..file
+                },
+                false,
+                Err("wrong object type"),
+            ),
+            (
+                Entry {
+                    pending: true,
+                    ..file
+                },
+                false,
+                Err("pending deletion"),
+            ),
+            (
+                Entry {
+                    reparse: true,
+                    ..file
+                },
+                false,
+                Err("reparse point"),
+            ),
+            (
+                Entry {
+                    reparse: true,
+                    ..dir
+                },
+                true,
+                Err("reparse point"),
+            ),
+            (
+                Entry { links: 0, ..file },
+                false,
+                Err("expected one file link"),
+            ),
+            (
+                Entry { links: 2, ..file },
+                false,
+                Err("expected one file link"),
+            ),
+        ] {
+            assert_eq!(entry.check(directory), result);
+        }
+    }
 
     fn wide(path: &str) -> Vec<u16> {
         path.encode_utf16().collect()

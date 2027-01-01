@@ -1,13 +1,27 @@
 //! Windows named pipes for the local SCP broker.
 //! Off Windows, only pipe names and discovery records are available.
 
+#[cfg(any(windows, test))]
+mod descriptor;
+#[cfg(any(windows, test))]
+mod error;
+#[cfg(any(windows, test))]
+mod identity;
 mod name;
-#[cfg(test)]
+#[cfg(any(windows, test))]
 mod path;
 mod record;
+#[cfg(windows)]
+mod win;
 
+#[cfg(any(windows, test))]
+pub use error::Error;
 pub use name::{RunId, directory_bytes, pipe_name};
 pub use record::{Holder, encode_publication, parse_publication};
+#[cfg(windows)]
+pub use win::dir::{FileOptions, PrivateDir, PrivateFile, existing_state_dir, state_dir};
+#[cfg(all(windows, feature = "fixtures"))]
+pub use win::fixtures;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
