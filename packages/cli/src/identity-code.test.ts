@@ -11,7 +11,7 @@ import labels from "../../core/src/testing/fixtures/agent-code.json"
 import { backgroundHandle, backgroundLine, namePrompt } from "./claude"
 import { readState, startOutcome } from "./claude-bg"
 import { waitingLine } from "./codex"
-import { HOOK_DEADLINE_MS, hookEntries, isTranscriptOf, NO_INJECT, runHook, WAKE } from "./hooks"
+import { HOOK_DEADLINE_MS, hookEntries, isTranscriptOf, NO_INJECT, runHook, transcriptTitle, WAKE } from "./hooks"
 import { codeLookup, drawsCode, HARNESS_IDS, type IdentityInput, initialClaim, readShimBinding, relayIdentity, writeMuseLaunch } from "./identity"
 import { shimBinding, shimClaims } from "./mcp"
 import { CHAT_HARNESS } from "./mcpb"
@@ -705,14 +705,50 @@ for (const mode of ["code", "folder"] as const) {
   }
 }
 
-test("a transcript is absolute and named for its session by each platform's path rules", () => {
-  for (const path of ["C:\\fern\\s-1.jsonl", "C:/fern/s-1.jsonl"]) expect(isTranscriptOf(path, "s-1", "win32")).toBe(true)
-  for (const path of ["fern\\s-1.jsonl", "C:s-1.jsonl", "C:\\fern\\s-2.jsonl", "C:\\fern\\x-s-1.jsonl"])
-    expect(isTranscriptOf(path, "s-1", "win32")).toBe(false)
-  for (const platform of ["darwin", "linux"] as const) {
-    expect(isTranscriptOf("/fern/s-1.jsonl", "s-1", platform)).toBe(true)
-    for (const path of ["fern/s-1.jsonl", "/fern/s-2.jsonl", "/fern/x-s-1.jsonl", "C:\\fern\\s-1.jsonl"])
-      expect(isTranscriptOf(path, "s-1", platform)).toBe(false)
+test("transcript paths follow the platform's session rules", () => {
+  for (const [path, session, posix, windows] of [
+    ["/p/s.jsonl", "s", true, false],
+    ["/p/s.jsonl/", "s", false, false],
+    ["/p/s.jsonl", "p/s", true, false],
+    ["/p\\s.jsonl", "p\\s", true, false],
+    ["//server/share/s.jsonl", "s", true, false],
+    ["p/s.jsonl", "s", false, false],
+    ["/p/t.jsonl", "s", false, false],
+    ["/p/x-s.jsonl", "s", false, false],
+    ["C:\\p\\s.jsonl", "s", false, true],
+    ["d:/p/s.jsonl", "s", false, true],
+    ["C:\\s.jsonl", "s", false, true],
+    ["C:\\p\\s.jsonl\\", "s", false, false],
+    ["C:/p/s.jsonl/", "s", false, false],
+    ["C:/p/s.jsonl", "p/s", false, false],
+    ["C:\\p\\s.jsonl", "p\\s", false, false],
+    ["C:\\p\\t.jsonl", "s", false, false],
+    ["C:\\p\\x-s.jsonl", "s", false, false],
+    ["\\\\server\\share\\s.jsonl", "s", false, false],
+    ["\\\\?\\C:\\p\\s.jsonl", "s", false, false],
+    ["\\\\.\\C:\\p\\s.jsonl", "s", false, false],
+    ["\\p\\s.jsonl", "s", false, false],
+    ["C:s.jsonl", "s", false, false],
+    ["1:\\p\\s.jsonl", "s", false, false],
+    ["p\\s.jsonl", "s", false, false],
+  ] as const) {
+    const label = `${path} for session ${session}`
+    expect(isTranscriptOf(path, session, "darwin"), label).toBe(posix)
+    expect(isTranscriptOf(path, session, "linux"), label).toBe(posix)
+    expect(isTranscriptOf(path, session, "win32"), label).toBe(windows)
+  }
+})
+
+test("transcriptTitle reads a summary from a Windows drive path", () => {
+  const dir = home(undefined, false).SCP_DIR
+  const path = process.platform === "win32" ? join(dir, "s.jsonl") : "C:\\p\\s.jsonl"
+  const previous = process.cwd()
+  try {
+    process.chdir(dir)
+    writeFileSync(path, '{"type":"summary","summary":"Fix tests"}')
+    expect(transcriptTitle(path, "s", "win32")).toBe("Fix tests")
+  } finally {
+    process.chdir(previous)
   }
 })
 

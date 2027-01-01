@@ -1,7 +1,7 @@
 import { Readable } from "node:stream"
 import { closeSync, fstatSync, readFileSync, readSync, writeFileSync, writeSync } from "node:fs"
 import { homedir } from "node:os"
-import { basename, join, posix, win32 } from "node:path"
+import { basename, join, win32 } from "node:path"
 import {
   CLI_NAME,
   codeLabel,
@@ -508,15 +508,15 @@ export function promptTitle(prompt: string | undefined): string | undefined {
   return titleText(first)
 }
 
-/** whether `path` is absolute and its file is the transcript of `session`, by the platform's path rules */
+/** whether the session transcript has a drive-absolute path on Windows or the expected suffix on POSIX */
 export function isTranscriptOf(path: string, session: string, platform = process.platform): boolean {
-  const rules = platform === "win32" ? win32 : posix
-  return rules.isAbsolute(path) && rules.basename(path) === `${session}.jsonl`
+  if (platform !== "win32") return path.startsWith("/") && path.endsWith(`/${session}.jsonl`)
+  return /^[a-zA-Z]:[\\/]/.test(path) && !/[\\/]$/.test(path) && !/[\\/]/.test(session) && win32.basename(path) === `${session}.jsonl`
 }
 
 /** the newest name Claude Code wrote near a transcript's end: one the user gave it, else its own summary */
-export function transcriptTitle(path: string | undefined, session: string | undefined): string | undefined {
-  if (!path || !session || !isTranscriptOf(path, session)) return undefined
+export function transcriptTitle(path: string | undefined, session: string | undefined, platform = process.platform): string | undefined {
+  if (!path || !session || !isTranscriptOf(path, session, platform)) return undefined
   let fd: number | undefined
   try {
     fd = openOwnedFile(path)
