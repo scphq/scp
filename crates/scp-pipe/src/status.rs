@@ -1,5 +1,6 @@
 use crate::Error;
 use std::io;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::{
@@ -46,6 +47,33 @@ impl Budget {
             Error::State(format!("{name}: timed out waiting for file access"))
         }
     }
+
+    pub(crate) fn wait_for_mutation(
+        self,
+        name: &str,
+        mut now: impl FnMut() -> Instant,
+        mut receive: impl FnMut(Duration, bool) -> Result<Result<(), Error>, RecvTimeoutError>,
+    ) -> Result<(), Error> {
+        let mut wait = self.end.saturating_duration_since(now());
+        let mut cancel = false;
+        loop {
+            match receive(wait, cancel) {
+                Ok(_) if cancel => return Err(self.expired(name)),
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Error::State(format!("{name}: file operation failed")));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            cancel = true;
+            let elapsed = now().saturating_duration_since(self.end);
+            let remaining = Duration::from_millis(200).saturating_sub(elapsed);
+            if remaining.is_zero() {
+                return Err(Error::State(format!("{name}: file operation did not stop")));
+            }
+            wait = remaining.min(Duration::from_millis(10));
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -57,18 +85,18 @@ pub(crate) enum Open {
     Failed,
 }
 
-pub(crate) fn open(status: i32, publication: bool, remove: bool) -> Open {
+pub(crate) fn open(status: i32, publication: bool) -> Open {
     match status {
         STATUS_SUCCESS => Open::Ready,
         STATUS_OPLOCK_BREAK_IN_PROGRESS => Open::CloseAndRetry,
-        STATUS_SHARING_VIOLATION if remove => Open::Retry,
+        STATUS_SHARING_VIOLATION => Open::Retry,
         STATUS_DELETE_PENDING if publication => Open::Missing,
         _ => Open::Failed,
     }
 }
 
-pub(crate) fn retry_mutation(code: u32) -> bool {
-    code == ERROR_SHARING_VIOLATION
+pub(crate) fn retry_mutation(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
 }
 
 pub(crate) fn bind_error(first: bool, error: io::Error) -> Error {
@@ -129,25 +157,56 @@ mod tests {
     }
 
     #[test]
-    fn open_results() {
-        for (code, reader, remove, result) in [
-            (0, false, false, Open::Ready),
-            (0x108, false, false, Open::CloseAndRetry),
-            (0x108, true, false, Open::CloseAndRetry),
-            (0x108, false, true, Open::CloseAndRetry),
-            (0x103, false, false, Open::Failed),
-            (STATUS_DELETE_PENDING, true, false, Open::Missing),
-            (STATUS_DELETE_PENDING, false, true, Open::Failed),
-            (STATUS_DELETE_PENDING, false, false, Open::Failed),
-            (STATUS_SHARING_VIOLATION, false, true, Open::Retry),
-            (STATUS_SHARING_VIOLATION, false, false, Open::Failed),
-            (-1, true, false, Open::Failed),
+    fn cancellation_window() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let budget = Budget::new(Some(start + ms(50)));
+        for (timeouts, waits) in [
+            (0, vec![50u128]),
+            (1, vec![50, 10]),
+            (3, vec![50, 10, 10, 1]),
+            (4, vec![50, 10, 10, 1]),
         ] {
-            assert_eq!(open(code, reader, remove), result);
+            let mut times = [0, 50, 60, 249, 250].into_iter();
+            let now = || start + ms(times.next().unwrap());
+            let mut seen = Vec::new();
+            let result = budget.wait_for_mutation("broker.lock", now, |wait, cancel| {
+                assert_eq!(cancel, !seen.is_empty());
+                seen.push(wait.as_millis());
+                if seen.len() <= timeouts {
+                    return Err(RecvTimeoutError::Timeout);
+                }
+                Ok(Ok(()))
+            });
+            assert_eq!(seen, waits);
+            match timeouts {
+                0 => result.unwrap(),
+                4 => assert!(matches!(result, Err(Error::State(s)) if s.contains("broker.lock"))),
+                _ => assert!(matches!(result, Err(Error::Busy))),
+            }
+        }
+    }
+
+    #[test]
+    fn open_results() {
+        for (code, reader, result) in [
+            (0, false, Open::Ready),
+            (0x108, false, Open::CloseAndRetry),
+            (0x108, true, Open::CloseAndRetry),
+            (0x103, false, Open::Failed),
+            (STATUS_DELETE_PENDING, true, Open::Missing),
+            (STATUS_DELETE_PENDING, false, Open::Failed),
+            (STATUS_SHARING_VIOLATION, false, Open::Retry),
+            (STATUS_SHARING_VIOLATION, true, Open::Retry),
+            (-1, true, Open::Failed),
+        ] {
+            assert_eq!(open(code, reader), result);
         }
         for code in [5, 32, 80, 183] {
-            assert_eq!(retry_mutation(code), code == 32);
+            let error = io::Error::from_raw_os_error(code);
+            assert_eq!(retry_mutation(&error), code == 32);
         }
+        assert!(!retry_mutation(&io::Error::other("write failed")));
     }
 
     #[test]

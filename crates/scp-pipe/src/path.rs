@@ -102,7 +102,7 @@ impl Entry {
         if self.pending {
             return Err("pending deletion");
         }
-        if self.links == 0 || (!directory && self.links != 1) {
+        if !directory && self.links != 1 {
             return Err("expected one file link");
         }
         Ok(true)
@@ -229,7 +229,7 @@ mod tests {
                 directory: true,
                 ..file
             };
-            assert_eq!(dir.check(true, false).is_ok(), !pending && links > 0);
+            assert_eq!(dir.check(true, false).is_ok(), !pending);
         }
     }
 

@@ -1,6 +1,7 @@
 use crate::{Error, Holder, parse_publication};
 use std::fs::File;
 use std::io::{self, Read, Seek};
+use std::mem::{Discriminant, discriminant};
 
 pub(crate) fn read_record(mut file: &File, limit: u64) -> io::Result<Vec<u8>> {
     file.rewind()?;
@@ -28,10 +29,10 @@ pub(crate) enum Discovery<T> {
 }
 
 impl<T> Discovery<T> {
-    pub(crate) fn candidate(self, rediscovering: bool) -> Result<Option<T>, Error> {
+    pub(crate) fn candidate(self) -> Result<Option<T>, Error> {
         match self {
-            Self::Nobody if !rediscovering => Err(Error::NotRunning),
-            Self::Nobody | Self::Gap(_) => Ok(None),
+            Self::Nobody => Err(Error::NotRunning),
+            Self::Gap(_) => Ok(None),
             Self::Live(live) => Ok(Some(live)),
         }
     }
@@ -55,6 +56,37 @@ pub(crate) struct Verified<T> {
 impl<T> Verified<T> {
     pub(crate) fn unchanged(&self, lock: Option<Snapshot>, publication: Option<Snapshot>) -> bool {
         lock.as_ref() == Some(&self.lock) && publication.as_ref() == Some(&self.publication)
+    }
+
+    pub(crate) fn after_open(
+        &self,
+        checked: Result<(), Error>,
+        lookup: Result<Option<T>, Error>,
+        mut recheck: impl FnMut() -> (Result<bool, Error>, Result<bool, Error>),
+        failed: &mut Option<Failure>,
+    ) -> Result<bool, Error> {
+        let mut present = || match recheck() {
+            (Ok(false) | Err(Error::NotRunning), _) | (_, Ok(false)) => Ok(false),
+            (same, alive) => same.and(alive),
+        };
+        let current = present();
+        if matches!(current, Ok(false)) || matches!(lookup, Ok(None)) {
+            return Ok(false);
+        }
+        if current.is_err() && matches!(present(), Ok(false)) {
+            return Ok(false);
+        }
+        checked?;
+        current?;
+        if let Err(error) = lookup {
+            *failed = Some(Failure {
+                lock: self.lock.clone(),
+                publication: self.publication.clone(),
+                kind: discriminant(&error),
+            });
+            return Ok(false);
+        }
+        Ok(true)
     }
 }
 
@@ -80,10 +112,11 @@ pub(crate) fn validate_peer<T>(
     validate()
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Failure {
     lock: Snapshot,
     publication: Snapshot,
-    error: Error,
+    kind: Discriminant<Error>,
 }
 
 pub(crate) fn decide<T>(
@@ -105,23 +138,19 @@ pub(crate) fn decide<T>(
     if parse_publication(&publication.bytes) != Ok(holder.run) {
         return Ok(Discovery::Gap(Gap::Publication));
     }
-    let result = lookup(holder);
-    if !matches!(result, Ok(None))
-        && let Some(previous) = previous
-        && previous.lock == lock
-        && previous.publication == publication
-    {
-        return Err(previous.error);
-    }
-    let peer = match result {
+    let peer = match lookup(holder) {
         Ok(Some(peer)) => peer,
         Ok(None) => return Ok(Discovery::Gap(Gap::Exited)),
         Err(error) => {
-            *failed = Some(Failure {
+            let failure = Failure {
                 lock,
                 publication,
-                error,
-            });
+                kind: discriminant(&error),
+            };
+            if previous.as_ref() == Some(&failure) {
+                return Err(error);
+            }
+            *failed = Some(failure);
             return Ok(Discovery::Gap(Gap::Lookup));
         }
     };
@@ -166,16 +195,11 @@ mod tests {
 
     #[test]
     fn fresh_discovery_after_open() {
-        for retry in [false, true] {
-            let nobody = Discovery::<()>::Nobody.candidate(retry);
-            if retry {
-                assert_eq!(nobody.unwrap(), None);
-            } else {
-                assert!(matches!(nobody, Err(Error::NotRunning)));
-            }
-            let gap = Discovery::<()>::Gap(Gap::Publication);
-            assert_eq!(gap.candidate(retry).unwrap(), None);
-            assert_eq!(Discovery::Live(1).candidate(retry).unwrap(), Some(1));
+        for gap in [Gap::Record, Gap::Publication, Gap::Exited, Gap::Lookup] {
+            assert_eq!(Discovery::Live(1).candidate().unwrap(), Some(1));
+            assert_eq!(Discovery::<()>::Gap(gap).candidate().unwrap(), None);
+            let nobody = Discovery::<()>::Nobody.candidate();
+            assert!(matches!(nobody, Err(Error::NotRunning)));
         }
     }
 
@@ -211,10 +235,47 @@ mod tests {
         ] {
             let same = live.unchanged(record, published);
             for alive in [true, false] {
-                let usable = while_alive(Ok(same), alive).unwrap() == Some(true);
-                assert_eq!(usable, valid && alive);
+                let check = |server, lookup| {
+                    live.after_open(server, lookup, || (Ok(same), Ok(alive)), &mut None)
+                };
+                assert_eq!(check(Ok(()), Ok(Some(()))).unwrap(), valid && alive);
+                assert!(!check(Ok(()), Ok(None)).unwrap());
+                for error in [Error::Identity, Error::State("pipe: wrong label".into())] {
+                    let expected = error.to_string();
+                    let result = check(Err(error), Ok(Some(())));
+                    if valid && alive {
+                        assert_eq!(result.unwrap_err().to_string(), expected);
+                    } else {
+                        assert!(!result.unwrap());
+                    }
+                }
             }
         }
+        for (same, alive) in [(true, true), (true, false), (false, true)] {
+            let mut first = Some((Err(Error::Identity), Ok(true)));
+            let recheck = || first.take().unwrap_or((Ok(same), Ok(alive)));
+            let result = live.after_open(Ok(()), Ok(Some(())), recheck, &mut None);
+            if same && alive {
+                assert!(matches!(result, Err(Error::Identity)));
+            } else {
+                assert!(!result.unwrap());
+            }
+        }
+        let mut failed = None;
+        let checked = live.after_open(
+            Ok(()),
+            Err(Error::PossiblyMixed),
+            || (Ok(true), Ok(true)),
+            &mut failed,
+        );
+        assert!(!checked.unwrap());
+        let next = decide::<()>(
+            &mut failed,
+            Some(lock.clone()),
+            Some(publication.clone()),
+            |_| Err(Error::PossiblyMixed),
+        );
+        assert!(matches!(next, Err(Error::PossiblyMixed)));
         let changes: [fn(&mut Snapshot); 3] =
             [|f| f.volume += 1, |f| f.id[15] += 1, |f| f.bytes[0] += 1];
         for change in changes {
@@ -297,9 +358,13 @@ mod tests {
         };
         let lock = file(holder.encode().as_bytes());
         let published = file(encode_publication(&holder.run).as_bytes());
-        for error in [Error::Identity, Error::MixedElevation, Error::PossiblyMixed] {
+        let errors: [fn() -> Error; 3] = [
+            || Error::Identity,
+            || Error::MixedElevation,
+            || Error::PossiblyMixed,
+        ];
+        for (i, first) in errors.into_iter().enumerate() {
             let mut failed = None;
-            let expected = error.to_string();
             let mut check = |result| {
                 decide::<()>(
                     &mut failed,
@@ -308,8 +373,16 @@ mod tests {
                     |_| result,
                 )
             };
-            assert_eq!(check(Err(error)).unwrap(), Discovery::Gap(Gap::Lookup));
-            assert_eq!(check(Ok(Some(()))).unwrap_err().to_string(), expected);
+            assert_eq!(check(Err(first())).unwrap(), Discovery::Gap(Gap::Lookup));
+            assert!(matches!(check(Ok(Some(()))), Ok(Discovery::Live(_))));
+            for (j, second) in errors.into_iter().enumerate() {
+                assert_eq!(check(Err(first())).unwrap(), Discovery::Gap(Gap::Lookup));
+                if i != j {
+                    assert_eq!(check(Err(second())).unwrap(), Discovery::Gap(Gap::Lookup));
+                }
+                let error = check(Err(second())).unwrap_err();
+                assert_eq!(discriminant(&error), discriminant(&second()));
+            }
         }
         for change in 0..6 {
             let mut failed = None;

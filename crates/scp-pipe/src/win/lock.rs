@@ -1,14 +1,14 @@
 use super::discovery::{self, Discovery, file_error};
-use super::{last_error, state, state_error, token};
+use super::{last_error, state_error, token};
 use crate::discovery::Snapshot;
 use crate::path::PUBLICATION;
 use crate::status::{Budget, retry_mutation};
 use crate::{Error, FileOptions, Holder, PrivateDir, RunId, encode_publication, parse_publication};
 use std::fs::File;
-use std::io::{Seek, Write};
+use std::io::{self, Seek, Write};
 use std::os::windows::io::AsRawHandle;
 use std::ptr::null_mut;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, STATUS_SUCCESS};
@@ -219,11 +219,14 @@ impl RunLock {
             return Err(Error::Identity);
         }
         let bytes = holder.encode().into_bytes();
-        write_record(&lock.0, &bytes).map_err(|error| file_error(LOCK, error))?;
+        let record = discovery::snapshot(LOCK, &lock.0, bytes.clone())?;
+        mutate(dir, &lock, LOCK, budget, move |lock| {
+            write_record(&lock.0, &bytes)
+        })?;
         #[cfg(feature = "fixtures")]
         step(Step::RecordWritten);
         let ours = Self(Arc::new(Inner {
-            record: discovery::snapshot(LOCK, &lock.0, bytes)?,
+            record,
             active: Arc::downgrade(&lock),
             exclusive: Mutex::new(Some(lock)),
             dir: dir.clone(),
@@ -269,14 +272,15 @@ impl RunLock {
         #[cfg(feature = "fixtures")]
         step(Step::TempCreated);
         let bytes = encode_publication(self.run()).into_bytes();
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|error| file_error(TEMP, error))?;
+        let expected = discovery::snapshot(TEMP, &file, bytes.clone())?;
+        let lock = self.0.active.upgrade().ok_or(Error::Identity)?;
+        mutate(dir, &lock, TEMP, budget, move |_| {
+            file.rewind()?;
+            file.write_all(&bytes)?;
+            file.sync_all()
+        })?;
         #[cfg(feature = "fixtures")]
         step(Step::TempWritten);
-        let expected = discovery::snapshot(TEMP, &file, bytes)?;
-        drop(file);
-        let lock = self.0.active.upgrade().ok_or(Error::Identity)?;
         rename(dir, &lock, budget)?;
         #[cfg(feature = "fixtures")]
         step(Step::Renamed);
@@ -303,7 +307,7 @@ impl RunLock {
     }
 }
 
-fn write_record(mut file: &File, bytes: &[u8]) -> std::io::Result<()> {
+fn write_record(mut file: &File, bytes: &[u8]) -> io::Result<()> {
     let len = bytes.len() as u64;
     file.rewind()?;
     #[cfg(feature = "fixtures")]
@@ -318,14 +322,14 @@ fn write_record(mut file: &File, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-// A rename or disposition can itself wait for an oplock break. Cancellation can
-// race completion, so keep the directory and exclusive lock until the worker exits.
+// Cancellation can race a blocking call. The worker retains the directory,
+// exclusive lock and operation even if the caller stops waiting.
 fn mutate(
     dir: &PrivateDir,
     lock: &Arc<Exclusive>,
     name: &'static str,
     budget: Budget,
-    operation: impl Fn() -> i32 + Send + 'static,
+    mut operation: impl FnMut(&Exclusive) -> io::Result<()> + Send + 'static,
 ) -> Result<(), Error> {
     let dir = dir.clone();
     let lock = lock.clone();
@@ -339,14 +343,11 @@ fn mutate(
                     if Instant::now() >= budget.end {
                         return Err(budget.expired(name));
                     }
-                    if operation() != 0 {
-                        return Ok(());
+                    match operation(&lock) {
+                        Ok(()) => return Ok(()),
+                        Err(error) if retry_mutation(&error) => retry.wait_for(budget, name)?,
+                        Err(error) => return Err(file_error(name, error)),
                     }
-                    let code = last_error();
-                    if !retry_mutation(code) {
-                        return Err(state_error(name, code));
-                    }
-                    retry.wait_for(budget, name)?;
                 }
             })();
             drop(operation);
@@ -354,15 +355,20 @@ fn mutate(
             let _ = send.send(result);
         })
         .map_err(|error| file_error(name, error))?;
-    match receive.recv_timeout(budget.end.saturating_duration_since(Instant::now())) {
-        Ok(result) => result,
-        Err(RecvTimeoutError::Disconnected) => Err(state(name, "file operation failed")),
-        Err(RecvTimeoutError::Timeout) => {
+    budget.wait_for_mutation(name, Instant::now, |wait, cancel| {
+        if cancel {
             // SAFETY: The join handle owns this dedicated thread handle throughout cancellation.
             unsafe { CancelSynchronousIo(worker.as_raw_handle()) };
-            Err(budget.expired(name))
         }
+        receive.recv_timeout(wait)
+    })
+}
+
+fn file_result(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 fn remove(
@@ -385,16 +391,17 @@ fn remove(
     let disposition = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
-    mutate(dir, lock, name, budget, move || {
+    mutate(dir, lock, name, budget, move |_| {
         // SAFETY: The judged DELETE handle stays live and the buffer matches FileDispositionInfoEx.
-        unsafe {
+        let ok = unsafe {
             SetFileInformationByHandle(
                 file.as_raw_handle(),
                 FileDispositionInfoEx,
                 (&raw const disposition).cast(),
                 size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
             )
-        }
+        };
+        file_result(ok)
     })
 }
 
@@ -407,8 +414,8 @@ fn rename(dir: &PrivateDir, lock: &Arc<Exclusive>, budget: Budget) -> Result<(),
     };
     let from = path(TEMP);
     let to = path(PUBLICATION);
-    mutate(dir, lock, PUBLICATION, budget, move || {
+    mutate(dir, lock, PUBLICATION, budget, move |_| {
         // SAFETY: Both paths are NUL-terminated UTF-16 and live throughout the call.
-        unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) }
+        file_result(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) })
     })
 }

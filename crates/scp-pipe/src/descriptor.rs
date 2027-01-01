@@ -16,6 +16,7 @@ const LABEL: u8 = 17;
 const OICI: u8 = 3;
 const INHERIT_ONLY: u8 = 8;
 const INHERITED: u8 = 16;
+const NO_WRITE_UP: u32 = 1;
 const NW_NR_NX: u32 = 7;
 const FULL: u32 = 0x1f01ff;
 
@@ -190,7 +191,8 @@ pub(crate) fn ancestor(bytes: &[u8], user: &[u8]) -> Result<(), String> {
             if label.mask & !NW_NR_NX != 0 || label.flags & !0x1f != 0 {
                 return Err("invalid mandatory label".into());
             }
-            if label.flags & INHERIT_ONLY == 0 && level < 0x2000 {
+            let weak = level < 0x2000 || label.mask & NO_WRITE_UP == 0;
+            if label.flags & INHERIT_ONLY == 0 && weak {
                 return Err("state directory cannot live under a low-integrity folder".into());
             }
         }

@@ -78,7 +78,10 @@ pub(super) fn discover<'a>(
     failed: &mut Option<Failure>,
 ) -> Result<Discovery<Live<'a>>, Error> {
     let lock = locked(dir, budget)?;
-    let publication = publication(dir, budget)?;
+    let publication = match lock {
+        Some(_) => publication(dir, budget)?,
+        None => None,
+    };
     let result = decide(failed, lock, publication, |holder| {
         token::lookup(holder.pid, &dir.identity, Some(holder.created))
     })?;
@@ -92,10 +95,8 @@ pub(super) fn discover<'a>(
 pub(super) fn still_same(live: &Live<'_>, budget: Budget) -> Result<bool, Error> {
     let old = &live.verified;
     let lock = locked(live.dir, budget)?;
-    let publication = publication(live.dir, budget)?;
-    if !old.unchanged(lock, publication) {
+    if lock.as_ref() != Some(&old.lock) {
         return Ok(false);
     }
-    let peer = token::lookup(old.holder.pid, &live.dir.identity, Some(old.holder.created))?;
-    Ok(peer.is_some())
+    Ok(old.unchanged(lock, publication(live.dir, budget)?))
 }

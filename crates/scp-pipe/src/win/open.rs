@@ -130,7 +130,6 @@ fn create(
     };
     let options = options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT;
     let publication = matches!(mode, Mode::File(options) if options.publication_reader(name));
-    let remove = matches!(mode, Mode::File(FileOptions::Remove));
     let mut retry = Backoff::new();
     let (raw, io) = loop {
         let mut raw = null_mut();
@@ -151,7 +150,7 @@ fn create(
                 0,
             )
         };
-        match status::open(status, publication, remove) {
+        match status::open(status, publication) {
             Open::Ready => break (raw, io),
             Open::CloseAndRetry => {
                 // SAFETY: STATUS_OPLOCK_BREAK_IN_PROGRESS also transfers a new handle.

@@ -1,8 +1,8 @@
 use super::conn::Pipe;
 use super::discovery::{self, Live};
 use super::lock::Backoff;
-use super::{Handle, security};
-use crate::discovery::while_alive;
+use super::{Handle, security, token};
+use crate::discovery::{Failure, while_alive};
 use crate::status::Budget;
 use crate::{Conn, Error, PrivateDir, pipe_name};
 use std::io;
@@ -66,7 +66,12 @@ pub(super) fn check_server(
     crate::discovery::check_pid(expected, pid(handle)?)
 }
 
-fn attempt(dir: &PrivateDir, live: Live<'_>, budget: Budget) -> Result<Option<Conn>, Error> {
+fn attempt(
+    dir: &PrivateDir,
+    live: Live<'_>,
+    budget: Budget,
+    failed: &mut Option<Failure>,
+) -> Result<Option<Conn>, Error> {
     let holder = live.verified.holder;
     let sid = &dir.identity.sid;
     let name = pipe_name(sid, dir.bytes(), &holder.run);
@@ -83,13 +88,11 @@ fn attempt(dir: &PrivateDir, live: Live<'_>, budget: Budget) -> Result<Option<Co
             _ => return while_alive(Err(Error::Identity), live.verified.peer.alive()?),
         },
     };
-    let peer = &live.verified.peer;
     let checked = check_server(&handle, sid, holder.pid, server_pid);
-    if while_alive(checked, peer.alive()?)?.is_none() {
-        return Ok(None);
-    }
-    let same = discovery::still_same(&live, budget);
-    if while_alive(same, peer.alive()?)? != Some(true) {
+    let lookup = token::lookup(holder.pid, &dir.identity, Some(holder.created));
+    let peer = &live.verified.peer;
+    let recheck = || (discovery::still_same(&live, budget), peer.alive());
+    if !live.verified.after_open(checked, lookup, recheck, failed)? {
         return Ok(None);
     }
     if Instant::now() >= budget.end {
@@ -103,14 +106,12 @@ pub fn dial(dir: &PrivateDir, deadline: Instant) -> Result<Conn, Error> {
     let budget = Budget::new(Some(deadline));
     let mut retry = Backoff::new();
     let mut failed = None;
-    let mut rediscovering = false;
     loop {
         let result = discovery::discover(dir, budget, &mut failed)?;
-        if let Some(live) = result.candidate(rediscovering)? {
-            if let Some(conn) = attempt(dir, live, budget)? {
-                return Ok(conn);
-            }
-            rediscovering = true;
+        if let Some(live) = result.candidate()?
+            && let Some(conn) = attempt(dir, live, budget, &mut failed)?
+        {
+            return Ok(conn);
         }
         retry.wait(deadline)?;
     }
