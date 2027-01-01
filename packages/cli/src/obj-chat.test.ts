@@ -79,12 +79,22 @@ describe("the side-chat launcher", () => {
     const input = chatInput(line({ harness: "claude-code", session: "orig", mode: "fork" }))
     const state: ChatState = { forked: null, turns: [] }
     const first = chatTurn(input, state, "", "why this way?")
-    expect(first.argv).toEqual(["claude", "-p", "--resume", "orig", "--fork-session", "--output-format", "json", `${CHAT_RULES}\n\nwhy this way?`])
+    expect(first.argv).toEqual([
+      "claude",
+      "-p",
+      "--resume",
+      "orig",
+      "--fork-session",
+      "--output-format",
+      "json",
+      "--",
+      `${CHAT_RULES}\n\nPerson: why this way?`,
+    ])
     const { reply, session } = turnReply(first, JSON.stringify({ result: "because", session_id: "fork1" }))
     expect([reply, session]).toEqual(["because", "fork1"])
     state.forked = session
     state.turns.push({ human: "why this way?", chat: reply })
-    expect(chatTurn(input, state, "", "and then?").argv).toEqual(["claude", "-p", "--resume", "fork1", "--output-format", "json", "and then?"])
+    expect(chatTurn(input, state, "", "and then?").argv).toEqual(["claude", "-p", "--resume", "fork1", "--output-format", "json", "--", "Person: and then?"])
   })
 
   test("a fork's JSON reply is redacted before it leaves the machine", () => {
@@ -109,8 +119,8 @@ describe("the side-chat launcher", () => {
     const input = chatInput(line({ harness: "codex", seed: "SCP-1 blocked: which token?" }))
     const state: ChatState = { forked: null, turns: [{ human: "a?", chat: "b." }] }
     const turn = chatTurn(input, state, "TAIL", "c?")
-    expect(turn.argv.slice(0, 3)).toEqual(["codex", "exec", "--skip-git-repo-check"])
-    const prompt = turn.argv[3]!
+    expect(turn.argv.slice(0, 4)).toEqual(["codex", "exec", "--skip-git-repo-check", "--"])
+    const prompt = turn.argv[4]!
     for (const part of ["SCP-1 blocked: which token?", "TAIL", "Person: a?\n\nYou: b.", "Person: c?"]) expect(prompt).toContain(part)
   })
 
@@ -142,7 +152,7 @@ describe("the side-chat launcher", () => {
     const large = { err: header(fresh), out: "🐝".repeat(16_384) }
     const { argv } = await conversation("codex", [large, large, large, { code: 1 }, {}], { ...launch, peek_digest: digest })
     expect(argv[0]!.at(-1)).toContain(JSON.stringify(turn.text))
-    for (let i = 1; i <= 3; i++) expect(argv[i]).toEqual(["exec", "resume", "--skip-git-repo-check", fresh, `Person: question ${i}`])
+    for (let i = 1; i <= 3; i++) expect(argv[i]).toEqual(["exec", "resume", "--skip-git-repo-check", fresh, "--", `Person: question ${i}`])
     const rebuilt = argv[4]!.at(-1)!
     expect(Buffer.byteLength(rebuilt)).toBeLessThanOrEqual(PROMPT_BYTES)
     expect(rebuilt).toContain(JSON.stringify(turn.text))
@@ -275,13 +285,13 @@ describe("the side-chat launcher", () => {
   test("a seeded chat's prompt stays within one process argument however many turns it had, keeping the newest", () => {
     const input = chatInput(line({ harness: "codex", seed: "SCP-1 blocked: which token?" }))
     const turns = Array.from({ length: 12 }, (_, n) => ({ human: `q${n} ${"h".repeat(16_000)}`, chat: `a${n} ${"c".repeat(65_000)}` }))
-    const prompt = chatTurn(input, { forked: null, turns }, "TAIL ".repeat(13_000), "last?").argv[3]!
+    const prompt = chatTurn(input, { forked: null, turns }, "TAIL ".repeat(13_000), "last?").argv[4]!
     expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(PROMPT_BYTES)
     expect(PROMPT_BYTES).toBeLessThan(128 * 1024)
     for (const part of ["SCP-1 blocked: which token?", "Person: q11 ", "You: a11 ", "Person: last?", "earlier turns of this chat are left out"])
       expect(prompt).toContain(part)
     expect(prompt).not.toContain("Person: q0 ")
-    const first = chatTurn(input, { forked: null, turns: [] }, "TAIL ".repeat(13_000), "first?").argv[3]!
+    const first = chatTurn(input, { forked: null, turns: [] }, "TAIL ".repeat(13_000), "first?").argv[4]!
     expect(first).toContain("TAIL ".repeat(13_000).trim())
   })
 
@@ -419,8 +429,8 @@ if (trap) {
 describe("side chat sessions", () => {
   const prompt = `${CHAT_RULES}\n\nContext:\noriginal decision\n\nPerson: question 0`
   const ask = "Person: question 1"
-  const codex = ["exec", "--skip-git-repo-check"]
-  const resumed = ["exec", "resume", "--skip-git-repo-check", fresh, ask]
+  const codex = ["exec", "--skip-git-repo-check", "--"]
+  const resumed = ["exec", "resume", "--skip-git-repo-check", fresh, "--", ask]
   const opened = { err: header(fresh) }
 
   test("Codex drains stderr and resumes only its own header, even with quoted headers in the prompt and answer", async () => {
@@ -534,10 +544,10 @@ describe("side chat sessions", () => {
   for (const harness of ["pi", "opencode", "agy", "claude-code"]) {
     test(`seeded ${harness} rebuilds with recent turns`, async () => {
       const { argv } = await conversation(harness, [opened, {}], { mode: "seeded" })
-      const flag = harness === "opencode" ? "run" : "-p"
+      const flags = { opencode: ["run"], "claude-code": ["-p", "--"] }[harness] ?? ["-p"]
       expect(argv).toEqual([
-        [flag, prompt],
-        [flag, `${prompt}\n\nYou: answer\n\n${ask}`],
+        [...flags, prompt],
+        [...flags, `${prompt}\n\nYou: answer\n\n${ask}`],
       ])
     })
   }
@@ -545,18 +555,72 @@ describe("side chat sessions", () => {
   test("Claude forks once and keeps only its distinct fork id, never a conflicting report", async () => {
     const result = (session_id: string) => ({ out: JSON.stringify({ result: `reply ${session_id}`, session_id }) })
     const { argv, frames } = await conversation("claude-code", [result(fresh), result(other), {}])
-    expect(argv[0]).toEqual(["-p", "--resume", source, "--fork-session", "--output-format", "json", `${CHAT_RULES}\n\nquestion 0`])
-    expect(argv[1]).toEqual(["-p", "--resume", fresh, "--output-format", "json", "question 1"])
-    expect(argv[2]).toEqual(["-p", expect.stringContaining("Person: question 2")])
+    expect(argv[0]).toEqual(["-p", "--resume", source, "--fork-session", "--output-format", "json", "--", `${CHAT_RULES}\n\nPerson: question 0`])
+    expect(argv[1]).toEqual(["-p", "--resume", fresh, "--output-format", "json", "--", "Person: question 1"])
+    expect(argv[2]).toEqual(["-p", "--", expect.stringContaining("Person: question 2")])
     for (const id of [fresh, other]) expect(frames).not.toContain(id)
   })
 
   for (const id of [source, "--bad", "x".repeat(129)]) {
     test(`Claude rebuilds after a rejected fork id (${id.slice(0, 8)})`, async () => {
       const fallback = await conversation("claude-code", [{ out: JSON.stringify({ result: "reply", session_id: id }) }, {}])
-      expect(fallback.argv[1]).toEqual(["-p", expect.stringContaining(ask)])
+      expect(fallback.argv[1]).toEqual(["-p", "--", expect.stringContaining(ask)])
     })
   }
+})
+
+describe("a side chat's question reaches the harness as text, never as an option", () => {
+  const questions = ["--option", "--option=value", "--option value", "-x", "-", "--", "first line\n--x", "\n--x", " --x", "", "   "]
+  const id = "3f2a9c1e-7b4d-4e8f-9a01-23456789abcd"
+  const fixed = new Set(["-p", "-s", "--", "--resume", "--fork-session", "--output-format", "--skip-git-repo-check", "--session-id"])
+  const earlier = (text: string) => [{ human: text, chat: text }]
+  const fork = { session: "orig", mode: "fork" }
+  const claude: [string, Record<string, unknown>, (text: string) => ChatState][] = [
+    ["fork, first turn", fork, () => ({ forked: null, turns: [] })],
+    ["fork, later turn", fork, (text) => ({ forked: id, turns: earlier(text) })],
+    ["fork that failed, seeded again", fork, (text) => ({ forked: null, disabled: true, turns: earlier(text) })],
+  ]
+  const seeded: typeof claude = [
+    ["seeded, first turn", { mode: "seeded" }, () => ({ forked: null, turns: [] })],
+    ["seeded, later turn", { mode: "seeded" }, (text) => ({ forked: null, turns: earlier(text) })],
+  ]
+  const resumed = (family: "codex" | "grok" | "muse"): typeof claude => [
+    ["resumed turn", { mode: "seeded" }, (text) => ({ forked: null, seededSession: { family, id }, turns: earlier(text) })],
+    ["resume that failed, seeded again", { mode: "seeded" }, (text) => ({ forked: null, disabled: true, turns: earlier(text) })],
+  ]
+  const kinds: Record<string, typeof claude> = {
+    "claude-code": [...claude, ...seeded],
+    codex: [...seeded, ...resumed("codex")],
+    grok: [...seeded, ...resumed("grok")],
+    muse: [...seeded, ...resumed("muse")],
+    agy: seeded,
+    pi: seeded,
+    opencode: seeded,
+    other: seeded,
+  }
+
+  /** the arguments before the prompt, the id the launcher draws for a new session left out */
+  const before = (turn: ReturnType<typeof chatTurn>) => turn.argv.slice(0, -1).map((word) => (word === turn.id ? "<id>" : word))
+
+  for (const [harness, turns] of Object.entries(kinds))
+    for (const [kind, fields, state] of turns)
+      test(`${harness}: ${kind}`, () => {
+        const plain = before(chatTurn(chatInput(line({ harness, ...fields })), state("earlier"), "", "why this way?"))
+        for (const word of plain) if (word.startsWith("-")) expect(fixed).toContain(word)
+        for (const text of questions) {
+          const turn = chatTurn(chatInput(line({ harness, seed: text, ...fields })), state(text), text, text)
+          expect(before(turn)).toEqual(plain)
+          const prompt = turn.argv.at(-1)!
+          expect(prompt.startsWith("Person: ") || prompt.startsWith(CHAT_RULES)).toBe(true)
+          expect(prompt.endsWith(`Person: ${text}`)).toBe(true)
+        }
+      })
+
+  test("the harnesses known to end their options at `--` get the prompt after it", () => {
+    for (const harness of ["claude-code", "codex"])
+      for (const [, fields, state] of kinds[harness]!)
+        expect(chatTurn(chatInput(line({ harness, ...fields })), state("earlier"), "", "why?").argv.at(-2)).toBe("--")
+  })
 })
 
 describe("the side-chat launcher's lifetime", () => {
