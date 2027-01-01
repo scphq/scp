@@ -5,10 +5,11 @@ import { PassThrough, type Readable, type Writable } from "node:stream"
 import { connectBroker, type RelayClient, relayDir } from "@scp-dev/broker"
 import { CLI_NAME, validHandle } from "@scp-dev/core"
 import { MCP_PROTOCOLS, runRelayMcp } from "@scp-dev/mcp"
-import { connectCodexChannel } from "./codex"
+import { codeHandles } from "./relay"
+import { connectCodexChannel, waitingLine } from "./codex"
 import { attribute, attributed, validateUnder, ROOT_HELP } from "./attribute"
 import { RelayUsage, startDaemon } from "./common"
-import { processKey, relayIdentity, writeMuseLaunch } from "./identity"
+import { processKey, initialIdentity, writeMuseLaunch } from "./identity"
 import { mcpFile, mountedEntry } from "./setup"
 import { MUSE_MODE, MUSE_MODES_ALLOWED, museModes } from "./spawn"
 import { safeCwd } from "./cwd"
@@ -386,7 +387,7 @@ export async function museCommand(args: string[]): Promise<number> {
     ])
     if (stopping) return 0
     if (!started || died) throw failure()
-    const claim = relayIdentity({ harness: "muse", fallbackHarness: "muse", cwd, env, harnessPid: () => server.pid! })
+    const { claim, codes } = initialIdentity({ codes: codeHandles(env), harness: "muse", fallbackHarness: "muse", cwd, env, harnessPid: () => server.pid! })
     const deadline = Date.now() + BIND_TIMEOUT_MS
     const bind = (until: () => boolean) =>
       connectCodexChannel(
@@ -412,6 +413,8 @@ export async function museCommand(args: string[]): Promise<number> {
           : `its channel could not bind (${bindError instanceof Error ? bindError.message : String(bindError)})`
       throw new RelayUsage(`${CLI_NAME} muse: ${why}, so messages cannot wake it; check the mount ${CLI_NAME} setup --write installs`)
     }
+    // connectCodexChannel caches its observe answer on the client.
+    const address = codes ? (await first.hello({})).endpoint?.address : undefined
     waker = new MuseWaker(host, started)
     let lines = ""
     channel = runRelayMcp({
@@ -448,7 +451,7 @@ export async function museCommand(args: string[]): Promise<number> {
       `${JSON.stringify({ id: 1, method: "initialize", params: { protocolVersion: MCP_PROTOCOLS[0], capabilities: { experimental: { "claude/channel": {} } }, clientInfo: { name: "scp-waker", version: "0.1.0" } } })}\n`,
     )
     input.write(`${JSON.stringify({ method: "notifications/initialized" })}\n`)
-    log(`${CLI_NAME} muse: ${claim.handle} waiting for messages (session ${started})`)
+    log(waitingLine("muse", started, claim.handle, codes, address))
     const code = await done
     if (died && !stopping) {
       log(failure().message)

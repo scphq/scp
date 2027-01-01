@@ -1,9 +1,24 @@
 import { expect, test } from "bun:test"
-import { codeLabel, shownTitle } from "./agent-code"
+import { codeLabel, drawHandle, shownTitle } from "./agent-code"
 import { listLine, ownTitle, titleNote } from "./mcp-tools"
-import type { EndpointView, PeekResult } from "./protocol"
+import { type EndpointView, type PeekResult, validHandle } from "./protocol"
 import { wrapPeek } from "./render"
 import fixture from "./testing/fixtures/agent-code.json"
+import draws from "./testing/fixtures/draw-handle.json"
+
+test("draws valid handles with mixed six-hex codes", () => {
+  for (const { harness, prefix } of draws) {
+    const handles = new Set<string>()
+    for (let i = 0; i < 16; i++) {
+      const handle = drawHandle(harness)
+      expect(validHandle(handle)).toBe(true)
+      expect(handle.slice(0, -7)).toBe(prefix)
+      expect(handle.slice(-7)).toMatch(/^-(?=[a-f]*[0-9])(?=[0-9]*[a-f])[a-f0-9]{6}$/)
+      handles.add(handle)
+    }
+    expect(handles.size).toBeGreaterThan(1)
+  }
+})
 
 test("a handle of a known harness and a code has a label", () => {
   for (const { address, label } of fixture.labels) expect([address, codeLabel(address)]).toEqual([address, label])

@@ -180,7 +180,7 @@ async fn find(claude: &Claude, id: &str) -> Option<Entry> {
 }
 
 /// records the death in the session's state file, when the entry names its session and cwd
-fn mark_failed(env: &Env, id: &str, handle: &str, entry: &Entry, reason: &str) -> String {
+fn mark_failed(env: &Env, id: &str, handle: Option<&str>, entry: &Entry, reason: &str) -> String {
     if let (Some(session), Some(cwd)) = (&entry.session_id, &entry.cwd) {
         let mut state = Json::object(vec![
             ("sessionId", Json::str(session.as_str())),
@@ -189,7 +189,9 @@ fn mark_failed(env: &Env, id: &str, handle: &str, entry: &Entry, reason: &str) -
         if let Some(name) = entry.name.as_deref().filter(|name| !name.is_empty()) {
             state.set("name", Json::str(name));
         }
-        state.set("handle", Json::str(handle));
+        if let Some(handle) = handle {
+            state.set("handle", Json::str(handle));
+        }
         state.set(
             "failed",
             Json::object(vec![
@@ -285,7 +287,7 @@ impl Watch {
         claude: &Claude,
         env: &Env,
         id: &str,
-        handle: &str,
+        handle: Option<&str>,
         first: Entry,
     ) -> StartOutcome {
         let window = self.deadline.saturating_duration_since(Instant::now());
@@ -345,7 +347,7 @@ impl Watch {
 /// how the background session `id` started: it runs once its endpoint is claimed under its session id, or while its process lives through
 /// the confirm window, and the endpoint is the one a connection holds for its session, else one its session's claims made. A session
 /// `claude agents --json --all` does not list, or a failed listing, is not watched. A death is recorded as `failed` in its state file
-pub async fn start_outcome(id: &str, handle: &str, env: &Env) -> StartOutcome {
+pub async fn start_outcome(id: &str, handle: Option<&str>, env: &Env) -> StartOutcome {
     let unwatched = StartOutcome::Started {
         endpoint: None,
         asked: false,
@@ -404,6 +406,26 @@ mod tests {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn a_failed_start_is_readable_without_a_predicted_handle() {
+        let root = std::env::temp_dir().join(format!("scp-failed-{}", std::process::id()));
+        let env = env(&[("SCP_DIR", root.to_str().unwrap())]);
+        let entry = Entry::new(Json::object(vec![
+            ("sessionId", Json::str("fixture")),
+            ("cwd", Json::str("/fern")),
+        ]));
+        for handle in [Some("claude-fern"), None] {
+            mark_failed(&env, "1a2b3c4d", handle, &entry, "gone");
+            let state = read_state(&env, "1a2b3c4d").unwrap();
+            assert_eq!(state.session_id(), "fixture");
+            assert_eq!(state.cwd(), "/fern");
+            assert_eq!(state.handle(), handle);
+            assert_eq!(state.0.get("handle").is_some(), handle.is_some());
+            assert!(state.0.get("failed").is_some());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -223,10 +223,10 @@ pub fn via_started(
 }
 
 /// `--name`, else the default worker name, as a valid handle
-fn spawn_name(values: &Parsed, command: &[String]) -> Result<String, Fail> {
+fn spawn_name(values: &Parsed, command: &[String], env: &Env) -> Result<String, Fail> {
     let name = match values.text("name") {
         Some(name) => without_local(name).to_owned(),
-        None => worker_name(command, name_suffix),
+        None => worker_name(command, || name_suffix(env)),
     };
     if !valid_handle(&name) {
         return Err(usage(format!(
@@ -276,7 +276,7 @@ pub async fn via_spawn(values: &Parsed, command: &[String], cwd: &str, env: &Env
     }
     let path = runners_path(env);
     let runner = runner_for(via, &read_runners(&path)?, &path)?;
-    let name = spawn_name(values, command)?;
+    let name = spawn_name(values, command, env)?;
     let title = match values.text("title") {
         Some(title) => Some(title.to_owned()),
         None => spawn_title(command),
@@ -458,7 +458,7 @@ pub async fn linked_plan(
         parent: under.to_owned(),
         machine,
         account,
-        name: spawn_name(values, command)?,
+        name: spawn_name(values, command, env)?,
         title: values.text("title").map(str::to_owned),
         labels: values.text("labels").map(str::to_owned),
     }))
@@ -603,6 +603,56 @@ async fn try_handback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_and_remote_worker_defaults_follow_the_callers_config() {
+        use crate::args::Val;
+        use crate::spawn::text::spawn_defaults;
+        let root = std::env::temp_dir().join(format!("scp-spawn-code-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("scp")).unwrap();
+        let env = Env::from([("XDG_CONFIG_HOME".into(), root.to_str().unwrap().into())]);
+        let command = ["env", "A=1", "/bin/claude"].map(String::from);
+        for mode in ["folder", "code"] {
+            std::fs::write(
+                root.join("scp/config.json"),
+                json!({"handles":mode}).to_string(),
+            )
+            .unwrap();
+            let mut values = Parsed::default();
+            for harness in ["claude", "codex", "kimi"] {
+                let argv = ["env".into(), "A=1".into(), format!("/bin/{harness}")];
+                let local = spawn_defaults(&values, &argv, || name_suffix(&env));
+                let remote = spawn_name(&values, &argv, &env).unwrap();
+                for name in [local.text("name").unwrap(), remote.as_str()] {
+                    let suffix = name.strip_prefix(&format!("{harness}-")).unwrap();
+                    if mode == "code" {
+                        assert!(scp_mcp::agent_code::code_label(name).is_some());
+                    } else {
+                        assert_eq!(suffix.len(), 5);
+                        assert!(
+                            suffix
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                spawn_name(&values, &["a".repeat(90)], &env).unwrap().len(),
+                63
+            );
+            assert!(
+                spawn_name(&values, &["claude-code".into()], &env)
+                    .unwrap()
+                    .starts_with("claude-code-")
+            );
+            values
+                .values
+                .push(("name".into(), Val::Text("local/picked".into())));
+            assert_eq!(spawn_name(&values, &command, &env).unwrap(), "picked");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_spawn_request_is_written_as_json_stringify_writes_it() {

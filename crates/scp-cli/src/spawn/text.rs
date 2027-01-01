@@ -93,15 +93,17 @@ pub fn random_uuid() -> String {
     )
 }
 
-/// five random characters of the handle alphabet
-pub fn name_suffix() -> String {
+pub fn name_suffix(env: &Env) -> String {
+    if scp_mcp::membership::code_handles(env) {
+        return scp_mcp::agent_code::draw_code();
+    }
     random_bytes::<5>()
         .iter()
         .map(|b| NAME_ALPHABET[*b as usize % NAME_ALPHABET.len()] as char)
         .collect()
 }
 
-/// a worker's handle without --name: `<harness>-<5 random characters>`, the harness its program's basename as a valid handle
+/// a worker's handle without --name, from the program's basename
 pub fn worker_name(command: &[String], random: impl FnOnce() -> String) -> String {
     let program = command.get(program_at(command)).map_or("", |p| basename(p));
     let mut dashed = String::new();
@@ -116,17 +118,18 @@ pub fn worker_name(command: &[String], random: impl FnOnce() -> String) -> Strin
         }
     }
     let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let suffix = random();
     let harness: String = dashed
         .trim_matches(|c: char| !alnum(c))
         .chars()
-        .take(57)
+        .take(62usize.saturating_sub(suffix.len()))
         .collect();
     let harness = if harness.is_empty() {
         "worker"
     } else {
         &harness
     };
-    format!("{harness}-{}", random())
+    format!("{harness}-{suffix}")
 }
 
 /// No scope by default: the worker has the default reach, its whole tree and the roots. A title and a name fill in when absent.

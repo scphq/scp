@@ -2,11 +2,12 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "config",
   "title": "The relay configuration",
-  "description": "$XDG_CONFIG_HOME/scp/config.json (else ~/.config/scp/config.json). The CLI writes relay and join; the user writes the rest. Unknown keys are kept and ignored",
+  "description": "$XDG_CONFIG_HOME/scp/config.json (else ~/.config/scp/config.json). The CLI writes relay, join and handles. The user writes the rest. Unknown keys are kept and ignored",
   "type": "object",
   "properties": {
     "relay": { "description": "the relay origin swarm relay use saved", "type": "string", "pattern": "^https?://" },
     "join": { "description": "manual joins hooked sessions only on swarm join; anything else is auto", "enum": ["auto", "manual"] },
+    "handles": { "description": "Code mode gives short codes to Claude Code sessions and workers started with swarm spawn. Codex and other harnesses keep folder names for now because the broker cannot yet reclaim their resumed sessions by session ID in every setup. Claude Code gets a code like claude-3fa9c2 when swarm's hooks are in its settings. Otherwise it normally keeps the folder name. Both swarm up and swarm setup --write install hooks. Only setup accepts --no-hooks. Other values select folder mode.", "enum": ["code", "folder"] },
     "historic_after_s": { "$ref": "common.schema.json#/$defs/Seconds" },
     "lifecycle": {
       "type": "object",

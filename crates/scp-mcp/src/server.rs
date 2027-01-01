@@ -3,7 +3,7 @@
 use crate::agent_code::{own_title, title_note};
 pub use crate::client::Connect;
 use crate::client::{CallError, Client, RETIRED_CLOSE, SearchSurface, is_broker_read};
-use crate::identity::hello_with_process_key;
+use crate::identity::{hello_with_process_key, resolve_code_claim};
 use crate::inbox::{SessionInbox, send_to_session_inbox};
 use crate::render::{
     INSTRUCTIONS, PREAMBLE, delivery_text, list_of, pending_receipt, reach_lines,
@@ -81,6 +81,8 @@ pub type BoundFn = Rc<dyn Fn(&Claim)>;
 pub struct Options {
     /// a fresh connection to the broker (starting it if needed)
     pub connect: Connect,
+    /// separate observation connection for a code-mode claim
+    pub observer: Option<Connect>,
     /// the agent endpoint this shim claims
     pub claim: Claim,
     pub membership: Option<MembershipFn>,
@@ -356,6 +358,7 @@ struct Shim {
     channel_loop: Cell<bool>,
     wake: RefCell<Option<Wake>>,
     bound: RefCell<Option<Claim>>,
+    settling: tokio::sync::Mutex<()>,
     rebound: Cell<bool>,
     in_flight: watch::Sender<usize>,
     /// this server's own id, which its hellos carry so a newer server of the session supersedes it; none for an exact claim, which names
@@ -404,10 +407,17 @@ impl Shim {
             Membership::Dark(why) => Err(CallError::relay("unavailable", why)),
             Membership::Joined(Some(handle)) if !handle.is_empty() => {
                 let mut claim = bound;
-                claim.insert("handle".into(), Value::String(handle));
+                self.set_joined_handle(&mut claim, handle);
                 Ok(claim)
             }
             Membership::Joined(_) => Ok(bound),
+        }
+    }
+
+    fn set_joined_handle(&self, claim: &mut Claim, handle: String) {
+        claim.insert("handle".into(), Value::String(handle));
+        if self.options.observer.is_some() {
+            claim.remove("derived");
         }
     }
 
@@ -428,6 +438,26 @@ impl Shim {
         if let Some(bound) = &self.options.bound {
             bound(&claim);
         }
+    }
+
+    /// Startup and relay_join can race for the first observation.
+    async fn settle(&self, claim: &mut Claim) -> Result<(), CallError> {
+        let Some(observer) = &self.options.observer else {
+            return Ok(());
+        };
+        if claim.contains_key("handle") {
+            return Ok(());
+        }
+        let _guard = self.settling.lock().await;
+        if let Some(bound) = self.bound.borrow().as_ref()
+            && bound.contains_key("handle")
+        {
+            *claim = bound.clone();
+            return Ok(());
+        }
+        resolve_code_claim(claim, observer, &self.options.env).await?;
+        *self.bound.borrow_mut() = Some(claim.clone());
+        Ok(())
     }
 
     fn cwd_of(claim: &Claim) -> Map<String, Value> {
@@ -506,6 +536,11 @@ impl Shim {
             Err(error) => return Err(error),
         }
         spend();
+        if self.options.observer.is_some() && plain.get("derived") == Some(&Value::Bool(true)) {
+            plain.remove("handle");
+            *self.bound.borrow_mut() = Some(plain.clone());
+            self.settle(&mut plain).await?;
+        }
         hello(plain).await
     }
 
@@ -513,7 +548,7 @@ impl Shim {
         if let Some(error) = self.superseded() {
             return Err(error);
         }
-        let claim = self.session_claim()?;
+        let mut claim = self.session_claim()?;
         let next = Rc::new((self.options.connect)().await?);
         let mut notes = next.notifications();
         let weak = Rc::downgrade(self);
@@ -565,7 +600,10 @@ impl Shim {
             }
             let hello = match hello {
                 Some(hello) => hello,
-                None => self.claim_hello(&next, &claim).await?,
+                None => {
+                    self.settle(&mut claim).await?;
+                    self.claim_hello(&next, &claim).await?
+                }
             };
             if let Some(token) = get(&hello, "token").filter(|t| truthy(Some(t))) {
                 *self.token.borrow_mut() = Some(js(Some(token)));
@@ -581,6 +619,16 @@ impl Shim {
                 })
                 .unwrap_or_default();
             if !self.announced.get() {
+                if self.options.observer.is_some()
+                    && !self.stopped.get()
+                    && self.superseded().is_none()
+                    && let Some(bound) = &self.options.bound
+                    && let Some(address) = hello["endpoint"]["address"].as_str()
+                    && let Some((_, handle)) = address.rsplit_once('/')
+                {
+                    claim.insert("handle".into(), Value::from(handle));
+                    bound(&claim);
+                }
                 next.request("status", json!({ "state": "working" }))
                     .await?;
                 self.announced.set(true);
@@ -1163,9 +1211,13 @@ impl Shim {
                         membership(&nullish_or_empty(current.get("session")))
                     && !handle.is_empty()
                 {
-                    claim.insert("handle".into(), Value::String(handle));
+                    self.set_joined_handle(&mut claim, handle);
                 }
                 let next = (self.options.connect)().await?;
+                if let Err(error) = self.settle(&mut claim).await {
+                    next.close();
+                    return Err(error.into());
+                }
                 let mut join = Map::new();
                 put(&mut join, "handle", name.map(Value::String));
                 put(&mut join, "under", under.map(Value::String));
@@ -1923,6 +1975,7 @@ fn new_shim(options: Options, output: Rc<dyn Fn(&str)>) -> Rc<Shim> {
         channel_loop: Cell::new(false),
         wake: RefCell::new(None),
         bound: RefCell::new(bound),
+        settling: tokio::sync::Mutex::new(()),
         rebound: Cell::new(false),
         in_flight: watch::Sender::new(0),
         instance,
@@ -2096,6 +2149,7 @@ mod tests {
             connect: Rc::new(|| Box::pin(async { Err(CallError::Io("no broker".into())) })),
             claim: Map::new(),
             membership: None,
+            observer: None,
             thread_claim: None,
             defer_claim: true,
             bound: None,
@@ -2247,6 +2301,7 @@ mod tests {
             connect,
             claim,
             membership: None,
+            observer: None,
             thread_claim: None,
             defer_claim: false,
             bound: None,
@@ -2468,6 +2523,266 @@ mod tests {
             peer_line(&peer),
             "local/agent  agent  online (turn, wake on local/tool)  open"
         );
+    }
+
+    fn pending_claim() -> Claim {
+        json!({
+            "harness":"claude-code", "derived":true, "process":"pid:7:start",
+            "session":"pid:7:start", "harness_session":"session", "cwd":"/fern"
+        })
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    fn with_hooks(opts: &mut Options, name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("scp-mcp-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"swarm hook claude"}]}]}}"#,
+        )
+        .unwrap();
+        opts.env
+            .insert("CLAUDE_CONFIG_DIR".into(), root.to_str().unwrap().into());
+        root
+    }
+
+    #[tokio::test]
+    async fn startup_observes_only_unnamed_code_claims_on_a_second_connection() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for mode in [
+                    "unset", "folder", "code", "other", "named", "marker", "grant", "ticket",
+                    "missing", "unseen",
+                ] {
+                    let calls = Rc::new(RefCell::new(Vec::new()));
+                    let seen = calls.clone();
+                    let connect = broker(Rc::new(move |at, method, params| {
+                        seen.borrow_mut()
+                            .push((at, method.to_owned(), params.clone()));
+                        let harness = if matches!(mode, "other" | "missing") {
+                            "grok"
+                        } else {
+                            "claude-code"
+                        };
+                        Ok(json!({
+                            "capabilities":[], "endpoint":{"address":"local/kept","harness":harness}
+                        }))
+                    }));
+                    let mut opts = options(connect.clone(), pending_claim());
+                    let root = with_hooks(&mut opts, "startup");
+                    if matches!(mode, "missing" | "unseen") {
+                        std::fs::remove_file(root.join("settings.json")).unwrap();
+                        opts.claim.remove("harness_session");
+                    }
+                    if matches!(mode, "folder" | "unset") {
+                        opts.claim.insert("handle".into(), json!("claude-fern"));
+                    } else {
+                        opts.observer = Some(connect);
+                        match mode {
+                            "named" => {
+                                opts.claim.insert("handle".into(), json!("picked"));
+                            }
+                            "marker" => {
+                                opts.membership =
+                                    Some(Rc::new(|_| Membership::Joined(Some("picked".into()))));
+                            }
+                            "grant" | "ticket" => {
+                                opts.claim.insert(mode.into(), json!("given"));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let shim = new_shim(opts, Rc::new(|_| {}));
+                    shim.ensure().await.unwrap().close();
+                    let calls = calls.borrow();
+                    std::fs::remove_dir_all(root).unwrap();
+                    let observe = !matches!(mode, "folder" | "unset" | "named" | "marker");
+                    let order: Vec<_> = calls.iter().map(|(i, m, _)| (*i, m.as_str())).collect();
+                    if observe {
+                        assert_eq!(order, [(1, "hello"), (0, "hello"), (0, "status")]);
+                        assert_eq!(calls[0].2["observe"], true);
+                        assert_eq!(calls[0].2["self"], json!(["pid:7:start"]));
+                        if matches!(mode, "missing" | "unseen") {
+                            assert!(calls[0].2.get("harness_session").is_none());
+                        } else {
+                            assert_eq!(calls[0].2["harness_session"], "session");
+                        }
+                    } else {
+                        assert_eq!(order, [(0, "hello"), (0, "status")]);
+                    }
+                    let claim = &calls[observe as usize].2["claim"];
+                    let handle = claim["handle"].as_str().unwrap();
+                    match mode {
+                        "folder" | "unset" | "missing" => assert_eq!(handle, "claude-fern"),
+                        "code" | "unseen" | "grant" | "ticket" => assert_eq!(handle, "kept"),
+                        "named" | "marker" => assert_eq!(handle, "picked"),
+                        _ => assert!(crate::agent_code::code_label(handle).is_some()),
+                    }
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_ticket_observes_before_a_plain_claim_and_retries_on_failure() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for mode in ["picked", "plain", "grant-found", "grant-empty"] {
+                    let picked = mode == "picked";
+                    let granted = matches!(mode, "grant-found" | "grant-empty");
+                    let calls = Rc::new(RefCell::new(Vec::new()));
+                    let seen = calls.clone();
+                    let connect = broker(Rc::new(move |_, method, params| {
+                        if method == "hello" {
+                            seen.borrow_mut().push(params.clone());
+                            if params["claim"]["ticket"] == "spent" {
+                                return Err(("unauthorized", "spent"));
+                            }
+                            if params["observe"] == true {
+                                if seen.borrow().len() == 3 {
+                                    return Err(("EOF", "closed"));
+                                }
+                                if mode == "grant-empty" {
+                                    return Ok(json!({"capabilities":[], "endpoint":null}));
+                                }
+                            }
+                        }
+                        Ok(json!({
+                            "capabilities":[], "endpoint":{"address":"local/kept","harness":"claude-code"}
+                        }))
+                    }));
+                    let mut opts = options(connect.clone(), pending_claim());
+                    opts.observer = Some(connect);
+                    let root = with_hooks(&mut opts, "ticket");
+                    opts.claim.insert("ticket".into(), json!("spent"));
+                    if granted {
+                        opts.claim.insert("grant".into(), json!("given"));
+                    }
+                    if picked {
+                        opts.claim.remove("derived");
+                        opts.claim.insert("handle".into(), json!("picked"));
+                    }
+                    let shim = new_shim(opts, Rc::new(|_| {}));
+                    if !picked {
+                        assert!(shim.ensure().await.is_err());
+                        let plain = shim.session_claim().unwrap();
+                        assert!(!plain.contains_key("ticket"));
+                        assert!(!plain.contains_key("handle"));
+                    }
+                    shim.ensure().await.unwrap().close();
+                    let calls = calls.borrow();
+                    std::fs::remove_dir_all(root).unwrap();
+                    if picked {
+                        assert_eq!(calls[0]["claim"]["ticket"], "spent");
+                        assert_eq!(calls.len(), 2);
+                        assert_eq!(calls[1]["claim"]["handle"], "picked");
+                    } else {
+                        assert_eq!(calls.len(), 5);
+                        assert_eq!(calls[0]["observe"], true);
+                        assert_eq!(calls[1]["claim"]["ticket"], "spent");
+                        assert_eq!(calls[2]["observe"], true);
+                        assert_eq!(calls[3]["observe"], true);
+                        assert_eq!(calls[3]["self"], json!(["pid:7:start"]));
+                        assert_eq!(calls[3]["harness_session"], "session");
+                        if granted {
+                            assert_eq!(calls[4]["claim"]["grant"], "given");
+                        }
+                        let handle = calls[4]["claim"]["handle"].as_str().unwrap();
+                        if mode == "grant-empty" {
+                            assert!(crate::agent_code::code_label(handle).is_some());
+                        } else {
+                            assert_eq!(handle, "kept");
+                        }
+                    }
+                    assert!(calls.last().unwrap()["claim"].get("ticket").is_none());
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn unanswered_observations_retry_before_replacing_the_initial_binding() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (claim, mut first) = Wire::pair();
+                let (retry, mut second) = Wire::pair();
+                let (reconnect, mut third) = Wire::pair();
+                let (failed, mut closed) = Wire::pair();
+                let (slow, mut late) = Wire::pair();
+                let mut opts = options(connections([claim, retry, reconnect]), pending_claim());
+                opts.observer = Some(connections([failed, slow]));
+                opts.defer_claim = true;
+                let bound = Rc::new(RefCell::new(Vec::new()));
+                let bindings = bound.clone();
+                opts.bound = Some(Rc::new(move |c| {
+                    bindings.borrow_mut().push(c.get("handle").cloned())
+                }));
+                let shim = new_shim(opts, Rc::new(|_| {}));
+                shim.bind(pending_claim());
+                let (result, ()) = tokio::join!(shim.ensure(), async {
+                    closed.next("hello").await;
+                    closed.feed.fail("closed");
+                });
+                assert!(result.is_err());
+                assert!(first.requests.try_recv().is_err());
+                assert!(!shim.session_claim().unwrap().contains_key("handle"));
+                let hello = json!({"endpoint":{"address":"local/actual"}});
+                let (result, ()) =
+                    tokio::join!(shim.ensure(), async {
+                        let observe = late.next("hello").await;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        assert!(second.requests.try_recv().is_err());
+                        late.reply(&observe, json!({
+                        "capabilities":[], "endpoint":{"address":"local/kept","harness":"hook"}
+                    }));
+                        let request = second.next("hello").await;
+                        assert_eq!(request["params"]["claim"]["handle"], "kept");
+                        assert_eq!(*bound.borrow(), vec![None]);
+                        second.reply(&request, hello.clone());
+                        second.answer("status", json!({})).await;
+                    });
+                result.unwrap().close();
+                let (result, ()) = tokio::join!(shim.ensure(), async {
+                    let request = third.next("hello").await;
+                    assert_eq!(request["params"]["claim"]["handle"], "kept");
+                    third.reply(&request, hello.clone());
+                });
+                result.unwrap().close();
+                assert_eq!(*bound.borrow(), vec![None, Some(json!("actual"))]);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn observation_timeout_sends_no_claim_and_the_next_attempt_observes_again() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (client, mut first) = Wire::pair();
+                let (retry, mut second) = Wire::pair();
+                let (silent, mut slow) = Wire::pair();
+                let (observer, mut fresh) = Wire::pair();
+                let mut opts = options(connections([client, retry]), pending_claim());
+                opts.observer = Some(connections([silent, observer]));
+                let shim = new_shim(opts, Rc::new(|_| {}));
+                let began = tokio::time::Instant::now();
+                let (result, _) = tokio::join!(shim.ensure(), slow.next("hello"));
+                assert!(result.is_err());
+                assert!(began.elapsed() >= Duration::from_millis(crate::client::CONNECT_BUDGET_MS));
+                assert!(first.requests.try_recv().is_err());
+                let (result, ()) = tokio::join!(shim.ensure(), async {
+                    fresh.answer("hello", json!({
+                        "capabilities":[], "endpoint":{"address":"local/kept","harness":"mcp"}
+                    })).await;
+                    let request = second.next("hello").await;
+                    assert_eq!(request["params"]["claim"]["handle"], "kept");
+                    second.reply(&request, json!({"endpoint":{"address":"local/kept"}}));
+                    second.answer("status", json!({})).await;
+                });
+                result.unwrap().close();
+            })
+            .await;
     }
 
     #[tokio::test(flavor = "current_thread")]

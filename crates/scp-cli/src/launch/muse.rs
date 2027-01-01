@@ -636,7 +636,7 @@ impl Run<'_> {
             Some(session) if !session.is_empty() && !self.server.died() => session,
             _ => return Err(self.failure().await),
         };
-        let claim = launcher_claim("muse", self.cwd, self.env, i64::from(pid));
+        let (claim, codes) = launcher_claim("muse", self.cwd, self.env, i64::from(pid));
         let ended = Rc::new(Cell::new(false));
         let connect = broker_connect(self.broker, self.router_env);
         let deadline = Instant::now() + BIND_TIMEOUT;
@@ -677,12 +677,22 @@ impl Run<'_> {
         };
         let waker = MuseWaker::new(Rc::new(Host(self.host.clone())), &started, RETRY);
         *self.waker.borrow_mut() = Some(waker.clone());
-        let channel = self.open_channel(first, connect, claim.clone(), waker, ended);
+        // bind_channel cached the observation on this client.
+        let hello = if codes {
+            first.hello(Default::default()).await?
+        } else {
+            Value::Null
+        };
+        let line = super::channel::waiting_line(
+            "muse",
+            &started,
+            field(&claim, "handle"),
+            codes,
+            hello["endpoint"]["address"].as_str(),
+        );
+        let channel = self.open_channel(first, connect, claim, waker, ended);
         channel.initialize("scp-waker").await;
-        self.output.err(&format!(
-            "{CLI_NAME} muse: {} waiting for messages (session {started})",
-            field(&claim, "handle")
-        ));
+        self.output.err(&line);
         let code = self.latch.done().await;
         if self.server.died() && !self.stopping.get() {
             let failure = self.server.failure(&failure_head()).await;
@@ -721,6 +731,7 @@ impl Run<'_> {
         });
         let channel = Rc::new(Channel::start(
             ChannelSetup {
+                observer: None,
                 connect: bind,
                 claim,
                 wake: "muse-serve",

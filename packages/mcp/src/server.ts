@@ -97,6 +97,8 @@ export interface RelayMcpOptions {
   connect: () => Promise<RelayClient>
   /** the agent endpoint this shim claims: never the human inbox */
   claim: Claim
+  /** settle a derived handle with the claim connection open. After a ticket refusal, observe even with a grant, including on retries. */
+  lookupClaim?: (claim: Claim) => Promise<Claim>
   /** MCP requests, newline-delimited JSON-RPC */
   input: AsyncIterable<Uint8Array | string> | ReadableStream<Uint8Array>
   /** one JSON-RPC line, newline included */
@@ -107,7 +109,7 @@ export interface RelayMcpOptions {
   threadClaim?: (meta: Record<string, unknown>) => Claim | undefined
   /** claim nothing until a tools/call binds a claim: the thread its `_meta` names, else {@link claim} */
   deferClaim?: boolean
-  /** called with the claim a deferred shim binds on its first tools/call */
+  /** called on binding a deferred shim and again with the actual address after a code-mode hello */
   bound?: (claim: Claim) => void
   /** HOME shortens cwds in relay_list */
   env?: Record<string, string | undefined>
@@ -297,7 +299,13 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
     if (!bound) throw new RelayError("unavailable", "no thread is bound to this shim yet")
     const joined = options.membership?.(bound.session ?? "") ?? {}
     if ("dark" in joined) throw new RelayError("unavailable", joined.dark)
-    return joined.handle ? { ...bound, handle: joined.handle } : bound
+    return joined.handle ? withJoinedHandle(bound, joined.handle) : bound
+  }
+
+  function withJoinedHandle(claim: Claim, handle: string): Claim {
+    const named = { ...claim, handle }
+    if (options.lookupClaim) delete named.derived
+    return named
   }
 
   /** a deferred shim's first tools/call binds it for good; a later call naming another session keeps the binding */
@@ -311,6 +319,20 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
     }
     bound = claim
     options.bound?.(claim)
+  }
+
+  // A concurrent relay_join and startup share the first observation.
+  let settling: Promise<Claim> | undefined
+  async function firstClaim(claim: Claim): Promise<Claim> {
+    if (claim.handle !== undefined || !options.lookupClaim) return claim
+    if (bound?.handle !== undefined) return bound
+    settling ??= options.lookupClaim(claim)
+    try {
+      bound = await settling
+      return bound
+    } finally {
+      settling = undefined
+    }
   }
 
   /**
@@ -336,6 +358,11 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
       log(`${CLI_NAME} mcp: the wake ticket was refused (${error.message}); claiming without it`)
     }
     spend()
+    if (options.lookupClaim && plain.derived) {
+      delete plain.handle
+      bound = plain
+      return next.hello({ claim: await firstClaim(plain), ...cwd })
+    }
     return next.hello({ claim: plain, ...cwd })
   }
 
@@ -350,7 +377,7 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
 
   async function open(): Promise<RelayClient> {
     if (retired) throw new RelayError("superseded", retired)
-    const claim = sessionClaim()
+    let claim = sessionClaim()
     const next = await options.connect()
     next.onNotification((method, params) => {
       if (method === "superseded") retire((params as { endpoint?: unknown } | undefined)?.endpoint)
@@ -373,12 +400,14 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
           if (error.code === "superseded" || brokerStopping(error)) throw error
         }
       }
+      if (!hello && options.lookupClaim && claim.handle === undefined) claim = await firstClaim(claim)
       hello ??= await claimHello(next, claim)
       if (hello.token) token = hello.token
       me = hello.endpoint
       served = hello.capabilities ?? []
       report = served.includes("first_tool_call") ? { client: next } : undefined
       if (!announced) {
+        if (options.lookupClaim && me && !stopped && !retired) options.bound?.({ ...claim, handle: me.address.slice(me.address.lastIndexOf("/") + 1) })
         await next.request("status", { state: "working" })
         announced = true
       }
@@ -645,9 +674,10 @@ export async function runRelayMcp(options: RelayMcpOptions): Promise<void> {
         const under = str(args, "under")
         const current = bound ?? options.claim
         const joined = options.membership?.(current.session ?? "") ?? {}
-        const claim = "handle" in joined && joined.handle ? { ...current, handle: joined.handle } : current
+        let claim = "handle" in joined && joined.handle ? withJoinedHandle(current, joined.handle) : current
         const next = await options.connect()
         try {
+          if (options.lookupClaim && claim.handle === undefined) claim = await firstClaim(claim)
           const hello = await next.hello({ transient: true, claim, join: { ...(name ? { handle: name } : {}), ...(under ? { under } : {}) } })
           me = hello.endpoint
         } finally {

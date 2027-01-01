@@ -179,11 +179,13 @@ same 14 tools. When switching presets, regenerate the setup and spawn goldens an
 ## config
 
 - Path: config directory `config.json`.
-- Writers: `swarm relay use` (`relay`) and `swarm setup --join ... --write` (`join`), by rename from `.<uuid>.tmp` opened `wx`, mode 0600,
-  directory 0700, other keys kept. The user writes the rest.
-- Readers: `joinMode` (hooks, shim; Rust `manual_join`), the claude-bg settings (`bgConfig`, `spawnIdleAfterS`, `historicAfterS`; Rust
+- Writers: `swarm relay use` (`relay`) and `swarm setup --write` (`--join auto|manual`, `--handles code|folder`) keep other keys and rename
+  `.<uuid>.tmp` opened `wx`, mode 0600, directory 0700. On a fresh machine, `swarm up` and `swarm setup --write` save `handles: "code"`
+  unless given `--token` or running with `CI` set to a value other than the empty string, `0` or `false`. An explicit choice wins.
+- Readers: `codeHandles` (Rust `code_handles`), `joinMode` (Rust `manual_join`), the claude-bg settings (`bgConfig`, `spawnIdleAfterS`, `historicAfterS`; Rust
   `historic_after_s`), `activeRelay` (TypeScript and Rust), the TypeScript broker's `limits`. Owned read except `activeRelay` and `limits`.
-- Reader tolerance: the join and idle readers take a file that is not an object as empty; `activeRelay` and `limits` refuse it.
+- Reader tolerance: only the exact string `"code"` selects short names. Missing or unreadable settings use folder names.
+  The join and idle readers take a file that is not an object as empty; `activeRelay` and `limits` refuse it.
 - Invariants: environment variables (`SCP_RELAY`, `SCP_CLAUDE_BG_*`, `SCP_SPAWN_IDLE_AFTER_S`, `SCP_IDLE_AFTER_S`, `SCP_HISTORIC_AFTER_S`)
   win over the file. Seconds take a number, a numeric string, a duration or `Infinity`; `historic_after_s` 0 is the broker default.
 

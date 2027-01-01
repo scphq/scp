@@ -7,6 +7,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path"
 import { parseArgs } from "node:util"
 import {
   CLI_NAME,
+  drawCode,
   type EndpointView,
   type Envelope,
   PEEK,
@@ -58,6 +59,7 @@ import {
 } from "./hold"
 import { steerPrompt } from "./hooks"
 import { fleetHandback, type SpawnObjective, spawnObjective } from "./obj-fleet"
+import { codeHandles } from "./relay"
 import { CODEX_VALUED, detectHarness, type MuseLaunch, processKey, writeMuseLaunch } from "./identity"
 import { readConversation } from "./resume"
 import { goneCommand, mcpMount, mcpWords, pinMode } from "./native"
@@ -639,15 +641,16 @@ function nameSuffix(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(5)), (byte) => NAME_ALPHABET[byte % NAME_ALPHABET.length]).join("")
 }
 
-/** a worker's handle without --name: `<harness>-<5 random characters>`, the harness its program's basename as a valid handle */
-export function workerName(command: string[], random: () => string = nameSuffix): string {
+/** a worker's handle without --name, from the program's basename */
+export function workerName(command: string[], random: () => string = nameSuffix, env: Env = process.env): string {
   const program = command[programAt(command)]
+  const codes = codeHandles(env)
   const harness = (program === undefined ? "" : basename(program))
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, "-")
     .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "")
-    .slice(0, 57)
-  return `${harness || "worker"}-${random()}`
+    .slice(0, codes ? 56 : 57)
+  return `${harness || "worker"}-${codes ? drawCode() : random()}`
 }
 
 /** warn when headless agy may lack setup permissions or allow relay_spawn */

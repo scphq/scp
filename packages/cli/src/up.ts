@@ -1,3 +1,5 @@
+import { policyPath } from "@scp-dev/broker"
+import { dirname } from "node:path"
 import { CLI_NAME } from "@scp-dev/core"
 import { RelayUsage } from "./common"
 import { activeRelay, relayCredential } from "./relay"
@@ -41,6 +43,8 @@ export async function up(positionals: string[], values: UpValues, cwd: string, b
   if (positionals.length) throw new RelayUsage(`${CLI_NAME} up takes only flags`)
   const out = (line: string) => process.stdout.write(`${line}\n`)
   const { url } = activeRelay(process.env)
+  const { setupSettings, detectHarnesses, detectT3, whichOnPath } = await import("./setup")
+  setupSettings(process.env, { token: values.token !== undefined }, out, dirname(policyPath()))
   const headless = values.token !== undefined || Boolean(process.env.SCP_TOKEN?.trim())
   if (headless || !relayCredential(process.env, url).token) {
     const code = await (await import("./login")).login({
@@ -57,7 +61,6 @@ export async function up(positionals: string[], values: UpValues, cwd: string, b
   const broker = await brokerStatus()
   if (!broker.enabled) out(`the broker is still local-only; run \`${CLI_NAME} daemon restart\` to link it to ${url}`)
   else out(`broker linked to ${broker.url ?? url}${broker.connected ? "" : " (connecting)"}`)
-  const { detectHarnesses, detectT3, whichOnPath } = await import("./setup")
   const which = (name: string) => whichOnPath(name, process.env)
   const installed = new Set<string>(detectHarnesses(process.env, which).keys())
   if (which("pi")) installed.add("pi")

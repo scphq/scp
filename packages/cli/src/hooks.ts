@@ -1,9 +1,10 @@
 import { Readable } from "node:stream"
 import { closeSync, fstatSync, readFileSync, readSync, writeFileSync, writeSync } from "node:fs"
 import { homedir } from "node:os"
-import { basename, join } from "node:path"
+import { basename, join, win32 } from "node:path"
 import {
   CLI_NAME,
+  codeLabel,
   type ActivityKind,
   type Claim,
   type EndpointView,
@@ -53,13 +54,19 @@ import {
   psStart,
   type PsCommTable,
   readPsTable,
-  relayIdentity,
+  initialClaim,
+  initialIdentity,
+  resolveCodeClaim,
   sessionKey,
   joinsOnly,
   unclaimedSpare,
 } from "./identity"
 import { safeCwd } from "./cwd"
+import { codeHandles } from "./relay"
+import { ours, shellQuote } from "./hook-settings"
 import { membership } from "./session"
+
+export { hasOurHooks, ours, shellQuote } from "./hook-settings"
 
 export { SUBAGENT }
 
@@ -501,9 +508,15 @@ export function promptTitle(prompt: string | undefined): string | undefined {
   return titleText(first)
 }
 
+/** whether the session transcript has a drive-absolute path on Windows or the expected suffix on POSIX */
+export function isTranscriptOf(path: string, session: string, platform = process.platform): boolean {
+  if (platform !== "win32") return path.startsWith("/") && path.endsWith(`/${session}.jsonl`)
+  return /^[a-zA-Z]:[\\/]/.test(path) && !/[\\/]$/.test(path) && !/[\\/]/.test(session) && win32.basename(path) === `${session}.jsonl`
+}
+
 /** the newest name Claude Code wrote near a transcript's end: one the user gave it, else its own summary */
-export function transcriptTitle(path: string | undefined, session: string | undefined): string | undefined {
-  if (!path || !session || !path.startsWith("/") || !path.endsWith(`/${session}.jsonl`)) return undefined
+export function transcriptTitle(path: string | undefined, session: string | undefined, platform = process.platform): string | undefined {
+  if (!path || !session || !isTranscriptOf(path, session, platform)) return undefined
   let fd: number | undefined
   try {
     fd = openOwnedFile(path)
@@ -704,6 +717,12 @@ function hookArgs(args: string[]): string[] {
   )
 }
 
+function hookClaim(claim: ReturnType<typeof initialClaim>, options: HookOptions) {
+  const budgetMs = options.remaining?.() ?? HOOK_DEADLINE_MS
+  const connect = () => options.connect(false, { budgetMs, env: options.env })
+  return resolveCodeClaim(claim, claim.harness_session || claim.grant || claim.ticket ? undefined : connect, budgetMs).catch(() => undefined)
+}
+
 /** Posts activity and offers context on one transient connection. Only printed replies are confirmed. */
 export async function runHook(args: string[], options: HookOptions): Promise<string | undefined> {
   if (args.includes("--cowork-only") && !coworkLive(options.env)) return
@@ -723,8 +742,8 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   } catch {
     payload = {}
   }
-  if (harnessArg === "agy") recordAgyConversation(payload, options.env, options.allowWrite)
-  if (harnessArg === "kimi") recordKimiSession(payload, options.env, options.allowWrite)
+  const recordSession = harnessArg === "agy" ? recordAgyConversation : harnessArg === "kimi" ? recordKimiSession : undefined
+  recordSession?.(payload, options.env, options.allowWrite)
   if (Number.isFinite(wakeS) && wakeS > 0) return wakeHook(harnessArg, payload, wakeS, options)
   const event = mapHookPayload(payload, eventArg)
   if (!event || options.env.SCP_TRANSPORT === "cloud") return
@@ -755,8 +774,10 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   }
   const harnessArgs = () => (options.psTable ?? psTable)()?.get(pid)?.args
   if (hookFormat(harness, harness) === "claude-code" && unclaimedSpare(options.env, harnessArgs)) return
+  const configured = codeHandles(options.env)
   const identify = (as: string | undefined) =>
-    relayIdentity({
+    initialIdentity({
+      codes: configured,
       ...(as ? { as } : {}),
       ...(harnessSession ? { harnessSession } : {}),
       harness,
@@ -774,11 +795,11 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
       ...(!sub && options.readProcessKey ? { readProcessKey: options.readProcessKey } : {}),
       psTable: options.psTable ?? psTable,
     })
-  let claim = identify("dark" in keyed ? undefined : keyed.handle)
+  let { claim, codes } = identify("dark" in keyed ? undefined : keyed.handle)
   const joined = claim.session.startsWith(CODEX_THREAD_KEY) ? membership(options.env, claim.session, options.stateDir) : keyed
   if ("dark" in joined) return
-  if (joined !== keyed) claim = identify(joined.handle)
-  if (!validHandle(claim.handle)) return
+  if (joined !== keyed) claim = identify(joined.handle).claim
+  if (claim.handle !== undefined && !validHandle(claim.handle)) return
   const format = hookFormat(claim.harness, harness)
   if (joinsOnly(options.env, format, harnessArgs)) claim = { ...claim, join_only: true }
   const transcript = "transcript_path" in payload ? payload.transcript_path : payload.transcriptPath
@@ -791,15 +812,14 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
   const counts = stop || (format === "opencode" && event.kind === "prompt")
   if (sub && !SUBAGENT_HARNESSES.has(format)) return
   const client = await options.connect(event.kind === "session_start", { ...hookRetry(options), env: options.env })
-  if (sub) {
-    try {
-      return await subagentHook(client, claim, format, sub, event, takes, options)
-    } finally {
-      client.close()
-    }
-  }
-  const inject = takes && !event.agent && (stop || injectsAt(format, event.kind)) && (options.remaining?.() ?? Number.POSITIVE_INFINITY) >= INJECT_MIN_MS
   try {
+    if (claim.handle === undefined) {
+      const resolved = await hookClaim(claim, options)
+      if (!resolved) return
+      claim = resolved
+    }
+    if (sub) return await subagentHook(client, claim, format, sub, event, takes, options)
+    const inject = takes && !event.agent && (stop || injectsAt(format, event.kind)) && (options.remaining?.() ?? Number.POSITIVE_INFINITY) >= INJECT_MIN_MS
     const binding = client.hello({ transient: true, claim })
     // A strict older broker may need a second hello before it can accept events.
     if (claim.process_key !== undefined && !(await binding.catch(() => undefined))) return
@@ -832,7 +852,12 @@ export async function runHook(args: string[], options: HookOptions): Promise<str
     const turn = peekTurn(event, named, payload)
     if (turn) posted.push(client.request("peek_turn", turn))
     const title = inferredTitle(format, event, named, payload)
-    if (title) posted.push(client.request("title_infer", title))
+    if (title) {
+      const infer = () => client.request("title_infer", title)
+      if (codes && !claim.grant && !claim.under) {
+        posted.push(binding.then(({ endpoint }) => (endpoint && !endpoint.parent && codeLabel(endpoint.address) ? undefined : infer())))
+      } else posted.push(infer())
+    }
     const launched = launchedSubagent(format, event, payload)
     if (launched) posted.push(client.request("subagent_title", launched))
     const params: InjectParams = {
@@ -942,7 +967,9 @@ async function wakeHook(harnessArg: string | undefined, payload: Json, waitS: nu
   if ("dark" in joined) return
   const harnessSession = asString(field(payload, "session_id", "sessionId"))
   const psTable = options.psTable ?? readPsTable
-  const identity = relayIdentity({
+  const codes = codeHandles(options.env)
+  const identity = initialClaim({
+    codes,
     ...(joined.handle ? { as: joined.handle } : {}),
     ...(harnessSession ? { harnessSession } : {}),
     harness,
@@ -960,8 +987,8 @@ async function wakeHook(harnessArg: string | undefined, payload: Json, waitS: nu
     ...(options.readProcessKey ? { readProcessKey: options.readProcessKey } : {}),
     psTable,
   })
-  const claim = joinsOnly(options.env, hookFormat(identity.harness, harness), () => psTable()?.get(pid)?.args) ? { ...identity, join_only: true } : identity
-  if (!validHandle(claim.handle)) return
+  let claim = joinsOnly(options.env, hookFormat(identity.harness, harness), () => psTable()?.get(pid)?.args) ? { ...identity, join_only: true } : identity
+  if (claim.handle !== undefined && !validHandle(claim.handle)) return
   const waitMs = Math.min(waitS, LIMITS.waitMaxS) * 1000
   if (options.deadline) {
     const now = (options.now ?? Date.now)()
@@ -969,6 +996,11 @@ async function wakeHook(harnessArg: string | undefined, payload: Json, waitS: nu
   }
   const client = await options.connect(false, { ...hookRetry(options), env: options.env })
   try {
+    if (claim.handle === undefined) {
+      const resolved = await hookClaim(claim, options)
+      if (!resolved) return
+      claim = resolved
+    }
     const hello = await client.hello({ transient: true, claim }).catch((error: unknown) => {
       if ("join_only" in claim && error instanceof RelayError && error.code === "not_found") return undefined
       throw error
@@ -1020,7 +1052,7 @@ export function subagentIntro(address: string): string {
 /** Claims a child endpoint for tool (and Codex prompt) events and resumes it when needed; a stop or session end only marks an existing child done. */
 async function subagentHook(
   client: RelayClient,
-  claim: ReturnType<typeof relayIdentity>,
+  claim: ReturnType<typeof initialClaim>,
   format: string,
   sub: { id: string; type?: string },
   event: HookEvent,
@@ -1325,26 +1357,6 @@ export function hookEntries(
   }
 }
 
-/** the launcher is the first command word, never an argument or a later shell command */
-const WORD = String.raw`[^\s'";|&<>\x60$\\]*`
-const QUOTED = String.raw`(?:[^']|'\\'')*`
-const wordEnding = (ending: string) => `(?:${WORD}/${ending}|${ending}|'${QUOTED}/${ending}'|'${ending}')`
-const GUARDED = new RegExp(`^\\[ -x (${WORD}|'${QUOTED}') \\] && exec \\1 `)
-const OURS = new RegExp(
-  `^(?:${wordEnding("scp-hook")}\\s+)?(?:${wordEnding(CLI_NAME)}\\s+hook(?:\\s|$)|${wordEnding("node")}\\s+(?:${WORD}/(?:@scp-dev|packages)/cli/dist/cli\\.js|'${QUOTED}/(?:@scp-dev|packages)/cli/dist/cli\\.js')\\s+hook\\s+[a-z][a-z0-9-]*(?:\\s|$))`,
-)
-
-/** `word` as one POSIX shell word */
-export function shellQuote(word: string): string {
-  return /^[A-Za-z0-9._/=@:+-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`
-}
-export const ours = (handler: unknown, prefixes: readonly string[]) => {
-  if (typeof handler !== "object" || handler === null) return false
-  const full = String((handler as Json).command ?? "")
-  const command = full.replace(GUARDED, "")
-  return OURS.test(command) || prefixes.some((prefix) => command.startsWith(`${prefix} hook `))
-}
-
 export function readSettingsText(file: string): string {
   const bytes = readFileSync(file)
   try {
@@ -1358,23 +1370,6 @@ export function checkSurrogates(text: string) {
   // Skip escaped backslashes and complete pairs, including in keys shadowed by later keys.
   for (const [unit] of text.matchAll(/\\\\|\\ud[89ab][\da-f]{2}\\ud[c-f][\da-f]{2}|\\ud[89a-f][\da-f]{2}/gi))
     if (unit.length === 6) throw new Error("it has a lone surrogate escape, which rewriting it here would change")
-}
-
-/** whether a Claude Code or Codex settings file already runs our hooks; false when it is missing or unreadable */
-export function hasOurHooks(file: string, prefixes: readonly string[] = []): boolean {
-  try {
-    const hooks = (JSON.parse(readFileSync(file, "utf8")) as Json).hooks
-    if (typeof hooks !== "object" || hooks === null) return false
-    return Object.values(hooks).some(
-      (groups) =>
-        Array.isArray(groups) &&
-        groups.some(
-          (group: unknown) => Array.isArray((group as Json | null)?.hooks) && ((group as Json).hooks as unknown[]).some((handler) => ours(handler, prefixes)),
-        ),
-    )
-  } catch {
-    return false
-  }
 }
 
 /** `settings` with our hooks in place: other keys and other hooks kept, any earlier entries of ours replaced */

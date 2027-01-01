@@ -704,6 +704,9 @@ fn the_agy_conversation_is_recorded_once_where_writes_are_allowed() {
 type Calls = Mutex<Vec<(String, Map<String, Value>)>>;
 
 struct Fake {
+    observe: Result<Value, RpcError>,
+    observe_ms: u64,
+    claim_ms: u64,
     broker: Option<(SharedCore, ConnectionId)>,
     hello: Value,
     inject: Value,
@@ -714,8 +717,21 @@ struct Fake {
 #[async_trait]
 impl Rpc for Fake {
     async fn hello(&self, params: Map<String, Value>) -> Result<Value, RpcError> {
+        let observing = params.get("observe") == Some(&Value::Bool(true));
         lock(&self.calls).push(("hello".into(), params));
-        Ok(self.hello.clone())
+        let delay = if observing {
+            self.observe_ms
+        } else {
+            self.claim_ms
+        };
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        if observing {
+            self.observe.clone()
+        } else {
+            Ok(self.hello.clone())
+        }
     }
 
     async fn request(&self, method: &str, params: Map<String, Value>) -> Result<Value, RpcError> {
@@ -744,6 +760,9 @@ impl Rpc for Fake {
 
 struct FakeHost {
     client: Arc<Fake>,
+    began: Option<tokio::time::Instant>,
+    disconnect_ms: Option<u64>,
+    writable: Option<String>,
     left: Mutex<f64>,
     deadlines: Mutex<Vec<f64>>,
     printed: Mutex<Vec<String>>,
@@ -762,6 +781,9 @@ impl Host for FakeHost {
     }
     fn remaining(&self) -> f64 {
         *lock(&self.left)
+            - self
+                .began
+                .map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0)
     }
     async fn print(&self, text: &str) -> bool {
         lock(&self.printed).push(text.into());
@@ -769,9 +791,13 @@ impl Host for FakeHost {
     }
     fn stopping(&self) -> bool {
         self.stopping
+            || self
+                .began
+                .zip(self.disconnect_ms)
+                .is_some_and(|(began, ms)| began.elapsed() >= Duration::from_millis(ms))
     }
-    fn allow_write(&self, _: &str) -> bool {
-        false
+    fn allow_write(&self, path: &str) -> bool {
+        self.writable.as_deref() == Some(path)
     }
 }
 
@@ -850,7 +876,13 @@ impl Case {
             harness_pid: Some(std::process::id() as i64),
         };
         let host = FakeHost {
+            began: None,
+            disconnect_ms: None,
+            writable: None,
             client: Arc::new(Fake {
+                observe: Ok(json!({"endpoint":null,"capabilities":[]})),
+                observe_ms: 0,
+                claim_ms: 0,
                 broker,
                 hello: self.hello,
                 inject: self.inject,
@@ -1255,6 +1287,245 @@ async fn a_prompt_shows_mail_once_with_the_intro_and_tells_the_broker() {
             "injected"
         ]
     );
+}
+
+fn start_hook(root: &Scratch, mode: Option<&str>) -> (Hook, FakeHost) {
+    let home = root.0.to_str().unwrap();
+    let config = root.0.join(".config/scp");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(root.0.join("fern/.git")).unwrap();
+    if let Some(mode) = mode {
+        std::fs::write(
+            config.join("config.json"),
+            json!({"handles":mode}).to_string(),
+        )
+        .unwrap();
+    }
+    let hook = Hook {
+        args: args(&["claude", NO_INJECT]),
+        payload: obj(json!({"hook_event_name":"SessionStart"})),
+        env: env(&[("HOME", home)]),
+        cwd: format!("{home}/fern"),
+        state_dir: format!("{home}/state"),
+        began: now_ms() as f64,
+        ppid: 1,
+        procs: vec![],
+        harness_pid: Some(42),
+    };
+    let host = FakeHost {
+        client: Arc::new(Fake {
+            broker: None,
+            observe: Ok(json!({
+                "capabilities":[], "endpoint":{"harness":"claude-code","address":"local/kept"}
+            })),
+            observe_ms: 0,
+            claim_ms: 0,
+            hello: json!({"endpoint":{"address":"local/kept","title":null}}),
+            inject: json!({}),
+            waits: Mutex::default(),
+            calls: Mutex::default(),
+        }),
+        began: Some(tokio::time::Instant::now()),
+        disconnect_ms: None,
+        writable: None,
+        left: Mutex::new(3500.0),
+        deadlines: Mutex::default(),
+        printed: Mutex::default(),
+        prints: true,
+        stopping: false,
+    };
+    (hook, host)
+}
+
+fn methods(host: &FakeHost) -> Vec<String> {
+    lock(&host.client.calls)
+        .iter()
+        .map(|(m, _)| m.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn only_idless_code_hooks_observe_before_session_start() {
+    for mode in [None, Some("folder"), Some("code")] {
+        for session in [false, true] {
+            let root = Scratch::new();
+            let (mut hook, host) = start_hook(&root, mode);
+            if session {
+                hook.payload.insert("session_id".into(), json!("session"));
+            }
+            let reply = run_hook(&hook, &host).await.unwrap().unwrap();
+            assert!(reply.contains("relay_set_title"));
+            let observe = mode == Some("code") && !session;
+            if observe {
+                assert_eq!(methods(&host), ["hello", "hello", "event", "status"]);
+            } else {
+                assert_eq!(methods(&host), ["hello", "event", "status"]);
+            }
+            let calls = lock(&host.client.calls);
+            let claim = &calls[observe as usize].1["claim"];
+            assert_eq!(claim["derived"], true);
+            if observe {
+                assert_eq!(calls[0].1["self"], json!(["pid:42"]));
+                assert_eq!(calls[0].1["observe"], true);
+                assert_eq!(claim["handle"], "kept");
+            } else if mode == Some("code") {
+                assert!(
+                    scp_mcp::agent_code::code_label(claim["handle"].as_str().unwrap()).is_some()
+                );
+            } else {
+                assert_eq!(claim["handle"], "claude-fern");
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_and_claim_share_the_original_hook_deadline() {
+    let root = Scratch::new();
+    for delay in [300, 1000] {
+        let (hook, mut host) = start_hook(&root, Some("code"));
+        Arc::get_mut(&mut host.client).unwrap().observe_ms = delay;
+        let reply = run_hook(&hook, &host).await.unwrap().unwrap();
+        assert!(reply.contains("relay_set_title"));
+        assert_eq!(lock(&host.client.calls)[1].1["claim"]["handle"], "kept");
+        assert!(lock(&host.deadlines).is_empty());
+    }
+    let (hook, mut host) = start_hook(&root, Some("code"));
+    host.disconnect_ms = Some(100);
+    let client = Arc::get_mut(&mut host.client).unwrap();
+    client.observe_ms = 300;
+    client.observe = Ok(json!({"capabilities":[],"endpoint":null}));
+    assert_eq!(run_hook(&hook, &host).await.unwrap(), None);
+    assert_eq!(methods(&host), ["hello"]);
+
+    for (event, budget) in [("SessionStart", 3500), ("SessionEnd", 1800)] {
+        let (mut hook, mut host) = start_hook(&root, Some("code"));
+        hook.payload.insert("hook_event_name".into(), json!(event));
+        let client = Arc::get_mut(&mut host.client).unwrap();
+        client.observe_ms = budget + 1;
+        client.observe = Ok(json!({"capabilities":[],"endpoint":null}));
+        assert_eq!(run_hook(&hook, &host).await.unwrap(), None);
+        assert_eq!(methods(&host), ["hello"]);
+        assert!(lock(&host.printed).is_empty());
+    }
+    let (hook, mut host) = start_hook(&root, Some("code"));
+    let client = Arc::get_mut(&mut host.client).unwrap();
+    client.observe_ms = 3000;
+    client.claim_ms = 501;
+    assert_eq!(run_hook(&hook, &host).await.unwrap(), None);
+    assert_eq!(methods(&host), ["hello", "hello"]);
+    let (hook, host) = start_hook(&root, Some("code"));
+    assert!(run_hook(&hook, &host).await.unwrap().is_some());
+    assert_eq!(lock(&host.client.calls)[1].1["claim"]["handle"], "kept");
+}
+
+#[tokio::test]
+async fn an_idless_claude_hook_skips_its_claim_after_an_unanswered_observation() {
+    let root = Scratch::new();
+    for reply in [
+        Err(RpcError::invalid_params("refused")),
+        Ok(json!({"capabilities":[]})),
+        Ok(json!({"endpoint":null})),
+    ] {
+        let (hook, mut host) = start_hook(&root, Some("code"));
+        Arc::get_mut(&mut host.client).unwrap().observe = reply;
+        assert_eq!(run_hook(&hook, &host).await.unwrap(), None);
+        assert_eq!(methods(&host), ["hello"]);
+    }
+}
+
+#[tokio::test]
+async fn kimi_and_agy_record_resume_ids_and_use_folder_claims_without_observation() {
+    let root = Scratch::new();
+    for (harness, key, field) in [
+        ("kimi", "SCP_KIMI_SESSION_FILE", "session_id"),
+        ("agy", "SCP_AGY_CONVERSATION_FILE", "conversationId"),
+    ] {
+        let (mut hook, mut host) = start_hook(&root, Some("code"));
+        let marker = root.0.join("state").join(harness);
+        let path = marker.to_str().unwrap().to_owned();
+        hook.args = args(&[harness, NO_INJECT]);
+        hook.env.insert(key.into(), path.clone());
+        hook.payload.insert(field.into(), json!("fixture"));
+        host.writable = Some(path);
+        let config = root.0.join(".config/scp/config.json");
+        std::fs::write(&config, r#"{"handles":"code","join":"manual"}"#).unwrap();
+        assert_eq!(run_hook(&hook, &host).await.unwrap(), None);
+        assert!(methods(&host).is_empty());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "fixture");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::write(config, r#"{"handles":"code"}"#).unwrap();
+        run_hook(&hook, &host).await.unwrap();
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "fixture");
+        assert_eq!(methods(&host), ["hello", "event", "status"]);
+        let calls = lock(&host.client.calls);
+        assert_eq!(calls[0].1["claim"]["handle"], format!("{harness}-fern"));
+    }
+}
+
+#[tokio::test]
+async fn opencode_wake_claims_the_folder_without_observation() {
+    let root = Scratch::new();
+    let (mut hook, host) = start_hook(&root, Some("code"));
+    let config = format!("{}/.config", hook.env["HOME"]);
+    hook.env.insert("XDG_CONFIG_HOME".into(), config);
+    hook.env.remove("HOME");
+    hook.args = args(&["opencode", WAKE, "1"]);
+    hook.payload.clear();
+    run_hook(&hook, &host).await.unwrap();
+    assert_eq!(methods(&host), ["hello", "wake", "inject"]);
+    let calls = lock(&host.client.calls);
+    assert_eq!(calls[0].1["claim"]["handle"], "opencode-fern");
+}
+
+#[tokio::test]
+async fn prompt_and_summary_inference_use_the_claimed_address_and_parent() {
+    let root = Scratch::new();
+    let transcript = root.0.join("fixture.jsonl");
+    std::fs::write(&transcript, r#"{"type":"summary","summary":"Fix tests"}"#).unwrap();
+    for mode in ["code", "folder"] {
+        for (from, payload) in [
+            (
+                "prompt",
+                json!({"hook_event_name":"UserPromptSubmit","prompt":"Fix tests"}),
+            ),
+            (
+                "summary",
+                json!({"hook_event_name":"Stop","session_title":"Fix tests"}),
+            ),
+        ] {
+            for case in ["kimi", "root", "folder", "parent", "SCP_UNDER", "SCP_GRANT"] {
+                let (mut hook, mut host) = start_hook(&root, Some(mode));
+                let harness = if case == "kimi" { "kimi" } else { "claude" };
+                hook.args = args(&[harness, NO_INJECT]);
+                hook.payload = obj(payload.clone());
+                hook.payload.insert("session_id".into(), json!("fixture"));
+                hook.payload
+                    .insert("transcript_path".into(), json!(transcript));
+                hook.env.insert("SCP_NAME".into(), "picked".into());
+                if case.starts_with("SCP_") {
+                    hook.env.insert(case.into(), "worker".into());
+                }
+                let address = if case == "folder" {
+                    "local/claude-fern"
+                } else if case == "kimi" {
+                    "local/kimi-3fa9c2-2"
+                } else {
+                    "local/claude-3fa9c2-2"
+                };
+                let parent = (case == "parent").then_some("local/lead");
+                Arc::get_mut(&mut host.client).unwrap().hello =
+                    json!({"endpoint":{"address":address,"parent":parent}});
+                run_hook(&hook, &host).await.unwrap();
+                let calls = lock(&host.client.calls);
+                let inferred = calls.iter().find(|(method, _)| method == "title_infer");
+                assert_eq!(
+                    inferred.map(|(_, p)| p["from"].as_str().unwrap()),
+                    (mode != "code" || case != "root").then_some(from)
+                );
+            }
+        }
+    }
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
@@ -24,6 +24,10 @@ function run(cwd: string, command: string, ...args: string[]) {
     SCP_DIR: join(root, "scp"),
     SCP_NATIVE: "0",
   };
+  return execute(cwd, env, command, args);
+}
+
+function execute(cwd: string, env: NodeJS.ProcessEnv, command: string, args: string[]) {
   const result = spawnSync(command, args, { cwd, env, encoding: "utf8", timeout: 60_000 });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(result.stderr.trim() || result.stdout.trim() || `exit ${result.signal ?? result.status}`);
@@ -142,6 +146,41 @@ function pack() {
   return { packages, archives };
 }
 
+function checkHandles(project: string, ci: boolean) {
+  const home = directory(ci ? "ci" : "fresh");
+  const cwd = join(home, "fern");
+  mkdirSync(join(cwd, ".git"), { recursive: true });
+  const bin = join(project, "node_modules", ".bin");
+  const tools = join(home, "bin");
+  mkdirSync(tools);
+  for (const name of ["node", "ps"]) symlinkSync(Bun.which(name)!, join(tools, name));
+  const env = {
+    PATH: `${bin}:${tools}`,
+    HOME: home,
+    SCP_NATIVE: "0",
+    SCP_HARNESS_DETECT: "0",
+    ...(ci ? { CI: "1" } : {}),
+  };
+  const swarm = (...args: string[]) => execute(cwd, env, join(bin, "swarm"), args);
+  swarm("setup", "--write");
+  swarm("hooks", "install", "--harness", "claude", "--scope", "user", "--write");
+  const hooks = JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8")).hooks;
+  if (!hooks.SessionStart[0].hooks[0].command.includes(" hook claude")) throw new Error("no installed SessionStart hook");
+  const file = join(home, ".config", "scp", "config.json");
+  const handles = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).handles : undefined;
+  if (handles !== (ci ? undefined : "code")) throw new Error(`unexpected handles setting: ${handles}`);
+  try {
+    const nudge = swarm("hook", "claude", "SessionStart", "--no-inject");
+    if (!nudge.includes("relay_set_title")) throw new Error("no SessionStart nudge");
+    const { endpoints } = JSON.parse(swarm("list", "--json")) as { endpoints: { kind: string; address: string }[] };
+    const agents = endpoints.filter((e) => e.kind === "agent");
+    const expected = ci ? /^local\/claude-fern$/ : /^local\/claude-(?=[a-f]*[0-9])(?=[0-9]*[a-f])[a-f0-9]{6}$/;
+    if (agents.length !== 1 || !expected.test(agents[0]!.address)) throw new Error(`unexpected agents: ${JSON.stringify(agents)}`);
+  } finally {
+    swarm("daemon", "stop");
+  }
+}
+
 function smoke() {
   const project = directory("project");
   for (let dir = dirname(realpathSync(project)); ; dir = dirname(dir)) {
@@ -153,6 +192,8 @@ function smoke() {
   writeFileSync(join(project, "package.json"), JSON.stringify({ private: true, type: "module" }));
   run(project, "npm", "install", "--omit=optional", "--no-audit", "--no-fund", "--ignore-scripts", ...archives);
   console.log(`ok npm install ${archives.length} tarballs`);
+  check("installed swarm fresh code", () => checkHandles(project, false));
+  check("installed swarm CI folder", () => checkHandles(project, true));
   writeFileSync(join(project, "import.mjs"), "await import(process.argv[2]);\n");
   for (const { json } of packages) {
     const { name, bin } = json;

@@ -74,20 +74,36 @@ export function activeRelay(env: Env = process.env): { url: string; source: "SCP
   return { url: DEFAULT_RELAY, source: "default" }
 }
 
+export type HandleMode = "code" | "folder"
 export type JoinMode = "auto" | "manual"
 
-/** how hooked sessions join: `auto` at session start, `manual` only once they run `swarm join`; auto when unset or unreadable */
-export function joinMode(env: Env = process.env): JoinMode {
+function configValue(env: Env, key: string): unknown {
   try {
-    return (JSON.parse(readOwnedFile(join(configDir(env), "config.json"))) as { join?: unknown })?.join === "manual" ? "manual" : "auto"
+    return (JSON.parse(readOwnedFile(join(configDir(env), "config.json"))) as Record<string, unknown>)?.[key]
   } catch {
-    return "auto"
+    return undefined
   }
 }
 
+/** how hooked sessions join: `auto` at session start, `manual` only once they run `swarm join`; auto when unset or unreadable */
+export function joinMode(env: Env = process.env): JoinMode {
+  return configValue(env, "join") === "manual" ? "manual" : "auto"
+}
+
+export function codeHandles(env: Env = process.env): boolean {
+  return configValue(env, "handles") === "code"
+}
+
 export function setJoinMode(env: Env, mode: JoinMode): void {
+  setSetupConfig(env, mode, undefined)
+}
+
+export function setSetupConfig(env: Env, mode: JoinMode | undefined, handles: HandleMode | undefined): void {
   const path = join(configDir(env), "config.json")
-  writePrivateJson(path, { ...readObject<Record<string, unknown>>(path), join: mode })
+  const config = readObject<Record<string, unknown>>(path) ?? {}
+  if (mode) config.join = mode
+  if (handles) config.handles = handles
+  writePrivateJson(path, config)
 }
 
 export interface Credential {

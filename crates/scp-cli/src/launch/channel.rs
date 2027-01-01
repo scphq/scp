@@ -3,7 +3,7 @@
 use crate::fleet::json::Json;
 use crate::open::{errno_words, start_broker};
 use scp_mcp::client::{CallError, Client, Start, connect_or_start};
-use scp_mcp::identity::{IdentityInput, relay_identity};
+use scp_mcp::identity::{IdentityInput, draws_code, initial_identity};
 use scp_mcp::ps::Env;
 use scp_mcp::server::{Connect, Options, run};
 use scp_mcp::tools::{MCP_PROTOCOLS, js_trim, truthy};
@@ -315,8 +315,8 @@ impl Server {
 }
 
 /// the claim a launcher makes for the session in harness process `pid`
-pub fn launcher_claim(harness: &str, cwd: &str, env: &Env, pid: i64) -> Claim {
-    relay_identity(&IdentityInput {
+pub fn launcher_claim(harness: &str, cwd: &str, env: &Env, pid: i64) -> (Claim, bool) {
+    let input = IdentityInput {
         state_dir: None,
         as_: None,
         harness: Some(harness.to_owned()),
@@ -330,7 +330,32 @@ pub fn launcher_claim(harness: &str, cwd: &str, env: &Env, pid: i64) -> Claim {
         harness_session: None,
         t3_hosted: None,
         ps_table: None,
-    })
+    };
+    initial_identity(&input, scp_mcp::membership::code_handles(env))
+}
+
+pub fn waiting_line(
+    harness: &str,
+    id: &str,
+    handle: &str,
+    codes: bool,
+    address: Option<&str>,
+) -> String {
+    let name = if codes && draws_code(harness) {
+        address.or_else(|| (!handle.is_empty()).then_some(handle))
+    } else {
+        Some(handle)
+    };
+    let prefix = name.map(|n| format!("{n} ")).unwrap_or_default();
+    let kind = if harness == "codex" {
+        "thread"
+    } else {
+        "session"
+    };
+    format!(
+        "{} {harness}: {prefix}waiting for messages ({kind} {id})",
+        scp_core::protocol::CLI_NAME
+    )
 }
 
 /// a connection to the broker for `dir`, started with `env` when it does not run
@@ -400,6 +425,7 @@ pub struct Channel {
 /// what a launcher gives its channel
 pub struct ChannelSetup {
     pub connect: Connect,
+    pub observer: Option<Connect>,
     pub claim: Claim,
     pub wake: &'static str,
     pub env: Env,
@@ -416,6 +442,7 @@ impl Channel {
         let (write, read) = tokio::io::duplex(INPUT_BYTES);
         let options = Options {
             connect: setup.connect,
+            observer: setup.observer,
             claim: setup.claim,
             membership: None,
             thread_claim: None,
@@ -565,6 +592,24 @@ pub fn os_tmpdir(env: &Env) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headless_lines_keep_picked_names_and_the_muse_folder() {
+        for codes in [false, true] {
+            assert_eq!(
+                waiting_line("codex", "id", "cx", codes, Some("local/actual")),
+                "swarm codex: cx waiting for messages (thread id)"
+            );
+            assert_eq!(
+                waiting_line("muse", "id", "mu", codes, Some("local/actual")),
+                "swarm muse: mu waiting for messages (session id)"
+            );
+        }
+        assert_eq!(
+            waiting_line("codex", "id", "codex-fern", true, Some("local/actual")),
+            "swarm codex: codex-fern waiting for messages (thread id)"
+        );
+    }
 
     #[test]
     fn a_failed_start_names_its_errno_as_node_does() {

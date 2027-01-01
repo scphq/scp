@@ -103,6 +103,7 @@ fn options(spec: &Value) -> Options {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default(),
+        observer: None,
         membership: fixed.map(|fixed| Rc::new(move |_: &str| fixed.clone()) as MembershipFn),
         thread_claim: (!threads.is_empty()).then(|| {
             Rc::new(move |meta: &Map<String, Value>| {

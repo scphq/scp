@@ -4,13 +4,16 @@ import { capture } from "./term"
 import { safeCwd } from "./cwd"
 import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path"
+import { connectWithin } from "./common"
+import { claudeHooksInstalled } from "./hook-settings"
+import { codeHandles } from "./relay"
 import type { Claim } from "@scp-dev/core"
-import { privateDir, readOwnedFile, relayDir, shortHostname } from "@scp-dev/broker"
-import { GENERIC_HARNESSES, LIMITS, validHandle, validHarness } from "@scp-dev/core"
+import { CONNECT_BUDGET_MS, connectBroker, privateDir, readOwnedFile, relayDir, type RelayClient, shortHostname } from "@scp-dev/broker"
+import { drawHandle, GENERIC_HARNESSES, harnessFits, LIMITS, RelayError, validHandle, validHarness } from "@scp-dev/core"
 
 /**
  * The fleet-agent convention the MCP shim and the hooks share: a harness session's shim and hooks
- * compute the same handle, harness and session key, so they land on one endpoint.
+ * compute the same harness and session key, so they land on one endpoint.
  */
 
 type Env = Record<string, string | undefined>
@@ -372,7 +375,7 @@ const namesHarness = (words: string[]): boolean =>
   words.some((word) => !word.startsWith("-") && word.split("/").some((part) => HARNESSES.has(part.toLowerCase().replace(/\..*$/, ""))))
 
 /** harness ids by the program or package name a harness process runs as */
-const HARNESS_IDS = new Map([
+export const HARNESS_IDS: ReadonlyMap<string, string> = new Map([
   ["claude", "claude-code"],
   ["claude-code", "claude-code"],
   ["codex", "codex"],
@@ -820,11 +823,31 @@ export function unclaimedSpare(env: Env, args: () => string | undefined, exists:
   return socket !== undefined && exists(socket)
 }
 
+function sessionSource(harness: string) {
+  switch (hookFormat(harness, harness)) {
+    case "claude-code":
+      return { keys: ["CLAUDE_CODE_SESSION_ID"], pattern: HARNESS_SESSION }
+    case "codex":
+      return { keys: ["CODEX_THREAD_ID", "SCP_CODEX_THREAD"], pattern: CODEX_THREAD }
+  }
+}
+
+export function drawsCode(harness: string): boolean {
+  const name = normalizeHarness(harness, "mcp")
+  return name === "claude-code" || name === "claude-desktop"
+}
+
+type InitialClaim = Claim & { harness: string; session: string; process: string; cwd: string }
+
+export function initialClaim(input: IdentityInput & { codes: boolean }): InitialClaim {
+  return initialIdentity(input).claim
+}
+
 /**
  * the claim a shim or hook makes for this harness session; a muse process a launcher left a session and launcher for claims as $SCP_SESSION
  * and $SCP_HARNESS_PID would. A codex thread an app server hosts beside others (the desktop app, an IDE's) claims by its thread, `codex:<id>`
  */
-export function relayIdentity(input: IdentityInput): Claim & { handle: string; harness: string; session: string; process: string; cwd: string } {
+export function initialIdentity(input: IdentityInput & { codes: boolean }): { claim: InitialClaim; codes: boolean } {
   const resolved = resolveHarness(input.harness, input.env, input.fallbackHarness)
   const pid = input.harnessPid(resolved)
   const detected = (GENERIC_HARNESSES.has(resolved) && input.inferHarness?.(pid)) || resolved
@@ -839,7 +862,8 @@ export function relayIdentity(input: IdentityInput): Claim & { handle: string; h
   const own = processKey(pid, input.startOf)
   const launched = harness === "muse" && !input.env.SCP_NAME && !input.env.SCP_GRANT ? readMuseLaunch(own, input.env, input.stateDir) : undefined
   const given = input.as ?? input.env.SCP_NAME ?? launched?.name
-  const handle = given ?? (harness === "claude-cowork" ? coworkHandle(input.env) : deriveHandle(harness, cwd))
+  const codes = input.codes && drawsCode(harness === T3CODE ? detected : harness)
+  const handle = given ?? (codes ? undefined : harness === "claude-cowork" ? coworkHandle(input.env) : deriveHandle(harness, cwd))
   const grant = input.env.SCP_GRANT || launched?.grant
   const under = input.env.SCP_UNDER || launched?.under
   const harnessProcess = launched?.launcher ?? own
@@ -848,12 +872,8 @@ export function relayIdentity(input: IdentityInput): Claim & { handle: string; h
   const hint =
     harness === "claude-code" && input.env.SCP_TRANSPORT !== "cloud" && BINDING_PROCESS.test(harnessProcess) ? input.readProcessKey?.(claimed) : undefined
   const keys = input.lineageOf ? input.lineageOf(claimed) : lineage(claimed, ps() ?? new Map())
-  const harnessSession =
-    provider === "claude-code"
-      ? [input.harnessSession, input.env.CLAUDE_CODE_SESSION_ID].find((id) => id !== undefined && HARNESS_SESSION.test(id))
-      : provider === "codex"
-        ? [input.harnessSession, input.env.CODEX_THREAD_ID, input.env.SCP_CODEX_THREAD].find((id) => id !== undefined && CODEX_THREAD.test(id))
-        : undefined
+  const source = sessionSource(provider)
+  const harnessSession = source && [input.harnessSession, ...source.keys.map((key) => input.env[key])].find((id) => id !== undefined && source.pattern.test(id))
   const resumed = input.harnessOrigin !== undefined && HARNESS_SESSION.test(input.harnessOrigin) ? input.harnessOrigin : undefined
   const args = provider === "claude-code" ? ps()?.get(pid)?.args : undefined
   const background = harnessSession !== undefined && (backgroundSpare(args) || forkOrigin(args) !== undefined)
@@ -867,8 +887,8 @@ export function relayIdentity(input: IdentityInput): Claim & { handle: string; h
     !input.env.SCP_SESSION &&
     !input.env.SCP_SHIM_BINDING &&
     (harness === "codex-desktop" || appServer(ps()?.get(pid)?.args))
-  return {
-    handle,
+  const claim: InitialClaim = {
+    ...(handle !== undefined ? { handle } : {}),
     harness,
     cwd,
     session: threaded ? `${CODEX_THREAD_KEY}${harnessSession}` : sessionKey(env, harnessProcess),
@@ -883,4 +903,56 @@ export function relayIdentity(input: IdentityInput): Claim & { handle: string; h
     ...(harnessSession ? { harness_session: harnessSession } : {}),
     ...(origin ? { harness_origin: origin, ...(backgroundHandoff(input.env, dispatch) ? { harness_handoff: true } : {}) } : {}),
   }
+  return { claim, codes }
+}
+
+/** An immediate claim, without a broker connection to check for a previous handle. */
+export function relayIdentity(input: IdentityInput) {
+  const claim = initialClaim({ ...input, codes: codeHandles(input.env) })
+  return { ...claim, handle: claim.handle ?? clientHandle(claim.harness, claim.cwd, input.env) }
+}
+
+function clientHandle(harness: string, cwd: string, env: Env): string {
+  return claudeHooksInstalled(env, gitToplevel(cwd) ?? cwd) ? drawHandle(harness) : deriveHandle(harness, cwd)
+}
+
+type Observation = { kind: "found"; handle: string } | { kind: "none" } | { kind: "unanswered"; error: unknown }
+
+/** A hook may already hold this session under a different name. */
+export async function lookupClaim(claim: Claim, connect: () => Promise<RelayClient>, budget: number): Promise<Observation> {
+  const { process, harness, harness_session } = claim
+  try {
+    if (!process) throw new Error("the claim has no process to observe")
+    const hello = await connectWithin(budget, connect, async (observer) => {
+      const result = await observer.hello({ observe: true, self: [process], ...(harness_session ? { harness_session } : {}) })
+      observer.close()
+      return result
+    })
+    const { endpoint } = hello
+    if (!Array.isArray(hello.capabilities)) throw new Error("invalid observation reply")
+    if (endpoint === null) return { kind: "none" }
+    if (!endpoint || typeof endpoint.address !== "string") throw new Error("invalid observed endpoint")
+    if (endpoint.harness !== null && (typeof endpoint.harness !== "string" || !validHarness(endpoint.harness))) throw new Error("invalid observed harness")
+    const slash = endpoint.address.lastIndexOf("/")
+    const handle = endpoint.address.slice(slash + 1)
+    if (slash < 1 || !validHandle(handle)) throw new Error("invalid observed address")
+    return harnessFits(endpoint.harness, harness ?? "cli") ? { kind: "found", handle } : { kind: "none" }
+  } catch (error) {
+    if (error instanceof RelayError && error.code === "method_not_found" && error.message === "no method hello") return { kind: "none" }
+    return { kind: "unanswered", error }
+  }
+}
+
+export async function resolveCodeClaim<T extends Claim>(claim: T, connect: (() => Promise<RelayClient>) | undefined, budget: number, env?: Env): Promise<T> {
+  if (claim.handle !== undefined || !claim.derived || !claim.harness) return claim
+  if (connect) {
+    const answer = await lookupClaim(claim, connect, budget)
+    if (answer.kind === "unanswered") throw answer.error
+    if (answer.kind === "found") return { ...claim, handle: answer.handle }
+  }
+  return { ...claim, handle: env ? clientHandle(claim.harness, claim.cwd ?? safeCwd(), env) : drawHandle(claim.harness) }
+}
+
+export function codeLookup(dir: string, env: Env) {
+  return (claim: Claim) => resolveCodeClaim(claim, () => connectBroker(dir, undefined, CONNECT_BUDGET_MS), CONNECT_BUDGET_MS, env)
 }

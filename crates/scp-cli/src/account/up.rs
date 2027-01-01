@@ -6,6 +6,7 @@ use super::relay::{active_relay, env_token, relay_credential};
 use crate::fleet::json::Json;
 use crate::fleet::view::{text, truthy};
 use crate::setup::command::{SetupOptions, relay_setup};
+use crate::setup::handles::{apply_settings, policy_dir};
 use crate::setup::harness::{SETUP_HARNESSES, detect_harnesses, detect_t3};
 use crate::spawn::argv::which_on_path;
 use crate::term::out;
@@ -85,6 +86,14 @@ pub fn up(call: &Call) -> Done {
         return Err(usage(format!("{CLI_NAME} up takes only flags")));
     }
     let (url, _) = active_relay(env)?;
+    apply_settings(
+        env,
+        None,
+        None,
+        flags.has("token"),
+        Some(&policy_dir()),
+        &out,
+    )?;
     let headless = flags.has("token") || env_token(env).is_some();
     if headless || relay_credential(env, &url)?.token.is_none() {
         let values = Values {

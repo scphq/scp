@@ -1,5 +1,6 @@
 {
   "relay": "https://relay.example.com",
+  "handles": "code",
   "join": "manual",
   "historic_after_s": "2h",
   "lifecycle": {

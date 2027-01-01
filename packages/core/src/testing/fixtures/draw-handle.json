@@ -1,0 +1,11 @@
+[
+  { "harness": "claude-code", "prefix": "claude" },
+  { "harness": "claude-cowork", "prefix": "cowork" },
+  { "harness": "claude-desktop", "prefix": "claude-desktop" },
+  { "harness": "codex", "prefix": "codex" },
+  { "harness": "codex-desktop", "prefix": "codex-desktop" },
+  { "harness": "t3code", "prefix": "t3code" },
+  { "harness": "..My Tool!_v2--", "prefix": "my-tool-_v2" },
+  { "harness": "...", "prefix": "agent" },
+  { "harness": "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijk", "prefix": "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcd" }
+]

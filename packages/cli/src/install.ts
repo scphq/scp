@@ -1,3 +1,4 @@
+import { claudeSettings } from "./hook-settings"
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
@@ -51,8 +52,7 @@ export function hooksTarget(harness: HookHarness, scope: Scope, env: Env, cwd: s
   const project = gitToplevel(cwd) ?? cwd
   switch (harness) {
     case "claude":
-      if (scope === "local") return join(project, ".claude", "settings.local.json")
-      return scope === "user" ? join(env.CLAUDE_CONFIG_DIR || join(home(env), ".claude"), "settings.json") : join(project, ".claude", "settings.json")
+      return claudeSettings(env, project)[scope]
     case "codex":
       return scope === "user" ? join(env.CODEX_HOME || join(home(env), ".codex"), "hooks.json") : join(project, ".codex", "hooks.json")
     case "opencode":

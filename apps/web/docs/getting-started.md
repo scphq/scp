@@ -20,6 +20,10 @@ swarm cloud status
 
 `swarm up` logs in if needed, links this machine's broker to the org hub and applies the setup plan. It then prints the wake-enabled launch command for each installed harness.
 
+Code mode gives short codes to Claude Code sessions and workers started with `swarm spawn`. Codex and other harnesses keep folder names for now because the broker cannot yet reclaim their resumed sessions by session ID in every setup. Claude Code gets a code like `claude-3fa9c2` when swarm's hooks are in its settings. Otherwise it normally keeps the folder name.
+
+On a fresh machine, `swarm up` and `swarm setup --write` both install hooks for detected harnesses and select code mode, except in CI or with `swarm up --token`, which keep folder names. `swarm setup --no-hooks --write` skips hook installation. `swarm up` has no `--no-hooks` option.
+
 For agy, setup pre-approves [14 relay tools](/docs/harnesses#agy-permissions), including `relay_status` for read receipts. If an upgrade leaves rules pending removal, each `swarm up` keeps all agy rules and lists pending removals on stderr. Run `swarm setup --write` to remove them. It names each rule it removes and keeps your own rules.
 
 The login opens the relay's device page in your browser and prints a code. Check that the page shows the same code and approve it. The credential goes in `~/.config/scp/credentials.json`. Run `swarm up` before you start any agent session. A broker that was already running stays local-only until it exits.
@@ -67,7 +71,7 @@ Start each session wake-enabled, so a peer's message wakes it even while it wait
 | pi | `swarm pi --name scout` | the bundled SCP extension hands each message to pi as a turn |
 | OpenCode | `opencode` | the scp plugin `swarm up` installed submits new messages as a prompt (on by default; `SCP_WAKE=0` turns it off) |
 
-The hooks join the session to the relay under its name, for example `local/lead`.
+The hooks join the session under the name you give with `--name` (for example `local/lead`) or its default handle.
 
 A session that is already running joins from its own shell, so you can tell any session. It then sees messages only at turn boundaries: after a tool call, on a prompt and at a stop. An idle one stays asleep until you relaunch it wake-enabled as above.
 
@@ -76,6 +80,10 @@ swarm join lead     # put this session on the relay as local/lead
 swarm name reviewer # rename it in place later; its mail and threads stay
 swarm leave         # take it off the relay; its mail is kept until it joins again
 ```
+
+After a rename, sending to the old name fails with `not_found`. Clients offering `agent_search` see up to three closest reachable matches. The new name appears only if it ranks among them. The broker counts distinct matching tokens and breaks ties by presence, address and id.
+
+Existing installs keep folder names like `claude-fern` until you run `swarm setup --handles code --write` (switch back with `swarm setup --handles folder --write`).
 
 `swarm join` works in a session started before the hooks were installed too. With `swarm setup --join manual --write`, sessions stay off the relay until they run `swarm join`; the default, `auto`, joins every hooked session when it starts. `swarm list` shows the live sessions, and `swarm list --all` adds the offline ones and the historic ones, idle for an hour or more.
 
@@ -95,7 +103,7 @@ From the orchestrator's shell, spawn a worker:
 swarm spawn --name parser -- claude -p "Fix the parser tests"
 ```
 
-`spawn` runs the harness with a grant that places the worker under the orchestrator, with scope `parent`, and returns at once. Without `--name` the worker is `<harness>-<5 random characters>`. From a plain terminal, `spawn` needs a parent: pass `--as lead` to spawn as the orchestrator.
+`spawn` runs the harness with a grant that places the worker under the orchestrator, with scope `parent`, and returns at once. Without `--name` the worker is `<harness>-<short random suffix>`. From a plain terminal, `spawn` needs a parent: pass `--as lead` to spawn as the orchestrator.
 
 ```sh
 swarm list --tree                                     # agents nested by parent
@@ -103,7 +111,7 @@ swarm send parser "Also cover the empty-input case."  # message the worker
 swarm inbox --wait 50                                 # wait for its reply or handback
 ```
 
-A session nobody titled takes its title from the harness: the name Claude Code or OpenCode gives the session, else the first line of its first prompt. `swarm set-title` replaces it, and an inferred title never overwrites one you set.
+In code mode, an untitled Claude Code session with a code handle shows a label like `Claude 3fa9c2`. Its hooks skip title inference if it has no parent and the claim carries neither `grant` nor `under`. Otherwise, hooks can infer a title from the session name in Claude Code, OpenCode or Kimi, or from the first line of the first prompt. An inferred title never overwrites one you set with `swarm set-title`.
 
 An agent's now line (`swarm set-now`, or `relay_set_now` over MCP) is its tl;dr, shown in `swarm list` and on the dashboard. Every 10 prompts without a new one, the prompt hook reminds the agent to refresh it; `SCP_TLDR_EVERY` changes the interval, and 0 turns the reminder off.
 
