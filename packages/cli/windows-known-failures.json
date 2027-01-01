@@ -693,6 +693,38 @@
       ]
     },
     {
+      "cause": "paths and modes",
+      "reason": "The fake harness is an extensionless executable with a Bun shebang. Windows cannot start it by name on PATH.",
+      "tests": [
+        "src/side-chat-launch.test.ts > claude fork side chat limits the first and later turns",
+        "src/side-chat-launch.test.ts > claude seeded side chat limits the first and later turns",
+        "src/side-chat-launch.test.ts > claude fallback side chat limits the first and later turns",
+        "src/side-chat-launch.test.ts > codex seeded side chat limits the first and later turns",
+        "src/side-chat-launch.test.ts > opencode seeded side chat limits the first and later turns",
+        "src/side-chat-launch.test.ts > pi seeded side chat limits the first and later turns",
+        "src/side-chat.e2e.test.ts > claude side chat refuses a version check that is old",
+        "src/side-chat.e2e.test.ts > claude side chat refuses a version check that is prerelease",
+        "src/side-chat.e2e.test.ts > claude side chat refuses a version check that is unreadable",
+        "src/side-chat.e2e.test.ts > claude side chat refuses a version check that is slow",
+        "src/side-chat.e2e.test.ts > claude side chat refuses a version check that is error",
+        "src/side-chat.e2e.test.ts > codex side chat refuses a version check that is old",
+        "src/side-chat.e2e.test.ts > codex side chat refuses a version check that is prerelease",
+        "src/side-chat.e2e.test.ts > codex side chat refuses a version check that is unreadable",
+        "src/side-chat.e2e.test.ts > codex side chat refuses a version check that is slow",
+        "src/side-chat.e2e.test.ts > codex side chat refuses a version check that is error",
+        "src/side-chat.e2e.test.ts > opencode side chat refuses a version check that is old",
+        "src/side-chat.e2e.test.ts > opencode side chat refuses a version check that is prerelease",
+        "src/side-chat.e2e.test.ts > opencode side chat refuses a version check that is unreadable",
+        "src/side-chat.e2e.test.ts > opencode side chat refuses a version check that is slow",
+        "src/side-chat.e2e.test.ts > opencode side chat refuses a version check that is error",
+        "src/side-chat.e2e.test.ts > pi side chat refuses a version check that is old",
+        "src/side-chat.e2e.test.ts > pi side chat refuses a version check that is prerelease",
+        "src/side-chat.e2e.test.ts > pi side chat refuses a version check that is unreadable",
+        "src/side-chat.e2e.test.ts > pi side chat refuses a version check that is slow",
+        "src/side-chat.e2e.test.ts > pi side chat refuses a version check that is error"
+      ]
+    },
+    {
       "cause": "timeout",
       "reason": "The runner stops the file after 120 seconds without a completed report.",
       "tests": [

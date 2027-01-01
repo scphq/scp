@@ -448,7 +448,7 @@ jobs:
           SCP_CLI_NATIVE: "1"
           SCP_SWARM_BIN: ${{ github.workspace }}/crates/target/debug/swarm
           SCP_ROUTE_LOG: ${{ runner.temp }}/route.log
-        run: bun test packages/cli/src --path-ignore-patterns '**/codex.e2e.test.ts'
+        run: bun test packages/cli/src --path-ignore-patterns '**/codex.e2e.test.ts' --path-ignore-patterns '**/side-chat.e2e.test.ts'
 
       - name: Build the native MCP server
         working-directory: crates
@@ -517,6 +517,35 @@ jobs:
           SCP_TEST_CODEX_VERSION: "0.177.1"
           SCP_TEST_CODEX_BIN: ${{ github.workspace }}/.github/codex-e2e/node_modules/.bin/codex
         run: bun test packages/cli/src/codex.e2e.test.ts
+
+      - name: Install Claude Code for the side chat tests
+        run: bun install --frozen-lockfile --cwd .github/claude-e2e
+
+      - name: Side chat end-to-end with native routing
+        env:
+          SCP_CLI_NATIVE: "1"
+          SCP_SWARM_BIN: ${{ github.workspace }}/crates/target/debug/swarm
+          SCP_ROUTE_LOG: ${{ runner.temp }}/route.log
+          SCP_REQUIRE_SIDE_CHAT_E2E: "1"
+          SCP_TEST_CLAUDE_BIN: ${{ github.workspace }}/.github/claude-e2e/node_modules/.bin/claude
+          SCP_TEST_CODEX_VERSION: "0.177.1"
+          SCP_TEST_CODEX_BIN: ${{ github.workspace }}/.github/codex-e2e/node_modules/.bin/codex
+        run: |
+          bun test packages/cli/src/side-chat.e2e.test.ts
+          SCP_TEST_CODEX_VERSION=0.159.0 SCP_TEST_CODEX_BIN="$GITHUB_WORKSPACE/.github/codex-e2e/0.159.0/node_modules/.bin/codex" \
+            bun test packages/cli/src/side-chat.e2e.test.ts -t '^codex (direct|seeded)'
+
+      - name: Side chat end-to-end with TypeScript routing
+        env:
+          SCP_CLI_NATIVE: "0"
+          SCP_REQUIRE_SIDE_CHAT_E2E: "1"
+          SCP_TEST_CLAUDE_BIN: ${{ github.workspace }}/.github/claude-e2e/node_modules/.bin/claude
+          SCP_TEST_CODEX_VERSION: "0.177.1"
+          SCP_TEST_CODEX_BIN: ${{ github.workspace }}/.github/codex-e2e/node_modules/.bin/codex
+        run: |
+          bun test packages/cli/src/side-chat.e2e.test.ts
+          SCP_TEST_CODEX_VERSION=0.159.0 SCP_TEST_CODEX_BIN="$GITHUB_WORKSPACE/.github/codex-e2e/0.159.0/node_modules/.bin/codex" \
+            bun test packages/cli/src/side-chat.e2e.test.ts -t '^codex (direct|seeded)'
 
       - name: Conformance CLI and lifecycle with native routing
         env:

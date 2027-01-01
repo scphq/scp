@@ -23,6 +23,13 @@ export const objNativeReview = process.env.SCP_OBJ_NATIVE_REVIEW
 export const codexBinary = process.env.SCP_TEST_CODEX_BIN
 export const codexVersion = process.env.SCP_TEST_CODEX_VERSION
 export const requireCodex = process.env.SCP_REQUIRE_CODEX_E2E === "1"
+export const sideChatBinaries = {
+  claude: process.env.SCP_TEST_CLAUDE_BIN,
+  codex: codexBinary,
+  opencode: process.env.SCP_TEST_OPENCODE_BIN,
+  pi: process.env.SCP_TEST_PI_BIN,
+}
+export const requireSideChat = process.env.SCP_REQUIRE_SIDE_CHAT_E2E === "1"
 /** with SCP_CLI_NATIVE=1, every CLI the tests start routes the verbs the native `swarm` registers to it, logging to SCP_ROUTE_LOG */
 export const nativeCli = process.env.SCP_CLI_NATIVE === "1" && swarmBinary !== undefined
 const routeLog = process.env.SCP_ROUTE_LOG
