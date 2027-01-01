@@ -3,8 +3,44 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSy
 import { type HookParams, RelayClient, startBroker, readOwnedFile } from "@scp-dev/broker"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { HOOK_ENV, hookHandler, hookProcs, procOptions, relayHookRpc, shrinkHook } from "./hook-rpc"
+import { HOOK_ENV, hookCwd, hookHandler, hookProcs, procOptions, relayHookRpc, shrinkHook } from "./hook-rpc"
 import { hookHarnessPid, processKey } from "./identity"
+
+test("Windows hook cwd uses the first drive-absolute directory", () => {
+  const env = { PWD: "D:\\pwd", HOME: "E:/home" }
+  for (const [cwd, expected] of [
+    ["\\\\server\\share\\x", env.PWD],
+    ["\\x", env.PWD],
+    ["/x", env.PWD],
+    ["C:x", env.PWD],
+    ["C:\\x", "C:\\x"],
+    ["C:/x", "C:/x"],
+  ] as const) {
+    expect(hookCwd({ cwd, env }, "win32"), cwd).toBe(expected)
+  }
+  expect(hookCwd({ env: { ...env, PWD: "/pwd" } }, "win32")).toBe(env.HOME)
+  expect(hookCwd({ env: { HOME: "\\home" } }, "win32")).toBe("/")
+})
+
+test("POSIX hook cwd uses the first absolute directory", () => {
+  const env = { PWD: "/pwd", HOME: "/home" }
+  for (const platform of ["linux", "darwin"] as const) {
+    for (const [cwd, expected] of [
+      ["/x", "/x"],
+      ["//server/share/x", "//server/share/x"],
+      ["\\\\server\\share\\x", env.PWD],
+      ["\\x", env.PWD],
+      ["C:x", env.PWD],
+      ["C:\\x", env.PWD],
+      ["C:/x", env.PWD],
+      ["./x", env.PWD],
+    ] as const) {
+      expect(hookCwd({ cwd, env }, platform), cwd).toBe(expected)
+    }
+    expect(hookCwd({ env: { ...env, PWD: "pwd" } }, platform)).toBe(env.HOME)
+    expect(hookCwd({ env: { HOME: "home" } }, platform)).toBe("/")
+  }
+})
 
 const params = (): HookParams => ({ args: ["codex"], payload: {}, env: {}, origin: 1, ends: Date.now() + 1000, ppid: 30, procs: [] })
 describe("thin hook client", () => {

@@ -8,7 +8,7 @@ import { deadPid } from "@scp-dev/broker/testing"
 import type { LocalAgent } from "@scp-dev/core"
 import { bgDir } from "./claude"
 import { SELF } from "./term"
-import { harnessPath } from "./test-setup"
+import { harnessPath, nativeDir } from "./test-setup"
 import {
   type BgState,
   type ClaudeEntry,
@@ -1152,8 +1152,8 @@ describe("a wake about an objectives item", () => {
 
 describe("revive ref", () => {
   test("is the revive record, or the bare session id when the record would not fit a ref", () => {
-    expect(refSession(reviveRef(sessionId, "/work", undefined))).toBe(sessionId)
-    expect(reviveRef(sessionId, `/${"d".repeat(500)}`, "lane")).toBe(sessionId)
+    expect(refSession(reviveRef(sessionId, nativeDir("/work"), undefined))).toBe(sessionId)
+    expect(reviveRef(sessionId, nativeDir(`/${"d".repeat(500)}`), "lane")).toBe(sessionId)
     expect(refSession(sessionId)).toBe(sessionId)
   })
 })

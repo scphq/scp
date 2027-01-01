@@ -30,7 +30,7 @@ function setup(platform: string) {
   return { core, db }
 }
 
-test("event stores the platform transcript and mirrored sources recheck it", () => {
+test("local and mirrored sources report the platform transcript stored by event", () => {
   expect(transcripts.length).toBeGreaterThan(0)
   for (const platform of platforms) {
     const { core, db } = setup(platform)
@@ -43,6 +43,22 @@ test("event stores the platform transcript and mirrored sources recheck it", () 
         expect(core.objLocalSource(id)?.transcript, path).toBe(accepted ? path : null)
         expect(core.objLocalSource(id, true)?.transcript, path).toBe(accepted ? path : null)
       }
+    } finally {
+      db.close()
+    }
+  }
+})
+
+test("mirrored sources recheck the stored transcript against the session", () => {
+  for (const platform of platforms) {
+    const { core, db } = setup(platform)
+    try {
+      const { id } = core.claim({ handle: "lane", harness: "codex" }).endpoint
+      const path = platform === "win32" ? "C:\\other.jsonl" : "/other.jsonl"
+      core.event(id, { kind: "note", session_id: "s" })
+      db.query("UPDATE endpoints SET harness_transcript = ? WHERE id = ?").run(path, id)
+      expect(core.objLocalSource(id)?.transcript).toBe(path)
+      expect(core.objLocalSource(id, true)?.transcript).toBeNull()
     } finally {
       db.close()
     }

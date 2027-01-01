@@ -2,7 +2,7 @@ export const TRANSCRIPT_CHARS = 4096
 export const runtimePlatform = (globalThis as { process?: { platform?: string } }).process?.platform ?? "unknown"
 
 const DRIVE = /^[a-zA-Z]:[\\/]/
-const DEVICE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i
+const DEVICE = /^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]) *(?:\.|$)/i
 
 /** Accepts drive-absolute paths on Windows and paths starting with `/` elsewhere. */
 export function isHarnessPath(path: string, platform = runtimePlatform): boolean {
@@ -17,13 +17,13 @@ export function isWindowsTranscript(path: string, session: string): boolean {
   return path.slice(last + 1) === `${session}.jsonl`
 }
 
-/** Accepts drive-absolute paths that resolve to the drive root after `.` and `..`. */
+/** Checks for a drive root after resolving `..` and dropping trailing dots and spaces. */
 export function isDriveRoot(path: string): boolean {
   if (!DRIVE.test(path)) return false
   let depth = 0
   for (const part of path.slice(3).split(/[\\/]/)) {
-    if (!part || part === ".") continue
-    depth = part === ".." ? Math.max(0, depth - 1) : depth + 1
+    if (part === "..") depth = Math.max(0, depth - 1)
+    else if (/[^. ]/.test(part)) depth++
   }
   return depth === 0
 }

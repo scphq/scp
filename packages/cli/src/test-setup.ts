@@ -37,6 +37,10 @@ if (nativeMcp) Object.assign(process.env, { SCP_NATIVE: "1", SCP_MCP_BIN: native
 if (nativeCli) Object.assign(process.env, { SCP_NATIVE: "1", SCP_SWARM_BIN: swarmBinary, ...(routeLog ? { SCP_ROUTE_LOG: routeLog } : {}) })
 process.on("exit", () => rmSync(home, { recursive: true, force: true }))
 
+export function nativeDir(path: string): string {
+  return process.platform === "win32" ? `C:${path.replaceAll("/", "\\")}` : path
+}
+
 let tools: string | undefined
 
 /** Only the fixture supplies harnesses, even when one is installed in /usr/bin. */

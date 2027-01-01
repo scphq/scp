@@ -40,6 +40,7 @@ import {
   toHandle,
 } from "./identity"
 import { hookModes, routedHooks, testBroker, testHook } from "./hook-test"
+import { nativeDir } from "./test-setup"
 
 test("harness resolution checks explicit names, ordered markers, then the fallback", () => {
   expect(detectHarness({ CLAUDECODE: "1", GROK_SESSION_ID: "g" })).toBe("grok")
@@ -352,11 +353,11 @@ for (const mode of hookModes)
       })
 
       test("Claude snake_case and Grok camelCase payloads map to one event; unknown events to none", () => {
-        expect(mapHookPayload({ hook_event_name: "SessionStart", source: "resume", cwd: "/w" })).toEqual({
+        expect(mapHookPayload({ hook_event_name: "SessionStart", source: "resume", cwd: nativeDir("/w") })).toEqual({
           kind: "session_start",
           summary: "resume",
           status: "working",
-          cwd: "/w",
+          cwd: nativeDir("/w"),
         })
         expect(
           mapHookPayload({
@@ -378,19 +379,19 @@ for (const mode of hookModes)
         expect(mapHookPayload({ hook_event_name: "UserPromptSubmit", prompt: "secret" })).toEqual({ kind: "prompt" })
         expect(mapHookPayload({ conversationId: "c1", invocationNum: 2 }, "PreInvocation")).toEqual({ kind: "prompt" })
         expect(mapHookPayload({ hook_event_name: "Notification", message: "x" })).toBeNull()
-        const agy = { conversationId: "c1", workspacePaths: ["/w/repo", "/w/other"], transcriptPath: "/t" }
+        const agy = { conversationId: "c1", workspacePaths: [nativeDir("/w/repo"), nativeDir("/w/other")], transcriptPath: "/t" }
         expect(mapHookPayload({ ...agy, toolCall: { name: "Read", args: { file_path: "/w/repo/a.go" } }, stepIdx: 3 }, "PostToolUse")).toEqual({
           kind: "tool",
           tool: "Read",
           summary: "a.go",
-          cwd: "/w/repo",
+          cwd: nativeDir("/w/repo"),
         })
         expect(mapHookPayload({ ...agy, toolCall: { name: "run_command", args: { CommandLine: `curl ${SECRET}` } } }, "PostToolUse")).toEqual({
           kind: "tool",
           tool: "run_command",
-          cwd: "/w/repo",
+          cwd: nativeDir("/w/repo"),
         })
-        expect(mapHookPayload({ ...agy, terminationReason: "done", fullyIdle: true }, "Stop")).toEqual({ kind: "stop", cwd: "/w/repo" })
+        expect(mapHookPayload({ ...agy, terminationReason: "done", fullyIdle: true }, "Stop")).toEqual({ kind: "stop", cwd: nativeDir("/w/repo") })
         expect(mapHookPayload(agy, "SessionStart")).toMatchObject({ kind: "session_start", status: "working" })
       })
     })

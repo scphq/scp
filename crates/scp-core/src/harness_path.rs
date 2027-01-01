@@ -8,12 +8,13 @@ pub fn is_harness_path(path: &str, windows: bool) -> bool {
 
 fn device_name(session: &str) -> bool {
     let stem = session.split('.').next().unwrap_or_default();
-    let upper = stem.to_ascii_uppercase();
-    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || matches!(
-            upper.as_bytes(),
-            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
-        )
+    let upper = stem.trim_end_matches(' ').to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let mut chars = upper.chars();
+    matches!(chars.next_back(), Some('1'..='9' | '¹' | '²' | '³'))
+        && matches!(chars.as_str(), "COM" | "LPT")
 }
 
 /// Accepts a drive-absolute `<session>.jsonl`. Excludes `:` and DOS device names in the session
@@ -28,17 +29,17 @@ pub fn is_windows_transcript(path: &str, session: &str) -> bool {
         && name.strip_suffix(".jsonl") == Some(session)
 }
 
-/// Accepts drive-absolute paths that resolve to the drive root after `.` and `..`.
+/// Checks for a drive root after resolving `..` and dropping trailing dots and spaces.
 pub fn is_drive_root(path: &str) -> bool {
     if !is_harness_path(path, true) {
         return false;
     }
     let mut depth = 0usize;
     for part in path[3..].split(['/', '\\']) {
-        match part {
-            "" | "." => {}
-            ".." => depth = depth.saturating_sub(1),
-            _ => depth += 1,
+        if part == ".." {
+            depth = depth.saturating_sub(1);
+        } else if !part.trim_end_matches(['.', ' ']).is_empty() {
+            depth += 1;
         }
     }
     depth == 0
