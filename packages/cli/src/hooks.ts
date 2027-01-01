@@ -1,7 +1,7 @@
 import { Readable } from "node:stream"
 import { closeSync, fstatSync, readFileSync, readSync, writeFileSync, writeSync } from "node:fs"
 import { homedir } from "node:os"
-import { basename, join, win32 } from "node:path"
+import { basename, join } from "node:path"
 import {
   CLI_NAME,
   codeLabel,
@@ -13,6 +13,8 @@ import {
   type InjectedParams,
   type InjectionReceipt,
   type InjectParams,
+  isHarnessPath,
+  isWindowsTranscript,
   LIMITS,
   PEEK,
   PREAMBLE,
@@ -213,7 +215,7 @@ function eventName(name: string | undefined): string {
 }
 
 /** Maps snake_case and camelCase harness payloads; agy supplies the event in argv. */
-export function mapHookPayload(payload: Json, eventArg?: string): HookEvent | null {
+export function mapHookPayload(payload: Json, eventArg?: string, platform = process.platform): HookEvent | null {
   const event = eventName(asString(field(payload, "hook_event_name", "hookEventName")) ?? eventArg)
   const workspaces = payload.workspacePaths
   const cwd = asString(payload.cwd) ?? (Array.isArray(workspaces) ? asString(workspaces[0]) : undefined)
@@ -221,7 +223,7 @@ export function mapHookPayload(payload: Json, eventArg?: string): HookEvent | nu
   const agentId = asString(field(payload, "agent_id", "agentId"))
   const agentType = asString(field(payload, "agent_type", "agentType", "subagentType"))
   const agent = agentId ? `${agentType ? `${agentType} ` : ""}${agentId.slice(0, 6)}`.slice(0, 64) : undefined
-  const base = { ...(cwd?.startsWith("/") ? { cwd } : {}), ...(agent ? { agent } : {}) }
+  const base = { ...(cwd && isHarnessPath(cwd, platform) ? { cwd } : {}), ...(agent ? { agent } : {}) }
   switch (event) {
     case "sessionstart":
       return { kind: "session_start", summary: cap(asString(payload.source)), status: "working", ...base }
@@ -511,7 +513,7 @@ export function promptTitle(prompt: string | undefined): string | undefined {
 /** whether the session transcript has a drive-absolute path on Windows or the expected suffix on POSIX */
 export function isTranscriptOf(path: string, session: string, platform = process.platform): boolean {
   if (platform !== "win32") return path.startsWith("/") && path.endsWith(`/${session}.jsonl`)
-  return /^[a-zA-Z]:[\\/]/.test(path) && !/[\\/]$/.test(path) && !/[\\/]/.test(session) && win32.basename(path) === `${session}.jsonl`
+  return isWindowsTranscript(path, session)
 }
 
 /** the newest name Claude Code wrote near a transcript's end: one the user gave it, else its own summary */

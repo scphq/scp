@@ -1,3 +1,5 @@
+import { isDriveRoot, isHarnessPath, runtimePlatform } from "./harness-path"
+
 export const PROTOCOL = "scp/1"
 
 /** the reference CLI's command, as refusals and notes name its verbs */
@@ -452,7 +454,7 @@ export interface ReviveRecord {
 const REVIVE_SESSION = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 
 /** the revive record a hibernation ref holds, or undefined when the ref is not one */
-export function reviveRecord(ref: string | null | undefined): ReviveRecord | undefined {
+export function reviveRecord(ref: string | null | undefined, platform = runtimePlatform): ReviveRecord | undefined {
   if (typeof ref !== "string" || !ref.startsWith("{")) return undefined
   let value: unknown
   try {
@@ -464,7 +466,7 @@ export function reviveRecord(ref: string | null | undefined): ReviveRecord | und
   if (!record || typeof record !== "object" || Array.isArray(record)) return undefined
   const { harness, session, cwd, argv, via } = record
   if (typeof harness !== "string" || !HARNESS.test(harness) || typeof session !== "string" || !REVIVE_SESSION.test(session)) return undefined
-  if (typeof cwd !== "string" || !cwd.startsWith("/")) return undefined
+  if (typeof cwd !== "string" || (platform === "win32" ? !isHarnessPath(cwd, platform) || isDriveRoot(cwd) : !cwd.startsWith("/"))) return undefined
   if (!Array.isArray(argv) || !argv.length || !argv.every((word) => typeof word === "string")) return undefined
   if (via !== undefined && (typeof via !== "string" || !HARNESS.test(via))) return undefined
   return { harness, session, cwd, argv, ...(via !== undefined ? { via } : {}) }

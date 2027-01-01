@@ -5,6 +5,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use scp_core::harness_path::is_windows_transcript;
+
 use crate::claims::{harness_session, valid_harness};
 use crate::core::{Core, text};
 use crate::store::Row;
@@ -48,7 +50,10 @@ fn history(path: &str) -> Option<(u64, u64)> {
         .then(|| (meta.dev(), meta.ino()))
 }
 
-fn session_log(path: &str, session: &str) -> bool {
+fn session_log(path: &str, session: &str, windows: bool) -> bool {
+    if windows {
+        return is_windows_transcript(path, session);
+    }
     path.starts_with('/')
         && path.encode_utf16().count() <= 4096
         && !path.bytes().any(|b| b.is_ascii_control())
@@ -101,8 +106,9 @@ impl Core {
                 text(row, "harness")?,
                 live,
                 text(row, "cwd"),
-                text(row, "harness_transcript")
-                    .filter(|path| live.is_none_or(|session| session_log(path, session))),
+                text(row, "harness_transcript").filter(|path| {
+                    live.is_none_or(|session| session_log(path, session, cfg!(windows)))
+                }),
             ),
         };
         if !valid_harness(harness)
@@ -136,5 +142,37 @@ impl Core {
             return None;
         }
         Some(source)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn session_log_paths() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../packages/core/src/testing/fixtures/harness-transcripts.json"
+        ))
+        .unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let path = case["path"].as_str().unwrap();
+            let session = case["session"].as_str().unwrap();
+            for (windows, key) in [(true, "win32"), (false, "posix_limited")] {
+                assert_eq!(case[key], session_log(path, session, windows), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn session_log_limit_counts_utf16_units() {
+        for (root, windows) in [("C:/", true), ("/", false)] {
+            let padding = "a".repeat(4096 - root.len() - 2 - "/s.jsonl".len());
+            let path = format!("{root}📂{padding}/s.jsonl");
+            assert!(session_log(&path, "s", windows));
+            assert!(!session_log(&path.replace('📂', "📂a"), "s", windows));
+        }
     }
 }

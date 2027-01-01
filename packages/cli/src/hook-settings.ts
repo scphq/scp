@@ -16,11 +16,17 @@ const OURS = new RegExp(
   `^(?:${wordEnding("scp-hook")}\\s+)?(?:${wordEnding(CLI_NAME)}\\s+hook(?:\\s|$)|${wordEnding("node")}\\s+(?:${WORD}/(?:@scp-dev|packages)/cli/dist/cli\\.js|'${QUOTED}/(?:@scp-dev|packages)/cli/dist/cli\\.js')\\s+hook\\s+[a-z][a-z0-9-]*(?:\\s|$))`,
 )
 
-export const ours = (handler: unknown, prefixes: readonly string[]) => {
+function startsHook(command: string, prefix: string, platform: string): boolean {
+  if (platform !== "win32") return command.startsWith(`${prefix} hook `)
+  const fold = (text: string) => text.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+  return command.startsWith(" hook ", prefix.length) && fold(command.slice(0, prefix.length)) === fold(prefix)
+}
+
+export const ours = (handler: unknown, prefixes: readonly string[], platform = process.platform) => {
   if (typeof handler !== "object" || handler === null) return false
   const full = String((handler as Json).command ?? "")
   const command = full.replace(GUARDED, "")
-  return OURS.test(command) || prefixes.some((prefix) => command.startsWith(`${prefix} hook `))
+  return OURS.test(command) || prefixes.some((prefix) => startsHook(command, prefix, platform))
 }
 
 function settings(file: string, strict = false): Json {
@@ -74,22 +80,22 @@ function claimPrefixes(env: Env): string[] {
   return prefixes
 }
 
-function claudeStart(handler: Json, prefixes: readonly string[]): boolean {
+function claudeStart(handler: Json, prefixes: readonly string[], platform = process.platform): boolean {
   const { type, command } = handler
-  if (type !== "command" || typeof command !== "string" || !ours(handler, prefixes)) return false
+  if (type !== "command" || typeof command !== "string" || !ours(handler, prefixes, platform)) return false
   const plain = command.replace(GUARDED, "")
-  const launcher = prefixes.find((prefix) => plain.startsWith(`${prefix} hook `))
+  const launcher = prefixes.find((prefix) => startsHook(plain, prefix, platform))
   const words = plain.slice(launcher?.length ?? 0).split(/\s+/)
   return words[words.indexOf("hook") + 1] === "claude" && !words.includes("--cowork-only")
 }
 
-export function claudeHooksInstalled(env: Env, project: string): boolean {
+export function claudeHooksInstalled(env: Env, project: string, platform = process.platform): boolean {
   const prefixes = claimPrefixes(env)
   let found = false
   for (const file of Object.values(claudeSettings(env, project))) {
     const { hooks, disableAllHooks } = settings(file, true)
     if (disableAllHooks === true) return false
-    found ||= hasHandler((hooks as Json | undefined)?.SessionStart, (handler) => claudeStart(handler, prefixes))
+    found ||= hasHandler((hooks as Json | undefined)?.SessionStart, (handler) => claudeStart(handler, prefixes, platform))
   }
   return found
 }
