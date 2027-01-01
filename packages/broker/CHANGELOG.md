@@ -1,5 +1,13 @@
 # @scp-dev/broker
 
+## 0.19.7
+
+### Patch Changes
+
+- Updated dependencies [13c4ce8]
+  - @scp-dev/core@0.27.0
+  - @scp-dev/hub@0.20.7
+
 ## 0.19.6
 
 ### Patch Changes
