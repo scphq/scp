@@ -6,15 +6,15 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    ERROR_NO_MORE_FILES, GetLastError, LUID, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    GetLastError, LUID, SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupAccountNameW, LookupPrivilegeValueW,
     SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
 };
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW, WTSEnumerateProcessesW, WTSFreeMemory,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW,
@@ -109,26 +109,50 @@ pub fn ensure_stopped(handle: &OwnedHandle) -> Result {
     Err("had to terminate helper".into())
 }
 
-pub fn no_helpers() -> Result {
-    let mut entry = PROCESSENTRY32W {
-        dwSize: size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: The owned snapshot remains live and the writable entry has its required size.
+struct Processes(*mut WTS_PROCESS_INFOW);
+
+impl Drop for Processes {
+    fn drop(&mut self) {
+        // SAFETY: This is the unique allocation returned by WTSEnumerateProcessesW.
+        unsafe { WTSFreeMemory(self.0.cast()) };
+    }
+}
+
+pub fn no_helpers(a: &str, b: &str) -> Result {
+    let mut list = null_mut();
+    let mut count = 0;
+    // SAFETY: Both outputs are writable and the owned list keeps each name and SID live.
     unsafe {
-        let snapshot = owned(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0))?;
-        ok(Process32FirstW(snapshot.as_raw_handle(), &mut entry))?;
-        loop {
-            let name = entry.szExeFile.split(|&v| v == 0).next().unwrap();
-            if String::from_utf16_lossy(name).eq_ignore_ascii_case("scp-pipe-helper.exe") {
-                return Err(format!("helper still running: {}", entry.th32ProcessID).into());
-            }
-            if Process32NextW(snapshot.as_raw_handle(), &mut entry) == 0 {
-                if GetLastError() != ERROR_NO_MORE_FILES {
-                    return Err(io::Error::last_os_error().into());
+        ok(WTSEnumerateProcessesW(
+            WTS_CURRENT_SERVER_HANDLE,
+            0,
+            1,
+            &mut list,
+            &mut count,
+        ))?;
+        if list.is_null() {
+            return Err("missing process list".into());
+        }
+        let processes = Processes(list);
+        for entry in std::slice::from_raw_parts(processes.0, count as usize) {
+            if !entry.pUserSid.is_null() {
+                let sid = token::sid_text(entry.pUserSid)?;
+                if sid == a || sid == b {
+                    let pid = entry.ProcessId;
+                    return Err(format!("test account process still running: {pid}").into());
                 }
-                return Ok(());
+            }
+            if !entry.pProcessName.is_null() {
+                let mut len = 0;
+                while *entry.pProcessName.add(len) != 0 {
+                    len += 1;
+                }
+                let name = std::slice::from_raw_parts(entry.pProcessName, len);
+                if String::from_utf16_lossy(name).eq_ignore_ascii_case("scp-pipe-helper.exe") {
+                    return Err(format!("helper still running: {}", entry.ProcessId).into());
+                }
             }
         }
     }
+    Ok(())
 }

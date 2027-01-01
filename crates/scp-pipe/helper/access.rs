@@ -1,4 +1,4 @@
-use crate::common::{Result, Security, ok};
+use crate::common::{Result, Security, ok, owned, wide};
 use crate::token::sid_text;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -6,7 +6,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::Path;
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{GENERIC_WRITE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SetSecurityInfo,
@@ -14,13 +14,12 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
     GetAce, GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-    GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SACL_SECURITY_INFORMATION,
-    SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, SACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
-    GetFileInformationByHandle, READ_CONTROL,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, GetFileInformationByHandle, READ_CONTROL,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -37,14 +36,17 @@ pub struct View {
 }
 
 impl View {
-    pub fn private(&self, user: &str, flags: u8) -> bool {
+    pub fn owner_and_dacl(&self, user: &str, flags: u8) -> bool {
         self.owner == user
             && self.entries
                 == [
                     Ace(1, flags, 0x1f01ff, "S-1-5-2".into()),
                     Ace(0, flags, 0x1f01ff, user.into()),
                 ]
-            && self.labels == [Ace(17, flags, 7, "S-1-16-8192".into())]
+    }
+
+    pub fn private(&self, user: &str, flags: u8) -> bool {
+        self.owner_and_dacl(user, flags) && self.labels == [Ace(17, flags, 7, "S-1-16-8192".into())]
     }
 }
 
@@ -92,13 +94,14 @@ fn read(handle: RawHandle, kind: SE_OBJECT_TYPE) -> Result<View> {
     let mut owner = null_mut();
     let mut dacl = null_mut();
     let mut sacl = null_mut();
-    let fields = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let fields =
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
     // SAFETY: Each output points to distinct storage and the handle is borrowed.
     let code = unsafe {
         GetSecurityInfo(
             handle,
             kind,
-            fields | LABEL_SECURITY_INFORMATION,
+            fields,
             &mut owner,
             null_mut(),
             &mut dacl,
@@ -166,50 +169,46 @@ pub fn links(path: &Path) -> io::Result<u32> {
     Ok(info.nNumberOfLinks)
 }
 
-pub fn set(handle: &impl AsRawHandle, kind: SE_OBJECT_TYPE, sddl: &str) -> Result {
+pub fn create(path: &Path, security: &Security) -> io::Result<()> {
+    // SAFETY: The terminated path and non-inheritable descriptor live through creation.
+    unsafe {
+        owned(CreateFileW(
+            wide(path).as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &security.0,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        ))?;
+    }
+    Ok(())
+}
+
+pub fn set_pipe_dacl(handle: &impl AsRawHandle, sddl: &str) -> Result {
     let sd = Security::new(sddl)?;
     let mut dacl = null_mut();
-    let mut sacl = null_mut();
-    let mut d = 0;
-    let mut s = 0;
+    let mut present = 0;
     let mut defaulted = 0;
-    // SAFETY: The attributes own both ACLs until SetSecurityInfo returns.
+    // SAFETY: The attributes own the DACL until SetSecurityInfo returns.
     let code = unsafe {
-        let ptr = sd.0.lpSecurityDescriptor;
         ok(GetSecurityDescriptorDacl(
-            ptr,
-            &mut d,
+            sd.0.lpSecurityDescriptor,
+            &mut present,
             &mut dacl,
             &mut defaulted,
         ))?;
-        ok(GetSecurityDescriptorSacl(
-            ptr,
-            &mut s,
-            &mut sacl,
-            &mut defaulted,
-        ))?;
-        let mut flags = 0;
-        if d != 0 {
-            flags |= DACL_SECURITY_INFORMATION;
-            if kind == SE_FILE_OBJECT {
-                flags |= if sddl.starts_with("D:P") {
-                    PROTECTED_DACL_SECURITY_INFORMATION
-                } else {
-                    UNPROTECTED_DACL_SECURITY_INFORMATION
-                };
-            }
-        }
-        if s != 0 {
-            flags |= LABEL_SECURITY_INFORMATION;
+        if present == 0 || dacl.is_null() || !sddl.starts_with("D:P") {
+            return Err("expected a protected pipe DACL".into());
         }
         SetSecurityInfo(
             handle.as_raw_handle(),
-            kind,
-            flags,
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             null_mut(),
             null_mut(),
             dacl,
-            sacl,
+            null_mut(),
         )
     };
     if code != 0 {

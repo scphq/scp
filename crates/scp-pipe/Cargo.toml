@@ -9,10 +9,10 @@ publish = false
 fixtures = [
     "windows-sys/Win32_Security_Authentication_Identity",
     "windows-sys/Win32_System_Com",
-    "windows-sys/Win32_System_Diagnostics_ToolHelp",
     "windows-sys/Win32_System_Ioctl",
     "windows-sys/Win32_System_JobObjects",
     "windows-sys/Win32_System_Performance",
+    "windows-sys/Win32_System_RemoteDesktop",
     "windows-sys/Win32_System_SystemServices",
 ]
 

@@ -192,6 +192,15 @@ pub struct Listener {
     accepting: Mutex<()>,
 }
 
+#[cfg(feature = "fixtures")]
+pub fn with_waiting<T>(
+    listener: &mut Listener,
+    observe: impl FnOnce(&Handle) -> T,
+) -> Result<T, Error> {
+    let pipe = listener.shared.checked(|live| Ok(live.waiting()))?;
+    pipe.with(|handle, _| Ok(observe(handle)))
+}
+
 impl Listener {
     /// Claim this run once. Closing the listener releases the lock even if clones remain.
     pub fn bind(lock: &RunLock) -> Result<Self, Error> {

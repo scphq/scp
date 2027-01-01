@@ -168,9 +168,9 @@ pub enum Acquired {
 }
 
 impl RunLock {
-    /// The deadline covers lock contention, stale file cleanup and the record write and flush.
-    /// If it has already passed, try once without waiting for the lock and allow two
-    /// seconds from entry to initialize a free lock.
+    /// Try once even if the deadline has passed. Wait for contention only until the deadline.
+    /// After taking the lock, cleanup and record initialization have until the later of
+    /// the caller's deadline and two seconds from lock acquisition.
     pub fn acquire(dir: &PrivateDir, deadline: Instant) -> Result<Acquired, Error> {
         Self::acquire_with(dir, deadline, || Ok(RunId::from_bytes(random_bytes()?)))
     }
@@ -181,13 +181,13 @@ impl RunLock {
         run: impl FnOnce() -> Result<RunId, Error>,
     ) -> Result<Acquired, Error> {
         let budget = Budget::new(Some(deadline));
-        let start_budget = budget.for_start(Instant::now());
         let mut retry = Backoff::new();
         let mut failed = None;
         loop {
             dir.check()?;
             let file = File::from(dir.open_with(LOCK, FileOptions::OpenOrCreate, budget)?);
             if try_lock(&file, LOCKFILE_EXCLUSIVE_LOCK)? {
+                let start_budget = budget.for_start(Instant::now());
                 return Self::start(dir, Arc::new(Exclusive(file)), run, start_budget)
                     .map(Acquired::Ours);
             }

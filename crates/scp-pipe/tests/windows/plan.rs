@@ -19,7 +19,7 @@ const fn case(
 }
 
 const TOKEN: &str = "interactive local logon";
-const ACCESS: &str = "read duplex instance folder lock publication";
+const ACCESS: &str = "read duplex instance folder lock publication raw";
 const DESCRIPTORS: &str =
     "unprotected missing order partial everyone null absent nw nwnr low good raw";
 const FILES: &str = "absent flags nw nwnr unprotected everyone good \
@@ -71,15 +71,16 @@ pub fn cases() -> Vec<Case> {
         case(
             6,
             &[
-                ("s", "a", "nobody read-peer duplex-peer"),
+                ("s", "a", "nobody read-peer duplex-peer raw"),
                 (
                     "b",
                     "b",
-                    "read duplex instance folder lock publication public-file public-pipe",
+                    "read duplex instance folder lock publication inherited-file \
+                     public-file public-pipe",
                 ),
                 ("c", "a", ACCESS),
             ],
-            "serving denied controls read-open duplex-open complete",
+            "serving denied controls read-open duplex-open complete raw tried-raw",
         ),
         case(
             7,
@@ -105,15 +106,15 @@ pub fn cases() -> Vec<Case> {
                 (
                     "s",
                     "a",
-                    "nobody low-peer medium-peer read-peer duplex-peer",
+                    "nobody low-peer medium-peer read-peer duplex-peer raw",
                 ),
                 (
                     "c",
                     "a",
-                    "spawn existing read duplex instance folder lock publication",
+                    "spawn existing read duplex instance folder lock publication raw",
                 ),
             ],
-            "serving low-open denied controls read-open duplex-open complete",
+            "serving low-open denied controls read-open duplex-open complete raw tried-raw",
         ),
         case(
             11,
@@ -126,15 +127,19 @@ pub fn cases() -> Vec<Case> {
         case(
             12,
             &[
-                ("s", "a", "first reject deny grant local only-local last"),
+                (
+                    "s",
+                    "a",
+                    "first reject deny grant local only-local raw last",
+                ),
                 (
                     "c",
                     "a",
                     "first local-reject reject local-deny deny local-grant grant \
-                     local-product product last",
+                     local-product product raw last",
                 ),
             ],
-            "first sent-first seen-first last sent-last seen-last",
+            "first sent-first seen-first last sent-last seen-last raw tried-raw",
         ),
         case(
             13,
@@ -184,9 +189,13 @@ pub fn cases() -> Vec<Case> {
             17,
             &[
                 ("s", "a", "case slash trailing other runs names"),
-                ("c", "a", "start0 start1 start2 old1 old2"),
+                (
+                    "c",
+                    "a",
+                    "start0 start1 start2 old1 old2 current0 current1 current2",
+                ),
             ],
-            "start0 start1 start2 finish0 finish1 finish2",
+            "start0 start1 start2 accepted0 accepted1 accepted2 finish0 finish1 finish2",
         ),
         case(18, &[("s", "a", "")], "separate-w0 separate-w1 both"),
         case(19, &[("s", "a", "")], ""),
@@ -413,6 +422,7 @@ pub fn self_test() {
         }
         assert!(!roles.is_empty());
     }
-    assert_eq!(checks, 891);
+    assert_eq!(checks, 901);
+    assert_eq!(ids.len(), 29);
     assert_eq!(ids, (1..=30).filter(|id| *id != 26).collect());
 }

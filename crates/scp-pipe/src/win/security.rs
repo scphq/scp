@@ -73,7 +73,10 @@ fn refused(name: &str, reason: &str, bytes: &[u8]) {
         let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
             aligned.as_mut_ptr().cast(),
             SDDL_REVISION_1,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | SACL_SECURITY_INFORMATION
+                | LABEL_SECURITY_INFORMATION,
             &mut text,
             &mut len,
         );

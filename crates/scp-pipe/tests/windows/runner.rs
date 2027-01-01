@@ -191,6 +191,7 @@ impl Round<'_> {
                 "-Command",
                 include_str!("service.ps1"),
             ])
+            .env_remove("PSModulePath")
             .env("SCP_PIPE_TASK", &self.suite.tag)
             .env("SCP_PIPE_IMAGE", &self.suite.exe)
             .env("SCP_PIPE_JOB", self.path.join("s.job"))
@@ -220,15 +221,16 @@ impl Round<'_> {
                 .arg(self.path.join(format!("{role}.job")));
             command
         };
+        let log = fs::File::create_new(self.path.join(format!("{role}.launcher.txt")))?;
         let errors = if account == "service" {
-            Stdio::from(fs::File::create_new(self.path.join("service-errors"))?)
+            fs::File::create_new(self.path.join("service-errors"))?
         } else {
-            Stdio::null()
+            log.try_clone()?
         };
         let child = command
             .current_dir(&suite.root)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(log)
             .stderr(errors)
             .spawn()?;
         self.launches.push(Launch {
@@ -285,7 +287,24 @@ impl Round<'_> {
         Ok(())
     }
 
-    fn execute(&mut self) -> Result {
+    fn print_launchers(&self) {
+        for &(role, account, _) in self.case.roles {
+            if account == "admin" {
+                continue;
+            }
+            let name = format!("{role}.launcher.txt");
+            if let Ok(bytes) = fs::read(self.path.join(&name)) {
+                eprintln!("{name}\n{}", String::from_utf8_lossy(&bytes));
+            }
+            if account == "service"
+                && let Ok(bytes) = fs::read(self.path.join("service-errors"))
+            {
+                eprintln!("service-errors\n{}", String::from_utf8_lossy(&bytes));
+            }
+        }
+    }
+
+    fn launch_all(&mut self) -> Result {
         for (role, account, _) in self.case.children() {
             self.prepare(&role, account, true)?;
         }
@@ -295,6 +314,10 @@ impl Round<'_> {
             }
         }
         signal(&self.events["start"])?;
+        Ok(())
+    }
+
+    fn execute(&self) -> Result {
         if self.case.id == 3 {
             self.elevated()?;
         }
@@ -389,8 +412,12 @@ fn collect(round: &Round<'_>, mut pass: bool, checks: &mut usize) -> bool {
             }
         }
     }
-    if !pass || matches!(case.id, 1 | 4 | 11 | 12 | 20 | 22 | 23 | 25 | 27 | 28) {
+    if !pass || matches!(case.id, 1 | 4 | 5 | 11 | 12 | 20 | 22 | 23 | 25 | 27 | 28) {
         print!("{log}");
+    } else {
+        for line in log.lines().filter(|line| line.starts_with("fact=cleanup ")) {
+            println!("case {} {line}", case.id);
+        }
     }
     println!("case {} {}", case.id, if pass { "ok" } else { "FAILED" });
     pass
@@ -409,8 +436,13 @@ fn run_case(suite: &Suite, case: &Case, checks: &mut usize) -> Result<bool> {
         events,
         launches: Vec::new(),
     };
-    let result = round.execute();
+    let start = round.launch_all();
+    let failed_start = start.is_err();
+    let result = start.and_then(|_| round.execute());
     let clean = round.stop();
+    if failed_start {
+        round.print_launchers();
+    }
     if let Err(error) = &result {
         eprintln!("case {}: {error}", case.id);
     }
@@ -437,7 +469,7 @@ pub fn run(launcher: PathBuf) -> ExitCode {
                 }
             }
             for result in [
-                process::no_helpers(),
+                process::no_helpers(&suite.a, &suite.b),
                 fs::remove_file(&suite.exe).map_err(Into::into),
             ] {
                 if let Err(error) = result {

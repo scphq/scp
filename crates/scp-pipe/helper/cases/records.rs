@@ -161,6 +161,8 @@ pub fn stale(job: &Job) -> Result {
     let record = holder.encode();
     let other = encode_publication(&RunId::from_bytes([5; 16]));
     let right = encode_publication(&holder.run);
+    let name = pipe_name(&job.me.id.sid, dir.bytes(), &holder.run);
+    let _server = raw::server(&name, &private(job))?;
     let limit = Duration::from_millis(500);
     for (key, text) in [
         ("empty", String::new()),
@@ -219,8 +221,6 @@ pub fn stale(job: &Job) -> Result {
     held.release()?;
     fs::write(&lock, record)?;
     let held = hold(&lock)?;
-    let name = pipe_name(&job.me.id.sid, dir.bytes(), &holder.run);
-    let _server = raw::server(&name, &private(job))?;
     drop(success("good", dial(&dir, deadline()))?);
     held.release()?;
     links(job, holder)

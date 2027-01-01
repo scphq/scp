@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::GENERIC_READ;
 
-pub fn closed(job: &Job, dir: &PrivateDir, listener: &Listener) -> Result {
+pub fn closed(job: &Job, listener: &Listener) -> Result {
     let reason = listener.closed_reason();
     check(
         "reason",
@@ -20,14 +20,6 @@ pub fn closed(job: &Job, dir: &PrivateDir, listener: &Listener) -> Result {
     );
     let exists = job.leaf().join("broker.pipe").try_exists()?;
     check("withdrawn", !exists, false, exists);
-    let lock = RunLock::acquire(dir, Instant::now());
-    check(
-        "free",
-        matches!(lock, Ok(Acquired::Ours(_))),
-        "Ours",
-        outcome(&lock),
-    );
-    drop(lock);
     let accept = listener.accept();
     check("later-accept", accept.is_err(), "error", outcome(&accept));
     let publish = listener.publish();
@@ -38,6 +30,16 @@ pub fn closed(job: &Job, dir: &PrivateDir, listener: &Listener) -> Result {
         outcome(&publish),
     );
     Ok(())
+}
+
+pub fn free(dir: &PrivateDir) {
+    let lock = RunLock::acquire(dir, Instant::now());
+    check(
+        "free",
+        matches!(lock, Ok(Acquired::Ours(_))),
+        "Ours",
+        outcome(&lock),
+    );
 }
 
 pub fn loss(job: &Job) -> Result {
@@ -54,24 +56,33 @@ pub fn loss(job: &Job) -> Result {
                 let server = &listener;
                 let pending = scope.spawn(move || {
                     tx.send(()).unwrap();
-                    server.accept()
+                    let start = Instant::now();
+                    let result = server.accept();
+                    let elapsed = start.elapsed();
+                    tx.send(()).unwrap();
+                    (result, elapsed)
                 });
                 rx.recv()?;
-                thread::sleep(Duration::from_millis(50));
-                let waiting = !pending.is_finished();
+                let waiting = matches!(
+                    rx.recv_timeout(Duration::from_millis(50)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                );
                 zero_instances(&listener)?;
-                let result = pending.join().unwrap();
+                let (result, elapsed) = pending.join().unwrap();
+                let broken = matches!(&result, Err(Error::Io(e))
+                    if e.kind() == std::io::ErrorKind::BrokenPipe);
                 check(
                     "waiting",
-                    waiting && result.is_err(),
-                    "pending then error",
-                    outcome(&result),
+                    waiting && broken && elapsed >= Duration::from_millis(40),
+                    "pending for at least 40ms then Io(BrokenPipe)",
+                    format!("{} elapsed={elapsed:?}", outcome(&result)),
                 );
                 Ok(())
             })?;
-            closed(job, &dir, &listener)?;
+            closed(job, &listener)?;
             job.send("released")?;
             job.wait("restart")?;
+            free(&dir);
             let (second, fresh) = start(job, &dir)?;
             check(
                 "fresh",
@@ -173,6 +184,8 @@ pub fn starts(job: &Job) -> Result {
             }
             job.send(&key)?;
             echo(&listener.accept()?, LINE.len())?;
+            drop(listener.accept()?);
+            job.send(&format!("accepted{index}"))?;
             job.wait(&format!("finish{index}"))?;
             listener.close()?;
         }
@@ -194,6 +207,10 @@ pub fn starts(job: &Job) -> Result {
                 check(&format!("old{index}"), missing, "code 2", outcome(&result));
             }
             success(&key, exchange(&dial(&existing(job)?, deadline())?, LINE))?;
+            let name = job.get("s", &key)?;
+            let client = success(&format!("current{index}"), open_client(&name, GENERIC_READ))?;
+            job.wait(&format!("accepted{index}"))?;
+            drop(client);
             job.send(&format!("finish{index}"))?;
         }
     }

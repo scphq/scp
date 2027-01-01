@@ -71,7 +71,7 @@ fn count(job: &Job, pipe: &OwnedHandle, key: &str, expected: (usize, usize)) -> 
     job.wait(&done)
 }
 
-fn control(job: &Job, name: &str) -> Result {
+pub(super) fn control(job: &Job, name: &str) -> Result {
     let name = format!("{name}-control");
     if job.role == "c" {
         job.wait("raw")?;
@@ -207,8 +207,7 @@ impl Pause {
     pub fn install() {
         assert!(fixtures::set_dial_hook(|step| {
             PAUSES.with_borrow_mut(|queue| {
-                if queue.front().is_some_and(|p| p.step == step) {
-                    let pause = queue.pop_front().unwrap();
+                if let Some(pause) = queue.pop_front_if(|p| p.step == step) {
                     signal(&pause.at).unwrap();
                     let handles = [pause.resume.as_raw_handle(), pause.stop.as_raw_handle()];
                     assert_eq!(wait(&handles, pause.until).unwrap(), 0);

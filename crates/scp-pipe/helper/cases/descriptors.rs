@@ -8,7 +8,6 @@ use scp_pipe::{Error, dial, encode_publication, pipe_name, state_dir};
 use std::fs::File;
 use std::io::Write;
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
-use windows_sys::Win32::Security::Authorization::SE_KERNEL_OBJECT;
 use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 
 const LABEL: &str = "S:(ML;;NWNRNX;;;ME)";
@@ -193,18 +192,23 @@ pub fn changed(job: &Job) -> Result {
         job.send("serving")?;
         job.wait("changed")?;
         let result = listener.accept();
+        let seen = refusals();
+        let reason = "unexpected pipe ACE count";
+        let refused = matches!(seen.as_slice(), [(object, detail, sddl)]
+            if object == "pipe" && detail == reason && !sddl.is_empty());
         check(
             "accept",
-            matches!(result, Err(Error::Identity)),
-            "Identity",
-            outcome(&result),
+            matches!(result, Err(Error::Identity)) && refused,
+            format!("Identity, {reason}"),
+            format!("{} refusals={seen:?}", outcome(&result)),
         );
         if result.is_ok() {
             let next = open_client(&name, GENERIC_READ)?;
             fact(format!("replacement {}", access::pipe(&next)?.sddl));
             listener.close()?;
         }
-        lifecycle::closed(job, &dir, &listener)?;
+        lifecycle::closed(job, &listener)?;
+        lifecycle::free(&dir);
         job.send("checked")?;
     } else {
         job.wait("baseline")?;
@@ -215,14 +219,19 @@ pub fn changed(job: &Job) -> Result {
         let handle = open_client(&job.get("s", "name")?, mask)?;
         fact(format!("before {}", access::pipe(&handle)?.sddl));
         let sddl = format!("D:P{DENY}(A;;FA;;;{})(A;;FR;;;WD)", job.me.sid);
-        access::set(&handle, SE_KERNEL_OBJECT, &sddl)?;
+        access::set_pipe_dacl(&handle, &sddl)?;
         let view = access::pipe(&handle)?;
         fact(format!("after {}", view.sddl));
         let added = view
             .entries
             .last()
             .is_some_and(|ace| ace.0 == 0 && ace.2 == 0x120089 && ace.3 == "S-1-1-0");
-        check("changed", added, "Everyone read", format!("{view:?}"));
+        check(
+            "changed",
+            view.protected && added,
+            "protected DACL with Everyone read",
+            format!("{view:?}"),
+        );
         job.send("changed")?;
         job.wait("checked")?;
     }

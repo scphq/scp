@@ -13,6 +13,8 @@ pub use super::dial::open_client;
 pub use super::dial::{DialStep, set_dial_hook};
 /// Observe each process lookup during discovery.
 pub use super::discovery::set_lookup_hook;
+/// Borrow the idle instance to count connections before peer filtering.
+pub use super::listener::with_waiting;
 /// Observe publication and crash boundaries.
 pub use super::lock::{Step, set_step_hook};
 /// Check a pipe handle against a supplied user SID.

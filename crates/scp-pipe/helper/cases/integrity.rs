@@ -1,4 +1,4 @@
-use super::{LINE, acquire, busy, deadline, echo, exchange, existing, opens, peer, serve, start};
+use super::{LINE, acquire, busy, deadline, echo, exchange, existing, opens, serve, start};
 use crate::child::{self, Group};
 use crate::common::{Result, outcome, owned};
 use crate::frame::{Job, check, success};
@@ -22,48 +22,25 @@ use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 pub fn access(job: &Job) -> Result {
     if job.role == "s" {
-        let (listener, name) = serve(job)?;
+        let (mut listener, name) = serve(job)?;
         let sddl = format!("D:P(A;;FA;;;{})S:(ML;;NWNRNX;;;LW)", job.me.sid);
         let _low = raw::server(&format!("{name}-low"), &sddl)?;
-        std::thread::scope(|scope| -> Result {
-            let pending = scope.spawn(|| listener.accept());
-            if let Err(error) = job.send("low-open").and_then(|_| job.wait("denied")) {
-                listener.close()?;
-                return Err(error);
-            }
-            let finished = pending.is_finished();
-            check(
-                "nobody",
-                !finished,
-                "still waiting",
-                format!("finished={finished}"),
-            );
-            let low = fixtures::peer(job.pid("low")?, &job.me.id);
-            check(
-                "low-peer",
-                matches!(low, Err(Error::MixedElevation)),
-                "MixedElevation",
-                outcome(&low),
-            );
-            let medium = fixtures::peer(job.pid("c")?, &job.me.id);
-            check(
-                "medium-peer",
-                matches!(medium, Ok(Some(_))),
-                "Ok(Some)",
-                outcome(&medium),
-            );
-            if let Err(error) = job.send("controls") {
-                listener.close()?;
-                return Err(error);
-            }
-            let first = pending.join().unwrap()?;
-            peer("read-peer", &first, job.pid("c")?);
-            job.send("read-open")?;
-            let second = listener.accept()?;
-            peer("duplex-peer", &second, job.pid("c")?);
-            job.send("duplex-open")?;
-            job.wait("complete")
-        })?;
+        super::nobody(job, &mut listener, "low-open", "denied", "nobody")?;
+        let low = fixtures::peer(job.pid("low")?, &job.me.id);
+        check(
+            "low-peer",
+            matches!(low, Err(Error::MixedElevation)),
+            "MixedElevation",
+            outcome(&low),
+        );
+        let medium = fixtures::peer(job.pid("c")?, &job.me.id);
+        check(
+            "medium-peer",
+            matches!(medium, Ok(Some(_))),
+            "Ok(Some)",
+            outcome(&medium),
+        );
+        super::controls(job, &listener, &name)?;
     } else {
         let low = job.role == "low";
         job.wait(if low { "low-open" } else { "controls" })?;
@@ -89,6 +66,7 @@ pub fn access(job: &Job) -> Result {
             job.send("denied")?;
         } else {
             job.send("complete")?;
+            super::ownership::control(job, &name)?;
         }
     }
     Ok(())

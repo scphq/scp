@@ -1,3 +1,4 @@
+pub mod cleanup;
 mod descriptors;
 mod folders;
 mod integrity;
@@ -9,7 +10,7 @@ mod remote;
 mod restart;
 mod starters;
 
-use crate::common::{Result, outcome};
+use crate::common::{Result, Security, outcome};
 use crate::frame::{Job, check, fact, success};
 use crate::{access, raw};
 use scp_pipe::fixtures::{self, open_client, raw_server};
@@ -22,8 +23,6 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
-use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
-use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 use windows_sys::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS;
 
 pub fn run(job: &Job) -> Result {
@@ -273,45 +272,47 @@ fn opens(job: &Job, path: &Path, pipe: &str, denied: bool) -> Result {
     Ok(())
 }
 
+fn nobody(job: &Job, listener: &mut Listener, ready: &str, done: &str, key: &str) -> Result {
+    let count = fixtures::with_waiting(listener, |pipe| raw::count(job, pipe, ready, done))??;
+    check(
+        key,
+        count == (0, 0),
+        "0 clients, 0 bytes",
+        format!("{count:?}"),
+    );
+    job.wait(done)
+}
+
+fn controls(job: &Job, listener: &Listener, name: &str) -> Result {
+    job.send("controls")?;
+    for key in ["read", "duplex"] {
+        let conn = listener.accept()?;
+        peer(&format!("{key}-peer"), &conn, job.pid("c")?);
+        job.send(&format!("{key}-open"))?;
+    }
+    job.wait("complete")?;
+    ownership::control(job, name)
+}
+
 fn denied(job: &Job) -> Result {
     if job.role == "s" {
-        let path = job.leaf();
+        let parent = job.leaf();
+        let sddl = format!(
+            "D:P(A;OICI;FA;;;{})(A;OICI;FR;;;{})",
+            job.me.sid, job.args["b"]
+        );
+        Security::new(&sddl)?.mkdir(&parent)?;
+        let path = parent.join("private");
         let dir = state_dir(Some(path.as_os_str()))?;
-        let (listener, name) = start(job, &dir)?;
-        let public = path.with_extension("public");
-        std::fs::write(&public, b"control")?;
-        let file = access::open(&public, WRITE_DAC)?;
-        access::set(&file, SE_FILE_OBJECT, raw::PUBLIC)?;
+        let (mut listener, name) = start(job, &dir)?;
+        std::fs::File::create_new(path.with_extension("inherited"))?;
+        let public = Security::new(&format!("D:P(A;;FA;;;{})(A;;FR;;;WD)", job.me.sid))?;
+        access::create(&path.with_extension("public"), &public)?;
         let _server = raw::server(&format!("{name}-public"), raw::PUBLIC)?;
         job.put("name", &name)?;
         job.put("path", path.display())?;
-        thread::scope(|scope| -> Result {
-            let pending = scope.spawn(|| listener.accept());
-            let denied = job.send("serving").and_then(|_| job.wait("denied"));
-            if let Err(error) = denied {
-                listener.close()?;
-                return Err(error);
-            }
-            let finished = pending.is_finished();
-            check(
-                "nobody",
-                !finished,
-                "still waiting",
-                format!("finished={finished}"),
-            );
-            if let Err(error) = job.send("controls") {
-                listener.close()?;
-                return Err(error);
-            }
-            let first = pending.join().unwrap()?;
-            peer("read-peer", &first, job.pid("c")?);
-            job.send("read-open")?;
-            let second = listener.accept()?;
-            peer("duplex-peer", &second, job.pid("c")?);
-            job.send("duplex-open")?;
-            job.wait("complete")?;
-            Ok(())
-        })?;
+        nobody(job, &mut listener, "serving", "denied", "nobody")?;
+        controls(job, &listener, &name)?;
     } else {
         let foreign = job.role == "b";
         job.wait(if foreign { "serving" } else { "controls" })?;
@@ -320,8 +321,14 @@ fn denied(job: &Job) -> Result {
         let path = Path::new(&path);
         opens(job, path, &name, foreign)?;
         if foreign {
-            let public = path.with_extension("public");
-            attempt("public-file", access::open(&public, GENERIC_READ), false);
+            for key in ["inherited", "public"] {
+                let file = path.with_extension(key);
+                attempt(
+                    &format!("{key}-file"),
+                    access::open(&file, GENERIC_READ),
+                    false,
+                );
+            }
             attempt(
                 "public-pipe",
                 open_client(&format!("{name}-public"), GENERIC_READ),
@@ -330,6 +337,7 @@ fn denied(job: &Job) -> Result {
             job.send("denied")?;
         } else {
             job.send("complete")?;
+            ownership::control(job, &name)?;
         }
     }
     Ok(())

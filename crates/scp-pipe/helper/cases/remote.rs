@@ -1,6 +1,6 @@
 use super::{peer, private, start};
 use crate::common::{Result, ok, outcome, owned};
-use crate::frame::{Job, check, fact, success};
+use crate::frame::{Job, check, success};
 use crate::{raw, token};
 use scp_pipe::fixtures::{open_client, raw_client, raw_server};
 use scp_pipe::state_dir;
@@ -138,7 +138,19 @@ fn client(job: &Job, key: &str) -> Result {
     job.wait(key)?;
     let name = job.get("s", key)?;
     if matches!(key, "first" | "last") {
-        return send(job, key, loopback(&name));
+        let client = loopback(&name);
+        let code = client.as_ref().err().and_then(io::Error::raw_os_error);
+        check(
+            key,
+            client.is_ok(),
+            "Ok",
+            format!("{} code={code:?}", outcome(&client)),
+        );
+        if let Ok(pipe) = &client {
+            raw::write_byte(pipe)?;
+        }
+        job.send(&format!("sent-{key}"))?;
+        return job.wait(&format!("seen-{key}"));
     }
     let _local = success(&format!("local-{key}"), open_client(&name, ACCESS))?;
     job.send(&format!("local-{key}"))?;
@@ -160,37 +172,33 @@ fn client(job: &Job, key: &str) -> Result {
         expected,
         format!("{} code={code:?}", outcome(&result)),
     );
+    drop(result);
     job.send(&format!("tried-{key}"))?;
-    if invalid {
-        return Err("invalid SMB control".into());
+    job.wait(&format!("seen-{key}"))?;
+    if key == "product" {
+        super::ownership::control(job, &name)?;
     }
-    job.wait(&format!("seen-{key}"))
+    Ok(())
 }
 
 fn product(job: &Job) -> Result {
     let dir = state_dir(Some(job.leaf().as_os_str()))?;
-    let (listener, name) = start(job, &dir)?;
-    job.put("product", name)?;
+    let (mut listener, name) = start(job, &dir)?;
+    job.put("product", &name)?;
     job.send("product")?;
     job.wait("local-product")?;
     let conn = listener.accept()?;
     peer("local", &conn, job.pid("c")?);
-    std::thread::scope(|scope| -> Result {
-        let extra = scope.spawn(|| listener.accept());
-        let tried = job
-            .send("free-product")
-            .and_then(|_| job.wait("tried-product"));
-        listener.close()?;
-        let result = extra.join().unwrap();
-        tried?;
-        check(
-            "only-local",
-            result.is_err(),
-            "no second accept",
-            outcome(&result),
-        );
-        job.send("seen-product")
-    })
+    super::nobody(
+        job,
+        &mut listener,
+        "free-product",
+        "tried-product",
+        "only-local",
+    )?;
+    listener.close()?;
+    job.send("seen-product")?;
+    super::ownership::control(job, &name)
 }
 
 pub fn network(job: &Job) -> Result {
@@ -222,19 +230,21 @@ pub fn network(job: &Job) -> Result {
         )?;
         job.put(key, &name)?;
         if matches!(key, "first" | "last") {
-            match observe(job, &pipe, key, true)? {
-                Observation::Groups(groups) => {
+            match observe(job, &pipe, key, true) {
+                Ok(Observation::Groups(groups)) => {
                     let network = groups.iter().any(|g| g == "S-1-5-2");
                     check(key, network, "NETWORK", format!("{groups:?}"));
-                    if !network {
-                        return Err("loopback did not use NETWORK".into());
-                    }
                 }
-                Observation::Denied(code) => {
-                    fact(format!("OpenThreadToken code={code}"));
-                    return Err("no NETWORK evidence".into());
+                Ok(Observation::Denied(code)) => {
+                    check(
+                        key,
+                        false,
+                        "NETWORK",
+                        format!("OpenThreadToken code={code}"),
+                    );
                 }
-                Observation::User(_, _) => unreachable!(),
+                Ok(Observation::User(_, _)) => unreachable!(),
+                Err(error) => check(key, false, "NETWORK", format!("{error:?} ({error})")),
             }
         } else {
             job.send(key)?;

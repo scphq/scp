@@ -8,8 +8,6 @@ use std::fs;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use windows_sys::Win32::Security::Authorization::SE_FILE_OBJECT;
-use windows_sys::Win32::Storage::FileSystem::{WRITE_DAC, WRITE_OWNER};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::UI::Shell::{
     FOLDERID_LocalAppDataLow, KF_FLAG_CREATE, SHGetKnownFolderPath,
@@ -20,6 +18,7 @@ pub fn files(job: &Job) -> Result {
     let dir = state_dir(Some(path.as_os_str()))?;
     let (_listener, _) = start(job, &dir)?;
     let view = access::file(&path)?;
+    fact(format!("folder {}", view.sddl));
     check(
         "folder",
         view.protected && view.private(&job.me.sid, 3),
@@ -28,12 +27,19 @@ pub fn files(job: &Job) -> Result {
     );
     for (name, file) in [("lock", "broker.lock"), ("publication", "broker.pipe")] {
         let view = access::file(&path.join(file))?;
-        let valid =
+        fact(format!("{file} {}", view.sddl));
+        let label =
             matches!(view.labels.as_slice(), [Ace(17, 0 | 16, 7, sid)] if sid == "S-1-16-8192");
-        check(name, valid, "one ME 7", format!("{view:?}"));
+        check(
+            name,
+            view.owner_and_dacl(&job.me.sid, 0) && label,
+            "owner, deny NU / allow owner, one ME 7",
+            format!("{view:?}"),
+        );
     }
     fs::write(path.join("sqlite-wal"), b"sample")?;
     let view = access::file(&path.join("sqlite-wal"))?;
+    fact(format!("sqlite-wal {}", view.sddl));
     check(
         "inherited",
         view.private(&job.me.sid, 16),
@@ -71,22 +77,25 @@ fn file_row(job: &Job, key: &str, file: bool, label: &str, reason: &str) -> Resu
     } else {
         base.clone()
     };
-    let dir = state_dir(Some(base.as_os_str()))?;
-    if file {
-        drop(dir.create_file("broker.lock")?);
-    }
-    let handle = access::open(&target, WRITE_DAC | WRITE_OWNER)?;
-    access::set(&handle, SE_FILE_OBJECT, &sddl)?;
-    drop(handle);
+    let security = Security::new(&sddl)?;
+    let dir = if file {
+        let dir = state_dir(Some(base.as_os_str()))?;
+        access::create(&target, &security)?;
+        Some(dir)
+    } else {
+        security.mkdir(&target)?;
+        None
+    };
     let before = access::file(&target)?.sddl;
-    let result = if file {
-        dial(&dir, deadline()).map(drop)
+    let result = if let Some(dir) = dir {
+        let result = dial(&dir, deadline()).map(drop);
+        if reason.is_empty() {
+            dir.check_file("broker.lock")?;
+        }
+        result
     } else {
         existing_state_dir(Some(base.as_os_str())).map(drop)
     };
-    if file && reason.is_empty() {
-        dir.check_file("broker.lock")?;
-    }
     let after = access::file(&target)?.sddl;
     let object = if file { "broker.lock" } else { key };
     let expected = if reason.is_empty() {
@@ -196,7 +205,7 @@ pub fn default_dir(job: &Job) -> Result {
     Ok(())
 }
 
-fn local_low() -> Result<PathBuf> {
+pub(super) fn local_low() -> Result<PathBuf> {
     let mut raw = null_mut();
     // SAFETY: The known folder GUID is fixed and a successful query returns a task-allocated path.
     unsafe {

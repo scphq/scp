@@ -43,9 +43,7 @@ impl Budget {
     }
 
     pub(crate) fn for_start(mut self, now: Instant) -> Self {
-        if self.end <= now {
-            self.end = now + FILE_TIMEOUT;
-        }
+        self.end = self.end.max(now + FILE_TIMEOUT);
         self
     }
 
@@ -183,7 +181,7 @@ mod tests {
     fn start_and_publish_budgets() {
         let start = Instant::now();
         let now = start + Duration::from_secs(5);
-        for (limit, end) in [(0, 7), (5, 7), (6, 6), (20, 20)] {
+        for (limit, end) in [(0, 7), (5, 7), (6, 7), (7, 7), (20, 20)] {
             let deadline = start + Duration::from_secs(limit);
             let acquire = Budget::new(Some(deadline));
             let record = acquire.for_start(now);

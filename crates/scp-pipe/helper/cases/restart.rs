@@ -258,7 +258,15 @@ fn stress(job: &Job) -> Result {
         let mut lines = String::new();
         for a in attempts {
             writeln!(lines, "{} {} {}", a.begin, a.end, a.outcome)?;
-            if a.outcome == "bad" {
+            let missed = a.outcome == "NotRunning"
+                && windows.iter().any(|t| t[0] <= a.begin && a.end <= t[3]);
+            if missed {
+                fact(format!(
+                    "QPC {} {} NotRunning during service",
+                    a.begin, a.end
+                ));
+            }
+            if a.outcome == "bad" || missed {
                 failures += 1;
             }
             if windows[..100]
@@ -267,11 +275,7 @@ fn stress(job: &Job) -> Result {
             {
                 crossings += 1;
             }
-            if a.outcome == "Ok"
-                && windows
-                    .iter()
-                    .any(|t| t[0] < a.begin && a.begin < t[1] && t[2] <= a.end)
-            {
+            if a.outcome == "Ok" && windows.iter().any(|t| a.begin < t[1] && t[2] <= a.end) {
                 retries += 1;
             }
         }

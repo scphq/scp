@@ -82,15 +82,7 @@ impl Job {
     }
 
     pub fn event(&self, name: &str) -> Result<OwnedHandle> {
-        let path = wide(format!("{}-{name}", self.args["events"]));
-        // SAFETY: The event name is terminated and OpenEvent returns a new non-inheritable handle.
-        Ok(unsafe {
-            owned(OpenEventW(
-                EVENT_MODIFY_STATE | SYNCHRONIZE,
-                0,
-                path.as_ptr(),
-            ))?
-        })
+        event(&self.args["events"], name)
     }
 
     pub fn send(&self, name: &str) -> Result {
@@ -106,6 +98,18 @@ impl Job {
         }
         Ok(())
     }
+}
+
+fn event(prefix: &str, name: &str) -> Result<OwnedHandle> {
+    let path = wide(format!("{prefix}-{name}"));
+    // SAFETY: The event name is terminated and OpenEvent returns a new non-inheritable handle.
+    Ok(unsafe {
+        owned(OpenEventW(
+            EVENT_MODIFY_STATE | SYNCHRONIZE,
+            0,
+            path.as_ptr(),
+        ))?
+    })
 }
 
 pub fn end() -> std::io::Result<()> {
@@ -139,30 +143,21 @@ pub fn run() -> Result {
             let _ = log.end();
         }
     }));
+    let low_stop = (role == "low")
+        .then(|| event(&args["events"], "stop"))
+        .transpose()?;
     let result = execute(root, role, args, until);
     if let Err(error) = &result {
+        if let Some(stop) = low_stop {
+            signal(&stop)?;
+        }
         log().line("error", format!("{error:?} ({error})"))?;
     }
     end()?;
-    let (job, low) = result?;
-    if job.args["child"] == "true" && job.role != "low" {
-        return Ok(());
-    }
-    job.send(&format!("done-{}", job.role))?;
-    let stop = job.event("stop")?;
-    wait(&[stop.as_raw_handle()], until)?;
-    if let Some((_group, child)) = low {
-        child.join(0)?;
-    }
-    Ok(())
+    result
 }
 
-fn execute(
-    root: PathBuf,
-    role: String,
-    args: BTreeMap<String, String>,
-    until: Instant,
-) -> Result<(Job, Option<(Group, Child)>)> {
+fn execute(root: PathBuf, role: String, args: BTreeMap<String, String>, until: Instant) -> Result {
     let job = Job {
         retained: Mutex::default(),
         root,
@@ -175,17 +170,34 @@ fn execute(
     assert!(fixtures::set_refusal_hook(refusal));
     job.send(&format!("ready-{}", job.role))?;
     job.wait("start")?;
+    let cleanup = cases::cleanup::prepare(&job)?;
+    let result = run_case(&job);
+    job.retained.lock().unwrap().clear();
+    cleanup.remove();
+    result
+}
+
+fn run_case(job: &Job) -> Result {
     let low = if job.role == "c" && matches!(job.args["case"].as_str(), "10" | "25" | "27" | "28") {
         let group = Group::new()?;
-        let child = success("spawn", group.spawn(&job, "low"))?;
-        child.ready(&job)?;
+        let child = success("spawn", group.spawn(job, "low"))?;
+        child.ready(job)?;
         Some((group, child))
     } else {
         None
     };
-    cases::run(&job)?;
+    cases::run(job)?;
     if let Some((_, child)) = &low {
-        child.wait(&job, "done-low")?;
+        child.wait(job, "done-low")?;
     }
-    Ok((job, low))
+    if job.args["child"] == "true" && job.role != "low" {
+        return Ok(());
+    }
+    job.send(&format!("done-{}", job.role))?;
+    let stop = job.event("stop")?;
+    wait(&[stop.as_raw_handle()], job.until)?;
+    if let Some((_group, child)) = low {
+        child.join(0)?;
+    }
+    Ok(())
 }

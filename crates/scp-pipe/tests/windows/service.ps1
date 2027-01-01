@@ -21,7 +21,7 @@ try {
         Start-Sleep -Milliseconds 100
         $task = Get-ScheduledTask -TaskName $name
         $info = Get-ScheduledTaskInfo -TaskName $name
-    } until ($task.State -eq 'Ready' -and $info.LastRunTime.Year -gt 2000)
+    } until ($task.State -eq 'Ready' -and $info.LastRunTime.Year -gt 2000 -and $info.LastTaskResult -ne 267009)
     if ($info.LastTaskResult -ne 0) {
         throw ('Task result ' + $info.LastTaskResult)
     }
