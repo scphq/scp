@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { RelayUsage } from "./common"
 import { harnessPath } from "./test-setup"
-import { versions } from "./testing/side-chat"
+import { launch as launchChat, versions } from "./testing/side-chat"
 import { sideChatProgram } from "./side-chat-limits"
 import { membership } from "./session"
 import { BrokerUnavailable } from "@scp-dev/broker"
@@ -138,6 +138,25 @@ describe("the side-chat launcher", () => {
   const launch = { harness: "codex", mode: "seeded", item: event.item, at_seq: 4, seed: seed() }
   const turn = { role: "user", at, text: 'local decision\n"quoted" 🐝' }
   const digest = { at_seq: 4, at, turns: [turn] }
+
+  test("only Claude Code gets full-width at signs throughout the prompt", async () => {
+    const item = { id: event.item, title: "title@host", body: "body@host" }
+    const fields = {
+      item: item.id,
+      at_seq: 4,
+      mode: "seeded",
+      seed: JSON.stringify({ at_seq: 4, context: { item, activity: [event] } }),
+      peek_digest: { ...digest, turns: [{ ...turn, text: "digest@host" }] },
+    }
+    for (const harness of ["claude-desktop", "pi"]) {
+      const { argv, replies } = await conversation(harness, [{ out: "answer@host" }, {}], fields, ["earlier@host", "name@host"])
+      const prompt = argv[1]!.at(-1)!
+      const sign = harness === "pi" ? "@" : "＠"
+      for (const name of ["title", "body", "digest", "earlier", "answer", "name"]) expect(prompt).toContain(`${name}${sign}host`)
+      expect(prompt).not.toContain(harness === "pi" ? "＠" : "@")
+      expect(replies[0]).toBe("answer@host")
+    }
+  })
 
   test("a seeded prompt quotes the digest between context and tail and keeps it when rebuilding", () => {
     const input = chatInput(line({ ...launch, peek_digest: digest }))
@@ -359,7 +378,7 @@ async function conversation(harness: string, outputs: Output[], fields: Record<s
   try {
     const launch = line({ harness, session: source, cwd: dir, seed: "original decision", ...fields })
     const input = chatInput(launch)
-    const program = harness === "claude-code" ? "claude" : harness
+    const program = sideChatProgram(harness)!.program
     writeFileSync(
       join(dir, program),
       `#!${process.execPath}
@@ -449,6 +468,13 @@ describe("side chat sessions", () => {
   const codex = ["exec", "--skip-git-repo-check", "--"]
   const resumed = ["exec", "resume", "--skip-git-repo-check", fresh, "--", ask]
   const opened = { err: header(fresh) }
+
+  test("a refused chat checks again on every question and answers after an update", async () => {
+    const { runs, replies } = await launchChat("pi", { version: ["1.0.0", "1.0.0", versions.pi], questions: ["one", "two", "three"] })
+    const refusal = "Side chats need Pi 1.1.0 or newer (found 1.0.0). Update it or send the agent a normal message."
+    expect(replies).toEqual([refusal, refusal, "answer"])
+    expect(runs.map(({ argv }) => argv[0])).toEqual(["--version", "--version", "--version", "--no-tools"])
+  })
 
   test("Codex drains stderr and resumes only its own header, even with quoted headers in the prompt and answer", async () => {
     const { argv, frames } = await conversation("codex", [
@@ -562,6 +588,14 @@ describe("side chat sessions", () => {
     })
   }
 
+  test("seeded agy rebuilds with recent turns", () => {
+    const input = chatInput(line({ harness: "agy", mode: "seeded", seed: "original decision" }))
+    const state: ChatState = { forked: null, turns: [] }
+    expect(chatTurn(input, state, "", "question 0").argv).toEqual(["agy", "-p", prompt])
+    state.turns.push({ human: "question 0", chat: "answer" })
+    expect(chatTurn(input, state, "", "question 1").argv).toEqual(["agy", "-p", `${prompt}\n\nYou: answer\n\n${ask}`])
+  })
+
   for (const harness of ["pi", "opencode", "claude-code"]) {
     test(`seeded ${harness} rebuilds with recent turns`, async () => {
       const { argv } = await conversation(harness, [opened, {}], { mode: "seeded" })
@@ -580,6 +614,14 @@ describe("side chat sessions", () => {
     expect(argv[1]).toEqual(["-p", "--resume", fresh, "--output-format", "json", "--", "Person: question 1"])
     expect(argv[2]).toEqual(["-p", "--", expect.stringContaining("Person: question 2")])
     for (const id of [fresh, other]) expect(frames).not.toContain(id)
+  })
+
+  test("Claude also gets full-width at signs on a fork and its resume", async () => {
+    const result = { out: JSON.stringify({ result: "answer", session_id: fresh }) }
+    const { argv } = await conversation("claude-cowork", [result, result], {}, ["one@host", "two@host"])
+    expect(argv[0]).toContain("--fork-session")
+    expect(argv[0]!.at(-1)).toBe(`${CHAT_RULES}\n\nPerson: one＠host`)
+    expect(argv[1]!.at(-1)).toBe("Person: two＠host")
   })
 
   for (const id of [source, "--bad", "x".repeat(129)]) {
@@ -943,6 +985,14 @@ describe("the side-chat launcher's lifetime", () => {
 describe("chat_sync confirmation", () => {
   const turn = { id: "m", seq: 1, thread: `chat:${turnTag.chat}`, obj: turnTag, body: { text: "question" } }
   const input = chatInput(line({ chat_sync: true, harness: "/usr/bin/true" }))
+
+  for (const [i, step] of ["version check", "server listing", "verification"].entries()) {
+    test(`expiry during the Codex ${step} starts no further process`, async () => {
+      const { runs } = await launchChat("codex", { expireAfter: i + 1 })
+      expect(runs.map(({ argv }) => argv[0])).toEqual(["--version", "-c", "-c"].slice(0, i + 1))
+    })
+  }
+
   test("only the explicit stdin flag enables chat_sync", () => {
     expect(input.chat_sync).toBe(true)
     for (const chat_sync of [undefined, false, 1, "true"]) expect(chatInput(line({ chat_sync }))).not.toHaveProperty("chat_sync")

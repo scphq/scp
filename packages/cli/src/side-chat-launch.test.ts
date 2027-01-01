@@ -39,15 +39,31 @@ const EXPECTED = {
 }
 
 const questions = ["--help", "--version"]
+const secrets = {
+  SCP_TOKEN: "token",
+  SCP_OBJ_PROVIDER_SECRET: "provider",
+  SCP_OBJECTIVES_SECRET: "objectives",
+  SCP_OBJECTIVES_SECRET_ENV: "CUSTOM_SECRET",
+  Custom_Secret: "configured",
+  JUDGE_API_KEY: "judge",
+  SCP_JUDGE_KEY: "policy",
+  SCP_MACHINE_WAKE_SECRET: "wake",
+  SCP_WAKE_TICKET: "ticket",
+}
 for (const program of ["claude", "codex", "opencode", "pi"] as const) {
   const cases = program === "claude" ? (["fork", "seeded", "fallback"] as const) : (["seeded"] as const)
   for (const mode of cases) {
     test(`${program} ${mode} side chat limits the first and later turns`, async () => {
       const { runs, replies } = await launch(mode === "fork" ? "claude-code" : program, {
         questions,
+        env: { ...secrets, OPENROUTER_API_KEY: "login" },
         mode: mode === "fallback" ? "fork" : mode,
         failFork: mode === "fallback",
       })
+      for (const { names } of runs) {
+        for (const name of Object.keys(secrets)) expect(names).not.toContain(name)
+        expect(names).toContain("OPENROUTER_API_KEY")
+      }
       const turns = runs.filter(({ argv }) => argv[0] !== "--version" && !argv.includes("mcp"))
       expect(turns).toHaveLength(2)
       for (const [i, { argv }] of turns.entries()) {
@@ -63,6 +79,10 @@ for (const program of ["claude", "codex", "opencode", "pi"] as const) {
         const flags = EXPECTED[program].map((arg) => arg.replace("{name}", name ?? ""))
         const start = program === "codex" || program === "opencode" ? 1 : 0
         expect(argv.slice(start, start + flags.length)).toEqual(flags)
+        if (program === "claude" || program === "codex") {
+          expect(argv.indexOf("--")).toBe(argv.length - 2)
+          expect(argv.at(-1)!).toEndWith(`Person: ${questions[i]}`)
+        }
         if (program === "codex" || program === "opencode") {
           expect(name).toBeTruthy()
           names.add(name!)
@@ -91,7 +111,6 @@ for (const program of ["claude", "codex", "opencode", "pi"] as const) {
         }
       }
       if (program === "opencode" || program === "codex") expect(names.size).toBe(2)
-      for (const run of runs) expect(run.names).not.toContain("SCP_TOKEN")
       const steps = runs.map(({ argv }) => {
         if (argv[0] === "--version") return "version"
         if (argv.includes("mcp")) {

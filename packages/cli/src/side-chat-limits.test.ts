@@ -5,10 +5,12 @@ import { codexChatFlags, sideChatArgs, sideChatLimits } from "./side-chat-limits
 import { versions } from "./testing/side-chat"
 
 test("only the supported session names select a program", () => {
-  expect(table.flatMap((entry) => entry.names).sort()).toEqual(["claude", "claude-code", "codex", "opencode", "pi"])
+  const claude = ["claude", "claude-code", "claude-cowork", "claude-desktop"]
+  expect(table.flatMap((entry) => entry.names).sort()).toEqual([...claude, "codex", "opencode", "pi"])
   for (const [program, output] of Object.entries(versions)) {
-    for (const name of program === "claude" ? ["claude", "claude-code"] : [program]) {
+    for (const name of program === "claude" ? claude : [program]) {
       expect(sideChatLimits(name, output)).toMatchObject({ program })
+      expect(sideChatLimits(name, output)).toBe(sideChatLimits(program, output))
       for (const other of [name.toUpperCase(), `bin/${name}`, `${name}-extra`]) {
         expect(sideChatLimits(other, output)).toContain("Side chats are not available")
       }

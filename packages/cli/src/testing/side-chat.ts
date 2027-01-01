@@ -9,7 +9,15 @@ export const session = "22098bda-57cf-46cc-a32e-0badeb443f9f"
 export const versions = { claude: "2.1.337 (Claude Code)", codex: "codex-cli 0.177.1", opencode: "1.18.34", pi: "1.1.0" }
 
 type Run = { argv: string[]; names: string[]; config?: string; pid: number }
-type Options = { version?: string; failure?: "slow" | "error"; mode?: "fork" | "seeded"; failFork?: boolean; questions?: string[] }
+type Options = {
+  version?: string | string[]
+  failure?: "slow" | "error"
+  mode?: "fork" | "seeded"
+  failFork?: boolean
+  questions?: string[]
+  env?: Record<string, string>
+  expireAfter?: number
+}
 
 /** Only the broker is in memory. All program invocations go through PATH and leave a record. */
 export async function launch(harness: string, options: Options = {}) {
@@ -39,7 +47,7 @@ appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv, names: Object.keys
 if (argv[0] === "--version") {
   if (${options.failure === "slow"}) setInterval(() => {}, 1000)
   else {
-    console.log(${JSON.stringify(version)})
+    console.log(process.env.FIXTURE_VERSION)
     if (${options.failure === "error"}) process.exitCode = 1
   }
 } else if (argv.includes("mcp") && argv.includes("list")) {
@@ -75,6 +83,7 @@ if (argv[0] === "--version") {
         harness,
         session: source,
         mode: options.mode,
+        chat_sync: !!options.expireAfter,
         seed: "original decision",
       }),
     )
@@ -86,6 +95,15 @@ if (argv[0] === "--version") {
       body: { text },
     }))
     const replies: string[] = []
+    const env = {
+      PATH: cwd,
+      HOME: cwd,
+      SCP_TOKEN: "test-marker",
+      ...options.env,
+      get FIXTURE_VERSION() {
+        return Array.isArray(version) ? version[replies.length] : version
+      },
+    }
     const client = {
       close() {},
       async hello() {
@@ -98,10 +116,11 @@ if (argv[0] === "--version") {
         return {}
       },
     }
-    const result = await runChat(input, { connect: async () => client as never, env: { PATH: cwd, HOME: cwd, SCP_TOKEN: "test-marker" } })
+    const now = () => (options.expireAfter && runs().length >= options.expireAfter ? 60_000 : 0)
+    const result = await runChat(input, { connect: async () => client as never, env, now })
     expect(overdue, "the launcher did not stop the slow version check").toBe(false)
-    expect(result).toBe("ended")
-    expect(replies).toHaveLength(messages.length)
+    expect(result).toBe(options.expireAfter ? "broker_lost" : "ended")
+    expect(replies).toHaveLength(options.expireAfter ? 0 : messages.length)
     return { runs: runs(), replies }
   } finally {
     if (deadline) {

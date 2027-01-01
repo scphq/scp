@@ -80,8 +80,7 @@ const HEADLESS: Record<string, (prompt: string) => string[]> = {
 
 /** the harness family a harness name or label belongs to */
 export function harnessFamily(harness: string): string {
-  if (harness === "claude-code") return "claude"
-  return harness
+  return sideChatProgram(harness)?.program ?? harness
 }
 
 /** whether the launcher forks a harness's session natively: only claude reports the forked session's id, so grok runs seeded */
@@ -167,9 +166,22 @@ export const CHAT_RULES =
 export function chatEnvironment(env: NodeJS.ProcessEnv, chat: string, additions: Record<string, string> = {}): Record<string, string> {
   const { SCP_OBJ_CHAT_REMOTE_PEEK: _consent, ...parent } = env
   const result = spawnEnvironment(parent, additions)
+  const secrets = new Set([
+    "SCP_TOKEN",
+    "SCP_OBJ_PROVIDER_SECRET",
+    "SCP_OBJECTIVES_SECRET",
+    "SCP_OBJECTIVES_SECRET_ENV",
+    "JUDGE_API_KEY",
+    "SCP_JUDGE_KEY",
+    "SCP_MACHINE_WAKE_SECRET",
+    "SCP_WAKE_TICKET",
+  ])
+  for (const [key, value] of Object.entries(result)) {
+    if (key.toUpperCase() === "SCP_OBJECTIVES_SECRET_ENV") secrets.add(value.toUpperCase())
+  }
   for (const key of Object.keys(result)) {
     const upper = key.toUpperCase()
-    if (upper === "SCP_TOKEN" || (key !== upper && Object.hasOwn(additions, upper))) delete result[key]
+    if (secrets.has(upper) || (key !== upper && Object.hasOwn(additions, upper))) delete result[key]
   }
   return { ...result, SCP_OBJ_CHAT: chat }
 }
@@ -472,13 +484,9 @@ function turnTimeout(expire: () => void) {
   return () => clearTimeout(timer)
 }
 
-async function runTurn(
-  turn: ChatTurn,
-  input: ChatInput,
-  deps: ChatDeps,
-  running: { child: ChildProcess | null },
-  abort: () => Promise<boolean>,
-): Promise<TurnResult | string> {
+type Running = { live: () => boolean; stop: (() => Promise<void>) | null }
+
+async function runTurn(turn: ChatTurn, input: ChatInput, deps: ChatDeps, running: Running, abort: () => Promise<boolean>): Promise<TurnResult | string> {
   const harness = input.harness ?? ""
   const entry = sideChatProgram(harness)
   const name = `scp-${randomUUID()}`
@@ -503,6 +511,7 @@ async function runTurn(
   if (interrupted) return interrupted
   if (!flags) return "Side chats are not available because Codex could not confirm that all MCP servers are off. Send the agent a normal message."
   const args = sideChatArgs(turn.argv, flags)
+  if (limits.program === "claude") args[args.length - 1] = args.at(-1)!.replaceAll("@", "＠")
   return runProcess([...prefix!, ...args], env, turn.adapter === "codex" ? "codex" : "turn", input, deps, running, abort)
 }
 
@@ -516,10 +525,14 @@ function runProcess(
   kind: "check" | "codex" | "turn",
   input: ChatInput,
   deps: ChatDeps,
-  running: { child: ChildProcess | null },
+  running: Running,
   abort: () => Promise<boolean>,
 ): Promise<TurnResult> {
   return new Promise((resolve) => {
+    if (!running.live()) {
+      resolve({ stdout: "", headers: [], code: null, timedOut: false, aborted: true })
+      return
+    }
     let stdout = ""
     let bytes = 0
     const head = kind === "codex" ? Buffer.alloc(HEADER_BYTES) : null
@@ -530,12 +543,13 @@ function runProcess(
     let failure: { error: unknown } | undefined
     let stopping: Promise<void> | undefined
     const halt = () => {
-      if (stopping) return
+      if (stopping) return stopping
       stopping = stopTurn(child, kind === "check" ? 0 : KILL_GRACE_MS, env)
       if (kind === "check") {
         child.stdout?.destroy()
         void stopping.then(() => done(null))
       }
+      return stopping
     }
     let child: ChildProcess
     try {
@@ -549,7 +563,7 @@ function runProcess(
       resolve({ stdout: "", headers: [], code: null, timedOut: false, aborted: false })
       return
     }
-    running.child = child
+    running.stop = halt
     const timeout = kind === "check" ? (expire: () => void) => later(10_000, expire) : (deps.turnTimeout ?? turnTimeout)
     const cancelTimeout = timeout(() => {
       timedOut = true
@@ -600,7 +614,7 @@ function runProcess(
       cancelTimeout()
       clearInterval(watch)
       void (stopping ?? Promise.resolve()).then(() => {
-        running.child = null
+        running.stop = null
         const headers = head ? codexHeaders(head.toString("utf8", 0, used), truncated) : []
         resolve({ stdout, headers, code, timedOut, aborted, ...(failure ? { error: failure.error } : {}) })
       })
@@ -659,7 +673,6 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
   const now = deps.now ?? (() => performance.now())
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
   const log = deps.log ?? ((line: string) => void process.stderr.write(`${line}\n`))
-  const running: { child: ChildProcess | null } = { child: null }
   let client!: RelayClient
   let stopped = false
   let deadline = Infinity
@@ -677,6 +690,8 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
     if (now() >= deadline) expire()
     return !stopped
   }
+  let finished = null as ChatExit | null
+  const running: Running = { live: () => live() && !finished, stop: null }
   const renew = () => {
     deadline = now() + CONFIRM_MS
     cancel?.()
@@ -685,8 +700,7 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
   const stop = () => {
     stopped = true
     client?.close()
-    const child = running.child
-    void (child ? stopTurn(child) : Promise.resolve()).then(() => process.exit(0))
+    void (running.stop?.() ?? Promise.resolve()).then(() => process.exit(0))
   }
   const signals = ["SIGTERM", "SIGINT", "SIGHUP"] as const
   const state = (s: "ready" | "failed", reason?: string) =>
@@ -831,7 +845,6 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
     const tail = input.mode === "seeded" ? transcriptTail(input.transcript, TRANSCRIPT_BYTES, seedTime(input.seed)) : ""
     const turns: ChatState = { forked: null, seededSession: null, turns: [] }
     const thread = `chat:${input.chat}`
-    let finished = null as ChatExit | null
     let after: number | undefined
     for (;;) {
       let messages: Envelope[]
@@ -874,7 +887,11 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
               finished = await confirm()
               return finished !== null
             }
-            if (!client.closed) return ++ticks % STATE_TICKS === 0 && !(await chatRuns().catch(() => true))
+            if (!client.closed) {
+              if (++ticks % STATE_TICKS !== 0 || (await chatRuns().catch(() => true))) return false
+              finished = "ended"
+              return true
+            }
             finished = await recover()
             return finished !== null
           })
@@ -934,7 +951,7 @@ export async function runChat(input: ChatInput, deps: ChatDeps): Promise<ChatExi
     stopped = true
     cancel?.()
     client?.close()
-    if (running.child) await stopTurn(running.child)
+    await running.stop?.()
     if (deps.signals) for (const signal of signals) process.off(signal, stop)
   }
 }

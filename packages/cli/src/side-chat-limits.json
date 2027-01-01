@@ -1,6 +1,6 @@
 [
   {
-    "names": ["claude", "claude-code"],
+    "names": ["claude", "claude-code", "claude-desktop", "claude-cowork"],
     "program": "claude",
     "label": "Claude Code",
     "pattern": "^(\\d+\\.\\d+\\.\\d+) \\(Claude Code\\)$",
