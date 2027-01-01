@@ -11,7 +11,7 @@ import labels from "../../core/src/testing/fixtures/agent-code.json"
 import { backgroundHandle, backgroundLine, namePrompt } from "./claude"
 import { readState, startOutcome } from "./claude-bg"
 import { waitingLine } from "./codex"
-import { HOOK_DEADLINE_MS, hookEntries, NO_INJECT, runHook, WAKE } from "./hooks"
+import { HOOK_DEADLINE_MS, hookEntries, isTranscriptOf, NO_INJECT, runHook, WAKE } from "./hooks"
 import { codeLookup, drawsCode, HARNESS_IDS, type IdentityInput, initialClaim, readShimBinding, relayIdentity, writeMuseLaunch } from "./identity"
 import { shimBinding, shimClaims } from "./mcp"
 import { CHAT_HARNESS } from "./mcpb"
@@ -704,6 +704,17 @@ for (const mode of ["code", "folder"] as const) {
     })
   }
 }
+
+test("a transcript is absolute and named for its session by each platform's path rules", () => {
+  for (const path of ["C:\\fern\\s-1.jsonl", "C:/fern/s-1.jsonl"]) expect(isTranscriptOf(path, "s-1", "win32")).toBe(true)
+  for (const path of ["fern\\s-1.jsonl", "C:s-1.jsonl", "C:\\fern\\s-2.jsonl", "C:\\fern\\x-s-1.jsonl"])
+    expect(isTranscriptOf(path, "s-1", "win32")).toBe(false)
+  for (const platform of ["darwin", "linux"] as const) {
+    expect(isTranscriptOf("/fern/s-1.jsonl", "s-1", platform)).toBe(true)
+    for (const path of ["fern/s-1.jsonl", "/fern/s-2.jsonl", "/fern/x-s-1.jsonl", "C:\\fern\\s-1.jsonl"])
+      expect(isTranscriptOf(path, "s-1", platform)).toBe(false)
+  }
+})
 
 test("code identity keeps Cowork and other launcher folders and supplied names", () => {
   const env = home("code")
