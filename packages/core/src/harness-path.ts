@@ -20,8 +20,10 @@ export function isWindowsTranscript(path: string, session: string): boolean {
 /** Checks for a drive root after resolving `..` and dropping trailing dots and spaces. */
 export function isDriveRoot(path: string): boolean {
   if (!DRIVE.test(path)) return false
+  let end = path.length
+  while (path[end - 1] === " ") end--
   let depth = 0
-  for (const part of path.slice(3).split(/[\\/]/)) {
+  for (const part of path.slice(3, end).split(/[\\/]/)) {
     if (part === "..") depth = Math.max(0, depth - 1)
     else if (/[^. ]/.test(part)) depth++
   }

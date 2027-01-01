@@ -35,7 +35,7 @@ pub fn is_drive_root(path: &str) -> bool {
         return false;
     }
     let mut depth = 0usize;
-    for part in path[3..].split(['/', '\\']) {
+    for part in path[3..].trim_end_matches(' ').split(['/', '\\']) {
         if part == ".." {
             depth = depth.saturating_sub(1);
         } else if !part.trim_end_matches(['.', ' ']).is_empty() {
