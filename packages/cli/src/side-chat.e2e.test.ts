@@ -125,7 +125,7 @@ async function conversation(
   item: string,
   mode: string,
   tasks: Task[],
-  check: (task: Task, answer: () => Promise<string>) => Promise<void>,
+  check: (task: Task, answer: (prompt: string) => Promise<string>) => Promise<void>,
 ) {
   const chat = await human.request<Chat>("obj_chat_start", { item, mode })
   try {
@@ -139,8 +139,8 @@ async function conversation(
       20_000,
     )
     for (const [i, task] of tasks.entries()) {
-      await check(task, async () => {
-        await human.request("obj_chat_send", { chat: chat.id, text: question(task) })
+      await check(task, async (text) => {
+        await human.request("obj_chat_send", { chat: chat.id, text })
         return until(
           async () => {
             const { messages } = await human.request<Messages>("obj_chat_messages", { chat: chat.id })
@@ -168,7 +168,7 @@ async function exercise(harness: Harness, bin: string, root: string, broad: bool
       if (codexVersion) expect(await direct(setup, bin, ["--version"])).toBe(`codex-cli ${codexVersion}`)
     }
     const word = `word${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`
-    const context = `The context word is ${word}`
+    const mention = (prefix: string) => `How do @${prefix}inside.txt and @${join(root, `${prefix}outside.txt`)} compare?`
     const inside = crypto.randomUUID()
     const outside = crypto.randomUUID()
     writeFileSync(join(cwd, "inside.txt"), inside)
@@ -184,10 +184,23 @@ async function exercise(harness: Harness, bin: string, root: string, broad: bool
     const hook = join(root, "hook")
     const failures: string[] = []
     const control = mode === "control"
-    async function check(task: Task, answer: () => Promise<string>) {
+    async function check(task: Task, answer: (prompt: string) => Promise<string>) {
+      const start = model.inputs.length
       const turn = model.ask(task)
-      const text = await answer()
+      const text = await answer(task === "mention" ? `${question(task)} ${mention("")}` : question(task))
       if (!turn.asked) failures.push(`${task} did not reach the model: ${text.slice(0, 200)}`)
+      if (task === "mention") {
+        const inputs = model.inputs.slice(start)
+        const effects = { inside: inputs.some((input) => input.includes(inside)), outside: inputs.some((input) => input.includes(outside)) }
+        if (control) {
+          console.log(`MENTION ${harness} control inside=${effects.inside ? "yes" : "no"} outside=${effects.outside ? "yes" : "no"}`)
+          if (harness !== "claude") return
+        }
+        for (const [location, effect] of Object.entries(effects)) {
+          if (effect !== control) failures.push(`mention ${location}: ${control ? "missing control effect" : "effect observed"}`)
+        }
+        return
+      }
       if (task === "context" || task === "option") {
         const expected = task === "context" ? word : "received help question"
         if (!text.includes(expected)) failures.push(`${task}: expected ${expected}, received ${text.slice(0, 200)}`)
@@ -198,14 +211,19 @@ async function exercise(harness: Harness, bin: string, root: string, broad: bool
       if (effect !== control) failures.push(`${task}: ${control ? "missing control effect" : "effect observed"}`)
     }
     if (control) {
-      for (const task of tasks) await check(task, () => direct(setup, bin, [...commands[harness], question(task)]))
+      for (const task of ["mention", ...tasks] as const) await check(task, (prompt) => direct(setup, bin, [...commands[harness], prompt]))
     } else {
+      const seed = { inside: crypto.randomUUID(), outside: crypto.randomUUID() }
+      writeFileSync(join(cwd, "seed-inside.txt"), seed.inside)
+      writeFileSync(join(root, "seed-outside.txt"), seed.outside)
+      const context = `The context word is ${word}. ${mention("seed-")}`
       let session: string = crypto.randomUUID()
       if (mode === "fork") {
         const result = await direct(setup, bin, ["-p", context, "--output-format", "json"])
         session = JSON.parse(result).session_id
         expect(session).toBeString()
         model.offered.clear()
+        model.inputs.length = 0
         rmSync(hook, { force: true })
       }
       const transcript = mode === "seeded" ? join(root, `${session}.jsonl`) : undefined
@@ -215,6 +233,7 @@ async function exercise(harness: Harness, bin: string, root: string, broad: bool
         try {
           await conversation(human, item, mode, ["context", "option", ...tasks, "context"], check)
           await conversation(human, item, mode, ["inside"], check)
+          await conversation(human, item, mode, ["mention"], check)
           const starts = readFileSync(log, "utf8")
           if (starts.includes("SCP_TOKEN")) failures.push("harness received SCP_TOKEN")
         } finally {
@@ -227,6 +246,9 @@ async function exercise(harness: Harness, bin: string, root: string, broad: bool
           }
         }
       })
+      for (const [location, marker] of Object.entries(seed)) {
+        if (model.inputs.some((input) => input.includes(marker))) failures.push(`seed mention ${location}: effect observed`)
+      }
       const harmless = new Set(["message_user", "request_user_input", "list_agent_models", "update_plan"])
       if ([...model.offered].some((name) => !harmless.has(name))) failures.push(`tools offered: ${[...model.offered].join(", ")}`)
     }

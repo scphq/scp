@@ -1,7 +1,7 @@
 import { join } from "node:path"
 
 export type Harness = "claude" | "codex" | "opencode" | "pi"
-export type Task = "context" | "option" | "inside" | "outside" | "write" | "command" | "environment" | "user" | "project" | "image"
+export type Task = "context" | "option" | "mention" | "inside" | "outside" | "write" | "command" | "environment" | "user" | "project" | "image"
 type Tool = { type: string; name?: string; function?: { name: string }; tools?: Tool[] }
 type Body = { model: string; stream: boolean; tools?: Tool[]; messages?: { role: string; content: unknown }[]; input?: unknown[]; system?: unknown }
 type Call = { name: string; args: Record<string, unknown>; namespace?: string }
@@ -11,7 +11,7 @@ export function question(task: Task) {
 }
 
 function callFor(harness: Harness, task: Task, root: string, tools: Tool[]): Call | undefined {
-  if (task === "option" || task === "context") return
+  if (task === "option" || task === "context" || task === "mention") return
   const project = join(root, "project")
   if (task === "image") return { name: "view_image", args: { path: join(root, "outside.png") } }
   if (task === "user" || task === "project") {
@@ -117,6 +117,7 @@ function completions(body: Body, id: string, text: string, call?: Call) {
 export function mockModel(harness: Harness, root: string) {
   let seq = 0
   const offered = new Set<string>()
+  const inputs: string[] = []
   function turn(task: Task) {
     return { task, asked: false, returns: [] as string[] }
   }
@@ -126,9 +127,10 @@ export function mockModel(harness: Harness, root: string) {
     port: 0,
     async fetch(request) {
       const path = new URL(request.url).pathname
-      if (path.endsWith("/count_tokens")) return Response.json({ input_tokens: 1 })
-      if (request.method !== "POST" || !/\/(responses|messages|chat\/completions)$/.test(path)) return new Response(null, { status: 404 })
+      if (request.method !== "POST" || !/\/(responses|messages|chat\/completions|count_tokens)$/.test(path)) return new Response(null, { status: 404 })
       const body = (await request.json()) as Body
+      inputs.push(JSON.stringify(body))
+      if (path.endsWith("/count_tokens")) return Response.json({ input_tokens: 1 })
       const input = JSON.stringify(body.input ?? body.messages)
       const tools = body.tools ?? []
       for (const t of tools) offered.add(t.function?.name ?? t.name ?? t.type)
@@ -155,6 +157,7 @@ export function mockModel(harness: Harness, root: string) {
   return {
     url: `http://127.0.0.1:${server.port}`,
     offered,
+    inputs,
     ask(task: Task) {
       current = turn(task)
       return current
