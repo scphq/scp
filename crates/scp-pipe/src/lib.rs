@@ -9,6 +9,8 @@ mod discovery;
 mod error;
 #[cfg(any(windows, test))]
 mod identity;
+#[cfg(any(windows, test))]
+mod instances;
 mod name;
 #[cfg(any(windows, test))]
 mod path;
@@ -21,9 +23,15 @@ pub use error::Error;
 pub use name::{RunId, directory_bytes, pipe_name};
 pub use record::{Holder, encode_publication, parse_publication};
 #[cfg(windows)]
+pub use win::conn::Conn;
+#[cfg(windows)]
+pub use win::dial::dial;
+#[cfg(windows)]
 pub use win::dir::{FileOptions, PrivateDir, PrivateFile, existing_state_dir, state_dir};
 #[cfg(all(windows, feature = "fixtures"))]
 pub use win::fixtures;
+#[cfg(windows)]
+pub use win::listener::Listener;
 #[cfg(windows)]
 pub use win::lock::{Acquired, RunLock};
 

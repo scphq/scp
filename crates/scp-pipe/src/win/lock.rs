@@ -1,12 +1,12 @@
 use super::discovery::{self, Discovery, file_error};
-use super::{last_error, state, state_error, token};
+use super::{last_error, state_error, token};
 use crate::discovery::Snapshot;
 use crate::{Error, FileOptions, Holder, PrivateDir, RunId, encode_publication, parse_publication};
 use std::fs::File;
 use std::io::{Seek, Write};
 use std::os::windows::io::AsRawHandle;
 use std::ptr::null_mut;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, STATUS_SUCCESS,
@@ -134,7 +134,7 @@ pub(super) fn probe(file: &File) -> Result<bool, Error> {
     Ok(false)
 }
 
-struct Exclusive(File);
+pub(super) struct Exclusive(File);
 
 impl Drop for Exclusive {
     fn drop(&mut self) {
@@ -143,7 +143,7 @@ impl Drop for Exclusive {
 }
 
 struct Inner {
-    _lock: Exclusive,
+    exclusive: Mutex<Option<Exclusive>>,
     dir: PrivateDir,
     record: Snapshot,
     run: RunId,
@@ -159,12 +159,20 @@ pub enum Acquired {
 
 impl RunLock {
     pub fn acquire(dir: &PrivateDir, deadline: Instant) -> Result<Acquired, Error> {
+        Self::acquire_with(dir, deadline, || Ok(RunId::from_bytes(random_bytes()?)))
+    }
+
+    pub(super) fn acquire_with(
+        dir: &PrivateDir,
+        deadline: Instant,
+        run: impl FnOnce() -> Result<RunId, Error>,
+    ) -> Result<Acquired, Error> {
         let mut retry = Backoff::new();
         loop {
             dir.check()?;
             let file = File::from(dir.open_file(LOCK, FileOptions::OpenOrCreate)?);
             if try_lock(&file, LOCKFILE_EXCLUSIVE_LOCK)? {
-                return Self::start(dir, Exclusive(file)).map(Acquired::Ours);
+                return Self::start(dir, Exclusive(file), run).map(Acquired::Ours);
             }
             if let Discovery::Live(live) = discovery::discover(dir)? {
                 return Ok(Acquired::Held(live.verified.holder));
@@ -173,7 +181,11 @@ impl RunLock {
         }
     }
 
-    fn start(dir: &PrivateDir, mut lock: Exclusive) -> Result<Self, Error> {
+    fn start(
+        dir: &PrivateDir,
+        mut lock: Exclusive,
+        run: impl FnOnce() -> Result<RunId, Error>,
+    ) -> Result<Self, Error> {
         #[cfg(feature = "fixtures")]
         step(Step::Locked);
         dir.check()?;
@@ -181,7 +193,7 @@ impl RunLock {
         remove(dir, TEMP, None)?;
         #[cfg(feature = "fixtures")]
         step(Step::StaleRemoved);
-        let run = RunId::from_bytes(random_bytes()?);
+        let run = run()?;
         // SAFETY: The current process pseudo-handle is valid for this query.
         let created = token::creation_time(unsafe { GetCurrentProcess() })?;
         let holder = Holder {
@@ -198,7 +210,7 @@ impl RunLock {
         step(Step::RecordWritten);
         let ours = Self(Arc::new(Inner {
             record: discovery::snapshot(LOCK, &lock.0, bytes)?,
-            _lock: lock,
+            exclusive: Mutex::new(Some(lock)),
             dir: dir.clone(),
             run,
         }));
@@ -208,6 +220,15 @@ impl RunLock {
 
     pub fn run(&self) -> &RunId {
         &self.0.run
+    }
+
+    pub(super) fn claim(&self) -> Result<Exclusive, Error> {
+        self.0
+            .exclusive
+            .lock()
+            .map_err(|_| Error::Identity)?
+            .take()
+            .ok_or(Error::InUse)
     }
 
     pub(super) fn dir(&self) -> &PrivateDir {

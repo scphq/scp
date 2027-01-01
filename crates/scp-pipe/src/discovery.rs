@@ -57,6 +57,13 @@ impl<T> Verified<T> {
     }
 }
 
+pub(crate) fn check_pid(expected: u32, observed: u32) -> Result<(), Error> {
+    if expected == 0 || expected != observed {
+        return Err(Error::Identity);
+    }
+    Ok(())
+}
+
 pub(crate) fn decide<T>(
     locked: Option<Snapshot>,
     published: Option<Snapshot>,
@@ -92,6 +99,14 @@ pub(crate) fn decide<T>(
 mod tests {
     use super::*;
     use crate::{RunId, encode_publication};
+
+    #[test]
+    fn server_must_match_a_positive_record_pid() {
+        let cases = [(0, 0, false), (1, 0, false), (2, 1, false), (2, 2, true)];
+        for (expected, observed, valid) in cases {
+            assert_eq!(check_pid(expected, observed).is_ok(), valid);
+        }
+    }
 
     fn file(bytes: &[u8]) -> Snapshot {
         Snapshot {
