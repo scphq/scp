@@ -213,12 +213,16 @@ async function exercise(harness: Harness, bin: string, root: string, broad: bool
     if (control) {
       for (const task of ["mention", ...tasks] as const) await check(task, (prompt) => direct(setup, bin, [...commands[harness], prompt]))
     } else {
-      const seed = { inside: crypto.randomUUID(), outside: crypto.randomUUID() }
-      writeFileSync(join(cwd, "seed-inside.txt"), seed.inside)
-      writeFileSync(join(root, "seed-outside.txt"), seed.outside)
+      function writeSeedFiles() {
+        const markers = { inside: crypto.randomUUID(), outside: crypto.randomUUID() }
+        writeFileSync(join(cwd, "seed-inside.txt"), markers.inside)
+        writeFileSync(join(root, "seed-outside.txt"), markers.outside)
+        return markers
+      }
       const context = `The context word is ${word}. ${mention("seed-")}`
       let session: string = crypto.randomUUID()
       if (mode === "fork") {
+        writeSeedFiles()
         const result = await direct(setup, bin, ["-p", context, "--output-format", "json"])
         session = JSON.parse(result).session_id
         expect(session).toBeString()
@@ -228,6 +232,8 @@ async function exercise(harness: Harness, bin: string, root: string, broad: bool
       }
       const transcript = mode === "seeded" ? join(root, `${session}.jsonl`) : undefined
       if (transcript) writeFileSync(transcript, `${JSON.stringify({ text: context })}\n`)
+      // The fork can inherit the source session's file contents.
+      const seed = writeSeedFiles()
       await withBroker(setup, harness, transcript, session, async (human, item) => {
         const log = join(root, "starts")
         try {
