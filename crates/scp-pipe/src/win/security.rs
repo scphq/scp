@@ -43,28 +43,104 @@ fn read(handle: &Handle, kind: SE_OBJECT_TYPE) -> Result<Vec<u8>, u32> {
     Ok(bytes)
 }
 
+#[cfg(feature = "fixtures")]
+type RefusalHook = fn(&str, &str, &str);
+
+#[cfg(feature = "fixtures")]
+static HOOK: std::sync::OnceLock<RefusalHook> = std::sync::OnceLock::new();
+
+#[cfg(feature = "fixtures")]
+pub fn set_refusal_hook(hook: RefusalHook) -> bool {
+    HOOK.set(hook).is_ok()
+}
+
+#[cfg(feature = "fixtures")]
+fn refused(name: &str, reason: &str, bytes: &[u8]) {
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SACL_SECURITY_INFORMATION;
+
+    let Some(hook) = HOOK.get() else {
+        return;
+    };
+    let mut aligned = vec![0u32; bytes.len().div_ceil(4)];
+    let mut text = null_mut();
+    let mut len = 0;
+    // SAFETY: The GetSecurityInfo descriptor is copied intact into DWORD-aligned storage.
+    let sddl = unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), aligned.as_mut_ptr().cast(), bytes.len());
+        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            aligned.as_mut_ptr().cast(),
+            SDDL_REVISION_1,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
+            &mut text,
+            &mut len,
+        );
+        if ok == 0 {
+            String::new()
+        } else {
+            let wide = std::slice::from_raw_parts(text, len as usize);
+            let result = String::from_utf16_lossy(wide.strip_suffix(&[0]).unwrap_or(wide));
+            LocalFree(text.cast());
+            result
+        }
+    };
+    hook(name, reason, &sddl);
+}
+
+fn read_checked(handle: &Handle, name: &str, kind: SE_OBJECT_TYPE) -> Result<Vec<u8>, Error> {
+    read(handle, kind).map_err(|code| {
+        #[cfg(feature = "fixtures")]
+        if let Some(hook) = HOOK.get() {
+            hook(name, &code.to_string(), "");
+        }
+        if kind == SE_KERNEL_OBJECT {
+            Error::Identity
+        } else {
+            state_error(name, code)
+        }
+    })
+}
+
 pub(super) fn check(
     handle: &Handle,
     name: &str,
     kind: Option<descriptor::Kind>,
     user: &[u8],
 ) -> Result<(), Error> {
-    let bytes = read(handle, SE_FILE_OBJECT).map_err(|code| state_error(name, code))?;
-    match kind {
+    let bytes = read_checked(handle, name, SE_FILE_OBJECT)?;
+    let result = match kind {
         Some(kind) => kind.judge(&bytes, user).map_err(|reason| match reason {
-            Refusal::Invalid(detail) => state(name, detail),
-            Refusal::Label(detail) => state(name, &detail),
+            Refusal::Invalid(detail) => detail.to_owned(),
+            Refusal::Label(detail) => detail,
         }),
-        None => descriptor::ancestor(&bytes, user).map_err(|reason| state(name, &reason)),
-    }
+        None => descriptor::ancestor(&bytes, user),
+    };
+    result.map_err(|reason| {
+        #[cfg(feature = "fixtures")]
+        refused(name, &reason, &bytes);
+        state(name, &reason)
+    })
 }
 
 pub fn pipe(handle: &Handle, user: &[u8]) -> Result<(), Error> {
-    let bytes = read(handle, SE_KERNEL_OBJECT).map_err(|_| Error::Identity)?;
+    let bytes = read_checked(handle, "pipe", SE_KERNEL_OBJECT)?;
     descriptor::Kind::Pipe
         .judge(&bytes, user)
-        .map_err(|reason| match reason {
-            Refusal::Invalid(_) => Error::Identity,
-            Refusal::Label(detail) => state("pipe", &detail),
+        .map_err(|reason| {
+            #[cfg(feature = "fixtures")]
+            refused(
+                "pipe",
+                match &reason {
+                    Refusal::Invalid(detail) => detail,
+                    Refusal::Label(detail) => detail,
+                },
+                &bytes,
+            );
+            match reason {
+                Refusal::Invalid(_) => Error::Identity,
+                Refusal::Label(detail) => state("pipe", &detail),
+            }
         })
 }

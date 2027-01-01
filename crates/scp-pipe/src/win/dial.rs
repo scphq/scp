@@ -66,6 +66,21 @@ pub(super) fn check_server(
     crate::discovery::check_pid(expected, pid(handle)?)
 }
 
+#[cfg(feature = "fixtures")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialStep {
+    BeforeOpen,
+    BeforeRecheck,
+}
+
+#[cfg(feature = "fixtures")]
+static HOOK: std::sync::OnceLock<fn(DialStep)> = std::sync::OnceLock::new();
+
+#[cfg(feature = "fixtures")]
+pub fn set_dial_hook(hook: fn(DialStep)) -> bool {
+    HOOK.set(hook).is_ok()
+}
+
 fn attempt(
     dir: &PrivateDir,
     live: Live<'_>,
@@ -81,6 +96,10 @@ fn attempt(
     if !live.verified.peer.alive()? {
         return Ok(None);
     }
+    #[cfg(feature = "fixtures")]
+    if let Some(hook) = HOOK.get() {
+        hook(DialStep::BeforeOpen);
+    }
     let handle = match open_client(&name, GENERIC_READ | GENERIC_WRITE | READ_CONTROL) {
         Ok(handle) => handle,
         Err(error) => match error.raw_os_error().map(|n| n as u32) {
@@ -89,6 +108,10 @@ fn attempt(
         },
     };
     let checked = check_server(&handle, sid, holder.pid, server_pid);
+    #[cfg(feature = "fixtures")]
+    if let Some(hook) = HOOK.get() {
+        hook(DialStep::BeforeRecheck);
+    }
     let lookup = token::lookup(holder.pid, &dir.identity, Some(holder.created));
     let peer = &live.verified.peer;
     let recheck = || (discovery::still_same(&live, budget), peer.alive());

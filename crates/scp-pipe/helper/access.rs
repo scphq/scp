@@ -1,0 +1,219 @@
+use crate::common::{Result, Security, ok};
+use crate::token::sid_text;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, RawHandle};
+use std::path::Path;
+use std::ptr::null_mut;
+use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+    SE_FILE_OBJECT, SE_KERNEL_OBJECT, SE_OBJECT_TYPE, SetSecurityInfo,
+};
+use windows_sys::Win32::Security::{
+    ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
+    GetAce, GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorSacl, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SACL_SECURITY_INFORMATION,
+    SE_DACL_PROTECTED, UNPROTECTED_DACL_SECURITY_INFORMATION,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    GetFileInformationByHandle, READ_CONTROL,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ace(pub u8, pub u8, pub u32, pub String);
+
+#[derive(Debug)]
+pub struct View {
+    pub owner: String,
+    pub protected: bool,
+    pub entries: Vec<Ace>,
+    pub labels: Vec<Ace>,
+    pub free: u32,
+    pub sddl: String,
+}
+
+impl View {
+    pub fn private(&self, user: &str, flags: u8) -> bool {
+        self.owner == user
+            && self.entries
+                == [
+                    Ace(1, flags, 0x1f01ff, "S-1-5-2".into()),
+                    Ace(0, flags, 0x1f01ff, user.into()),
+                ]
+            && self.labels == [Ace(17, flags, 7, "S-1-16-8192".into())]
+    }
+}
+
+unsafe fn entries(acl: *mut ACL) -> Result<(Vec<Ace>, u32)> {
+    if acl.is_null() {
+        return Ok((Vec::new(), 0));
+    }
+    let mut size = ACL_SIZE_INFORMATION::default();
+    let mut list = Vec::new();
+    // SAFETY: The system-supplied ACL stays allocated and only basic ACE layouts are decoded.
+    unsafe {
+        ok(GetAclInformation(
+            acl,
+            (&raw mut size).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        ))?;
+        for i in 0..size.AceCount {
+            let mut raw = null_mut();
+            ok(GetAce(acl, i, &mut raw))?;
+            let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+            let header = (*ace).Header;
+            if !matches!(header.AceType, 0 | 1 | 17) {
+                list.push(Ace(header.AceType, header.AceFlags, 0, "other".into()));
+                continue;
+            }
+            let sid = sid_text((&raw mut (*ace).SidStart).cast())?;
+            list.push(Ace(header.AceType, header.AceFlags, (*ace).Mask, sid));
+        }
+    }
+    Ok((list, size.AclBytesFree))
+}
+
+struct Descriptor(PSECURITY_DESCRIPTOR);
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: The descriptor is the unique allocation returned by GetSecurityInfo.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+fn read(handle: RawHandle, kind: SE_OBJECT_TYPE) -> Result<View> {
+    let mut sd = null_mut();
+    let mut owner = null_mut();
+    let mut dacl = null_mut();
+    let mut sacl = null_mut();
+    let fields = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    // SAFETY: Each output points to distinct storage and the handle is borrowed.
+    let code = unsafe {
+        GetSecurityInfo(
+            handle,
+            kind,
+            fields | LABEL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            &mut sacl,
+            &mut sd,
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32).into());
+    }
+    let sd = Descriptor(sd);
+    let mut text = null_mut();
+    let mut length = 0;
+    let mut control = 0;
+    let mut revision = 0;
+    // SAFETY: All pointers refer to the live descriptor. The converter owns a separate string.
+    unsafe {
+        ok(GetSecurityDescriptorControl(
+            sd.0,
+            &mut control,
+            &mut revision,
+        ))?;
+        ok(ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd.0,
+            SDDL_REVISION_1,
+            fields | SACL_SECURITY_INFORMATION,
+            &mut text,
+            &mut length,
+        ))?;
+        let chars = std::slice::from_raw_parts(text, length as usize);
+        let sddl = String::from_utf16_lossy(chars.strip_suffix(&[0]).unwrap_or(chars));
+        LocalFree(text.cast());
+        let (entries, free) = entries(dacl)?;
+        Ok(View {
+            owner: sid_text(owner)?,
+            protected: control & SE_DACL_PROTECTED != 0,
+            entries,
+            labels: self::entries(sacl)?.0,
+            free,
+            sddl,
+        })
+    }
+}
+
+pub fn pipe(handle: &impl AsRawHandle) -> Result<View> {
+    read(handle.as_raw_handle(), SE_KERNEL_OBJECT)
+}
+
+pub fn open(path: &Path, access: u32) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(access)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+}
+
+pub fn file(path: &Path) -> Result<View> {
+    read(open(path, READ_CONTROL)?.as_raw_handle(), SE_FILE_OBJECT)
+}
+
+pub fn links(path: &Path) -> io::Result<u32> {
+    let file = open(path, FILE_READ_ATTRIBUTES)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The live file handle and writable output cover this synchronous query.
+    unsafe { ok(GetFileInformationByHandle(file.as_raw_handle(), &mut info))? };
+    Ok(info.nNumberOfLinks)
+}
+
+pub fn set(handle: &impl AsRawHandle, kind: SE_OBJECT_TYPE, sddl: &str) -> Result {
+    let sd = Security::new(sddl)?;
+    let mut dacl = null_mut();
+    let mut sacl = null_mut();
+    let mut d = 0;
+    let mut s = 0;
+    let mut defaulted = 0;
+    // SAFETY: The attributes own both ACLs until SetSecurityInfo returns.
+    let code = unsafe {
+        let ptr = sd.0.lpSecurityDescriptor;
+        ok(GetSecurityDescriptorDacl(
+            ptr,
+            &mut d,
+            &mut dacl,
+            &mut defaulted,
+        ))?;
+        ok(GetSecurityDescriptorSacl(
+            ptr,
+            &mut s,
+            &mut sacl,
+            &mut defaulted,
+        ))?;
+        let mut flags = 0;
+        if d != 0 {
+            flags |= DACL_SECURITY_INFORMATION;
+            if kind == SE_FILE_OBJECT {
+                flags |= if sddl.starts_with("D:P") {
+                    PROTECTED_DACL_SECURITY_INFORMATION
+                } else {
+                    UNPROTECTED_DACL_SECURITY_INFORMATION
+                };
+            }
+        }
+        if s != 0 {
+            flags |= LABEL_SECURITY_INFORMATION;
+        }
+        SetSecurityInfo(
+            handle.as_raw_handle(),
+            kind,
+            flags,
+            null_mut(),
+            null_mut(),
+            dacl,
+            sacl,
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32).into());
+    }
+    Ok(())
+}

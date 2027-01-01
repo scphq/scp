@@ -6,7 +6,22 @@ license.workspace = true
 publish = false
 
 [features]
-fixtures = []
+fixtures = [
+    "windows-sys/Win32_Security_Authentication_Identity",
+    "windows-sys/Win32_System_Com",
+    "windows-sys/Win32_System_Diagnostics_ToolHelp",
+]
+
+[[bin]]
+name = "scp-pipe-helper"
+path = "helper/main.rs"
+required-features = ["fixtures"]
+
+[[test]]
+name = "windows"
+path = "tests/windows/main.rs"
+harness = false
+required-features = ["fixtures"]
 
 [dependencies]
 sha2.workspace = true
