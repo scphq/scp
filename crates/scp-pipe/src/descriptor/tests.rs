@@ -49,7 +49,7 @@ fn owner_and_control() {
         let sd = parse(&bytes).unwrap();
         for owner in [OTHER, ADMINS, SYSTEM, INSTALLER] {
             let wrong = encode(owner, &sd.dacl, &sd.sacl);
-            assert_eq!(kind.judge(&wrong, USER), Err("wrong owner"));
+            assert_eq!(kind.judge(&wrong, USER), Err("wrong owner".into()));
         }
         for (index, mask, reason) in [
             (2, 4, "absent DACL"),
@@ -60,14 +60,14 @@ fn owner_and_control() {
         ] {
             let mut bad = bytes.clone();
             bad[index] ^= mask;
-            assert_eq!(kind.judge(&bad, USER), Err(reason));
+            assert_eq!(kind.judge(&bad, USER), Err(reason.into()));
         }
         let mut unprotected = bytes.clone();
         unprotected[3] &= !0x10;
         let expected = if kind == Kind::File {
             Ok(())
         } else {
-            Err("unprotected DACL")
+            Err("unprotected DACL".into())
         };
         assert_eq!(kind.judge(&unprotected, USER), expected);
     }
@@ -90,17 +90,17 @@ fn dacl_mutations() {
             (d, Ace { ty: 5, ..a }, "unexpected ACE type"),
             (d, Ace { ty: 9, ..a }, "unexpected ACE type"),
         ] {
-            assert_eq!(check(&[deny, allow]), Err(reason));
+            assert_eq!(check(&[deny, allow]), Err(reason.into()));
         }
-        assert_eq!(check(&[a]), Err("network deny must be first"));
+        assert_eq!(check(&[a]), Err("network deny must be first".into()));
         for flags in [d.flags | INHERIT_ONLY, d.flags ^ OICI] {
             assert_eq!(
                 check(&[Ace { flags, ..d }, a]),
-                Err("incomplete network deny")
+                Err("incomplete network deny".into())
             );
             assert_eq!(
                 check(&[d, Ace { flags, ..a }]),
-                Err("unexpected allow entry")
+                Err("unexpected allow entry".into())
             );
         }
         for sid in [
@@ -112,17 +112,17 @@ fn dacl_mutations() {
             INSTALLER,
         ] {
             let bad = Ace { sid, ..a };
-            assert_eq!(check(&[d, bad]), Err("untrusted grant"));
+            assert_eq!(check(&[d, bad]), Err("untrusted grant".into()));
             let reason = if kind == Kind::Pipe {
                 "unexpected pipe ACE count"
             } else {
                 "untrusted grant"
             };
-            assert_eq!(check(&[d, a, bad]), Err(reason));
+            assert_eq!(check(&[d, a, bad]), Err(reason.into()));
         }
         for sid in [SYSTEM, ADMINS] {
             let expected = if kind == Kind::Pipe {
-                Err("unexpected pipe ACE count")
+                Err("unexpected pipe ACE count".into())
             } else {
                 Ok(())
             };
@@ -144,23 +144,28 @@ fn labels() {
         let sd = parse(&bytes).unwrap();
         let label = sd.sacl[0];
         let check = |labels: &[Ace<'_>]| kind.judge(&encode(USER, &sd.dacl, labels), USER);
-        assert_eq!(check(&[]), Err("expected one mandatory label"));
-        assert_eq!(check(&[label; 2]), Err("expected one mandatory label"));
+        assert_eq!(label.mask, 7);
+        for entries in [&[][..], &[label; 2][..]] {
+            assert!(matches!(check(entries), Err(Refusal::Label(_))));
+        }
         for sid in [LOW, HIGH, OTHER] {
-            assert_eq!(check(&[Ace { sid, ..label }]), Err("wrong mandatory label"));
+            let error = check(&[Ace { sid, ..label }]).unwrap_err();
+            assert!(matches!(error, Refusal::Label(text) if text.contains(&sid_text(sid))));
         }
         let mut absent = bytes[..usize::from(bytes[12])].to_vec();
         absent[2] &= !0x10;
         absent[12..16].fill(0);
-        assert_eq!(
-            kind.judge(&absent, USER),
-            Err("expected one mandatory label")
-        );
-        for mask in [1, 2, 7] {
-            assert_eq!(
-                check(&[Ace { mask, ..label }]),
-                Err("wrong mandatory label")
-            );
+        assert!(matches!(kind.judge(&absent, USER), Err(Refusal::Label(_))));
+        assert_eq!(ancestor(&absent, USER), Ok(()));
+        let extra = (3..32).flat_map(|bit| (0..=7).map(move |m| m | (1 << bit)));
+        for mask in (0..=7).chain(extra).chain([u32::MAX]) {
+            let result = check(&[Ace { mask, ..label }]);
+            if mask == 7 {
+                assert_eq!(result, Ok(()));
+            } else {
+                let expected = format!("S-1-16-8192 mask {mask:#x} ");
+                assert!(matches!(result, Err(Refusal::Label(text)) if text.contains(&expected)));
+            }
         }
         for flags in [0, 1, 2, OICI, INHERIT_ONLY, INHERITED, INHERITED | OICI] {
             let valid = match kind {
@@ -168,12 +173,7 @@ fn labels() {
                 Kind::File => flags == 0 || flags == INHERITED,
                 Kind::Pipe => flags == 0,
             };
-            let expected = if valid {
-                Ok(())
-            } else {
-                Err("wrong mandatory label")
-            };
-            assert_eq!(check(&[Ace { flags, ..label }]), expected);
+            assert_eq!(check(&[Ace { flags, ..label }]).is_ok(), valid);
         }
     }
 }
@@ -188,7 +188,10 @@ fn inherited_file() {
     let mut file = encode(USER, &sd.dacl, &sd.sacl);
     file[3] &= !0x30;
     assert_eq!(Kind::File.judge(&file, USER), Ok(()));
-    assert_eq!(Kind::Pipe.judge(&file, USER), Err("unprotected DACL"));
+    assert_eq!(
+        Kind::Pipe.judge(&file, USER),
+        Err("unprotected DACL".into())
+    );
 }
 
 #[test]
@@ -199,25 +202,52 @@ fn malformed_acl() {
         for (index, value, reason) in [
             (0, 5, "invalid ACL"),
             (2, 4, "invalid ACL"),
-            (4, 1, "trailing ACL bytes"),
             (4, 3, "short ACE"),
             (10, 4, "invalid ACE size"),
+            (10, 16, "invalid ACE SID"),
+            (10, 19, "invalid ACE size"),
+            (10, 252, "invalid ACE size"),
             (10, 24, "invalid ACE SID"),
             (17, 16, "invalid ACE SID"),
         ] {
             let mut bad = bytes.clone();
             bad[start + index] = value;
-            assert_eq!(kind.judge(&bad, USER), Err(reason));
+            assert_eq!(kind.judge(&bad, USER), Err(reason.into()));
         }
         let mut overlap = bytes.clone();
         overlap[12] = bytes[16];
         assert_eq!(
             kind.judge(&overlap, USER),
-            Err("overlapping descriptor fields")
+            Err("overlapping descriptor fields".into())
         );
         let mut bad = bytes;
         bad.extend([0; 4]);
-        assert_eq!(kind.judge(&bad, USER), Err("invalid ACL"));
+        assert_eq!(kind.judge(&bad, USER), Err("invalid ACL".into()));
+    }
+}
+
+#[test]
+fn acl_capacity() {
+    for kind in KINDS {
+        for offset in [12, 16] {
+            let mut bytes = built(kind);
+            let start = usize::from(bytes[offset]);
+            let size = usize::from(bytes[start + 2]);
+            let end = start + size;
+            bytes.splice(end..end, [0xff; 12]);
+            bytes[start + 2] += 12;
+            if offset == 16 {
+                bytes[12] += 12;
+            }
+            assert_eq!(kind.judge(&bytes, USER), Ok(()));
+            assert_eq!(ancestor(&bytes, USER), Ok(()));
+            for (index, value) in [(2, 252), (4, 3), (10, 19), (10, 16), (10, 252)] {
+                let mut bad = bytes.clone();
+                bad[start + index] = value;
+                assert!(kind.judge(&bad, USER).is_err());
+                assert!(ancestor(&bad, USER).is_err());
+            }
+        }
     }
 }
 
@@ -262,6 +292,18 @@ fn default_ancestors() {
         grant(ADMINS, INHERITED | OICI, FULL),
         grant(USER, INHERITED | OICI, FULL),
     ];
+    let creator_owner = &[1, 1, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0];
+    let program_data = [
+        grant(SYSTEM, OICI, FULL),
+        grant(ADMINS, OICI, FULL),
+        grant(creator_owner, OICI | INHERIT_ONLY, FULL),
+        grant(USERS, OICI, rx),
+        grant(USERS, 2, 0x116),
+    ];
+    assert_eq!(
+        ancestor(&encode(SYSTEM, &program_data, &[]), USER),
+        Err("S-1-5-32-545 has FILE_ADD_FILE".into())
+    );
     for bytes in [
         encode(INSTALLER, &root, &[root_label]),
         encode(SYSTEM, &users, &[]),
@@ -274,25 +316,65 @@ fn default_ancestors() {
 }
 
 #[test]
+fn ancestor_labels() {
+    let label = Ace {
+        ty: LABEL,
+        flags: 0,
+        mask: 1,
+        sid: MEDIUM,
+    };
+    let check = |labels: &[Ace<'_>]| ancestor(&encode(USER, &[], labels), USER);
+    assert_eq!(check(&[]), Ok(()));
+    assert!(check(&[label; 2]).is_err());
+    for (sid, flags, mask, valid) in [
+        (LOW, 0, 1, false),
+        (LOW, INHERITED, 7, false),
+        (LOW, OICI | INHERIT_ONLY, 1, true),
+        (MEDIUM, 0, 1, true),
+        (HIGH, OICI, 7, true),
+        (USER, 0, 1, false),
+        (OTHER, INHERIT_ONLY, 1, false),
+        (MEDIUM, 0x80, 1, false),
+        (HIGH, 0, 8, false),
+    ] {
+        let ace = Ace {
+            sid,
+            flags,
+            mask,
+            ..label
+        };
+        assert_eq!(check(&[ace]).is_ok(), valid);
+    }
+}
+
+#[test]
 fn ancestor_rights() {
     let wrong = encode(OTHER, &[], &[]);
-    assert_eq!(ancestor(&wrong, USER), Err("untrusted ancestor owner"));
-    for mask in [
-        0x10000,
-        0x40,
-        0x40000,
-        0x80000,
-        0x100,
-        0x10,
-        0x4000_0000,
-        0x1000_0000,
+    assert_eq!(
+        ancestor(&wrong, USER),
+        Err("untrusted ancestor owner".into())
+    );
+    for (mask, right) in [
+        (2, "FILE_ADD_FILE"),
+        (0x10000, "DELETE"),
+        (0x40, "FILE_DELETE_CHILD"),
+        (0x40000, "WRITE_DAC"),
+        (0x80000, "WRITE_OWNER"),
+        (0x100, "FILE_WRITE_ATTRIBUTES"),
+        (0x10, "FILE_WRITE_EA"),
+        (0x4000_0000, "FILE_ADD_FILE"),
+        (0x1000_0000, "FILE_ADD_FILE"),
     ] {
         let check = |flags| ancestor(&encode(USER, &[grant(OTHER, flags, mask)], &[]), USER);
-        assert_eq!(check(0), Err("untrusted ancestor access"));
-        assert_eq!(check(INHERITED), Err("untrusted ancestor access"));
+        for flags in [0, INHERITED] {
+            assert_eq!(
+                check(flags),
+                Err(format!("S-1-5-21-5-6-7-1002 has {right}"))
+            );
+        }
         assert_eq!(check(INHERIT_ONLY | OICI), Ok(()));
     }
-    for mask in [2, 4, 0x8000_0000, 0x2000_0000] {
+    for mask in [4, 0x8000_0000, 0x2000_0000] {
         let bytes = encode(USER, &[grant(OTHER, OICI, mask)], &[]);
         assert_eq!(ancestor(&bytes, USER), Ok(()));
     }

@@ -1,12 +1,11 @@
-use super::open::{DIR_ACCESS, SHARE};
+use super::open;
 use super::{Handle, last_error, state, state_error};
+use crate::status::Budget;
 use crate::{Error, name::volume_root};
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use std::os::windows::io::AsRawHandle;
+use std::ptr::null_mut;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED,
-    GetDriveTypeW, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, OPEN_EXISTING,
+    FILE_NAME_NORMALIZED, GetDriveTypeW, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
     VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
@@ -38,29 +37,13 @@ pub(super) fn final_path(handle: &Handle) -> Result<Vec<u16>, Error> {
     Err(state("final path", "invalid length"))
 }
 
-pub(super) fn root(drive: char) -> Result<Handle, Error> {
+pub(super) fn root(drive: char, budget: Budget) -> Result<Handle, Error> {
     let path = [drive as u16, b':' as u16, b'\\' as u16, 0];
     // SAFETY: path is a NUL-terminated drive root.
     if unsafe { GetDriveTypeW(path.as_ptr()) } != DRIVE_FIXED {
         return Err(state("drive", "not a local fixed drive"));
     }
-    // SAFETY: The path is terminated and both optional inputs are null.
-    let raw = unsafe {
-        CreateFileW(
-            path.as_ptr(),
-            DIR_ACCESS,
-            SHARE,
-            null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            null_mut(),
-        )
-    };
-    if raw == INVALID_HANDLE_VALUE {
-        return Err(state_error("drive", last_error()));
-    }
-    // SAFETY: CreateFileW returned a new, exclusively owned handle.
-    let handle = unsafe { Handle::from_raw_handle(raw) };
+    let handle = open::root(drive, budget)?;
     if !volume_root(&final_path(&handle)?) {
         return Err(state("drive", "not a volume root"));
     }

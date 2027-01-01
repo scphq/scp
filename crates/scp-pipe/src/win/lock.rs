@@ -1,16 +1,17 @@
 use super::discovery::{self, Discovery, file_error};
-use super::{last_error, state_error, token};
+use super::{last_error, state, state_error, token};
 use crate::discovery::Snapshot;
+use crate::path::PUBLICATION;
+use crate::status::{Budget, retry_mutation};
 use crate::{Error, FileOptions, Holder, PrivateDir, RunId, encode_publication, parse_publication};
 use std::fs::File;
 use std::io::{Seek, Write};
 use std::os::windows::io::AsRawHandle;
 use std::ptr::null_mut;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{
-    ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, STATUS_SUCCESS,
-};
+use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, STATUS_SUCCESS};
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
 };
@@ -19,11 +20,12 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileDispositionInfoEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
     MoveFileExW, SetFileInformationByHandle, UnlockFileEx,
 };
-use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
+use windows_sys::Win32::System::IO::{
+    CancelSynchronousIo, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0,
+};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 pub(super) const LOCK: &str = "broker.lock";
-pub(super) const PUBLICATION: &str = "broker.pipe";
 const TEMP: &str = "broker.pipe.tmp";
 
 #[cfg(feature = "fixtures")]
@@ -77,6 +79,13 @@ pub(super) struct Backoff(u64);
 impl Backoff {
     pub(super) fn new() -> Self {
         Self(5)
+    }
+
+    pub(super) fn wait_for(&mut self, budget: Budget, name: &str) -> Result<(), Error> {
+        match self.wait(budget.end) {
+            Err(Error::Busy) => Err(budget.expired(name)),
+            result => result,
+        }
     }
 
     pub(super) fn wait(&mut self, deadline: Instant) -> Result<(), Error> {
@@ -143,7 +152,8 @@ impl Drop for Exclusive {
 }
 
 struct Inner {
-    exclusive: Mutex<Option<Exclusive>>,
+    exclusive: Mutex<Option<Arc<Exclusive>>>,
+    active: Weak<Exclusive>,
     dir: PrivateDir,
     record: Snapshot,
     run: RunId,
@@ -167,14 +177,17 @@ impl RunLock {
         deadline: Instant,
         run: impl FnOnce() -> Result<RunId, Error>,
     ) -> Result<Acquired, Error> {
+        let budget = Budget::new(Some(deadline));
         let mut retry = Backoff::new();
+        let mut failed = None;
         loop {
             dir.check()?;
-            let file = File::from(dir.open_file(LOCK, FileOptions::OpenOrCreate)?);
+            let file = File::from(dir.open_with(LOCK, FileOptions::OpenOrCreate, budget)?);
             if try_lock(&file, LOCKFILE_EXCLUSIVE_LOCK)? {
-                return Self::start(dir, Exclusive(file), run).map(Acquired::Ours);
+                return Self::start(dir, Arc::new(Exclusive(file)), run, budget)
+                    .map(Acquired::Ours);
             }
-            if let Discovery::Live(live) = discovery::discover(dir)? {
+            if let Discovery::Live(live) = discovery::discover(dir, budget, &mut failed)? {
                 return Ok(Acquired::Held(live.verified.holder));
             }
             retry.wait(deadline)?;
@@ -183,14 +196,15 @@ impl RunLock {
 
     fn start(
         dir: &PrivateDir,
-        mut lock: Exclusive,
+        lock: Arc<Exclusive>,
         run: impl FnOnce() -> Result<RunId, Error>,
+        budget: Budget,
     ) -> Result<Self, Error> {
         #[cfg(feature = "fixtures")]
         step(Step::Locked);
         dir.check()?;
-        remove(dir, PUBLICATION, None)?;
-        remove(dir, TEMP, None)?;
+        remove(dir, &lock, PUBLICATION, None, budget)?;
+        remove(dir, &lock, TEMP, None, budget)?;
         #[cfg(feature = "fixtures")]
         step(Step::StaleRemoved);
         let run = run()?;
@@ -205,16 +219,17 @@ impl RunLock {
             return Err(Error::Identity);
         }
         let bytes = holder.encode().into_bytes();
-        write_record(&mut lock.0, &bytes).map_err(|error| file_error(LOCK, error))?;
+        write_record(&lock.0, &bytes).map_err(|error| file_error(LOCK, error))?;
         #[cfg(feature = "fixtures")]
         step(Step::RecordWritten);
         let ours = Self(Arc::new(Inner {
             record: discovery::snapshot(LOCK, &lock.0, bytes)?,
+            active: Arc::downgrade(&lock),
             exclusive: Mutex::new(Some(lock)),
             dir: dir.clone(),
             run,
         }));
-        ours.check()?;
+        ours.check_with(budget)?;
         Ok(ours)
     }
 
@@ -222,7 +237,7 @@ impl RunLock {
         &self.0.run
     }
 
-    pub(super) fn claim(&self) -> Result<Exclusive, Error> {
+    pub(super) fn claim(&self) -> Result<Arc<Exclusive>, Error> {
         self.0
             .exclusive
             .lock()
@@ -236,16 +251,21 @@ impl RunLock {
     }
 
     pub(super) fn check(&self) -> Result<(), Error> {
-        if discovery::locked(self.dir())?.as_ref() != Some(&self.0.record) {
+        self.check_with(Budget::new(None))
+    }
+
+    pub(super) fn check_with(&self, budget: Budget) -> Result<(), Error> {
+        if discovery::locked(self.dir(), budget)?.as_ref() != Some(&self.0.record) {
             return Err(Error::Identity);
         }
         Ok(())
     }
 
     pub(super) fn publish(&self) -> Result<(), Error> {
-        self.check()?;
+        let budget = Budget::new(None);
+        self.check_with(budget)?;
         let dir = self.dir();
-        let mut file = File::from(dir.create_file(TEMP)?);
+        let mut file = File::from(dir.open_with(TEMP, FileOptions::CreateNew, budget)?);
         #[cfg(feature = "fixtures")]
         step(Step::TempCreated);
         let bytes = encode_publication(self.run()).into_bytes();
@@ -256,11 +276,12 @@ impl RunLock {
         step(Step::TempWritten);
         let expected = discovery::snapshot(TEMP, &file, bytes)?;
         drop(file);
-        rename(dir, Instant::now() + Duration::from_secs(1))?;
+        let lock = self.0.active.upgrade().ok_or(Error::Identity)?;
+        rename(dir, &lock, budget)?;
         #[cfg(feature = "fixtures")]
         step(Step::Renamed);
-        self.check()?;
-        if discovery::publication(dir)? != Some(expected) {
+        self.check_with(budget)?;
+        if discovery::publication(dir, budget)? != Some(expected) {
             return Err(Error::Identity);
         }
         Ok(())
@@ -268,14 +289,21 @@ impl RunLock {
 
     pub(super) fn withdraw(&self) -> Result<(), Error> {
         self.dir().check()?;
-        remove(self.dir(), PUBLICATION, Some(self.run()))?;
+        let lock = self.0.active.upgrade().ok_or(Error::Identity)?;
+        remove(
+            self.dir(),
+            &lock,
+            PUBLICATION,
+            Some(self.run()),
+            Budget::new(None),
+        )?;
         #[cfg(feature = "fixtures")]
         step(Step::Withdrawn);
         Ok(())
     }
 }
 
-fn write_record(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
+fn write_record(mut file: &File, bytes: &[u8]) -> std::io::Result<()> {
     let len = bytes.len() as u64;
     file.rewind()?;
     #[cfg(feature = "fixtures")]
@@ -290,8 +318,61 @@ fn write_record(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-fn remove(dir: &PrivateDir, name: &str, run: Option<&RunId>) -> Result<(), Error> {
-    let file = match dir.open_file(name, FileOptions::Remove) {
+// A rename or disposition can itself wait for an oplock break. Cancellation can
+// race completion, so keep the directory and exclusive lock until the worker exits.
+fn mutate(
+    dir: &PrivateDir,
+    lock: &Arc<Exclusive>,
+    name: &'static str,
+    budget: Budget,
+    operation: impl Fn() -> i32 + Send + 'static,
+) -> Result<(), Error> {
+    let dir = dir.clone();
+    let lock = lock.clone();
+    let (send, receive) = mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .spawn(move || {
+            let mut retry = Backoff::new();
+            let result = (|| {
+                loop {
+                    dir.check()?;
+                    if Instant::now() >= budget.end {
+                        return Err(budget.expired(name));
+                    }
+                    if operation() != 0 {
+                        return Ok(());
+                    }
+                    let code = last_error();
+                    if !retry_mutation(code) {
+                        return Err(state_error(name, code));
+                    }
+                    retry.wait_for(budget, name)?;
+                }
+            })();
+            drop(operation);
+            drop(lock);
+            let _ = send.send(result);
+        })
+        .map_err(|error| file_error(name, error))?;
+    match receive.recv_timeout(budget.end.saturating_duration_since(Instant::now())) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Disconnected) => Err(state(name, "file operation failed")),
+        Err(RecvTimeoutError::Timeout) => {
+            // SAFETY: The join handle owns this dedicated thread handle throughout cancellation.
+            unsafe { CancelSynchronousIo(worker.as_raw_handle()) };
+            Err(budget.expired(name))
+        }
+    }
+}
+
+fn remove(
+    dir: &PrivateDir,
+    lock: &Arc<Exclusive>,
+    name: &'static str,
+    run: Option<&RunId>,
+    budget: Budget,
+) -> Result<(), Error> {
+    let file = match dir.open_with(name, FileOptions::Remove, budget) {
         Ok(file) => File::from(file),
         Err(Error::NotRunning) => return Ok(()),
         Err(error) => return Err(error),
@@ -304,22 +385,20 @@ fn remove(dir: &PrivateDir, name: &str, run: Option<&RunId>) -> Result<(), Error
     let disposition = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
-    // SAFETY: The judged DELETE handle stays live and the buffer matches FileDispositionInfoEx.
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfoEx,
-            (&raw const disposition).cast(),
-            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(state_error(name, last_error()));
-    }
-    Ok(())
+    mutate(dir, lock, name, budget, move || {
+        // SAFETY: The judged DELETE handle stays live and the buffer matches FileDispositionInfoEx.
+        unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfoEx,
+                (&raw const disposition).cast(),
+                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+            )
+        }
+    })
 }
 
-fn rename(dir: &PrivateDir, deadline: Instant) -> Result<(), Error> {
+fn rename(dir: &PrivateDir, lock: &Arc<Exclusive>, budget: Budget) -> Result<(), Error> {
     let base = std::str::from_utf8(dir.bytes()).map_err(|_| Error::Identity)?;
     let path = |name| {
         format!("{base}\\{name}\0")
@@ -328,16 +407,8 @@ fn rename(dir: &PrivateDir, deadline: Instant) -> Result<(), Error> {
     };
     let from = path(TEMP);
     let to = path(PUBLICATION);
-    let mut retry = Backoff::new();
-    loop {
-        dir.check()?;
+    mutate(dir, lock, PUBLICATION, budget, move || {
         // SAFETY: Both paths are NUL-terminated UTF-16 and live throughout the call.
-        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
-            return Ok(());
-        }
-        match last_error() {
-            ERROR_SHARING_VIOLATION => retry.wait(deadline)?,
-            code => return Err(state_error(PUBLICATION, code)),
-        }
-    }
+        unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) }
+    })
 }

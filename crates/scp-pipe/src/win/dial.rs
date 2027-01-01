@@ -1,7 +1,9 @@
 use super::conn::Pipe;
-use super::discovery::{self, Discovery, Live};
+use super::discovery::{self, Live};
 use super::lock::Backoff;
 use super::{Handle, security};
+use crate::discovery::while_alive;
+use crate::status::Budget;
 use crate::{Conn, Error, PrivateDir, pipe_name};
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -64,11 +66,11 @@ pub(super) fn check_server(
     crate::discovery::check_pid(expected, pid(handle)?)
 }
 
-fn attempt(dir: &PrivateDir, live: Live<'_>, deadline: Instant) -> Result<Option<Conn>, Error> {
+fn attempt(dir: &PrivateDir, live: Live<'_>, budget: Budget) -> Result<Option<Conn>, Error> {
     let holder = live.verified.holder;
     let sid = &dir.identity.sid;
     let name = pipe_name(sid, dir.bytes(), &holder.run);
-    if Instant::now() >= deadline {
+    if Instant::now() >= budget.end {
         return Err(Error::Busy);
     }
     if !live.verified.peer.alive()? {
@@ -78,14 +80,19 @@ fn attempt(dir: &PrivateDir, live: Live<'_>, deadline: Instant) -> Result<Option
         Ok(handle) => handle,
         Err(error) => match error.raw_os_error().map(|n| n as u32) {
             Some(ERROR_PIPE_BUSY | ERROR_FILE_NOT_FOUND) => return Ok(None),
-            _ => return Err(Error::Identity),
+            _ => return while_alive(Err(Error::Identity), live.verified.peer.alive()?),
         },
     };
-    check_server(&handle, sid, holder.pid, server_pid)?;
-    if !live.verified.peer.alive()? || !discovery::still_same(&live)? {
+    let peer = &live.verified.peer;
+    let checked = check_server(&handle, sid, holder.pid, server_pid);
+    if while_alive(checked, peer.alive()?)?.is_none() {
         return Ok(None);
     }
-    if Instant::now() >= deadline {
+    let same = discovery::still_same(&live, budget);
+    if while_alive(same, peer.alive()?)? != Some(true) {
+        return Ok(None);
+    }
+    if Instant::now() >= budget.end {
         return Err(Error::Busy);
     }
     let pipe = Pipe::new(handle).map_err(Error::Io)?;
@@ -93,16 +100,17 @@ fn attempt(dir: &PrivateDir, live: Live<'_>, deadline: Instant) -> Result<Option
 }
 
 pub fn dial(dir: &PrivateDir, deadline: Instant) -> Result<Conn, Error> {
+    let budget = Budget::new(Some(deadline));
     let mut retry = Backoff::new();
+    let mut failed = None;
+    let mut rediscovering = false;
     loop {
-        match discovery::discover(dir)? {
-            Discovery::Nobody => return Err(Error::NotRunning),
-            Discovery::Gap(_) => {}
-            Discovery::Live(live) => {
-                if let Some(conn) = attempt(dir, live, deadline)? {
-                    return Ok(conn);
-                }
+        let result = discovery::discover(dir, budget, &mut failed)?;
+        if let Some(live) = result.candidate(rediscovering)? {
+            if let Some(conn) = attempt(dir, live, budget)? {
+                return Ok(conn);
             }
+            rediscovering = true;
         }
         retry.wait(deadline)?;
     }

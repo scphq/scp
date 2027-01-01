@@ -1,3 +1,27 @@
+pub(crate) const PUBLICATION: &str = "broker.pipe";
+
+#[derive(Clone, Copy, Debug, Default)]
+pub enum FileOptions {
+    #[default]
+    Read,
+    ReadSharedDelete,
+    ReadWrite,
+    OpenOrCreate,
+    CreateNew,
+    Remove,
+}
+
+impl FileOptions {
+    pub(crate) fn publication_reader(self, name: &str) -> bool {
+        matches!(self, Self::Read | Self::ReadSharedDelete)
+            && name.eq_ignore_ascii_case(PUBLICATION)
+    }
+
+    pub(crate) fn share_delete(self, name: &str) -> bool {
+        matches!(self, Self::ReadSharedDelete) || self.publication_reader(name)
+    }
+}
+
 pub(crate) fn parse(input: &[u16]) -> Option<(char, Vec<String>)> {
     if input.len() > 240 {
         return None;
@@ -46,6 +70,14 @@ pub(crate) fn valid_component(part: &str) -> bool {
     )
 }
 
+pub(crate) fn file_links(standard: u32, details: u32) -> u32 {
+    if standard > 1 || details > 1 {
+        standard.max(details)
+    } else {
+        standard.min(details)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Entry {
     pub disk: bool,
@@ -57,20 +89,23 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    pub(crate) fn check(self, directory: bool) -> Result<(), &'static str> {
+    pub(crate) fn check(self, directory: bool, publication: bool) -> Result<bool, &'static str> {
         if self.reparse {
             return Err("reparse point");
         }
         if !self.disk || self.device || self.directory != directory {
             return Err("wrong object type");
         }
+        if !directory && publication && self.links <= 1 && (self.pending || self.links == 0) {
+            return Ok(false);
+        }
         if self.pending {
             return Err("pending deletion");
         }
-        if !directory && self.links != 1 {
+        if self.links == 0 || (!directory && self.links != 1) {
             return Err("expected one file link");
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -90,12 +125,11 @@ mod tests {
         };
         let dir = Entry {
             directory: true,
-            links: 0,
             ..file
         };
         for (entry, directory, result) in [
-            (file, false, Ok(())),
-            (dir, true, Ok(())),
+            (file, false, Ok(true)),
+            (dir, true, Ok(true)),
             (dir, false, Err("wrong object type")),
             (file, true, Err("wrong object type")),
             (
@@ -149,7 +183,53 @@ mod tests {
                 Err("expected one file link"),
             ),
         ] {
-            assert_eq!(entry.check(directory), result);
+            assert_eq!(entry.check(directory, false), result);
+        }
+    }
+
+    #[test]
+    fn publication_reads() {
+        use FileOptions::*;
+        for (first, second, expected) in [(0, 0, 0), (0, 1, 0), (1, 1, 1), (0, 2, 2), (1, 2, 2)] {
+            assert_eq!(file_links(first, second), expected);
+            assert_eq!(file_links(second, first), expected);
+        }
+        for (options, name, reader, shared) in [
+            (Read, PUBLICATION, true, true),
+            (ReadSharedDelete, "BROKER.PIPE", true, true),
+            (Read, "broker.lock", false, false),
+            (ReadSharedDelete, "broker.lock", false, true),
+            (ReadWrite, PUBLICATION, false, false),
+            (Remove, PUBLICATION, false, false),
+            (OpenOrCreate, PUBLICATION, false, false),
+            (CreateNew, PUBLICATION, false, false),
+        ] {
+            assert_eq!(options.publication_reader(name), reader);
+            assert_eq!(options.share_delete(name), shared);
+        }
+        for (pending, links, expected) in [
+            (false, 0, Some(false)),
+            (false, 1, Some(true)),
+            (true, 0, Some(false)),
+            (true, 1, Some(false)),
+            (false, 2, None),
+            (true, 2, None),
+        ] {
+            let file = Entry {
+                disk: true,
+                device: false,
+                reparse: false,
+                directory: false,
+                pending,
+                links,
+            };
+            assert_eq!(file.check(false, true).ok(), expected);
+            assert_eq!(file.check(false, false).is_ok(), !pending && links == 1);
+            let dir = Entry {
+                directory: true,
+                ..file
+            };
+            assert_eq!(dir.check(true, false).is_ok(), !pending && links > 0);
         }
     }
 

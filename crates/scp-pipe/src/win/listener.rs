@@ -5,6 +5,7 @@ use super::token::Peer;
 use super::{Handle, security, token};
 use crate::descriptor::Kind;
 use crate::instances::Instances;
+use crate::status::Budget;
 use crate::{Conn, Error, RunLock, pipe_name};
 use std::ffi::c_void;
 use std::io;
@@ -72,7 +73,7 @@ fn instance(lock: &RunLock, first: bool) -> Result<Arc<Pipe>, Error> {
     let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
     // SAFETY: Kind::Pipe builds a complete DWORD-aligned self-relative descriptor.
     let handle = unsafe { create(&name, flags, mode, sd.as_mut_ptr().cast()) }
-        .map_err(|e| if first { Error::InUse } else { Error::Io(e) })?;
+        .map_err(|e| crate::status::bind_error(first, e))?;
     security::pipe(&handle, sid)?;
     Pipe::new(handle).map_err(Error::Io)
 }
@@ -115,7 +116,7 @@ fn client(pipe: &Handle, lock: &RunLock) -> Result<Peer, Error> {
     token::peer(pid, &lock.dir().identity)?.ok_or(Error::Identity)
 }
 
-type Live = Instances<Pipe, Exclusive>;
+type Live = Instances<Pipe, Arc<Exclusive>>;
 
 struct State {
     live: Option<Live>,
@@ -165,7 +166,7 @@ impl Shared {
         let mut retry = Backoff::new();
         loop {
             let ready = self.checked(|live| {
-                self.lock.check()?;
+                self.lock.check_with(Budget::new(Some(deadline)))?;
                 match instance(&self.lock, false) {
                     Ok(next) => {
                         live.replace(next);

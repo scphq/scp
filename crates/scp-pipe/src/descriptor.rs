@@ -16,7 +16,7 @@ const LABEL: u8 = 17;
 const OICI: u8 = 3;
 const INHERIT_ONLY: u8 = 8;
 const INHERITED: u8 = 16;
-const NW_NR: u32 = 3;
+const NW_NR_NX: u32 = 7;
 const FULL: u32 = 0x1f01ff;
 
 const NETWORK: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 2, 0, 0, 0];
@@ -74,6 +74,9 @@ fn acl(bytes: &[u8], labels: bool) -> Check<Vec<Ace<'_>>> {
     for _ in 0..word(&bytes[4..]) {
         let header = rest.get(..8).ok_or("short ACE")?;
         let size = usize::from(word(&header[2..]));
+        if !size.is_multiple_of(4) {
+            return Err("invalid ACE size");
+        }
         let ty = header[0];
         if !matches!((labels, ty), (true, LABEL) | (false, ALLOW | DENY)) {
             return Err("unexpected ACE type");
@@ -90,9 +93,7 @@ fn acl(bytes: &[u8], labels: bool) -> Check<Vec<Ace<'_>>> {
         });
         rest = &rest[size..];
     }
-    if !rest.is_empty() {
-        return Err("trailing ACL bytes");
-    }
+    // AclSize includes unused capacity after AceCount entries.
     Ok(entries)
 }
 
@@ -166,24 +167,68 @@ fn file_rights(mask: u32) -> u32 {
     rights
 }
 
-pub(crate) fn ancestor(bytes: &[u8], user: &[u8]) -> Check {
+fn sid_text(sid: &[u8]) -> String {
+    let authority = sid[2..8].iter().fold(0u64, |n, &b| (n << 8) | u64::from(b));
+    let mut text = format!("S-1-{authority}");
+    for part in sid[8..].as_chunks::<4>().0 {
+        text.push('-');
+        text.push_str(&dword(part).to_string());
+    }
+    text
+}
+
+pub(crate) fn ancestor(bytes: &[u8], user: &[u8]) -> Result<(), String> {
     let sd = parse(bytes)?;
     let trusted = |sid: &[u8]| [user, SYSTEM, ADMINS, INSTALLER].contains(&sid);
     if !trusted(sd.owner) {
-        return Err("untrusted ancestor owner");
+        return Err("untrusted ancestor owner".into());
     }
-    // DELETE, WRITE_DAC, WRITE_OWNER, DELETE_CHILD, WRITE_ATTRIBUTES, WRITE_EA.
-    const UNSAFE_RIGHTS: u32 = 0x10000 | 0x40000 | 0x80000 | 0x40 | 0x100 | 0x10;
+    match sd.sacl.as_slice() {
+        [] => {}
+        [label] => {
+            let level = crate::identity::integrity(label.sid).map_err(|_| "invalid label SID")?;
+            if label.mask & !NW_NR_NX != 0 || label.flags & !0x1f != 0 {
+                return Err("invalid mandatory label".into());
+            }
+            if label.flags & INHERIT_ONLY == 0 && level < 0x2000 {
+                return Err("state directory cannot live under a low-integrity folder".into());
+            }
+        }
+        _ => return Err("multiple mandatory labels".into()),
+    }
+    const REFUSED: [(u32, &str); 7] = [
+        (2, "FILE_ADD_FILE"),
+        (0x10, "FILE_WRITE_EA"),
+        (0x40, "FILE_DELETE_CHILD"),
+        (0x100, "FILE_WRITE_ATTRIBUTES"),
+        (0x10000, "DELETE"),
+        (0x40000, "WRITE_DAC"),
+        (0x80000, "WRITE_OWNER"),
+    ];
     for ace in sd.dacl {
-        if ace.ty == ALLOW
-            && ace.flags & INHERIT_ONLY == 0
-            && !trusted(ace.sid)
-            && file_rights(ace.mask) & UNSAFE_RIGHTS != 0
-        {
-            return Err("untrusted ancestor access");
+        if ace.ty != ALLOW || ace.flags & INHERIT_ONLY != 0 || trusted(ace.sid) {
+            continue;
+        }
+        let rights = file_rights(ace.mask);
+        for (bit, name) in REFUSED {
+            if rights & bit != 0 {
+                return Err(format!("{} has {name}", sid_text(ace.sid)));
+            }
         }
     }
     Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    Invalid(&'static str),
+    Label(String),
+}
+
+impl From<&'static str> for Refusal {
+    fn from(reason: &'static str) -> Self {
+        Self::Invalid(reason)
+    }
 }
 
 impl Kind {
@@ -195,51 +240,57 @@ impl Kind {
         flags == self.flags() || (self == Self::File && flags == INHERITED)
     }
 
-    pub(crate) fn judge(self, bytes: &[u8], user: &[u8]) -> Check {
+    pub(crate) fn judge(self, bytes: &[u8], user: &[u8]) -> Result<(), Refusal> {
         let sd = parse(bytes)?;
         if sd.owner != user {
-            return Err("wrong owner");
+            return Err("wrong owner".into());
         }
         if self != Self::File && sd.control & DACL_PROTECTED == 0 {
-            return Err("unprotected DACL");
+            return Err("unprotected DACL".into());
         }
         let Some((deny, allows)) = sd.dacl.split_first() else {
-            return Err("missing network deny");
+            return Err("missing network deny".into());
         };
         if deny.ty != DENY || deny.sid != NETWORK {
-            return Err("network deny must be first");
+            return Err("network deny must be first".into());
         }
         if !self.accepts(deny.flags) || file_rights(deny.mask) != FULL {
-            return Err("incomplete network deny");
+            return Err("incomplete network deny".into());
         }
         if self == Self::Pipe && allows.len() != 1 {
-            return Err("unexpected pipe ACE count");
+            return Err("unexpected pipe ACE count".into());
         }
         let mut granted = false;
         for ace in allows {
             if ace.ty != ALLOW || ace.flags & !0x1f != 0 {
-                return Err("unexpected allow entry");
+                return Err("unexpected allow entry".into());
             }
             if ace.sid == user {
                 if !self.accepts(ace.flags) {
-                    return Err("unexpected allow entry");
+                    return Err("unexpected allow entry".into());
                 }
                 if granted || file_rights(ace.mask) != FULL {
-                    return Err("invalid owner grant");
+                    return Err("invalid owner grant".into());
                 }
                 granted = true;
             } else if self == Self::Pipe || (ace.sid != SYSTEM && ace.sid != ADMINS) {
-                return Err("untrusted grant");
+                return Err("untrusted grant".into());
             }
         }
         if !granted {
-            return Err("missing owner grant");
+            return Err("missing owner grant".into());
         }
         let [label] = sd.sacl.as_slice() else {
-            return Err("expected one mandatory label");
+            let count = sd.sacl.len();
+            return Err(Refusal::Label(format!("found {count} mandatory labels")));
         };
-        if label.sid != MEDIUM || label.mask != NW_NR || !self.accepts(label.flags) {
-            return Err("wrong mandatory label");
+        if label.sid != MEDIUM || label.mask != NW_NR_NX || !self.accepts(label.flags) {
+            return Err(Refusal::Label(format!(
+                "wrong mandatory label {} mask {:#x} flags {:#x}",
+                sid_text(label.sid),
+                label.mask,
+                label.flags
+            )));
         }
         Ok(())
     }
@@ -263,7 +314,7 @@ impl Kind {
         let label = Ace {
             ty: LABEL,
             flags,
-            mask: NW_NR,
+            mask: NW_NR_NX,
             sid: MEDIUM,
         };
         let bytes = encode(user, &[deny, allow], &[label]);

@@ -15,6 +15,8 @@ mod name;
 #[cfg(any(windows, test))]
 mod path;
 mod record;
+#[cfg(any(windows, test))]
+mod status;
 #[cfg(windows)]
 mod win;
 

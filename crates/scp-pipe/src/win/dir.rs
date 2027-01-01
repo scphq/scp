@@ -1,5 +1,6 @@
 use super::open::{self, Mode};
 use super::{Handle, state, token, volume};
+use crate::status::Budget;
 use crate::{Error, descriptor::Kind, directory_bytes, identity::Identity, path};
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -19,18 +20,10 @@ pub struct PrivateFile {
     pub(super) handle: Handle,
     name: String,
     sid: Vec<u8>,
+    publication: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub enum FileOptions {
-    #[default]
-    Read,
-    ReadSharedDelete,
-    ReadWrite,
-    OpenOrCreate,
-    CreateNew,
-    Remove,
-}
+pub use crate::path::FileOptions;
 
 pub fn state_dir(over: Option<&OsStr>) -> Result<PrivateDir, Error> {
     directory(over, true)
@@ -73,16 +66,23 @@ fn directory(over: Option<&OsStr>, create: bool) -> Result<PrivateDir, Error> {
     let invalid = || state("directory", "invalid path");
     let (drive, parts) = path::parse(&path).ok_or_else(invalid)?;
     let (leaf, parents) = parts.split_last().ok_or_else(invalid)?;
-    let root = volume::root(drive)?;
-    open::check(&root, "drive", None, &identity.sid)?;
+    let budget = Budget::new(None);
+    let root = volume::root(drive, budget)?;
+    open::check(&root, &format!(r"{drive}:\"), None, &identity.sid, false)?;
     let mut ancestors = Vec::new();
     for name in parents {
         let parent = ancestors.last().unwrap_or(&root);
-        let next = open::relative(parent, name, Mode::Ancestor, &identity.sid)?;
+        let next = open::relative(parent, name, Mode::Ancestor, &identity.sid, budget)?;
         ancestors.push(next);
     }
     let parent = ancestors.last().unwrap_or(&root);
-    let handle = open::relative(parent, leaf, Mode::Directory { create }, &identity.sid)?;
+    let handle = open::relative(
+        parent,
+        leaf,
+        Mode::Directory { create },
+        &identity.sid,
+        budget,
+    )?;
     Ok(PrivateDir {
         bytes: verified_bytes(&handle)?,
         handle: Arc::new(handle),
@@ -101,6 +101,7 @@ impl PrivateDir {
             "directory",
             Some(Kind::Directory),
             &self.identity.sid,
+            false,
         )?;
         if verified_bytes(&self.handle)? != self.bytes {
             return Err(state("directory", "final path changed"));
@@ -109,11 +110,27 @@ impl PrivateDir {
     }
 
     pub fn open_file(&self, name: &str, options: FileOptions) -> Result<PrivateFile, Error> {
-        let handle = open::relative(&self.handle, name, Mode::File(options), &self.identity.sid)?;
+        self.open_with(name, options, Budget::new(None))
+    }
+
+    pub(super) fn open_with(
+        &self,
+        name: &str,
+        options: FileOptions,
+        budget: Budget,
+    ) -> Result<PrivateFile, Error> {
+        let handle = open::relative(
+            &self.handle,
+            name,
+            Mode::File(options),
+            &self.identity.sid,
+            budget,
+        )?;
         Ok(PrivateFile {
             handle,
             name: name.to_owned(),
             sid: self.identity.sid.clone(),
+            publication: options.publication_reader(name),
         })
     }
 
@@ -128,7 +145,13 @@ impl PrivateDir {
 
 impl PrivateFile {
     pub fn check(&self) -> Result<(), Error> {
-        open::check(&self.handle, &self.name, Some(Kind::File), &self.sid)
+        open::check(
+            &self.handle,
+            &self.name,
+            Some(Kind::File),
+            &self.sid,
+            self.publication,
+        )
     }
 }
 

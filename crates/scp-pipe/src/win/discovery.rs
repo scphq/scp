@@ -1,8 +1,10 @@
-use super::lock::{LOCK, PUBLICATION, probe};
+use super::lock::{LOCK, probe};
 use super::token::{self, Peer};
 use super::{last_error, state, state_error};
 pub(super) use crate::discovery::Discovery;
-use crate::discovery::{Snapshot, Verified, decide, read_record};
+use crate::discovery::{Failure, Snapshot, Verified, decide, read_record};
+use crate::path::PUBLICATION;
+use crate::status::Budget;
 use crate::{Error, FileOptions, PrivateDir};
 use std::fs::File;
 use std::io;
@@ -49,8 +51,8 @@ pub(super) fn read(name: &str, file: &File) -> Result<Vec<u8>, Error> {
     read_record(file, limit).map_err(|error| file_error(name, error))
 }
 
-fn inspect(dir: &PrivateDir, name: &str, options: FileOptions) -> Result<Option<Snapshot>, Error> {
-    let file = match dir.open_file(name, options) {
+fn inspect(dir: &PrivateDir, name: &str, budget: Budget) -> Result<Option<Snapshot>, Error> {
+    let file = match dir.open_with(name, FileOptions::Read, budget) {
         Ok(file) => File::from(file),
         Err(Error::NotRunning) => return Ok(None),
         Err(error) => return Err(error),
@@ -61,18 +63,24 @@ fn inspect(dir: &PrivateDir, name: &str, options: FileOptions) -> Result<Option<
     snapshot(name, &file, read(name, &file)?).map(Some)
 }
 
-pub(super) fn locked(dir: &PrivateDir) -> Result<Option<Snapshot>, Error> {
+pub(super) fn locked(dir: &PrivateDir, budget: Budget) -> Result<Option<Snapshot>, Error> {
     dir.check()?;
-    inspect(dir, LOCK, FileOptions::Read)
+    inspect(dir, LOCK, budget)
 }
 
-pub(super) fn publication(dir: &PrivateDir) -> Result<Option<Snapshot>, Error> {
-    inspect(dir, PUBLICATION, FileOptions::ReadSharedDelete)
+pub(super) fn publication(dir: &PrivateDir, budget: Budget) -> Result<Option<Snapshot>, Error> {
+    inspect(dir, PUBLICATION, budget)
 }
 
-pub(super) fn discover(dir: &PrivateDir) -> Result<Discovery<Live<'_>>, Error> {
-    let result = decide(locked(dir)?, publication(dir)?, |pid| {
-        Ok(token::peer(pid, &dir.identity)?.map(|peer| (peer.created, peer)))
+pub(super) fn discover<'a>(
+    dir: &'a PrivateDir,
+    budget: Budget,
+    failed: &mut Option<Failure>,
+) -> Result<Discovery<Live<'a>>, Error> {
+    let lock = locked(dir, budget)?;
+    let publication = publication(dir, budget)?;
+    let result = decide(failed, lock, publication, |holder| {
+        token::lookup(holder.pid, &dir.identity, Some(holder.created))
     })?;
     Ok(match result {
         Discovery::Nobody => Discovery::Nobody,
@@ -81,19 +89,13 @@ pub(super) fn discover(dir: &PrivateDir) -> Result<Discovery<Live<'_>>, Error> {
     })
 }
 
-pub(super) fn still_same(live: &Live<'_>) -> Result<bool, Error> {
+pub(super) fn still_same(live: &Live<'_>, budget: Budget) -> Result<bool, Error> {
     let old = &live.verified;
-    let lock = locked(live.dir)?;
-    let publication = publication(live.dir)?;
-    if !old.peer.alive()? || !old.unchanged(lock, publication)? {
+    let lock = locked(live.dir, budget)?;
+    let publication = publication(live.dir, budget)?;
+    if !old.unchanged(lock, publication) {
         return Ok(false);
     }
-    let peer = token::peer(old.holder.pid, &live.dir.identity)?;
-    let Some(peer) = peer else {
-        return Ok(false);
-    };
-    if peer.created != old.holder.created {
-        return Err(Error::Identity);
-    }
-    old.peer.alive()
+    let peer = token::lookup(old.holder.pid, &live.dir.identity, Some(old.holder.created))?;
+    Ok(peer.is_some())
 }

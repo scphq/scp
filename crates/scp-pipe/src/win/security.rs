@@ -1,5 +1,6 @@
 use super::{Handle, state, state_error};
-use crate::{Error, descriptor};
+use crate::Error;
+use crate::descriptor::{self, Refusal};
 use std::os::windows::io::AsRawHandle;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{ERROR_INVALID_SECURITY_DESCR, ERROR_SUCCESS, LocalFree};
@@ -50,15 +51,20 @@ pub(super) fn check(
 ) -> Result<(), Error> {
     let bytes = read(handle, SE_FILE_OBJECT).map_err(|code| state_error(name, code))?;
     match kind {
-        Some(kind) => kind.judge(&bytes, user),
-        None => descriptor::ancestor(&bytes, user),
+        Some(kind) => kind.judge(&bytes, user).map_err(|reason| match reason {
+            Refusal::Invalid(detail) => state(name, detail),
+            Refusal::Label(detail) => state(name, &detail),
+        }),
+        None => descriptor::ancestor(&bytes, user).map_err(|reason| state(name, &reason)),
     }
-    .map_err(|reason| state(name, reason))
 }
 
 pub fn pipe(handle: &Handle, user: &[u8]) -> Result<(), Error> {
     let bytes = read(handle, SE_KERNEL_OBJECT).map_err(|_| Error::Identity)?;
     descriptor::Kind::Pipe
         .judge(&bytes, user)
-        .map_err(|_| Error::Identity)
+        .map_err(|reason| match reason {
+            Refusal::Invalid(_) => Error::Identity,
+            Refusal::Label(detail) => state("pipe", &detail),
+        })
 }

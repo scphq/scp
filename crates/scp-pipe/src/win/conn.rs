@@ -6,7 +6,6 @@ use crate::Error;
 use std::io;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
-use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED};
 
 struct Open {
     handle: Handle,
@@ -90,21 +89,7 @@ impl Conn {
     }
 
     pub fn read(&self, buf: &mut [u8], deadline: Option<Instant>) -> Result<usize, Error> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        match self.pipe.run(Operation::Read(buf), deadline) {
-            Err(Error::Io(e))
-                if matches!(
-                    e.raw_os_error().map(|n| n as u32),
-                    Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA)
-                ) =>
-            {
-                Ok(0)
-            }
-            Ok(n) if n > buf.len() => Err(Error::Io(io::ErrorKind::InvalidData.into())),
-            result => result,
-        }
+        crate::status::read(buf.len(), || self.pipe.run(Operation::Read(buf), deadline))
     }
 
     /// A failed write closes the stream. The peer may have received a prefix. Never replay it.

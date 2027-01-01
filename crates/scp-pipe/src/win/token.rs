@@ -1,5 +1,6 @@
 use super::{Handle, last_error, state, state_error};
 use crate::Error;
+use crate::discovery::{validate_peer, while_alive};
 use crate::identity::{Identity, integrity};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -147,18 +148,30 @@ pub struct Peer {
     pub created: u64,
 }
 
+fn alive(process: &Handle) -> Result<bool, Error> {
+    // SAFETY: The process handle remains open throughout the wait.
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } {
+        WAIT_TIMEOUT => Ok(true),
+        WAIT_OBJECT_0 => Ok(false),
+        _ => Err(failure(last_error())),
+    }
+}
+
 impl Peer {
     pub fn alive(&self) -> Result<bool, Error> {
-        // SAFETY: The process handle remains open throughout the wait.
-        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
-            WAIT_TIMEOUT => Ok(true),
-            WAIT_OBJECT_0 => Ok(false),
-            _ => Err(failure(last_error())),
-        }
+        alive(&self.process)
     }
 }
 
 pub fn peer(pid: u32, own: &Identity) -> Result<Option<Peer>, Error> {
+    lookup(pid, own, None)
+}
+
+pub(super) fn lookup(
+    pid: u32,
+    own: &Identity,
+    expected: Option<u64>,
+) -> Result<Option<Peer>, Error> {
     if pid == 0 {
         return Err(Error::Identity);
     }
@@ -173,21 +186,19 @@ pub fn peer(pid: u32, own: &Identity) -> Result<Option<Peer>, Error> {
     }
     // SAFETY: A non-null OpenProcess result is exclusively owned.
     let process = unsafe { Handle::from_raw_handle(raw) };
+    let time = creation_time(process.as_raw_handle());
+    let Some(created) = while_alive(time, alive(&process)?)? else {
+        return Ok(None);
+    };
     let peer = Peer {
         pid,
-        created: creation_time(process.as_raw_handle())?,
+        created,
         process,
     };
-    if !peer.alive()? {
-        return Ok(None);
-    }
-    let checked = open(peer.process.as_raw_handle()).and_then(|token| identity(&token, Some(own)));
-    if matches!(checked, Err(Error::PossiblyMixed)) {
-        return Err(Error::PossiblyMixed);
-    }
-    if !peer.alive()? {
-        return Ok(None);
-    }
-    checked?;
-    Ok(Some(peer))
+    validate_peer(expected, peer.created, || {
+        let checked =
+            open(peer.process.as_raw_handle()).and_then(|token| identity(&token, Some(own)));
+        let alive = peer.alive()?;
+        while_alive(checked.map(|_| peer), alive)
+    })
 }
