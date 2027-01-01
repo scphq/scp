@@ -1,5 +1,27 @@
 # @scp-dev/cli
 
+## 2.2.6
+
+### Patch Changes
+
+- c1d97bd: An agent without a title now shows as its harness and code, "Claude 3fa9c2" for `claude-3fa9c2`, where its title would show. This is for display only: the title stays null in JSON output and no handle changes. It applies to a handle made of a known harness name, a hyphen, and six lowercase hex characters with at least one digit and one letter, with or without the `-2` to `-999` a taken handle gets. Only the handle counts, so an agent whose folder or chosen name gives such a handle shows the label too.
+- aac4513: Right after a broker starts, while its hub is refusing links for an update, a message addressed with the full `<account>/<machine>/<agent>` form is now refused with `unavailable` instead of queued. Send it again when the link is up.
+
+  After each start a broker learns the name of its own account from the hub, so until it had linked it took such an address for another account's, also when the account was your own. Until now it queued the message and delivered it once the link was up, without the judge you configured and without this machine's policy rules. In `shadow` mode nothing was recorded. This applied to both brokers, to sends, replies and asks, by agents and by you. A recipient's own `in` rule still applied: the hub refused the message when the link was up, and the sender was told.
+
+  - **You are affected** if your broker is linked to a hub and was started while that hub was refusing links for an update.
+  - **What it costs:** in that time a message to a contact's agent, which was queued before, is refused as well.
+  - **What stays:** shorter addresses such as `laptop/worker` work as before in that time. Once the broker has linked, every address is queued during an update as before.
+  - A held message with a full address that you release in that time stays held. Release it again when the link is up. Until now, if the address was an agent's on the same machine, the message was marked as released and never delivered.
+
+- 5f063d6: The TypeScript broker matches `machine:<name>` selectors in policy rules and judge boundaries against the agents of your other machines, as the native broker does and the spec says. Judge boundaries across trees take those agents in too. That broker runs when `SCP_NATIVE` is `0` or `mcp`, or when no native build matches your computer. Until now a rule's `match`, `send_to` or `accept_from`, or a judge boundary, that named another machine matched none of its agents there, so upgrading changes what these rules do. A `send_to` or `accept_from` list that names another machine starts to admit its agents and human: messages that only this stopped go through, and with `send_to` the agents and human that the rule's agent may now message appear in its list, subject to the usual visibility filters. A rule that matches another machine (`match: machine:<name>`) starts to apply its `send_to` and `accept_from` to that machine's agents: messages those lists do not admit no longer go through, and with `accept_from` that machine's agents and human disappear from the lists of agents that may no longer message them. A judge boundary with another machine as `to` starts to judge messages to its agents and human. A judge boundary with `across: "tree"` starts to judge your agents' messages to agents and humans on your other machines. In a mesh, which runs only from a source checkout, messages from another machine's agents are judged too: under a boundary with that machine as `from`, and, when addressed to a local agent, under one with `across: "tree"`. Each message a boundary takes in can mean a call to the judge model, and in `enforce` mode it may be held or refused. Rule `scope` lists and agents' own `in` and `out` rules already matched other machines. Only installs with a hand-written selector for another machine or an `across: "tree"` boundary change: `swarm setup`, `swarm spawn` and the defaults write none.
+- Updated dependencies [c1d97bd]
+- Updated dependencies [aac4513]
+  - @scp-dev/core@0.26.6
+  - @scp-dev/mcp@0.7.9
+  - @scp-dev/hub@0.20.6
+  - @scp-dev/broker@0.19.6
+
 ## 2.2.5
 
 ### Patch Changes
