@@ -1,3 +1,4 @@
+use crate::child::{Child, Group};
 use crate::common::{Log, Result, outcome, owned, signal, wait, wide};
 use crate::{cases, token};
 use scp_pipe::fixtures;
@@ -48,6 +49,7 @@ pub fn success<T, E: std::fmt::Debug + std::fmt::Display>(
 }
 
 pub struct Job {
+    pub retained: Mutex<Vec<OwnedHandle>>,
     pub args: BTreeMap<String, String>,
     pub root: PathBuf,
     pub role: String,
@@ -106,6 +108,10 @@ impl Job {
     }
 }
 
+pub fn end() -> std::io::Result<()> {
+    log().end()
+}
+
 pub fn run() -> Result {
     let path = PathBuf::from(std::env::args_os().nth(1).ok_or("missing job")?);
     let args: BTreeMap<String, String> = fs::read_to_string(&path)?
@@ -137,11 +143,17 @@ pub fn run() -> Result {
     if let Err(error) = &result {
         log().line("error", format!("{error:?} ({error})"))?;
     }
-    log().end()?;
-    let job = result?;
+    end()?;
+    let (job, low) = result?;
+    if job.args["child"] == "true" && job.role != "low" {
+        return Ok(());
+    }
     job.send(&format!("done-{}", job.role))?;
     let stop = job.event("stop")?;
     wait(&[stop.as_raw_handle()], until)?;
+    if let Some((_group, child)) = low {
+        child.join(0)?;
+    }
     Ok(())
 }
 
@@ -150,8 +162,9 @@ fn execute(
     role: String,
     args: BTreeMap<String, String>,
     until: Instant,
-) -> Result<Job> {
+) -> Result<(Job, Option<(Group, Child)>)> {
     let job = Job {
+        retained: Mutex::default(),
         root,
         role,
         args,
@@ -162,6 +175,17 @@ fn execute(
     assert!(fixtures::set_refusal_hook(refusal));
     job.send(&format!("ready-{}", job.role))?;
     job.wait("start")?;
+    let low = if job.role == "c" && matches!(job.args["case"].as_str(), "10" | "25" | "27" | "28") {
+        let group = Group::new()?;
+        let child = success("spawn", group.spawn(&job, "low"))?;
+        child.ready(&job)?;
+        Some((group, child))
+    } else {
+        None
+    };
     cases::run(&job)?;
-    Ok(job)
+    if let Some((_, child)) = &low {
+        child.wait(&job, "done-low")?;
+    }
+    Ok((job, low))
 }

@@ -72,6 +72,14 @@ pub(super) fn publication(dir: &PrivateDir, budget: Budget) -> Result<Option<Sna
     inspect(dir, PUBLICATION, budget)
 }
 
+#[cfg(feature = "fixtures")]
+static LOOKUP: std::sync::OnceLock<fn(u32)> = std::sync::OnceLock::new();
+
+#[cfg(feature = "fixtures")]
+pub fn set_lookup_hook(hook: fn(u32)) -> bool {
+    LOOKUP.set(hook).is_ok()
+}
+
 pub(super) fn discover<'a>(
     dir: &'a PrivateDir,
     budget: Budget,
@@ -83,6 +91,10 @@ pub(super) fn discover<'a>(
         None => None,
     };
     let result = decide(failed, lock, publication, |holder| {
+        #[cfg(feature = "fixtures")]
+        if let Some(hook) = LOOKUP.get() {
+            hook(holder.pid);
+        }
         token::lookup(holder.pid, &dir.identity, Some(holder.created))
     })?;
     Ok(match result {

@@ -3,6 +3,8 @@ mod access;
 #[cfg(windows)]
 mod cases;
 #[cfg(windows)]
+mod child;
+#[cfg(windows)]
 mod common;
 #[cfg(windows)]
 mod frame;

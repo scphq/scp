@@ -11,6 +11,8 @@ use windows_sys::Win32::Security::Authorization::{
 /// Use the same anonymous, overlapped open as dial with a chosen access mask.
 pub use super::dial::open_client;
 pub use super::dial::{DialStep, set_dial_hook};
+/// Observe each process lookup during discovery.
+pub use super::discovery::set_lookup_hook;
 /// Observe publication and crash boundaries.
 pub use super::lock::{Step, set_step_hook};
 /// Check a pipe handle against a supplied user SID.

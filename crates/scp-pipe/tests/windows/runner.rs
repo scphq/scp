@@ -159,11 +159,8 @@ impl Round<'_> {
         Ok(())
     }
 
-    fn launch(&mut self, role: &'static str, account: &str) -> Result {
+    fn prepare(&self, role: &str, account: &str, child: bool) -> Result {
         let suite = self.suite;
-        if Instant::now() >= suite.end {
-            return Err("suite timeout".into());
-        }
         let output = self.path.join(role);
         suite.output(&output, account)?;
         let job = self.path.join(format!("{role}.job"));
@@ -172,7 +169,8 @@ impl Round<'_> {
         fs::write(
             &job,
             format!(
-                "role={role}\ncase={id}\nseconds={seconds}\nevents={}\nleaf={}-{id}\na={}\nb={}\nadmin={}\ncreated={}\n",
+                "role={role}\nchild={child}\ncase={id}\nrun={}\nseconds={seconds}\nevents={}\nleaf={}-{id}\na={}\nb={}\nadmin={}\ncreated={}\n",
+                suite.tag.strip_prefix("scp-pipe-").ok_or("invalid tag")?,
                 self.prefix,
                 suite.tag,
                 suite.a,
@@ -181,17 +179,57 @@ impl Round<'_> {
                 suite.admin.created
             ),
         )?;
+        Ok(())
+    }
+
+    fn service(&self) -> Command {
+        let mut command = Command::new("powershell.exe");
+        command
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("service.ps1"),
+            ])
+            .env("SCP_PIPE_TASK", &self.suite.tag)
+            .env("SCP_PIPE_IMAGE", &self.suite.exe)
+            .env("SCP_PIPE_JOB", self.path.join("s.job"))
+            .env("SCP_PIPE_REMOVE", "no");
+        command
+    }
+
+    fn launch(&mut self, role: &'static str, account: &str) -> Result {
+        let suite = self.suite;
+        if Instant::now() >= suite.end {
+            return Err("suite timeout".into());
+        }
+        let id = self.case.id;
+        let seconds = self.case.seconds;
+        let output = self.path.join(role);
+        self.prepare(role, account, false)?;
         let until = (Instant::now() + Duration::from_secs(seconds + 15)).min(suite.end);
-        let child = Command::new("pwsh")
-            .args(["-NoProfile", "-NonInteractive", "-File"])
-            .arg(&suite.launcher)
-            .args(["run", account])
-            .arg(&suite.exe)
-            .arg(job)
+        let mut command = if account == "service" {
+            self.service()
+        } else {
+            let mut command = Command::new("pwsh");
+            command
+                .args(["-NoProfile", "-NonInteractive", "-File"])
+                .arg(&suite.launcher)
+                .args(["run", account])
+                .arg(&suite.exe)
+                .arg(self.path.join(format!("{role}.job")));
+            command
+        };
+        let errors = if account == "service" {
+            Stdio::from(fs::File::create_new(self.path.join("service-errors"))?)
+        } else {
+            Stdio::null()
+        };
+        let child = command
             .current_dir(&suite.root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(errors)
             .spawn()?;
         self.launches.push(Launch {
             child,
@@ -248,6 +286,9 @@ impl Round<'_> {
     }
 
     fn execute(&mut self) -> Result {
+        for (role, account, _) in self.case.children() {
+            self.prepare(&role, account, true)?;
+        }
         for &(role, account, _) in self.case.roles {
             if account != "admin" {
                 self.launch(role, account)?;
@@ -288,6 +329,36 @@ impl Round<'_> {
                 clean = false;
             }
         }
+        for (role, _, _) in self.case.children() {
+            if let Ok(text) = fs::read_to_string(self.path.join(&role).join("identity"))
+                && let Ok((pid, created)) = report::process(&text)
+                && let Ok(handle) = process::helper(pid, created, &self.suite.exe)
+                && let Err(error) = process::ensure_stopped(&handle)
+            {
+                eprintln!("{role}: {error}");
+                clean = false;
+            }
+        }
+        if self.case.id == 11 && !clean {
+            let cleanup = self
+                .service()
+                .env("SCP_PIPE_REMOVE", "yes")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if let Ok(mut child) = cleanup {
+                let until = (Instant::now() + Duration::from_secs(10)).min(self.suite.end);
+                if wait(&[child.as_raw_handle()], until).is_err() {
+                    let _ = child.kill();
+                }
+                if !matches!(child.try_wait(), Ok(Some(status)) if status.success()) {
+                    eprintln!("scheduled task cleanup failed");
+                }
+            } else {
+                eprintln!("scheduled task cleanup failed to start");
+            }
+        }
         clean
     }
 }
@@ -296,8 +367,8 @@ fn collect(round: &Round<'_>, mut pass: bool, checks: &mut usize) -> bool {
     let mut log = String::new();
     let case = round.case;
     let path = &round.path;
-    for &(role, account, names) in case.roles {
-        let output = path.join(role);
+    for (role, account, names) in case.reports() {
+        let output = path.join(&role);
         let text = fs::read_to_string(output.join("result"));
         let identity = fs::read_to_string(output.join("identity")).unwrap_or_default();
         if account != "admin"
@@ -310,7 +381,7 @@ fn collect(round: &Round<'_>, mut pass: bool, checks: &mut usize) -> bool {
             "{role}\n{identity}{}\n",
             text.as_deref().unwrap_or("<missing>")
         ));
-        match report::judge(text.as_deref().ok(), names) {
+        match report::judge(text.as_deref().ok(), &names) {
             Ok(n) => *checks += n,
             Err(error) => {
                 eprintln!("case {} {role}: {error}", case.id);
@@ -318,7 +389,7 @@ fn collect(round: &Round<'_>, mut pass: bool, checks: &mut usize) -> bool {
             }
         }
     }
-    if !pass || matches!(case.id, 1 | 4 | 22 | 23) {
+    if !pass || matches!(case.id, 1 | 4 | 11 | 12 | 20 | 22 | 23 | 25 | 27 | 28) {
         print!("{log}");
     }
     println!("case {} {}", case.id, if pass { "ok" } else { "FAILED" });

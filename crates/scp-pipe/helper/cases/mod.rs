@@ -1,6 +1,13 @@
 mod descriptors;
 mod folders;
+mod integrity;
 mod lifecycle;
+mod oplock;
+mod ownership;
+mod records;
+mod remote;
+mod restart;
+mod starters;
 
 use crate::common::{Result, outcome};
 use crate::frame::{Job, check, fact, success};
@@ -30,11 +37,26 @@ pub fn run(job: &Job) -> Result {
         7 => descriptors::wrong(job),
         8 => descriptors::changed(job),
         9 => folders::wrong(job),
+        10 => integrity::access(job),
+        11 => remote::sqos(job),
+        12 => remote::network(job),
+        13 => ownership::preclaim(job),
+        14 => ownership::owner(job),
+        15 => ownership::pid(job),
         16 => lifecycle::loss(job),
         17 => lifecycle::starts(job),
+        18 => starters::race(job),
+        19 => starters::crashes(job),
+        20 => records::stale(job),
+        21 => ownership::substitute(job),
         22 => folders::default_dir(job),
         23 => folders::low(job),
         24 => folders::grant(job),
+        25 => integrity::rights(job),
+        27 => integrity::slot(job),
+        28 => integrity::sharing(job),
+        29 => oplock::run(job),
+        30 => restart::run(job),
         _ => Err("unknown case".into()),
     }
 }
@@ -311,4 +333,25 @@ fn denied(job: &Job) -> Result {
         }
     }
     Ok(())
+}
+
+fn busy<T>(
+    key: &str,
+    duration: Duration,
+    call: impl FnOnce(Instant) -> std::result::Result<T, Error>,
+) {
+    let start = Instant::now();
+    let result = call(start + duration);
+    let elapsed = start.elapsed();
+    let timed = elapsed >= duration && elapsed <= duration + Duration::from_secs(2);
+    check(
+        key,
+        matches!(result, Err(Error::Busy)) && timed,
+        format!("Busy at {duration:?} to +2s"),
+        format!("{} elapsed={elapsed:?}", outcome(&result)),
+    );
+}
+
+fn private(job: &Job) -> String {
+    format!("D:P(D;;FA;;;NU)(A;;FA;;;{})S:(ML;;NWNRNX;;;ME)", job.me.sid)
 }

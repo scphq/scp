@@ -36,6 +36,10 @@ fn event() -> io::Result<OwnedHandle> {
 
 pub fn byte(name: &str) -> io::Result<()> {
     let client = open_client(name, GENERIC_WRITE)?;
+    write_byte(&client)
+}
+
+pub fn write_byte(client: &OwnedHandle) -> io::Result<()> {
     let handle = client.as_raw_handle();
     let done = event()?;
     let mut op = OVERLAPPED {
@@ -141,4 +145,33 @@ pub fn count(job: &Job, pipe: &OwnedHandle, ready: &str, finished: &str) -> Resu
             Ok(()) => total += bytes as usize,
         }
     }
+}
+
+pub fn read_byte(job: &Job, pipe: &OwnedHandle, ready: &str) -> Result {
+    let stop = job.event("stop")?;
+    let finished = job.event(&format!("sent-{ready}"))?;
+    if !connect(pipe, &job.event(ready)?, &finished, &stop)? {
+        return Err("client left before connect".into());
+    }
+    let handle = pipe.as_raw_handle();
+    let done = event()?;
+    let mut op = OVERLAPPED {
+        hEvent: done.as_raw_handle(),
+        ..Default::default()
+    };
+    let op = &raw mut op;
+    let mut byte = 0;
+    let mut bytes = 0;
+    // SAFETY: The byte and event stay live until the overlapped read completes.
+    unsafe {
+        if ReadFile(handle, &mut byte, 1, null_mut(), op) == 0 && GetLastError() != ERROR_IO_PENDING
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        ok(GetOverlappedResult(handle, op, &mut bytes, 1))?;
+    }
+    if bytes != 1 || byte != b'x' {
+        return Err("invalid control byte".into());
+    }
+    job.wait(&format!("sent-{ready}"))
 }
