@@ -70,14 +70,20 @@ impl<T> Verified<T> {
             (same, alive) => same.and(alive),
         };
         let current = present();
-        if matches!(current, Ok(false)) || matches!(lookup, Ok(None)) {
+        if matches!(lookup, Ok(None)) {
             return Ok(false);
         }
-        if current.is_err() && matches!(present(), Ok(false)) {
-            return Ok(false);
-        }
+        let stable = match current {
+            Ok(false) => return Ok(false),
+            Ok(true) => true,
+            Err(error) => match present() {
+                Ok(false) => return Ok(false),
+                // A recovered recheck requires fresh discovery before using a pipe.
+                Ok(true) => false,
+                Err(_) => return checked.and(Err(error)),
+            },
+        };
         checked?;
-        current?;
         if let Err(error) = lookup {
             *failed = Some(Failure {
                 lock: self.lock.clone(),
@@ -86,7 +92,7 @@ impl<T> Verified<T> {
             });
             return Ok(false);
         }
-        Ok(true)
+        Ok(stable)
     }
 }
 
@@ -251,12 +257,23 @@ mod tests {
                 }
             }
         }
-        for (same, alive) in [(true, true), (true, false), (false, true)] {
-            let mut first = Some((Err(Error::Identity), Ok(true)));
-            let recheck = || first.take().unwrap_or((Ok(same), Ok(alive)));
-            let result = live.after_open(Ok(()), Ok(Some(())), recheck, &mut None);
-            if same && alive {
-                assert!(matches!(result, Err(Error::Identity)));
+        let wrong_pid = Err(Error::Identity);
+        for (checked, same, alive, expected) in [
+            (Ok(()), Ok(true), Ok(true), None),
+            (Ok(()), Ok(true), Ok(false), None),
+            (Ok(()), Ok(false), Ok(true), None),
+            (Ok(()), Err(Error::Busy), Ok(true), Some(Error::Busy)),
+            (Ok(()), Ok(true), Err(Error::Busy), Some(Error::Busy)),
+            (Ok(()), Err(Error::Busy), Ok(false), None),
+            (wrong_pid, Ok(true), Ok(true), Some(Error::Identity)),
+            (Err(Error::Identity), Ok(false), Ok(true), None),
+        ] {
+            let mut reads = [(Err(Error::Busy), Ok(true)), (same, alive)].into_iter();
+            let recheck = || reads.next().unwrap();
+            let result = live.after_open(checked, Ok(Some(())), recheck, &mut None);
+            assert!(reads.next().is_none());
+            if let Some(error) = expected {
+                assert_eq!(discriminant(&result.unwrap_err()), discriminant(&error));
             } else {
                 assert!(!result.unwrap());
             }

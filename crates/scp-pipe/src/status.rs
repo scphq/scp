@@ -26,6 +26,8 @@ mod codes {
 #[cfg(not(windows))]
 use codes::*;
 
+const FILE_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Clone, Copy)]
 pub(crate) struct Budget {
     pub end: Instant,
@@ -35,9 +37,30 @@ pub(crate) struct Budget {
 impl Budget {
     pub(crate) fn new(deadline: Option<Instant>) -> Self {
         Self {
-            end: deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(2)),
+            end: deadline.unwrap_or_else(|| Instant::now() + FILE_TIMEOUT),
             caller: deadline.is_some(),
         }
+    }
+
+    pub(crate) fn for_start(mut self, now: Instant) -> Self {
+        if self.end <= now {
+            self.end = now + FILE_TIMEOUT;
+        }
+        self
+    }
+
+    pub(crate) fn publish(now: Instant) -> Self {
+        Self {
+            end: now + Duration::from_secs(10),
+            caller: false,
+        }
+    }
+
+    pub(crate) fn check(self, name: &str, now: Instant) -> Result<(), Error> {
+        if now >= self.end {
+            return Err(self.expired(name));
+        }
+        Ok(())
     }
 
     pub(crate) fn expired(self, name: &str) -> Error {
@@ -55,18 +78,18 @@ impl Budget {
         mut receive: impl FnMut(Duration, bool) -> Result<Result<(), Error>, RecvTimeoutError>,
     ) -> Result<(), Error> {
         let mut wait = self.end.saturating_duration_since(now());
-        let mut cancel = false;
+        let mut first_cancel = None;
         loop {
-            match receive(wait, cancel) {
-                Ok(_) if cancel => return Err(self.expired(name)),
+            match receive(wait, first_cancel.is_some()) {
+                Ok(_) if first_cancel.is_some() => return Err(self.expired(name)),
                 Ok(result) => return result,
                 Err(RecvTimeoutError::Disconnected) => {
                     return Err(Error::State(format!("{name}: file operation failed")));
                 }
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            cancel = true;
-            let elapsed = now().saturating_duration_since(self.end);
+            let time = now();
+            let elapsed = time.saturating_duration_since(*first_cancel.get_or_insert(time));
             let remaining = Duration::from_millis(200).saturating_sub(elapsed);
             if remaining.is_zero() {
                 return Err(Error::State(format!("{name}: file operation did not stop")));
@@ -157,17 +180,46 @@ mod tests {
     }
 
     #[test]
+    fn start_and_publish_budgets() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(5);
+        for (limit, end) in [(0, 7), (5, 7), (6, 6), (20, 20)] {
+            let deadline = start + Duration::from_secs(limit);
+            let acquire = Budget::new(Some(deadline));
+            let record = acquire.for_start(now);
+            assert_eq!(acquire.check("broker.lock", now).is_err(), deadline <= now);
+            assert_eq!(record.end, start + Duration::from_secs(end));
+            record.check("broker.lock", now).unwrap();
+            let timeout = record.check("broker.lock", record.end);
+            assert!(matches!(timeout, Err(Error::Busy)));
+        }
+        let publish = Budget::publish(now);
+        for (seconds, expired) in [(2, false), (9, false), (10, true), (11, true)] {
+            let result = publish.check("broker.pipe", now + Duration::from_secs(seconds));
+            if expired {
+                assert!(matches!(result, Err(Error::State(_))));
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn cancellation_window() {
         let start = Instant::now();
         let ms = Duration::from_millis;
         let budget = Budget::new(Some(start + ms(50)));
-        for (timeouts, waits) in [
-            (0, vec![50u128]),
-            (1, vec![50, 10]),
-            (3, vec![50, 10, 10, 1]),
-            (4, vec![50, 10, 10, 1]),
+        for (begin, first, timeouts, waits) in [
+            (0, 50, 0, vec![50u128]),
+            (0, 50, 1, vec![50, 10]),
+            (0, 50, 3, vec![50, 10, 10, 1]),
+            (0, 50, 4, vec![50, 10, 10, 1]),
+            (0, 500, 3, vec![50, 10, 10, 1]),
+            (500, 500, 0, vec![0]),
+            (500, 500, 1, vec![0, 10]),
+            (500, 500, 4, vec![0, 10, 10, 1]),
         ] {
-            let mut times = [0, 50, 60, 249, 250].into_iter();
+            let mut times = [begin, first, first + 10, first + 199, first + 200].into_iter();
             let now = || start + ms(times.next().unwrap());
             let mut seen = Vec::new();
             let result = budget.wait_for_mutation("broker.lock", now, |wait, cancel| {
@@ -176,12 +228,18 @@ mod tests {
                 if seen.len() <= timeouts {
                     return Err(RecvTimeoutError::Timeout);
                 }
+                if begin >= 50 {
+                    return Ok(Err(budget.expired("broker.lock")));
+                }
                 Ok(Ok(()))
             });
             assert_eq!(seen, waits);
             match timeouts {
-                0 => result.unwrap(),
-                4 => assert!(matches!(result, Err(Error::State(s)) if s.contains("broker.lock"))),
+                0 if begin == 0 => result.unwrap(),
+                4 => {
+                    let message = "broker.lock: file operation did not stop";
+                    assert!(matches!(result, Err(Error::State(s)) if s == message));
+                }
                 _ => assert!(matches!(result, Err(Error::Busy))),
             }
         }
