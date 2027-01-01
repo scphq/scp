@@ -1,6 +1,7 @@
 import { afterAll, afterEach, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:net"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { PassThrough, Readable } from "node:stream"
 import { CONNECT_BUDGET_MS, type Hello, RelayClient, socketPath, writeSessionMarker } from "@scp-dev/broker"
@@ -27,7 +28,9 @@ afterEach(() => {
 })
 
 const key = "pid:123:fixture"
-const root = mkdtempSync("/tmp/scp-work-")
+// A macOS temporary directory is too long to hold a Unix socket.
+const temp = process.platform === "win32" ? tmpdir() : "/tmp"
+const root = mkdtempSync(join(temp, "scp-work-"))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 const cwd = join(root, "fern")
 mkdirSync(join(cwd, ".git"), { recursive: true })
@@ -36,7 +39,7 @@ const spent = `kwt_${"b".repeat(64)}`
 const code = /^claude-(?=[a-f]*[0-9])(?=[0-9]*[a-f])[a-f0-9]{6}$/
 
 function home(mode?: "folder" | "code", hooks = true) {
-  const dir = mkdtempSync("/tmp/scp-code-")
+  const dir = mkdtempSync(join(temp, "scp-code-"))
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
   const env = { HOME: dir, SCP_DIR: dir, PATH: dir }
   if (hooks) {
@@ -769,7 +772,7 @@ for (const mode of ["code", "folder"] as const) {
 
   test(`${mode} failed background start state remains readable`, async () => {
     const env = { ...home(mode), SCP_CLAUDE_BG_CONFIRM_S: "0.01" }
-    writeFileSync(join(env.PATH, "claude"), "", { mode: 0o700 })
+    writeFileSync(join(env.PATH, process.platform === "win32" ? "claude.exe" : "claude"), "", { mode: 0o700 })
     const id = "1a2b3c4d"
     const entry = { id, sessionId: thread, cwd }
     const result = await startOutcome(id, backgroundHandle(env, cwd), env, {

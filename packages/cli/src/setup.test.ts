@@ -869,7 +869,8 @@ describe("relay setup", () => {
           return ""
         },
       })
-      const { code, text } = setup(f, { write: true, hooks: false, ...options }, run)
+      const { code, text } = setup(f, { write: true, hooks: false, ...options }, run, (name) => (name === "swarm" ? f.swarm : undefined))
+      const [word, path] = process.platform === "win32" ? [`'${f.swarm}'`, f.swarm] : ["~/bin/swarm", "~/bin/swarm"]
       expect(code).toBe(1)
       expect(f.calls).toEqual([[f.swarm, "help", "--all"]])
       expect(text.split("\n")).toEqual([
@@ -877,10 +878,11 @@ describe("relay setup", () => {
         ...("handles" in options ? ["handles: code"] : []),
         ...("join" in options ? ["join: manual (a session stays off the relay until it runs swarm join <name>)"] : []),
         "hooks: not installed (--no-hooks); only the MCP shim is mounted",
-        "mounts run: ~/bin/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)",
-        "! ~/bin/swarm has no `swarm mcp` (its `help --all` does not list it): update it, or pass --bin with a swarm that has the relay",
+        `mounts run: ${word} (swarm on PATH, by that path, so a harness started without your PATH finds it)`,
+        `! ${path} has no \`swarm mcp\` (its \`help --all\` does not list it): update it, or pass --bin with a swarm that has the relay`,
       ])
-      expect(snapshot(f.home)).toEqual({ ...before, [config]: `600 ${JSON.stringify(options, null, 2)}\n` })
+      const saved = process.platform === "win32" ? "666" : "600"
+      expect(snapshot(f.home)).toEqual({ ...before, [config]: `${saved} ${JSON.stringify(options, null, 2)}\n` })
     }
   })
 

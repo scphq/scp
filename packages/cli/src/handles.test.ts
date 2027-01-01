@@ -68,7 +68,8 @@ test("only handles set to code in a readable owned file selects codes", () => {
   rmSync(config, { recursive: true })
   put(`${config}.target`, '{"handles":"code"}')
   symlinkSync(`${config}.target`, config)
-  expect(codeHandles(env)).toBe(false)
+  // Windows has no O_NOFOLLOW, so the reader follows the link there.
+  expect(codeHandles(env)).toBe(process.platform === "win32")
 })
 
 test("fresh rule and up before login agree on CI and --token", () => {
@@ -91,21 +92,20 @@ test("each installation file alone keeps the existing setup output and leaves th
   const baseline = machine()
   const original = '{ "join": "manual" }\n'
   put(baseline.config, original)
-  const output = baseline.setup()
-  expect(readFileSync(baseline.config, "utf8")).toBe(original)
-  expect(output).toBe(
+  const expected = (home: string) =>
     [
       "swarm setup: applying",
       "hooks: not installed (--no-hooks); only the MCP shim is mounted",
-      "mounts run: ~/swarm (swarm on PATH, by that path, so a harness started without your PATH finds it)",
+      `mounts run: ${process.platform === "win32" ? `'${join(home, "swarm")}'` : "~/swarm"} (swarm on PATH, by that path, so a harness started without your PATH finds it)`,
       "found: none",
       "not installed: claude",
       "",
       "everything is in place; nothing to do",
       "",
       "verify:",
-    ].join("\n"),
-  )
+    ].join("\n")
+  expect(baseline.setup()).toBe(expected(baseline.home))
+  expect(readFileSync(baseline.config, "utf8")).toBe(original)
   const files = ["setup.json", "claude-version", "policy.json", "wakers.json", "runners.json"]
   for (const dir of ["custom", "state/scp", ".local/state/scp", "config/scp", "account/.config/scp"]) {
     const names = dir === "config/scp" ? files : dir.startsWith("account") ? files.slice(2) : ["relay.db", ...files]
@@ -113,7 +113,7 @@ test("each installation file alone keeps the existing setup output and leaves th
       const { home, config, setup, up, env } = machine()
       put(join(home, dir, file), file === "setup.json" ? '{"added":[]}' : "")
       expect(up()).toEqual([])
-      expect(setup()).toBe(output)
+      expect(setup()).toBe(expected(home))
       expect(codeHandles(env)).toBe(false)
       expect(existsSync(config)).toBe(false)
     }
@@ -126,9 +126,16 @@ test("a stat error, dangling config symlink or explicit runners file counts as e
   put(env.SCP_RUNNERS_FILE)
   expect(up()).toEqual([])
   delete env.SCP_RUNNERS_FILE
-  put(env.SCP_DIR!)
+  const state = env.SCP_DIR!
+  env.SCP_DIR = "\0"
   expect(up()).toEqual([])
-  rmSync(env.SCP_DIR!)
+  env.SCP_DIR = state
+  // Windows reports a path below a plain file as missing, not as a stat error.
+  if (process.platform !== "win32") {
+    put(state)
+    expect(up()).toEqual([])
+    rmSync(state)
+  }
   mkdirSync(dirname(config), { recursive: true })
   symlinkSync(`${config}.missing`, config)
   expect(up()).toEqual([])
