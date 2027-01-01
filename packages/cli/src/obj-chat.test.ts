@@ -158,6 +158,37 @@ describe("the side-chat launcher", () => {
     }
   })
 
+  test("Claude Code counts full-width at signs before fitting the context, history and question", async () => {
+    const seed = "@".repeat(24 * 1024)
+    const question = `${"@".repeat(30_000)} why?`
+    for (const harness of ["claude-code", "pi"]) {
+      const { argv } = await conversation(harness, [{}, {}], { mode: "seeded", seed }, [question, question])
+      for (const [i, args] of argv.entries()) {
+        const prompt = args.at(-1)!
+        expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(PROMPT_BYTES)
+        if (harness === "pi") {
+          const history = i ? `Person: ${question}\n\nYou: answer\n\n` : ""
+          expect(prompt).toBe(`${CHAT_RULES}\n\nContext:\n${seed}\n\n${history}Person: ${question}`)
+        } else {
+          expect(prompt).toEndWith(`Person: ${question.replaceAll("@", "＠")}`)
+          expect(prompt.split("Person: ")).toHaveLength(i + 2)
+        }
+      }
+    }
+  })
+
+  test("Claude Code fits a question of full-width at signs into a fork and its resume", async () => {
+    const reply = { out: JSON.stringify({ result: "answer", session_id: fresh }) }
+    const question = "@".repeat(45_000)
+    const { argv } = await conversation("claude-code", [reply, reply], { mode: "fork" }, [question, question])
+    for (const [i, args] of argv.entries()) {
+      const prefix = i ? "Person: " : `${CHAT_RULES}\n\nPerson: `
+      const prompt = args.at(-1)!
+      expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(PROMPT_BYTES)
+      expect(prompt).toBe(prefix + "＠".repeat(Math.floor((PROMPT_BYTES - Buffer.byteLength(prefix)) / 3)))
+    }
+  })
+
   test("a seeded prompt quotes the digest between context and tail and keeps it when rebuilding", () => {
     const input = chatInput(line({ ...launch, peek_digest: digest }))
     const first = seededPrompt(input, "TAIL", { forked: null, turns: [] }, "ask")

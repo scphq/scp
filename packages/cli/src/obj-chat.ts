@@ -186,28 +186,30 @@ export function chatEnvironment(env: NodeJS.ProcessEnv, chat: string, additions:
   return { ...result, SCP_OBJ_CHAT: chat }
 }
 
-/** the most a seeded chat's prompt holds: one process argument, under the smallest per-argument limit of the systems it runs on */
+/** the most a chat's prompt holds: one process argument, under the smallest per-argument limit of the systems it runs on */
 export const PROMPT_BYTES = 120 * 1024
 const CONTEXT_BYTES = 24 * 1024
 
 const size = (text: string) => Buffer.byteLength(text, "utf8")
+const claudePrompt = (text: string) => text.replaceAll("@", "＠")
 
 /**
  * Keep the rules, decision context, digest and question within {@link PROMPT_BYTES}.
  * Newer chat turns take priority over older ones and the transcript fills the remaining space.
  */
 export function seededPrompt(input: ChatInput, tail: string, state: ChatState, text: string): string {
-  const context = cutBytes(seedText(input.seed), CONTEXT_BYTES)
+  const render = harnessFamily(input.harness ?? "") === "claude" ? claudePrompt : (text: string) => text
+  const context = cutBytes(render(seedText(input.seed)), CONTEXT_BYTES)
   const head = [CHAT_RULES, context ? `Context:\n${context}` : ""].filter(Boolean)
-  if (input.peek_digest) head.push(`The working agent's earlier turns (quoted, read-only, redacted):\n${JSON.stringify(input.peek_digest.turns)}`)
+  if (input.peek_digest) head.push(`The working agent's earlier turns (quoted, read-only, redacted):\n${render(JSON.stringify(input.peek_digest.turns))}`)
   const available = PROMPT_BYTES - size(head.join("\n\n")) - 2
-  const ask = cutBytes(said(text), available)
+  const ask = cutBytes(render(said(text)), available)
   let room = available - size(ask)
   const omission = (n: number) => (n ? `(${n} earlier turns of this chat are left out.)` : "")
   const omitted = state.omitted ?? 0
   const turns: string[] = []
   for (let at = state.turns.length - 1; at >= 0; at--) {
-    const turn = `${said(state.turns[at]!.human)}\n\nYou: ${state.turns[at]!.chat}`
+    const turn = render(`${said(state.turns[at]!.human)}\n\nYou: ${state.turns[at]!.chat}`)
     const older = omitted + at
     const budget = room - 2 - (older ? size(omission(older)) + 2 : 0)
     if (budget <= 0 || (turns.length && size(turn) > budget)) break
@@ -219,7 +221,7 @@ export function seededPrompt(input: ChatInput, tail: string, state: ChatState, t
   const note = left && size(omission(left)) + 2 <= room ? omission(left) : ""
   room -= note ? size(note) + 2 : 0
   const label = "The working agent's transcript, its last part (read-only, redacted):\n"
-  const kept = tail && room > size(label) + 2 ? cutBytes(tail, Math.min(TRANSCRIPT_BYTES, room - size(label) - 2), true) : ""
+  const kept = tail && room > size(label) + 2 ? cutBytes(render(tail), Math.min(TRANSCRIPT_BYTES, room - size(label) - 2), true) : ""
   return [...head, kept ? `${label}${kept}` : "", note, ...turns, ask].filter(Boolean).join("\n\n")
 }
 
@@ -253,7 +255,7 @@ export function chatTurn(input: ChatInput, state: ChatState, tail: string, text:
         "--output-format",
         "json",
         "--",
-        state.forked ? said(text) : `${CHAT_RULES}\n\n${said(text)}`,
+        cutBytes(claudePrompt(state.forked ? said(text) : `${CHAT_RULES}\n\n${said(text)}`), PROMPT_BYTES),
       ],
       json: true,
       ...(state.forked ? { id: state.forked } : {}),
@@ -511,7 +513,7 @@ async function runTurn(turn: ChatTurn, input: ChatInput, deps: ChatDeps, running
   if (interrupted) return interrupted
   if (!flags) return "Side chats are not available because Codex could not confirm that all MCP servers are off. Send the agent a normal message."
   const args = sideChatArgs(turn.argv, flags)
-  if (limits.program === "claude") args[args.length - 1] = args.at(-1)!.replaceAll("@", "＠")
+  if (limits.program === "claude") args[args.length - 1] = claudePrompt(args.at(-1)!)
   return runProcess([...prefix!, ...args], env, turn.adapter === "codex" ? "codex" : "turn", input, deps, running, abort)
 }
 
