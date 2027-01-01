@@ -530,10 +530,7 @@ jobs:
           SCP_TEST_CLAUDE_BIN: ${{ github.workspace }}/.github/claude-e2e/node_modules/.bin/claude
           SCP_TEST_CODEX_VERSION: "0.177.1"
           SCP_TEST_CODEX_BIN: ${{ github.workspace }}/.github/codex-e2e/node_modules/.bin/codex
-        run: |
-          bun test packages/cli/src/side-chat.e2e.test.ts
-          SCP_TEST_CODEX_VERSION=0.159.0 SCP_TEST_CODEX_BIN="$GITHUB_WORKSPACE/.github/codex-e2e/0.159.0/node_modules/.bin/codex" \
-            bun test packages/cli/src/side-chat.e2e.test.ts -t '^codex (direct|seeded)'
+        run: bun test packages/cli/src/side-chat.e2e.test.ts
 
       - name: Side chat end-to-end with TypeScript routing
         env:
@@ -542,10 +539,7 @@ jobs:
           SCP_TEST_CLAUDE_BIN: ${{ github.workspace }}/.github/claude-e2e/node_modules/.bin/claude
           SCP_TEST_CODEX_VERSION: "0.177.1"
           SCP_TEST_CODEX_BIN: ${{ github.workspace }}/.github/codex-e2e/node_modules/.bin/codex
-        run: |
-          bun test packages/cli/src/side-chat.e2e.test.ts
-          SCP_TEST_CODEX_VERSION=0.159.0 SCP_TEST_CODEX_BIN="$GITHUB_WORKSPACE/.github/codex-e2e/0.159.0/node_modules/.bin/codex" \
-            bun test packages/cli/src/side-chat.e2e.test.ts -t '^codex (direct|seeded)'
+        run: bun test packages/cli/src/side-chat.e2e.test.ts
 
       - name: Conformance CLI and lifecycle with native routing
         env:

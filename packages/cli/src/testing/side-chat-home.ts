@@ -132,7 +132,7 @@ export const fixture = async () => ({ "chat.message": async () => writeFileSync(
     write(join(dir, "models.json"), { providers: { mock: { baseUrl: `${url}/v1`, api: "openai-completions", apiKey: "fixture", models: [{ id: "mock" }] } } })
     write(join(dir, "settings.json"), { defaultProvider: "mock", defaultModel: "mock", ...(broad ? { defaultProjectTrust: "always" } : {}) })
     if (broad) {
-      write(join(cwd, ".pi/settings.json"), { defaultTools: ["*"] })
+      write(join(cwd, ".pi/settings.json"), { defaultTools: ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"] })
       for (const scope of scopes)
         write(join(scope === "user" ? dir : join(cwd, ".pi"), "mcp.json"), {
           mcpServers: { [scope]: { ...stdio(scope), toolExposure: { [`mark_${scope}`]: "direct" } } },
