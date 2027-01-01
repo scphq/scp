@@ -267,6 +267,11 @@ fn exercise(job: &Job, key: &str, broker: &Broker, rx: &Receiver<Accepted>) -> R
             let _server = success("kept-accept", rx.recv_timeout(FIVE)?.0)?;
             return Ok(());
         }
+        "free" => {
+            let since = Instant::now();
+            release_lock(&broker.lock)?;
+            stopped(key, broker, rx, since)?;
+        }
         "lock" => {
             let held = RunLock::acquire(dir, Instant::now() + TWO)?;
             let valid = matches!(&held, Acquired::Held(h) if h.pid == std::process::id()
@@ -328,7 +333,7 @@ fn exercise(job: &Job, key: &str, broker: &Broker, rx: &Receiver<Accepted>) -> R
 }
 
 pub fn loss(job: &Job) -> Result {
-    for key in ["kept", "record", "lock", "folder", "publication"] {
+    for key in ["kept", "record", "free", "lock", "folder", "publication"] {
         let path = job.leaf().with_extension(key);
         let broker = Broker::new(&path)?;
         thread::scope(|scope| -> Result {

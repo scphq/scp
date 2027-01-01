@@ -162,25 +162,27 @@ impl Shared {
     }
 
     fn replace(&self) -> Result<(), Error> {
-        let deadline = Instant::now() + Duration::from_millis(250);
+        let limit = || Instant::now() + Duration::from_millis(250);
+        let mut deadline = None;
         let mut retry = Backoff::new();
         loop {
-            let ready = self.checked(|live| {
-                self.lock.check_with(Budget::new(Some(deadline)))?;
+            let retry_until = self.checked(|live| {
+                self.lock.check_with(Budget::new(Some(limit())))?;
+                let end = *deadline.get_or_insert_with(limit);
                 match instance(&self.lock, false) {
                     Ok(next) => {
                         live.replace(next);
-                        Ok(true)
+                        Ok(None)
                     }
-                    Err(Error::Io(e)) if exhausted(&e) => Ok(false),
+                    Err(Error::Io(e)) if exhausted(&e) => Ok(Some(end)),
                     Err(error) => Err(error),
                 }
             })?;
-            if ready {
+            let Some(end) = retry_until else {
                 return Ok(());
-            }
+            };
             // Let other connections close and free resources between attempts.
-            if let Err(error) = retry.wait(deadline) {
+            if let Err(error) = retry.wait(end) {
                 return self.checked(|_| Err(error));
             }
         }

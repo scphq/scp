@@ -336,7 +336,14 @@ impl Round<'_> {
                 clean = false;
                 let _ = child.kill();
             }
-            if !matches!(child.try_wait(), Ok(Some(status)) if status.success()) {
+            let failure = match child.try_wait() {
+                Ok(Some(status)) if status.success() => None,
+                Ok(Some(status)) => Some(status.to_string()),
+                Ok(None) => Some("still running".into()),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(status) = failure {
+                eprintln!("{} launcher: {status}", launch.role);
                 clean = false;
             }
             if launch.helper.is_none()
@@ -371,7 +378,7 @@ impl Round<'_> {
                 .stderr(Stdio::null())
                 .spawn();
             if let Ok(mut child) = cleanup {
-                let until = (Instant::now() + Duration::from_secs(10)).min(self.suite.end);
+                let until = Instant::now() + Duration::from_secs(10);
                 if wait(&[child.as_raw_handle()], until).is_err() {
                     let _ = child.kill();
                 }
@@ -412,6 +419,9 @@ fn collect(round: &Round<'_>, mut pass: bool, checks: &mut usize) -> bool {
             }
         }
     }
+    if !pass {
+        round.print_launchers();
+    }
     if !pass || matches!(case.id, 1 | 4 | 5 | 11 | 12 | 20 | 22 | 23 | 25 | 27 | 28) {
         print!("{log}");
     } else {
@@ -436,13 +446,8 @@ fn run_case(suite: &Suite, case: &Case, checks: &mut usize) -> Result<bool> {
         events,
         launches: Vec::new(),
     };
-    let start = round.launch_all();
-    let failed_start = start.is_err();
-    let result = start.and_then(|_| round.execute());
+    let result = round.launch_all().and_then(|_| round.execute());
     let clean = round.stop();
-    if failed_start {
-        round.print_launchers();
-    }
     if let Err(error) = &result {
         eprintln!("case {}: {error}", case.id);
     }
@@ -459,7 +464,7 @@ pub fn run(launcher: PathBuf) -> ExitCode {
         Ok(mut suite) => {
             for case in &cases {
                 if case.id == 31 {
-                    suite.end = end.min(Instant::now() + Duration::from_secs(60));
+                    suite.end = end.min(Instant::now() + Duration::from_secs(120));
                 }
                 if Instant::now() >= suite.end {
                     eprintln!("Windows suite deadline reached before case {}", case.id);

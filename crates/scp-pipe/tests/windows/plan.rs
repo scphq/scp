@@ -285,6 +285,7 @@ pub fn cases() -> Vec<Case> {
                 "kept-idle kept-rename kept-lock kept-pending kept-dial kept-accept kept-moved \
                  record-idle record-size record-stop record-reason record-client record-server \
                  record-withdrawn record-free record-dial \
+                 free-idle free-stop free-reason free-client free-server free-free free-dial \
                  lock-idle lock-held lock-free lock-stop lock-reason lock-client lock-server \
                  lock-survived lock-dial \
                  folder-idle folder-narrow folder-stop folder-reason folder-client folder-server \
@@ -474,7 +475,7 @@ pub fn self_test() {
         }
         assert!(!roles.is_empty());
     }
-    assert_eq!(checks, 990);
+    assert_eq!(checks, 997);
     assert_eq!(ids.len(), 32);
     assert_eq!(ids, (1..=33).filter(|id| *id != 26).collect());
 }

@@ -2,7 +2,7 @@ use super::discovery::{self, Discovery, file_error};
 use super::{last_error, state_error, token};
 use crate::discovery::Snapshot;
 use crate::path::PUBLICATION;
-use crate::publication;
+use crate::publication::{self, Look};
 use crate::status::{Budget, retry_mutation};
 use crate::{Error, FileOptions, Holder, PrivateDir, RunId, encode_publication, parse_publication};
 use std::fs::File;
@@ -275,11 +275,20 @@ impl RunLock {
     }
 
     pub(super) fn check_with(&self, budget: Budget) -> Result<(), Error> {
+        self.check_at(budget, Look::Active)
+    }
+
+    pub(super) fn check_idle(&self) -> Result<(), Error> {
+        self.check_at(Budget::new(None), Look::Idle)
+    }
+
+    fn check_at(&self, budget: Budget, look: Look) -> Result<(), Error> {
         self.check_record(budget)?;
         let mut published = self.0.published.lock().map_err(|_| Error::Identity)?;
         if let Some(current) = published.as_mut() {
             let seen = self.dir().observe_publication(&current.bytes);
-            current.lost_since = publication::check(current.lost_since, seen, Instant::now())?;
+            current.lost_since =
+                publication::check(current.lost_since, seen, look, Instant::now())?;
         }
         Ok(())
     }

@@ -118,9 +118,10 @@ impl Drop for Processes {
     }
 }
 
-pub fn no_helpers(a: &str, b: &str) -> Result {
+fn remaining(a: &str, b: &str) -> Result<Vec<String>> {
     let mut list = null_mut();
     let mut count = 0;
+    let mut found = Vec::new();
     // SAFETY: Both outputs are writable and the owned list keeps each name and SID live.
     unsafe {
         ok(WTSEnumerateProcessesW(
@@ -135,24 +136,40 @@ pub fn no_helpers(a: &str, b: &str) -> Result {
         }
         let processes = Processes(list);
         for entry in std::slice::from_raw_parts(processes.0, count as usize) {
-            if !entry.pUserSid.is_null() {
-                let sid = token::sid_text(entry.pUserSid)?;
-                if sid == a || sid == b {
-                    let pid = entry.ProcessId;
-                    return Err(format!("test account process still running: {pid}").into());
-                }
-            }
-            if !entry.pProcessName.is_null() {
+            let name = if entry.pProcessName.is_null() {
+                "<unknown>".into()
+            } else {
                 let mut len = 0;
                 while *entry.pProcessName.add(len) != 0 {
                     len += 1;
                 }
-                let name = std::slice::from_raw_parts(entry.pProcessName, len);
-                if String::from_utf16_lossy(name).eq_ignore_ascii_case("scp-pipe-helper.exe") {
-                    return Err(format!("helper still running: {}", entry.ProcessId).into());
-                }
+                String::from_utf16_lossy(std::slice::from_raw_parts(entry.pProcessName, len))
+            };
+            let test_account = if entry.pUserSid.is_null() {
+                false
+            } else {
+                let sid = token::sid_text(entry.pUserSid)?;
+                sid == a || sid == b
+            };
+            if test_account || name.eq_ignore_ascii_case("scp-pipe-helper.exe") {
+                found.push(format!("pid={} name={name}", entry.ProcessId));
             }
         }
     }
-    Ok(())
+    Ok(found)
+}
+
+pub fn no_helpers(a: &str, b: &str) -> Result {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let found = remaining(a, b)?;
+        if found.is_empty() {
+            return Ok(());
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(format!("processes still running: {}", found.join(", ")).into());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
+    }
 }

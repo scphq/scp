@@ -81,7 +81,7 @@ fn wait(
             n if n == WAIT_OBJECT_0 + 1 => return Err(closed()),
             WAIT_TIMEOUT => {
                 if let Some(lock) = lock {
-                    lock.check()?;
+                    lock.check_idle()?;
                 }
             }
             _ => return Err(Error::Io(io::Error::last_os_error())),

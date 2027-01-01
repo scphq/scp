@@ -9,6 +9,12 @@ pub(crate) enum Observation {
     Unknown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    Active,
+    Idle,
+}
+
 pub(crate) fn observe<F: Read>(
     expected: &[u8],
     opened: Result<F, Error>,
@@ -19,7 +25,7 @@ pub(crate) fn observe<F: Read>(
         Err(Error::NotRunning) => return Observation::Lost,
         Err(_) => return Observation::Unknown,
     };
-    // One bounded read. A prefix is never evidence of loss.
+    // A stable oversized file cannot be our publication.
     let mut buffer = [0; 4096];
     let Ok(before) = length(&file) else {
         return Observation::Unknown;
@@ -27,9 +33,9 @@ pub(crate) fn observe<F: Read>(
     let Ok(n) = file.read(&mut buffer) else {
         return Observation::Unknown;
     };
-    if n > buffer.len() || before != n as u64 || length(&file).ok() != Some(before) {
+    if n as u64 != before.min(buffer.len() as u64) || length(&file).ok() != Some(before) {
         Observation::Unknown
-    } else if &buffer[..n] == expected {
+    } else if before == n as u64 && &buffer[..n] == expected {
         Observation::Ours
     } else {
         Observation::Lost
@@ -39,6 +45,7 @@ pub(crate) fn observe<F: Read>(
 pub(crate) fn check(
     first: Option<Instant>,
     seen: Observation,
+    look: Look,
     now: Instant,
 ) -> Result<Option<Instant>, Error> {
     match seen {
@@ -46,7 +53,8 @@ pub(crate) fn check(
         Observation::Unknown => Ok(first),
         Observation::Lost => {
             let since = first.unwrap_or(now);
-            if now.saturating_duration_since(since) >= Duration::from_secs(1) {
+            let elapsed = now.saturating_duration_since(since);
+            if look == Look::Idle && elapsed >= Duration::from_secs(1) {
                 Err(Error::Identity)
             } else {
                 Ok(Some(since))
@@ -57,11 +65,13 @@ pub(crate) fn check(
 
 #[cfg(test)]
 mod tests {
+    use super::Look::*;
     use super::Observation::*;
     use super::*;
 
     #[test]
-    fn only_a_complete_read_counts() {
+    fn stable_reads() {
+        let full = "x".repeat(4096);
         for (bytes, before, after, seen) in [
             ("run", 3, 3, Ours),
             ("new", 3, 3, Lost),
@@ -70,6 +80,10 @@ mod tests {
             ("ru", 3, 3, Unknown),
             ("ru", 3, 2, Unknown),
             ("run", 3, 4, Unknown),
+            (full.as_str(), 4096, 4096, Lost),
+            (full.as_str(), 4097, 4097, Lost),
+            (full.as_str(), 4097, 4098, Unknown),
+            ("ru", 4097, 4097, Unknown),
         ] {
             let mut lengths = [before, after].into_iter();
             let got = observe(b"run", Ok(bytes.as_bytes()), |_| {
@@ -81,7 +95,6 @@ mod tests {
             Err(io::ErrorKind::WouldBlock.into())
         });
         assert_eq!(failed, Unknown);
-        assert_eq!(observe(b"run", Ok(io::repeat(0)), |_| Ok(8192)), Unknown);
     }
 
     #[test]
@@ -119,24 +132,30 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut mark = None;
-        for (ms, seen, first) in [
-            (0, Unknown, None),
-            (5000, Unknown, None),
-            (5000, Lost, Some(5000)),
-            (5000, Lost, Some(5000)),
-            (5999, Lost, Some(5000)),
-            (6000, Ours, None),
-            (6000, Lost, Some(6000)),
-            (6999, Unknown, Some(6000)),
-            (7000, Unknown, Some(6000)),
-            (9000, Unknown, Some(6000)),
+        for (ms, seen, look, first) in [
+            (0, Unknown, Idle, None),
+            (5000, Unknown, Idle, None),
+            (5000, Lost, Idle, Some(5000)),
+            (5000, Lost, Active, Some(5000)),
+            (5999, Lost, Idle, Some(5000)),
+            (6000, Ours, Active, None),
+            (6000, Lost, Active, Some(6000)),
+            (60000, Lost, Active, Some(6000)),
+            (60001, Ours, Idle, None),
+            (61000, Lost, Idle, Some(61000)),
+            (61999, Unknown, Active, Some(61000)),
+            (62000, Unknown, Idle, Some(61000)),
+            (64000, Unknown, Idle, Some(61000)),
         ] {
-            mark = check(mark, seen, at(ms)).unwrap();
+            mark = check(mark, seen, look, at(ms)).unwrap();
             assert_eq!(mark, first.map(at));
         }
-        assert!(matches!(check(mark, Lost, at(9000)), Err(Error::Identity)));
         assert!(matches!(
-            check(Some(start), Lost, at(1000)),
+            check(mark, Lost, Idle, at(64000)),
+            Err(Error::Identity)
+        ));
+        assert!(matches!(
+            check(Some(start), Lost, Idle, at(1000)),
             Err(Error::Identity)
         ));
     }
