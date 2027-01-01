@@ -60,10 +60,13 @@ const INBOX_WAIT_S = 20
 /** how long the launcher tries to get its broker back before it exits */
 export const RECONNECT_MS = 60_000
 
-/** the headless prompt form of each harness a seeded chat runs */
+/** What the person wrote, as it goes into every prompt: behind a fixed label, so no harness can read its first characters as an option. */
+const said = (text: string) => `Person: ${text}`
+
+/** the headless prompt form of each harness a seeded chat runs, the prompt after `--` where the harness is known to end its options there */
 const HEADLESS: Record<string, (prompt: string) => string[]> = {
-  claude: (prompt) => ["claude", "-p", prompt],
-  codex: (prompt) => ["codex", "exec", "--skip-git-repo-check", prompt],
+  claude: (prompt) => ["claude", "-p", "--", prompt],
+  codex: (prompt) => ["codex", "exec", "--skip-git-repo-check", "--", prompt],
   agy: (prompt) => ["agy", "-p", prompt],
   grok: (prompt) => ["grok", "-p", prompt],
   pi: (prompt) => ["pi", "-p", prompt],
@@ -177,13 +180,13 @@ export function seededPrompt(input: ChatInput, tail: string, state: ChatState, t
   const head = [CHAT_RULES, context ? `Context:\n${context}` : ""].filter(Boolean)
   if (input.peek_digest) head.push(`The working agent's earlier turns (quoted, read-only, redacted):\n${JSON.stringify(input.peek_digest.turns)}`)
   const available = PROMPT_BYTES - size(head.join("\n\n")) - 2
-  const ask = cutBytes(`Person: ${text}`, available)
+  const ask = cutBytes(said(text), available)
   let room = available - size(ask)
   const omission = (n: number) => (n ? `(${n} earlier turns of this chat are left out.)` : "")
   const omitted = state.omitted ?? 0
   const turns: string[] = []
   for (let at = state.turns.length - 1; at >= 0; at--) {
-    const turn = `Person: ${state.turns[at]!.human}\n\nYou: ${state.turns[at]!.chat}`
+    const turn = `${said(state.turns[at]!.human)}\n\nYou: ${state.turns[at]!.chat}`
     const older = omitted + at
     const budget = room - 2 - (older ? size(omission(older)) + 2 : 0)
     if (budget <= 0 || (turns.length && size(turn) > budget)) break
@@ -228,7 +231,8 @@ export function chatTurn(input: ChatInput, state: ChatState, tail: string, text:
         ...(state.forked ? [] : ["--fork-session"]),
         "--output-format",
         "json",
-        state.forked ? text : `${CHAT_RULES}\n\n${text}`,
+        "--",
+        state.forked ? said(text) : `${CHAT_RULES}\n\n${said(text)}`,
       ],
       json: true,
       ...(state.forked ? { id: state.forked } : {}),
@@ -238,11 +242,11 @@ export function chatTurn(input: ChatInput, state: ChatState, tail: string, text:
   const saved = state.seededSession
   if (!state.disabled && saved && saved.family === family) {
     const { id, family: adapter } = saved
-    const question = cutBytes(`Person: ${text}`, PROMPT_BYTES)
+    const question = cutBytes(said(text), PROMPT_BYTES)
     if (adapter === "grok") return { argv: ["grok", "--resume", id, "-p", question], json: false, adapter, id }
     if (adapter === "codex") {
       const argv = resumeArgv(headless(question), id, question)
-      if (argv) return { argv, json: false, adapter, id }
+      if (argv) return { argv: [...argv.slice(0, -1), "--", question], json: false, adapter, id }
     } else {
       const base = museResumeBase(headless(question), id)
       if (base) return { argv: [...base, question], json: false, adapter, id }

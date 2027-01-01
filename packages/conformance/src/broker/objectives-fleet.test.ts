@@ -272,7 +272,7 @@ echo "backgrounded · 3f2a9c1e"
       expect(said.text).toBe("the vault token, from the context");
       const pid = await launcher();
       const first = argv();
-      expect(first).toEqual(["exec", "--skip-git-repo-check", expect.stringContaining("Person: which one?")]);
+      expect(first).toEqual(["exec", "--skip-git-repo-check", "--", expect.stringContaining("Person: which one?")]);
       if (session) await broker.restart();
       const owner = session ? await broker.human() : human;
       await owner.request("obj_chat_send", { chat: chat.id, text: "and then?" });
@@ -287,8 +287,9 @@ echo "backgrounded · 3f2a9c1e"
       const later = argv().slice(first.length);
       await broker.closeWires();
       for (const path of programs) rmSync(path, { recursive: true, force: true });
-      if (session) expect(later).toEqual(["exec", "resume", "--skip-git-repo-check", session, "Person: and then?"]);
-      else expect(later).toEqual(["exec", "--skip-git-repo-check", expect.stringContaining(`Person: which one?\n\nYou: ${said.text}\n\nPerson: and then?`)]);
+      if (session) expect(later).toEqual(["exec", "resume", "--skip-git-repo-check", session, "--", "Person: and then?"]);
+      else
+        expect(later).toEqual(["exec", "--skip-git-repo-check", "--", expect.stringContaining(`Person: which one?\n\nYou: ${said.text}\n\nPerson: and then?`)]);
     });
   }
 
