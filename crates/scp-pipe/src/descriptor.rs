@@ -117,7 +117,7 @@ fn parse(bytes: &[u8]) -> Check<Descriptor<'_>> {
     // Offsets can occur in any order. Each field must consume its entire span.
     let mut fields = [&[][..]; 4];
     let mut offsets = Vec::new();
-    for (index, field) in bytes[4..HEADER].chunks_exact(4).enumerate() {
+    for (index, field) in bytes[4..HEADER].as_chunks::<4>().0.iter().enumerate() {
         let offset = dword(field) as usize;
         if offset != 0 {
             if offset < HEADER || offset >= bytes.len() || !offset.is_multiple_of(4) {
@@ -267,7 +267,13 @@ impl Kind {
             sid: MEDIUM,
         };
         let bytes = encode(user, &[deny, allow], &[label]);
-        Ok(bytes.chunks_exact(4).map(dword).collect())
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect())
     }
 }
 

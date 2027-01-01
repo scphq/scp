@@ -4,6 +4,8 @@
 #[cfg(any(windows, test))]
 mod descriptor;
 #[cfg(any(windows, test))]
+mod discovery;
+#[cfg(any(windows, test))]
 mod error;
 #[cfg(any(windows, test))]
 mod identity;
@@ -22,6 +24,8 @@ pub use record::{Holder, encode_publication, parse_publication};
 pub use win::dir::{FileOptions, PrivateDir, PrivateFile, existing_state_dir, state_dir};
 #[cfg(all(windows, feature = "fixtures"))]
 pub use win::fixtures;
+#[cfg(windows)]
+pub use win::lock::{Acquired, RunLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {

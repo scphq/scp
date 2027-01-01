@@ -1,4 +1,6 @@
 pub(crate) mod dir;
+mod discovery;
+pub(crate) mod lock;
 mod open;
 mod security;
 mod token;
@@ -10,6 +12,7 @@ use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, GetLastError};
 
 #[cfg(feature = "fixtures")]
 pub mod fixtures {
+    pub use super::lock::{Step, set_step_hook};
     /// Check a pipe handle against a supplied user SID.
     pub use super::security::pipe as check_pipe;
     /// Check a live process against a supplied identity and retain its handle.
