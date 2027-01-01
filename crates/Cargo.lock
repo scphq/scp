@@ -2489,6 +2489,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "scp-pipe"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "scp-relay-server"
 version = "2.1.2"
 dependencies = [

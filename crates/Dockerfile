@@ -8,6 +8,7 @@ COPY scp-objectives ./scp-objectives
 COPY scp-relay-store ./scp-relay-store
 COPY scp-relay ./scp-relay
 COPY scp-hook ./scp-hook
+COPY scp-pipe ./scp-pipe
 COPY scp-broker ./scp-broker
 COPY scp-mcp ./scp-mcp
 COPY scp-cli ./scp-cli
