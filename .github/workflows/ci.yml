@@ -195,18 +195,24 @@ jobs:
       - name: Build packages
         run: bun run build:packages
 
+      - name: Create two ordinary accounts
+        run: ./scripts/windows-accounts.ps1 setup
+
+      - name: Check the accounts
+        run: ./scripts/windows-accounts.ps1 check
+
       - name: Test the CLI
         working-directory: packages/cli
         timeout-minutes: 18
         continue-on-error: true
-        run: bun ../../scripts/windows-test-files.ts "$env:RUNNER_TEMP/windows-ts/cli"
+        run: ../../scripts/windows-accounts.ps1 run a bun ../../scripts/windows-test-files.ts "$env:RUNNER_TEMP/windows-ts/cli"
 
       - name: Test the broker
         if: always()
         working-directory: packages/broker
         timeout-minutes: 5
         continue-on-error: true
-        run: bun ../../scripts/windows-test-files.ts "$env:RUNNER_TEMP/windows-ts/broker"
+        run: ../../scripts/windows-accounts.ps1 run a bun ../../scripts/windows-test-files.ts "$env:RUNNER_TEMP/windows-ts/broker"
 
       - uses: actions/upload-artifact@v7
         if: always()
