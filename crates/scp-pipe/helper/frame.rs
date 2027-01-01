@@ -1,4 +1,4 @@
-use crate::child::{Child, Group};
+use crate::child::Group;
 use crate::common::{Log, Result, outcome, owned, signal, wait, wide};
 use crate::{cases, token};
 use scp_pipe::fixtures;
@@ -180,7 +180,7 @@ fn execute(root: PathBuf, role: String, args: BTreeMap<String, String>, until: I
 fn run_case(job: &Job) -> Result {
     let low = if job.role == "c" && matches!(job.args["case"].as_str(), "10" | "25" | "27" | "28") {
         let group = Group::new()?;
-        let child = success("spawn", group.spawn(job, "low"))?;
+        let child = success("spawn", group.spawn(job, "low", 0))?;
         child.ready(job)?;
         Some((group, child))
     } else {

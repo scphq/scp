@@ -2,6 +2,7 @@ use super::discovery::{self, Discovery, file_error};
 use super::{last_error, state_error, token};
 use crate::discovery::Snapshot;
 use crate::path::PUBLICATION;
+use crate::publication;
 use crate::status::{Budget, retry_mutation};
 use crate::{Error, FileOptions, Holder, PrivateDir, RunId, encode_publication, parse_publication};
 use std::fs::File;
@@ -151,7 +152,13 @@ impl Drop for Exclusive {
     }
 }
 
+struct Published {
+    bytes: Vec<u8>,
+    lost_since: Option<Instant>,
+}
+
 struct Inner {
+    published: Mutex<Option<Published>>,
     exclusive: Mutex<Option<Arc<Exclusive>>>,
     active: Weak<Exclusive>,
     dir: PrivateDir,
@@ -231,6 +238,7 @@ impl RunLock {
         step(Step::RecordWritten);
         let ours = Self(Arc::new(Inner {
             record,
+            published: Mutex::new(None),
             active: Arc::downgrade(&lock),
             exclusive: Mutex::new(Some(lock)),
             dir: dir.clone(),
@@ -242,6 +250,11 @@ impl RunLock {
 
     pub fn run(&self) -> &RunId {
         &self.0.run
+    }
+
+    #[cfg(feature = "fixtures")]
+    pub(super) fn release_byte(&self) -> Result<(), Error> {
+        unlock(&self.0.active.upgrade().ok_or(Error::Identity)?.0)
     }
 
     pub(super) fn claim(&self) -> Result<Arc<Exclusive>, Error> {
@@ -262,6 +275,16 @@ impl RunLock {
     }
 
     pub(super) fn check_with(&self, budget: Budget) -> Result<(), Error> {
+        self.check_record(budget)?;
+        let mut published = self.0.published.lock().map_err(|_| Error::Identity)?;
+        if let Some(current) = published.as_mut() {
+            let seen = self.dir().observe_publication(&current.bytes);
+            current.lost_since = publication::check(current.lost_since, seen, Instant::now())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_record(&self, budget: Budget) -> Result<(), Error> {
         if discovery::locked(self.dir(), budget)?.as_ref() != Some(&self.0.record) {
             return Err(Error::Identity);
         }
@@ -289,13 +312,19 @@ impl RunLock {
         #[cfg(feature = "fixtures")]
         step(Step::Renamed);
         self.check_with(budget)?;
-        if discovery::publication(dir, budget)? != Some(expected) {
+        if discovery::publication(dir, budget)?.as_ref() != Some(&expected) {
             return Err(Error::Identity);
         }
-        budget.check(PUBLICATION, Instant::now())
+        budget.check(PUBLICATION, Instant::now())?;
+        *self.0.published.lock().map_err(|_| Error::Identity)? = Some(Published {
+            bytes: expected.bytes,
+            lost_since: None,
+        });
+        Ok(())
     }
 
     pub(super) fn withdraw(&self) -> Result<(), Error> {
+        *self.0.published.lock().map_err(|_| Error::Identity)? = None;
         self.dir().check()?;
         let lock = self.0.active.upgrade().ok_or(Error::Identity)?;
         remove(

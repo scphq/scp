@@ -47,6 +47,9 @@ pub fn prepare(job: &Job) -> Result<Cleanup> {
         18 => &["w0", "w1"],
         20 => &["hard", "symbolic"],
         24 => &["file", "folder", "none"],
+        31 => &["kept", "moved", "record", "lock", "folder", "publication"],
+        32 => &["broker", "moved", "sibling", "control"],
+        33 => &["crash", "close", "foreign"],
         _ => &[],
     };
     for suffix in siblings {
@@ -66,7 +69,7 @@ pub fn prepare(job: &Job) -> Result<Cleanup> {
         }
         _ => {}
     }
-    if !matches!(case, 19 | 24) {
+    if !matches!(case, 19 | 24 | 31..=33) {
         cleanup.trees.push(leaf);
     }
     for path in cleanup.trees.iter().chain(&cleanup.directories) {

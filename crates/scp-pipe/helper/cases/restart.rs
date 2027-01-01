@@ -75,7 +75,7 @@ fn broker(job: &Job) -> Result {
 }
 
 fn launch(group: &Group, job: &Job, role: &str) -> Result<Child> {
-    let child = group.spawn(job, role)?;
+    let child = group.spawn(job, role, 0)?;
     child.wait(job, &format!("live-{role}"))?;
     Ok(child)
 }

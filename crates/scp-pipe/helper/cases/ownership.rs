@@ -249,7 +249,7 @@ fn broker(job: &Job) -> Result {
 fn sequence(job: &Job) -> Result {
     let group = Group::new()?;
     for key in ["after", "open", "recheck", "control"] {
-        let child = group.spawn(job, key)?;
+        let child = group.spawn(job, key, 0)?;
         child.wait(job, &format!("live-{key}"))?;
         if key == "control" {
             for step in ["first", "last"] {

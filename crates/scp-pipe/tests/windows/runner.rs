@@ -456,10 +456,13 @@ pub fn run(launcher: PathBuf) -> ExitCode {
     let mut checks = 0;
     let end = Instant::now() + Duration::from_secs(12 * 60);
     match Suite::new(launcher, end) {
-        Ok(suite) => {
+        Ok(mut suite) => {
             for case in &cases {
-                if Instant::now() >= end {
-                    eprintln!("Windows suite exceeded 12 minutes");
+                if case.id == 31 {
+                    suite.end = end.min(Instant::now() + Duration::from_secs(60));
+                }
+                if Instant::now() >= suite.end {
+                    eprintln!("Windows suite deadline reached before case {}", case.id);
                     break;
                 }
                 match run_case(&suite, case, &mut checks) {

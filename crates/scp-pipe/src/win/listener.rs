@@ -225,7 +225,7 @@ impl Listener {
 
     pub fn withdraw(&self) -> Result<(), Error> {
         self.shared.checked(|_| {
-            self.shared.lock.check()?;
+            self.shared.lock.check_record(Budget::new(None))?;
             self.shared.lock.withdraw()
         })
     }

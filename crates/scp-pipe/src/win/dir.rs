@@ -1,5 +1,6 @@
 use super::open::{self, Mode};
 use super::{Handle, state, token, volume};
+use crate::publication::{self, Observation};
 use crate::status::Budget;
 use crate::{Error, descriptor::Kind, directory_bytes, identity::Identity, path};
 use std::env;
@@ -107,6 +108,11 @@ impl PrivateDir {
             return Err(state("directory", "final path changed"));
         }
         Ok(())
+    }
+
+    pub(super) fn observe_publication(&self, expected: &[u8]) -> Observation {
+        let opened = open::publication_once(&self.handle, &self.identity.sid);
+        publication::observe(expected, opened, |file| Ok(file.metadata()?.len()))
     }
 
     pub fn open_file(&self, name: &str, options: FileOptions) -> Result<PrivateFile, Error> {

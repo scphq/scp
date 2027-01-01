@@ -14,6 +14,8 @@ mod instances;
 mod name;
 #[cfg(any(windows, test))]
 mod path;
+#[cfg(any(windows, test))]
+mod publication;
 mod record;
 #[cfg(any(windows, test))]
 mod status;

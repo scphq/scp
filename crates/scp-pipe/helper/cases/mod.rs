@@ -6,6 +6,7 @@ mod lifecycle;
 mod oplock;
 mod ownership;
 mod records;
+mod reliability;
 mod remote;
 mod restart;
 mod starters;
@@ -56,6 +57,9 @@ pub fn run(job: &Job) -> Result {
         28 => integrity::sharing(job),
         29 => oplock::run(job),
         30 => restart::run(job),
+        31 => reliability::loss(job),
+        32 => reliability::inheritance::run(job),
+        33 => reliability::readers::run(job),
         _ => Err("unknown case".into()),
     }
 }

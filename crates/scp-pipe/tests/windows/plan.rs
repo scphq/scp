@@ -277,6 +277,56 @@ pub fn cases() -> Vec<Case> {
                 "delayed publish return-f9 dialing finished",
             )
         },
+        case(
+            31,
+            &[(
+                "s",
+                "a",
+                "kept-idle kept-rename kept-lock kept-pending kept-dial kept-accept kept-moved \
+                 record-idle record-size record-stop record-reason record-client record-server \
+                 record-withdrawn record-free record-dial \
+                 lock-idle lock-held lock-free lock-stop lock-reason lock-client lock-server \
+                 lock-survived lock-dial \
+                 folder-idle folder-narrow folder-stop folder-reason folder-client folder-server \
+                 folder-retained folder-restore folder-free folder-dial \
+                 publication-idle publication-busy publication-pending publication-stop \
+                 publication-reason publication-client publication-server publication-free \
+                 publication-dial",
+            )],
+            "",
+        ),
+        case(
+            32,
+            &[(
+                "s",
+                "a",
+                "spawn lock-held client close pipe-gone lock-free folder-free control-held \
+                 control-live joined control-free control-gone",
+            )],
+            "live checked",
+        ),
+        case(
+            33,
+            &[
+                (
+                    "s",
+                    "a",
+                    "crash-exit crash-start crash-echo close-ok close-gone close-start close-echo \
+                     foreign-close foreign-busy foreign-free",
+                ),
+                (
+                    "c",
+                    "a",
+                    "crash-held crash-size crash-unlinked crash-old crash-new crash-gone crash-dial \
+                     crash-peer crash-line close-held close-size close-absent close-unlinked \
+                     close-old close-new close-gone close-dial close-peer close-line \
+                     foreign-held foreign-absent",
+                ),
+            ],
+            "crash held-crash serving-crash answered-crash close held-close closed-close \
+             absent-close serving-close answered-close foreign held-foreign closed-foreign \
+             released-foreign",
+        ),
     ]
 }
 
@@ -320,6 +370,8 @@ impl Case {
                 .chain((0..=100).map(|n| format!("r{n}")))
                 .map(|name| child(&name, "ours published close"))
                 .collect(),
+            32 => vec![child("heir", "alive")],
+            33 => vec![child("seed", "stale")],
             _ => Vec::new(),
         }
     }
@@ -422,7 +474,7 @@ pub fn self_test() {
         }
         assert!(!roles.is_empty());
     }
-    assert_eq!(checks, 901);
-    assert_eq!(ids.len(), 29);
-    assert_eq!(ids, (1..=30).filter(|id| *id != 26).collect());
+    assert_eq!(checks, 990);
+    assert_eq!(ids.len(), 32);
+    assert_eq!(ids, (1..=33).filter(|id| *id != 26).collect());
 }

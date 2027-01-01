@@ -1,6 +1,7 @@
 use super::dir::FileOptions;
 use super::lock::Backoff;
 use super::{Handle, last_error, security, state, state_error};
+use crate::path::PUBLICATION;
 use crate::status::{self, Budget, Open};
 use crate::{Error, descriptor::Kind, path};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -70,7 +71,7 @@ pub(super) fn root(drive: char, budget: Budget) -> Result<Handle, Error> {
         None,
         &format!(r"\??\{drive}:\"),
         Mode::Ancestor,
-        budget,
+        Some(budget),
         None,
     )
 }
@@ -91,17 +92,36 @@ pub(super) fn relative(
         (_, Some(kind)) => Some(kind.build(user).map_err(|why| state(name, why))?),
         _ => return Err(Error::Identity),
     };
-    let handle = create(Some(parent), name, mode, budget, descriptor.as_deref())?;
+    let handle = create(
+        Some(parent),
+        name,
+        mode,
+        Some(budget),
+        descriptor.as_deref(),
+    )?;
     let publication = matches!(mode, Mode::File(options) if options.publication_reader(name));
     check(&handle, name, mode.kind(), user, publication)?;
     Ok(handle)
+}
+
+pub(super) fn publication_once(parent: &Handle, user: &[u8]) -> Result<std::fs::File, Error> {
+    let handle = create(
+        Some(parent),
+        PUBLICATION,
+        Mode::File(FileOptions::Read),
+        None,
+        None,
+    )?;
+    // Pending deletion is inconclusive even if the name opened successfully.
+    check(&handle, PUBLICATION, Some(Kind::File), user, false)?;
+    Ok(handle.into())
 }
 
 fn create(
     parent: Option<&Handle>,
     name: &str,
     mode: Mode,
-    budget: Budget,
+    retry_budget: Option<Budget>,
     descriptor: Option<&[u32]>,
 ) -> Result<Handle, Error> {
     let disposition = mode.disposition();
@@ -150,7 +170,7 @@ fn create(
                 0,
             )
         };
-        match status::open(status, publication) {
+        match status::open(status, publication && retry_budget.is_some()) {
             Open::Ready => break (raw, io),
             Open::CloseAndRetry => {
                 // SAFETY: STATUS_OPLOCK_BREAK_IN_PROGRESS also transfers a new handle.
@@ -159,12 +179,9 @@ fn create(
             Open::Retry => {}
             Open::Missing => return Err(Error::NotRunning),
             Open::Failed => {
-                if matches!(
-                    status,
-                    STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND
-                ) && disposition == FILE_OPEN
-                    && !matches!(mode, Mode::Ancestor)
-                {
+                let missing = status == STATUS_OBJECT_NAME_NOT_FOUND
+                    || (retry_budget.is_some() && status == STATUS_OBJECT_PATH_NOT_FOUND);
+                if missing && disposition == FILE_OPEN && !matches!(mode, Mode::Ancestor) {
                     return Err(Error::NotRunning);
                 }
                 // SAFETY: The status is a value returned by NtCreateFile.
@@ -172,7 +189,7 @@ fn create(
                 return Err(state_error(name, code));
             }
         }
-        retry.wait_for(budget, name)?;
+        retry.wait_for(retry_budget.ok_or(Error::Busy)?, name)?;
     };
     // SAFETY: A successful NtCreateFile returned one new handle.
     let handle = unsafe { Handle::from_raw_handle(raw) };

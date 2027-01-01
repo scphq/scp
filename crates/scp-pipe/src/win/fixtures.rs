@@ -32,6 +32,11 @@ pub fn bind_fixed(dir: &PrivateDir, deadline: Instant, run: RunId) -> Result<Lis
     }
 }
 
+/// Release the lock byte without closing the broker.
+pub fn release_lock(lock: &RunLock) -> Result<(), Error> {
+    lock.release_byte()
+}
+
 /// Force loss of every server instance, including pending and accepted connections.
 pub fn zero_instances(listener: &Listener) -> Result<(), Error> {
     listener.lose_instances()

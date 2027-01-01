@@ -212,7 +212,7 @@ pub fn sharing(job: &Job) -> Result {
     }
     if job.role == "s" {
         let group = Group::new()?;
-        success("crash", group.spawn(job, "seed")?.join(82))?;
+        success("crash", group.spawn(job, "seed", 0)?.join(82))?;
         let stale = std::fs::read(job.leaf().join("broker.pipe"))?;
         job.send("stale")?;
         job.wait("done-low")?;

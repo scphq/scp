@@ -88,7 +88,7 @@ impl Group {
         }
     }
 
-    pub fn spawn(&self, job: &Job, role: &str) -> Result<Child> {
+    pub fn spawn(&self, job: &Job, role: &str, inherit: i32) -> Result<Child> {
         let exe = std::env::current_exe()?;
         let path = job.root.join(format!("{role}.job"));
         let mut command = wide(format!("\"{}\" \"{}\"", exe.display(), path.display()));
@@ -133,7 +133,7 @@ impl Group {
                         command.as_mut_ptr(),
                         null(),
                         null(),
-                        0,
+                        inherit,
                         flags,
                         null(),
                         null(),
@@ -146,7 +146,7 @@ impl Group {
                         command.as_mut_ptr(),
                         null(),
                         null(),
-                        0,
+                        inherit,
                         flags,
                         null(),
                         null(),

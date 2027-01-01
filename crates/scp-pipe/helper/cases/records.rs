@@ -133,7 +133,7 @@ pub fn stale(job: &Job) -> Result {
         return Ok(());
     }
     let group = Group::new()?;
-    group.spawn(job, "dead")?.join(0)?;
+    group.spawn(job, "dead", 0)?.join(0)?;
     let holder = Holder {
         pid: std::process::id(),
         created: job.me.created,

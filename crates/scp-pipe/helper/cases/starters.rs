@@ -69,7 +69,7 @@ pub fn race(job: &Job) -> Result {
     let dir = state_dir(Some(job.leaf().as_os_str()))?;
     let group = Group::new()?;
     let children = (0..8)
-        .map(|n| group.spawn(job, &format!("w{n}")))
+        .map(|n| group.spawn(job, &format!("w{n}"), 0))
         .collect::<Result<Vec<_>>>()?;
     for child in &children {
         child.ready(job)?;
@@ -224,7 +224,7 @@ pub fn crashes(job: &Job) -> Result {
         drop(stale);
         let run = RunId::from_bytes([index as u8 + 1; 16]);
         job.put(&role, run)?;
-        let child = group.spawn(job, &role)?;
+        let child = group.spawn(job, &role, 0)?;
         success(&format!("exit{index}"), child.join(90 + index as u32))?;
         verify(job, index, step, &path, old, run)?;
         let absent = dial(&dir, deadline());
