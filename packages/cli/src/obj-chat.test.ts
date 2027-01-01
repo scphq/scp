@@ -4,6 +4,9 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { RelayUsage } from "./common"
+import { harnessPath } from "./test-setup"
+import { versions } from "./testing/side-chat"
+import { sideChatProgram } from "./side-chat-limits"
 import { membership } from "./session"
 import { BrokerUnavailable } from "@scp-dev/broker"
 import { RelayError } from "@scp-dev/core"
@@ -48,6 +51,11 @@ async function gone(pid: number): Promise<boolean> {
 
 const line = (fields: Record<string, unknown>) =>
   JSON.stringify({ scp: 1, event: "chat", chat: "chat_0123456789abcdef", endpoint: "chat-abcdef", token: "tok", ...fields })
+
+function fakePi(dir: string, script: string) {
+  writeFileSync(join(dir, "pi"), `#!/bin/sh\nif [ "$1" = --version ]; then echo ${versions.pi}; exit; fi\nfor prompt do :; done\n${script}`, { mode: 0o755 })
+  return { PATH: harnessPath(dir) }
+}
 
 const turnTag = { space: "local/scp", item: "obj_1", seq: 1, type: "chat", chat: "chat_0123456789abcdef" }
 
@@ -163,9 +171,8 @@ describe("the side-chat launcher", () => {
 
   test("a harness gets the digest but launcher diagnostics and broker requests do not", async () => {
     const dir = mkdtempSync(join(tmpdir(), "obj-chat-digest-"))
-    const harness = join(dir, "harness")
-    writeFileSync(harness, '#!/bin/sh\necho "$2" >&2\ncase "$2" in *"local decision"*) echo received;; esac\n', { mode: 0o755 })
-    const input = chatInput(line({ ...launch, harness, peek_digest: digest }))
+    const env = fakePi(dir, 'echo "$prompt" >&2\ncase "$prompt" in *"local decision"*) echo received;; esac\n')
+    const input = chatInput(line({ ...launch, harness: "pi", peek_digest: digest }))
     const calls: [string, Record<string, unknown>][] = []
     const logs: string[] = []
     let sent = false
@@ -181,7 +188,7 @@ describe("the side-chat launcher", () => {
         ],
       }
     }, calls)
-    expect(await runChat(input, { connect: async () => client as never, env: {}, log: (msg) => logs.push(msg) })).toBe("ended")
+    expect(await runChat(input, { connect: async () => client as never, env, log: (msg) => logs.push(msg) })).toBe("ended")
     expect(calls.find(([method]) => method === "obj_chat_reply")?.[1].text).toBe("received")
     expect(logs).toHaveLength(1)
     expect(JSON.stringify([calls, logs])).not.toMatch(/local decision|peek_digest/)
@@ -359,6 +366,14 @@ async function conversation(harness: string, outputs: Output[], fields: Record<s
 import { appendFileSync, existsSync, readFileSync } from "node:fs"
 const n = existsSync("runs") ? readFileSync("runs", "utf8").trim().split("\\n").length : 0
 const argv = process.argv.slice(2)
+if (argv[0] === "--version") {
+  console.log(${JSON.stringify(versions[program as keyof typeof versions])})
+  process.exit(0)
+}
+if (argv.includes("mcp")) {
+  console.log("[]")
+  process.exit(0)
+}
 appendFileSync("runs", JSON.stringify(argv) + "\\n")
 if (process.env.SCP_OBJ_CHAT !== "${input.chat}" || process.env.SCP_NAME) process.exit(8)
 const { out = "answer", err = "", code = 0, trap } = ${JSON.stringify(outputs)}[n] ?? {}
@@ -415,6 +430,8 @@ if (trap) {
       .split("\n")
       .map((row) => JSON.parse(row) as string[])
     const replies = calls.filter(([method]) => method === "obj_chat_reply").map(([, p]) => p.text)
+    const flags = sideChatProgram(harness)!.flags.map((flag) => (flag.includes("{name}") ? expect.stringMatching(/^.*scp-[a-f0-9-]+/) : flag))
+    for (const args of argv) expect(args.splice(program === "codex" || program === "opencode" ? 1 : 0, flags.length)).toEqual(flags)
     expect(argv).toHaveLength(outputs.length)
     expect(replies).toHaveLength(questions.length)
     if (outputs.some((o) => o.trap)) expect(readFileSync(join(dir, "terminated"), "utf8")).toBe("yes")
@@ -450,7 +467,11 @@ describe("side chat sessions", () => {
 
   for (const harness of ["grok", "muse"]) {
     test(`${harness} assigns a private UUID per chat on the same source, and resumes with just the question`, async () => {
-      const { argv, frames } = await conversation(harness, [{ out: "answer @id@" }, { out: "again @id@" }], { chat: "chat_a" })
+      const input = chatInput(line({ harness, chat: "chat_a", session: source, seed: "original decision" }))
+      const first = chatTurn(input, { forked: null, turns: [] }, "", "question 0")
+      const later = chatTurn(input, { forked: null, seededSession: { family: first.adapter!, id: first.id! }, turns: [] }, "", "question 1")
+      const argv = [first.argv.slice(1), later.argv.slice(1)]
+      const frames = [first, later].map((turn) => turnReply(turn, `answer ${turn.id}`).reply).join("")
       const id = argv[0]![harness === "grok" ? 1 : 2]!
       expect(id).toMatch(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/)
       expect(id).not.toBe(source)
@@ -541,7 +562,7 @@ describe("side chat sessions", () => {
     })
   }
 
-  for (const harness of ["pi", "opencode", "agy", "claude-code"]) {
+  for (const harness of ["pi", "opencode", "claude-code"]) {
     test(`seeded ${harness} rebuilds with recent turns`, async () => {
       const { argv } = await conversation(harness, [opened, {}], { mode: "seeded" })
       const flags = { opencode: ["run"], "claude-code": ["-p", "--"] }[harness] ?? ["-p"]
@@ -748,8 +769,7 @@ describe("the side-chat launcher's lifetime", () => {
     expect(calls.filter(([method]) => method === "hello").at(-1)).toEqual(["hello", { resume: "resume-1" }])
 
     const dir = mkdtempSync(join(tmpdir(), "obj-chat-stop-"))
-    const harness = join(dir, "harness")
-    writeFileSync(harness, "#!/bin/sh\necho answer\n", { mode: 0o755 })
+    const env = fakePi(dir, "echo answer\n")
     const message = { id: "m3", seq: 3, thread: "chat:chat_0123456789abcdef", obj: turnTag, body: { text: "why?" }, from: { address: "local/" } }
     const replies: unknown[] = []
     const first = fakeClient((method, params) => {
@@ -766,20 +786,14 @@ describe("the side-chat launcher's lifetime", () => {
       if (method === "obj_chat_state") return { state: inboxes > 1 ? "ended" : "ready" }
     }, calls)
     const connects = [first, second]
-    expect(
-      await runChat(
-        { ...input, harness },
-        deps(async () => connects.shift()!),
-      ),
-    ).toBe("ended")
+    expect(await runChat({ ...input, harness: "pi" }, { ...deps(async () => connects.shift()!), env })).toBe("ended")
     expect(replies).toEqual(["chat_0123456789abcdef:m3", "chat_0123456789abcdef:m3"])
   })
 
   test("a message on the chat's thread runs a turn only when the server tagged it as this chat's turn", async () => {
     const dir = mkdtempSync(join(tmpdir(), "obj-chat-tag-"))
     const runs = join(dir, "runs")
-    const harness = join(dir, "harness")
-    writeFileSync(harness, `#!/bin/sh\necho run >> ${runs}\necho "the answer"\n`, { mode: 0o755 })
+    const env = fakePi(dir, `echo run >> ${runs}\necho "the answer"\n`)
     const thread = "chat:chat_0123456789abcdef"
     const from = { address: "local/" }
     const messages = [
@@ -795,7 +809,7 @@ describe("the side-chat launcher's lifetime", () => {
       if (method === "obj_chat_state") return { state: inboxes > 1 ? "ended" : "ready" }
     }, calls)
     const logged: string[] = []
-    expect(await runChat({ ...input, harness }, { ...deps(async () => client), log: (line: string) => logged.push(line) })).toBe("ended")
+    expect(await runChat({ ...input, harness: "pi" }, { ...deps(async () => client), env, log: (line: string) => logged.push(line) })).toBe("ended")
     expect(readFileSync(runs, "utf8")).toBe("run\n")
     expect(calls.filter(([method]) => method === "obj_chat_reply").map(([, params]) => params.client_id)).toEqual(["chat_0123456789abcdef:m4"])
     expect(calls.filter(([method]) => method === "ack").map(([, params]) => params.seqs)).toEqual([[1], [2], [3], [4]])
@@ -823,8 +837,7 @@ describe("the side-chat launcher's lifetime", () => {
   test("a reply the connection lost is sent again for the same message after the reconnect, without running the turn again", async () => {
     const dir = mkdtempSync(join(tmpdir(), "obj-chat-turns-"))
     const runs = join(dir, "runs")
-    const harness = join(dir, "harness")
-    writeFileSync(harness, `#!/bin/sh\necho "$2" >> ${runs}\necho "the answer"\n`, { mode: 0o755 })
+    const env = fakePi(dir, `echo "$prompt" >> ${runs}\necho "the answer"\n`)
     const calls: [string, Record<string, unknown>][] = []
     const message = { id: "m7", seq: 7, thread: "chat:chat_0123456789abcdef", obj: turnTag, body: { text: "why?" }, from: { address: "local/" } }
     let replies = 0
@@ -844,12 +857,7 @@ describe("the side-chat launcher's lifetime", () => {
       if (method === "obj_chat_state") return { state: inboxes > 2 ? "ended" : "ready" }
     }, calls)
     const connects = [first, second]
-    expect(
-      await runChat(
-        { ...input, harness },
-        deps(async () => connects.shift()!),
-      ),
-    ).toBe("ended")
+    expect(await runChat({ ...input, harness: "pi" }, { ...deps(async () => connects.shift()!), env })).toBe("ended")
     const prompts = readFileSync(runs, "utf8")
     expect(prompts.split(CHAT_RULES)).toHaveLength(3)
     expect(prompts.match(/Person: why\?\n\nYou: the answer/g)).toHaveLength(1)
@@ -867,10 +875,7 @@ describe("the side-chat launcher's lifetime", () => {
 
   test("a broker lost during a turn stops the turn's harness, a child that ignores SIGTERM included, before the launcher ends", async () => {
     const dir = mkdtempSync(join(tmpdir(), "obj-chat-slow-"))
-    const harness = join(dir, "harness")
-    writeFileSync(harness, `#!/bin/sh\necho $$ > ${dir}/pid\nsh -c 'trap "" TERM; echo $$ > ${dir}/stubborn; while :; do sleep 1; done' &\nsleep 600\n`, {
-      mode: 0o755,
-    })
+    const env = fakePi(dir, `echo $$ > ${dir}/pid\nsh -c 'trap "" TERM; echo $$ > ${dir}/stubborn; while :; do sleep 1; done' &\nsleep 600\n`)
     const calls: [string, Record<string, unknown>][] = []
     const client = fakeClient((method) => {
       if (method === "inbox") {
@@ -881,11 +886,14 @@ describe("the side-chat launcher's lifetime", () => {
     let tries = 0
     const started = Date.now()
     const exit = await runChat(
-      { ...input, harness },
-      deps(async () => {
-        if (++tries === 1) return client
-        throw new BrokerUnavailable("no relay broker")
-      }),
+      { ...input, harness: "pi" },
+      {
+        ...deps(async () => {
+          if (++tries === 1) return client
+          throw new BrokerUnavailable("no relay broker")
+        }),
+        env,
+      },
     )
     expect(exit).toBe("broker_lost")
     expect(Date.now() - started).toBeLessThan(15_000)
@@ -894,8 +902,7 @@ describe("the side-chat launcher's lifetime", () => {
 
   test("a chat ended during a turn stops the turn's harness, though the launcher's broker connection stays open", async () => {
     const dir = mkdtempSync(join(tmpdir(), "obj-chat-ended-"))
-    const harness = join(dir, "harness")
-    writeFileSync(harness, `#!/bin/sh\necho $$ > ${dir}/pid\nsleep 600\n`, { mode: 0o755 })
+    const env = fakePi(dir, `echo $$ > ${dir}/pid\nsleep 600\n`)
     const calls: [string, Record<string, unknown>][] = []
     let reports = 0
     let served = false
@@ -908,10 +915,7 @@ describe("the side-chat launcher's lifetime", () => {
       }
     }, calls)
     const started = Date.now()
-    const exit = await runChat(
-      { ...input, harness },
-      deps(async () => client),
-    )
+    const exit = await runChat({ ...input, harness: "pi" }, { ...deps(async () => client), env })
     expect(exit).toBe("ended")
     expect(Date.now() - started).toBeLessThan(15_000)
     expect(calls.some(([method]) => method === "obj_chat_reply")).toBe(false)
@@ -1048,8 +1052,7 @@ describe("chat_sync confirmation", () => {
 
   test("chat_sync awaits explicit ready before each turn and discards a pending reply on refusal", async () => {
     const dir = mkdtempSync(join(tmpdir(), "chat-confirm-"))
-    const harness = join(dir, "run")
-    writeFileSync(harness, `#!/bin/sh\necho turn >> "${dir}/turns"\necho answer\n`, { mode: 0o755 })
+    const env = fakePi(dir, `echo turn >> "${dir}/turns"\necho answer\n`)
     const calls: [string, Record<string, unknown>][] = []
     const answers = [{ state: "ready" }, {}, { state: "starting" }, { state: "ready" }, new RelayError("not_found", "gone")]
     const client = fakeClient((method) => {
@@ -1060,10 +1063,10 @@ describe("chat_sync confirmation", () => {
     try {
       expect(
         await runChat(
-          { ...input, harness },
+          { ...input, harness: "pi" },
           {
             connect: async () => client as never,
-            env: {},
+            env,
             sleep: async () => {
               expect(existsSync(join(dir, "turns"))).toBe(false)
               retries++
@@ -1114,8 +1117,7 @@ describe("chat_sync confirmation", () => {
 
   test("chat_sync stops a running process group while the local connection and its single state request hang", async () => {
     const dir = mkdtempSync(join(tmpdir(), "chat-hung-"))
-    const harness = join(dir, "run")
-    writeFileSync(harness, `#!/bin/sh\nsleep 40 &\necho $$ $! > "${dir}/pids"\nwait\necho late\n`, { mode: 0o755 })
+    const env = fakePi(dir, `sleep 40 &\necho $$ $! > "${dir}/pids"\nwait\necho late\n`)
     const calls: [string, Record<string, unknown>][] = []
     let now = 0
     let fire: (() => void) | undefined
@@ -1130,10 +1132,10 @@ describe("chat_sync confirmation", () => {
       if (method === "inbox") return { messages: [turn] }
     }, calls)
     const result = runChat(
-      { ...input, harness },
+      { ...input, harness: "pi" },
       {
         connect: async () => client as never,
-        env: {},
+        env,
         now: () => now,
         after: (ms, fn) => {
           expect(ms).toBe(60_000)

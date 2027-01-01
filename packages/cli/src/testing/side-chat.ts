@@ -6,7 +6,7 @@ import { chatInput, runChat } from "../obj-chat"
 
 export const source = "10447f74-4016-4130-98c4-a10bd45ecabd"
 export const session = "22098bda-57cf-46cc-a32e-0badeb443f9f"
-export const versions = { claude: "2.1.337 (Claude Code)", codex: "codex-cli 0.177.1", opencode: "1.19.6", pi: "1.8.0" }
+export const versions = { claude: "2.1.337 (Claude Code)", codex: "codex-cli 0.177.1", opencode: "1.18.34", pi: "1.1.0" }
 
 type Run = { argv: string[]; names: string[]; config?: string; pid: number }
 type Options = { version?: string; failure?: "slow" | "error"; mode?: "fork" | "seeded"; failFork?: boolean; questions?: string[] }

@@ -1,0 +1,72 @@
+[
+  {
+    "names": ["claude", "claude-code"],
+    "program": "claude",
+    "label": "Claude Code",
+    "pattern": "^(\\d+\\.\\d+\\.\\d+) \\(Claude Code\\)$",
+    "floor": "2.1.337",
+    "tested": ["2.1.337", "2.1.358"],
+    "flags": ["--restricted", "--strict-mcp-config", "--tools", ""],
+    "env": {}
+  },
+  {
+    "names": ["codex"],
+    "program": "codex",
+    "label": "Codex",
+    "pattern": "^codex-cli (\\d+\\.\\d+\\.\\d+)$",
+    "floor": "0.177.1",
+    "tested": ["0.177.1", "0.180.0"],
+    "flags": [
+      "-c",
+      "default_permissions=\"{name}\"",
+      "-c",
+      "permissions.{name}.filesystem={\":root\"=\"deny\"}",
+      "-c",
+      "approval_policy=\"never\"",
+      "--ignore-rules",
+      "--disable",
+      "hooks",
+      "--disable",
+      "apps",
+      "--disable",
+      "plugins",
+      "-c",
+      "web_search=\"disabled\"",
+      "-c",
+      "shell_environment_policy.inherit=\"core\"",
+      "--disable",
+      "shell_tool",
+      "--disable",
+      "unified_exec",
+      "--disable",
+      "multi_agent",
+      "--disable",
+      "goals",
+      "--disable",
+      "view_image"
+    ],
+    "env": {}
+  },
+  {
+    "names": ["opencode"],
+    "program": "opencode",
+    "label": "OpenCode",
+    "pattern": "^(\\d+\\.\\d+\\.\\d+)$",
+    "floor": "1.18.34",
+    "tested": ["1.18.34", "1.19.6"],
+    "flags": ["--pure", "--agent", "{name}"],
+    "env": {
+      "OPENCODE_CONFIG_CONTENT": "{\"agent\":{\"{name}\":{\"mode\":\"primary\",\"permission\":{\"*\":\"deny\"}}}}"
+    }
+  },
+  {
+    "names": ["pi"],
+    "program": "pi",
+    "label": "Pi",
+    "pattern": "^(\\d+\\.\\d+\\.\\d+)$",
+    "floor": "1.1.0",
+    "tested": ["1.1.0", "1.8.0", "1.12.0"],
+    "flags": ["--no-tools", "--no-mcp", "--no-extensions"],
+    "env": {}
+  }
+]

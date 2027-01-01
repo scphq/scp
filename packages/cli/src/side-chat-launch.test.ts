@@ -4,6 +4,12 @@ import { launch, session, source } from "./testing/side-chat"
 const EXPECTED = {
   claude: ["--restricted", "--strict-mcp-config", "--tools", ""],
   codex: [
+    "-c",
+    'default_permissions="{name}"',
+    "-c",
+    'permissions.{name}.filesystem={":root"="deny"}',
+    "-c",
+    'approval_policy="never"',
     "--ignore-rules",
     "--disable",
     "hooks",
@@ -11,6 +17,10 @@ const EXPECTED = {
     "apps",
     "--disable",
     "plugins",
+    "-c",
+    'web_search="disabled"',
+    "-c",
+    'shell_environment_policy.inherit="core"',
     "--disable",
     "shell_tool",
     "--disable",
@@ -22,19 +32,9 @@ const EXPECTED = {
     "--disable",
     "view_image",
     "-c",
-    'default_permissions="scp"',
-    "-c",
-    'permissions.scp.filesystem={":root"="deny"}',
-    "-c",
-    'approval_policy="never"',
-    "-c",
-    'web_search="disabled"',
-    "-c",
-    'shell_environment_policy.inherit="core"',
-    "-c",
     "mcp_servers.fixture.enabled=false",
   ],
-  opencode: ["--pure", "--agent"],
+  opencode: ["--pure", "--agent", "{name}"],
   pi: ["--no-tools", "--no-mcp", "--no-extensions"],
 }
 
@@ -57,22 +57,25 @@ for (const program of ["claude", "codex", "opencode", "pi"] as const) {
         expect(argv).not.toContain(question)
         for (const arg of args) expect(arg).not.toStartWith("-")
       }
-      const agents = new Set<string>()
+      const names = new Set<string>()
       for (const [i, { argv, config }] of turns.entries()) {
-        const flags = EXPECTED[program]
-        for (let j = 0; j < flags.length; j++) {
-          const flag = flags[j]!
-          const value = flags[j + 1]
-          if (value !== undefined && !value.startsWith("-")) {
-            expect(
-              argv.some((arg, k) => arg === flag && argv[k + 1] === value),
-              `${flag} ${value} in ${JSON.stringify(argv)}`,
-            ).toBe(true)
-            j++
-          } else expect(argv).toContain(flag)
+        const name = program === "opencode" ? argv[argv.indexOf("--agent") + 1] : argv[2]?.match(/^default_permissions="([\w-]+)"$/)?.[1]
+        const flags = EXPECTED[program].map((arg) => arg.replace("{name}", name ?? ""))
+        const start = program === "codex" || program === "opencode" ? 1 : 0
+        expect(argv.slice(start, start + flags.length)).toEqual(flags)
+        if (program === "codex" || program === "opencode") {
+          expect(name).toBeTruthy()
+          names.add(name!)
+        }
+        if (program === "codex") {
+          expect(argv[0]).toBe("exec")
+          if (i) expect(argv[1 + flags.length]).toBe("resume")
+          const checks = runs.slice(4 * i + 1, 4 * i + 3)
+          const list = flags.filter((flag) => flag !== "--ignore-rules")
+          expect(checks.map((run) => run.argv)).toEqual([list.slice(0, -2), list].map((args) => [...args, "mcp", "list", "--json"]))
         }
         if (program === "claude") {
-          for (const flag of flags) expect(argv.indexOf(flag)).toBeLessThan(argv.indexOf("-p"))
+          expect(argv[flags.length]).toBe("-p")
           const fork = mode === "fork" || (mode === "fallback" && i === 0)
           expect(argv.includes("--fork-session")).toBe(fork && i === 0)
           expect(argv.includes("--resume")).toBe(fork)
@@ -83,12 +86,11 @@ for (const program of ["claude", "codex", "opencode", "pi"] as const) {
           expect(argv).toContain(session)
         }
         if (program === "opencode") {
-          const name = argv[argv.indexOf("--agent") + 1]!
-          expect(JSON.parse(config!).agent[name]).toMatchObject({ mode: "primary", permission: { "*": "deny" } })
-          agents.add(name)
+          expect(argv[0]).toBe("run")
+          expect(JSON.parse(config!).agent[name!]).toMatchObject({ mode: "primary", permission: { "*": "deny" } })
         }
       }
-      if (program === "opencode") expect(agents.size).toBe(2)
+      if (program === "opencode" || program === "codex") expect(names.size).toBe(2)
       for (const run of runs) expect(run.names).not.toContain("SCP_TOKEN")
       const steps = runs.map(({ argv }) => {
         if (argv[0] === "--version") return "version"

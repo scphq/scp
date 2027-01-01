@@ -79,8 +79,15 @@ async function sideChat(start: Start, session?: string) {
   const dir = mkdtempSync(join(tmpdir(), "scp-obj-chat-"));
   const programs = bin({
     codex: `#!/bin/sh
+if [ "$1" = --version ]; then echo "codex-cli 0.177.1"; exit; fi
+for arg do if [ "$arg" = mcp ]; then echo '[]'; exit; fi; done
 echo $PPID > ${dir}/launcher
 echo run >> ${dir}/runs
+printf '%s\\0' "$1" >> ${dir}/argv
+shift
+while [ "$1" = "-c" ] || [ "$1" = "--disable" ] || [ "$1" = "--ignore-rules" ]; do
+  if [ "$1" = "--ignore-rules" ]; then shift; else shift 2; fi
+done
 printf '%s\\0' "$@" >> ${dir}/argv
 ${session ? `printf '%s\\n' 'OpenAI Codex' '--------' 'session id: ${session}' '--------' >&2` : ""}
 for prompt do :; done
