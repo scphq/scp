@@ -312,7 +312,10 @@ mod tests {
 
     #[test]
     fn posix_claude_start_checks_only_the_first_matching_prefix() {
-        let prefixes = ["/bin/tool".to_owned(), "/bin/tool 'a hook other'".to_owned()];
+        let prefixes = [
+            "/bin/tool".to_owned(),
+            "/bin/tool 'a hook other'".to_owned(),
+        ];
         let handler = serde_json::json!({
             "type": "command",
             "command": "/bin/tool 'a hook other' hook claude"

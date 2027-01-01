@@ -75,7 +75,11 @@ mod tests {
         for case in cases {
             let path = case["path"].as_str().unwrap();
             let session = case["session"].as_str().unwrap();
-            assert_eq!(case["win32"], is_windows_transcript(path, session), "{case}");
+            assert_eq!(
+                case["win32"],
+                is_windows_transcript(path, session),
+                "{case}"
+            );
         }
     }
 

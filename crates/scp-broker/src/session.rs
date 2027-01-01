@@ -1754,7 +1754,11 @@ mod tests {
             let params = Map::from_iter([("transcript_path".into(), json!(path))]);
             for (windows, key) in [(true, "win32"), (false, "posix_slash")] {
                 let expected = case[key].as_bool().unwrap().then_some(path);
-                assert_eq!(event_transcript(&params, session, windows), expected, "{case}");
+                assert_eq!(
+                    event_transcript(&params, session, windows),
+                    expected,
+                    "{case}"
+                );
             }
         }
     }

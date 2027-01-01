@@ -1219,7 +1219,11 @@ mod path_tests {
             let path = case["path"].as_str().unwrap();
             let session = case["session"].as_str().unwrap();
             for (windows, key) in [(true, "win32"), (false, "posix_suffix")] {
-                assert_eq!(case[key], is_transcript_of(path, session, windows), "{case}");
+                assert_eq!(
+                    case[key],
+                    is_transcript_of(path, session, windows),
+                    "{case}"
+                );
             }
         }
     }
