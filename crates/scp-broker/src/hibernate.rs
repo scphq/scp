@@ -1,5 +1,6 @@
 //! Hibernation: a provider suspends a local agent's session and its wake hook resumes it once mail arrives.
 
+use scp_core::harness_path::{is_drive_root, is_harness_path};
 use scp_core::protocol::{ErrorCode, SPAWN_PROVIDER};
 use serde_json::{Map, Value, json};
 
@@ -47,6 +48,10 @@ fn revive_session(value: &str) -> bool {
 
 /// the revive record `{harness, session, cwd, argv, via?}` a hibernation ref holds
 pub fn revive_record(reference: Option<&str>) -> Option<Map<String, Value>> {
+    revive_record_for(reference, cfg!(windows))
+}
+
+fn revive_record_for(reference: Option<&str>, windows: bool) -> Option<Map<String, Value>> {
     let reference = reference.filter(|r| r.starts_with('{'))?;
     let record = serde_json::from_str::<Value>(reference).ok()?;
     let record = record.as_object()?;
@@ -54,9 +59,14 @@ pub fn revive_record(reference: Option<&str>) -> Option<Map<String, Value>> {
     let session = record.get("session")?.as_str()?;
     let cwd = record.get("cwd")?.as_str()?;
     let argv = record.get("argv")?.as_array()?;
+    let valid_cwd = if windows {
+        is_harness_path(cwd, windows) && !is_drive_root(cwd)
+    } else {
+        cwd.starts_with('/')
+    };
     if !valid_harness(harness)
         || !revive_session(session)
-        || !cwd.starts_with('/')
+        || !valid_cwd
         || argv.is_empty()
         || !argv.iter().all(Value::is_string)
     {
@@ -511,6 +521,26 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revive_record_spawn_directories() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../packages/core/src/testing/fixtures/harness-paths.json"
+        ))
+        .unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let record = json!({
+                "harness": "codex", "session": "s", "argv": ["codex"], "cwd": case["path"]
+            });
+            let reference = record.to_string();
+            for (windows, key) in [(true, "win32"), (false, "posix")] {
+                let expected = case[key] == true && !(windows && case["root"] == true);
+                let revived = revive_record_for(Some(&reference), windows);
+                assert_eq!(revived.is_some(), expected, "{case}");
+            }
+        }
+    }
 
     #[test]
     fn revive_records_need_every_field() {

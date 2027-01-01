@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use scp_core::harness_path::is_harness_path;
 use serde_json::{Map, Value};
 
 use crate::core::now_ms;
@@ -129,7 +130,7 @@ async fn watch(live: Arc<Live>) {
 }
 
 /// the first absolute of the hook's cwd, its $PWD and its $HOME, else `/`
-fn hook_cwd(params: &HookParams) -> String {
+fn hook_cwd(params: &HookParams, windows: bool) -> String {
     [
         params.cwd.as_ref(),
         params.env.get("PWD"),
@@ -137,7 +138,7 @@ fn hook_cwd(params: &HookParams) -> String {
     ]
     .into_iter()
     .flatten()
-    .find(|path| path.starts_with('/'))
+    .find(|path| is_harness_path(path, windows))
     .cloned()
     .unwrap_or_else(|| "/".into())
 }
@@ -158,7 +159,7 @@ impl HookHandler for Renderer {
             config_dir: self.config_dir.clone(),
         });
         let hook = Hook {
-            cwd: hook_cwd(&params),
+            cwd: hook_cwd(&params, cfg!(windows)),
             args: params.args,
             payload: params.payload,
             env: params.env.into_iter().collect(),
@@ -181,3 +182,38 @@ impl HookHandler for Renderer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn hook_cwd_falls_back_to_an_absolute_directory() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../packages/core/src/testing/fixtures/harness-paths.json"
+        ))
+        .unwrap();
+        assert!(!cases.is_empty());
+        let mut params = HookParams {
+            args: Vec::new(),
+            payload: Map::new(),
+            cwd: None,
+            env: Default::default(),
+            origin: 0.0,
+            ends: 0.0,
+            ppid: 0,
+            procs: Vec::new(),
+            harness_pid: None,
+        };
+        for case in cases {
+            let path = case["path"].as_str().unwrap();
+            params.cwd = Some(path.to_owned());
+            for (windows, key) in [(true, "win32"), (false, "posix")] {
+                let pwd = if windows { "C:/pwd" } else { "/pwd" };
+                params.env.insert("PWD".into(), pwd.into());
+                let expected = if case[key] == true { path } else { pwd };
+                assert_eq!(hook_cwd(&params, windows), expected, "{case}");
+            }
+        }
+    }
+}

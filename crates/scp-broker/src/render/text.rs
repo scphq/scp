@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use regex::Regex;
+use scp_core::harness_path::{is_harness_path, is_windows_transcript};
 use scp_core::protocol::{CLI_NAME, LIMITS};
 use scp_mcp::render::{PREAMBLE, js_space, short_id, wrap_message};
 use scp_mcp::tools::{js, truthy};
@@ -397,6 +398,14 @@ pub struct HookEvent {
 
 /// the event a hook payload names, from snake_case or camelCase keys; agy names it in argv
 pub fn map_hook_payload(payload: &Json, event_arg: Option<&str>) -> Option<HookEvent> {
+    map_hook_payload_for(payload, event_arg, cfg!(windows))
+}
+
+fn map_hook_payload_for(
+    payload: &Json,
+    event_arg: Option<&str>,
+    windows: bool,
+) -> Option<HookEvent> {
     let event =
         event_name(as_string(field(payload, &["hook_event_name", "hookEventName"])).or(event_arg));
     let cwd = as_string(payload.get("cwd")).or_else(|| {
@@ -420,7 +429,9 @@ pub fn map_hook_payload(payload: &Json, event_arg: Option<&str>) -> Option<HookE
         take_units(&full, 64).to_string()
     });
     let base = HookEvent {
-        cwd: cwd.filter(|c| c.starts_with('/')).map(String::from),
+        cwd: cwd
+            .filter(|c| is_harness_path(c, windows))
+            .map(String::from),
         agent,
         ..HookEvent::default()
     };
@@ -824,10 +835,17 @@ pub fn prompt_title(prompt: Option<&str>) -> Option<String> {
     title_text(first)
 }
 
+fn is_transcript_of(path: &str, session: &str, windows: bool) -> bool {
+    if windows {
+        return is_windows_transcript(path, session);
+    }
+    path.starts_with('/') && path.ends_with(&format!("/{session}.jsonl"))
+}
+
 /// the newest name Claude Code wrote near a transcript's end: one the user gave it, else its own summary
 pub fn transcript_title(path: Option<&str>, session: Option<&str>) -> Option<String> {
     let (path, session) = (path?, session?);
-    if !path.starts_with('/') || !path.ends_with(&format!("/{session}.jsonl")) {
+    if !is_transcript_of(path, session, cfg!(windows)) {
         return None;
     }
     let mut file = std::fs::OpenOptions::new()
@@ -1162,4 +1180,51 @@ pub fn hook_args(args: &[String]) -> Vec<&str> {
         })
         .map(|(_, arg)| arg.as_str())
         .collect()
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mapped_hook_working_directories() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../packages/core/src/testing/fixtures/harness-paths.json"
+        ))
+        .unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let path = case["path"].as_str().unwrap();
+            for payload in [json!({"cwd": path}), json!({"workspacePaths": [path]})] {
+                let payload = payload.as_object().unwrap();
+                let trimmed = js_trim(path);
+                for windows in [true, false] {
+                    let event = map_hook_payload_for(payload, Some("SessionStart"), windows);
+                    let expected = is_harness_path(trimmed, windows).then_some(trimmed);
+                    assert_eq!(event.unwrap().cwd.as_deref(), expected, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transcript_title_paths() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../packages/core/src/testing/fixtures/harness-transcripts.json"
+        ))
+        .unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let path = case["path"].as_str().unwrap();
+            let session = case["session"].as_str().unwrap();
+            for (windows, key) in [(true, "win32"), (false, "posix_suffix")] {
+                assert_eq!(
+                    case[key],
+                    is_transcript_of(path, session, windows),
+                    "{case}"
+                );
+            }
+        }
+    }
 }

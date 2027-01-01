@@ -175,12 +175,24 @@ fn strip_guard(command: &str) -> String {
     command.to_owned()
 }
 
+fn strip_launcher<'a>(command: &'a str, prefix: &str, windows: bool) -> Option<&'a str> {
+    if !windows {
+        return command.strip_prefix(prefix);
+    }
+    let (head, tail) = command.split_at_checked(prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then_some(tail)
+}
+
 pub fn our_command(full: &str, prefixes: &[String]) -> bool {
+    our_command_for(full, prefixes, cfg!(windows))
+}
+
+fn our_command_for(full: &str, prefixes: &[String], windows: bool) -> bool {
     let command = strip_guard(full);
     runs_our_hook(&command)
-        || prefixes
-            .iter()
-            .any(|prefix| command.starts_with(&format!("{prefix} hook ")))
+        || prefixes.iter().any(|prefix| {
+            strip_launcher(&command, prefix, windows).is_some_and(|rest| rest.starts_with(" hook "))
+        })
 }
 
 pub fn claude_settings(env: &Env, project: &str, scope: &str) -> String {
@@ -227,17 +239,17 @@ pub fn shell_quote(word: &str) -> String {
     }
 }
 
-fn claude_start(handler: &Value, prefixes: &[String]) -> bool {
+fn claude_start(handler: &Value, prefixes: &[String], windows: bool) -> bool {
     let Some(command) = handler["command"].as_str() else {
         return false;
     };
-    if handler["type"] != "command" || !our_command(command, prefixes) {
+    if handler["type"] != "command" || !our_command_for(command, prefixes, windows) {
         return false;
     }
     let plain = strip_guard(command);
     let plain = prefixes
         .iter()
-        .find_map(|prefix| plain.strip_prefix(prefix.as_str()))
+        .find_map(|prefix| strip_launcher(&plain, prefix, windows))
         .filter(|rest| rest.starts_with(" hook "))
         .unwrap_or(&plain);
     let mut words = plain.split(js_space).filter(|s| !s.is_empty());
@@ -247,6 +259,10 @@ fn claude_start(handler: &Value, prefixes: &[String]) -> bool {
 }
 
 pub fn claude_hooks_installed(env: &Env, cwd: &str) -> bool {
+    claude_hooks_installed_for(env, cwd, cfg!(windows))
+}
+
+fn claude_hooks_installed_for(env: &Env, cwd: &str, windows: bool) -> bool {
     let project = git_toplevel(cwd).unwrap_or_else(|| cwd.to_owned());
     let launcher = crate::spawn::named_launcher(env).unwrap_or_else(|| {
         std::env::args_os()
@@ -283,7 +299,7 @@ pub fn claude_hooks_installed(env: &Env, cwd: &str) -> bool {
                     .map(Vec::as_slice)
                     .unwrap_or_default()
             },
-            |handler| Ok(claude_start(handler, &prefixes)),
+            |handler| Ok(claude_start(handler, &prefixes, windows)),
         );
     }
     found
@@ -293,6 +309,65 @@ pub fn claude_hooks_installed(env: &Env, cwd: &str) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn posix_claude_start_checks_only_the_first_matching_prefix() {
+        let prefixes = [
+            "/bin/tool".to_owned(),
+            "/bin/tool 'a hook other'".to_owned(),
+        ];
+        let handler = serde_json::json!({
+            "type": "command",
+            "command": "/bin/tool 'a hook other' hook claude"
+        });
+        assert!(claude_start(&handler, &prefixes[1..], false));
+        assert!(!claude_start(&handler, &prefixes, false));
+    }
+
+    #[test]
+    fn hook_launcher_case_and_session_start() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../packages/cli/src/testing/fixtures/hook-launchers.json"
+        ))
+        .unwrap();
+        assert!(!cases.is_empty());
+        let root = std::env::temp_dir().join(format!("scp-launchers-{}", std::process::id()));
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let project = root.to_str().unwrap();
+        for case in cases {
+            let env = Env::from([
+                ("CLAUDE_CONFIG_DIR".into(), project.into()),
+                (crate::spawn::CLI_ARGV.into(), case["launcher"].to_string()),
+            ]);
+            let command = case["command"].as_str().unwrap();
+            let prefix = crate::spawn::named_launcher(&env)
+                .unwrap()
+                .iter()
+                .map(|word| shell_quote(word))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let prefixes = [prefix];
+            for (windows, key) in [(true, "win32"), (false, "posix")] {
+                let ours = our_command_for(command, &prefixes, windows);
+                assert_eq!(case[key], ours, "{case}");
+                for (line, enabled) in [
+                    (command.to_owned(), true),
+                    (command.replace(" claude", " CLAUDE"), false),
+                    (format!("{command} --cowork-only"), false),
+                    (format!("{command} --COWORK-ONLY"), true),
+                ] {
+                    let handler = serde_json::json!({"type": "command", "command": line});
+                    let config = serde_json::json!({
+                        "hooks": {"SessionStart": [{"hooks": [handler]}]}
+                    });
+                    fs::write(root.join("settings.json"), config.to_string()).unwrap();
+                    let installed = claude_hooks_installed_for(&env, project, windows);
+                    assert_eq!(installed, ours && enabled, "{case}");
+                }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn only_enabled_session_start_hooks_count() {

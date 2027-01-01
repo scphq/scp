@@ -101,6 +101,7 @@ import {
   type ScopeWorld,
 } from "./scopes"
 import type { JudgeAuditDetail, JudgeAuditEvent } from "./judge"
+import { isWindowsTranscript, runtimePlatform, TRANSCRIPT_CHARS } from "./harness-path"
 import { handbackOutput } from "./handback"
 import { findSecret, redactSecrets } from "./scrub"
 import { one, type Sql, type SqlValue } from "./sql"
@@ -577,6 +578,8 @@ export type MailWait =
   | { kind: "inject"; transient: boolean; process?: string; promptOnly: boolean }
 
 export interface CoreOptions {
+  /** The platform whose harness path rules apply, defaulting to the running platform. */
+  platform?: string
   mailWaits?: (endpoint: string) => Iterable<MailWait> | undefined
   /** conformance only (`SCP_TEST_HOST_WRITE_FAILS`): a change whose result holds this text fails in the host's own write, after the engine's work */
   hostWriteFails?: string | undefined
@@ -887,10 +890,10 @@ const WAKE_TICKET = /^kwt_[0-9a-f]{64}$/
 const HARNESS_SESSION = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/
 /** a wake provider's name, as hibernate takes it and a waker is configured under */
 export const WAKE_PROVIDER = /^[a-z0-9][a-z0-9-]{0,31}$/
-const TRANSCRIPT_CHARS = 4096
 
 /** a hook's transcript path for harness session `session`: an absolute path without control characters whose file is `<session>.jsonl` */
-function transcriptPath(path: unknown, session: string): string | null {
+function transcriptPath(path: unknown, session: string, platform: string): string | null {
+  if (platform === "win32") return typeof path === "string" && isWindowsTranscript(path, session) ? path : null
   if (typeof path !== "string" || path.length > TRANSCRIPT_CHARS || !path.startsWith("/") || /[\u0000-\u001f\u007f]/.test(path)) return null
   return path.endsWith(`/${session}.jsonl`) ? path : null
 }
@@ -961,6 +964,7 @@ export class RelayCore {
   readonly rates: Readonly<RateLimits>
   private readonly alive: (pid: number) => boolean
   private readonly startOf: ((pid: number, expected: string) => string | undefined) | undefined
+  private readonly platform: string
   private readonly processPlatform: string | undefined
   private readonly observeProcess: CoreOptions["observeProcess"]
   private readonly started: number
@@ -1004,6 +1008,7 @@ export class RelayCore {
         return sql.all(query, ...params)
       },
     }
+    this.platform = options.platform ?? runtimePlatform
     this.user = options.user ?? DEFAULT_USER
     this.now = options.now ?? Date.now
     this.mailWaits = options.mailWaits
@@ -4806,7 +4811,7 @@ export class RelayCore {
       set.ref,
       set.eta,
       again ? target.hibernated_at : this.now(),
-      reviveVia(set.ref, set.wake),
+      reviveVia(set.ref, set.wake, this.platform),
       target.id,
     )
     this.audit("hibernate", target.id, null, { by, target: address, provider: set.wake })
@@ -4833,7 +4838,7 @@ export class RelayCore {
             `UPDATE endpoints SET hibernate = ?, wake_ref = hold_ref, hold_ref = NULL, hibernated_at = ?, revive = ? WHERE id = ?`,
             SPAWN_PROVIDER,
             this.now(),
-            reviveVia(row.hold_ref, SPAWN_PROVIDER),
+            reviveVia(row.hold_ref, SPAWN_PROVIDER, this.platform),
             row.id,
           )
           this.audit("hibernate", row.id, null, { by: "broker", target: this.address(row), provider: SPAWN_PROVIDER })
@@ -6890,7 +6895,7 @@ export class RelayCore {
         this.sql.all(
           `UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?`,
           eventSession,
-          transcriptPath(params.transcript_path, eventSession),
+          transcriptPath(params.transcript_path, eventSession, this.platform),
           endpoint,
         )
       }
@@ -10733,7 +10738,7 @@ export class RelayCore {
     const presence = this.presence(row, now)
     const wake = row.hibernate ? `hook:${row.hibernate}` : (wakeOf(row) ?? null)
     const offlineSince = Math.max(row.last_seen ?? row.created_at, row.hook_seen ?? 0)
-    const revive = reviveRecord(row.wake_ref)
+    const revive = reviveRecord(row.wake_ref, this.platform)
     return {
       presence,
       status: row.status_state ? { state: row.status_state, note: row.status_note ?? "" } : null,
@@ -10762,7 +10767,7 @@ export class RelayCore {
     if (!mirrored) return { id: row.id, ...state }
     if (state.retired || !state.harness || !validHarness(state.harness) || (state.session !== null && !HARNESS_SESSION.test(state.session))) return null
     const revived = !row.harness_session && state.session !== null
-    const transcript = revived ? null : state.session ? transcriptPath(state.transcript, state.session) : state.transcript
+    const transcript = revived ? null : state.session ? transcriptPath(state.transcript, state.session, this.platform) : state.transcript
     return { id: row.id, ...state, revived, transcript }
   }
 
@@ -11733,8 +11738,8 @@ const BROKER_WAKE_SQL = `COALESCE(wake IN (${BROKER_WAKES.map((wake) => `'${wake
 const ANY_PROCESS_KEY = /^pid:\d+(:[A-Za-z0-9:-]{1,64})?$/
 
 /** how a hibernation's session was started, when its ref is a revive record: the record's `via`, else the provider */
-function reviveVia(ref: string | null, provider: string): string | null {
-  const record = reviveRecord(ref)
+function reviveVia(ref: string | null, provider: string, platform: string): string | null {
+  const record = reviveRecord(ref, platform)
   return record ? (record.via ?? provider) : null
 }
 

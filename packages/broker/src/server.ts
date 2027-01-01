@@ -23,7 +23,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { type BigIntStats, chmodSync, linkSync, lstatSync, readdirSync, readFileSync, realpathSync, rmdirSync, unlinkSync } from "node:fs"
 import { createServer, type Server } from "node:net"
 import { homedir } from "node:os"
-import { dirname, isAbsolute, join, sep } from "node:path"
+import { dirname, isAbsolute, join, posix, sep, win32 } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import {
   type Attachment,
@@ -1527,11 +1527,7 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
   function checkAttachments(attachments: unknown, s: Conn<Connection>): Attachment[] | undefined {
     if (attachments === undefined) return undefined
     if (!Array.isArray(attachments)) throw new RelayError("invalid_params", "attachments must be a list")
-    const tooWide = new Set(["/", realOrSelf(homedir()), realOrSelf(accountHome())])
-    const roots = [s.data.cwd, ...(options.roots ?? [])]
-      .filter((r): r is string => typeof r === "string" && isAbsolute(r))
-      .map(realOrSelf)
-      .filter((r) => !tooWide.has(r))
+    const roots = attachmentRoots(() => [s.data.cwd, ...(options.roots ?? [])], [homedir, accountHome])
     return attachments.map((attachment: Attachment) => {
       if (attachment?.kind !== "path" || typeof attachment.path !== "string" || !isAbsolute(attachment.path)) {
         throw new RelayError("invalid_params", "an attachment is {kind: path, path: an absolute path}")
@@ -3951,14 +3947,6 @@ export async function startBroker(options: BrokerOptions): Promise<Broker> {
     throw new RelayError("method_not_found", `no method ${method}`)
   }
 
-  function realOrSelf(path: string): string {
-    try {
-      return realpathSync(path)
-    } catch {
-      return path
-    }
-  }
-
   /** the reply, or pending at the deadline, or pending with `ended` once every recipient present at the send went offline without replying */
   async function awaitReply(s: Conn<Connection>, request: string, ms: number, sent?: SendResult): Promise<unknown> {
     const deadline = Date.now() + ms
@@ -4116,6 +4104,32 @@ function selectors(params: Record<string, unknown>, key: string): string[] | und
   if (value === undefined || value === null) return undefined
   if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) throw new RelayError("invalid_params", `${key} must be a list of selectors`)
   return value as string[]
+}
+
+export function isAttachmentRootDirectory(path: string, platform = process.platform): boolean {
+  return (platform === "win32" ? win32 : posix).parse(path).root === path
+}
+
+export function attachmentRoots(
+  candidates: () => readonly (string | undefined)[],
+  homes: readonly (() => string)[],
+  platform = process.platform,
+  realpath: (path: string) => string = realpathSync,
+): string[] {
+  function realOrSelf(path: string): string {
+    try {
+      return realpath(path)
+    } catch {
+      return path
+    }
+  }
+
+  const tooWide = new Set(homes.map((home) => realOrSelf(home())))
+  const paths = platform === "win32" ? win32 : posix
+  return candidates()
+    .filter((r): r is string => typeof r === "string" && paths.isAbsolute(r))
+    .map(realOrSelf)
+    .filter((r) => !tooWide.has(r) && !isAttachmentRootDirectory(r, platform))
 }
 
 /** `SCP_HISTORIC_AFTER_S`: seconds, or `Infinity`; undefined when unset or unreadable */

@@ -1,0 +1,11 @@
+[
+  { "name": "extension case", "command": "'C:\\Program Files\\nodejs\\node.EXE' 'C:\\bin\\cli.js' hook claude", "launcher": ["C:\\Program Files\\nodejs\\node.exe","C:\\bin\\cli.js"], "win32": true, "posix": false },
+  { "name": "same spelling", "command": "'C:\\Program Files\\nodejs\\node.exe' 'C:\\bin\\cli.js' hook claude", "launcher": ["C:\\Program Files\\nodejs\\node.exe","C:\\bin\\cli.js"], "win32": true, "posix": true },
+  { "name": "other directory", "command": "'C:\\Program Files\\other\\node.exe' 'C:\\bin\\cli.js' hook claude", "launcher": ["C:\\Program Files\\nodejs\\node.exe","C:\\bin\\cli.js"], "win32": false, "posix": false },
+  { "name": "other script", "command": "'C:\\Program Files\\nodejs\\node.exe' 'C:\\bin\\other.js' hook claude", "launcher": ["C:\\Program Files\\nodejs\\node.exe","C:\\bin\\cli.js"], "win32": false, "posix": false },
+  { "name": "uppercase verb", "command": "'C:\\Program Files\\nodejs\\node.exe' 'C:\\bin\\cli.js' HOOK claude", "launcher": ["C:\\Program Files\\nodejs\\node.exe","C:\\bin\\cli.js"], "win32": false, "posix": false },
+  { "name": "longer word", "command": "/bin/toolbox hook claude", "launcher": ["/bin/tool"], "win32": false, "posix": false },
+  { "name": "POSIX case", "command": "/bin/Tool hook claude", "launcher": ["/bin/tool"], "win32": true, "posix": false },
+  { "name": "hook inside launcher", "command": "'C:\\Program Files\\nodejs\\node.EXE' 'C:\\bin hook other\\cli.js' hook claude", "launcher": ["C:\\Program Files\\nodejs\\node.exe","C:\\bin hook other\\cli.js"], "win32": true, "posix": false },
+  { "name": "non-ASCII case", "command": "'C:\\Program Files\\nodejs\\node.exe' 'C:\\É\\cli.js' hook claude", "launcher": ["C:\\Program Files\\nodejs\\node.exe","C:\\é\\cli.js"], "win32": false, "posix": false }
+]

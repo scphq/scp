@@ -1,6 +1,7 @@
 import { Readable } from "node:stream"
 import { realpathSync } from "node:fs"
-import { dirname, isAbsolute, relative } from "node:path"
+import { dirname, isAbsolute, posix, relative } from "node:path"
+import { isHarnessPath } from "@scp-dev/core"
 import type { HookHandler, HookParams, HookProc, HookResult, RelayClient } from "@scp-dev/broker"
 import { harnessAt, hookHarnessPid, psParent, readPsTable, type PsCommTable } from "./identity"
 import { runHook } from "./hooks"
@@ -124,6 +125,10 @@ export function procOptions(params: HookParams) {
   }
 }
 
+export function hookCwd({ cwd, env }: Pick<HookParams, "cwd" | "env">, platform = process.platform): string {
+  return [cwd, env.PWD, env.HOME].find((path) => path && (platform === "win32" ? isHarnessPath(path, platform) : posix.isAbsolute(path))) ?? "/"
+}
+
 export function hookHandler(dir: string, configDir: string): HookHandler {
   const allowed = (path: string) => {
     try {
@@ -146,7 +151,7 @@ export function hookHandler(dir: string, configDir: string): HookHandler {
       const stdout = await runHook(params.args, {
         env: params.env,
         stateDir: dir,
-        cwd: [params.cwd, params.env.PWD, params.env.HOME].find((path) => path && isAbsolute(path)) ?? "/",
+        cwd: hookCwd(params),
         stdin: Readable.from([JSON.stringify(params.payload)]),
         began: params.origin,
         ...procOptions(params),

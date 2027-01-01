@@ -31,6 +31,7 @@ export {
   type WakeJob,
 } from "./core"
 export * from "./protocol"
+export { isDriveRoot, isHarnessPath, isWindowsTranscript } from "./harness-path"
 export * from "./agent-search"
 export { codeLabel, drawCode, drawHandle, shownTitle } from "./agent-code"
 export { checkBrokerReplay, isBrokerRead } from "./broker-replay"

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use scp_core::harness_path::is_windows_transcript;
 use scp_core::protocol::{ErrorCode, PendingStop};
 use serde_json::{Map, Value, json};
 
@@ -10,6 +11,20 @@ use crate::reports::RESET_REPORTS;
 use crate::scrub::{find_secret, redact_secrets, strip_control};
 use crate::state::{ConnectionId, Mode};
 use crate::store::{Row, SqlValue};
+
+fn event_transcript<'a>(
+    params: &'a Map<String, Value>,
+    session: &str,
+    windows: bool,
+) -> Option<&'a str> {
+    params.get("transcript_path")?.as_str().filter(|v| {
+        if windows {
+            is_windows_transcript(v, session)
+        } else {
+            v.starts_with('/')
+        }
+    })
+}
 
 enum StopSignal<'a> {
     Release,
@@ -1667,10 +1682,7 @@ impl Core {
                 || text(&me, "harness_session").is_none_or(|id| id.is_empty() || id == session)
                 || session_change
             {
-                let transcript = params
-                    .get("transcript_path")
-                    .and_then(Value::as_str)
-                    .filter(|v| v.starts_with('/'));
+                let transcript = event_transcript(params, session, cfg!(windows));
                 self.store
                     .all(
                         "UPDATE endpoints SET harness_session = ?, harness_transcript = ? WHERE id = ?",
@@ -1728,6 +1740,28 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_event_transcript_paths() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../packages/core/src/testing/fixtures/harness-transcripts.json"
+        ))
+        .unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let path = case["path"].as_str().unwrap();
+            let session = case["session"].as_str().unwrap();
+            let params = Map::from_iter([("transcript_path".into(), json!(path))]);
+            for (windows, key) in [(true, "win32"), (false, "posix_slash")] {
+                let expected = case[key].as_bool().unwrap().then_some(path);
+                assert_eq!(
+                    event_transcript(&params, session, windows),
+                    expected,
+                    "{case}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn framing_tags_are_escaped_in_bodies() {

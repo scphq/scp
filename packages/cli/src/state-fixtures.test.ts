@@ -34,6 +34,7 @@ import { membership } from "./session"
 import { cacheClaudeVersion, manifestFile, readManifest, writeManifest } from "./setup"
 import { durableRef } from "./spawn"
 import { SELF } from "./term"
+import { nativeDir } from "./test-setup"
 
 const schemaDir = join(import.meta.dir, "../../spec/schema/cli")
 const fixtureDir = join(schemaDir, "fixtures")
@@ -321,7 +322,14 @@ describe("claude-bg-task", () => {
 
 describe("claude-bg-ref", () => {
   test("refSession names the session of a record or a bare id", () => {
-    for (const f of good("claude-bg-ref")) expect(refSession(f.text)).toBe(SID)
+    for (const f of good("claude-bg-ref")) {
+      let ref = f.text
+      if (process.platform === "win32" && f.name.endsWith(".json")) {
+        const record = JSON.parse(ref)
+        ref = JSON.stringify({ ...record, cwd: nativeDir(record.cwd) })
+      }
+      expect(refSession(ref)).toBe(SID)
+    }
   })
 
   test("reviveRef writes the record fixtures", () => {
