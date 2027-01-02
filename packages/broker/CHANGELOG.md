@@ -1,5 +1,14 @@
 # @scp-dev/broker
 
+## 0.19.8
+
+### Patch Changes
+
+- 99cb5f4: On Windows, hook events now keep the session's transcript and working directory for drive-letter paths, installed hooks are recognised even if Node's program name differs in case, and a whole drive cannot be used as an attachment folder. Nothing changes on macOS or Linux.
+- Updated dependencies [99cb5f4]
+  - @scp-dev/core@0.27.1
+  - @scp-dev/hub@0.20.8
+
 ## 0.19.7
 
 ### Patch Changes
