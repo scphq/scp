@@ -177,10 +177,10 @@ fn client(job: &Job, key: &str) -> Result {
     Ok(())
 }
 
-fn product(job: &Job, grant: &access::Descriptor) -> Result {
+fn product(job: &Job, grant: &Result<access::Descriptor>) -> Result {
     let dir = state_dir(Some(job.leaf().as_os_str()))?;
     let (mut listener, name) = start(job, &dir)?;
-    with_waiting(&mut listener, |pipe| access::authz::verify(pipe, grant))??;
+    with_waiting(&mut listener, |pipe| access::authz::verify(pipe, grant))?;
     job.put("product", &name)?;
     job.send("product")?;
     job.wait("local-product")?;
@@ -199,14 +199,14 @@ fn product(job: &Job, grant: &access::Descriptor) -> Result {
 }
 
 pub fn network(job: &Job) -> Result {
-    let mut grant = None;
+    let mut grant = Err("missing grant pipe".into());
     for key in ["first", "reject", "loopback", "grant", "product", "last"] {
         if job.role == "c" {
             client(job, key)?;
             continue;
         }
         if key == "product" {
-            product(job, grant.as_ref().ok_or("missing grant pipe")?)?;
+            product(job, &grant)?;
             continue;
         }
         let name = format!(r"\\.\pipe\{}-{key}", job.args["leaf"]);
@@ -227,7 +227,7 @@ pub fn network(job: &Job) -> Result {
             &sddl,
         )?;
         if key == "grant" {
-            grant = Some(access::pipe_descriptor(&pipe)?);
+            grant = access::pipe_descriptor(&pipe);
         }
         job.put(key, &name)?;
         if matches!(key, "first" | "last") {

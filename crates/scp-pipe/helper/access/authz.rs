@@ -36,7 +36,17 @@ impl Drop for Context {
     }
 }
 
-fn access(key: &str, context: &Context, sd: &Descriptor, expected: u32) -> Result {
+fn access(key: &str, context: &Result<Context>, sd: &Result<Descriptor>, expected: u32) {
+    let want = format!("code {expected}");
+    let (context, sd) = match (context, sd) {
+        (Ok(context), Ok(sd)) => (context, sd),
+        (Err(context), Err(sd)) => {
+            let errors = format!("{context}, GetSecurityInfo: {sd}");
+            return check(key, false, want, errors);
+        }
+        (Err(error), _) => return check(key, false, want, error),
+        (_, Err(error)) => return check(key, false, want, format!("GetSecurityInfo: {error}")),
+    };
     let rights = FILE_GENERIC_READ | FILE_GENERIC_WRITE | READ_CONTROL;
     let request = AUTHZ_ACCESS_REQUEST {
         DesiredAccess: rights,
@@ -52,7 +62,7 @@ fn access(key: &str, context: &Context, sd: &Descriptor, expected: u32) -> Resul
         Error: &mut code,
     };
     // SAFETY: The context and descriptor are live and each output has room for one result.
-    unsafe {
+    let result = unsafe {
         ok(AuthzAccessCheck(
             0,
             context.0,
@@ -63,27 +73,23 @@ fn access(key: &str, context: &Context, sd: &Descriptor, expected: u32) -> Resul
             0,
             &mut reply,
             null_mut(),
-        ))?;
+        ))
+    };
+    if let Err(error) = result {
+        return check(key, false, want, format!("AuthzAccessCheck: {error}"));
     }
     let full = granted & rights == rights;
     check(
         key,
         code == expected && full == (expected == 0),
-        format!("code {expected}"),
+        want,
         format!("code {code} granted={granted:#x} requested={rights:#x}"),
     );
-    Ok(())
 }
 
-pub fn verify(pipe: &OwnedHandle, grant: &Descriptor) -> Result {
-    let product = pipe_descriptor(pipe)?;
-    let token = token::open(TOKEN_QUERY)?;
+fn manager() -> Result<Manager> {
     let mut manager = null_mut();
-    let mut local = null_mut();
-    let mut network = null_mut();
-    let mut size = SECURITY_MAX_SID_SIZE;
-    let mut sid = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
-    // SAFETY: Every handle has a distinct output and the aligned SID outlives both contexts.
+    // SAFETY: The output is writable and no callback or audit data is supplied.
     unsafe {
         ok(AuthzInitializeResourceManager(
             AUTHZ_RM_FLAG_NO_AUDIT,
@@ -92,8 +98,18 @@ pub fn verify(pipe: &OwnedHandle, grant: &Descriptor) -> Result {
             None,
             null(),
             &mut manager,
-        ))?;
-        let manager = Manager(manager);
+        ))
+        .map_err(|e| format!("AuthzInitializeResourceManager: {e}"))?;
+    }
+    Ok(Manager(manager))
+}
+
+fn local(manager: &Result<Manager>) -> Result<Context> {
+    let manager = manager.as_ref().map_err(ToString::to_string)?;
+    let token = token::open(TOKEN_QUERY).map_err(|e| format!("OpenProcessToken: {e}"))?;
+    let mut local = null_mut();
+    // SAFETY: The token is live for initialization and the manager outlives both contexts.
+    unsafe {
         ok(AuthzInitializeContextFromToken(
             0,
             token.as_raw_handle(),
@@ -102,8 +118,21 @@ pub fn verify(pipe: &OwnedHandle, grant: &Descriptor) -> Result {
             LUID::default(),
             null(),
             &mut local,
-        ))?;
-        let local = Context(local);
+        ))
+        .map_err(|e| format!("AuthzInitializeContextFromToken: {e}"))?;
+    }
+    Ok(Context(local))
+}
+
+fn network(
+    local: &Result<Context>,
+    sid: &mut [u32; SECURITY_MAX_SID_SIZE as usize / 4],
+) -> Result<Context> {
+    let local = local.as_ref().map_err(ToString::to_string)?;
+    let mut network = null_mut();
+    let mut size = SECURITY_MAX_SID_SIZE;
+    // SAFETY: The local context is live and the aligned SID buffer outlives both contexts.
+    unsafe {
         let group = SID_AND_ATTRIBUTES {
             Sid: sid.as_mut_ptr().cast(),
             Attributes: SE_GROUP_ENABLED as u32,
@@ -113,7 +142,8 @@ pub fn verify(pipe: &OwnedHandle, grant: &Descriptor) -> Result {
             null_mut(),
             group.Sid,
             &mut size,
-        ))?;
+        ))
+        .map_err(|e| format!("CreateWellKnownSid: {e}"))?;
         ok(AuthzAddSidsToContext(
             local.0,
             &group,
@@ -121,10 +151,19 @@ pub fn verify(pipe: &OwnedHandle, grant: &Descriptor) -> Result {
             null(),
             0,
             &mut network,
-        ))?;
-        let network = Context(network);
-        access("authz-local", &local, &product, 0)?;
-        access("authz-network", &network, &product, ERROR_ACCESS_DENIED)?;
-        access("authz-grant", &network, grant, 0)
+        ))
+        .map_err(|e| format!("AuthzAddSidsToContext: {e}"))?;
     }
+    Ok(Context(network))
+}
+
+pub fn verify(pipe: &OwnedHandle, grant: &Result<Descriptor>) {
+    let product = pipe_descriptor(pipe);
+    let manager = manager();
+    let mut sid = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
+    let local = local(&manager);
+    let network = network(&local, &mut sid);
+    access("authz-local", &local, &product, 0);
+    access("authz-network", &network, &product, ERROR_ACCESS_DENIED);
+    access("authz-grant", &network, grant, 0);
 }
