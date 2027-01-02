@@ -1,0 +1,48 @@
+[package]
+name = "scp-pipe"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+fixtures = [
+    "windows-sys/Win32_Security_Authentication_Identity",
+    "windows-sys/Win32_System_Com",
+    "windows-sys/Win32_System_Ioctl",
+    "windows-sys/Win32_System_JobObjects",
+    "windows-sys/Win32_System_Performance",
+    "windows-sys/Win32_System_RemoteDesktop",
+    "windows-sys/Win32_System_SystemServices",
+]
+
+[[bin]]
+name = "scp-pipe-helper"
+path = "helper/main.rs"
+required-features = ["fixtures"]
+
+[[test]]
+name = "windows"
+path = "tests/windows/main.rs"
+harness = false
+required-features = ["fixtures"]
+
+[dependencies]
+sha2.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
+] }

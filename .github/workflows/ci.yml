@@ -237,6 +237,66 @@ jobs:
         if: always()
         run: bun scripts/windows-known-failures.ts "$env:RUNNER_TEMP/windows-ts/broker" packages/broker/windows-known-failures.json --label broker
 
+  windows-pipe:
+    name: Windows pipe
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@5059963b1731bf1580991b5f3b1eecfb5da406c0 # 1.98.0
+        timeout-minutes: 5
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        timeout-minutes: 5
+        with:
+          workspaces: crates
+
+      - name: Check the crate
+        working-directory: crates
+        timeout-minutes: 10
+        run: cargo check --locked --all-targets -p scp-pipe
+
+      - name: Check the crate with its fixtures
+        working-directory: crates
+        timeout-minutes: 10
+        run: cargo check --locked --all-targets -p scp-pipe --features fixtures
+
+      - uses: oven-sh/setup-bun@v2
+        timeout-minutes: 5
+        with:
+          bun-version-file: package.json
+
+      - name: Create two ordinary accounts
+        timeout-minutes: 5
+        run: ./scripts/windows-accounts.ps1 setup
+
+      - name: Check the accounts
+        timeout-minutes: 5
+        run: ./scripts/windows-accounts.ps1 check
+
+      - name: Test names and records
+        working-directory: crates
+        timeout-minutes: 8
+        run: cargo test --locked -p scp-pipe --features fixtures --lib --test vectors
+
+      - name: Test the pipe between accounts
+        working-directory: crates
+        timeout-minutes: 15
+        env:
+          SCP_PIPE_LAUNCHER: ${{ github.workspace }}/scripts/windows-accounts.ps1
+          SCP_PIPE_TEST_DIR: ${{ runner.temp }}/windows-pipe
+        run: cargo test --locked -p scp-pipe --features fixtures --test windows
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        timeout-minutes: 5
+        with:
+          name: windows-pipe
+          path: ${{ runner.temp }}/windows-pipe
+          if-no-files-found: error
+
   broker-conformance:
     name: Broker conformance
     runs-on: ubuntu-latest
