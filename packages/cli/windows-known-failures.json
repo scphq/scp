@@ -312,7 +312,22 @@
         "src/install-native.test.ts > Codex user hooks (ts) > one app-server per write, including a no-op, and none on a subsequent print",
         "src/install-native.test.ts > Codex user hooks (ts) > status and watch only warn about untrusted or modified hooks in a matching cache and start no harness",
         "src/install-native.test.ts > Codex user hooks (ts) > turning off hooks in Codex omits review and reports the setting only on a user write",
-        "src/setup-native.test.ts > setup and up find only the harnesses installed in the scratch bin"
+        "src/setup-native.test.ts > setup and up find only the harnesses installed in the scratch bin",
+        "src/obj-chat.test.ts > the side-chat launcher > a harness gets the digest but launcher diagnostics and broker requests do not",
+        "src/obj-chat.test.ts > the side-chat launcher's lifetime > a stopping refusal of the first ready report or of a reply resumes too, and the reply is sent again under its id",
+        "src/obj-chat.test.ts > the side-chat launcher's lifetime > a message on the chat's thread runs a turn only when the server tagged it as this chat's turn",
+        "src/obj-chat.test.ts > the side-chat launcher's lifetime > a reply the connection lost is sent again for the same message after the reconnect, without running the turn again",
+        "src/obj-chat.test.ts > the side-chat launcher's lifetime > a broker lost during a turn stops the turn's harness, a child that ignores SIGTERM included, before the launcher ends",
+        "src/obj-chat.test.ts > the side-chat launcher's lifetime > a chat ended during a turn stops the turn's harness, though the launcher's broker connection stays open",
+        "src/obj-chat.test.ts > chat_sync confirmation > chat_sync awaits explicit ready before each turn and discards a pending reply on refusal",
+        "src/obj-chat.test.ts > chat_sync confirmation > chat_sync stops a running process group while the local connection and its single state request hang"
+      ]
+    },
+    {
+      "cause": "POSIX shell",
+      "reason": "The fixture's sh command does not write its pid file at the Windows temporary path.",
+      "tests": [
+        "src/obj-chat.test.ts > the side-chat launcher's lifetime > stopping a turn kills its whole process group, a descendant that ignores SIGTERM included, after the leader is gone"
       ]
     },
     {
@@ -693,10 +708,66 @@
       ]
     },
     {
+      "cause": "paths and modes",
+      "reason": "The fake harness is an extensionless executable with a Bun shebang. Windows cannot start it by name on PATH.",
+      "tests": [
+        "src/side-chat-launch.test.ts > claude fork side chat limits the first and later turns",
+        "src/side-chat-launch.test.ts > claude seeded side chat limits the first and later turns",
+        "src/side-chat-launch.test.ts > claude fallback side chat limits the first and later turns",
+        "src/side-chat-launch.test.ts > codex seeded side chat limits the first and later turns",
+        "src/side-chat-launch.test.ts > opencode seeded side chat limits the first and later turns",
+        "src/side-chat-launch.test.ts > pi seeded side chat limits the first and later turns",
+        "src/side-chat.e2e.test.ts > claude side chat refuses a version check that is old",
+        "src/side-chat.e2e.test.ts > claude side chat refuses a version check that is prerelease",
+        "src/side-chat.e2e.test.ts > claude side chat refuses a version check that is unreadable",
+        "src/side-chat.e2e.test.ts > claude side chat refuses a version check that is slow",
+        "src/side-chat.e2e.test.ts > claude side chat refuses a version check that is error",
+        "src/side-chat.e2e.test.ts > codex side chat refuses a version check that is old",
+        "src/side-chat.e2e.test.ts > codex side chat refuses a version check that is prerelease",
+        "src/side-chat.e2e.test.ts > codex side chat refuses a version check that is unreadable",
+        "src/side-chat.e2e.test.ts > codex side chat refuses a version check that is slow",
+        "src/side-chat.e2e.test.ts > codex side chat refuses a version check that is error",
+        "src/side-chat.e2e.test.ts > opencode side chat refuses a version check that is old",
+        "src/side-chat.e2e.test.ts > opencode side chat refuses a version check that is prerelease",
+        "src/side-chat.e2e.test.ts > opencode side chat refuses a version check that is unreadable",
+        "src/side-chat.e2e.test.ts > opencode side chat refuses a version check that is slow",
+        "src/side-chat.e2e.test.ts > opencode side chat refuses a version check that is error",
+        "src/side-chat.e2e.test.ts > pi side chat refuses a version check that is old",
+        "src/side-chat.e2e.test.ts > pi side chat refuses a version check that is prerelease",
+        "src/side-chat.e2e.test.ts > pi side chat refuses a version check that is unreadable",
+        "src/side-chat.e2e.test.ts > pi side chat refuses a version check that is slow",
+        "src/side-chat.e2e.test.ts > pi side chat refuses a version check that is error",
+        "src/obj-chat.test.ts > the side-chat launcher > only Claude Code gets full-width at signs throughout the prompt",
+        "src/obj-chat.test.ts > the side-chat launcher > Claude Code counts full-width at signs before fitting the context, history and question",
+        "src/obj-chat.test.ts > the side-chat launcher > Claude Code fits a question of full-width at signs into a fork and its resume",
+        "src/obj-chat.test.ts > the side-chat launcher > a resumed turn skips the digest and a rebuild restores it with only bounded chat history",
+        "src/obj-chat.test.ts > side chat sessions > a refused chat checks again on every question and answers after an update",
+        "src/obj-chat.test.ts > side chat sessions > Codex drains stderr and resumes only its own header, even with quoted headers in the prompt and answer",
+        "src/obj-chat.test.ts > side chat sessions > Codex rejects the source session and rebuilds with the answer",
+        "src/obj-chat.test.ts > side chat sessions > a timed out resume fails once even when the harness traps SIGTERM and exits successfully",
+        "src/obj-chat.test.ts > side chat sessions > a NUL in a question fails spawn once and the next question works",
+        "src/obj-chat.test.ts > side chat sessions > Codex resume with failure runs once and disables further resumes",
+        "src/obj-chat.test.ts > side chat sessions > Codex resume with empty answer runs once and disables further resumes",
+        "src/obj-chat.test.ts > side chat sessions > Codex resume with conflicting id runs once and disables further resumes",
+        "src/obj-chat.test.ts > side chat sessions > Codex resume with ambiguous id runs once and disables further resumes",
+        "src/obj-chat.test.ts > side chat sessions > Codex resume with lost header runs once and disables further resumes",
+        "src/obj-chat.test.ts > side chat sessions > seeded pi rebuilds with recent turns",
+        "src/obj-chat.test.ts > side chat sessions > seeded opencode rebuilds with recent turns",
+        "src/obj-chat.test.ts > side chat sessions > seeded claude-code rebuilds with recent turns",
+        "src/obj-chat.test.ts > side chat sessions > Claude forks once and keeps only its distinct fork id, never a conflicting report",
+        "src/obj-chat.test.ts > side chat sessions > Claude also gets full-width at signs on a fork and its resume",
+        "src/obj-chat.test.ts > side chat sessions > Claude rebuilds after a rejected fork id (10447f74)",
+        "src/obj-chat.test.ts > side chat sessions > Claude rebuilds after a rejected fork id (--bad)",
+        "src/obj-chat.test.ts > side chat sessions > Claude rebuilds after a rejected fork id (xxxxxxxx)",
+        "src/obj-chat.test.ts > chat_sync confirmation > expiry during the Codex version check starts no further process",
+        "src/obj-chat.test.ts > chat_sync confirmation > expiry during the Codex server listing starts no further process",
+        "src/obj-chat.test.ts > chat_sync confirmation > expiry during the Codex verification starts no further process"
+      ]
+    },
+    {
       "cause": "timeout",
       "reason": "The runner stops the file after 120 seconds without a completed report.",
       "tests": [
-        "src/obj-chat.test.ts",
         "src/spawn-hold.e2e.test.ts"
       ]
     },

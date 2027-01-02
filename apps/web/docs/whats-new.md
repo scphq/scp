@@ -28,7 +28,9 @@ You can approve, send back or unblock a decision, or ask the agent a question an
 
 ## Side chat
 
-A side chat forks the agent's session at the point of the decision, on the agent's machine. You can talk the question through without disturbing the lane. Its outcome can be posted back as a decision or a comment.
+A side chat answers from the agent's session context at the point of the decision. It runs on the agent's machine without opening files or running commands. You can talk the question through without disturbing the lane and post the outcome as a decision or a comment.
+
+Side chats work with supported versions of Claude Code, Codex, OpenCode and Pi. If swarm cannot verify the limits, the chat tells you why. You can still send the agent a normal message.
 
 ## Wakes through issues
 

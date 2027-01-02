@@ -1,0 +1,9 @@
+{
+  "name": "@scp-dev/claude-e2e",
+  "private": true,
+  "description": "Claude Code 2.1.337 for CLI end-to-end tests against a stand-in model.",
+  "devDependencies": {
+    "@anthropic-ai/claude-code": "2.1.337"
+  },
+  "trustedDependencies": ["@anthropic-ai/claude-code"]
+}
