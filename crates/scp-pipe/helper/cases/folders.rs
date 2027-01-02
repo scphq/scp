@@ -44,8 +44,10 @@ pub fn files(job: &Job) -> Result {
     fact(format!("sqlite-wal {}", view.sddl));
     check(
         "inherited",
-        view.private(&job.me.sid, 16),
-        "inherited ACL and ME 7",
+        !view.protected
+            && (view.owner_and_dacl(&job.me.sid, 0) || view.owner_and_dacl(&job.me.sid, 16))
+            && view.labels == [Ace(17, 16, 7, "S-1-16-8192".into())],
+        "not protected, deny NU / allow owner from the folder, one inherited ME 7",
         format!("{view:?}"),
     );
     success("verified", dir.check_file("sqlite-wal"))?;
@@ -56,8 +58,8 @@ pub fn files(job: &Job) -> Result {
     let normal = access::file(&file)?;
     check(
         "normal",
-        normal.labels.is_empty(),
-        "no label",
+        normal.labels.is_empty() && normal.entries.iter().all(|ace| ace.3 != "S-1-5-2"),
+        "no label, no S-1-5-2 entry",
         format!("{normal:?}"),
     );
     Ok(())

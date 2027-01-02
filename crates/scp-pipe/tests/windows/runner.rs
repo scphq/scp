@@ -422,7 +422,12 @@ fn collect(round: &Round<'_>, mut pass: bool, checks: &mut usize) -> bool {
     if !pass {
         round.print_launchers();
     }
-    if !pass || matches!(case.id, 1 | 4 | 5 | 11 | 12 | 20 | 22 | 23 | 25 | 27 | 28) {
+    if !pass
+        || matches!(
+            case.id,
+            1 | 4 | 5 | 11 | 12 | 15 | 20 | 22 | 23 | 25 | 27 | 28
+        )
+    {
         print!("{log}");
     } else {
         for line in log.lines().filter(|line| line.starts_with("fact=cleanup ")) {

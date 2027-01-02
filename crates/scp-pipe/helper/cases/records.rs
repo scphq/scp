@@ -1,4 +1,4 @@
-use super::{acquire, busy, deadline, private};
+use super::{acquire, admin_reason, busy, deadline, private, system_reason};
 use crate::child::Group;
 use crate::common::{Result, ok, outcome};
 use crate::frame::{Job, check, success};
@@ -8,6 +8,7 @@ use scp_pipe::{
     pipe_name, state_dir,
 };
 use std::fs::{self, File};
+use std::io::Write;
 use std::os::windows::fs::{symlink_dir, symlink_file};
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
@@ -20,13 +21,13 @@ use windows_sys::Win32::System::IO::{OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
 
 static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 
-struct Held {
+pub(super) struct Held {
     file: File,
     offset: OVERLAPPED,
 }
 
 impl Held {
-    fn release(mut self) -> Result {
+    pub(super) fn release(mut self) -> Result {
         // SAFETY: This synchronous file owns the single byte at the recorded offset.
         unsafe {
             ok(UnlockFileEx(
@@ -122,6 +123,26 @@ fn links(job: &Job, holder: Holder) -> Result {
     Ok(())
 }
 
+fn own(job: &Job, directory: &[u8]) -> (Holder, String) {
+    let holder = Holder {
+        pid: std::process::id(),
+        created: job.me.created,
+        run: RunId::from_bytes([0xab; 16]),
+    };
+    (holder, pipe_name(&job.me.id.sid, directory, &holder.run))
+}
+
+pub(super) fn publish(job: &Job) -> Result<(Held, String)> {
+    let path = job.leaf();
+    let dir = state_dir(Some(path.as_os_str()))?;
+    let (holder, name) = own(job, dir.bytes());
+    File::from(dir.create_file("broker.lock")?).write_all(holder.encode().as_bytes())?;
+    let held = hold(&path.join("broker.lock"))?;
+    File::from(dir.create_file("broker.pipe")?)
+        .write_all(encode_publication(&holder.run).as_bytes())?;
+    Ok((held, name))
+}
+
 pub fn stale(job: &Job) -> Result {
     if job.role == "dead" {
         check(
@@ -134,11 +155,9 @@ pub fn stale(job: &Job) -> Result {
     }
     let group = Group::new()?;
     group.spawn(job, "dead", 0)?.join(0)?;
-    let holder = Holder {
-        pid: std::process::id(),
-        created: job.me.created,
-        run: RunId::from_bytes([0xab; 16]),
-    };
+    let path = job.leaf();
+    let dir = state_dir(Some(path.as_os_str()))?;
+    let (holder, name) = own(job, dir.bytes());
     let identity = job.get("dead", "identity")?;
     let time = identity
         .lines()
@@ -154,14 +173,16 @@ pub fn stale(job: &Job) -> Result {
         created: job.args["created"].parse()?,
         ..holder
     };
-    let path = job.leaf();
-    let dir = state_dir(Some(path.as_os_str()))?;
+    let system = Holder {
+        pid: 4,
+        created: 1,
+        ..holder
+    };
     let lock = path.join("broker.lock");
     let publication = path.join("broker.pipe");
     let record = holder.encode();
     let other = encode_publication(&RunId::from_bytes([5; 16]));
     let right = encode_publication(&holder.run);
-    let name = pipe_name(&job.me.id.sid, dir.bytes(), &holder.run);
     let _server = raw::server(&name, &private(job))?;
     let limit = Duration::from_millis(500);
     for (key, text) in [
@@ -204,21 +225,36 @@ pub fn stale(job: &Job) -> Result {
     let held = hold(&lock)?;
     busy("reused", limit, |end| dial(&dir, end));
     held.release()?;
-    fs::write(&lock, admin.encode())?;
-    let held = hold(&lock)?;
     assert!(fixtures::set_lookup_hook(|_| {
         LOOKUPS.fetch_add(1, Ordering::Relaxed);
     }));
-    let end = deadline();
-    let mixed = dial(&dir, end);
-    let count = LOOKUPS.load(Ordering::Relaxed);
-    check(
-        "admin",
-        matches!(mixed, Err(Error::PossiblyMixed)) && count == 2 && Instant::now() < end,
-        "PossiblyMixed after two lookups before deadline",
-        format!("{} lookups={count}", outcome(&mixed)),
-    );
-    held.release()?;
+    for (key, peer) in [("admin", admin), ("system", system)] {
+        fs::write(&lock, peer.encode())?;
+        let held = hold(&lock)?;
+        let (valid, reason) = if key == "admin" {
+            admin_reason(job, peer.pid)
+        } else {
+            system_reason()
+        };
+        LOOKUPS.store(0, Ordering::Relaxed);
+        let end = deadline();
+        let result = dial(&dir, end);
+        let early = Instant::now() < end;
+        let count = LOOKUPS.load(Ordering::Relaxed);
+        let (correct, expected) = if key == "admin" {
+            (matches!(result, Err(Error::Identity)), "Identity")
+        } else {
+            (matches!(result, Err(Error::PossiblyMixed)), "PossiblyMixed")
+        };
+        let actual = outcome(&result);
+        check(
+            key,
+            valid && correct && count == 2 && early,
+            format!("{expected} after two lookups before deadline"),
+            format!("{actual} {reason} lookups={count} before_deadline={early}"),
+        );
+        held.release()?;
+    }
     fs::write(&lock, record)?;
     let held = hold(&lock)?;
     drop(success("good", dial(&dir, deadline()))?);

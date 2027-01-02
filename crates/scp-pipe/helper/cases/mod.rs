@@ -11,20 +11,24 @@ mod remote;
 mod restart;
 mod starters;
 
-use crate::common::{Result, Security, outcome};
+use crate::common::{Result, Security, outcome, owned};
 use crate::frame::{Job, check, fact, success};
-use crate::{access, raw};
+use crate::{access, raw, token};
 use scp_pipe::fixtures::{self, open_client, raw_server};
 use scp_pipe::{
     Acquired, Conn, Error, Listener, PrivateDir, RunLock, dial, existing_state_dir, pipe_name,
     state_dir,
 };
 use std::io;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+use windows_sys::Win32::Security::{SID_AND_ATTRIBUTES, TOKEN_QUERY, TokenElevation, TokenUser};
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS;
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 pub fn run(job: &Job) -> Result {
     match job.args["case"].parse::<u8>()? {
@@ -210,15 +214,63 @@ fn baseline(job: &Job) -> Result {
     Ok(())
 }
 
+fn process(pid: u32) -> io::Result<OwnedHandle> {
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+    // SAFETY: OpenProcess returns a new non-inheritable handle or null.
+    unsafe { owned(OpenProcess(access, 0, pid)) }
+}
+
+fn admin_token(pid: u32) -> Result<(String, bool)> {
+    let process = process(pid).map_err(|e| format!("OpenProcess: {e}"))?;
+    let token = token::open_for(process.as_raw_handle(), TOKEN_QUERY)
+        .map_err(|e| format!("OpenProcessToken: {e}"))?;
+    let user = token::info(&token, TokenUser)
+        .map_err(|e| format!("GetTokenInformation(TokenUser): {e}"))?;
+    // SAFETY: TokenUser starts with SID_AND_ATTRIBUTES and the buffer still owns the SID.
+    let sid = unsafe { token::sid_text((*user.as_ptr().cast::<SID_AND_ATTRIBUTES>()).Sid) }
+        .map_err(|e| format!("ConvertSidToStringSidW: {e}"))?;
+    let elevation = token::info(&token, TokenElevation)
+        .map_err(|e| format!("GetTokenInformation(TokenElevation): {e}"))?;
+    Ok((sid, elevation[0] != 0))
+}
+
+fn admin_reason(job: &Job, pid: u32) -> (bool, String) {
+    match admin_token(pid) {
+        Ok((sid, elevated)) => (
+            sid != job.me.sid && elevated,
+            format!("sid={sid} elevated={elevated}"),
+        ),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+fn system_reason() -> (bool, String) {
+    let opened = process(4);
+    (
+        opened.as_ref().is_err_and(|e| e.raw_os_error() == Some(5)),
+        format!("OpenProcess(4): {}", outcome(&opened)),
+    )
+}
+
 fn elevated(job: &Job) -> Result {
     if job.role == "s" {
         let (listener, _) = serve(job)?;
-        let admin = fixtures::peer(job.args["admin"].parse()?, &job.me.id);
+        let pid = job.args["admin"].parse()?;
+        let (valid, reason) = admin_reason(job, pid);
+        let admin = fixtures::peer(pid, &job.me.id);
         check(
             "admin-peer",
-            matches!(admin, Err(Error::PossiblyMixed)),
-            "PossiblyMixed",
-            outcome(&admin),
+            valid && matches!(admin, Err(Error::Identity)),
+            "Identity: elevated process of another user",
+            format!("{} {reason}", outcome(&admin)),
+        );
+        let (denied, reason) = system_reason();
+        let system = fixtures::peer(4, &job.me.id);
+        check(
+            "system-peer",
+            denied && matches!(system, Err(Error::PossiblyMixed)),
+            "code 5, PossiblyMixed",
+            format!("{reason} {}", outcome(&system)),
         );
         let client = fixtures::peer(job.pid("c")?, &job.me.id);
         check(

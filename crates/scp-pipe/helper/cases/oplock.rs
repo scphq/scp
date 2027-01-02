@@ -113,13 +113,7 @@ pub fn run(job: &Job) -> Result {
             busy("filter", Duration::from_secs(2), |end| {
                 RunLock::acquire(&dir, end)
             });
-            let steps = STEPS.lock().unwrap().clone();
-            check(
-                "steps",
-                steps == [Step::Locked, Step::StaleRemoved],
-                "Locked StaleRemoved",
-                format!("{steps:?}"),
-            );
+            let stalled = std::mem::take(&mut *STEPS.lock().unwrap());
             job.wait("break-filter")?;
             job.send("release-filter")?;
             job.wait("closed-filter")?;
@@ -131,6 +125,19 @@ pub fn run(job: &Job) -> Result {
                 format!("{after:?}"),
             );
             drop(success("retry", acquire(&dir))?);
+            let retry = std::mem::take(&mut *STEPS.lock().unwrap());
+            let expected = [
+                Step::Locked,
+                Step::StaleRemoved,
+                Step::HalfRecord,
+                Step::RecordWritten,
+            ];
+            check(
+                "steps",
+                stalled.is_empty() && retry == expected,
+                format!("stalled=[] retry={expected:?}"),
+                format!("stalled={stalled:?} retry={retry:?}"),
+            );
             Ok(())
         }
     }

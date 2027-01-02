@@ -48,7 +48,7 @@ pub fn cases() -> Vec<Case> {
         case(
             3,
             &[
-                ("s", "a", "admin-peer client-peer"),
+                ("s", "a", "admin-peer system-peer client-peer"),
                 ("c", "a", "ordinary"),
                 ("admin", "admin", "token broker client absent elevated"),
             ],
@@ -171,7 +171,7 @@ pub fn cases() -> Vec<Case> {
                 ("other", "a", "second raw"),
                 ("c", "a", "pid raw good"),
             ],
-            "serving occupied second tried-second raw tried-raw gone available connected",
+            "published second tried-second raw tried-raw gone serving available connected",
         ),
         case(
             16,
@@ -207,7 +207,7 @@ pub fn cases() -> Vec<Case> {
                 "a",
                 "free-empty ours-empty empty free-half ours-half half free-upper ours-upper upper \
                  free-crlf ours-crlf crlf free-long ours-long long free-dead ours-dead dead \
-                 missing another reused admin good hard dial-hard free-hard acquire-hard \
+                 missing another reused admin system good hard dial-hard free-hard acquire-hard \
                  intact-hard symbolic dial-symbolic free-symbolic acquire-symbolic \
                  intact-symbolic folder-link folder folder-intact",
             )],
@@ -255,7 +255,7 @@ pub fn cases() -> Vec<Case> {
         case(
             29,
             &[
-                ("s", "a", "filter steps unchanged retry"),
+                ("s", "a", "filter unchanged retry steps"),
                 ("h", "a", "batch filter"),
                 ("c", "a", "before batch after"),
             ],
@@ -476,7 +476,7 @@ pub fn self_test() {
         }
         assert!(!roles.is_empty());
     }
-    assert_eq!(checks, 1001);
+    assert_eq!(checks, 1003);
     assert_eq!(ids.len(), 32);
     assert_eq!(ids, (1..=33).filter(|id| *id != 26).collect());
 }

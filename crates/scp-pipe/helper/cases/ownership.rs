@@ -1,18 +1,18 @@
-use super::{acquire, deadline, existing, private, serve};
+use super::{acquire, deadline, existing, private, records, serve};
 use crate::child::{self, Group};
-use crate::common::{Result, outcome, signal, wait};
-use crate::frame::{Job, check, refusals, success};
+use crate::common::{Result, ok, outcome, signal, wait};
+use crate::frame::{Job, check, fact, refusals, success};
 use crate::raw;
 use scp_pipe::fixtures::{self, DialStep, bind_fixed, check_server, open_client, raw_server};
 use scp_pipe::{Error, RunId, dial, encode_publication, pipe_name, state_dir};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
-use windows_sys::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS;
+use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, PIPE_REJECT_REMOTE_CLIENTS};
 
 pub fn preclaim(job: &Job) -> Result {
     let run = RunId::parse(&job.args["run"])?;
@@ -139,9 +139,38 @@ pub fn owner(job: &Job) -> Result {
     }
 }
 
+fn server_pid(pipe: &OwnedHandle) -> io::Result<u32> {
+    let mut pid = 0;
+    // SAFETY: The server handle is borrowed and pid is a writable DWORD.
+    unsafe { ok(GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid))? };
+    Ok(pid)
+}
+
+fn second_instance(job: &Job, name: &str) -> Result<u32> {
+    let first = job.get("s", "first")?;
+    if first != "Ok" {
+        return Err(format!("first instance: {first}").into());
+    }
+    let pipe = raw_server(
+        &format!("{name}-fact"),
+        raw::FLAGS,
+        PIPE_REJECT_REMOTE_CLIENTS,
+        raw::PUBLIC,
+    )?;
+    Ok(server_pid(&pipe)?)
+}
+
 pub fn pid(job: &Job) -> Result {
     match job.role.as_str() {
         "s" => {
+            let (held, name) = records::publish(job)?;
+            job.put("published", &name)?;
+            let first = raw::server(&format!("{name}-fact"), raw::PUBLIC);
+            let _ = job.put("first", outcome(&first));
+            job.send("published")?;
+            job.wait("gone")?;
+            drop(first);
+            held.release()?;
             let (listener, name) = serve(job)?;
             let good = open_client(&name, GENERIC_READ | GENERIC_WRITE)?;
             let sid = &job.me.id.sid;
@@ -154,18 +183,33 @@ pub fn pid(job: &Job) -> Result {
                 "Identity",
                 outcome(&result),
             );
-            job.send("occupied")?;
-            job.wait("gone")?;
             drop(listener.accept()?);
             drop(good);
             job.send("available")?;
             job.wait("connected")
         }
         "other" => {
-            job.wait("occupied")?;
-            let name = job.get("s", "name")?;
-            let pipe = raw_server(&name, raw::FLAGS, PIPE_REJECT_REMOTE_CLIENTS, &private(job))?;
-            count(job, &pipe, "second", (1, 0))?;
+            job.wait("published")?;
+            let name = job.get("s", "published")?;
+            let recorded = job.pid("s")?;
+            let own = std::process::id();
+            let observed = match second_instance(job, &name) {
+                Ok(pid) => pid.to_string(),
+                Err(e) => format!("error: {e}"),
+            };
+            fact(format!(
+                "server-pid second-instance reported={observed} own={own} first={recorded}"
+            ));
+            let pipe = raw::server(&name, &private(job))?;
+            let reported = server_pid(&pipe);
+            let got = raw::count(job, &pipe, "second", "tried-second")?;
+            check(
+                "second",
+                got == (1, 0) && matches!(reported, Ok(pid) if pid == own && pid != recorded),
+                "(1, 0), reported == own != recorded",
+                format!("{got:?} reported={reported:?} own={own} recorded={recorded}"),
+            );
+            job.wait("tried-second")?;
             drop(pipe);
             control(job, &name)?;
             job.send("gone")
@@ -183,7 +227,7 @@ pub fn pid(job: &Job) -> Result {
             );
             drop(result);
             job.send("tried-second")?;
-            control(job, &job.get("s", "name")?)?;
+            control(job, &job.get("s", "published")?)?;
             job.wait("available")?;
             let _conn = success("good", dial(&dir, deadline()))?;
             job.send("connected")

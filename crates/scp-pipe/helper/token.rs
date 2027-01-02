@@ -51,10 +51,15 @@ pub unsafe fn sid_text(sid: PSID) -> io::Result<String> {
 }
 
 pub fn open(access: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: GetCurrentProcess returns a borrowed pseudo-handle.
+    open_for(unsafe { GetCurrentProcess() }, access)
+}
+
+pub fn open_for(process: HANDLE, access: u32) -> io::Result<OwnedHandle> {
     let mut raw = null_mut();
-    // SAFETY: The pseudo-handle is current and the output receives a new token handle.
+    // SAFETY: The process is borrowed and the output receives a new token handle.
     unsafe {
-        ok(OpenProcessToken(GetCurrentProcess(), access, &mut raw))?;
+        ok(OpenProcessToken(process, access, &mut raw))?;
         owned(raw)
     }
 }
