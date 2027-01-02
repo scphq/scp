@@ -3,11 +3,18 @@ use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::mem::{Discriminant, discriminant};
 
-pub(crate) fn read_record(mut file: &File, limit: u64) -> io::Result<Vec<u8>> {
-    file.rewind()?;
+pub(crate) type FileError = (&'static str, io::Error);
+
+pub(crate) fn read_record(mut file: &File, limit: u64) -> Result<Vec<u8>, FileError> {
+    file.rewind().map_err(|e| ("SetFilePointerEx", e))?;
     let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes)?;
-    if file.metadata()?.len() != bytes.len() as u64 {
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ("NtReadFile", e))?;
+    let info = file
+        .metadata()
+        .map_err(|e| ("GetFileInformationByHandle", e))?;
+    if info.len() != bytes.len() as u64 {
         bytes.clear();
     }
     Ok(bytes)

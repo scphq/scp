@@ -1,3 +1,5 @@
+mod probes;
+
 use super::{LINE, deadline, echo, exchange, start};
 use crate::access::{self, Ace};
 use crate::common::{Result, Security, outcome};
@@ -71,7 +73,9 @@ fn file_row(job: &Job, key: &str, file: bool, label: &str, reason: &str) -> Resu
     } else {
         ""
     };
-    let sddl = format!("D:{protected}(D;{flags};FA;;;NU)(A;{flags};FA;;;{owner}){extra}S:P{label}");
+    let sacl = if label.is_empty() { "" } else { "S:" };
+    let sddl =
+        format!("D:{protected}(D;{flags};FA;;;NU)(A;{flags};FA;;;{owner}){extra}{sacl}{label}");
     let target = if file {
         base.join("broker.lock")
     } else {
@@ -80,13 +84,28 @@ fn file_row(job: &Job, key: &str, file: bool, label: &str, reason: &str) -> Resu
     let security = Security::new(&sddl)?;
     let dir = if file {
         let dir = state_dir(Some(base.as_os_str()))?;
-        access::create(&target, &security)?;
+        if label.is_empty() {
+            let source = job.leaf().join("unlabelled");
+            access::create(&source, &security)?;
+            fs::rename(source, &target)?;
+        } else {
+            access::create(&target, &security)?;
+        }
         Some(dir)
     } else {
         security.mkdir(&target)?;
         None
     };
-    let before = access::file(&target)?.sddl;
+    let view = access::file(&target)?;
+    if key == "file-absent" {
+        check(
+            "file-unlabelled",
+            view.labels.is_empty(),
+            "no label after rename",
+            format!("{view:?}"),
+        );
+    }
+    let before = view.sddl;
     let result = if let Some(dir) = dir {
         let result = dial(&dir, deadline()).map(drop);
         if reason.is_empty() {
@@ -166,7 +185,11 @@ pub fn default_dir(job: &Job) -> Result {
         let over = std::env::var_os("SCP_DIR");
         check("unset", over.is_none(), "unset", format!("{over:?}"));
         let path = PathBuf::from(std::env::var("LOCALAPPDATA")?).join("scp");
+        probes::run(job);
         let result = state_dir(None);
+        if let Err(error @ Error::State(_)) = &result {
+            fact(error);
+        }
         let mut walked = 0;
         let ancestors: Vec<_> = path.ancestors().collect();
         for folder in ancestors.iter().rev() {

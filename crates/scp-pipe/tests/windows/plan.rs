@@ -23,7 +23,7 @@ const ACCESS: &str = "read duplex instance folder lock publication raw";
 const DESCRIPTORS: &str =
     "unprotected missing order partial everyone null absent nw nwnr low good raw";
 const FILES: &str = "absent flags nw nwnr unprotected everyone good \
-                     file-absent file-nwnr file-everyone file-good";
+                     file-unlabelled file-absent file-nwnr file-everyone file-good";
 
 pub fn cases() -> Vec<Case> {
     vec![
@@ -130,12 +130,13 @@ pub fn cases() -> Vec<Case> {
                 (
                     "s",
                     "a",
-                    "first reject deny grant local only-local raw last",
+                    "first reject loopback grant authz-local authz-network authz-grant \
+                     local only-local raw last",
                 ),
                 (
                     "c",
                     "a",
-                    "first local-reject reject local-deny deny local-grant grant \
+                    "first local-reject reject local-loopback loopback local-grant grant \
                      local-product product raw last",
                 ),
             ],
@@ -414,7 +415,7 @@ impl Case {
         }
         match self.id {
             12 => {
-                for key in ["reject", "deny", "grant", "product"] {
+                for key in ["reject", "loopback", "grant", "product"] {
                     names.push(key.to_owned());
                     for prefix in ["local", "free", "tried", "seen"] {
                         names.push(format!("{prefix}-{key}"));
@@ -475,7 +476,7 @@ pub fn self_test() {
         }
         assert!(!roles.is_empty());
     }
-    assert_eq!(checks, 997);
+    assert_eq!(checks, 1001);
     assert_eq!(ids.len(), 32);
     assert_eq!(ids, (1..=33).filter(|id| *id != 26).collect());
 }

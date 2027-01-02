@@ -123,7 +123,11 @@ pub(super) fn profile(token: &Handle) -> Result<OsString, Error> {
     let ok =
         unsafe { GetUserProfileDirectoryW(token.as_raw_handle(), path.as_mut_ptr(), &mut len) };
     if ok == 0 {
-        return Err(state_error("profile", last_error()));
+        return Err(state_error(
+            "profile",
+            "GetUserProfileDirectoryW",
+            last_error(),
+        ));
     }
     let path = path
         .get(..len as usize)

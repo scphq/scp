@@ -101,7 +101,7 @@ fn read_checked(handle: &Handle, name: &str, kind: SE_OBJECT_TYPE) -> Result<Vec
         if kind == SE_KERNEL_OBJECT {
             Error::Identity
         } else {
-            state_error(name, code)
+            state_error(name, "GetSecurityInfo", code)
         }
     })
 }

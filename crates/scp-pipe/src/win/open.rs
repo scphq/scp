@@ -186,7 +186,7 @@ fn create(
                 }
                 // SAFETY: The status is a value returned by NtCreateFile.
                 let code = unsafe { RtlNtStatusToDosError(status) };
-                return Err(state_error(name, code));
+                return Err(state_error(name, "NtCreateFile", code));
             }
         }
         retry.wait_for(retry_budget.ok_or(Error::Busy)?, name)?;
@@ -227,14 +227,22 @@ pub(super) fn check(
             ) != 0
     };
     if !ok {
-        return Err(state_error(name, last_error()));
+        return Err(state_error(
+            name,
+            "GetFileInformationByHandleEx",
+            last_error(),
+        ));
     }
     let mut links = info.NumberOfLinks;
     if kind == Some(Kind::File) {
         let mut details = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: details is writable and the handle is still borrowed.
         if unsafe { GetFileInformationByHandle(raw, &mut details) } == 0 {
-            return Err(state_error(name, last_error()));
+            return Err(state_error(
+                name,
+                "GetFileInformationByHandle",
+                last_error(),
+            ));
         }
         links = path::file_links(links, details.nNumberOfLinks);
     }

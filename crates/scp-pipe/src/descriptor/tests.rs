@@ -27,7 +27,7 @@ fn created_descriptors() {
     for kind in KINDS {
         let bytes = built(kind);
         assert!(kind.build(&USER[..20]).is_err());
-        assert_eq!(parse(&bytes).unwrap().control, 0xb014);
+        assert_eq!(parse(&bytes).unwrap().control, 0x9014);
         for judge in KINDS {
             // An explicit protected file and a pipe have the same descriptor.
             let accepted = (kind == Kind::Directory) == (judge == Kind::Directory);
@@ -39,6 +39,14 @@ fn created_descriptors() {
             }
             assert!(ancestor(&bytes[..end], USER).is_err(), "{end}");
         }
+    }
+}
+
+#[test]
+fn label_list_is_not_marked_protected() {
+    for kind in KINDS {
+        let control = parse(&built(kind)).unwrap().control;
+        assert_eq!(control & 0x2000, 0, "{kind:?}");
     }
 }
 

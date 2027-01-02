@@ -1,4 +1,5 @@
 use super::{Handle, dial, listener};
+use crate::descriptor::Kind;
 use crate::{Acquired, Error, Listener, PrivateDir, RunId, RunLock};
 use std::io;
 use std::ptr::null_mut;
@@ -23,6 +24,16 @@ pub use super::security::{pipe as check_pipe, set_refusal_hook};
 pub use super::token::{Peer, peer};
 /// Supply the expected token facts to peer.
 pub use crate::identity::Identity;
+
+/// Return the aligned bytes used by state creation.
+pub fn state_descriptor(user: &[u8], directory: bool) -> io::Result<Vec<u32>> {
+    let kind = if directory {
+        Kind::Directory
+    } else {
+        Kind::File
+    };
+    kind.build(user).map_err(io::Error::other)
+}
 
 /// Acquire and bind a known run without publishing it.
 pub fn bind_fixed(dir: &PrivateDir, deadline: Instant, run: RunId) -> Result<Listener, Error> {

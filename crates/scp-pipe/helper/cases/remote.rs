@@ -1,8 +1,8 @@
 use super::{peer, private, start};
 use crate::common::{Result, ok, outcome, owned};
 use crate::frame::{Job, check, success};
-use crate::{raw, token};
-use scp_pipe::fixtures::{open_client, raw_client, raw_server};
+use crate::{access, raw, token};
+use scp_pipe::fixtures::{open_client, raw_client, raw_server, with_waiting};
 use scp_pipe::state_dir;
 use std::io;
 use std::mem::offset_of;
@@ -157,14 +157,10 @@ fn client(job: &Job, key: &str) -> Result {
     job.wait(&format!("free-{key}"))?;
     let result = loopback(&name);
     let code = result.as_ref().err().and_then(io::Error::raw_os_error);
-    let invalid = matches!(
-        code,
-        Some(2 | 53 | 67 | 86 | 231 | 1326 | 1327 | 1385 | 1909)
-    );
     let (pass, expected) = match key {
-        "grant" => (result.is_ok(), "Ok"),
-        "deny" => (code == Some(5), "code 5"),
-        _ => (code.is_some() && !invalid, "remote refusal"),
+        "loopback" | "grant" => (result.is_ok(), "Ok"),
+        "reject" | "product" => (code == Some(5), "code 5"),
+        _ => unreachable!(),
     };
     check(
         key,
@@ -181,9 +177,10 @@ fn client(job: &Job, key: &str) -> Result {
     Ok(())
 }
 
-fn product(job: &Job) -> Result {
+fn product(job: &Job, grant: &access::Descriptor) -> Result {
     let dir = state_dir(Some(job.leaf().as_os_str()))?;
     let (mut listener, name) = start(job, &dir)?;
+    with_waiting(&mut listener, |pipe| access::authz::verify(pipe, grant))??;
     job.put("product", &name)?;
     job.send("product")?;
     job.wait("local-product")?;
@@ -202,13 +199,14 @@ fn product(job: &Job) -> Result {
 }
 
 pub fn network(job: &Job) -> Result {
-    for key in ["first", "reject", "deny", "grant", "product", "last"] {
+    let mut grant = None;
+    for key in ["first", "reject", "loopback", "grant", "product", "last"] {
         if job.role == "c" {
             client(job, key)?;
             continue;
         }
         if key == "product" {
-            product(job)?;
+            product(job, grant.as_ref().ok_or("missing grant pipe")?)?;
             continue;
         }
         let name = format!(r"\\.\pipe\{}-{key}", job.args["leaf"]);
@@ -218,7 +216,7 @@ pub fn network(job: &Job) -> Result {
             0
         };
         let sddl = match key {
-            "deny" => private(job),
+            "loopback" => private(job),
             "grant" => format!("D:P(A;;FA;;;{})S:(ML;;NWNRNX;;;ME)", job.me.sid),
             _ => raw::PUBLIC.to_owned(),
         };
@@ -228,23 +226,31 @@ pub fn network(job: &Job) -> Result {
             mode,
             &sddl,
         )?;
+        if key == "grant" {
+            grant = Some(access::pipe_descriptor(&pipe)?);
+        }
         job.put(key, &name)?;
         if matches!(key, "first" | "last") {
             match observe(job, &pipe, key, true) {
                 Ok(Observation::Groups(groups)) => {
                     let network = groups.iter().any(|g| g == "S-1-5-2");
-                    check(key, network, "NETWORK", format!("{groups:?}"));
+                    check(
+                        key,
+                        !groups.is_empty() && !network,
+                        "no NETWORK",
+                        format!("{groups:?}"),
+                    );
                 }
                 Ok(Observation::Denied(code)) => {
                     check(
                         key,
                         false,
-                        "NETWORK",
+                        "no NETWORK",
                         format!("OpenThreadToken code={code}"),
                     );
                 }
                 Ok(Observation::User(_, _)) => unreachable!(),
-                Err(error) => check(key, false, "NETWORK", format!("{error:?} ({error})")),
+                Err(error) => check(key, false, "no NETWORK", format!("{error:?} ({error})")),
             }
         } else {
             job.send(key)?;

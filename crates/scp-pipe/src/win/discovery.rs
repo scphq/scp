@@ -2,12 +2,11 @@ use super::lock::{LOCK, probe};
 use super::token::{self, Peer};
 use super::{last_error, state, state_error};
 pub(super) use crate::discovery::Discovery;
-use crate::discovery::{Failure, Snapshot, Verified, decide, read_record};
+use crate::discovery::{Failure, FileError, Snapshot, Verified, decide, read_record};
 use crate::path::PUBLICATION;
 use crate::status::Budget;
 use crate::{Error, FileOptions, PrivateDir};
 use std::fs::File;
-use std::io;
 use std::os::windows::io::AsRawHandle;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
@@ -18,9 +17,9 @@ pub(super) struct Live<'a> {
     pub verified: Verified<Peer>,
 }
 
-pub(super) fn file_error(name: &str, error: io::Error) -> Error {
+pub(super) fn file_error(name: &str, (call, error): FileError) -> Error {
     match error.raw_os_error() {
-        Some(code) => state_error(name, code as u32),
+        Some(code) => state_error(name, call, code as u32),
         None => state(name, &error.to_string()),
     }
 }
@@ -37,7 +36,11 @@ pub(super) fn snapshot(name: &str, file: &File, bytes: Vec<u8>) -> Result<Snapsh
         )
     };
     if ok == 0 {
-        return Err(state_error(name, last_error()));
+        return Err(state_error(
+            name,
+            "GetFileInformationByHandleEx",
+            last_error(),
+        ));
     }
     Ok(Snapshot {
         volume: info.VolumeSerialNumber,

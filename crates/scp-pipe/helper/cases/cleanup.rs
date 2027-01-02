@@ -88,7 +88,7 @@ pub fn prepare(job: &Job) -> Result<Cleanup> {
     Ok(cleanup)
 }
 
-fn removed(path: &Path, result: io::Result<()>) {
+pub(super) fn removed(path: &Path, result: io::Result<()>) {
     if let Err(error) = result
         && error.kind() != io::ErrorKind::NotFound
     {

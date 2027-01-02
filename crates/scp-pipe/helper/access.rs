@@ -1,3 +1,5 @@
+pub mod authz;
+
 use crate::common::{Result, Security, ok, owned, wide};
 use crate::token::sid_text;
 use std::fs::{File, OpenOptions};
@@ -15,7 +17,7 @@ use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION,
     GetAce, GetAclInformation, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
     LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, SACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+    PSECURITY_DESCRIPTOR, PSID, SACL_SECURITY_INFORMATION, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
@@ -80,28 +82,34 @@ unsafe fn entries(acl: *mut ACL) -> Result<(Vec<Ace>, u32)> {
     Ok((list, size.AclBytesFree))
 }
 
-struct Descriptor(PSECURITY_DESCRIPTOR);
+const FIELDS: u32 =
+    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+
+pub struct Descriptor {
+    raw: PSECURITY_DESCRIPTOR,
+    owner: PSID,
+    dacl: *mut ACL,
+    sacl: *mut ACL,
+}
 
 impl Drop for Descriptor {
     fn drop(&mut self) {
         // SAFETY: The descriptor is the unique allocation returned by GetSecurityInfo.
-        unsafe { LocalFree(self.0) };
+        unsafe { LocalFree(self.raw) };
     }
 }
 
-fn read(handle: RawHandle, kind: SE_OBJECT_TYPE) -> Result<View> {
+fn descriptor(handle: RawHandle, kind: SE_OBJECT_TYPE) -> Result<Descriptor> {
     let mut sd = null_mut();
     let mut owner = null_mut();
     let mut dacl = null_mut();
     let mut sacl = null_mut();
-    let fields =
-        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
     // SAFETY: Each output points to distinct storage and the handle is borrowed.
     let code = unsafe {
         GetSecurityInfo(
             handle,
             kind,
-            fields,
+            FIELDS,
             &mut owner,
             null_mut(),
             &mut dacl,
@@ -112,38 +120,53 @@ fn read(handle: RawHandle, kind: SE_OBJECT_TYPE) -> Result<View> {
     if code != 0 {
         return Err(io::Error::from_raw_os_error(code as i32).into());
     }
-    let sd = Descriptor(sd);
+    Ok(Descriptor {
+        raw: sd,
+        owner,
+        dacl,
+        sacl,
+    })
+}
+
+fn read(handle: RawHandle, kind: SE_OBJECT_TYPE) -> Result<View> {
+    let sd = descriptor(handle, kind)?;
     let mut text = null_mut();
-    let mut length = 0;
     let mut control = 0;
     let mut revision = 0;
     // SAFETY: All pointers refer to the live descriptor. The converter owns a separate string.
     unsafe {
         ok(GetSecurityDescriptorControl(
-            sd.0,
+            sd.raw,
             &mut control,
             &mut revision,
         ))?;
         ok(ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            sd.0,
+            sd.raw,
             SDDL_REVISION_1,
-            fields | SACL_SECURITY_INFORMATION,
+            FIELDS | SACL_SECURITY_INFORMATION,
             &mut text,
-            &mut length,
+            null_mut(),
         ))?;
-        let chars = std::slice::from_raw_parts(text, length as usize);
-        let sddl = String::from_utf16_lossy(chars.strip_suffix(&[0]).unwrap_or(chars));
+        let mut len = 0;
+        while *text.add(len) != 0 {
+            len += 1;
+        }
+        let sddl = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
         LocalFree(text.cast());
-        let (entries, free) = entries(dacl)?;
+        let (entries, free) = entries(sd.dacl)?;
         Ok(View {
-            owner: sid_text(owner)?,
+            owner: sid_text(sd.owner)?,
             protected: control & SE_DACL_PROTECTED != 0,
             entries,
-            labels: self::entries(sacl)?.0,
+            labels: self::entries(sd.sacl)?.0,
             free,
             sddl,
         })
     }
+}
+
+pub fn pipe_descriptor(handle: &impl AsRawHandle) -> Result<Descriptor> {
+    descriptor(handle.as_raw_handle(), SE_KERNEL_OBJECT)
 }
 
 pub fn pipe(handle: &impl AsRawHandle) -> Result<View> {
@@ -170,13 +193,20 @@ pub fn links(path: &Path) -> io::Result<u32> {
 }
 
 pub fn create(path: &Path, security: &Security) -> io::Result<()> {
-    // SAFETY: The terminated path and non-inheritable descriptor live through creation.
+    // SAFETY: The attributes own the descriptor until creation returns.
+    unsafe { create_file(path, &security.0) }
+}
+
+/// # Safety
+/// Attributes must be null or refer to a live security descriptor for this call.
+pub unsafe fn create_file(path: &Path, attributes: *const SECURITY_ATTRIBUTES) -> io::Result<()> {
+    // SAFETY: The path is terminated and the caller keeps the attributes live.
     unsafe {
         owned(CreateFileW(
             wide(path).as_ptr(),
             GENERIC_WRITE,
             0,
-            &security.0,
+            attributes,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
             null_mut(),

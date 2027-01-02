@@ -1,6 +1,6 @@
 use super::discovery::{self, Discovery, file_error};
 use super::{last_error, state_error, token};
-use crate::discovery::Snapshot;
+use crate::discovery::{FileError, Snapshot};
 use crate::path::PUBLICATION;
 use crate::publication::{self, Look};
 use crate::status::{Budget, retry_mutation};
@@ -124,14 +124,14 @@ fn try_lock(file: &File, flags: u32) -> Result<bool, Error> {
     }
     match last_error() {
         ERROR_LOCK_VIOLATION => Ok(false),
-        code => Err(state_error(LOCK, code)),
+        code => Err(state_error(LOCK, "LockFileEx", code)),
     }
 }
 
 fn unlock(file: &File) -> Result<(), Error> {
     // SAFETY: The synchronous handle owns this one-byte range at the supplied offset.
     if unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut offset()) } == 0 {
-        return Err(state_error(LOCK, last_error()));
+        return Err(state_error(LOCK, "UnlockFileEx", last_error()));
     }
     Ok(())
 }
@@ -311,9 +311,9 @@ impl RunLock {
         let expected = discovery::snapshot(TEMP, &file, bytes.clone())?;
         let lock = self.0.active.upgrade().ok_or(Error::Identity)?;
         mutate(dir, &lock, TEMP, budget, move |_| {
-            file.rewind()?;
-            file.write_all(&bytes)?;
-            file.sync_all()
+            file.rewind().map_err(|e| ("SetFilePointerEx", e))?;
+            file.write_all(&bytes).map_err(|e| ("NtWriteFile", e))?;
+            file.sync_all().map_err(|e| ("FlushFileBuffers", e))
         })?;
         #[cfg(feature = "fixtures")]
         step(Step::TempWritten);
@@ -349,19 +349,20 @@ impl RunLock {
     }
 }
 
-fn write_record(mut file: &File, bytes: &[u8]) -> io::Result<()> {
+fn write_record(mut file: &File, bytes: &[u8]) -> Result<(), FileError> {
     let len = bytes.len() as u64;
-    file.rewind()?;
+    file.rewind().map_err(|e| ("SetFilePointerEx", e))?;
     #[cfg(feature = "fixtures")]
     let bytes = {
         let (first, rest) = bytes.split_at(bytes.len() / 2);
-        file.write_all(first)?;
+        file.write_all(first).map_err(|e| ("NtWriteFile", e))?;
         step(Step::HalfRecord);
         rest
     };
-    file.write_all(bytes)?;
-    file.set_len(len)?;
-    file.sync_all()
+    file.write_all(bytes).map_err(|e| ("NtWriteFile", e))?;
+    file.set_len(len)
+        .map_err(|e| ("SetFileInformationByHandle", e))?;
+    file.sync_all().map_err(|e| ("FlushFileBuffers", e))
 }
 
 // Cancellation can race a blocking call. The worker retains the directory,
@@ -371,7 +372,7 @@ fn mutate(
     lock: &Arc<Exclusive>,
     name: &'static str,
     budget: Budget,
-    mut operation: impl FnMut(&Exclusive) -> io::Result<()> + Send + 'static,
+    mut operation: impl FnMut(&Exclusive) -> Result<(), FileError> + Send + 'static,
 ) -> Result<(), Error> {
     let dir = dir.clone();
     let lock = lock.clone();
@@ -385,7 +386,9 @@ fn mutate(
                     budget.check(name, Instant::now())?;
                     match operation(&lock) {
                         Ok(()) => return Ok(()),
-                        Err(error) if retry_mutation(&error) => retry.wait_for(budget, name)?,
+                        Err((_, error)) if retry_mutation(&error) => {
+                            retry.wait_for(budget, name)?
+                        }
                         Err(error) => return Err(file_error(name, error)),
                     }
                 }
@@ -394,7 +397,7 @@ fn mutate(
             drop(lock);
             let _ = send.send(result);
         })
-        .map_err(|error| file_error(name, error))?;
+        .map_err(|error| file_error(name, ("CreateThread", error)))?;
     budget.wait_for_mutation(name, Instant::now, |wait, cancel| {
         if cancel {
             // SAFETY: The join handle owns this dedicated thread handle throughout cancellation.
@@ -404,9 +407,9 @@ fn mutate(
     })
 }
 
-fn file_result(ok: i32) -> io::Result<()> {
+fn file_result(call: &'static str, ok: i32) -> Result<(), FileError> {
     if ok == 0 {
-        return Err(io::Error::last_os_error());
+        return Err((call, io::Error::last_os_error()));
     }
     Ok(())
 }
@@ -441,7 +444,7 @@ fn remove(
                 size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
             )
         };
-        file_result(ok)
+        file_result("SetFileInformationByHandle", ok)
     })
 }
 
@@ -456,6 +459,7 @@ fn rename(dir: &PrivateDir, lock: &Arc<Exclusive>, budget: Budget) -> Result<(),
     let to = path(PUBLICATION);
     mutate(dir, lock, PUBLICATION, budget, move |_| {
         // SAFETY: Both paths are NUL-terminated UTF-16 and live throughout the call.
-        file_result(unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) })
+        let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
+        file_result("MoveFileExW", ok)
     })
 }

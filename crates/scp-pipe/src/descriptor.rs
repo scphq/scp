@@ -6,7 +6,6 @@ type Check<T = ()> = Result<T, &'static str>;
 const DACL_PRESENT: u16 = 4;
 const SACL_PRESENT: u16 = 16;
 const DACL_PROTECTED: u16 = 0x1000;
-const SACL_PROTECTED: u16 = 0x2000;
 const SELF_RELATIVE: u16 = 0x8000;
 const HEADER: usize = 20;
 
@@ -331,7 +330,7 @@ impl Kind {
 }
 
 fn encode(owner: &[u8], dacl: &[Ace<'_>], sacl: &[Ace<'_>]) -> Vec<u8> {
-    let control = SELF_RELATIVE | DACL_PRESENT | DACL_PROTECTED | SACL_PRESENT | SACL_PROTECTED;
+    let control = SELF_RELATIVE | DACL_PRESENT | DACL_PROTECTED | SACL_PRESENT;
     let mut bytes = vec![1, 0];
     bytes.extend(control.to_le_bytes());
     bytes.extend((HEADER as u32).to_le_bytes());

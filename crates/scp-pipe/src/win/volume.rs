@@ -23,7 +23,11 @@ pub(super) fn final_path(handle: &Handle) -> Result<Vec<u16>, Error> {
             )
         } as usize;
         if len == 0 {
-            return Err(state_error("final path", last_error()));
+            return Err(state_error(
+                "final path",
+                "GetFinalPathNameByHandleW",
+                last_error(),
+            ));
         }
         if len < path.len() {
             path.truncate(len);
@@ -62,7 +66,11 @@ pub(super) fn root(drive: char, budget: Budget) -> Result<Handle, Error> {
         )
     };
     if ok == 0 {
-        return Err(state_error("drive", last_error()));
+        return Err(state_error(
+            "drive",
+            "GetVolumeInformationByHandleW",
+            last_error(),
+        ));
     }
     if !fs[..5].iter().copied().eq("NTFS\0".encode_utf16()) {
         return Err(state("drive", "not NTFS"));
