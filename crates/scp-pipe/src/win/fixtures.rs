@@ -11,6 +11,8 @@ use windows_sys::Win32::Security::Authorization::{
 
 /// Use the same anonymous, overlapped open as dial with a chosen access mask.
 pub use super::dial::open_client;
+/// Observe the server process ID or Windows error from each dial query.
+pub use super::dial::set_server_pid_hook;
 pub use super::dial::{DialStep, set_dial_hook};
 /// Observe each process lookup during discovery.
 pub use super::discovery::set_lookup_hook;

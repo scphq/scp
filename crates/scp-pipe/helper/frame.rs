@@ -11,8 +11,11 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW};
 
+type ServerPid = std::result::Result<u32, u32>;
+
 static LOG: OnceLock<Mutex<Log>> = OnceLock::new();
 static REFUSALS: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+static SERVER_PIDS: Mutex<Vec<ServerPid>> = Mutex::new(Vec::new());
 
 fn log() -> std::sync::MutexGuard<'static, Log> {
     LOG.get().unwrap().lock().unwrap()
@@ -30,6 +33,10 @@ fn refusal(object: &str, reason: &str, sddl: &str) {
 
 pub fn refusals() -> Vec<(String, String, String)> {
     std::mem::take(&mut *REFUSALS.lock().unwrap())
+}
+
+pub fn server_pids() -> Vec<ServerPid> {
+    std::mem::take(&mut *SERVER_PIDS.lock().unwrap())
 }
 
 pub fn fact(value: impl ToString) {
@@ -168,6 +175,9 @@ fn execute(root: PathBuf, role: String, args: BTreeMap<String, String>, until: I
     };
     job.put("identity", job.me.record())?;
     assert!(fixtures::set_refusal_hook(refusal));
+    assert!(fixtures::set_server_pid_hook(|result| {
+        SERVER_PIDS.lock().unwrap().push(result);
+    }));
     job.send(&format!("ready-{}", job.role))?;
     job.wait("start")?;
     let cleanup = cases::cleanup::prepare(&job)?;

@@ -217,19 +217,38 @@ pub fn pid(job: &Job) -> Result {
         _ => {
             job.wait("second")?;
             let dir = existing(job)?;
+            let other = job.pid("other")?;
+            let recorded = job.pid("s")?;
+            let report = |key: &str| {
+                let ids = crate::frame::server_pids();
+                fact(format!(
+                    "server-pid client dial={key} queried={ids:?} recorded={recorded} other={other}"
+                ));
+                ids
+            };
+            crate::frame::server_pids();
             let result = dial(&dir, deadline());
+            let queried = report("pid");
             let seen = refusals();
             check(
                 "pid",
-                matches!(result, Err(Error::Identity)) && seen.is_empty(),
-                "Identity, no refusal",
-                format!("{} {seen:?}", outcome(&result)),
+                matches!(result, Err(Error::Identity))
+                    && seen.is_empty()
+                    && queried == [Ok(other)]
+                    && other != recorded,
+                "Identity, no refusal, one server id read: other's, not the recorded one",
+                format!(
+                    "{} refusals={seen:?} queried={queried:?} other={other} recorded={recorded}",
+                    outcome(&result),
+                ),
             );
             drop(result);
             job.send("tried-second")?;
             control(job, &job.get("s", "published")?)?;
             job.wait("available")?;
-            let _conn = success("good", dial(&dir, deadline()))?;
+            let good = dial(&dir, deadline());
+            report("good");
+            let _conn = success("good", good)?;
             job.send("connected")
         }
     }

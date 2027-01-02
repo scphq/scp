@@ -51,9 +51,31 @@ fn server_pid(handle: &Handle) -> Result<u32, Error> {
     let mut pid = 0;
     // SAFETY: The client handle is borrowed and pid is a writable DWORD.
     if unsafe { GetNamedPipeServerProcessId(handle.as_raw_handle(), &mut pid) } == 0 {
+        #[cfg(feature = "fixtures")]
+        observe_server_pid(Err(super::last_error()));
         return Err(Error::Identity);
     }
+    #[cfg(feature = "fixtures")]
+    observe_server_pid(Ok(pid));
     Ok(pid)
+}
+
+#[cfg(feature = "fixtures")]
+type ServerPidHook = fn(Result<u32, u32>);
+
+#[cfg(feature = "fixtures")]
+static SERVER_PID_HOOK: std::sync::OnceLock<ServerPidHook> = std::sync::OnceLock::new();
+
+#[cfg(feature = "fixtures")]
+pub fn set_server_pid_hook(hook: ServerPidHook) -> bool {
+    SERVER_PID_HOOK.set(hook).is_ok()
+}
+
+#[cfg(feature = "fixtures")]
+fn observe_server_pid(result: Result<u32, u32>) {
+    if let Some(hook) = SERVER_PID_HOOK.get() {
+        hook(result);
+    }
 }
 
 pub(super) fn check_server(
