@@ -45,6 +45,8 @@ export async function configure(harness: Harness, bin: string, root: string, url
     SCP_DIR: join(root, "scp"),
     SCP_HARNESS_DETECT: "0",
     SCP_NATIVE: process.env.SCP_NATIVE ?? "0",
+    // The broker starts obj-chat, which only runs in TypeScript.
+    SCP_NATIVE_TS: "obj-chat",
     CHAT_FIXTURE: crypto.randomUUID(),
   }
   for (const name of ["SCP_SWARM_BIN", "SCP_ROUTE_LOG"]) if (process.env[name]) Object.assign(env, { [name]: process.env[name] })
